@@ -665,10 +665,11 @@ interface UsageFile {
 
 /**
  * A vault token Claude refused (w1745, docs/vault.md "When a token runs out"): a session on it got a rejected rate-limit answer
- * or ended its turn on Claude's usage-limit line. That window counts as 100% (used up) until `until`, so no agent is handed it
- * again, and none is moved back onto it, before its reset. A poll's higher or equal figure never lowers it (a refused token
- * can read 98%); only a plan limit reset ends it early (w8737, outCleared): a reading taken after the mark with that window
- * under 100% and under what it read when the mark was set, since a window's figure only falls when it was reset.
+ * or ended its turn on Claude's usage-limit line. That window counts as 100% (used up) until `until`, whatever a poll reads
+ * meanwhile, so no agent is handed it again, and none is moved back onto it, before its reset. A poll never ends or
+ * shortens a mark: the meters do not show every limit (a model's own weekly limit refuses a token whose weekly meter is
+ * low). Only a person ends one early (w8737, clearOuts: the Refresh usage button, an owner's clear_token_mark), and at its
+ * reset one real request checks it, once (recheckOuts): refused again, it is marked until the reset that refusal names.
  */
 export interface TokenOutMark {
   field: 'session' | 'weekly';
@@ -677,22 +678,6 @@ export interface TokenOutMark {
   /** Epoch ms: when it was refused. */
   at: number;
   why: string;
-  /** The window's percent as last read when the mark was set (w8737); none: no reading then, or a mark from before w8737. */
-  was?: number;
-}
-
-/**
- * Whether a reading ends an out mark early (w8737: lothsahn used a plan limit reset on 2026-12-06 at 22:08Z, the polls read
- * weekly 13% from 22:13Z, and the mark held his pool "used up" for a week more): the reading is this process's own good
- * one, taken after the mark was set, and its refused window is under 100% and under the figure at the mark (a figure only
- * falls on a reset; with none saved, under 100%). A reading at the limit, a failed one, or one from before the mark keeps it.
- */
-export function outCleared(o: TokenOutMark, u: PlanUsage | undefined): boolean {
-  if (!u?.available || u.error) return false;
-  const taken = Date.parse(u.asOf);
-  const percent = u[o.field]?.percent;
-  if (!Number.isFinite(taken) || taken <= o.at || percent === undefined || !Number.isFinite(percent)) return false;
-  return percent < Math.min(100, o.was ?? 100);
 }
 
 /** A reading with an out mark applied (w1745): the refused window at 100% at least, resetting when the mark ends. */
@@ -704,6 +689,48 @@ export function withOut(u: PlanUsage | undefined, o: TokenOutMark | undefined, n
   return { ...base, [o.field]: meter };
 }
 
+/** A mark with its token's key and label ("vault-ben-1 …nQAA"), for a list or a clear's answer. Never a token. */
+export type OutLine = TokenOutMark & { key: string; label: string };
+
+/** What one real request on a token answered (probeToken): served, or refused by a plan limit, with what the refusal named. */
+export type TokenProbe = { ok: true } | { ok: false; field?: 'session' | 'weekly'; resetAt?: number };
+
+/** After a mark's reset, how long until its one re-check (w8737): the reset has settled on Claude's side. */
+const RECHECK_AFTER_MS = 5_000;
+
+/**
+ * One real request on a token (w8737, the re-check at a mark's reset): the one-output-token Haiku request fetchTokenLimits
+ * makes, read for whether Claude served it. HTTP 429 that is not marked allowed is a plan-limit refusal; its headers name
+ * the window (anthropic-ratelimit-unified-representative-claim) and its reset (-reset, else that window's own). Anything
+ * else that is not a success throws: it says nothing about the limit.
+ */
+export async function probeToken(token: string, fetchImpl: typeof fetch = fetch, timeoutMs = 30_000): Promise<TokenProbe> {
+  let res: Response;
+  try {
+    res = await fetchImpl(MESSAGES_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-haiku-4-5-20251001',
+        max_tokens: 1,
+        system: "You are Claude Code, Anthropic's official CLI for Claude.",
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    await res.text();
+  } catch (e) {
+    throw new UsageFetchError(`the API could not be reached: ${scrub((e as Error).message).slice(0, 150)}`);
+  }
+  if (res.ok) return { ok: true };
+  const head = (k: string) => res.headers.get(`anthropic-ratelimit-unified-${k}`) ?? '';
+  if (res.status !== 429 || /^allowed/.test(head('status'))) throw new UsageFetchError(`the probe got HTTP ${res.status}`, undefined, res.status);
+  const claim = head('representative-claim');
+  const field = claim === 'five_hour' ? 'session' : claim.startsWith('seven_day') ? 'weekly' : undefined;
+  const secs = [head('reset'), head(field === 'session' ? '5h-reset' : '7d-reset')].map(Number).find((n) => Number.isFinite(n) && n > 0);
+  return { ok: false, field, resetAt: secs === undefined ? undefined : secs * 1000 };
+}
+
 /** How the tracker reaches the network and its log; tests pass fakes. */
 export interface UsageDeps {
   /** This host's stored login, through the CLI (fetchPlanUsage). */
@@ -712,6 +739,8 @@ export interface UsageDeps {
   fetchToken?: (token: string) => Promise<UsageReply>;
   /** A token's weekly and session numbers from the API's rate-limit headers (fetchTokenLimits), while the endpoint rate-limits it. */
   fetchTokenLimits?: (token: string) => Promise<UsageReply>;
+  /** One real request on a token (probeToken): the re-check at a mark's reset (w8737). */
+  probeToken?: (token: string) => Promise<TokenProbe>;
   /** One line per poll: which credential, whether it answered. Never a credential. */
   log?: (line: string) => void;
   /** Tests: the per-request deadline (ANSWER_MS). */
@@ -763,6 +792,9 @@ export class UsageTracker {
   private readonly freshKeys = new Set<string>();
   /** Tokens Claude refused, by token key (w1745, markOut). */
   private readonly outs = new Map<string, TokenOutMark>();
+  /** Each mark's one re-check at its reset (w8737, armRecheck), by token key. */
+  private readonly recheckTimers = new Map<string, NodeJS.Timeout>();
+  private readonly probe: NonNullable<UsageDeps['probeToken']>;
 
   constructor(cfg: Config, changed: () => void, deps: UsageDeps = {}) {
     this.cfg = cfg;
@@ -770,6 +802,7 @@ export class UsageTracker {
     this.fetchLogin = deps.fetchLogin ?? ((env) => fetchPlanUsage(env, { cwd: this.cfg.dataDir, claudeExecutable: this.cfg.claudeExecutable }));
     this.fetchToken = deps.fetchToken ?? ((token) => fetchTokenUsage(token));
     this.fetchTokenLimits = deps.fetchTokenLimits ?? ((token) => fetchTokenLimits(token));
+    this.probe = deps.probeToken ?? ((token) => probeToken(token));
     this.log = deps.log ?? ((line) => console.log(line));
     this.answerMs = deps.answerMs ?? ANSWER_MS;
     this.file = path.join(cfg.dataDir, 'usage.json');
@@ -792,7 +825,10 @@ export class UsageTracker {
           if (h.noScopeAt && now - h.noScopeAt < NO_SCOPE_RETRY_MS) this.noScope.set(k, h.noScopeAt);
           if (h.retryAt && h.retryAt > now) this.retryAt.set(k, h.retryAt);
         }
-        for (const [k, o] of Object.entries(f.outs ?? {})) if (o && o.until > now && (o.field === 'session' || o.field === 'weekly')) this.outs.set(k, o);
+        for (const [k, o] of Object.entries(f.outs ?? {})) if (o && o.until > now && (o.field === 'session' || o.field === 'weekly')) {
+          this.outs.set(k, o);
+          this.armRecheck(k);
+        }
       }
     } catch {
       // first run
@@ -821,30 +857,100 @@ export class UsageTracker {
   /**
    * Claude refused this token (w1745): a rejected rate-limit answer, or a turn that ended on its usage-limit line. Its window
    * counts as used up (100%) until `mark.until` (its reset), so the pool skips it for every new process and the agents on it
-   * move at their next turn. A mark that ends later replaces an earlier one. A poll never lowers it; a newer reading that
-   * shows the window was reset (a plan limit reset, w8737) removes it: clearOutIfReset, at the end of every token poll, which
-   * is also what the Refresh usage button runs (POST /api/usage/refresh → refreshNow → refresh).
+   * move at their next turn. A mark that ends later replaces an earlier one; a poll never shortens it. A person clears it
+   * (clearOuts, w8737), and at its end one probe re-checks the token (recheckOuts).
    */
   markOut(key: string, mark: TokenOutMark, label?: string) {
     if (!key.startsWith('token:') || !(mark.until > mark.at)) return;
     const was = this.outOf(key, mark.at);
     if (was && was.until >= mark.until) return;
-    this.outs.set(key, { ...mark, was: mark.was ?? this.entries.get(key)?.usage?.[mark.field]?.percent });
+    this.outs.set(key, mark);
+    this.armRecheck(key);
     this.log(`usage: ${label ?? 'a vault token'} is out (w1745): ${mark.why}; its ${mark.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${new Date(mark.until).toISOString()}`);
     this.save();
     this.changed();
   }
 
+  /** A marked token's label for a log line or an answer ("vault-ben-1 …nQAA"): its entry's, else the vault's. Never a token. */
+  private outLabel(key: string): string {
+    return this.entries.get(key)?.label ?? this.tokens().find((x) => tokenKey(x.token) === key)?.label ?? 'a vault token';
+  }
+
+  /** Every mark that holds now (w1745), with its token's label: what clear_token_mark lists. */
+  outsList(now: number = Date.now()): OutLine[] {
+    return this.outsNow(now).map(([key, o]) => ({ ...o, key, label: this.outLabel(key) }));
+  }
+
   /**
-   * A fresh reading of a token that is marked out (w8737): when it shows the refused window was reset (outCleared), the mark
-   * goes, from memory and from usage.json, so the pool, the held agents and the start checks count the token by its reading.
+   * A person clears marks (w8737; lothsahn, 2026-12-06: "manually clicking refresh usage in the portal removes all marks
+   * too", "you should have a tool to clear a mark"): `which` is "all", or one token by its label, its vault name or its
+   * last four characters. Each goes from memory and from usage.json, with one journal line; its re-check is dropped. The
+   * token counts by its readings again, and a token Claude still refuses is marked again at its next refusal (markOut).
+   * Used after a plan limit reset: on 2026-12-06 vault-lothsahn-1 was refused at 21:57Z, its plan was reset at 22:08Z and
+   * the mark held the pool "used up" for a week more. Returns what it cleared.
    */
-  private clearOutIfReset(key: string, u: PlanUsage, label: string) {
-    const o = this.outOf(key);
-    if (!o || !outCleared(o, u)) return;
-    this.outs.delete(key);
-    const name = o.field === 'weekly' ? 'weekly' : '5-hour';
-    this.log(`usage: ${label} is no longer out (w8737): a reading taken after it was refused shows its ${name} window at ${Math.round(u[o.field]?.percent ?? 0)}%${o.was === undefined ? '' : ` (${Math.round(o.was)}% when refused)`}, so the window was reset; the mark until ${new Date(o.until).toISOString()} is removed`);
+  clearOuts(which: string, by: string): OutLine[] {
+    const want = which.trim().toLowerCase().replace(/^…/, '');
+    const cleared: OutLine[] = [];
+    for (const line of this.outsList()) {
+      const l = line.label.toLowerCase();
+      const [name, last4 = ''] = l.split(' …');
+      if (want !== 'all' && want !== l && want !== name && want !== last4) continue;
+      this.outs.delete(line.key);
+      clearTimeout(this.recheckTimers.get(line.key));
+      this.recheckTimers.delete(line.key);
+      this.log(`usage: ${line.label} is no longer out (w8737): ${by} cleared its mark (its ${line.field === 'weekly' ? 'weekly' : '5-hour'} window counted as used up until ${new Date(line.until).toISOString()}: ${line.why}); a refusal marks it again`);
+      cleared.push(line);
+    }
+    if (cleared.length) {
+      this.save();
+      this.changed();
+    }
+    return cleared;
+  }
+
+  /** One timer per mark, for its one re-check just after its reset (w8737); a new mark for the token replaces it. */
+  private armRecheck(key: string) {
+    clearTimeout(this.recheckTimers.get(key));
+    const o = this.outs.get(key);
+    if (!o) return;
+    const timer = setTimeout(() => void this.recheckOuts(), Math.min(2 ** 31 - 1, Math.max(0, o.until - Date.now()) + RECHECK_AFTER_MS));
+    timer.unref();
+    this.recheckTimers.set(key, timer);
+  }
+
+  /**
+   * The re-check at a mark's reset (w8737; lothsahn, 2026-12-06: "It can recheck marks after a plan reset", "I just didn't
+   * want it rechecking every 15 minutes"): each mark whose reset has passed is taken off and its token asked one real
+   * request (probeToken), once per mark and never before its reset, never on the usage poll. Served: the token is in the
+   * pool by its readings, as it was at a mark's end before. Refused: it is marked again until the reset the refusal names,
+   * else the next weekly reset, and re-checked once then. A probe that could not be made leaves it as a mark's end did.
+   */
+  async recheckOuts(now: number = Date.now()): Promise<void> {
+    const due = [...this.outs].filter(([, o]) => o.until <= now);
+    if (!due.length) return;
+    for (const [key] of due) {
+      this.outs.delete(key);
+      this.recheckTimers.delete(key);
+    }
+    await Promise.all(
+      due.map(async ([key, o]) => {
+        const label = this.outLabel(key);
+        const token = this.tokens().find((x) => tokenKey(x.token) === key)?.token;
+        if (!token) return;
+        try {
+          const p = await this.probe(token);
+          if (p.ok) return this.log(`usage: ${label} is past its reset (w8737): the one re-check was served, so its mark has ended`);
+          const field = p.field ?? o.field;
+          let until = p.resetAt && p.resetAt > now ? p.resetAt : Date.parse(this.entries.get(key)?.usage?.weekly?.resetsAt ?? '');
+          if (!Number.isFinite(until)) until = now + WEEK_MS;
+          while (until <= now) until += WEEK_MS;
+          this.markOut(key, { field, until, at: now, why: `Claude still refused it at the re-check after its reset (w8737${p.resetAt && p.resetAt > now ? '' : '; the refusal named no reset, so until the next weekly one'})` }, label);
+        } catch (e) {
+          this.log(`usage: ${label} is past its reset (w8737): the one re-check could not be made (${scrub(e instanceof Error ? e.message : String(e)).slice(0, 150)}); its mark has ended, and a refusal marks it again`);
+        }
+      }),
+    );
     this.save();
     this.changed();
   }
@@ -1120,7 +1226,6 @@ export class UsageTracker {
     if (!u.available) u.spendWeekUsd = weekSpend(this.ledger, localDay());
     this.entries.set(key, { kind: 'token', label, usage: u, direct: true });
     this.log(`usage: ${label} (${key}, asked with that token itself, via ${via}): ${u.available ? 'ok' : 'failed'}, ${brief(u)}`);
-    this.clearOutIfReset(key, u, label);
   }
 
   private save() {

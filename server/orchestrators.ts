@@ -513,6 +513,8 @@ export interface OrchestratorsDeps {
   usageRef?: (ref: string) => { ref: string; until?: string } | undefined;
   /** w8685: the vault pool a usage gate's ref names, with its person and whether it can serve a worker now (usageGate.ts poolForRef). */
   usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
+  /** w8737: the token-out marks (w1745) that hold now, and a clear of one or all (UsageTracker.outsList, clearOuts). */
+  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string }[] };
   /** w8685: whose Claude pool a person's work runs on now (their pool setting, w1717; Agents.poolOf). */
   poolOf?: (person: string) => string;
   /** w8685: keep a worker's parked messages parked after its usage gate is released quietly (SessionManager.keepParked). */
@@ -4171,6 +4173,26 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * w3740: clear a crash hold (server/crashHolds.ts) with the person's yes. Without `request`: the holds that hold now. Only
    * a person's own orchestrator, in a turn of theirs, with their words verbatim from their message, as grant_bench_turn.
    */
+  /**
+   * clear_token_mark (w8737; lothsahn, 2026-12-06: "you should have a tool to clear a mark you can use also"): an owner's own
+   * orchestrator lists the token-out marks (w1745) or clears one, or all, after a plan limit reset. The mark itself stays as it
+   * was: a refusal sets it and no poll ends it. A token Claude still refuses is marked again at its next refusal.
+   */
+  clearTokenMark(chat: SessionHandle, input: { account?: string }): string {
+    const owner = this.ownerOf(chat.info);
+    if (!owner || !this.isOwnerRole(owner.userId)) throw new Error("only an owner's own orchestrator clears a token-out mark (w8737)");
+    const marks = this.d.tokenMarks;
+    if (!marks) throw new Error('no usage tracker is wired here');
+    const line = (m: { label: string; field: 'session' | 'weekly'; until: number; why: string }) => `- ${m.label}: its ${m.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${new Date(m.until).toISOString()} (${m.why})`;
+    const now = marks.list();
+    const listed = now.length ? `Token-out marks now (w1745):\n${now.map(line).join('\n')}` : 'No token is marked out now.';
+    const which = input.account?.trim();
+    if (!which) return now.length ? `${listed}\nClear one with account (its label, vault name or last four characters), or every one with "all".` : listed;
+    const cleared = marks.clear(which, `${owner.displayName}'s orchestrator (clear_token_mark)`);
+    if (!cleared.length) throw new Error(`no token-out mark matches "${which}". ${listed}`);
+    return `Cleared ${cleared.length} token-out mark${cleared.length > 1 ? 's' : ''} (w8737):\n${cleared.map(line).join('\n')}\nEach token counts by its usage readings again, and a usage poll has started: its pool, held work and waiting agents see it within a minute (system_status). A token Claude still refuses is marked again at its next refusal.`;
+  }
+
   clearCrashHold(chat: SessionHandle, input: { request?: string; machine?: string; words?: string }): string {
     const owner = this.ownerOf(chat.info);
     if (!owner) throw new Error("only a person's own orchestrator clears a crash hold, with that person's yes");

@@ -862,6 +862,8 @@ export class Agents {
   usageRef?: (ref: string) => { ref: string; until?: string } | undefined;
   /** w8685: the vault pool a usage gate's ref names, its person and whether it serves now (usageGate.ts poolForRef); wired by index.ts. */
   usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
+  /** w8737: the token-out marks (w1745) that hold now, and a person's clear of one ("all", a label, a vault name, the last four); wired by index.ts. */
+  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string }[] };
   /** One load line per machine (wired by index.ts). */
   machineStatusLines?: () => string[];
   /** The host guard (server/hostHealth.ts); wired by index.ts. */
@@ -1313,6 +1315,7 @@ export class Agents {
       },
       usageRef: (ref) => this.usageRef?.(ref),
       usagePool: (ref) => this.usagePool?.(ref),
+      tokenMarks: { list: () => this.tokenMarks?.list() ?? [], clear: (which, by) => this.tokenMarks?.clear(which, by) ?? [] },
       poolOf: (person) => this.poolOf(person),
       keepParked: (id) => this.sessions.keepParked(id),
     });
@@ -11111,6 +11114,14 @@ ${w.repo ?? ''}
           this.blockerWatch?.kick();
           return said;
         }),
+      ),
+      tool(
+        'clear_token_mark',
+        'Clear a token-out mark (w1745, w8737; an owner\'s orchestrator only). When Claude refuses a vault token, FF Factory marks its window used up until its reset, whatever the meters read (they do not show every limit), so its pool skips it: system_status\'s "Token out (w1745)" lines. After a plan limit reset on that Claude account the token works again but the mark stays; this removes it, as the portal\'s Refresh usage button does for all of them, and starts a usage poll. `account`: the token by its label ("vault-lothsahn-1 …EAAA"), its vault name or its last four characters, or "all"; without it, the marks are listed. A token Claude still refuses is marked again at its next refusal. Clear one only when its person says the account was reset, or to check whether it works again.',
+        {
+          account: z.string().optional().describe('The marked token: its label ("vault-lothsahn-1 …EAAA"), vault name ("vault-lothsahn-1") or last four characters, or "all". Left out: list the marks.'),
+        },
+        wrap(async (a) => o.clearTokenMark(chat(), a)),
       ),
       tool(
         'clear_crash_hold',
