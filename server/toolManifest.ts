@@ -108,6 +108,8 @@ export const TOOL_MANIFEST = {
   relocate_machines: { group: 'machines', kinds: [D, R] },
   // w5929: a worker on a disk clean-up request runs it on its own machine only (Agents.workerCleanup).
   machine_cleanup: { group: 'machines', kinds: [D, R, W] },
+  // w8518: a worker on a Windows install has its own daemon run prompt-rules --remove-gone (Agents.workerRemoveGone).
+  firewall_remove_gone: { group: 'machines', kinds: [W] },
   cleanup_log: { group: 'machines', kinds: [D, R] },
   // w8091: read only, the daemon's kept disk breakdown.
   disk_usage: { group: 'machines', kinds: [D, P, R, O], always: [O] },

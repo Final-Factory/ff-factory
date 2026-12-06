@@ -88,6 +88,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/longRuns.ts|b': "the keeper script's run: Git Bash for agents on the sandbox's nightly_run.sh (w6367)",
   'machine/ffuSlots.ts|tk': "Windows' taskkill.exe by full path on a brokered ffu-slot run's tree at its time limit (killProcessTree, w5616)",
   'machine/longRuns.ts|tk': "the keeper's time limit and runs/stop: Windows' taskkill.exe on its run's tree (w6367)",
+  'machine/removeGone.ts|taskkill': "Windows' taskkill.exe by full path on firewall_remove_gone's unelevated tree at its time limit (w8518)",
   'machine/longRuns.ts|helper': 'the Windows job-object helper ffjob.exe, around a long run (w6367)',
   'machine/unity.ts|bin': 'the Unity editor',
   'machine/unity.ts|SANDBOX_EXEC': 'sandbox-exec running the Unity editor under the workers\' Seatbelt profile (w5630)',

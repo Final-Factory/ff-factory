@@ -260,6 +260,8 @@ export const CATALOG = {
   machine_cleanup: {
     dry_run: z.boolean().optional().describe('List what the pass would remove and what it would keep, removing nothing.'),
   },
+  /** w8518: a worker asks its own Windows machine's daemon to run prompt-rules --remove-gone (Agents.workerRemoveGone). */
+  firewall_remove_gone: {},
   /** w2969 (docs/orchestrators.md, "Follow-up requests"): briefs a worker wrote for new requests, which only an orchestrator can file. */
   hand_up_requests: {
     items: z

@@ -1212,7 +1212,9 @@ makes the helpers" above):
   lists them alone, read only, as the account running it, each with its rule id (`prompt-rules --root <root>
   --remove-gone`, w8483, deletes through the administrator step only the listed rules whose program is gone, never one
   naming port 22 or sshd, by `firewall.ps1 -RemoveGone`, which skips the groups' rebuild; run by hand per machine, and
-  the list said before and after); the install's firewall step still
+  the list said before and after; w8518: an account that cannot read root.json, BEAST's agent account, gets `cannot read
+  root.json (access denied)` and has the daemon run it instead with the worker tool `firewall_remove_gone`, whose whole
+  output comes back as a `[remove-gone]` message; machine/removeGone.ts); the install's firewall step still
   removes, as before, such rules on its own slot and editor programs and under its tmp folder). Only a positive read
   is ok: a program the read has no `ok` line for is `unread`, and the node and ffu-server are `tailnet` only when their
   rule's addresses were read and are all the tailnet (w5581). The hello waits at most 15 s for the read (as long as it
