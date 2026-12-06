@@ -3728,16 +3728,15 @@ LothDesktop and Beast, not just when BEAST is full").
     - A message for a worker whose requests all went to other workers is forwarded to the worker each request is with now
       (`Agents.forwardToHeirs`: "[forwarded, w5942] This message was queued for worker …", keeping its sender), not dropped.
       A gate resume (`resumeOf`) or a check-in (`[wake_me] …`) stays dropped: the new worker sets its own wait.
-    - **A session left behind is never the request's worker** (w8545, lothsahn, 2026-12-06). A session that came onto a
-      request after the request moved off another worker in its own sandbox (a stand-down or rescue session:
-      `shared/blockers.ts` `leftBehind`) never counts as the worker that "works on it" over one holding it elsewhere
-      (`Agents.otherWorkerOn`, `heirOf`), so the w2079 move never takes the request off its active worker for it and
-      forwarded messages go to the active worker. And `message_agent` with a `work_id` for a worker the request was moved
-      off, while another worker holds it (`Agents.currentWorkerOf`), is refused with where the message goes instead and a
-      `… was not delivered (w8545)` line in the request's log: it never starts a new session that takes the request back.
-      At 00:00Z on 2026-12-06 a "Stand down" for w8487's moved worker c25439db started 454c2019 in beast/agent8, the w2079
-      move then took w8487 off its current worker 1d9bd364 on m3 ("its worker 454c2019 works on it"), and 454c2019 ended
-      "handed to 1d9bd364": nobody held it for 3 h.
+    - **A message for a worker a request moved off never takes the request back** (w8545, lothsahn, 2026-12-06).
+      `message_agent` with a `work_id` for a worker the request was moved off (`offSince`), while another worker is on
+      the open request (`Agents.currentWorkerOf`: newest first, one at work with work left first), is refused: no new
+      session starts, the answer names the worker holding it and how to reach the old worker (without `work_id`) or give
+      the request back to it (`decide_work` link first), and a `… was not delivered (w8545)` line goes in the request's
+      log. With nobody else on it the message starts it again as before. That holds after a `session: "new"` restart in
+      the same sandbox too: the restarted worker holds it. At 00:00Z on 2026-12-06 a "Stand down" for w8487's moved
+      worker c25439db started 454c2019 in beast/agent8, the w2079 move then took w8487 off its current worker 1d9bd364
+      on m3 ("its worker 454c2019 works on it"), and 454c2019 ended "handed to 1d9bd364": nobody held it for 3 h.
     - Warn only (lothsahn's lockout rule): a worker whose work moved off it (`movedAway`) and that its daemon's hello still
       reports live, or that a resume after a drop would wake, is journalled and reported "[machines] … (w5942, warn only)"
       (`Machines.warnMovedAway`). On 2026-11-25 beast came back at 06:20:26Z still running d732483b and 847ebd50 while w5869

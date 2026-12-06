@@ -3,7 +3,7 @@
 // request finishing or reporting, a deploy, a machine, a usage limit, a lock, a time, or CI. Pure: the blocker watch
 // (server/blockerWatch.ts) reads the verdicts and unblocks, stalls or asks; list_work, read_work and the Dispatcher page
 // name the blocker (docs/orchestrators.md, "Waiting, Queued, Blocked").
-import type { SessionInfo, WorkBlocker, WorkBlockerKind, WorkItem, WorkPair } from './types.ts';
+import type { WorkBlocker, WorkBlockerKind, WorkItem, WorkPair } from './types.ts';
 import { capacityBlockProblem } from './capacity.ts';
 
 const HOUR = 3_600_000;
@@ -308,24 +308,6 @@ export function offSince(w: Pick<WorkItem, 'sessionIds' | 'links' | 'movedOff'>,
   const off = w.movedOff?.[sid];
   if (!off) return false;
   return !w.sessionIds.includes(sid) || !(parsedAt(w.links?.[sid]?.at ?? '') >= parsedAt(off));
-}
-
-/**
- * w8545: session `x` is one left behind where request `w` was (a stand-down or rescue session): it came onto `w` (its link)
- * after `w` was moved off another worker that sat in `x`'s own sandbox. Such a session never counts as `w`'s worker over one
- * that holds it elsewhere (Agents.otherWorkerOn, heirOf, currentWorkerOf), so it never takes `w` off its active worker. At
- * 00:00Z on 2026-12-06 w8487's stand-down session 454c2019 in beast/agent8, twenty minutes after w8487 moved off c25439db
- * there to 1d9bd364 on m3, took w8487 off 1d9bd364 and then ended "handed to 1d9bd364": nobody held it for 3 h.
- */
-export function leftBehind(w: Pick<WorkItem, 'links' | 'movedOff'>, x: Pick<SessionInfo, 'id' | 'machineId' | 'machineSandbox'>, sessions: ReadonlyMap<string, Pick<SessionInfo, 'machineId' | 'machineSandbox'>>): boolean {
-  if (!x.machineId || !x.machineSandbox || !w.movedOff) return false;
-  const came = parsedAt(w.links?.[x.id]?.at ?? '');
-  if (!Number.isFinite(came)) return false;
-  return Object.entries(w.movedOff).some(([sid, at]) => {
-    if (sid === x.id) return false;
-    const y = sessions.get(sid);
-    return !!y && y.machineId === x.machineId && y.machineSandbox === x.machineSandbox && came > parsedAt(at);
-  });
 }
 
 /**

@@ -2326,13 +2326,15 @@ stalled. Ben's requests are included. In this order, the first that fits applies
    its workers' last activity) is stalled with the reason: no worker ever started, its last worker's own status line
    ("its worker said: "w12: still open: the portal deploy"", w631), or its last worker ended and its report is not clear.
 
-**Handed to a worker that is not on it** (w8545, lothsahn, 2026-12-06). Every full pass, before the rules above, a request
-whose last worker report says it was "handed to worker X" (its still-open line when it has one, else the whole report)
-while X is not on it and no other worker is, is flagged once per report (`LedgerSweep.handedAwayStep`, `handedAway`;
-`data/ledger.json` `handedNoted`): a `ledger cleanup: its last report (worker …) says it was handed to worker X, but X is
-not on it … (w8545)` line in its log, a note for its people, and a `[ledger cleanup]` notice for the dispatcher to place it
-again. w8487's stand-down session 454c2019 ended at 00:02Z on 2026-12-06 with "still open: handed to worker 1d9bd364 on
-m3" after the w2079 move had taken w8487 off 1d9bd364, and it sat Stalled for 3 h with nobody on it.
+**Handed to a worker that is not on it** (w8545, lothsahn, 2026-12-06). Every pass (the 5-minute one too), before the
+rules above, a request whose last worker report says it was handed to worker X ("handed to worker X", "handed over to
+the new worker on m3 (X)"; its own still-open line when it has one, else the whole report when that names no other
+request; never a negated "not handed to") while X is not on it and no other worker with work left is, is flagged once
+per report (`LedgerSweep.handedAwayStep`, `handedAway`; `data/ledger.json` `handedNoted`): a `ledger cleanup: its last
+report (worker …) says it was handed to worker X, but X is not on it … (w8545)` line in its log, a note for its people,
+and a `[ledger cleanup]` notice for the dispatcher to place it again. w8487's stand-down session 454c2019 ended at
+00:02Z on 2026-12-06 with "still open: handed to worker 1d9bd364 on m3" after the w2079 move had taken w8487 off
+1d9bd364, and it sat Stalled for 3 h with nobody on it.
 
 **Never while blocked, waiting on a person, or just moved** (w2493, lothsahn, 2026-10-29: "the cleanup never closes a
 request that is blocked (on a time, another request, a machine or a person) ... including after the dispatcher moves it to
