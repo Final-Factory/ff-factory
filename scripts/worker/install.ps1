@@ -122,6 +122,18 @@
   release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each
   slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
   the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER FfuTakeSweep
+  With -Update (w8623): set daemon.json's ffuTakeSweepMode (w8544, ffu-slot take's stale-unit sweep), as ops_worker machine_update ffu_take_sweep does, every OS. warn (the
+  daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
+  out: the install keeps what it has.
+.PARAMETER FfuFirstSweep
+  With -Update (w8623): set daemon.json's ffuFirstSweepMode (w8522, the cleanup first step's sweep of the ffu slots), as ops_worker machine_update ffu_first_sweep does, every OS. warn (the
+  daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
+  out: the install keeps what it has.
+.PARAMETER DeadSlotCache
+  With -Update (w8623): set daemon.json's deadSlotCacheMode (w8594, a dead slot cache), as ops_worker machine_update dead_slot_cache does, every OS. warn (the
+  daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
+  out: the install keeps what it has.
 .PARAMETER HelperHeal
   With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
   an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
@@ -256,6 +268,9 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on')][string]$FfuSlotLease,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
+    [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
@@ -555,6 +570,9 @@ if ($Update) {
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
+    if ($FfuTakeSweep) { $argv += @('--ffu-take-sweep', $FfuTakeSweep) }
+    if ($FfuFirstSweep) { $argv += @('--ffu-first-sweep', $FfuFirstSweep) }
+    if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }

@@ -73,6 +73,9 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   unityMcpScopedHome: 'true',
   pinnedClaude: '"on"',
   ffuSlotLease: '"off"',
+  ffuTakeSweepMode: '"warn"',
+  ffuFirstSweepMode: '"warn"',
+  deadSlotCacheMode: '"warn"',
   machineStandard: '"heal"',
 };
 
