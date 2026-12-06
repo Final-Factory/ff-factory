@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { judgeWithGit, planFolders, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
 import type { ProcLite } from './installLeftovers.ts';
+import { removeFolders } from '../machine/leftovers.ts';
 
 /**
  * w8691 (lothsahn, 2026-12-06: "Prune only stale build parts; delete the whole workspace only when critical."): ff-leftovers
@@ -42,8 +43,8 @@ test('w8691: above the critical line an idle runner\'s job folder is KEEP and th
   const r = await judgeWithGit(job, facts, NOW, c);
   assert.equal(r.kind, 'ffu-runner-work');
   assert.equal(r.verdict, 'keep', r.why);
-  assert.match(r.why, /not critically low \(40\.0 GB free, not below the critical line \(10 GB\)\)/);
-  assert.match(r.why, /stale units of its cargo targets go \(the daemon's rule ffu-runner-target, unused for 1 h/);
+  assert.match(r.why, /not shown critically low \(40\.0 GB free, not below the critical line \(10 GB\)\)/);
+  assert.match(r.why, /rule ffu-runner-target prunes the stale units of its cargo targets \(those no workspace build of the last 1 h uses/);
   assert.match(r.why, /mcp__machine__machine_cleanup/);
   assert.equal((await judgeWithGit(path.join(job, 'ffu', 'target'), facts, NOW, c)).verdict, 'keep', 'a path inside it stays as the folder does');
   assert.equal((await judgeWithGit(path.join(root, 'ffu-runners', 'r1', '_work', '_temp'), facts, NOW, c)).verdict, 'keep');
@@ -84,4 +85,15 @@ test('w8691: with no reader given, free space is read from the folder\'s own vol
   assert.equal((await judgeWithGit(huge.job, huge.facts, NOW, ctx(huge.root, 'real'))).verdict, 'delete', 'no disk has 1e9 GB free');
   const zero = world(t, 0);
   assert.equal((await judgeWithGit(zero.job, zero.facts, NOW, ctx(zero.root, 'real'))).verdict, 'keep', 'free space is never below 0');
+});
+
+test('w8691: ff-leftovers remove refuses the job folder above the critical line and takes it below', async (t) => {
+  const { root, facts, job } = world(t, 10);
+  const out: string[] = [];
+  const run = (free: number) => removeFolders([job], facts, NOW, (s) => void out.push(s), async () => ctx(root, free), new Map(), { log: path.join(root, 'removed.jsonl'), cwd: root });
+  assert.equal(await run(40 * GB), 1);
+  assert.ok(fs.existsSync(path.join(job, 'ffu', 'target', 'debug', 'big.rlib')), 'the warm workspace stays');
+  assert.match(out.join(''), /KEEP .*\n.*not shown critically low/);
+  assert.equal(await run(9 * GB), 0, out.join(''));
+  assert.ok(!fs.existsSync(job), 'below the line it goes');
 });

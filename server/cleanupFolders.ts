@@ -526,7 +526,7 @@ export async function judgeRunnerWorkPath(p: string, f: CleanupFacts, now: numbe
   const gb = (b: number) => (b / 2 ** 30).toFixed(1);
   if (line === undefined || free === undefined || free >= line * 2 ** 30) {
     const disk = line === undefined ? "the pool's critical line (disk_critical_gb) is not known here" : free === undefined ? `free space could not be read against the critical line (${line} GB)` : `${gb(free)} GB free, not below the critical line (${line} GB)`;
-    return row('keep', `${inside}${what}, ${idle}, but the disk is not critically low (${disk}): the whole job folder goes only below that line, so the next job keeps its checkout and warm build (w8691). Above it only the stale units of its cargo targets go (the daemon's rule ffu-runner-target, unused for ${INSTALL_LEFTOVER_DEFAULTS.runnerLowKeepHours} h, in a low or machine_cleanup pass): ${runnerWorkRoute()}`);
+    return row('keep', `${inside}${what}, ${idle}, but the disk is not shown critically low (${disk}): ff-leftovers lists the whole job folder only below that line, so the next job keeps its checkout and warm build (w8691). Above it the daemon's rule ffu-runner-target prunes the stale units of its cargo targets (those no workspace build of the last ${INSTALL_LEFTOVER_DEFAULTS.runnerLowKeepHours} h uses, in a low or machine_cleanup pass): ${runnerWorkRoute()}`);
   }
   return row('delete', `${inside}${what}, ${idle}, and the disk is critically low (${gb(free)} GB free, below the critical line of ${line} GB); the next job checks out and builds again (rule ffu-runner-work, w3502, w8691)${(ctx.platform ?? process.platform) === 'win32' ? `. A fenced worker cannot delete it on Windows (the runners' Medium integrity label): ${runnerWorkRoute()}` : ''}`);
 }
