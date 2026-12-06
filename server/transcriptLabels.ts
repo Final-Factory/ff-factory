@@ -17,7 +17,7 @@
  * (every worker is the same user at the same level); the seal (server/transcriptSeal.ts) fails such an edit at its next
  * resume. A host that dies before its claude leaves that conversation Low until its next process ends.
  */
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, execFileSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
@@ -25,6 +25,7 @@ import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sd
 import { findTranscript, projectSlug, SLOT_HOMES_CHILD } from './claudeHome.ts';
 import { sessionIdOf } from './workerFence.ts';
 import { currentAccount, type Exec } from '../machine/lowIntegrity.ts';
+import { csHelper } from '../machine/csHelper.ts';
 import { isLink, isTrickName, hasTrickName, TRICK_WHY } from './fsLink.ts';
 import { execFileOffThread } from './spawnThread.ts';
 
@@ -36,6 +37,7 @@ const DIR_MEDIUM = '(OI)(CI)medium';
 export type IcaclsSync = (args: string[]) => { code: number; out: string };
 
 const realIcacls: IcaclsSync = (args) => {
+  labelLaunches.icacls++;
   try {
     return { code: 0, out: execFileSync('icacls', args, { encoding: 'utf8', windowsHide: true, timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'] }) };
   } catch (e) {
@@ -135,7 +137,66 @@ function* labelledLow(p: string): Steps<boolean> {
 export interface LabelTreeOptions {
   fresh?: boolean;
   oneCall?: boolean;
+  /**
+   * w8730: with `oneCall`, the labels of a walk set by this in a few processes instead of one icacls each (labelTreeSync
+   * only): a `fresh` walk to Low in one, a walk to Medium in one per level of the tree.
+   */
+  batch?: LabelBatch;
 }
+
+/** One label to set: what `icacls <target> /setintegritylevel <label>` would be given. */
+export interface LabelCall {
+  target: string;
+  label: string;
+}
+
+/**
+ * w8730: sets `calls` in their order and stops at the first that fails; true when every one was set. Never throws. False
+ * leaves the caller to do the walk with icacls, so a runner that cannot work (no helper, a label it may not set) costs
+ * time, never a label.
+ */
+export type LabelBatch = (calls: LabelCall[]) => boolean;
+
+/** w8730: how many processes this process started to set or read labels, for the log and the timing of a seed. */
+export const labelLaunches = { icacls: 0, helper: 0 };
+
+/** The label helper's source (machine/winLabel.cs), beside the job helper's. */
+const LABEL_SOURCE = path.join(import.meta.dirname, '..', 'machine', 'winLabel.cs');
+
+/**
+ * w8730: the label helper's exe, built once per source into `<dir>/bin` (csHelper), or undefined after a line to `log`. `dir`
+ * must be a folder no worker can write (the caller's tools-medium): what is there is run by this Medium process.
+ */
+export function labelHelper(dir: string, log: (s: string) => void = () => undefined): string | undefined {
+  return csHelper(dir, LABEL_SOURCE, 'fflabel', 'slot plugins: the label helper', log);
+}
+
+/** How long one run of the helper may take: it starts one process and sets a slot's 1,500 labels in well under a second. */
+const HELPER_MS = 5 * 60_000;
+
+/**
+ * w8730: a LabelBatch that hands `calls` to the label helper `exe` in one process (machine/winLabel.cs: the same labels as
+ * icacls writes, and it stops at its first failure). `log` gets what failed.
+ */
+export const helperBatch =
+  (exe: string, log: (s: string) => void = () => undefined): LabelBatch =>
+  (calls) => {
+    if (!calls.length) return true;
+    // A tab or a line end in a name would be read as another field or command: left to icacls.
+    if (calls.some((c) => /[\t\r\n]/.test(c.target) || /[\t\r\n]/.test(c.label))) return false;
+    try {
+      labelLaunches.helper++;
+      const r = spawnSync(exe, [], { input: calls.map((c) => `S\t${c.label}\t${c.target}\n`).join(''), encoding: 'utf8', windowsHide: true, timeout: HELPER_MS, maxBuffer: 64 * 1024 * 1024 });
+      const lines = (r.stdout ?? '').split(/\r?\n/).filter(Boolean);
+      if (r.status === 0 && lines.length === calls.length && lines.every((l) => l.startsWith('0\t'))) return true;
+      const bad = lines.find((l) => !l.startsWith('0\t'));
+      log(`slot plugins: the label helper set ${lines.filter((l) => l.startsWith('0\t')).length} of ${calls.length} labels (${bad ?? r.error?.message ?? `exit ${r.status}`}); icacls does the rest`);
+      return false;
+    } catch (e) {
+      log(`slot plugins: the label helper did not run (${(e as Error).message}); icacls does the labels`);
+      return false;
+    }
+  };
 
 /**
  * Labels the folder `root` and everything in it `level`: files plain, folders `(OI)(CI)`. Never with icacls /T, which follows
@@ -206,8 +267,100 @@ function* labelTreeSteps(root: string, level: 'low' | 'medium', account: string 
   return links;
 }
 
-/** labelTreeSteps with a synchronous icacls (the spawner: one conversation's files). Answers the links skipped. */
+/** The label an icacls call sets, when it is one (`<target> /setintegritylevel <label>`). */
+const labelCallOf = (args: string[]): LabelCall | undefined => (args.length === 3 && args[1] === '/setintegritylevel' ? { target: args[0], label: args[2] } : undefined);
+
+/**
+ * w8730: a `fresh` walk to Low with all its labels set by `batch` in one process. The walk itself is labelTreeSteps, run
+ * first with every label answered as set: a fresh walk reads no label, so it reads the tree and names its calls while all of
+ * it is still Medium (nobody can change it under the walk), in the order that makes a folder Low only after all in it.
+ * `batch` then sets them in that order and stops at the first it cannot set, so whatever it leaves is still a tree whose
+ * Low folders hold nothing Medium. That is what the walk that is not fresh needs, and it does the rest with icacls: it
+ * leaves a folder that is Low already as it is and never walks one (a Low process may have written in it by now).
+ */
+function labelLowBatched(root: string, account: string | undefined, found: string[] | undefined, odd: string[] | undefined, opts: LabelTreeOptions, batch: LabelBatch, icacls: IcaclsSync): number {
+  const calls: LabelCall[] = [];
+  const links: string[] = [];
+  const tricks: string[] = [];
+  let all = true;
+  const n = runSteps(labelTreeSteps(root, 'low', account, links, tricks, opts), (args) => {
+    const c = labelCallOf(args);
+    if (c) calls.push(c);
+    else all = false;
+    return { code: 0, out: '' };
+  });
+  if (all && batch(calls)) {
+    found?.push(...links);
+    odd?.push(...tricks);
+    return n;
+  }
+  return runSteps(labelTreeSteps(root, 'low', account, found, odd, { ...opts, fresh: false }), icacls);
+}
+
+/**
+ * w8730: the walk to Medium of labelTreeSteps with `oneCall`, a level of the tree at a time: the same labels on the same
+ * targets, and the same rule (a folder is Medium before its entries are read, and read again for a link once it is), with
+ * one process per level instead of one per folder: every folder of a level is Medium before any is read, so their entries'
+ * labels go to `batch` together. A level `batch` cannot set is set by icacls, call by call.
+ */
+function labelMediumBatched(root: string, account: string | undefined, found: string[] | undefined, odd: string[] | undefined, batch: LabelBatch, icacls: IcaclsSync): number {
+  if (isLink(root)) throw new Error(`${root} is a junction or link; not labelled (w5703)`);
+  if (hasTrickName(root)) throw new Error(`${JSON.stringify(root)} has a name ending in a dot or a space, or a device name such as NUL; not labelled (w6380, w6452)`);
+  const dirLabel = DIR_MEDIUM;
+  const set = (calls: LabelCall[]) => {
+    if (calls.length && !batch(calls)) for (const c of calls) runSteps(icaclsLabel(c.target, c.label, account), icacls);
+  };
+  let links = 0;
+  set([{ target: root, label: dirLabel }]);
+  // Review w6362: the root's own parent may be Low, so it could have been swapped for a link since the check above.
+  if (isLink(root)) throw new Error(`${root} turned into a junction or link while it was labelled; not walked (w6362)`);
+  let level = [root];
+  while (level.length) {
+    const calls: LabelCall[] = [];
+    const next: string[] = [];
+    for (const dir of level) {
+      // As labelTreeSteps's `inside`: a link by its listing or by lstat, and a trick name, are never handed on nor walked.
+      const entries = fs.readdirSync(dir, { withFileTypes: true }).map((e) => {
+        const p = path.join(dir, e.name);
+        const link = e.isSymbolicLink() || isLink(p);
+        const trick = isTrickName(e.name);
+        return { p, link: link || trick, trick, dir: !link && !trick && e.isDirectory() };
+      });
+      if (!entries.length) continue;
+      const dirs = entries.filter((e) => !e.link && e.dir).map((e) => e.p);
+      const skipped = entries.some((e) => e.link);
+      links += entries.filter((e) => e.link && !e.trick).length;
+      found?.push(...entries.filter((e) => e.link && !e.trick).map((e) => e.p));
+      odd?.push(...entries.filter((e) => e.trick).map((e) => e.p));
+      if (skipped) {
+        for (const e of entries.filter((x) => !x.link && !x.dir)) calls.push({ target: e.p, label: 'medium' });
+        for (const d of dirs) calls.push({ target: d, label: dirLabel });
+      } else calls.push({ target: path.join(dir, '*'), label: dirLabel });
+      next.push(...dirs);
+    }
+    set(calls);
+    level = [];
+    for (const d of next) {
+      // Review w6362: read again before walking it. Its parent is Medium by now, but what was listed is not trusted.
+      if (isLink(d)) {
+        links++;
+        found?.push(d);
+      } else level.push(d);
+    }
+  }
+  return links;
+}
+
+/**
+ * labelTreeSteps with a synchronous icacls (the spawner: one conversation's files). Answers the links skipped. w8730: with
+ * `opts.batch` and `oneCall`, a walk to Medium and a `fresh` walk to Low set their labels through it (a walk to Low that is
+ * not fresh reads a label before each folder, and stays as it was).
+ */
 export function labelTreeSync(root: string, level: 'low' | 'medium', icacls: IcaclsSync = realIcacls, account = currentAccount(), found?: string[], odd?: string[], opts: LabelTreeOptions = {}): number {
+  if (opts.batch && opts.oneCall) {
+    if (level === 'medium') return labelMediumBatched(root, account, found, odd, opts.batch, icacls);
+    if (opts.fresh) return labelLowBatched(root, account, found, odd, opts, opts.batch, icacls);
+  }
   return runSteps(labelTreeSteps(root, level, account, found, odd, opts), icacls);
 }
 

@@ -1670,6 +1670,26 @@ should eventually be on for all workers"): the rollout ends with `on` for every 
   - the daemon sweeps `slot-plugins` after each fill (`sweepSlotStages`, in a child): the `<slot>-XXXXXX` leftovers, stages
     of slots no longer listed and gone locks older than an hour, each labelled Medium top-down before removal; the backups
     `<slot>.replaced` stay. Only inside `<root>/tools-medium/slot-plugins`, refused when that is a link.
+- **Labels set in a few processes (w8730).** A tools update that changed a plugin version re-seeded every slot, and each
+  seed still started about 390 icacls processes (the fresh build to Low, the replaced plugins to Medium). On LothDesktop
+  (2026-12-06, CPU near 100%, Defender scanning each start) a start took 2.5-3 s: one slot 6 min 45 s, the tools job of
+  54 slots 48 minutes, refusing every machine update meanwhile. Now the labels are set by `machine/winLabel.cs` (built by
+  `machine/csHelper.ts` to `tools-medium/bin/fflabel-<hash>.exe`; `labelHelper`, `helperBatch` in
+  `server/transcriptLabels.ts`), which reads its calls on stdin and sets each with `SetSecurityInfo` (the label alone):
+  - the fresh walk to Low names its calls first (it reads no label, and the stage is Medium while it does) and hands them
+    all to one helper process, in the walk's bottom-up order;
+  - the walk to Medium goes a level of the tree at a time: every folder of a level is labelled before any is read, then its
+    entries' labels go to one process; each sub-folder is read again for a link before the next level;
+  - the same calls as before, on the same targets: `<dir>\*` with `(OI)(CI)`, entries one by one in a folder holding a link
+    or a trick name, which are never handed on. The helper opens each entry as itself (`FILE_FLAG_OPEN_REPARSE_POINT`) and
+    fails on a reparse point; like icacls, it leaves a file given an `(OI)(CI)` label as it is (measured: icacls changes
+    nothing on such a file; a file takes its label from its folder);
+  - it stops at its first failure; the walk to Low then runs as a walk that is not fresh, with icacls, and a level of the
+    walk to Medium is set by icacls call by call. A helper that does not build or start leaves everything to icacls.
+
+  Measured on LothDesktop (2026-12-06, copy of slot agent2's plugins, 195 folders and 1,513 entries; CPU 96-100% from
+  other work throughout): icacls 388 processes, 17-86 s a slot; the helper 15 processes, 3.4-4.1 s. The labels it leaves
+  are the ones icacls leaves, entry by entry (`machine/winLabel.test.ts`: SDDL and icacls's display, twin trees).
 - **Never through a worker's link (review w7394).** The worker can write its slot home, and the seed, carrySettings and the
   publish run outside every fence. So a slot's `settings.json` is read only when it is a plain file with one name
   (`readOwnJson`: opened with O_NOFOLLOW and non-blocking on macOS and Linux, checked on the open file); a link, a second
