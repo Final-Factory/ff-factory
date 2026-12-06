@@ -200,3 +200,83 @@ test('a token the API rejected (401) is unknown, not a kept reading; the usage e
   assert.equal(calls.length, 1, 'the endpoint was not asked again inside its Retry-After, even by a new process');
   assert.equal(restarted.t.usageOf(key)?.weekly?.percent, 12, 'the rate-limit headers answered');
 });
+
+test('w8737: a poll never clears a token-out mark; Refresh usage clears all; a later refusal marks again; one probe per mark, at its reset', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-out-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const key = tokenKey(TOKEN);
+  const DAY = 86_400_000;
+  let weekly = 99;
+  const probes: number[] = [];
+  let answer: { ok: true } | { ok: false; field?: 'session' | 'weekly'; resetAt?: number } = { ok: true };
+  const a = trackerIn(dir, {
+    fetchToken: async () => body(weekly, 20),
+    probeToken: async () => {
+      probes.push(Date.now());
+      return answer;
+    },
+  });
+  const saved = () => JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'));
+  const mark = (until = Date.now() + 6 * DAY) => a.t.markOut(key, { field: 'weekly', until, at: Date.now() - 1, why: 'Claude refused it (test)' }, tokenLabel(TOKEN));
+  await a.t.refresh();
+  mark();
+
+  // A poll taken after the mark, at 13%, leaves it (the meter does not show every limit)
+  weekly = 13;
+  await a.t.refresh();
+  assert.equal(a.t.usageOf(key)?.weekly?.percent, 100, 'a newer reading at 13% does not clear the mark');
+  assert.ok(a.t.outOf(key) && saved().outs?.[key], 'in memory and in usage.json');
+  await a.t.recheckOuts();
+  assert.equal(probes.length, 0, 'no probe before the reset');
+
+  // Refresh usage: every mark goes, from memory and usage.json, with one journal line each
+  assert.deepEqual(a.t.clearOuts('all', 'Refresh usage').map((x) => x.label), [tokenLabel(TOKEN)]);
+  assert.equal(a.t.outOf(key), undefined);
+  assert.equal(a.t.usageOf(key)?.weekly?.percent, 13, 'the token counts by its reading again');
+  assert.equal(saved().outs, undefined, 'usage.json holds no mark');
+  assert.equal(a.logs.filter((l) => /vault-ben-1 …EAAA is no longer out \(w8737\): Refresh usage cleared its mark/.test(l)).length, 1, a.logs.join('\n'));
+  assert.ok(!a.logs.join('\n').includes(TOKEN), 'never a token');
+  assert.equal(trackerIn(dir, {}).t.outOf(key), undefined, 'a restart does not bring it back');
+  assert.deepEqual(a.t.clearOuts('all', 'Refresh usage'), [], 'nothing left to clear');
+
+  // A later limit error marks it again; one token is cleared by its label, its vault name or its last four characters
+  for (const which of [tokenLabel(TOKEN), 'vault-ben-1', 'EAAA', '…eaaa']) {
+    mark();
+    assert.equal(a.t.usageOf(key)?.weekly?.percent, 100, 'a refusal after a clear marks it again');
+    assert.deepEqual(a.t.clearOuts('vault-ben-2', 'x'), [], 'another token\'s name clears nothing');
+    assert.equal(a.t.clearOuts(which, 'x').length, 1, which);
+    assert.equal(a.t.outOf(key), undefined);
+  }
+
+  // The re-check: nothing before the reset, exactly one probe at it; refused, it is marked until the reset the refusal names
+  const U = Date.now() + 6 * DAY;
+  mark(U);
+  await a.t.recheckOuts(U - 1);
+  assert.equal(probes.length, 0, 'no probe before the reset');
+  answer = { ok: false, field: 'weekly', resetAt: U + 2 * DAY };
+  await a.t.recheckOuts(U + 1);
+  assert.equal(probes.length, 1, 'one probe at the reset');
+  assert.deepEqual([a.t.outOf(key, U + 2)?.until, a.t.outOf(key, U + 2)?.field], [U + 2 * DAY, 'weekly'], 'refused: marked until the reset the refusal gave');
+  await a.t.recheckOuts(U + DAY);
+  await a.t.recheckOuts(U + 2 * DAY - 1);
+  assert.equal(probes.length, 1, 'no further probe until that reset: one per mark, never on a poll');
+
+  // Refused again with no reset named: until the next weekly reset (the meter's, rolled forward by whole weeks)
+  answer = { ok: false };
+  const at = U + 2 * DAY + 1;
+  await a.t.recheckOuts(at);
+  assert.equal(probes.length, 2);
+  const again = a.t.outOf(key, at + 1)!;
+  const meterReset = Date.parse(saved().entries[key].usage.weekly.resetsAt);
+  assert.ok(again.until > at && again.until <= at + 7 * DAY && (again.until - meterReset) % (7 * DAY) === 0, 'the next weekly reset');
+
+  // Served at that reset: the mark has ended, and nothing probes it again
+  answer = { ok: true };
+  await a.t.recheckOuts(again.until + 1);
+  assert.equal(probes.length, 3);
+  assert.equal(a.t.outOf(key, again.until + 2), undefined);
+  assert.deepEqual(a.t.outsList(again.until + 2), []);
+  await a.t.recheckOuts(again.until + 30 * DAY);
+  assert.equal(probes.length, 3, 'a mark that ended is not probed again');
+  assert.ok(a.logs.some((l) => /is past its reset \(w8737\): the one re-check was served/.test(l)));
+});

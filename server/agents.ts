@@ -8,7 +8,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { autoWorkerModel, modelChoices, startedAsked, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
+import { autoWorkerModel, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -862,6 +862,8 @@ export class Agents {
   usageRef?: (ref: string) => { ref: string; until?: string } | undefined;
   /** w8685: the vault pool a usage gate's ref names, its person and whether it serves now (usageGate.ts poolForRef); wired by index.ts. */
   usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
+  /** w8737: the token-out marks (w1745) that hold now, and a person's clear of one ("all", a label, a vault name, the last four); wired by index.ts. */
+  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string }[] };
   /** One load line per machine (wired by index.ts). */
   machineStatusLines?: () => string[];
   /** The host guard (server/hostHealth.ts); wired by index.ts. */
@@ -1313,6 +1315,7 @@ export class Agents {
       },
       usageRef: (ref) => this.usageRef?.(ref),
       usagePool: (ref) => this.usagePool?.(ref),
+      tokenMarks: { list: () => this.tokenMarks?.list() ?? [], clear: (which, by) => this.tokenMarks?.clear(which, by) ?? [] },
       poolOf: (person) => this.poolOf(person),
       keepParked: (id) => this.sessions.keepParked(id),
     });
@@ -4216,9 +4219,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   private modelPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[] } | undefined {
     if (i.kind !== 'worker' || !i.machineId || i.modelPinned) return undefined;
-    // Nobody has a default model and nothing was forced on it: no reason to read the ledger (every send asks this).
+    // Nobody has a default model and nothing was forced on it: no reason to read the ledger (every send asks this). A worker
+    // off the default model may have been put there by a default before modelAuto was kept (w8742): its start line says.
     const prefs = this.store.settings.model;
-    if (!i.modelAuto && !Object.keys(prefs ?? {}).some((k) => claudeModelOf(prefs, k))) return undefined;
+    const offDefault = !!i.model && !sameModel(i.model, autoWorkerModel(this.cfg));
+    if (!i.modelAuto && !offDefault && !Object.keys(prefs ?? {}).some((k) => claudeModelOf(prefs, k))) return undefined;
     const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
     // w6876: before start_agent links a new worker, the request it was started for; never one that closed since or that
     // it was moved off (review of w8703, finding 2: a worker with no open request in hand follows nobody).
@@ -4227,9 +4232,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // Two people's requests in one session (a take-over, vault.ts sessionPerson): the person its process last ran for.
     const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
     if (!w) return undefined;
-    if ([...hand, ...(starting ? [starting] : [])].some((x) => startedAsked(x.log, i.id))) return undefined;
+    const logs = [...hand, ...(starting ? [starting] : [])];
+    if (logs.some((x) => startedAsked(x.log, i.id))) return undefined;
     const person = this.modelPersonFor(w.id, undefined);
-    const want = workerModelWant(i, this.claudeModelFor(person));
+    // w8742: a worker its start put on a default model, with no modelAuto recorded (started before w8703, or named by a
+    // dispatcher's stale copy of the default), returns to the model Auto starts workers on.
+    const auto = i.modelAuto ?? (logs.some((x) => startedOnDefault(x.log, i.id)) ? autoWorkerModel(this.cfg) : undefined);
+    const want = workerModelWant({ ...i, ...(auto ? { modelAuto: auto } : {}) }, this.claudeModelFor(person));
     if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
     const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
     return { ...want, why, ...(want.auto ? {} : { person }), ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id) };
@@ -11115,6 +11124,14 @@ ${w.repo ?? ''}
           this.blockerWatch?.kick();
           return said;
         }),
+      ),
+      tool(
+        'clear_token_mark',
+        'Clear a token-out mark (w1745, w8737; an owner\'s orchestrator only). When Claude refuses a vault token, FF Factory marks its window used up until its reset, whatever the meters read (they do not show every limit), so its pool skips it: system_status\'s "Token out (w1745)" lines. After a plan limit reset on that Claude account the token works again but the mark stays; this removes it, as the portal\'s Refresh usage button does for all of them, and starts a usage poll. `account`: the token by its label ("vault-lothsahn-1 …EAAA"), its vault name or its last four characters, or "all"; without it, the marks are listed. A token Claude still refuses is marked again at its next refusal. Clear one only when its person says the account was reset, or to check whether it works again.',
+        {
+          account: z.string().optional().describe('The marked token: its label ("vault-lothsahn-1 …EAAA"), vault name ("vault-lothsahn-1") or last four characters, or "all". Left out: list the marks.'),
+        },
+        wrap(async (a) => o.clearTokenMark(chat(), a)),
       ),
       tool(
         'clear_crash_hold',

@@ -299,7 +299,12 @@ should use Neon", and "The model setting should be per user, as it is today for 
     unattributed work, which stay on Auto; a worker with no open request in hand; standing agents. A worker moved to another
     sandbox carries its pin.
   - **Back to Auto.** A worker forced onto a default model keeps the model Auto gave it (`SessionInfo.modelAuto`), and moves
-    back to it at its next turn once its person is on Auto again.
+    back to it at its next turn once its person is on Auto again. A worker with no `modelAuto` whose start line on its request
+    says a default put it on its model ("on fable (the person's default model)", from before w8703 kept `modelAuto`, or an
+    orchestrator's "on fable (lothsahn's default model)") moves back to config `defaultModel` the same way (w8742,
+    `startedOnDefault`). Only a model a person asked for ("asked: …") is kept, also when it is the same as their default.
+  - **No stale default at a start.** The default model is read when the worker is placed; on Auto, a model an orchestrator
+    names because it is "the person's default model" is not taken, and the worker starts on `defaultModel` (w8742).
   - **A model its account cannot run.** A worker whose new process still reports another model is not restarted for the same
     model again (`modelTried`), so it never restarts at every turn; its own person's next change of the setting asks it again, another
     person's change does not.
@@ -434,7 +439,9 @@ code and covered by `server/tokenSwitch.test.ts`:
   on any session, the dispatcher's included. It marks the token's refused window (the event's type, else the line's words, else
   the fuller meter) **used up** until that window's reset (the event's `resetsAt`, else the meter's, else an hour):
   `UsageTracker.markOut` in `server/usage.ts`, kept in `usage.json` as `outs` so a restart keeps it, and never lowered by a
-  poll before the reset (a poll at 98% would otherwise put it back in the pool, and its agents back onto it). The journal says
+  poll before the reset (a poll at 98% would otherwise put it back in the pool, and its agents back onto it; the meters also do not show every limit: a model's own weekly limit refuses a token whose weekly meter is low).
+  **Ending a mark early is a person's (w8737).** A plan limit reset on the Claude account makes the token work again while the mark stays (2026-12-06: vault-lothsahn-1 refused at 21:57Z, reset at 22:08Z, polls at weekly 13%, pool still "used up" until 12-13). Two ways, both `UsageTracker.clearOuts` (the mark goes from memory and `usage.json`, one journal line each, `usage: … is no longer out (w8737): ...`, then a poll): the portal's **Refresh usage** button (POST `/api/usage/refresh`) clears **every** mark, and an owner's orchestrator has **`clear_token_mark`** (`account`: a token's label, vault name or last four characters, or `all`; without it, the marks are listed). A token Claude still refuses is marked again at its next refusal.
+  **One re-check at the reset (w8737).** When a mark's reset time has passed, the portal asks that token one real request (`probeToken`, a one-token Haiku request; `UsageTracker.recheckOuts`), once per mark, never before the reset and never on the 15-minute usage poll: served, the mark has ended; refused, the token is marked again until the reset that refusal names (else the next weekly reset) and re-checked once then. A usage reading never clears a mark. The journal says
   `usage: vault-ben-1 …nQAA is out (w1745): ...`.
 - **Every agent on it moves at its next turn** (w1375's path: `Agents.accountMove`, `tokenUnusable`): an idle worker's
   process stops before its next message and the message starts a new one, in the same conversation, sandbox and requests, on

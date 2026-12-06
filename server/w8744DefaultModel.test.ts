@@ -112,10 +112,11 @@ test('w8744: a Settings change of a person\'s default model is what the next pla
   // The Settings page's select (POST /api/settings) sets him back to Auto; the dispatcher still has "fable" in its notes.
   agents.setModelPref('lothsahn', 'claude', 'auto', 'Lothsahn');
   work('w2');
-  const stale = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look.', title: 'Another look', work_id: 'w2', model: 'fable', model_reason: "lothsahn's default model" });
-  assert.equal(stale.isError, true, stale.text);
-  assert.match(stale.text, /Lothsahn's default model is Auto now/);
-  const auto = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look.', title: 'Another look', work_id: 'w2' });
+  // w8742 starts a stale "default model" copy on Auto; any other reason without small: or asked: is refused (w8744).
+  const other = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look.', title: 'Another look', work_id: 'w2', model: 'fable', model_reason: 'a hard bug' });
+  assert.equal(other.isError, true, other.text);
+  assert.match(other.text, /Lothsahn's default model is Auto now/);
+  const auto = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look.', title: 'Another look', work_id: 'w2', model: 'fable', model_reason: "lothsahn's default model" });
   assert.equal(auto.isError, false, auto.text);
   assert.equal(sessions.get(started(auto.text)!).info.model, 'opus', 'Auto starts a worker on Opus');
 });

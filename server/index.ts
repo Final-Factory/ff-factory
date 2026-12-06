@@ -1174,6 +1174,15 @@ agents.blockerWatch = blockerWatch;
 agents.usageRef = (ref) => usageRefOf(ref);
 // w8685: a usage gate naming a pool its person no longer runs on is released or moved when their pool setting changes.
 agents.usagePool = (ref) => poolForRef(ref, gatePools());
+// w8737: an owner's orchestrator lists and clears token-out marks (clear_token_mark); a clear polls at once, as the button does.
+agents.tokenMarks = {
+  list: () => usage.outsList(),
+  clear: (which, by) => {
+    const cleared = usage.clearOuts(which, by);
+    if (cleared.length) usage.refreshNow();
+    return cleared;
+  },
+};
 // A ci: wait is checked against its pull request when set (w907): a conflict or a push that did not land is refused.
 agents.prHealth = (ref) => ghPrHealth(ref, ghRunner(undefined, `the head of ${ref}`));
 // w4498: merge on green runs the merge's Evidence check when it is armed, so a PR that would be refused is refused then.
@@ -1785,7 +1794,12 @@ route('GET', '/api/spend/report', async (_r, _m, url) => {
   const dir = store.transcriptsDir;
   return { report: buildReport(spend, Date.now(), { days, top }), footprint: footprint(dir, Date.now(), gzipRatioCached(dir)), guard: dataGuardSettings(cfg), backfill: spend.backfill ?? null };
 });
-route('POST', '/api/usage/refresh', async () => ({ started: usage.refreshNow(), machines: machines.requestUsage() }));
+// The Refresh usage button (w8737): it also clears every token-out mark (w1745) first, so the meters and the pools show the
+// readings; a token Claude still refuses is marked again at its next refusal (docs/vault.md "When a token runs out").
+route('POST', '/api/usage/refresh', async () => {
+  const cleared = usage.clearOuts('all', 'Refresh usage').map((x) => x.label);
+  return { started: usage.refreshNow(), machines: machines.requestUsage(), cleared };
+});
 
 route('GET', '/api/sessions/([\\w-]+)/events', async (_r, [id], url) => {
   sessions.get(id);
