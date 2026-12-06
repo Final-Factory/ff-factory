@@ -497,6 +497,7 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 | slotClaudeHome | on | unset, off, warn | |
 | workerSsh | refuse | unset, off | |
 | workerIntegrityLockGameData (Windows) | true | unset, false | |
+| ffuSlotLease (w8630) | on | unset, off | |
 | machineConfig | enforce | anything but enforce (unless `--machine-config` is given) | |
 
 - The heal only raises a value from the list. A value it does not know is left alone and stays on the warning line.
@@ -567,7 +568,7 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   kept in daemon.json (`machineStandard`) and the file, so later updates only warn. `heal` turns it back on. One healed
   switch is turned off with its own flag, and stays off as above. Every healed switch has one, on every route:
   `shared_lock`, `store_lock`, `runner_place`, `update_lock`, `runner_env_heal`, `worker_isolation`, `slot_claude_home`,
-  `worker_ssh`, `host_restage`, `integrity_lock_game_data` and `transcript_labels` (both Windows) on the ops worker;
+  `worker_ssh`, `host_restage`, `ffu_slot_lease` (w8630), `integrity_lock_game_data` and `transcript_labels` (both Windows) on the ops worker;
   install.ps1, install.sh and worker.ts take the same (docs/ops-worker.md). Below-normal priority's way back is the
   portal's own: `add_machine` with `unity_below_normal` false, which the portal writes into the file; slot repos' is
   `slot_repos off` (or `new`) the same way, and a slot-repo sandbox goes back to a worktree by deleting and recreating it.

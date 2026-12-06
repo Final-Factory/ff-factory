@@ -144,6 +144,9 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   machineConfig: '"enforce"',
   'portal.slotRepos': 'all',
   'portal.belowNormal': { win32: 'on' },
+  // w8630 (lothsahn on w8507, 2026-12-06: "Yes, turn on the fixed cargo home per slot."): each ffu slot builds with its own
+  // cargo home, so a slot taken by a worker of another sandbox keeps its dependencies built (docs/ffu-sandboxes.md "The lease").
+  ffuSlotLease: '"on"',
 };
 
 /** Moves an update may make without a go: the w7745 brief asked for slot repos on every machine (idle sandboxes only). */
@@ -273,6 +276,8 @@ export const HEAL: Readonly<Record<string, Heal>> = {
   workerIntegrityLockGameData: { to: true, from: [undefined, false], os: ['win32'] },
   hostRestage: { to: 'on', from: [undefined, 'warn'] },
   workerTranscriptLabels: { to: true, from: [undefined, false], os: ['win32'] },
+  // w8630 (lothsahn, 2026-12-06: "Yes, turn on the fixed cargo home per slot."). The way back: --ffu-slot-lease off.
+  ffuSlotLease: { to: 'on', from: [undefined, 'off'] },
 };
 
 /**

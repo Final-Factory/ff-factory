@@ -753,6 +753,19 @@ per-slot fence (docs/worker-fence.md) closes `ffu-sandboxes` to workers; a worke
 That needs, in stages, each off by default (`ffuSlotLease`, machine_update `ffu_slot_lease`, install `--ffu-slot-lease` /
 `-FfuSlotLease`):
 
+**Stage 1 is the machine standard since w8630** (lothsahn on w8507, 2026-12-06: "Yes, turn on the fixed cargo home per
+slot."): `ffuSlotLease` is in the installer's heal (`HEAL` in `shared/machineStandard.ts`, docs/machine-config.md "The
+heal"), so every install and daemon update raises it from unset or `off` to `on`, on every OS, and the daemon's restart at
+the end of that update puts it in effect. The way back is the switch's own flag: `machine_update ffu_slot_lease: off` or
+an update's `--ffu-slot-lease off` (install.sh `--update`) / `-FfuSlotLease off` (install.ps1 `-Update`), which the heal
+then remembers (`machineStandardKeep`) and leaves; `--ffu-slot-lease on` gives it back to the heal. The costs: each slot's
+cargo home is a real copy of the machine's (`seedCargoHome`: registry index and cache, git db; about 1.1 GB of registry)
+plus its own unpacked sources, per slot. sccache across slots was once a cost too ("What was measured" below: a registry
+crate's path differs per slot), but since w8433 a take remaps the slot's cargo home to `/cargo` on every OS
+(`cargoHomeRemap` in `machine/compileCache.ts`, 423 of 427 hits measured), so the entries still hit unless a cargo home
+path holds whitespace (not remapped). The target a slot keeps across holders is the larger win (with the lease off, each of LothDesktop's 3 takes in `take-sweep.log` on 2026-12-06 said "cargo home
+changed", with 296 to 526 of 1926 to 2255 units stale).
+
 1. **The daemon takes, releases and sweeps** (this stage). With `ffuSlotLease` "on", the daemon puts `FF_FFU_SLOT_LEASE=on`
    in a sandbox agent's environment, and `ffu-slot take`, `release` and `sweep` ask the daemon (`ffu/slot`,
    `machine/daemonRpc.ts`; `ffuSlotBrokered` in `machine/ffuSlots.ts`). The daemon checks the body (`brokeredSlotArgs`: only

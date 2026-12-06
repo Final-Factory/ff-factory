@@ -102,6 +102,10 @@ test('the heal raises only weaker stages, leaves the rest, and lets this run\'s 
   assert.equal(h.daemon.workerIntegrityLockGameData, true);
   assert.equal(h.daemon.storeLock, 'on');
   assert.equal(h.daemon.runnerPlace, 'move');
+  assert.equal(h.daemon.ffuSlotLease, 'on', 'lothsahn approved it on 2026-12-06 (w8630)');
+  assert.equal(healToStandard('linux', { ffuSlotLease: 'off' }, { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'on', 'every OS, from off too');
+  assert.deepEqual(healKeep({}, { ffuSlotLease: 'off' }), ['ffuSlotLease'], '--ffu-slot-lease off keeps it off against the heal (the way back)');
+  assert.equal(healToStandard('darwin', withKeep({ ffuSlotLease: 'off' }, ['ffuSlotLease']), { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'off');
   assert.equal(d.sharedLock, 'warn', 'the input is not changed');
   const mac = healToStandard('darwin', {}, { heal: true, worktrees: 0 });
   assert.equal(mac.daemon.workerIntegrityLockGameData, undefined, 'a Windows-only switch is not written on macOS');
