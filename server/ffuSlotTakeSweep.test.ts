@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from '../machine/ffuSlotTakeSweep.ts';
+import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile, linuxPartialWhy } from '../machine/ffuSlotTakeSweep.ts';
 import { FFU_SLOT_RPC_OWNED, liveTakeSweepMode, runTakeSweep } from '../machine/ffuSlots.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 
@@ -32,7 +32,7 @@ function slotWorld(t: { after: (fn: () => void) => void }) {
   return { root, slot, target, has, log };
 }
 
-const idle = { procs: async () => [], places: async () => [], integrity: () => 'medium' };
+const idle = { procs: async () => [], places: async () => [], partialView: () => undefined };
 
 test('w8544: warn lists the last holder\'s stale units and deletes nothing; on deletes them and keeps the recent graph', async (t) => {
   const w = slotWorld(t);
@@ -109,14 +109,17 @@ test('w8544: the default process list sees a program whose command line names th
   assert.ok(w.has('2222222222222222'), 'nothing was deleted');
 });
 
-test('w8544 review: below Medium integrity (a Low agent on Windows sees part of the process list) mode on only plans', async (t) => {
-  for (const level of ['low', 'untrusted', undefined]) {
-    const w = slotWorld(t);
-    const r = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle, integrity: () => level });
-    assert.equal(r.deleted, false, r.line);
-    assert.match(r.line, /not deleted: at (low|untrusted|an unread) integrity the process list is partial/);
-    assert.ok(w.has('2222222222222222'), 'nothing was deleted');
-  }
+test('w8544 review: a partial process view (Windows below Medium, Linux in a Landlock domain) makes mode on only plan', async (t) => {
+  const w = slotWorld(t);
+  const r = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle, partialView: () => 'at low integrity the process list is partial (w8544)' });
+  assert.equal(r.deleted, false, r.line);
+  assert.match(r.line, /would take 2 stale unit\(s\) of 4.*; not deleted: at low integrity the process list is partial/);
+  assert.ok(w.has('2222222222222222'), 'nothing was deleted');
+  // Linux: a same-user process whose cwd refuses a read is a Landlock fence; one that ended meanwhile is not
+  assert.equal(linuxPartialWhy([{ pid: 10 }, { pid: 11, code: 'ENOENT' }]), undefined);
+  assert.match(linuxPartialWhy([{ pid: 10 }, { pid: 12, code: 'EACCES' }]) ?? '', /1 of this user's processes refuse .*pid 12.*partial/);
+  assert.match(linuxPartialWhy([{ pid: 13, code: 'EPERM' }]) ?? '', /partial/);
+  assert.match(linuxPartialWhy([{ pid: 0, code: 'NOPROC' }]) ?? '', /no \/proc/);
 });
 
 test('w8544 review: the line names the last holder and whether the cargo home changed', async (t) => {

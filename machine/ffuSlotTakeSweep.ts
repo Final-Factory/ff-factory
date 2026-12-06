@@ -21,9 +21,9 @@
  * and its agents; a take where it is unset, run by hand or by a test, sweeps nothing, realFfuSlotDeps): off, warn (the
  * daemon's default: plan and log, delete nothing), on (delete). The live mode is the file the daemon writes at start
  * (<root>/ffu-take-sweep.json, ffuSlots.ts liveTakeSweepMode), read on every take before the environment: agents' hosts
- * outlive a daemon restart, so a flip back to off reaches them. On Windows below Medium integrity (a Low agent's own take,
- * without the lease) the process list misses every Medium process, so mode on only plans there; a take the daemon brokers
- * (ffuSlotLease) runs at Medium. One line per take (with the last holder and whether the cargo home changed), in
+ * outlive a daemon restart, so a flip back to off reaches them. Where this process sees only part of the machine's processes
+ * (partialView: Windows below Medium integrity, a Low agent's own take without the lease; Linux in a writeLock Landlock
+ * domain), mode on only plans; a take the daemon brokers (ffuSlotLease) runs outside the fence and sweeps. One line per take (with the last holder and whether the cargo home changed), in
  * <root>/ffu-sandboxes/take-sweep.log and to the taker: the bytes it would take or took, the entries, and the plan and
  * delete times. It runs as its own process with a time limit (TAKE_SWEEP_TIMEOUT_MS), so a slow disk delays a take by at
  * most that and never fails it.
@@ -83,10 +83,12 @@ export interface TakeSweepOptions {
   /** Who had the slot and whether the cargo home changed, for the line. */
   from?: TakeSweepFrom;
   /**
-   * The integrity level this process runs at (Windows): below Medium, Win32_Process lists only part of the machine (a Low agent
-   * sees no Medium process: the daemon, a Medium agent's build, a person's shell), so mode on only plans there. Absent: measured.
+   * Why this process sees only part of the machine's processes, or undefined when it sees them all; mode on only plans when
+   * it does not. Windows below Medium integrity: Win32_Process lists no Medium process (the daemon, a Medium agent's build, a
+   * person's shell). Linux in a Landlock domain (writeLock's ff-landlock.py): /proc/<pid>/cwd and exe of a process outside it
+   * answer EACCES, so a test runner working in the slot that names no target is not seen. Absent: measured (partialView).
    */
-  integrity?: () => string | undefined;
+  partialView?: () => string | undefined;
   now?: number;
   procs?: () => Promise<ProcLite[] | undefined>;
   places?: () => Promise<ProcPlace[] | undefined>;
@@ -127,9 +129,9 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   };
   const kept = await keptWhy();
   if (kept) return say(`kept whole: ${kept}`);
-  const t0 = clock();
   // Programs started from the target since (a test binary) pin their units, as the clean-up pass's sweep pins them.
   const pinned = cargoTargetRunners(target, await readProcs()).map((p) => p.cmd);
+  const t0 = clock();
   const plan = await planCargoSweep(target, { keepHours: TAKE_SWEEP_KEEP_HOURS, settleMs: TAKE_SWEEP_SETTLE_MS, now, pinned });
   const incremental = path.join(target, 'debug', 'incremental');
   // Only entries inside this target (the plan's own are; a link or a stray path never leads the delete outside it).
@@ -147,8 +149,8 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   const what = `${plan.units - plan.live} stale unit(s) of ${plan.units}, ${plan.objects} superseded object file(s)${incText}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
   if (!paths.length) return say(`nothing stale (${what})`);
   if (o.mode !== 'on') return say(`would take ${what}`, bytes, paths.length);
-  const level = process.platform === 'win32' || o.integrity ? (o.integrity ?? windowsIntegrity)() : 'medium';
-  if (level !== 'medium' && level !== 'high' && level !== 'system') return say(`would take ${what}; not deleted: at ${level ?? 'an unread'} integrity the process list is partial (w8544)`, bytes, paths.length);
+  const partial = (o.partialView ?? partialView)();
+  if (partial) return say(`would take ${what}; not deleted: ${partial}`, bytes, paths.length);
   // Looked at again right before the delete: a program started from the slot meanwhile keeps it.
   const late = await keptWhy();
   if (late) return say(`planned ${what}, then kept whole: ${late}`, 0, 0);
@@ -183,6 +185,46 @@ async function listAllProcs(): Promise<ProcLite[] | undefined> {
   } catch {
     return undefined;
   }
+}
+
+/** Why this process's view of the machine's processes is partial on this OS, or undefined when it is whole. */
+export function partialView(platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform === 'win32') {
+    // integrityOf reads the English label only: a localised Windows reads as unread, and only plans (fails safe).
+    const level = windowsIntegrity();
+    return level === 'medium' || level === 'high' || level === 'system' ? undefined : `at ${level ?? 'an unread'} integrity the process list is partial (w8544)`;
+  }
+  if (platform === 'linux') return linuxPartialWhy(linuxOwnLinks());
+  return undefined; // macOS: Seatbelt is (allow default) and lsof lists this user's processes
+}
+
+/** Each of this user's processes and the error code reading its working folder gave (undefined: read). */
+function linuxOwnLinks(): { pid: number; code?: string }[] {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n));
+  } catch {
+    return [{ pid: 0, code: 'NOPROC' }];
+  }
+  const out: { pid: number; code?: string }[] = [];
+  for (const n of names) {
+    try {
+      if (uid !== undefined && fs.statSync(`/proc/${n}`).uid !== uid) continue; // another user's: never readable, not ours to judge
+      fs.readlinkSync(`/proc/${n}/cwd`);
+      out.push({ pid: Number(n) });
+    } catch (e) {
+      out.push({ pid: Number(n), code: (e as NodeJS.ErrnoException).code });
+    }
+  }
+  return out;
+}
+
+/** A Landlock domain shows as EACCES or EPERM on a same-user process's cwd; one that ended meanwhile (ENOENT) says nothing. */
+export function linuxPartialWhy(links: { pid: number; code?: string }[]): string | undefined {
+  if (links.some((l) => l.code === 'NOPROC')) return 'no /proc to read: the process list is partial (w8544)';
+  const refused = links.filter((l) => l.code === 'EACCES' || l.code === 'EPERM');
+  return refused.length ? `${refused.length} of this user's processes refuse a read of their working folder (pid ${refused[0].pid}; a Landlock fence): the process list is partial (w8544)` : undefined;
 }
 
 /** This process's integrity level from `whoami /groups` (machine/agentIntegrity.ts), or undefined when it cannot be read. */
