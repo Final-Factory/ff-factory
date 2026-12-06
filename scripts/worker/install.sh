@@ -46,6 +46,7 @@
 # --slot-claude-home off|warn|on (w5616) sets daemon.json slotClaudeHome, every OS (docs/worker-fence.md "Per-slot Claude Code home"): warn makes each sandbox slot's own Claude Code home under <root>/claude/ff-slots, which the tools publish fills with the plugins, and moves no agent, on starts each sandbox agent in its slot's home once that is ready, off (the default) keeps every agent in the shared home; takes effect at the daemon's next start;
 # --ffu-slot-lease off|on (w5616: lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only) sets daemon.json ffuSlotLease, every OS: on has ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset, the worker's ffu-slot writes them itself, as before; takes effect at the daemon's next start;
 # --ffu-take-sweep off|warn|on (w8623) sets daemon.json ffuTakeSweepMode (w8544: ffu-slot take's stale-unit sweep), --ffu-first-sweep off|warn|on daemon.json ffuFirstSweepMode (w8522: the cleanup first step's sweep of the ffu slots) and --dead-slot-cache off|warn|on daemon.json deadSlotCacheMode (w8594: a dead slot cache), every OS: warn (the daemon's default) only logs what would go, on deletes, off is the way back; takes effect at the daemon's next start;
+# --runner-target-cap off|warn|on (w8741) sets daemon.json runnerTargetMode (w6291: an idle FFU CI runner's cargo target, stale units then the 24 GB cap), every OS: off (the daemon's default) leaves it, warn only logs what would go, on deletes; takes effect at the daemon's next start;
 # --helper-heal off|warn|on (w6913) sets daemon.json helperHeal: the helper baseline report (here the slot config and the portal's key where an sshd runs, which every update writes again, so no prompt; off silences it);
 # --read-log off|warn (w6599, w7025) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder and refuses nothing, off is the way back; on Linux an install or update run at a terminal also adds the read log's root unit (ffw-readlog.service) in one sudo prompt, and one without a terminal never runs sudo;
 # --machine-config warn|enforce (w6949, w7007) sets daemon.json machineConfig: whether every update takes this machine's config file over daemon.json (docs/machine-config.md);
@@ -120,6 +121,7 @@ while [ $# -gt 0 ]; do
     --ffu-take-sweep) case "${2:-}" in off|warn|on) FFUTAKESWEEP=$2 ;; *) echo "--ffu-take-sweep is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --ffu-first-sweep) case "${2:-}" in off|warn|on) FFUFIRSTSWEEP=$2 ;; *) echo "--ffu-first-sweep is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --dead-slot-cache) case "${2:-}" in off|warn|on) DEADSLOTCACHE=$2 ;; *) echo "--dead-slot-cache is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --runner-target-cap) case "${2:-}" in off|warn|on) RUNNERTARGETCAP=$2 ;; *) echo "--runner-target-cap is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-fence) case "${2:-}" in true|false) EFENCE=$2 ;; *) echo "--editor-fence is true or false, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -345,6 +347,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${FFUTAKESWEEP:-}" ] || UARGS+=(--ffu-take-sweep "$FFUTAKESWEEP")
   [ -z "${FFUFIRSTSWEEP:-}" ] || UARGS+=(--ffu-first-sweep "$FFUFIRSTSWEEP")
   [ -z "${DEADSLOTCACHE:-}" ] || UARGS+=(--dead-slot-cache "$DEADSLOTCACHE")
+  [ -z "${RUNNERTARGETCAP:-}" ] || UARGS+=(--runner-target-cap "$RUNNERTARGETCAP")
   [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${MCWRITERS:-}" ] || UARGS+=(--machine-config-writers "$MCWRITERS")
   [ -z "${MSTANDARD:-}" ] || UARGS+=(--machine-standard "$MSTANDARD")

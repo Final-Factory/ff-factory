@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
-import { INSTALL_LEFTOVER_DEFAULTS, anyBusyNow, installLeftoverSettings, linkOnPath, planInstallLeftovers, runnerBusyNow, runnerTargetLinksNow, type InstallLeftoverSettings, type ProcLite } from './installLeftovers.ts';
+import { INSTALL_LEFTOVER_DEFAULTS, anyBusyNow, installLeftoverSettings, linkOnPath, planInstallLeftovers, runnerBusyNow, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, isRunnerCargoTarget, type InstallLeftoverSettings, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 import { sweptUnits, unitKeyOf } from './cargoGraphSweep.ts';
 
@@ -482,4 +482,40 @@ test('w8623 (review of #2045): a link inside the item that stays inside it passe
     fs.symlinkSync('missing.dylib', path.join(dangling, 'x.dylib'));
     assert.equal(await check({ rule: 'ffu-slot-target', path: w.target, members: [dangling] }), undefined, 'a dangling link passes off Windows');
   }
+});
+
+test('w8741: daemon.json runnerTargetMode reaches the plan through runnerFirstSettings: warn lists, on plans, off (the way back) and unset do nothing', async (t) => {
+  for (const [cfg, items, lines] of [[{}, 0, 0], [{ runnerTargetMode: 'off' }, 0, 0], [{ runnerTargetMode: 'warn' }, 0, 1], [{ runnerTargetMode: 'on' }, 1, 0], [{ runnerTargetMode: 'enforce' }, 0, 0]] as const) {
+    const root = install(t);
+    world(root);
+    const p = await plan(root, { settings: runnerFirstSettings(cfg) });
+    assert.equal(targetItems(p).length, items, `${JSON.stringify(cfg)}: items`);
+    assert.equal(warnLines(root, p).length, lines, `${JSON.stringify(cfg)}: warn lines`);
+  }
+  assert.equal(runnerFirstSettings({ runnerTargetMode: 'warn', runnerFirstMode: 'off' }).runnerFirstMode, 'off', 'the other keys still pass');
+});
+
+test('w8741: the daemon start line says runnerTargetMode and where it came from', () => {
+  assert.equal(runnerTargetModeLine({}), "idle FFU runners' cargo targets between jobs (stale units, then the runner cap): off (the default) (w6291, w8741)");
+  assert.match(runnerTargetModeLine({ runnerTargetMode: 'warn' }), /: warn \(daemon\.json runnerTargetMode\) \(w6291, w8741\)$/);
+  assert.match(runnerTargetModeLine({ runnerTargetMode: 'on' }), /: on \(daemon\.json runnerTargetMode\)/);
+  assert.match(runnerTargetModeLine({ runnerTargetMode: 'yes' }), /: off \(daemon\.json runnerTargetMode "yes" is not "on", "warn" or "off"\)/);
+});
+
+test('w8741: a runner target without CACHEDIR.TAG (keep_target.sh made target/ after a cargo clean) counts by cargo\'s .rustc_info.json between jobs; the low prune still needs the tag', async (t) => {
+  const root = install(t);
+  const w = world(root);
+  fs.rmSync(path.join(w.target, 'CACHEDIR.TAG'));
+  assert.deepEqual(warnLines(root, await plan(root, { settings: WARN })), [], 'no tag and no .rustc_info.json: not a cargo target');
+  fs.writeFileSync(path.join(w.target, '.rustc_info.json'), '{"rustc_fingerprint":1,"outputs":{}}');
+  assert.equal(isRunnerCargoTarget(w.target), true);
+  assert.deepEqual(warnLines(root, await plan(root, { settings: WARN })).map((l) => l.path), [TARGET], 'warn lists it');
+  assert.equal(targetItems(await plan(root, { settings: { runnerTargetMode: 'on' } })).length, 1, 'on plans it');
+  assert.equal(targetItems(await plan(root, { low: true, settings: { runnerTargetMode: 'on' } })).length, 0, 'the low prune (already enforcing, w8507) is unchanged: tag only');
+  fs.writeFileSync(path.join(w.target, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n');
+  assert.equal(targetItems(await plan(root, { low: true, settings: { runnerTargetMode: 'on' } })).length, 1, 'with the tag the low prune plans it as before');
+  const notFile = path.join(root, 'x', 'target');
+  fs.mkdirSync(path.join(notFile, '.rustc_info.json'), { recursive: true });
+  assert.equal(isRunnerCargoTarget(notFile), false, 'a folder named .rustc_info.json is no mark');
+  assert.equal(isRunnerCargoTarget(path.join(root, 'missing')), false);
 });
