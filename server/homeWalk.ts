@@ -88,8 +88,12 @@ export async function homeWalkEntries(
 export const LISTED_SIZE_MS = 60_000;
 /** w8623: the clean-up's `listed` step measures for this long in all; the paths left after it are listed unmeasured. */
 export const LISTED_STEP_MS = 5 * 60_000;
-/** Listed paths whose size walk is still out past its deadline (each holds a libuv thread while its read is stuck). */
-const sizing = new Set<string>();
+/**
+ * Listed paths whose size walk is still out past its deadline, each with that walk (each holds a libuv thread while its
+ * read is stuck). These and the home walk's stuck folders count together toward HOME_WALK_MAX_STUCK: when a home walk
+ * passes over a folder, own lists the whole home folder (ownLeftovers.ts), and its size walk meets the same folder.
+ */
+const sizing = new Map<string, Promise<unknown>>();
 
 /**
  * Each listed path with its size (w8623), bounded: the clean-up's `listed` step only measures what it lists, but on m3 on
@@ -117,15 +121,16 @@ export async function boundedSizes<T extends { path: string; why: string }>(
       unmeasured(l, `the listed step's ${Math.round((o.stepMs ?? LISTED_STEP_MS) / 1000)} s were up`);
       continue;
     }
-    if (sizing.has(l.path) || sizing.size >= HOME_WALK_MAX_STUCK) {
-      unmeasured(l, 'an earlier walk of a listed path is still stuck');
+    if (sizing.has(l.path) || sizing.size + stuck.size >= HOME_WALK_MAX_STUCK) {
+      unmeasured(l, `${HOME_WALK_MAX_STUCK} earlier folder reads are still stuck`);
       continue;
     }
     let stopped = false;
     const walk = size(l.path, () => stopped).catch(() => 0);
     let timer: NodeJS.Timeout | undefined;
     const late = Symbol('late');
-    const wait = Math.max(1, Math.min(ms, end - Date.now()));
+    const left = end - Date.now();
+    const wait = Math.max(1, Math.min(ms, left));
     const got = await Promise.race([walk, new Promise<typeof late>((res) => (timer = setTimeout(() => res(late), wait)))]);
     clearTimeout(timer);
     if (got !== late) {
@@ -133,9 +138,11 @@ export async function boundedSizes<T extends { path: string; why: string }>(
       continue;
     }
     stopped = true;
-    sizing.add(l.path);
-    void walk.finally(() => sizing.delete(l.path));
-    unmeasured(l, `its walk did not finish in ${Math.round(wait / 1000)} s`);
+    sizing.set(l.path, walk);
+    void walk.finally(() => {
+      if (sizing.get(l.path) === walk) sizing.delete(l.path);
+    });
+    unmeasured(l, left < ms ? `the listed step's ${Math.round((o.stepMs ?? LISTED_STEP_MS) / 1000)} s were up during its walk` : `its walk did not finish in ${Math.round(wait / 1000)} s`);
   }
   if (passed.length) say(`clean-up: the listed step left ${passed.length} path(s) unmeasured (w8623): ${passed.slice(0, 5).join(', ')}${passed.length > 5 ? ', ...' : ''}`);
   return out;
@@ -143,5 +150,5 @@ export async function boundedSizes<T extends { path: string; why: string }>(
 
 /** For tests: the listed paths whose size walk is stuck now. */
 export function stuckListedSizes(): string[] {
-  return [...sizing];
+  return [...sizing.keys()];
 }

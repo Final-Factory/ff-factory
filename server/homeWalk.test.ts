@@ -98,7 +98,7 @@ test('w8623: listed sizes are measured in order; a walk past its deadline is lis
   assert.deepEqual(stuckListedSizes(), ['/stuck']);
   assert.equal(lines.filter((l) => l.includes('left 1 path(s) unmeasured (w8623): /stuck')).length, 1);
   const again = await boundedSizes([{ path: '/stuck', why: 'y' }], size, { ms: 20 });
-  assert.match(again[0].why, /an earlier walk of a listed path is still stuck/);
+  assert.match(again[0].why, /earlier folder reads are still stuck/);
   release();
   await answered;
   await new Promise((r) => setImmediate(r));
@@ -134,4 +134,26 @@ test('w8623: sizeOf never opens a skipped folder and ends when told to stop', as
   assert.equal(await sizeOf(dir), 1010);
   assert.equal(await sizeOf(dir, undefined, undefined, { skip: (d) => d.endsWith('skip') }), 10);
   assert.equal(await sizeOf(dir, undefined, undefined, { stop: () => true }), 0);
+});
+
+test('w8623 review: listed walks and home-walk folders count together toward HOME_WALK_MAX_STUCK', async () => {
+  const { boundedSizes, stuckListedSizes } = await import('./homeWalk.ts');
+  useHomeWalkLog(() => undefined);
+  let freeHome!: () => void;
+  const homeRead = new Promise<fs.Dirent[]>((r) => (freeHome = () => r([])));
+  await homeWalkEntries(path.join(home, 'stuckhome'), { roots: [home], platform: 'linux', ms: 10, read: () => homeRead });
+  assert.equal(stuckHomeFolders().length, 1);
+  let freeWalk!: () => void;
+  const walkDone = new Promise<number>((r) => (freeWalk = () => r(1)));
+  const got = await boundedSizes([{ path: '/w1', why: '' }, { path: '/w2', why: '' }], (p) => (p === '/w1' ? walkDone : Promise.resolve(5)), { ms: 10 });
+  assert.equal(HOME_WALK_MAX_STUCK, 2);
+  assert.match(got[0].why, /its walk did not finish/);
+  assert.match(got[1].why, /earlier folder reads are still stuck/, 'one home folder plus one listed walk is the cap');
+  freeHome();
+  freeWalk();
+  await homeRead;
+  await walkDone;
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual([stuckHomeFolders(), stuckListedSizes()], [[], []]);
+  useHomeWalkLog((l) => console.warn(l));
 });

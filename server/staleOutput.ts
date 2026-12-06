@@ -470,7 +470,9 @@ export async function cleanupPass(o: {
         (p, stop) => sizeOf(p, 300_000, undefined, { skip: (d) => guardedMediaFolder(d, home), stop }),
       ),
     );
-    return sized.sort((a, b) => b.bytes - a.bytes);
+    // Unmeasured paths first: the summary keeps the first 50, and an unmeasured one (a whole home folder) is likely the biggest.
+    const unmeasured = (l: { why: string }) => (l.why.includes('(size not measured: ') ? 1 : 0);
+    return sized.sort((a, b) => unmeasured(b) - unmeasured(a) || b.bytes - a.bytes);
   };
   const held = (plan.held ?? []).filter((h) => onDrive(h.path)).sort((a, b) => b.bytes - a.bytes);
   const kept = { ...(held.length ? { held } : {}), phasesMs };
