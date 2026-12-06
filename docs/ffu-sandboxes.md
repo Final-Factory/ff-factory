@@ -463,6 +463,17 @@ daemon logs `clean-up: ffu slots first (w6044): N item(s) planned in S s, M remo
 04:09Z; the 09:10Z low pass was cut off 4 min into its `regular` step, before the ffu rule ran in its `stale` step. Stage 1
 (#1353) only said the plan; stage 2 removes it.
 
+**Held slots' stale units first (w8522).** With daemon.json `ffuFirstSweepMode` `on`, the first step also gives every slot
+it did not take whole the later step's verdicts: the stale-unit sweep (`server/cargoGraphSweep.ts`, superseded units only,
+never a unit a live fingerprint names), the incremental trim and the narrowed windows over `ffuSlotTargetCapGB`. A slot a
+cargo build or a program runs in is kept and handed to the busy re-check (`ffuBusyRetry`) at once. `warn` (the default)
+only lists them: `clean-up: ffu slots first (w8522): N slot item(s) listed, none removed: ...`; `off` is the step as it
+was. The daemon says the mode in its start line (`held ffu slots' stale units in the first step: ...`). Why: on m3,
+2026-12-05 22:36Z to 2026-12-06 00:42Z, three passes in a row were cut off by daemon updates in their `regular` or `own`
+step (29, 36 and 59 min in) while all three slots were held, so the cap step never ran; the targets grew to 10, 25 and
+15 GB and the disk fell from 30 to 10 GB free in about an hour (w8520). Recovery: set it to `off` and restart the daemon; a
+unit swept by mistake is rebuilt by the next build in that slot.
+
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,
 `server/cleanup.ts`; the daemon's `ffuFirstAlone`, `machine/daemon.ts`): a tick at most every 15 min, a hold (a timed run)

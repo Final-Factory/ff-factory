@@ -1674,3 +1674,66 @@ test("w8459: slots check out LF as committed: the shared clone sets core.autocrl
   assert.equal(takeSlot(c, { remote }), id);
   assert.ok(!c.said.some((s) => s.includes('rewrote')), c.said.join(''));
 });
+
+// w8522: on m3 (2026-12-05 22:36Z to 2026-12-06 00:42Z) three passes in a row were cut off by daemon updates in their slow steps
+// while every slot was held, so the cap step, the only one that swept a held slot, never ran and the targets grew to 25 GB.
+// ffuFirstSweepMode gives the first step the cap step's verdicts for held slots: warn lists them, on takes them, off as before.
+test('w8522: the first step sweeps a held, idle slot with ffuFirstSweepMode on, lists it in warn (the default), leaves it off', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8522-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const tg = unitTarget(root, 'slot1');
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'live0004' }] }));
+  const inUse = [path.join(root, 'tmp', 'ffa-live0004')];
+  const listedOf = (p: { listed?: { path: string; why: string }[] }) => (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (ffuFirstSweepMode'));
+
+  const on = await plan(root, { inUse, scope: 'ffu-slots', settings: { ffuFirstSweepMode: 'on' } });
+  const it = on.items.find((i) => i.rule === 'ffu-slot-target');
+  assert.equal(it?.path, tg);
+  assert.deepEqual(sweptHashes(it), ['2222222222222222', '4444444444444444'], 'only the superseded sim and the dependency only it used');
+  assert.equal(it?.ffuSlot, undefined, 'a sweep of a held slot carries no slot mark (the mark refuses an item whose holder runs)');
+  assert.deepEqual(listedOf(on), []);
+
+  const warn = await plan(root, { inUse, scope: 'ffu-slots' });
+  assert.deepEqual(ffuItems(root, warn), [], 'warn removes nothing');
+  const l = listedOf(warn);
+  assert.deepEqual(l.map((x) => rel(root, x.path)), ['ffu-sandboxes/slot1/target']);
+  assert.match(l[0].why, /^warn-only \(ffuFirstSweepMode warn, w8522\): the first step would take /);
+
+  const off = await plan(root, { inUse, scope: 'ffu-slots', settings: { ffuFirstSweepMode: 'off' } });
+  assert.deepEqual(ffuItems(root, off), []);
+  assert.deepEqual(listedOf(off), []);
+  assert.equal((off as { held?: unknown[] }).held, undefined, 'off: a held slot is not looked at, as before w8522');
+  assert.ok(fs.existsSync(path.join(tg, 'debug', '.fingerprint')), 'planning removes nothing');
+});
+
+test('w8522: with ffuFirstSweepMode on, a held slot a cargo build runs in is kept and named in held for the busy re-check', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8522b-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const tg = unitTarget(root, 'slot1');
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'live0004' }] }));
+  const inUse = [path.join(root, 'tmp', 'ffa-live0004')];
+  const checkout = path.join(root, 'ffu-sandboxes', 'slot1', 'ffu');
+  const procs: ProcLite[] = [
+    { pid: 10, ppid: 1, cmd: `bash -c "cd ${checkout} && cargo build"` },
+    { pid: 11, ppid: 10, cmd: 'cargo build' },
+    { pid: 12, ppid: 11, cmd: `${tg}/debug/deps/golden-5555555555555555 --nocapture` },
+  ];
+  for (const low of [false, true]) {
+    const p = await plan(root, { inUse, procs, low, scope: 'ffu-slots', settings: { ffuFirstSweepMode: 'on', ffuSlotTargetCapGB: 1000 / 1024 ** 3 } });
+    assert.deepEqual(ffuItems(root, p), [], `low ${low}: nothing goes while a build runs in it`);
+    const held = (p as { held?: { path: string; bytes: number; why: string }[] }).held ?? [];
+    assert.ok(held.some((h) => rel(root, h.path) === 'ffu-sandboxes/slot1/target'), JSON.stringify(held));
+    assert.deepEqual(busySlotsOf(held, root), ['slot1'], JSON.stringify(held));
+  }
+});
+
+test('w8522: ffuFirstSweepMode parses on, warn and off, falls back to warn, and the daemon says it at start', async () => {
+  const { runnerFirstSettings, ffuFirstSweepModeLine } = await import('./installLeftovers.ts');
+  assert.equal(installLeftoverSettings({}).ffuFirstSweepMode, 'warn');
+  for (const m of ['on', 'warn', 'off'] as const) assert.equal(runnerFirstSettings({ ffuFirstSweepMode: m }).ffuFirstSweepMode, m);
+  assert.equal(runnerFirstSettings({ ffuFirstSweepMode: 'yes' }).ffuFirstSweepMode, 'warn');
+  assert.equal(runnerFirstSettings({ runnerFirstMode: 'off' }).runnerFirstMode, 'off', 'the runner switch still reads beside it');
+  assert.match(ffuFirstSweepModeLine({}), /: warn \(the default\) \(w8522\)$/);
+  assert.match(ffuFirstSweepModeLine({ ffuFirstSweepMode: 'on' }), /: on \(daemon.json ffuFirstSweepMode\)/);
+  assert.match(ffuFirstSweepModeLine({ ffuFirstSweepMode: 1 }), /: warn \(daemon.json ffuFirstSweepMode 1 is not/);
+});

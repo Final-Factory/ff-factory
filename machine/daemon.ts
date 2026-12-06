@@ -118,7 +118,7 @@ import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageR
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
-import { RELEASE_SETTINGS, anyBusyNow, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -490,6 +490,13 @@ export interface DaemonConfig {
    * full low pass. The switch back with nobody at the machine; read once at the daemon's start (a change takes effect at its next start or update) and said in its start line.
    */
   runnerFirstMode?: 'off' | 'warn' | 'on';
+  /**
+   * w8522: whether the first step of every clean-up pass also sweeps HELD ffu slots' targets (server/installLeftovers.ts
+   * ffuFirstSweepMode): their stale units and over-cap trims, by the cap step's own verdicts, before the slow steps a daemon
+   * update cuts off. "warn" (the default when unset) only lists them in the log, "on" takes them (and hands slots a build kept
+   * busy to the busy re-check, w6290), "off" leaves them to the cap step. Read once at the daemon's start and said in its start line.
+   */
+  ffuFirstSweepMode?: 'off' | 'warn' | 'on';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1578,6 +1585,7 @@ export class Daemon {
     // w6853: several FF Factory instances can share a machine (BEAST): each daemon changes only its own runners
     // w6861 (w6900's review): the mode is said at start, so a person sees the switch took (any value but "warn" enforces)
     log(runnerFirstModeLine(cfg));
+    log(ffuFirstSweepModeLine(cfg));
     const ownerMode: unknown = cfg.runnerOwnership;
     // w7013: the runner environment heal's mode, said at start on every OS (it reads daemon.json again at every look)
     log(runnerEnvHealLine(cfg.runnerEnvHeal));
@@ -2422,7 +2430,11 @@ export class Daemon {
         // w6524: what the low first step would take of the FFU runners' job folders, in warn mode, said where the log shows it.
         const warned = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (runnerFirstMode'));
         if (warned.length) log(`clean-up: ffu slots first${mid} (w6524): ${warned.length} runner job folder(s) listed, none removed: ${warned.slice(0, 4).map((l) => `${l.path} (${l.why.slice(0, 200)})`).join('; ')}`);
-        return p;
+        // w8522: what the first step would sweep in held slots, in warn mode, said where the log shows it.
+        const swept = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (ffuFirstSweepMode'));
+        if (swept.length) log(`clean-up: ffu slots first${mid} (w8522): ${swept.length} slot item(s) listed, none removed: ${swept.slice(0, 4).map((l) => `${l.path} (${l.why.slice(0, 300)})`).join('; ')}`);
+        // w8522: with the sweep on, the slots a build kept busy go to the busy re-check now, not only after the cap step.
+        return runnerFirstSettings(this.cfg).ffuFirstSweepMode === 'on' ? this.noteFfuBusy(p) : p;
       },
       report: (items: CleanupItem[], ms: number, run?: CleanupRun) =>
         log(
