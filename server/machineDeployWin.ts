@@ -1027,14 +1027,28 @@ function Write-RebootState {
   if ($rebootLastLive) { $o.lastLiveAt = Iso $rebootLastLive }
   # w8521: the daemons it could not end, still running, for the portal to tell a person (it never reboots for them unless opted in).
   $alive = @(Abandoned-Alive)
-  $script:abandonedSent = $alive -join ','
   if ($alive.Count) { $o.abandoned = @($alive | ForEach-Object { $abandonedWhy[$_] }) }
-  try { [pscustomobject]$o | ConvertTo-Json -Compress -Depth 4 | Set-Content -LiteralPath "$rebootState.tmp" -Encoding utf8; Put-File "$rebootState.tmp" $rebootState } catch { }
+  # what the portal was told, set once it is written: a write that failed is tried again at the next step (w8521's review)
+  try { [pscustomobject]$o | ConvertTo-Json -Compress -Depth 4 | Set-Content -LiteralPath "$rebootState.tmp" -Encoding utf8; Put-File "$rebootState.tmp" $rebootState; $script:abandonedSent = $alive -join ',' } catch { }
 }
 try {
   $r0 = Get-Content -LiteralPath $rebootState -Raw -ErrorAction Stop | ConvertFrom-Json
   if ($r0.last) { $rebootLast = [pscustomobject]@{ at = Iso (To-Utc $r0.last.at); mode = [string]$r0.last.mode; why = [string]$r0.last.why; stuckSince = $(if ($r0.last.stuckSince) { Iso (To-Utc $r0.last.stuckSince) }) }; if ($r0.last.failed) { $rebootLast | Add-Member -NotePropertyName failed -NotePropertyValue ([string]$r0.last.failed) } }
   if ($r0.lastLiveAt) { $rebootLastLive = To-Utc $r0.lastLiveAt }
+  # w8521: a daemon a supervisor before this one left behind (before an update, or a restart of the supervisor) is still told
+  # while it runs. Only the same process: one of this node.exe that started before it was left behind, as Windows hands a freed
+  # pid out again.
+  foreach ($a in @($r0.abandoned)) {
+    try {
+      $ap = Get-Process -Id ([int]$a.pid) -ErrorAction Stop
+      $left = To-Utc $a.since
+      if ($ap.Path -eq $node -and $ap.StartTime.ToUniversalTime() -le $left -and [string]$a.why) {
+        $abandonedProc[$ap.Id] = $ap
+        $abandonedWhy[$ap.Id] = [pscustomobject]@{ pid = $ap.Id; since = Iso $left; why = [string]$a.why }
+        Say "the daemon, pid $($ap.Id), left behind at $(Iso $left), still runs; the portal is still told (w8521)"
+      }
+    } catch { }
+  }
 } catch { }
 function Check-Eligible {
   # A check that hung is stopped and let go once the stop has gone through; none starts beside it meanwhile (w6809's review).

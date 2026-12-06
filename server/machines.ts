@@ -1604,8 +1604,9 @@ export class MachineManager {
     const since = Math.min(this.offlineSince.get(m.id) ?? now, Date.parse(m.lastSeen ?? '') || now);
     if (now - since < OFFLINE_ALERT_MS.value) return;
     const stranded = this.strandedOn(m.id);
-    // w8521: one whose daemon was last seen stuck (a process its supervisor could not end) needs a person even with no work on it.
-    const stuck = m.selfReboot?.stuckSince || m.selfReboot?.abandoned?.length ? m.selfReboot : undefined;
+    // w8521: one whose daemon was last seen stuck needs a person even with no work on it. A daemon left behind beside a working
+    // one (abandoned alone) is told when it happens (alertStuck); offline then is the ordinary case below.
+    const stuck = m.selfReboot?.stuckSince ? m.selfReboot : undefined;
     if (!stranded.length && !stuck) return;
     this.offlineAlerted.set(m.id, since);
     if (stuck) {
@@ -1615,7 +1616,7 @@ export class MachineManager {
         `${m.name ?? m.id} offline for ${minutesText(now - since)}: its daemon was stuck`,
         `[machines] ${m.id} has been offline for ${minutesText(now - since)} (since ${new Date(since).toISOString().slice(0, 16)}Z), and the last its daemon said was that it was stuck` +
           `${stuck.stuckSince ? ` since ${stuck.stuckSince}` : ''}${pids.length ? `, with daemon process(es) its supervisor could not end still running (pid ${pids.join(', ')})` : ''}. ` +
-          `A daemon process would not end: this is not sleep or the network. FF Factory does not reboot it (w8513: no machine reboots itself unless it opts in). ` +
+          `A daemon process would not end: this is not sleep or the network. FF Factory does not reboot a machine that has not opted in (w8513). ` +
           `A person at ${m.id} needs to end the stuck node.exe process (Task Manager, as an administrator) or restart the machine.` +
           (stranded.length ? ` Work waiting on it: ${stranded.join(', ')}; place it on another machine that fits, or leave it Queued.` : ''),
       );
@@ -1645,17 +1646,17 @@ export class MachineManager {
       this.stuckAlert?.(
         id,
         `${name}: a daemon process would not end (pid ${a.pid})`,
-        `[machine ${id}] Its supervisor could not end daemon pid ${a.pid} (${a.why}); left behind at ${a.since}, it still runs. ` +
-          `${now.stuckSince ? 'No working daemon has replaced it yet.' : 'A fresh daemon runs beside it.'} FF Factory does not reboot the machine for it (w8513: only a machine that opted in does). ` +
+        `[machine ${id}] Its supervisor could not end daemon pid ${a.pid} (${a.why}); left behind at ${a.since}, it still runs, and a fresh daemon was started beside it. ` +
+          `Nothing in FF Factory ends it: its supervisor does not try again, and a machine reboots itself only if it opted in (w8513). ` +
           `A person at ${id} needs to end pid ${a.pid} (Task Manager or taskkill /F /PID ${a.pid}, as an administrator) or restart the machine.`,
       );
     }
     if (now.skip && now.stuckSince && !(was?.skip && was.stuckSince === now.stuckSince)) {
       this.stuckAlert?.(
         id,
-        `${name}: its daemon is stuck, and it does not reboot`,
-        `[machine ${id}] Its daemon has been stuck since ${now.stuckSince} and its supervisor's recovery brought back no working daemon; it does not reboot the machine: ${now.skip.why}. ` +
-          `A person at ${id} needs to end the stuck daemon process (Task Manager, as an administrator) or restart the machine.`,
+        `${name}: its daemon was stuck, and its supervisor held back a reboot`,
+        `[machine ${id}] Its daemon has been stuck since ${now.stuckSince}, and its supervisor held back a reboot: ${now.skip.why}. ` +
+          `A daemon has linked again since (it sent this); a daemon process its supervisor could not end is told on its own, with its pid.`,
       );
     }
   }

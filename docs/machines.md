@@ -147,10 +147,15 @@ reboots ("Build the live stage now; it gets its own independent review before it
 - **A daemon that won't end is told to a person (w8521).** Each daemon the supervisor could not end (its kill refused, stuck
   mid-exit) goes into `logs/supervisor-reboot.json` as `abandoned` ({pid, since, why}) while it still runs (checked on the
   held process handle, not by pid). The portal tells the orchestrator and the host's devices once per pid (`stuckAlert`),
-  even when a fresh daemon links beside it at once, and once per stuck episode the supervisor gave up on without rebooting;
-  the machine's panel shows the pid. A machine offline 30 minutes whose last state was stuck is alerted with or without work
-  waiting, saying a daemon process would not end. Ending it is a person's step at that machine (Task Manager or
-  `taskkill /F /PID <pid>` as an administrator, or a restart): FF Factory never reboots for it unless the machine opted in.
+  even when a fresh daemon links beside it at once, and once per stuck episode whose reboot a guard held back; the
+  machine's panel shows the pid. A supervisor that starts again (an update) keeps telling a leftover from the state file, but
+  only the same process (this node.exe, started before it was left behind). A machine offline 30 minutes whose last state
+  had `stuckSince` is alerted with or without work waiting, saying a daemon process would not end; a leftover beside a
+  working daemon was told when it was left behind, so offline after that is the ordinary alert. Ending it is a person's step
+  at that machine (Task Manager or `taskkill /F /PID <pid>` as an administrator, or a restart): FF Factory never reboots for
+  it unless the machine opted in. Limits: the daemon sends its state only while linked, so a machine where no daemon links
+  at all is heard only through the offline alert, and only when its last state reached the portal; the offline alert is
+  kept in memory, so a portal restart can send it once more.
 - **A stuck episode** begins when `run-daemon.ps1` finds its daemon stuck mid-exit (its marker named it and it is still there,
   counted from the marker's time) or a restart asked of it ends nothing. It ends when the daemon running then says it works:
   every 30 s the daemon writes `logs\daemon-alive.json` (`{pid, at, linked}`, `machine/selfReboot.ts`), and one from the
