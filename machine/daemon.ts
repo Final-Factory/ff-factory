@@ -118,7 +118,7 @@ import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
 import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
+import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -2403,12 +2403,15 @@ export class Daemon {
       // w5795: a pass a restart cuts off said at the next start, and every start said, so the log shows passes lost to restarts.
       marker: passMarkerFile(appDirOfConfig(cfg)),
       started: (trigger, low) => log(`clean-up (${trigger}): pass started${low ? ', below the soft threshold' : ''}`),
+      // w8603: the portal keeps it too (portal_logs cleanup), with the step, the time and what went, sent once linked (out's outbox).
       cutOff: (text, m) => {
         log(text);
-        appendCleanupLog(appDirOfConfig(cfg), { at: new Date().toISOString(), trigger: m.trigger, cutOff: true, startedAt: new Date(m.startedAt).toISOString(), removed: 0, freedBytes: 0 });
+        const e = cutOffEntry(m, Date.now());
+        appendCleanupLog(appDirOfConfig(cfg), e);
+        this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
       // w6044 stage 3: a low trigger that meets a pass in flight that is not low runs the released ffu slots' first step alone.
-      firstAlone: (trigger) => this.ffuFirstAlone(trigger),
+      firstAlone: (trigger, duringLow) => this.ffuFirstAlone(trigger, !!duringLow),
     });
   }
 
@@ -2494,8 +2497,10 @@ export class Daemon {
    * w6044 stage 3: the released ffu slots' first step alone, at low, while a pass that is not low runs (CleanupRunner
    * firstAlone). That pass's own first step ran with the 7-day idle rule, and it runs on for an hour or more (BEAST, 2026-11-26).
    * It removes with the stale-output mode on (stage 3b), and what it freed goes in the clean-up history (cleanup-log.jsonl).
+   * w8603: beside a low pass too (`duringLow`), once that pass is past its own first step (m3, 2026-12-06: low and asked
+   * passes sat up to 62 min in their own step while nothing took a released target).
    */
-  private async ffuFirstAlone(trigger: string) {
+  private async ffuFirstAlone(trigger: string, duringLow = false) {
     const guard = this.cleanupGuard();
     const mode = staleOutputSettings(this.cleanupSettings.staleOutput).mode;
     const startedAt = new Date().toISOString();
@@ -2503,12 +2508,12 @@ export class Daemon {
       mode,
       root: this.cfg.root ? [this.cfg.root, ...(this.cfg.extraRoots ?? [])] : undefined,
       guard,
-      first: this.ffuFirstStep(true, guard, `, alone during a pass that is not low (${trigger}${mode === 'on' ? '' : ', report-only'})`),
+      first: this.ffuFirstStep(true, guard, `, alone during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'} (${trigger}${mode === 'on' ? '' : ', report-only'})`),
       busyNow: this.cleanupBusyNow(),
     });
     // The w6142 review: what the step alone frees shows in the clean-up history, not only in its log line.
     if (run && run.removed.length > 0) {
-      const e = { at: new Date().toISOString(), trigger, ffuFirstAlone: true, startedAt, removed: run.removed.length, freedBytes: run.bytes, items: run.removed.map((r) => r.path) };
+      const e = { at: new Date().toISOString(), trigger, ffuFirstAlone: true, ...(duringLow ? { duringLow: true } : {}), startedAt, removed: run.removed.length, freedBytes: run.bytes, items: run.removed.map((r) => r.path) };
       appendCleanupLog(appDirOfConfig(this.cfg), e);
       // w6166: the portal keeps it too, as it keeps every pass (portal_logs cleanup).
       this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });

@@ -2269,6 +2269,14 @@ export interface CleanupSummary {
   freeReadAt?: string;
   /** The pass's interval in minutes, set when the pass ran longer than it (w6551). */
   overranMinutes?: number;
+  /** w8603: a pass a daemon restart cut off (cutOffEntry): its step, how long it was in it, and the line that says so. */
+  cutOff?: boolean;
+  cutOffStep?: string;
+  cutOffStepMs?: number;
+  text?: string;
+  /** w6044/w8603: the released ffu slots' first step run alone beside a pass; duringLow when that pass was low. */
+  ffuFirstAlone?: boolean;
+  duringLow?: boolean;
 }
 
 export interface DrainStatus {
