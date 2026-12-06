@@ -1465,6 +1465,28 @@ export function describeCutOff(m: PassMarker, now: number): string {
   return `clean-up: the previous ${m.trigger} pass, started ${new Date(m.startedAt).toISOString().slice(0, 16).replace('T', ' ')}Z, was cut off ${min} min later${step}, before it finished: ${gone}${done} (w5795)`;
 }
 
+/**
+ * w8603: the clean-up history entry for a pass a restart cut off, for the machine's cleanup-log.jsonl and the portal's
+ * (portal_logs cleanup). Before w8603 only the machine's own log had it, with removed 0 whatever the pass had removed, so
+ * from the portal a machine whose passes a deploy restart cut off showed no pass at all (m5 and m3, 2026-12-06). It
+ * carries the step the pass was in, how long it ran, the steps it had finished and what it had removed by then.
+ */
+export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown> {
+  return {
+    at: new Date(now).toISOString(),
+    trigger: m.trigger,
+    cutOff: true,
+    startedAt: new Date(m.startedAt).toISOString(),
+    passMs: Math.max(0, now - m.startedAt),
+    ...(m.step ? { cutOffStep: m.step } : {}),
+    ...(m.step && m.stepAt !== undefined ? { cutOffStepMs: Math.max(0, now - m.stepAt) } : {}),
+    ...(m.done && Object.keys(m.done).length ? { phasesMs: m.done } : {}),
+    removed: m.soFar?.removed ?? 0,
+    freedBytes: m.soFar?.bytes ?? 0,
+    text: describeCutOff(m, now),
+  };
+}
+
 // ---------------------------------------------------------------- the runner
 
 const GB = 1024 ** 3;
