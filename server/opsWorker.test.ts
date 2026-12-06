@@ -1450,7 +1450,7 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuSlotLease: 'on' }), ['--ffu-slot-lease on'], 'every OS');
   assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps what daemon.json has');
   // w8623: the delete rules' three switches, each alone a valid update over the link on every OS (off, warn or on and nothing else), and the ssh route carries it too.
-  for (const [key, snake, win, sh] of [['ffuTakeSweep', 'ffu_take_sweep', '-FfuTakeSweep', '--ffu-take-sweep'], ['ffuFirstSweep', 'ffu_first_sweep', '-FfuFirstSweep', '--ffu-first-sweep'], ['deadSlotCache', 'dead_slot_cache', '-DeadSlotCache', '--dead-slot-cache']] as const) {
+  for (const [key, snake, win, sh] of [['ffuTakeSweep', 'ffu_take_sweep', '-FfuTakeSweep', '--ffu-take-sweep'], ['ffuFirstSweep', 'ffu_first_sweep', '-FfuFirstSweep', '--ffu-first-sweep'], ['deadSlotCache', 'dead_slot_cache', '-DeadSlotCache', '--dead-slot-cache'], ['runnerTargetCap', 'runner_target_cap', '-RunnerTargetCap', '--runner-target-cap']] as const) {
     for (const m of ['off', 'warn', 'on'] as const) {
       ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', [key]: m });
       assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { [key]: m } }, `${key} ${m}`);

@@ -2869,6 +2869,8 @@ export interface UpdateFlags {
   ffuFirstSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `deadSlotCacheMode` (w8594, the slot caches' removal of a dead slot cache), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
   deadSlotCache?: 'off' | 'warn' | 'on';
+  /** w8741: daemon.json `runnerTargetMode` (w6291, rule ffu-runner-target: an idle FFU CI runner's cargo target, its stale units then the 24 GB cap), every OS: off (the daemon's default), warn (lists what on would take, ffu-runner-sweep-warn.json counts misses) or on, which deletes. Takes effect at the daemon's next start. */
+  runnerTargetCap?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json helperHeal: on (unset) is the heal, an unattended update that finds the machine off the installer's helper baseline (firewall rules, slot config, the portal's key) makes them again in one administrator prompt, asked again after a decline only when something new is missing; warn only reports, on every update and tools run; off says nothing. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json machineConfig: warn (unset) reports where daemon.json is off the machine config; enforce has every update take the file's chosen keys (docs/machine-config.md). */
@@ -3173,8 +3175,8 @@ export function ffuSlotLeaseFlag(v: string | undefined): 'off' | 'on' | undefine
   return v;
 }
 
-/** `--ffu-take-sweep off|warn|on`, `--ffu-first-sweep` and `--dead-slot-cache` (w8623): anything else is refused, never guessed at. Exported for tests. */
-export function sweepModeFlag(flag: 'ffu-take-sweep' | 'ffu-first-sweep' | 'dead-slot-cache', v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+/** `--ffu-take-sweep off|warn|on`, `--ffu-first-sweep`, `--dead-slot-cache` (w8623) and `--runner-target-cap` (w8741): anything else is refused, never guessed at. Exported for tests. */
+export function sweepModeFlag(flag: 'ffu-take-sweep' | 'ffu-first-sweep' | 'dead-slot-cache' | 'runner-target-cap', v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
   if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--${flag} is off, warn or on, not "${v}"`);
   return v;
@@ -3301,16 +3303,17 @@ export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'o
 }
 
 /**
- * daemon.json with the delete rules' switches set (w8623: ffuTakeSweepMode, ffuFirstSweepMode, deadSlotCacheMode), every
+ * daemon.json with the delete rules' switches set (w8623: ffuTakeSweepMode, ffuFirstSweepMode, deadSlotCacheMode; w8741: runnerTargetMode), every
  * platform; one named stays as daemon.json has it otherwise. None is a HEAL key (shared/machineStandard.ts), so no
  * machineStandardKeep entry is made: the heal never raises them. Exported for tests.
  */
-export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateFlags, 'ffuTakeSweep' | 'ffuFirstSweep' | 'deadSlotCache'>): Record<string, unknown> {
+export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateFlags, 'ffuTakeSweep' | 'ffuFirstSweep' | 'deadSlotCache' | 'runnerTargetCap'>): Record<string, unknown> {
   return {
     ...config,
     ...(f.ffuTakeSweep ? { ffuTakeSweepMode: f.ffuTakeSweep } : {}),
     ...(f.ffuFirstSweep ? { ffuFirstSweepMode: f.ffuFirstSweep } : {}),
     ...(f.deadSlotCache ? { deadSlotCacheMode: f.deadSlotCache } : {}),
+    ...(f.runnerTargetCap ? { runnerTargetMode: f.runnerTargetCap } : {}),
   };
 }
 
@@ -3857,6 +3860,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.ffuTakeSweep) say(`ffu take sweep: ${f.ffuTakeSweep}`);
   if (f.ffuFirstSweep) say(`ffu first sweep: ${f.ffuFirstSweep}`);
   if (f.deadSlotCache) say(`dead slot cache: ${f.deadSlotCache}`);
+  if (f.runnerTargetCap) say(`runner target cap: ${f.runnerTargetCap}`);
   if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
   if (f.machineConfig) say(`machine config: ${f.machineConfig}`);
   if (f.machineConfigWriters) say(`machine config writers: ${f.machineConfigWriters}`);
@@ -5411,6 +5415,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the cleanup first step's sweep of the ffu slots) and deadSlotCacheMode (w8594, a dead slot cache); warn only logs what
              would go, on deletes, off is the way back; takes effect at the daemon's next start; default: as daemon.json has it, warn
              if it has none)
+            [--runner-target-cap off|warn|on] (w8741, every OS: daemon.json runnerTargetMode (w6291, an idle FFU CI runner's cargo
+             target: stale units, then the 24 GB cap); warn only logs what would go, on deletes, off is the way back; takes effect at
+             the daemon's next start; default: as daemon.json has it, off if it has none)
             [--helper-heal off|warn|on] (w6913, Windows: warn reports where the machine is off the installer's helper baseline
              (firewall rules with the agent node tailnet only, the slot config, the portal's key where an sshd runs) and changes nothing;
              on (the default) is the heal: an unattended update that finds it off makes them again in one administrator prompt on
@@ -5598,6 +5605,7 @@ export async function main(argv = process.argv.slice(2)) {
     const ffuTakeSweep = flags.has('ffu-take-sweep') ? sweepModeFlag('ffu-take-sweep', '') : sweepModeFlag('ffu-take-sweep', opts['ffu-take-sweep']);
     const ffuFirstSweep = flags.has('ffu-first-sweep') ? sweepModeFlag('ffu-first-sweep', '') : sweepModeFlag('ffu-first-sweep', opts['ffu-first-sweep']);
     const deadSlotCache = flags.has('dead-slot-cache') ? sweepModeFlag('dead-slot-cache', '') : sweepModeFlag('dead-slot-cache', opts['dead-slot-cache']);
+    const runnerTargetCap = flags.has('runner-target-cap') ? sweepModeFlag('runner-target-cap', '') : sweepModeFlag('runner-target-cap', opts['runner-target-cap']);
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     const machineConfigWriters = flags.has('machine-config-writers') ? machineConfigWritersFlag('') : machineConfigWritersFlag(opts['machine-config-writers']);
@@ -5645,6 +5653,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(ffuTakeSweep ? { ffuTakeSweep } : {}),
       ...(ffuFirstSweep ? { ffuFirstSweep } : {}),
       ...(deadSlotCache ? { deadSlotCache } : {}),
+      ...(runnerTargetCap ? { runnerTargetCap } : {}),
       ...(helperHeal ? { helperHeal } : {}),
       ...(machineConfig ? { machineConfig } : {}),
       ...(machineConfigWriters ? { machineConfigWriters } : {}),

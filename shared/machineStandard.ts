@@ -76,6 +76,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuTakeSweepMode: '"warn"',
   ffuFirstSweepMode: '"warn"',
   deadSlotCacheMode: '"warn"',
+  runnerTargetMode: '"off"',
   machineStandard: '"heal"',
 };
 
