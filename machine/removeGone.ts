@@ -68,7 +68,7 @@ export function runRemoveGone(d: RemoveGoneDeps): Promise<RemoveGoneAnswer> {
     const ms = d.timeoutMs ?? REMOVE_GONE_TIMEOUT_MS;
     const timer = setTimeout(() => {
       // w8518 review: end the unelevated tree (node and its PowerShell), not node alone. An elevated child, or a UAC prompt
-      // still showing, is out of an unelevated daemon's reach: a late "Yes" may still run the removal unread (the After list
+      // still showing, is out of an unelevated daemon's reach: a late "Yes" may still run the removal unread (the Before list
       // of a later run shows it).
       try {
         const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
