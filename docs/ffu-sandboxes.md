@@ -227,6 +227,13 @@ The second review of w8597 added four rules:
   that did not write gets it back only when no waiter of at least its priority asks. Its message says where a rescue put its
   work and that the checkout was detached.
 
+The third review added two more:
+- **Only for a worker with no slot:** the shorter limits free a slot only for a waiter that holds none. A worker that already
+  holds a slot and asks for a second branch has its own clean slot switched, never another worker's slot taken for it.
+- **A partial view and a freed slot:** a take that sees only part of the processes (a Low worker's own take) resets a slot the
+  daemon freed on these limits only within `FREED_FRESH_MS` (3 min) of that free. After that it cannot tell whether the old
+  holder started a process there, so it keeps the slot for the old holder while it runs and used the slot within 2 h.
+
 No rule frees a slot that a running process names (`slotInUse`), not these and not the older ones. That covers a cargo,
 rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.
 - **Where the list comes from:** `Win32_Process` on Windows (`listCommandLinesSync`); on LothDesktop one read took 1.5 to

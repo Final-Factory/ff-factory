@@ -95,6 +95,8 @@ export const FFU_SLOT_IDLE_MS = 2 * 60 * 60_000;
  * slotInUse. Its work is saved first (rescueWork), its target stays warm, and its next take prefers a slot last on its branch.
  */
 export const FFU_SLOT_CONTENDED_IDLE_MS = 25 * 60_000;
+/** w8597 (third review): how long after the daemon's whole-view free a take with a partial view may still reset the slot. */
+export const FREED_FRESH_MS = 3 * 60_000;
 export const FFU_SLOT_CONTENDED_WAIT_MS = 10 * 60_000;
 /**
  * w5885 (lothsahn's note, 2026-11-26: "A worker with two checkouts may lease a second ffu slot, one slot per checkout and per
@@ -836,6 +838,11 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
       if (used > (Date.parse(s.freedAt ?? '') || 0) && d.now() - used < FFU_SLOT_CONTENDED_IDLE_MS) return { free: false, why: `freed from ${s.freedFrom} while others waited, but written to ${mins(d.now() - used)} ago since, so kept for it` };
       const u = slotInUse(d, s, (o.procs ?? d.procs)?.());
       if (u && u !== 'unknown') return { free: false, why: `freed from ${s.freedFrom} while others waited, but ${u}` };
+      // Third review: a partial view (a Low take) cannot see a Medium holder's processes. It takes the slot only within
+      // FREED_FRESH_MS of the daemon's whole-view free, once the old holder no longer runs, or after 2 h unused.
+      const sinceFree = d.now() - (Date.parse(s.freedAt ?? '') || 0);
+      if ((o.partial ?? d.partialView)?.() && sinceFree > FREED_FRESH_MS && d.facts?.live.includes(s.freedFrom) && d.now() - used < FFU_SLOT_IDLE_MS)
+        return { free: false, why: `freed from ${s.freedFrom} while others waited ${mins(sinceFree)} ago, and this take sees only part of the processes, so kept for it` };
     }
     // w6484 (w6510's review of #1500): a holder a sweep freed while it was stopped may resume and edit its old checkout, which
     // the next take would reset; work found in a released slot is saved on a rescue branch first.
@@ -1406,7 +1413,7 @@ function lineOf(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
  * w8597: whether another worker asks for a slot now (`asking`: this take; else a waiter still asking in line), and one read of
  * the process list shared by every slot judged in this call.
  */
-function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean): SlotJudging {
+function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean, never = false): SlotJudging {
   let read: { v: string[] | undefined } | undefined;
   let part: { v: string | undefined } | undefined;
   const active = lineOf(d, st).filter((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS);
@@ -1416,8 +1423,9 @@ function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean): SlotJudg
     // second review: a holder waiting in line for another slot keeps the one it has
     waiting: new Set(active.map((w) => w.session)),
   };
-  const takers = active.filter((w) => heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER).length;
-  if (!asking && !takers) return quiet;
+  // Third review: the shorter limits take a slot only for a worker that has none, never someone's first for another's second
+  const takers = active.filter((w) => heldSlots(st, w.session).length === 0).length;
+  if (never || (!asking && !takers)) return quiet;
   // Review: only when the older rules leave no slot free for another and no new slot can be made (the cap, or the disk): a take
   // with room makes a slot instead of resetting a holder's checkout
   const gb = d.freeGB(d.root);
@@ -1522,7 +1530,9 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     if (!pick) {
       // w8597: this take asks for a slot: if nothing is free and none can be made, the shorter limits apply (contention); one
       // process read for every slot judged
-      const c = contention(d, st, true);
+      // Third review: one that holds a slot already asks for a second branch: its own clean slot switches below, and the
+      // shorter limits never take another worker's slot for a second one (nor read the process list for it)
+      const c = held.length ? contention(d, st, false, true) : contention(d, st, true);
       const verdict = c.verdicts && !c.contended ? new Map(c.verdicts) : new Map(st.slots.map((s) => [s, slotFree(d, s, c)] as const));
       // w7100 (w7321's M2): under enforce a free slot whose checkout the pin refuses is skipped, not picked: picked, its rescue or
       // reset would be refused and every take on this machine would fail on that one slot. It stays as it is, work and all.

@@ -13,7 +13,8 @@
  *   warn: log what a sweep would free, once per slot and holder, and free nothing;
  *   off: nothing.
  * Only holders that no longer run are freed (sweepSlots skips running ones when it has no session); a running holder's stale
- * slot is left to the next take. The sweep runs in a child process, so a failure is a log line and never stops the daemon; the portal's
+ * slot is left to the next take. w8597: except one free on the contended limits (another worker with no slot asks and none is
+ * free), which the sweep frees for the line. The sweep runs in a child process, so a failure is a log line and never stops the daemon; the portal's
  * machines.cleanup.staleOutput.ffuSlotSweep turns it off again with nobody at the machine.
  *
  * w6803: a report that names a rescue not on origin yet (unpushedRescues, due RESCUE_RETRY_MS after its last try) runs a

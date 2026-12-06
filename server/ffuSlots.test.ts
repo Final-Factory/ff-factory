@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, FREED_FRESH_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -2023,4 +2023,45 @@ test('w8597 (second review): a holder waiting in line for a second slot keeps th
   assert.deepEqual(sweepSlots(blind), [], 'unknown state: the shorter limits do not apply');
   const seen = Object.assign(at(root, '', when + 4 * 60_000 + 30_000, { live, owners }), { procs: () => ['explorer.exe'] });
   assert.deepEqual(sweepSlots(seen), ['slot1'], 'with the portal back, aaaa1111 no longer in line, it goes to bbbb2222');
+});
+
+test('w8597 (third review): a holder asking for a second branch switches its own clean slot and never takes another worker\'s idle one for it', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 2 }), { remote }), 'slot1');
+  assert.equal(takeSlot(at(root, 'bbbb2222', NOW, { live, owners, max: 2 }), { remote }), 'slot2');
+  for (const id of ['slot1', 'slot2']) {
+    fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
+    settle(root, id);
+  }
+  const a = Object.assign(at(root, 'aaaa1111', NOW + FFU_SLOT_CONTENDED_IDLE_MS + 60_000, { live, owners, max: 2 }), { procs: () => ['explorer.exe'] });
+  assert.equal(ffuSlotMain(['take', '--branch', 'feat'], a), 0, a.said.join(''));
+  const st = readSlotState(root);
+  assert.equal(st.slots[0].holder, 'aaaa1111');
+  assert.equal(st.slots[0].branch, 'feat', 'its own slot switched');
+  assert.equal(st.slots[1].holder, 'bbbb2222', 'bbbb2222 keeps slot2');
+});
+
+test('w8597 (third review): a take that sees only part of the processes resets a slot the daemon freed while others waited only within 3 min of that, while its old holder still runs', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners }), { remote });
+  fs.mkdirSync(path.join(slotTarget(root, 'slot1'), 'debug'), { recursive: true });
+  settle(root, 'slot1');
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 60_000;
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  const low = (w: number) => Object.assign(at(root, 'bbbb2222', w, { live, owners }), { procs: () => ['explorer.exe'], partialView: partial });
+  assert.equal(ffuSlotMain(['take'], low(when)), 4);
+  const daemon = Object.assign(at(root, '', when + 30_000, { live, owners }), { procs: () => ['explorer.exe'] });
+  assert.deepEqual(sweepSlots(daemon), ['slot1']);
+  // past FREED_FRESH_MS the Low take cannot tell whether aaaa1111 started a process there since: it keeps the slot for it
+  const late = low(when + 30_000 + FREED_FRESH_MS + 60_000);
+  assert.equal(ffuSlotMain(['take'], late), 4, late.said.join(''));
+  assert.match(late.said.join(''), /sees only part of the processes, so kept for it/);
+  // within FREED_FRESH_MS of the daemon's whole-view free it takes it
+  const soon = low(when + 90_000);
+  assert.equal(ffuSlotMain(['take'], soon), 0, soon.said.join(''));
+  assert.equal(readSlotState(root).slots[0].holder, 'bbbb2222');
 });
