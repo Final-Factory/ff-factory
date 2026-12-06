@@ -946,7 +946,11 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
   - The daemon logs `clean-up (<trigger>): pass started` when a pass begins.
   - It writes `cleanup-pass.json` beside `cleanup-state.json` while a pass runs (`passMarkerFile`). A start that finds
     the file logs `clean-up: the previous <trigger> pass, started <time>, was cut off N min later ...`, and the
-    clean-up log gets a `cutOff: true` entry.
+    clean-up log gets a `cutOff: true` entry. Since w8603 the portal gets that entry too (`portal_logs` source `cleanup`),
+    with `passMs`, the step it was in (`cutOffStep`, `cutOffStepMs`), the steps done (`phasesMs`), what it had removed by
+    then (`removed`, `freedBytes`, before w8603 always 0) and the log line (`text`): on 2026-12-06 m3's and m5's passes cut
+    off by deploy restarts showed in no portal log, and finding why took a worker on each machine (`cutOffEntry`,
+    `server/cleanup.ts`).
   - The summary and the log carry `passMs` and `phasesMs`, which time each step: `regular`, `stale` or `cap`, `own`,
     `listed` (sizing what is kept for a person), `remove` and `ownRemove`.
   - The marker carries the step in flight and the steps done, so a cut-off pass names the step that held it: `clean-up:

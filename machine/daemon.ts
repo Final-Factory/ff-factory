@@ -2402,7 +2402,7 @@ export class Daemon {
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
       // w6044 stage 3: a low trigger that meets a pass in flight that is not low runs the released ffu slots' first step alone.
-      firstAlone: (trigger) => this.ffuFirstAlone(trigger),
+      firstAlone: (trigger, duringLow) => this.ffuFirstAlone(trigger, !!duringLow),
     });
   }
 
@@ -2488,8 +2488,10 @@ export class Daemon {
    * w6044 stage 3: the released ffu slots' first step alone, at low, while a pass that is not low runs (CleanupRunner
    * firstAlone). That pass's own first step ran with the 7-day idle rule, and it runs on for an hour or more (BEAST, 2026-11-26).
    * It removes with the stale-output mode on (stage 3b), and what it freed goes in the clean-up history (cleanup-log.jsonl).
+   * w8603: beside a low pass too (`duringLow`), once that pass is past its own first step (m3, 2026-12-06: low and asked
+   * passes sat up to 62 min in their own step while nothing took a released target).
    */
-  private async ffuFirstAlone(trigger: string) {
+  private async ffuFirstAlone(trigger: string, duringLow = false) {
     const guard = this.cleanupGuard();
     const mode = staleOutputSettings(this.cleanupSettings.staleOutput).mode;
     const startedAt = new Date().toISOString();
@@ -2497,12 +2499,12 @@ export class Daemon {
       mode,
       root: this.cfg.root ? [this.cfg.root, ...(this.cfg.extraRoots ?? [])] : undefined,
       guard,
-      first: this.ffuFirstStep(true, guard, `, alone during a pass that is not low (${trigger}${mode === 'on' ? '' : ', report-only'})`),
+      first: this.ffuFirstStep(true, guard, `, alone during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'} (${trigger}${mode === 'on' ? '' : ', report-only'})`),
       busyNow: this.cleanupBusyNow(),
     });
     // The w6142 review: what the step alone frees shows in the clean-up history, not only in its log line.
     if (run && run.removed.length > 0) {
-      const e = { at: new Date().toISOString(), trigger, ffuFirstAlone: true, startedAt, removed: run.removed.length, freedBytes: run.bytes, items: run.removed.map((r) => r.path) };
+      const e = { at: new Date().toISOString(), trigger, ffuFirstAlone: true, ...(duringLow ? { duringLow: true } : {}), startedAt, removed: run.removed.length, freedBytes: run.bytes, items: run.removed.map((r) => r.path) };
       appendCleanupLog(appDirOfConfig(this.cfg), e);
       // w6166: the portal keeps it too, as it keeps every pass (portal_logs cleanup).
       this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });

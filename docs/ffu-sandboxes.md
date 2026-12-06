@@ -507,6 +507,16 @@ slot2 held a 78 GB target. The daemon logs `clean-up: ffu slots first, alone dur
 (w6044): ...`. Stage 3a (#1384) only said its plan; stage 3b removes it with the stale-output mode on (dry-run says it,
 off skips it), and writes what it freed to the clean-up history (`cleanup-log.jsonl`, `ffuFirstAlone: true`).
 
+**Alone beside a low pass too, past its own first step (w8603).** A low pass's own first step runs once, at its start.
+Once the pass is past it (its step callback names a later step: `own`, `regular`, ...), a low-space tick (at most every
+15 min, counted from the pass's start) or an asked or critical pass runs the first step alone beside it as well. The
+daemon logs `clean-up: ffu slots first, alone during a low pass past its own first step (w8603) (<trigger>, ...)`, and the
+history entry carries `duringLow: true`. Why: on m3, 2026-12-06 (its daemon.log, read by w8605), an asked pass from 02:49Z
+and a low pass from 03:42Z sat 51 and 62 min in their `own` step until the 03:41 and 04:44Z deploy restarts cut them off,
+and a low pass from 06:29Z ran on past 07:42Z with the disk at 10 to 15 GB free. Beside those low passes nothing ran the
+first step, so a target released after a pass began stayed until a pass finished, which a restart about every hour kept
+from happening. On m5 an asked pass at 06:50Z was refused "already running" with 8.9 GB free.
+
 The sweep and the trims that go with one pass are one clean-up item. Before w5503 the incremental trim, an item inside the
 swept target, was dropped from the plan, so a slot swept on every pass kept its cache. Measured on LothDesktop at
 2026-11-25 04:40 UTC, before w5499 reached it: the slot targets were 4.1, 19.2, 32.1 and 25.6 GB. Of that, 0, 6.5, 19.9
