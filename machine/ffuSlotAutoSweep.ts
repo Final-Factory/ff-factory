@@ -33,7 +33,7 @@ export interface FfuSlotAutoSweepDeps {
 
 /** The slots a sweep would free now: free by w5885's rule, and held by a session (a released slot needs nothing). */
 export function staleSlotsOf(r: FfuSlotsReport | undefined): FfuSlotsReport['slots'] {
-  // Review of #1500: only holders that no longer run (stopped or gone). A running holder's slot freed with no take behind it
+  // Review of #1500: holders that no longer run (stopped or gone), and since w8597 a running one's only on the contended limits. A running holder's slot freed with no take behind it
   // would lose what that holder writes next to the next take's reset; a take frees and hands it over in one locked step.
   // w8597: and a running holder's slot free on the shorter limits while another worker asks and none is free (contended): the
   // report and the sweep run as the daemon, which sees every process, and the waiter's next take (every 30 s) gets it

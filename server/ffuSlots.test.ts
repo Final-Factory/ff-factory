@@ -837,7 +837,7 @@ function age(root: string, id: string, when: number) {
   const gd = path.resolve(wt, fs.readFileSync(path.join(wt, '.git'), 'utf8').replace(/^gitdir:\s*/, '').trim());
   const t = when / 1000;
   for (const f of ['index', 'HEAD', path.join('logs', 'HEAD')]) if (fs.existsSync(path.join(gd, f))) fs.utimesSync(path.join(gd, f), t, t);
-  for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
+  for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps', 'build', 'incremental']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
 }
 
 test("w6484: the daemon's report frees 2026-11-27's stale holds by itself (a finished holder's pushed slot, a stopped one's 10 uncommitted changes rescued); a live one stays, and a running holder's stale slot is left to a take", async (t) => {
@@ -1831,7 +1831,7 @@ test('w8597: while others wait, a running holder on a working request keeps an u
   assert.equal(git(['show', `${r?.branch}:wip.rs`], remote), '// not committed', 'its work is on origin before the reset');
 });
 
-test('w8597: a process using the slot keeps it for its holder past every limit; an unreadable list keeps the older limits', (t) => {
+test('w8597: a process using the slot keeps it while its holder runs or within 2 h, not for a stray past that; an unreadable list keeps the older limits', (t) => {
   const { root, remote } = world(t);
   takeSlot(at(root, 'aaaa1111', NOW), { remote });
   settle(root, 'slot1');
@@ -1842,14 +1842,18 @@ test('w8597: a process using the slot keeps it for its holder past every limit; 
   const b = at(root, 'bbbb2222', NOW + FFU_SLOT_IDLE_MS + 60_000, { live, owners });
   b.procs = () => ['explorer.exe', build];
   assert.throws(() => takeSlot(b, { remote }), /a running process uses it \(cargo test/, 'a build running in it, past even the 2 h idle limit');
-  // the holder stopped and finished its request while its build still runs: still kept
-  const gone = at(root, 'bbbb2222', NOW + FFU_SLOT_IDLE_MS + 2 * 60_000, { live: ['bbbb2222'], owners: { bbbb2222: own('active') } });
+  // the holder stopped and finished its request while its build still runs: still kept within the 2 h limit
+  const gone = at(root, 'bbbb2222', NOW + 60 * 60_000, { live: ['bbbb2222'], owners: { bbbb2222: own('active') } });
   gone.procs = () => [build];
   assert.throws(() => takeSlot(gone, { remote }), /a running process uses it/);
   // the list cannot be read: 30 min unused is kept as before (the older 2 h limit), not freed on the shorter one
   const blind = at(root, 'bbbb2222', NOW + 30 * 60_000, { live, owners });
   blind.procs = () => undefined;
   assert.throws(() => takeSlot(blind, { remote }), /which runs, used 30 min ago/);
+  // second review: a leftover process naming a gone holder's slot unused past 2 h (no build writes there) keeps it no more
+  const stray = at(root, 'bbbb2222', NOW + FFU_SLOT_IDLE_MS + 2 * 60_000, { live: ['bbbb2222'], owners: { bbbb2222: own('active') } });
+  stray.procs = () => [build];
+  assert.equal(takeSlot(stray, { remote }), 'slot1', stray.said.join(''));
 });
 
 test('w8597: while others wait, a stopped holder (even one on a check-in) or one whose requests all wait gives its slot up after 10 min', (t) => {
@@ -1962,4 +1966,61 @@ test('w8597 (review): the daemon\'s sweep leaves a running holder\'s idle slot a
   const busy = at(root, '', when + 30_000, { live: ['aaaa1111', 'bbbb2222'], owners: { ...owners, bbbb2222: own('active') } });
   busy.procs = () => [build];
   assert.deepEqual(sweepSlots(busy), [], 'the daemon keeps it while the build runs');
+});
+
+test('w8597 (second review): one waiter makes the daemon free one slot, the one unused longest; its holder writing there again gets it back, and no other take resets it under that', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active'), cccc3333: own('active'), dddd4444: own('active') };
+  for (const [who, id] of [['aaaa1111', 'slot1'], ['bbbb2222', 'slot2'], ['cccc3333', 'slot3']] as const) {
+    assert.equal(takeSlot(at(root, who, NOW, { live, owners, max: 3 }), { remote }), id);
+    fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
+  }
+  age(root, 'slot1', NOW - 20 * 60_000);
+  age(root, 'slot2', NOW - 10 * 60_000);
+  age(root, 'slot3', NOW);
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 2 * 60_000;
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  const low = (who: string, w: number) => Object.assign(at(root, who, w, { live, owners, max: 3 }), { procs: () => ['explorer.exe'], partialView: partial });
+  assert.equal(ffuSlotMain(['take'], low('dddd4444', when)), 4);
+  const daemon = Object.assign(at(root, '', when + 30_000, { live, owners, max: 3 }), { procs: () => ['explorer.exe'] });
+  assert.deepEqual(slotsReport(daemon).slots.map((s) => !!s.contended), [true, false, false], 'the report marks only the slot the one waiter can take');
+  assert.deepEqual(sweepSlots(daemon), ['slot1'], 'one waiter: one slot, the one unused longest');
+  // aaaa1111 asks again at once, with dddd4444 still in line: slot1 went to the line, so it is not given back
+  const a = at(root, 'aaaa1111', when + 40_000, { live, owners, max: 3 });
+  assert.equal(ffuSlotMain(['take'], a), 4, a.said.join(''));
+  // aaaa1111 builds there anyway (it was not told): dddd4444's take leaves slot1 alone, and aaaa1111's next take gets it back
+  const tw = (when + 60_000) / 1000;
+  fs.utimesSync(path.join(slotTarget(root, 'slot1'), 'debug'), tw, tw);
+  const dd = low('dddd4444', when + 90_000);
+  assert.equal(ffuSlotMain(['take'], dd), 4, dd.said.join(''));
+  assert.equal(readSlotState(root).slots[0].holder, undefined);
+  const a2 = at(root, 'aaaa1111', when + 100_000, { live, owners, max: 3 });
+  assert.equal(ffuSlotMain(['take'], a2), 0, a2.said.join(''));
+  assert.equal(readSlotState(root).slots[0].holder, 'aaaa1111');
+  assert.match(a2.said.join(''), /gave you back slot1, which a sweep freed while you were unused while other workers waited/);
+});
+
+test('w8597 (second review): a holder waiting in line for a second slot keeps the one it has, and a portal that says nothing of the holders frees nothing on the shorter limits', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { live, owners }), { remote }), 'slot1');
+  fs.mkdirSync(path.join(slotTarget(root, 'slot1'), 'debug'), { recursive: true });
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), 'wip'); // so its own slot cannot switch to the branch
+  settle(root, 'slot1');
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 2 * 60_000;
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  const a = Object.assign(at(root, 'aaaa1111', when, { live, owners }), { procs: () => ['explorer.exe'], partialView: partial });
+  assert.equal(ffuSlotMain(['take', '--branch', 'other'], a), 4, a.said.join(''));
+  const daemon = Object.assign(at(root, '', when + 30_000, { live, owners }), { procs: () => ['explorer.exe'] });
+  assert.deepEqual(sweepSlots(daemon), [], 'aaaa1111 waits in line itself');
+  // bbbb2222 waits too, and aaaa1111 stops asking (its place lapses): the portal disconnected, the holder's state is unknown
+  const b = Object.assign(at(root, 'bbbb2222', when + 4 * 60_000, { live, owners }), { procs: () => ['explorer.exe'], partialView: partial });
+  assert.equal(ffuSlotMain(['take'], b), 4);
+  const blind = Object.assign(at(root, '', when + 4 * 60_000 + 30_000, { live, owners }), { procs: () => ['explorer.exe'] });
+  Object.assign(blind.facts!, { connected: false });
+  assert.deepEqual(sweepSlots(blind), [], 'unknown state: the shorter limits do not apply');
+  const seen = Object.assign(at(root, '', when + 4 * 60_000 + 30_000, { live, owners }), { procs: () => ['explorer.exe'] });
+  assert.deepEqual(sweepSlots(seen), ['slot1'], 'with the portal back, aaaa1111 no longer in line, it goes to bbbb2222');
 });

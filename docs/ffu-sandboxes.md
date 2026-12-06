@@ -182,7 +182,7 @@ A slot is free when (`machine/ffuSlots.ts` `slotFree`):
 - the slot went unused for `FFU_SLOT_IDLE_MS` (2 h), whatever its holder does, or
 - while others wait, the shorter limits below (w8597);
 
-and in no case while a running process names the slot (w8597).
+and in no case while a running process names the slot and its holder runs or the slot was used within 2 h (w8597).
 
 **The holder is the session, not its process** (w7295). A holder that does not run now but that a request still waits for
 (`resumable`) while that request is open and not waiting (Working: stopped on a wake_me check-in, or between its process's
@@ -215,6 +215,17 @@ and no new slot can be made (the cap, or under 40 GB free, `FFU_NEW_SLOT_MIN_FRE
   `FFU_SLOT_CONTENDED_WAIT_MS` (10 min).
 
 A take with room makes a new slot instead (review of w8597: a take freed an idle holder's slot with room for a new one).
+The second review of w8597 added four rules:
+- **No more than the line needs:** a sweep frees on these limits only as many slots as the workers asking can take.
+  A stopped or waiting holder's slot goes before a running one's, and the one unused longest first (`limitContended`). A take
+  picks the one unused longest.
+- **One waiting in line keeps its own:** a holder that is itself in line for another slot keeps the one it has.
+- **The portal must know the holder:** with no word from the portal on holders (disconnected: state unknown), these limits
+  free nothing.
+- **A freed holder that goes on working:** a running holder freed so is not told. If it writes in the slot afterwards, or a
+  process names the slot, no other take resets it until it goes unused for 25 min again. Its own next take gets it back. One
+  that did not write gets it back only when no waiter of at least its priority asks. Its message says where a rescue put its
+  work and that the checkout was detached.
 
 No rule frees a slot that a running process names (`slotInUse`), not these and not the older ones. That covers a cargo,
 rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.
@@ -230,8 +241,12 @@ rustc or linker writing into its target, a test binary from it, or a process who
 - **Not checked:** a process's working folder, only its command line. A cargo started in the checkout with no path on its
   command line is seen through its rustc children (`--out-dir`) and its test binaries, not during its first fingerprint
   checks.
-- **No upper limit:** a slot a long-lived process names (a forgotten `ffu-server` from its `bin`) stays held. FF Factory
-  ends a stopped session's processes within minutes, which then frees it.
+- **A ceiling for strays:** a process keeps a slot on the older rules only while its holder runs or the slot was used within
+  `FFU_SLOT_IDLE_MS` (2 h). A leftover process naming a gone holder's slot, with nothing written there for longer, keeps it
+  no more. A real build writes in its target all the time.
+- **Waiting on a check-in:** a waiter that stops asking (a wake_me instead of `take --wait`) loses its place after 3 min,
+  as before, so strict priority holds only for waiters that keep asking.
+- **Process-list timeout:** 20 s, well inside the report's 60 s.
 
 A freed holder's work is saved on a rescue branch first, and its target stays warm. A stopped holder freed so resumes with
 its checkout under someone else: its next `take` tells it where its work went (`rescue/ffu-slot/...`). "Unused" now also
