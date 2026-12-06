@@ -16,7 +16,7 @@ import { checkTiming } from './timingGuard.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
 import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
-import { heldSlots, readSlotState, slotDir } from '../machine/ffuSlots.ts';
+import { heldSlots, readSlotState, slotDir, slotWriteRefusal } from '../machine/ffuSlots.ts';
 import { checkTimedAsk, type TimedAskState } from './timedAsk.ts';
 import { checkDetachedBench } from './benchDetachGuard.ts';
 import { checkChecksRead, checkTimedSleep } from './waitGuard.ts';
@@ -420,6 +420,12 @@ export function sandboxGuard(opts: {
         const t = norm(target);
         for (const p of protectedPaths) {
           if (t === p || t.startsWith(p + '/')) return deny(`${target} is inside protected path ${p}.`);
+        }
+        // w8597 (sixth review): a holder the daemon freed while others waited is not told until its next take; an edit it makes in
+        // that checkout, now another worker's or released, is refused like a git write there
+        if (opts.session) {
+          const other = slotWriteRefusal(path.dirname(target), opts.session, tool);
+          if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return deny(other);
         }
         // w3257: no new file outside the sandbox and the worker's own temp folder (a probe at a guessed path stays behind).
         if (tool === 'Write' && opts.workerRoot && opts.env?.TMPDIR) {

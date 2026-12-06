@@ -1817,6 +1817,7 @@ test('w8597: while others wait, a running holder on a working request keeps an u
   const { root, remote } = world(t);
   takeSlot(at(root, 'aaaa1111', NOW), { branch: 'feat', remote });
   fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
+  fs.utimesSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), NOW / 1000, NOW / 1000); // edited at NOW, however long the run
   settle(root, 'slot1');
   const live = ['aaaa1111', 'bbbb2222'];
   const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
@@ -2009,6 +2010,7 @@ test('w8597 (second review): a holder waiting in line for a second slot keeps th
   assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { live, owners }), { remote }), 'slot1');
   fs.mkdirSync(path.join(slotTarget(root, 'slot1'), 'debug'), { recursive: true });
   fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), 'wip'); // so its own slot cannot switch to the branch
+  fs.utimesSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), NOW / 1000, NOW / 1000); // edited at NOW, however long the run
   settle(root, 'slot1');
   const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 2 * 60_000;
   const partial = () => 'at low integrity the process list is partial (w8544)';

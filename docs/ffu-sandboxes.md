@@ -257,13 +257,19 @@ The fifth review added:
   second branch does not take a slot freed on these limits, and does not stand ahead of it in line for one.
 - **Edits keep a held slot too:** a held slot past the shorter limit by git and target times is kept while a file `git status`
   lists was changed within the limit. The old holder's take-back counts edits as writes too.
-- **The build guard refuses cargo in a slot checkout another session holds or none holds** (`slotWriteRefusal`), so a freed
-  holder that was not told cannot build in the checkout handed to another.
+- **The guards refuse a freed holder's writes in the checkout handed to another** (`slotWriteRefusal`): a cargo whose folder,
+  `cd` or `--manifest-path` names a slot checkout another session holds or none holds (`checkFfuBuildOutsideSlot`, sixth
+  review), and an Edit, Write or NotebookEdit there (`server/guard.ts`, sixth review), as the slot's git hooks refuse its
+  commits. A freed holder is told on its next take.
+- **Lothsahn's w8597 ask overrides w7295 under contention:** a holder stopped on a check-in keeps its slot however long only
+  while nobody waits; with a waiter it gives it up after 10 min, its work rescued first.
 - **A stray process keeps a freed slot no longer than 2 h**, as it keeps a held one.
 - Still open: a waiter on a check-in longer than 3 min loses its place in line, and `freedChecked` is stamped only with the
-  auto sweep on.
+  auto sweep on. A rescue whose push fails still frees the slot: the work stays on the rescue branch in the shared clone and
+  a later sweep pushes it again (w6803), as for the older rules.
 
-No rule frees a slot that a running process names (`slotInUse`), not these and not the older ones. That covers a cargo,
+No rule frees a slot that a running process names (`slotInUse`) while its holder runs or within 2 h of its last use, not
+these and not the older ones. That covers a cargo,
 rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.
 - **Where the list comes from:** `Win32_Process` on Windows (`listCommandLinesSync`); on LothDesktop one read took 1.5 to
   3.1 s for about 300 processes. On macOS and Linux it is `ps -axww`.

@@ -428,9 +428,14 @@ export function checkFfuBuildOutsideSlot(cmd: string, cwd: string | undefined, c
     if (!ctx.root) return undefined;
     // w8597 (fifth review): a holder the daemon freed while others waited is not told until its next take; a cargo it starts in
     // that checkout, now another's or released, is refused like a git write there (slotWriteRefusal)
-    if (cwd && ffuSlotFenced(ctx) && /(^|[\s;&|(])cargo(\.exe)?(\s|$)/i.test(cmd)) {
-      const other = slotWriteRefusal(cwd, ctx.session, '`cargo`');
-      if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return other;
+    // sixth review: also a slot checkout the command names (`cd <slot>/ffu && cargo`, `--manifest-path <slot>/ffu/...`), in any
+    // spelling (Windows, forward slashes, Git Bash): its slot id is read from the name and the checkout built from this root
+    if (ffuSlotFenced(ctx) && /(^|[\s;&|(])cargo(\.exe)?(\s|$)/i.test(cmd)) {
+      const named = [...cmd.matchAll(/ffu-sandboxes[\\/]+(slot\d+)(?![\w-])/gi)].map((m) => path.join(ctx.root!, FFU_SLOTS_DIR, m[1]!.toLowerCase(), 'ffu'));
+      for (const dir of [...(cwd ? [cwd] : []), ...named]) {
+        const other = slotWriteRefusal(dir, ctx.session, '`cargo`');
+        if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return other;
+      }
     }
     const builds = ffuBuildsOutsideSlots(cmd, cwd, path.join(ctx.root, FFU_SLOTS_DIR), ctx.env, ctx.read);
     if (!builds.length) return undefined;

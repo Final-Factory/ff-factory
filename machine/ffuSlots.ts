@@ -920,6 +920,9 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   // start on an FF Factory update, is resumable with its request open (Working, as the portal said): it keeps its slot however long the stop. On
   // biscuit (2026-11-30) the daemon's sweep freed w7254's dfb35944 from slot3 during a 90 min check-in, and the take it made on
   // resuming reset the docs it had written there since. A waiting holder (blocked, a question, queued) keeps the grace below.
+  // w8597 (lothsahn: a holder that is stopped or waiting on CI gives up its slot while others wait): this holds only while nobody
+  // else waits. The contended rule above frees such a slot after FFU_SLOT_CONTENDED_WAIT_MS, its work rescued first, and the
+  // guards refuse its cargo, edits and git writes in that checkout once it is another's or released.
   if (!live && state === 'working' && f.resumable?.includes(s.holder)) return { free: false, why: `held by ${s.holder}, stopped until its check-in or restart with its request open, used ${mins(idle)} ago` };
   if (!live && !workOf()) return keep() ?? { free: true, why: `held by ${s.holder}, which no longer runs, and its work is pushed` };
   if ((!live || state === 'waiting') && idle > FFU_SLOT_WAIT_GRACE_MS) return keep() ?? free(`held by ${s.holder}, ${live ? 'which waits' : 'which no longer runs'}, unused for ${mins(idle)}`);

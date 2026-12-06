@@ -316,3 +316,14 @@ test('w8597 (fifth review): cargo in a slot checkout another session holds, or n
   fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
   assert.equal(checkFfuBuildOutsideSlot('git status', co, m.ctx), undefined, 'not a cargo command');
 });
+
+test('w8597 (sixth review): cargo aimed at another session\'s slot checkout by a cd or --manifest-path is refused too', (t) => {
+  const m = machine(t, { holder: 'aaaa1111' });
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
+  const fwdSlot = path.join(m.slots, 'slot1', 'ffu').replace(/\\/g, '/');
+  const bash = /^[A-Za-z]:/.test(fwdSlot) ? `/${fwdSlot[0]!.toLowerCase()}${fwdSlot.slice(2)}` : fwdSlot;
+  for (const cmd of [`cd "${path.join(m.slots, 'slot1', 'ffu')}" && cargo build -p ffu-sim`, `cd ${bash} && cargo test`, `cargo build --manifest-path ${fwdSlot}/Cargo.toml`])
+    assert.match(checkFfuBuildOutsideSlot(cmd, m.tmp, m.ctx) ?? '', /refused: `cargo` in ffu slot slot1 .*bbbb2222/, cmd);
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder aaaa1111\nbranch\n');
+  assert.equal(checkFfuBuildOutsideSlot(`cd ${bash} && cargo test`, m.tmp, m.ctx), undefined, 'its own slot');
+});
