@@ -11,6 +11,8 @@
 import { desktopLacks, needsWindow, pairDrivesMenus, windowLacks, type DesktopSession } from './desktop.ts';
 import { steamAccountText, steamLacks, steamSignedIn, type SteamClient } from './steam.ts';
 import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
+import { affirmedMention } from './mentions.ts';
+import { workBarText, type WorkBar, type WorkBars } from './workSettings.ts';
 import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
 
 /**
@@ -367,8 +369,12 @@ export interface RoomFit {
   noTimedRuns?: string;
   /** Why it runs no game players (w4621, Machine.noPlayers; m3 by default): a pair run, whose every leg runs one, never goes there. */
   noPlayers?: string;
-  /** Why it takes no build or test work (w8420, server/machines.ts NO_BUILD_WORK; LothLaptop): only read-only agent work goes there. */
+  /** Why it takes no build or test work (w8420; the noBuildWork setting, shared/workSettings.ts): only read-only agent work goes there. */
   noBuildWork?: string;
+  /** Why it takes no load tests (w8509; the noLoadTests setting): no load, stress or soak test and no timed run goes there. */
+  noLoadTests?: string;
+  /** Why it takes no GPU work (w8509; the noGpuWork setting): no editor, player, pair leg, player build, window or timed run. */
+  noGpuWork?: string;
   /** Its Steam client as its daemon reported it (w2459); absent: not reported, which no pair that needs Steam fits. */
   steam?: SteamClient;
   /** Its desktop session (w2459, shared/desktop.ts): a pair run that clicks the game's menus goes only where it is unlocked. */
@@ -562,10 +568,9 @@ export function legacyUnfitWhy(pair: Pick<WorkPair, 'legacyData'>, id: string, f
 }
 
 /**
- * w8420: what makes `w` build or test work, which a computer that takes none (server/machines.ts NO_BUILD_WORK, LothLaptop:
- * lothsahn, "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it") never gets; undefined
- * for read-only agent work (an agent slot, not FFU, no player, no timing, no window), which still goes there. `text`: the
- * start's prompt, read with the request's words.
+ * w8420: what makes `w` build or test work, which a computer with the noBuildWork setting (shared/workSettings.ts) never
+ * gets; undefined for read-only agent work (an agent slot, not FFU, no player, no timing, no window), which still goes there.
+ * `text`: the start's prompt, read with the request's words.
  */
 export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedMark' | 'timedLeg' | 'repo' | 'windowMark' | 'liveView' | 'build'>> & { pair?: unknown }) | undefined, text = ''): string | undefined {
   if (!w) return 'game-repo work (a game sandbox and its Unity editor)';
@@ -580,7 +585,64 @@ export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'no
 }
 
 /** The one refusal line for build or test work on a computer that takes none (w8420). */
-export const noBuildWorkText = (id: string, why: string, what: string) => `${id} takes no build or test work (${why}${/\bw8420\b/.test(why) ? '' : '; w8420'}), and this is ${what}: only read-only agent work goes there`;
+export const noBuildWorkText = (id: string, why: string, what: string) => workBarText(id, { key: 'noBuildWork', why, what });
+
+/**
+ * w8509: what makes `w` GPU work, which a computer with the noGpuWork setting (LothLaptop by default: its integrated GPU)
+ * never gets: game-repo work (a Unity editor), a pair run (game players), a timed run (built players), Live view, a player
+ * build (Unity) or anything that draws a window or captures one. Undefined for CPU work: FFU cargo builds and tests, headless
+ * agent work, reading.
+ */
+export function gpuWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): string | undefined {
+  if (!w || needsOf(w) === 'game') return 'game-repo work (a game sandbox and its Unity editor)';
+  if (w.pair) return 'a pair run (game players on two computers)';
+  if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe, on built players)';
+  if (needsLive(w, text)) return 'Live view work (an editor with a window)';
+  if (needsBuild(w, text)) return 'a player build';
+  if (needsWindow(w, text)) return 'work that draws a window or captures one';
+  return undefined;
+}
+
+/** Words that name a load test (w8509), other than to rule one out ("no load tests"). */
+const LOAD_WORDS: readonly RegExp[] = [
+  /\b(load|stress|soak|saturation|burn-?in|torture)[- ]?(test|tests|testing|run|runs)\b/i,
+  /\bcpu[- ]saturat/i,
+  /\bbenchmark(s|ing)?\b/i,
+];
+
+/**
+ * w8509: what makes `w` a load test, which a computer with the noLoadTests setting (LothLaptop and BEAST by default) never
+ * gets: a timed run (a benchmark, a perf A/B or a probe saturates the computer), or words that name a load, stress, soak or
+ * CPU-saturation test or a benchmark. Undefined for ordinary builds and tests.
+ */
+export function loadWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): string | undefined {
+  if (!w) return undefined;
+  if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe)';
+  const words = [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text];
+  if (words.some((t) => !!t && LOAD_WORDS.some((re) => affirmedMention(t, re)))) return 'a load, stress, soak or benchmark run';
+  return undefined;
+}
+
+/**
+ * w8509: the first setting of a computer's (`bars`) that bars `w`, or undefined when it may run there: noBuildWork bars
+ * build and test work (buildWorkOf), noGpuWork GPU work (gpuWorkOf), noLoadTests load tests (loadWorkOf).
+ */
+export function barredWorkOf(bars: WorkBars | undefined, w: Parameters<typeof buildWorkOf>[0], text = ''): WorkBar | undefined {
+  if (!bars) return undefined;
+  if (bars.noBuildWork) {
+    const what = buildWorkOf(w, text);
+    if (what) return { key: 'noBuildWork', why: bars.noBuildWork, what };
+  }
+  if (bars.noGpuWork) {
+    const what = gpuWorkOf(w, text);
+    if (what) return { key: 'noGpuWork', why: bars.noGpuWork, what };
+  }
+  if (bars.noLoadTests) {
+    const what = loadWorkOf(w, text);
+    if (what) return { key: 'noLoadTests', why: bars.noLoadTests, what };
+  }
+  return undefined;
+}
 
 /**
  * Why computer `id` cannot take `w` although it has room (w1944), or undefined when it can: timed work on a computer that
@@ -599,11 +661,9 @@ export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'
     if (why) return why;
   }
   if (!f) return undefined;
-  // w8420: a computer that takes no build or test work (LothLaptop) takes read-only agent work only.
-  if (f.noBuildWork) {
-    const what = buildWorkOf(w);
-    if (what) return noBuildWorkText(id, f.noBuildWork, what);
-  }
+  // w8420, w8509: a computer's work settings (noBuildWork, noGpuWork, noLoadTests) bar the work they name.
+  const bar = barredWorkOf(f, w);
+  if (bar) return workBarText(id, bar);
   // w4621: every leg of a pair run runs a game player (or an FFU client), which a no-players computer (the m3) never runs.
   if (w.pair && f.noPlayers) return `${id} runs no game players (${f.noPlayers}), and every leg of a pair run runs one`;
   // w5965: a player from before w5297 (the 0.50 line) writes the owner's own data folder, which a fenced worker cannot

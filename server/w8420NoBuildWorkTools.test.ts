@@ -1,23 +1,25 @@
 // w8420: the tool paths that put work on a named computer refuse build and test work on one that takes none (LothLaptop):
 // a pair run's leg, message_agent handing a worker there a new request, a timed leg pinned there; and a worker that does
 // start there is told in its first words to work only by reading. The test kit's computers are pc and beast, so pc stands
-// in for LothLaptop here (NO_BUILD_WORK's one entry is lothlaptop).
+// in for LothLaptop here (the noBuildWork setting, w8509, set on pc).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { NO_BUILD_WORK, noBuildWorkOf } from './machines.ts';
+import { WORK_SETTING_DEFAULTS, noBuildWorkOf } from './machines.ts';
 import { agentsRoom, BEN, putRequests, setupOnMachine, startedFor, T0, twoComputers } from './orchestratorsTestKit.ts';
 import type { Machine, MachineSandbox } from '../shared/types.ts';
 import type { Agents } from './agents.ts';
 
 const WHY = 'test: pc stands in for LothLaptop, which takes no build or test work';
 function pcTakesNoBuildWork(t: { after: (fn: () => void) => void }) {
-  (NO_BUILD_WORK as Record<string, string>).pc = WHY;
-  t.after(() => delete (NO_BUILD_WORK as Record<string, string>).pc);
+  WORK_SETTING_DEFAULTS.pc = { noBuildWork: WHY };
+  t.after(() => delete WORK_SETTING_DEFAULTS.pc);
 }
 
 test('w8420: the policy reads any id case (a machine id is lower-case, a person writes LothLaptop)', () => {
-  assert.equal(noBuildWorkOf('LothLaptop'), NO_BUILD_WORK.lothlaptop);
-  assert.equal(noBuildWorkOf({ id: 'LOTHLAPTOP' }), NO_BUILD_WORK.lothlaptop);
+  WORK_SETTING_DEFAULTS.lothlaptop = { ...WORK_SETTING_DEFAULTS.lothlaptop, noBuildWork: WHY };
+  assert.equal(noBuildWorkOf('LothLaptop'), WHY);
+  assert.equal(noBuildWorkOf({ id: 'LOTHLAPTOP' }), WHY);
+  delete WORK_SETTING_DEFAULTS.lothlaptop!.noBuildWork;
 });
 
 test("w8420: a pair run's leg on a computer that takes no build or test work is refused, host or client, and nothing starts", async (t) => {

@@ -746,6 +746,14 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      setting change returns a live read-back; nobody tells the person it is held before the read-back shows it HELD.
      ([machines.md](machines.md), "A person's hold reaches what sets it").
      `placement.avoid` is softer: an avoided computer takes work when nothing else has room, so it does count as room.
+   - **A computer's work settings are `machine_settings`** (w8509; lothsahn: "you should be able to control all 3
+     settings ... so you can adjust load on machines dynamically as things change"). The dispatcher and a person's
+     orchestrator turn `noBuildWork` (no build or test work), `noLoadTests` (no load, stress or benchmark run, no timed run)
+     or `noGpuWork` (no Unity editor, game player, player build, window, capture or timed run; CPU builds, tests and FFU
+     work still go) `on` or `off` for a computer with a `why` (quote the person's words when a person asked), or back to its
+     `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
+     who and why, steers only new work and never ends a running worker; `list_machines` shows all three for every computer,
+     and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
    - **A reserved computer is named too** (w1643, config `placement.minPriority`, [machines.md](machines.md), "Placing
      work"). A computer reserved for high or urgent work is room only for a request whose priority now reaches its level:
      a normal request queued while only it has room is correctly Queued, its reason reads "beast has room but takes urgent

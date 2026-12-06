@@ -3,7 +3,12 @@
 // never name it for game-repo, FFU, timed, player or window work; read-only agent work still goes there.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { NO_BUILD_WORK, noBuildWorkOf, timedPlacementRefusalOf } from './machines.ts';
+import { WORK_SETTING_DEFAULTS, noBuildWorkOf, timedPlacementRefusalOf } from './machines.ts';
+
+// w8509: LothLaptop's default is no load tests and no GPU work now; these tests check the noBuildWork setting (w8420's
+// rule), so this file turns it on there (node --test runs each file in its own process).
+const NB = 'test: the noBuildWork setting, as w8420 had it on LothLaptop';
+WORK_SETTING_DEFAULTS.lothlaptop = { noBuildWork: NB };
 import { busyReasons, capacityLines, fitOf, hasAgentRoom, hasRoom, pickComputer, pickTimed, roomForWork, roomNow, timedLine, type Computer } from './placement.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { moveDecision, type MoveFacts } from './resumeMove.ts';
@@ -37,12 +42,11 @@ const full = (c: Computer): Computer => ({ ...c, freeSandboxes: 0, sandboxes: c.
 const fleet = () => [full(box('beast', 6, 'win32')), full(box('lothdesktop', 10, 'win32')), laptop()];
 const work = (o: Record<string, unknown>) => ({ needs: 'agent' as const, title: 'read the logs', brief: 'read only', notes: [], ...o });
 
-test('w8420: the policy names LothLaptop alone, quoting lothsahn; any id case', () => {
-  assert.deepEqual(Object.keys(NO_BUILD_WORK), ['lothlaptop']);
-  assert.match(noBuildWorkOf('lothlaptop') ?? '', /takes no build or test work.*overheats.*read-only agent work is fine \(w8420\)/);
-  assert.equal(noBuildWorkOf({ id: 'lothlaptop' }), NO_BUILD_WORK.lothlaptop);
+test('w8420, w8509: the noBuildWork setting reads any id case and bars timed work', () => {
+  assert.equal(noBuildWorkOf('lothlaptop'), NB);
+  assert.equal(noBuildWorkOf({ id: 'LothLaptop' }), NB);
   for (const id of ['lothdesktop', 'beast', 'm3', 'm5', 'biscuit', undefined]) assert.equal(noBuildWorkOf(id), undefined, String(id));
-  assert.match(timedPlacementRefusalOf({ id: 'lothlaptop' }) ?? '', /^it takes no build or test work: lothsahn/);
+  assert.match(timedPlacementRefusalOf({ id: 'lothlaptop' }) ?? '', /^it takes no build or test work: test: the noBuildWork/);
 });
 
 test('w8420: no game room on LothLaptop (so no game placement, room move or away move goes there); agent room stays', () => {

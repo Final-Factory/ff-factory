@@ -184,6 +184,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   backstopAt: 'state',
   pause: 'state',
   drain: 'state',
+  workSettings: 'state',
   daemonExtras: 'daemon',
   guard: 'state',
   fence: 'state',

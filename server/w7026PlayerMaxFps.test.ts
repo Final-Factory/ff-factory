@@ -1,4 +1,4 @@
-// w8420: the small timed computer here was lothlaptop, which now takes no build or test work (NO_BUILD_WORK); lunalaptop stands in (it sorts where lothlaptop did).
+// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork and noLoadTests settings, w8509); lunalaptop stands in (it sorts where lothlaptop did).
 // w7026: two per-machine settings for a computer that powers off under its timed legs (LunaLaptop, an ASUS ROG laptop):
 // playerMaxFps caps the frame rate of every player its legs start, and playerRefusedArgs lists launch flags no player
 // there is started with (every leg of its three hard power-offs was started with -force-device-index 1, its Radeon iGPU).

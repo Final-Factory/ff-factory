@@ -1,6 +1,6 @@
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
-import { noBuildWorkOf } from '../shared/noBuildWork.ts';
+import { kindBarOf, setWorkSettingsSource, settingSays } from '../shared/workSettings.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
@@ -251,9 +251,9 @@ export function noPlayersOf(m: Pick<Machine, 'id' | 'noPlayers'>): string | unde
   return m.noPlayers !== undefined ? m.noPlayers.trim() || undefined : NO_PLAYERS[m.id];
 }
 
-// w8420: NO_BUILD_WORK and noBuildWorkOf live in shared/noBuildWork.ts (no imports), so a light module such as
-// server/machinePin.ts reads them without loading this one (CI's identity check runs without node_modules).
-export { NO_BUILD_WORK, noBuildWorkOf } from '../shared/noBuildWork.ts';
+// w8509: the work settings (noBuildWork, noLoadTests, noGpuWork) live in shared/workSettings.ts (no imports), read from each
+// machine's record (Machine.workSettings, set with machine_settings) over WORK_SETTING_DEFAULTS.
+export { WORK_SETTING_DEFAULTS, noBuildWorkOf, noGpuWorkOf, noLoadTestsOf, workBarsOf } from '../shared/workSettings.ts';
 
 /**
  * Why placement sends no timed work to a machine (w1861, w4621): its own no-timed-runs reason, else its no-players one, since
@@ -264,9 +264,9 @@ export { NO_BUILD_WORK, noBuildWorkOf } from '../shared/noBuildWork.ts';
 export function timedPlacementRefusalOf(m: Pick<Machine, 'id' | 'noTimedRuns' | 'noPlayers'>): string | undefined {
   const no = noTimedRunsOf(m);
   if (no) return no;
-  // w8420: timed work is build and test work
-  const nb = noBuildWorkOf(m);
-  if (nb) return `it takes no build or test work: ${nb}`;
+  // w8420, w8509: timed work is build work, GPU work (built players) and a load test
+  const bar = kindBarOf(m, 'timed');
+  if (bar) return `it ${settingSays(bar.key)}: ${bar.why}`;
   const np = noPlayersOf(m);
   return np ? `it runs no game players, and a timed leg runs them: ${np}; w4621` : undefined;
 }
@@ -585,6 +585,8 @@ export class MachineManager {
     this.cfg = cfg;
     this.store = store;
     this.sessions = sessions;
+    // w8509: the work settings read each machine's own entries (machine_settings) over the defaults
+    setWorkSettingsSource((id) => this.store.machines.get(id)?.workSettings);
     sessions.placeFull = (s) => this.placeFull(s);
     this.tokensFile = machineTokensFile(cfg.dataDir);
     this.joins = new JoinCodes(machineJoinsFile(cfg.dataDir));
@@ -1379,10 +1381,10 @@ export class MachineManager {
     const m = this.store.machines.get(id);
     // w1894: no timed leg starts while a person plays there (it would time their game, and its turn would close nothing new)
     const play = this.personPlayOf(id);
-    const nb = noBuildWorkOf(id);
-    const why = (m && noTimedRunsOf(m)) || (nb ? `it takes no build or test work: ${nb}` : undefined) || (play ? `${play.who} is playing Final Factory on it (w1894); timed runs go elsewhere until ${play.graceMinutes} min after the game closes` : undefined);
+    const bar = kindBarOf(id, 'timed');
+    const why = (m && noTimedRunsOf(m)) || (bar ? `it ${settingSays(bar.key)}: ${bar.why}` : undefined) || (play ? `${play.who} is playing Final Factory on it (w1894); timed runs go elsewhere until ${play.graceMinutes} min after the game closes` : undefined);
     if (!why) return undefined;
-    const others = this.list().filter((o) => o.id !== id && o.sandboxRoot && !o.playOnly?.trim() && !noTimedRunsOf(o) && !noBuildWorkOf(o));
+    const others = this.list().filter((o) => o.id !== id && o.sandboxRoot && !o.playOnly?.trim() && !noTimedRunsOf(o) && !kindBarOf(o, 'timed'));
     const elsewhere = [...others.filter((o) => this.isOnline(o.id)), ...others.filter((o) => !this.isOnline(o.id))].map((o) => o.id);
     return { why, elsewhere };
   }

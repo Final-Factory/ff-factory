@@ -1,4 +1,4 @@
-// w8420: the small timed computer here was lothlaptop, which now takes no build or test work (NO_BUILD_WORK); lunalaptop stands in (it sorts where lothlaptop did).
+// w8420: the small timed computer here was lothlaptop, which takes no timed runs (its noGpuWork and noLoadTests settings, w8509); lunalaptop stands in (it sorts where lothlaptop did).
 // w3405: a timed run queued behind another on its daemon says so. ben, 2026-11-07: "File it: show when a timed run is
 // queued behind another". tr_97da01f124 (w3252) sat 'sent' on LothDesktop from 08:38Z behind w3335's tr_d039d7bdc5, whose
 // bench tickets waited behind the nightly and an ffu soak and were never granted; its worker saw only "sent", thought it
