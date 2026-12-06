@@ -13,6 +13,12 @@ export interface FfuMoveDeps {
   /** When each waiting worker was last offered a move (session to ms); kept by the caller across passes. */
   told: Map<string, number>;
   report(text: string): void;
+  /**
+   * w8539: why computer `id`'s work settings (noBuildWork, noGpuWork, noLoadTests; shared/workSettings.ts) bar this waiting
+   * worker's open work, or undefined. Such a computer is never offered: moveWorker would refuse the move (w8509), and the
+   * offer misled the dispatcher (2026-12-05: lothlaptop offered for w8527, a Dyson Bot frame-time A/B, GPU work).
+   */
+  barOf?(info: SessionInfo, id: string): string | undefined;
 }
 
 /**
@@ -47,13 +53,15 @@ export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
   const told: string[] = [];
   for (const o of offers) {
     if (d.told.has(o.session)) continue;
-    const to = o.to.filter((id) => (left.get(id) ?? 0) > 0);
-    if (!to.length) continue;
+    if (!o.to.some((id) => (left.get(id) ?? 0) > 0)) continue;
     const info = d.session(o.session);
     if (!info || info.kind !== 'worker' || !info.machineId || !info.machineSandbox || placeId(info.machineId) !== placeId(o.from)) continue;
     if (isMidTurn(info) || info.pendingPermissions.length) continue;
     const reqs = d.openWork(info);
     if (!reqs.length) continue;
+    // w8539: never a computer whose work settings bar this worker's work (a GPU or timed FFU waiter is not offered lothlaptop)
+    const to = o.to.filter((id) => (left.get(id) ?? 0) > 0 && !d.barOf?.(info, id));
+    if (!to.length) continue;
     d.told.set(o.session, now);
     left.set(to[0]!, (left.get(to[0]!) ?? 1) - 1);
     const mins = Math.round((now - Date.parse(o.since)) / 60_000);

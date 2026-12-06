@@ -587,6 +587,24 @@ export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'no
 /** The one refusal line for build or test work on a computer that takes none (w8420). */
 export const noBuildWorkText = (id: string, why: string, what: string) => workBarText(id, { key: 'noBuildWork', why, what });
 
+/** w8539: FFU words that render on the GPU without a window (WINDOW_WORDS in shared/desktop.ts covers windows, screenshots, clips). */
+const FFU_RENDER_WORDS: readonly RegExp[] = [
+  /\boffscreen\s+(?:renders?|stills?|captures?|frames?)\b/i,
+  /\b(?:take|takes|taking|capture|captures|capturing|render|renders|rendering)\s+(?:an?\s+|the\s+|its\s+)?(?:\w+\s+)?(?:stills?|clips?)\b/i,
+  /\bstills\b/i,
+];
+/**
+ * w8539: FFU timing words TIMED_WORDS misses ("frame-time A/B of the Dyson Bot", w8527: a hyphen, and an A/B with no run, test
+ * or leg after it). Kept to FFU work, so no game request newly reads as timed placement.
+ */
+const FFU_TIMED_WORDS: readonly RegExp[] = [/\bframe[- ]times?\b/i, /\ba\/b\b/i, /\bframe[- ]?rates?\b/i];
+function mentionsFfuRender(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, text: string): boolean {
+  return [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text].some((t) => !!t && FFU_RENDER_WORDS.some((re) => affirmedMention(t, re)));
+}
+function mentionsFfuTiming(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, text: string): boolean {
+  return [w.title, w.brief, ...(w.notes ?? []).map((n) => n.text), text].some((t) => !!t && FFU_TIMED_WORDS.some((re) => affirmedMention(t, re)));
+}
+
 /**
  * w8509: what makes `w` GPU work, which a computer with the noGpuWork setting (LothLaptop by default: its integrated GPU)
  * never gets: game-repo work (a Unity editor), a pair run (game players), a timed run (built players), Live view, a player
@@ -597,6 +615,10 @@ export function gpuWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): stri
   if (!w || needsOf(w) === 'game') return 'game-repo work (a game sandbox and its Unity editor)';
   if (w.pair) return 'a pair run (game players on two computers)';
   if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe, on built players)';
+  // w8539: needsTimed reads no agent work as timed (it runs no game player), but an FFU frame-time A/B, benchmark or profile
+  // renders FFU on the GPU (w8527, "frame-time A/B of the Dyson Bot", was offered lothlaptop); the same words and denials apply
+  if (isCargoRepo(w.repo) && (needsTimed({ ...(w as Parameters<typeof needsTimed>[0] & object), needs: 'game' }, text) || mentionsFfuTiming(w, text))) return 'timed FFU work (a frame-time A/B, a benchmark or a profile of the renderer)';
+  if (isCargoRepo(w.repo) && mentionsFfuRender(w, text)) return 'FFU rendering (an offscreen still, a capture or a clip)';
   if (needsLive(w, text)) return 'Live view work (an editor with a window)';
   if (needsBuild(w, text)) return 'a player build';
   if (needsWindow(w, text)) return 'work that draws a window or captures one';

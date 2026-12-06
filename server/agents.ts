@@ -6524,6 +6524,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         told: this.ffuMoveTold,
         // machines.report logs the line itself (server/index.ts), so no console.log here (w7622: it showed twice).
         report: (text) => this.machines.report?.(text),
+        // w8539: as startLost and moveFacts since w8509, a computer whose work settings bar the waiter's work is not offered
+        barOf: (info, id) => {
+          const bar = this.workBarOfWorker(info, id);
+          return bar ? workBarText(id, bar) : undefined;
+        },
       },
       now,
     );

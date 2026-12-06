@@ -7,7 +7,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WORK_SETTING_DEFAULTS, noBuildWorkOf, noGpuWorkOf, noLoadTestsOf, timedPlacementRefusalOf, workBarsOf } from './machines.ts';
 import { busyReasons, fitOf, hasAgentRoom, hasRoom, pickComputer, type Computer } from './placement.ts';
-import { barredWorkOf, unfitWhy } from '../shared/capacity.ts';
+import { barredWorkOf, gpuWorkOf, unfitWhy } from '../shared/capacity.ts';
+import { ffuMovePass } from './ffuMove.ts';
+import type { FfuSlotsReport, SessionInfo } from '../shared/types.ts';
 import { kindBarOf } from '../shared/workSettings.ts';
 import { LOTH, twoComputers } from './orchestratorsTestKit.ts';
 
@@ -162,4 +164,73 @@ test('w8509: noBuildWork set at runtime bars build work; an on entry wins over n
   env.machines.register(rest as Parameters<typeof env.machines.register>[0]);
   assert.equal(env.store.machines.get('pc')!.workSettings?.noBuildWork?.on, true);
   assert.match(noBuildWorkOf('pc') ?? '', /^test: pc is shutting off/);
+});
+
+// w8539: the w7581 ffu move offer skips a computer whose work settings bar the waiter's work. 2026-12-05 19:42:43 (portal
+// journal): lothlaptop was offered for worker 481d1fb0 on w8527, "frame-time A/B of the Dyson Bot", GPU work.
+test('w8539: gpuWorkOf counts an FFU frame-time A/B, benchmark, profile, still or window as GPU work; plain cargo work stays CPU work', () => {
+  const ffu = (title: string, brief = 'in the ffu slot') => work({ repo: 'Final-Factory/ffu', title, brief }) as W;
+  const gpu: [W, RegExp][] = [
+    [ffu("w8499 follow-up: frame-time A/B of the Dyson Bot per-axis sc"), /timed FFU work/],
+    [ffu('FFU belt solver', 'benchmark it before and after the change'), /timed FFU work/],
+    [ffu('Time FFU first-beam hitch before/after warm-up', 'profile the frames'), /timed FFU work/],
+    [ffu('FFU fog walls', 'take stills at d1000 and compare with FF1'), /FFU rendering/],
+    [ffu('FFU: ride a mobile station', 'check it in the ffu window: it draws a window'), /window/],
+  ];
+  for (const [w, re] of gpu) {
+    assert.match(gpuWorkOf(w) ?? '', re, w.title);
+    assert.equal(barredWorkOf(workBarsOf('lothlaptop'), w)?.key, 'noGpuWork', w.title);
+    assert.equal(barredWorkOf(workBarsOf('beast'), w), undefined, `BEAST keeps GPU work: ${w.title}`);
+  }
+  for (const w of [ffu('ffu: fix the belt solver', 'cargo build and cargo test'), ffu('FFU parser fix', 'no frame-time A/B needed, just cargo test'), ffu('FFU hold window', 'the Hold window panel logic; unit tests only'), ffu('FFU belts', 'the belt still stalls at the splitter')])
+    assert.equal(gpuWorkOf(w), undefined, w.title);
+});
+
+test('w8539: the ffu move pass never offers a waiter a computer whose work settings bar its work; a CPU-only waiter is still offered lothlaptop', () => {
+  const NOW = Date.parse('2026-12-05T02:42:43Z');
+  const slots = (free: number): FfuSlotsReport => ({ at: new Date(NOW - 60_000).toISOString(), max: 4, slots: [0, 1, 2, 3].map((i) => (i < free ? { id: `slot${i + 1}`, free: true, stale: false } : { id: `slot${i + 1}`, free: false, stale: false, holder: `h${i}` })) });
+  const waiter = (session: string) => ({ session, since: new Date(NOW - 74 * 60_000).toISOString(), seen: new Date(NOW - 30_000).toISOString() });
+  const reqs: Record<string, W> = {
+    '481d1fb0': work({ id: 'w8527', repo: 'Final-Factory/ffu', title: "w8499 follow-up: frame-time A/B of the Dyson Bot per-axis sc", brief: 'time it before and after' }) as W,
+    de31db6e: work({ id: 'w8524', repo: 'Final-Factory/ffu', title: 'FFU rich asteroid models', brief: 'cargo build and cargo test the import' }) as W,
+  };
+  const run = (sessions: string[], wired: boolean) => {
+    const said: string[] = [];
+    const told = ffuMovePass(
+      {
+        // lothlaptop has the most slots to take, so it is offered first when nothing bars it
+        places: [box('lothdesktop', { ffuSlotFree: false, ffuSlotsFull: 'all 4 held', maxAgents: 10 }), laptop(), box('beast', { ffuSlotFree: true })],
+        statsOf: (id) => ({ ffuSlots: id === 'lothdesktop' ? { ...slots(0), waiters: sessions.map(waiter) } : id === 'lothlaptop' ? slots(4) : slots(2) }),
+        session: (id) => ({ id, kind: 'worker', status: 'idle', machineId: 'lothdesktop', machineSandbox: `agent-${id}`, pendingPermissions: [] }) as unknown as SessionInfo,
+        openWork: (info) => [{ id: String((reqs[info.id] as { id?: string }).id), title: reqs[info.id]!.title }],
+        told: new Map(),
+        report: (t) => said.push(t),
+        ...(wired ? { barOf: (info: SessionInfo, id: string) => barredWorkOf(workBarsOf(id), reqs[info.id])?.why } : {}),
+      },
+      NOW,
+    );
+    return { told, said };
+  };
+  // control: without the settings check the GPU waiter is offered lothlaptop, as on 2026-12-05
+  assert.match(run(['481d1fb0'], false).said[0] ?? '', /stop_agent 481d1fb0 with move_to "lothlaptop"/);
+  const gpu = run(['481d1fb0'], true);
+  assert.deepEqual(gpu.told, ['481d1fb0']);
+  assert.match(gpu.said[0] ?? '', /while beast has one to take\. stop_agent 481d1fb0 with move_to "beast"/);
+  assert.doesNotMatch(gpu.said[0] ?? '', /lothlaptop/);
+  const cpu = run(['de31db6e'], true);
+  assert.match(cpu.said[0] ?? '', /while lothlaptop, beast have one to take\. stop_agent de31db6e with move_to "lothlaptop"/);
+  // a GPU waiter with only lothlaptop free is not offered at all
+  const only = ffuMovePass(
+    {
+      places: [box('lothdesktop', { ffuSlotFree: false, ffuSlotsFull: 'all 4 held' }), laptop()],
+      statsOf: (id) => ({ ffuSlots: id === 'lothdesktop' ? { ...slots(0), waiters: [waiter('481d1fb0')] } : slots(4) }),
+      session: (id) => ({ id, kind: 'worker', status: 'idle', machineId: 'lothdesktop', machineSandbox: 'a', pendingPermissions: [] }) as unknown as SessionInfo,
+      openWork: () => [{ id: 'w8527', title: reqs['481d1fb0']!.title }],
+      told: new Map(),
+      report: () => assert.fail('no offer'),
+      barOf: (info, id) => barredWorkOf(workBarsOf(id), reqs[info.id])?.why,
+    },
+    NOW,
+  );
+  assert.deepEqual(only, []);
 });
