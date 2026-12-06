@@ -41,7 +41,7 @@ function ticket(root: string, name: string, info: Record<string, unknown>) {
   fs.writeFileSync(path.join(d, 'info.json'), JSON.stringify(info));
 }
 
-async function plan(root: string, o: { low?: boolean; procs?: ProcLite[]; timedBusy?: () => string | undefined; alive?: (pid: number) => boolean; runnerLog?: (r: string) => string | undefined } = {}) {
+async function plan(root: string, o: { low?: boolean; critical?: boolean; procs?: ProcLite[]; timedBusy?: () => string | undefined; alive?: (pid: number) => boolean; runnerLog?: (r: string) => string | undefined } = {}) {
   const guard: CleanupGuard = { keep: [path.join(root, 'sandboxes'), path.join(root, 'repo')], inUse: [], home: path.join(root, 'home') };
   return planInstallLeftovers({
     root,
@@ -53,6 +53,7 @@ async function plan(root: string, o: { low?: boolean; procs?: ProcLite[]; timedB
     now: NOW,
     localWork: async () => false,
     low: o.low,
+    ...(o.critical ? { critical: true } : {}),
     heldMinBytes: 0,
     ...(o.timedBusy ? { timedBusy: o.timedBusy } : {}),
     alive: o.alive ?? (() => true),
@@ -184,7 +185,8 @@ test('w3502 ffu-runners: unknown processes keep every runner; job folders used l
   const got = taken(root, await plan(root, { runnerLog: () => idleLog(NOW - HOUR) }));
   assert.ok(got.has('ffu-runners/r1/_work/ffu'));
   assert.ok(!got.has('ffu-runners/r2/_work/ffu'), 'written two hours ago: under runnerWorkDays, the next job reuses its target');
-  assert.ok(taken(root, await plan(root, { low: true, runnerLog: () => idleLog(NOW - HOUR) })).has('ffu-runners/r2/_work/ffu'), 'a low pass takes it once settled');
+  assert.ok(!taken(root, await plan(root, { low: true, runnerLog: () => idleLog(NOW - HOUR) })).has('ffu-runners/r2/_work/ffu'), 'w8507: a low pass above the critical line prunes, it does not take the job folder');
+  assert.ok(taken(root, await plan(root, { low: true, critical: true, runnerLog: () => idleLog(NOW - HOUR) })).has('ffu-runners/r2/_work/ffu'), 'a critical pass takes it once settled');
 });
 
 test('w3502: seed/Library is never planned, and every new rule\'s item stays inside the install folder (w896)', async (t) => {
@@ -192,7 +194,7 @@ test('w3502: seed/Library is never planned, and every new rule\'s item stays ins
   timingTree(root);
   runnersTree(root);
   put(root, 'seed/Library/ArtifactDB', 30 * 24);
-  const p = await plan(root, { low: true, runnerLog: () => idleLog(NOW - HOUR) });
+  const p = await plan(root, { low: true, critical: true, runnerLog: () => idleLog(NOW - HOUR) });
   const got = taken(root, p);
   assert.ok(got.size > 0);
   for (const x of got) assert.ok(!x.startsWith('seed'), `the Library seed warms new sandboxes: ${x}`);
@@ -238,7 +240,7 @@ test('w5502: a job handed out between the plan and the rename keeps its job fold
   assert.equal(await runnerBusyNow(async () => undefined)({ rule: 'timing-cache' }), undefined);
 });
 
-test("w5929: machine_cleanup's asked pass takes an idle runner's job folder written hours ago on a disk that is not low; a busy runner still keeps it", async (t) => {
+test("w5929/w8507: machine_cleanup's asked pass takes an idle runner's job folder written hours ago only when critical; a busy runner still keeps it", async (t) => {
   const root = install(t);
   runnersTree(root);
   // LothDesktop's case (w5911): V: well above the soft threshold, the job folders hours old, far under runnerWorkDays.
@@ -252,9 +254,9 @@ test("w5929: machine_cleanup's asked pass takes an idle runner's job folder writ
     diskPaths: () => [root],
     statfs: async () => ({ free: 170 * 2 ** 30, total: 360 * 2 ** 30 }),
     // The daemon's pass hands `low` to planInstallLeftovers (machine/daemon.ts, the stale step); this one plans and removes nothing.
-    pass: async (low) => {
+    pass: async (low, opts) => {
       seen.push(low);
-      planned = await plan(root, { low, procs, runnerLog: () => idleLog(NOW - HOUR) });
+      planned = await plan(root, { low, critical: !!opts?.critical, procs, runnerLog: () => idleLog(NOW - HOUR) });
       return { removed: [], failed: [], bytes: 0 };
     },
     consumers: async () => [],
@@ -265,16 +267,18 @@ test("w5929: machine_cleanup's asked pass takes an idle runner's job folder writ
   assert.ok(!taken(root, planned!).has('ffu-runners/r1/_work/ffu'), 'the hourly pass keeps it: 2 h is under runnerWorkDays');
   assert.equal((await runner.run('asked'))?.trigger, 'asked');
   assert.deepEqual(seen, [false, true], 'an asked pass is a low one whatever the free space');
+  assert.ok(!taken(root, planned!).has('ffu-runners/r1/_work/ffu'), 'w8507: an asked pass above the critical line keeps the job folder (it prunes stale units)');
+  assert.equal((await runner.run('critical'))?.trigger, 'critical');
   const got = taken(root, planned!);
-  assert.ok(got.has('ffu-runners/r1/_work/ffu'), 'idle r1: its job folder goes on the asked pass');
-  assert.ok(![...got].some((x) => x.startsWith('ffu-runners/r2/')), 'r2 runs a job: kept even on an asked pass');
+  assert.ok(got.has('ffu-runners/r1/_work/ffu'), 'idle r1: its job folder goes on a critical pass');
+  assert.ok(![...got].some((x) => x.startsWith('ffu-runners/r2/')), 'r2 runs a job: kept even on a critical pass');
   for (const x of got) assert.ok(!path.isAbsolute(x) && !x.startsWith('..'), `inside the install folder: ${x}`);
 });
 
 test('w5929: the route a worker is told names machine_cleanup and the two ages, from the settings', () => {
   const s = runnerWorkRoute();
   assert.match(s, /machine_cleanup on this machine/);
-  assert.match(s, /after 14 days untouched, or 15 min when the disk is low/);
+  assert.match(s, /after 14 days untouched, or 15 min when the disk is critically low/);
   assert.match(s, /only while|while no job runs/);
   assert.match(runnerWorkRoute({ runnerWorkDays: 3, lowCacheSettleMinutes: 20 }), /after 3 days untouched, or 20 min/);
 });

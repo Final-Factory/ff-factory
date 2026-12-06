@@ -172,6 +172,22 @@ export interface InstallLeftoverSettings {
    * runner near 24 GB instead of letting it grow until a low pass. 0: no cap.
    */
   runnerTargetCapGB: number;
+  /**
+   * w8507: what a low pass that is not critical does to an idle FFU runner's job folder. 'prune' (the default): its cargo
+   * targets lose their stale units (the runnerTargets sweep at runnerLowKeepHours, narrowing to 15 min only while over
+   * runnerTargetCapGB), and the whole job folder goes only below the critical line or once untouched runnerWorkDays. 'whole':
+   * the rule before w8507, the whole job folder after the settle time. On LothDesktop the low passes took a runner's whole
+   * job folder (10 to 12.6 GB) about 16 times in 29 h (2026-12-05/06, cleanup-log.jsonl), and each next job checked out
+   * afresh (115 to 140 s) and built cold (503 sccache misses, 1815 s on check (Windows), run 47619320025), while runners that
+   * kept theirs missed 12 or 13. lothsahn, 2026-12-06: "Prune only stale build parts; delete the whole workspace only when
+   * critical." daemon.json `runnerLowMode` ("whole") switches back with no code change at the next daemon start.
+   */
+  runnerLowMode: 'prune' | 'whole';
+  /**
+   * w8507: a low pass's window for a runner target's stale units: what no build within this many hours of its newest build
+   * used. 1 h freed 4.5 GB of 2049 units on ffu-lothdesktop-1 (w6291's measure, 2026-11-27), 6 h 0.51 GB.
+   */
+  runnerLowKeepHours: number;
 }
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
@@ -200,16 +216,19 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   ffuFirstSweepMode: 'warn',
   runnerTargetKeepHours: 48,
   runnerTargetCapGB: 24,
+  runnerLowMode: 'prune',
+  runnerLowKeepHours: 1,
 };
 
 /**
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown }): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown }): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
+    ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
   });
 }
 
@@ -233,7 +252,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -260,6 +279,8 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     ffuFirstSweepMode: r.ffuFirstSweepMode === 'off' || r.ffuFirstSweepMode === 'warn' || r.ffuFirstSweepMode === 'on' ? r.ffuFirstSweepMode : d.ffuFirstSweepMode,
     runnerTargetKeepHours: n('runnerTargetKeepHours', 0, 24 * 365),
     runnerTargetCapGB: n('runnerTargetCapGB', 0, 10_000),
+    runnerLowMode: r.runnerLowMode === 'prune' || r.runnerLowMode === 'whole' ? r.runnerLowMode : d.runnerLowMode,
+    runnerLowKeepHours: n('runnerLowKeepHours', 0, 24 * 365),
   };
 }
 
@@ -316,7 +337,7 @@ export function timingHeld(root: string, inFlight?: string, alive: (pid: number)
  * time, with its job check and its rename-aside unchanged.
  */
 export function runnerWorkRoute(s: Pick<InstallLeftoverSettings, 'runnerWorkDays' | 'lowCacheSettleMinutes'> = INSTALL_LEFTOVER_DEFAULTS): string {
-  return `the daemon's rule ffu-runner-work takes it while no job runs: by itself only after ${s.runnerWorkDays} days untouched, or ${s.lowCacheSettleMinutes} min when the disk is low, and at once on a machine_cleanup pass (an asked pass counts as a low one and takes a job folder untouched ${s.lowCacheSettleMinutes} min). On a disk clean-up request of this machine run mcp__machine__machine_cleanup yourself; on any other request it stays until then: name it in your report for the dispatcher's machine_cleanup on this machine`;
+  return `the daemon's rule ffu-runner-work takes it while no job runs: by itself only after ${s.runnerWorkDays} days untouched, or ${s.lowCacheSettleMinutes} min when the disk is critically low (below the pool's disk_critical_gb); a low or machine_cleanup pass above that line prunes the stale units of its cargo target and keeps the job folder warm (w8507). On a disk clean-up request of this machine run mcp__machine__machine_cleanup yourself; on any other request it stays until then: name it in your report for the dispatcher's machine_cleanup on this machine`;
 }
 
 /**
@@ -1147,6 +1168,12 @@ export async function planInstallLeftovers(o: {
   slots?: string[];
   /** Free space is below the soft threshold (or a person asked for a pass): stopped sessions' caches go after lowCacheSettleMinutes (w1813). */
   low?: boolean;
+  /**
+   * Free space is below the critical line (the pool's disk_critical_gb, or a 'critical' trigger; server/cleanup.ts). w8507: only
+   * then does a low pass take an idle FFU runner's whole job folder (runnerLowMode 'prune'); above it a low pass prunes the
+   * runner's cargo target's stale units instead.
+   */
+  critical?: boolean;
   /** A low pass says which check kept a temp folder's rebuildable caches once they reach this size (plan.held; default 256 MiB). */
   heldMinBytes?: number;
   /** Session folders of finished workers: stopped, every request they were on closed, held only by the reopen window (w2223). */
@@ -1741,9 +1768,93 @@ export async function planInstallLeftovers(o: {
     }
   };
 
+  // ---- FFU runners' job folders (w3502): <install>/ffu-runners/<runner>/_work, which the actions-work rule (server/cleanup.ts,
+  // actions-runner* under home or a drive root) never matched. A job recreates them (a cold cargo build costs minutes), so they
+  // go only while that runner runs no job: once untouched runnerWorkDays, or lowCacheSettleMinutes in a low pass. _tool and
+  // _actions stay, as in actions-work.
+  // w6291: an active runner is never runnerWorkDays untouched, so its cargo target (`_work/ffu/ffu/target`, 19.8 GB on
+  // ffu-lothdesktop-1, measured 2026-11-27) had no cap until a low pass took the whole job folder. While no job runs and the disk
+  // is not low, its targets (`_work/<entry>/target`, `_work/<entry>/<child>/target`) get the ffu slots' rule: the stale units
+  // (cargoGraphSweep.ts) at runnerTargetKeepHours, the window narrowing only while over runnerTargetCapGB, then the whole target
+  // over the cap once settled. Mode 'warn' (the default) plans nothing: it lists what 'on' would take and counts the units a later
+  // pass found live again (runnerWarnFile), the measure of "zero misses" before enforcement flips the default.
+  // w8507: a low pass that is not critical runs the same sweep on an idle runner (`low`, runnerLowMode 'prune') at
+  // runnerLowKeepHours instead of taking the whole job folder, whatever runnerTargetMode says; `listOnly` is the low first
+  // step in runnerFirstMode 'warn'. Defined before runnerJobs, which the first step's scope runs before the rest of the plan.
+  const warn = s.runnerTargetMode === 'warn';
+  const runnerWarn = warn ? readRunnerWarn(o.runnerWarnFile) : {};
+  let warnDirty = false;
+  const runnerTargets = async (runner: string, name: string, work: string, entries: fs.Dirent[], low = false, listOnly = false) => {
+    const found: string[] = [];
+    for (const e of entries) {
+      const entry = path.join(work, e.name);
+      // The runner's own folders (_temp, _PipelineMapping) hold no job's target; an entry planned whole goes with its target.
+      if (!e.isDirectory() || e.name.startsWith('_') || items.has(entry)) continue;
+      found.push(path.join(entry, 'target'));
+      for (const c of await children(entry)) if (c.isDirectory()) found.push(path.join(entry, c.name, 'target'));
+    }
+    const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
+    const cap = s.runnerTargetCapGB * GB;
+    const keep = low ? s.runnerLowKeepHours : s.runnerTargetKeepHours;
+    const warnHere = low ? listOnly : warn;
+    for (const target of found) {
+      if (items.has(target) || !isCargoTarget(target) || neverDelete(target, relaxed(runner))) continue;
+      // Review w6301 of #1427: a junction on the way to the target, or inside it, led the removal outside the install folder.
+      const link = await linkOnPath(root, target, true);
+      if (link) {
+        listed.set(target, `refused (w6291): FFU runner ${name}'s cargo target is never swept through a link or junction: ${link}`);
+        continue;
+      }
+      const bytes = await sizeOf(target);
+      let sweep: CargoSweep | undefined;
+      let hours = 0;
+      if (keep > 0) {
+        for (const h of [...new Set([keep, 24, 6, 1, 0.25].filter((x) => x <= keep))]) {
+          sweep = await planCargoSweep(target, { keepHours: h, settleMs, now });
+          hours = h;
+          if (!(cap && bytes - sweep.bytes > cap)) break;
+        }
+      }
+      // The warn period's count: a unit the last warn plan would have swept that is still on disk and no longer stale at that
+      // plan's window was used by a build since (or written within the settle time): a miss.
+      let tail = '';
+      if (warn && !low && o.runnerWarnFile) {
+        const rec = runnerWarn[target];
+        let { checks, misses, missedUnits } = rec ?? { checks: 0, misses: 0, missedUnits: [] as string[] };
+        if (rec?.units.length) {
+          const again = sweep && rec.keepHours === hours ? sweep : await planCargoSweep(target, { keepHours: rec.keepHours, settleMs, now });
+          const staleNow = new Set(sweptUnits(again).map((k) => k.slice(-16)));
+          const onDisk = await cargoUnitHashes(target);
+          const missed = rec.units.filter((k) => onDisk.has(k.slice(-16)) && !staleNow.has(k.slice(-16)));
+          checks++;
+          misses += missed.length;
+          missedUnits = [...missedUnits, ...missed].slice(-MISSED_KEPT);
+        }
+        runnerWarn[target] = { at: new Date(now).toISOString(), keepHours: hours, units: sweep ? sweptUnits(sweep) : [], checks, misses, missedUnits };
+        warnDirty = true;
+        tail = `; misses so far: ${misses} in ${checks} checks`;
+      }
+      const stale = sweep?.paths.length ? sweep : undefined;
+      const left = bytes - (stale?.bytes ?? 0);
+      let why: string | undefined;
+      let members: string[] | undefined;
+      if (stale) {
+        members = stale.paths;
+        why = `stale build output in FFU runner ${name}'s cargo target (${gbs(stale.bytes)} of ${gbs(bytes)}): ${stale.paths.length - stale.objects} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`} uses${stale.objects ? `, ${stale.objects} superseded object files` : ''}; ${stale.live} of ${stale.units} units stay; the next job rebuilds only those (w6291)`;
+      }
+      if (cap && left > cap && (await newestTopWrite(target)) <= now - settleMs) {
+        members = undefined;
+        why = `FFU runner ${name}'s cargo target (${gbs(bytes)}) is over the ${s.runnerTargetCapGB} GB runner cap${stale ? ` even without its ${gbs(stale.bytes)} of stale units` : ''}, no job runs and nothing in it was written for ${settleMs / 60_000} min; the next job rebuilds it cold (w6291)`;
+      }
+      if (!why) continue;
+      if (warnHere) listed.set(target, low ? `warn-only (runnerFirstMode warn, w8507): the low first step would take ${why}` : `warn-only (runnerTargetMode warn, w6291): would take ${why}${tail}`);
+      else items.set(target, { path: target, rule: 'ffu-runner-target', why, base: runner, runner, ...(members ? { members } : {}) });
+    }
+  };
   /**
-   * The FFU runners' job folders (rule ffu-runner-work) and, outside a low pass, their cargo targets (ffu-runner-target).
-   * firstStep (w6524): the low first step's run, job folders only, by runnerFirstMode ('warn' lists, 'on' takes).
+   * The FFU runners' job folders (rule ffu-runner-work) and their cargo targets (ffu-runner-target): outside a low pass by
+   * runnerTargetMode, in a low pass that is not critical by runnerLowMode 'prune' (w8507: stale units, not the job folder).
+   * firstStep (w6524): the low first step's run, by runnerFirstMode ('warn' lists, 'on' takes).
    */
   const runnerJobs = async (firstStep: boolean) => {
     const runners = path.join(root, 'ffu-runners');
@@ -1758,10 +1869,12 @@ export async function planInstallLeftovers(o: {
         if (!firstStep) await keptBig(work, `an FFU runner's job folders kept: ${busy}`);
         continue;
       }
-      const age = o.low ? settleMs : s.runnerWorkDays * DAY;
+      // w8507: whole after the settle time only below the critical line (or runnerLowMode 'whole'); else as when not low.
+      const prune = !!o.low && !o.critical && s.runnerLowMode === 'prune';
+      const age = o.low && !prune ? settleMs : s.runnerWorkDays * DAY;
       for (const e of entries) {
         const p = path.join(work, e.name);
-        const why = `FFU runner ${r.name}'s job folder (${e.name}), no job running, untouched for ${o.low ? `${age / 60_000} min (the disk is low)` : `${s.runnerWorkDays} days`}; the next job recreates it`;
+        const why = `FFU runner ${r.name}'s job folder (${e.name}), no job running, untouched for ${o.low && !prune ? `${age / 60_000} min (the disk is ${o.critical ? 'critically low' : 'low'})` : `${s.runnerWorkDays} days`}; the next job recreates it`;
         if (firstStep && s.runnerFirstMode === 'warn') {
           await take(p, runner, 'ffu-runner-work', why, age, true);
           const it = items.get(p);
@@ -1771,8 +1884,10 @@ export async function planInstallLeftovers(o: {
           }
         } else await take(p, runner, 'ffu-runner-work', why, age, true);
       }
-      // A low pass keeps today's rule: the whole job folder goes after the settle time, target and all.
-      if (!firstStep && !o.low && s.runnerTargetMode !== 'off') await runnerTargets(runner, r.name, work, entries);
+      // A critical low pass (or runnerLowMode 'whole') keeps the rule before w8507: the whole job folder goes after the settle
+      // time, target and all. A low pass that is not critical prunes the targets' stale units (w8507).
+      if (prune) await runnerTargets(runner, r.name, work, entries, true, firstStep && s.runnerFirstMode === 'warn');
+      else if (!firstStep && !o.low && s.runnerTargetMode !== 'off') await runnerTargets(runner, r.name, work, entries);
     }
   };
 
@@ -1890,85 +2005,6 @@ export async function planInstallLeftovers(o: {
     }
   }
 
-  // ---- FFU runners' job folders (w3502): <install>/ffu-runners/<runner>/_work, which the actions-work rule (server/cleanup.ts,
-  // actions-runner* under home or a drive root) never matched. A job recreates them (a cold cargo build costs minutes), so they
-  // go only while that runner runs no job: once untouched runnerWorkDays, or lowCacheSettleMinutes in a low pass. _tool and
-  // _actions stay, as in actions-work.
-  // w6291: an active runner is never runnerWorkDays untouched, so its cargo target (`_work/ffu/ffu/target`, 19.8 GB on
-  // ffu-lothdesktop-1, measured 2026-11-27) had no cap until a low pass took the whole job folder. While no job runs and the disk
-  // is not low, its targets (`_work/<entry>/target`, `_work/<entry>/<child>/target`) get the ffu slots' rule: the stale units
-  // (cargoGraphSweep.ts) at runnerTargetKeepHours, the window narrowing only while over runnerTargetCapGB, then the whole target
-  // over the cap once settled. Mode 'warn' (the default) plans nothing: it lists what 'on' would take and counts the units a later
-  // pass found live again (runnerWarnFile), the measure of "zero misses" before enforcement flips the default.
-  const warn = s.runnerTargetMode === 'warn';
-  const runnerWarn = warn ? readRunnerWarn(o.runnerWarnFile) : {};
-  let warnDirty = false;
-  const runnerTargets = async (runner: string, name: string, work: string, entries: fs.Dirent[]) => {
-    const found: string[] = [];
-    for (const e of entries) {
-      const entry = path.join(work, e.name);
-      // The runner's own folders (_temp, _PipelineMapping) hold no job's target; an entry planned whole goes with its target.
-      if (!e.isDirectory() || e.name.startsWith('_') || items.has(entry)) continue;
-      found.push(path.join(entry, 'target'));
-      for (const c of await children(entry)) if (c.isDirectory()) found.push(path.join(entry, c.name, 'target'));
-    }
-    const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
-    const cap = s.runnerTargetCapGB * GB;
-    const keep = s.runnerTargetKeepHours;
-    for (const target of found) {
-      if (items.has(target) || !isCargoTarget(target) || neverDelete(target, relaxed(runner))) continue;
-      // Review w6301 of #1427: a junction on the way to the target, or inside it, led the removal outside the install folder.
-      const link = await linkOnPath(root, target, true);
-      if (link) {
-        listed.set(target, `refused (w6291): FFU runner ${name}'s cargo target is never swept through a link or junction: ${link}`);
-        continue;
-      }
-      const bytes = await sizeOf(target);
-      let sweep: CargoSweep | undefined;
-      let hours = 0;
-      if (keep > 0) {
-        for (const h of [...new Set([keep, 24, 6, 1, 0.25].filter((x) => x <= keep))]) {
-          sweep = await planCargoSweep(target, { keepHours: h, settleMs, now });
-          hours = h;
-          if (!(cap && bytes - sweep.bytes > cap)) break;
-        }
-      }
-      // The warn period's count: a unit the last warn plan would have swept that is still on disk and no longer stale at that
-      // plan's window was used by a build since (or written within the settle time): a miss.
-      let tail = '';
-      if (warn && o.runnerWarnFile) {
-        const rec = runnerWarn[target];
-        let { checks, misses, missedUnits } = rec ?? { checks: 0, misses: 0, missedUnits: [] as string[] };
-        if (rec?.units.length) {
-          const again = sweep && rec.keepHours === hours ? sweep : await planCargoSweep(target, { keepHours: rec.keepHours, settleMs, now });
-          const staleNow = new Set(sweptUnits(again).map((k) => k.slice(-16)));
-          const onDisk = await cargoUnitHashes(target);
-          const missed = rec.units.filter((k) => onDisk.has(k.slice(-16)) && !staleNow.has(k.slice(-16)));
-          checks++;
-          misses += missed.length;
-          missedUnits = [...missedUnits, ...missed].slice(-MISSED_KEPT);
-        }
-        runnerWarn[target] = { at: new Date(now).toISOString(), keepHours: hours, units: sweep ? sweptUnits(sweep) : [], checks, misses, missedUnits };
-        warnDirty = true;
-        tail = `; misses so far: ${misses} in ${checks} checks`;
-      }
-      const stale = sweep?.paths.length ? sweep : undefined;
-      const left = bytes - (stale?.bytes ?? 0);
-      let why: string | undefined;
-      let members: string[] | undefined;
-      if (stale) {
-        members = stale.paths;
-        why = `stale build output in FFU runner ${name}'s cargo target (${gbs(stale.bytes)} of ${gbs(bytes)}): ${stale.paths.length - stale.objects} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`} uses${stale.objects ? `, ${stale.objects} superseded object files` : ''}; ${stale.live} of ${stale.units} units stay; the next job rebuilds only those (w6291)`;
-      }
-      if (cap && left > cap && (await newestTopWrite(target)) <= now - settleMs) {
-        members = undefined;
-        why = `FFU runner ${name}'s cargo target (${gbs(bytes)}) is over the ${s.runnerTargetCapGB} GB runner cap${stale ? ` even without its ${gbs(stale.bytes)} of stale units` : ''}, no job runs and nothing in it was written for ${settleMs / 60_000} min; the next job rebuilds it cold (w6291)`;
-      }
-      if (!why) continue;
-      if (warn) listed.set(target, `warn-only (runnerTargetMode warn, w6291): would take ${why}${tail}`);
-      else items.set(target, { path: target, rule: 'ffu-runner-target', why, base: runner, runner, ...(members ? { members } : {}) });
-    }
-  };
   await runnerJobs(false);
   if (warnDirty && o.runnerWarnFile) {
     for (const t of Object.keys(runnerWarn)) if (!fs.existsSync(t)) delete runnerWarn[t]; // a target a job folder's removal took
