@@ -261,8 +261,48 @@ should use Neon", and "The model setting should be per user, as it is today for 
   them (`Agents.startWorker`, by the start's `requestedBy`; the dispatcher's `small: …` pick is dropped, `workerModelChoice`); a
   new orchestrator of theirs; and the ops worker's jobs for them (`Agents.opsModelFor`: each job is a fresh process). A model the
   person named themselves still wins: a dashboard start with a model, or `start_agent` with `model_reason: "asked: <their
-  words>"`. A running worker keeps its model (a worker moved to another sandbox keeps its own); a new standing agent's form
-  offers the person's model first, and an existing standing agent keeps the model it was made with.
+  words>"`. A new standing agent's form offers the person's model first, and an existing standing agent keeps the model it was
+  made with.
+- **Their running, idle and stopped workers follow it too (w8703).** lothsahn, 2026-12-06: "Can we switch the workers to
+  fable?", "When the model is switched on the UI it should affect running workers too". A worker's process keeps the model it
+  started with (the daemon's workers have no per-turn `setModel`), so a worker changes model by starting a new process in the
+  same conversation, the route the token switch uses (w1745, w1375, w1076):
+  - **Which model.** `Agents.modelPlan`: the default model of the person whose open request the worker has in hand
+    (`modelPersonFor`, as a start), compared by family with the model its process started on (`workerModelWant`,
+    `server/workerModel.ts`: "fable" and the `claude-fable-5-2` its process reports are the same model). It reads the setting at
+    every start, so there is no apply step: the Settings page (`POST /api/settings`) and `set_default_model` write the same
+    record (`Agents.setModelPref`) and both reach every worker.
+  - **A live idle worker** moves at its next message, between turns: `SessionManager.moveFor` (`modelMove`, beside
+    `accountMove` and `codeMove`) stops its process, the message waits in the send queue and starts the next process on the
+    model, with the same SDK session. **Never mid-turn**: a message sent mid-turn reaches the running process, which finishes
+    its turn on the model it has. Not while a background task runs (a build the restart would end) or a night runs under it
+    (w8417); automatic compaction waits for the move, so no `/compact` is paid on the old model first.
+  - **A stopped worker** (paused, at a limit, waiting on CI, a blocker or a check-in) takes the model with the start it has
+    anyway: `MachineManager.dispatchSend` asks `hooks.modelFor` for every new worker process, so no unblock, check-in or
+    resume brings one back on the old model, and it costs no restart of its own. A second message sent while that start
+    is still in flight reaches the process the first one started, so it names no other model: a default changed in those
+    seconds moves the worker at its next turn.
+  - **Who keeps their model.** A worker a person named a model for (`SessionInfo.modelPinned: "asked"`: `start_agent` with
+    `asked: …`, or a dashboard start naming another model than their default; a worker from before the pin was recorded is
+    read from its start line on the request, `startedAsked`); the dispatcher's own start for nobody (`"auto"`) and
+    unattributed work, which stay on Auto; a worker with no open request in hand; standing agents. A worker moved to another
+    sandbox carries its pin.
+  - **Back to Auto.** A worker forced onto a default model keeps the model Auto gave it (`SessionInfo.modelAuto`), and moves
+    back to it at its next turn once its person is on Auto again.
+  - **A model its account cannot run.** A worker whose new process still reports another model is not restarted for the same
+    model again (`modelTried`), so it never restarts at every turn; its own person's next change of the setting asks it again, another
+    person's change does not.
+  - **What it costs.** Prompt caches are per model, so a worker's first turn on the new model writes its whole context to the
+    cache instead of reading it. By the list prices in `shared/spend.ts` (sourced, 2026-10-06 table), on Fable that is $12.50
+    per million tokens written for a 5-minute entry ($20 for a 1-hour one) against $0.25 read: about $1.2 to $2.0 more per
+    100,000 tokens of context, once per worker, and only for one whose cache was still warm (a worker stopped for longer than
+    its cache lives pays that write at its next turn whatever its model). The later turns cost the new model's own prices.
+  - **The log.** Each switch is logged like a token switch (`server/modelSwitch.ts`): `model switch (w8703): worker <id>
+    moved from <old> to <new>: <person>'s default model is <new> (<request>); its conversation is kept` in the portal journal,
+    in the log of every request the worker holds, and as a system line in its transcript; the last 80 are kept in
+    `data/model-switches.json`. `system_status` lists the last 24 hours, the workers still waiting for their next turn (and
+    why: mid-turn, a background task), and, on each token's line, how many agents run on each model with each listed
+    agent's own (`agentsOnLine`). A change of the setting logs how many workers will move, and `set_default_model` answers it.
 - **Work nobody asked for** stays on Auto, as the pool setting leaves it on its own config: the dispatcher (it has no person;
   `ownerOf` is undefined for it), workers started for no person, and work filed under the system payer for nobody (intake,
   FFBox, nightly and other unattributed work, `vault.ts` `unattributedKind`: `Agents.modelPersonFor`), even when the system
@@ -276,7 +316,8 @@ should use Neon", and "The model setting should be per user, as it is today for 
   work started later reads the same `geminiModelIdOf`. Neon is not on agy's Free or Plus plans (its docs), so a check of an
   account whose plan lacks it fails once someone picks Neon explicitly: go back to Auto.
 - Tests: `server/modelPrefs.test.ts`, `server/machineSandboxesModel.test.ts`, `server/w8628DispatcherStart.test.ts` and the w8628 test in
-  `server/accountRouting.test.ts`.
+  `server/accountRouting.test.ts`; w8703: `server/w8703WorkerModel.test.ts` (on a test machine: a live idle worker, a stopped
+  one, the pins, back to Auto), `server/modelSwitch.test.ts` and the w8703 tests in `server/workerModel.test.ts`.
 
 **Picking another person's pool (w1717).** lothsahn, 2026-10-21: "Please modify ff-factory so I can use tokens in ben's pool",
 then "Make the pool that we use a setting in the settings menu, and it defaults to "self". Any operator can change that

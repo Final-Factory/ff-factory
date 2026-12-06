@@ -1856,6 +1856,12 @@ export class SessionManager {
    */
   codeMove?: (s: SessionHandle) => string | undefined;
   /**
+   * Why a worker's live process must restart on another model before its next turn (w8703: its person's default model,
+   * Settings "Claude pool", is not the one it runs on), or undefined. Set by Agents. Only ever between turns: a message
+   * sent mid-turn reaches the running turn. Its messages wait meanwhile, as for an account move (moveFor).
+   */
+  modelMove?: (s: SessionHandle) => string | undefined;
+  /**
    * Why a resume of `sessionId` for request `work` must not go now, or undefined (w1128): its request was blocked again or
    * closed while the resume waited. Set by Agents (Orchestrators.staleResume, which keeps it for the new gates).
    */
@@ -2001,8 +2007,10 @@ export class SessionManager {
    */
   private moveFor(s: SessionHandle): string | undefined {
     const account = this.accountMove?.(s);
+    // w8703: or on its person's default model, when that is not the model its process started on.
+    const model = account ? undefined : this.modelMove?.(s);
     // w1166: or on the FF Factory code its machine runs now, so its next turn has the current guard and system prompt.
-    const why = account ?? this.codeMove?.(s);
+    const why = account ?? model ?? this.codeMove?.(s);
     if (!why) {
       this.moving.delete(s.info.id);
       return undefined;
@@ -2010,7 +2018,7 @@ export class SessionManager {
     const since = this.moving.get(s.info.id);
     if (!isMidTurn(s.info) && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
-      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : "on its machine's FF Factory code"}: ${why}.` });
+      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? 'on another model, its conversation kept' : "on its machine's FF Factory code"}: ${why}.` });
       s.stop(false);
     }
     return why;

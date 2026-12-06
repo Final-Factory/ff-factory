@@ -560,6 +560,13 @@ export interface MachineHooks {
   accountOf?: (sessionId: string) => string | undefined;
   /** Whose own Claude tokens that spec gives (w1076), absent for the machine's account: kept as SessionInfo.ranFor. */
   personOf?: (sessionId: string) => string | undefined;
+  /**
+   * w8703: the model a worker's NEW process starts on when it is not the one its record names (its person's default
+   * model, Agents.modelPlan), with the words for the log; undefined: it starts on its own. Never asked for a live process.
+   */
+  modelFor?: (info: SessionInfo) => { model: string; auto: boolean; why: string } | undefined;
+  /** w8703: a worker's new process was sent its start on another model than its last one ran on (`from`): logged by Agents. */
+  modelMoved?: (info: SessionInfo, from: string | undefined, why: string) => void;
 }
 
 /**
@@ -2730,7 +2737,7 @@ export class MachineManager {
 
   // ---------------------------------------------------------------- sessions
 
-  createSession(machineId: string, opts: { kind: 'worker' | 'standing'; title: string; model?: string; effort?: EffortLevel; permissionMode: PermissionMode; standingId?: string; requestedBy?: Requester; sandbox?: string }) {
+  createSession(machineId: string, opts: { kind: 'worker' | 'standing'; title: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; effort?: EffortLevel; permissionMode: PermissionMode; standingId?: string; requestedBy?: Requester; sandbox?: string }) {
     const m = this.require(machineId);
     const sb = opts.sandbox ? this.requireSandbox(m.id, opts.sandbox) : undefined;
     const now = new Date().toISOString();
@@ -2743,6 +2750,8 @@ export class MachineManager {
       title: opts.title,
       status: 'stopped',
       model: opts.model,
+      ...(opts.modelPinned ? { modelPinned: opts.modelPinned } : {}),
+      ...(opts.modelAuto ? { modelAuto: opts.modelAuto } : {}),
       effort: opts.effort,
       permissionMode: opts.permissionMode,
       createdAt: now,
@@ -2793,7 +2802,30 @@ export class MachineManager {
     }
     // Redeployed while idle (an update was available): its daemon is about to stop, so a new process waits for the new one.
     if (!s.live && this.deploying.has(m.id)) throw new Error(`${m.id}'s daemon is being redeployed now. Try again in a few minutes.`);
-    const spec = this.hooks.specFor(s.info, m);
+    // w8703: a new process starts on its person's default model when that is not the model its last one ran on; a live
+    // process keeps its model (it is stopped between turns first, SessionManager.moveFor). The record changes only once
+    // the spec is made: a start its pool holds (PoolHeldError) changes nothing, and is asked again at the next try.
+    // Not while a start is in flight or its daemon has its turn (review of w8703, finding 1): a second message then reaches
+    // the process the first one started, on the model that start named, so naming another here would log a switch that
+    // never happened and its daemon's next report would put the old model back for good.
+    const remodel = s.live || s.info.kind !== 'worker' || isMidTurn(s.info) || this.starting.has(s.info.id) ? undefined : this.hooks.modelFor?.(s.info);
+    const hadModel = s.info.model;
+    if (remodel) s.info.model = remodel.model;
+    let spec: LaunchSpec;
+    try {
+      spec = this.hooks.specFor(s.info, m);
+    } catch (e) {
+      if (remodel) s.info.model = hadModel;
+      throw e;
+    }
+    if (remodel) {
+      // Back on Auto: nothing forces it any more. Forced: the model Auto gave it is kept for the way back.
+      if (remodel.auto) delete s.info.modelAuto;
+      else s.info.modelAuto ??= hadModel;
+      // The model its last reply came from was the old process's: the new one's first reply sets it again (w1358).
+      delete s.info.activeModel;
+      this.touch(s);
+    }
     // A live process keeps the account it started on; only a new process takes the one this spec names (w1031).
     const ranAs = s.live ? undefined : this.hooks.accountOf?.(s.info.id);
     if (ranAs && s.info.ranAs !== ranAs) {
@@ -2833,6 +2865,7 @@ export class MachineManager {
     handed.add(sessionAccount(spec.env, m.id, !!m.local));
     this.handedAccounts.set(s.info.id, handed);
     this.post(m.id, { type: 'send', info: s.info, lastSeq: this.store.lastSeq(s.info.id), spec, text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), ...(files.length ? { attachments: files } : {}) });
+    if (remodel) this.hooks.modelMoved?.(s.info, hadModel, remodel.why);
     // w3597: it takes a slot from now, and its message is kept in case the daemon refuses it at an agent cap.
     if (!isMidTurn(s.info)) {
       this.starting.set(s.info.id, { at: Date.now(), text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), attachments });

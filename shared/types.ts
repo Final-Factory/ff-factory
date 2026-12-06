@@ -207,6 +207,18 @@ export interface SessionInfo {
    */
   followUpOn?: { id: string; at: string; by: string };
   model?: string;
+  /**
+   * w8703: why a worker's model does not follow its person's default model (Settings, "Claude pool"): "asked", a person
+   * named it (a dashboard start on another model, or start_agent with model_reason "asked: <their words>"); "auto", it was
+   * started for nobody (the dispatcher's own start with no request) and stays on Auto. Absent: its next process starts on
+   * its person's default model when that differs from the one it runs on (server/workerModel.ts workerModelWant).
+   */
+  modelPinned?: 'asked' | 'auto';
+  /**
+   * w8703: the model Auto gives this worker (config defaultModel, or the model it ran on before its person's default model
+   * moved it), kept while a default model forces another, so a return to Auto moves it back.
+   */
+  modelAuto?: string;
   permissionMode: PermissionMode;
   /** Reasoning effort for this session's model; unset = the server default (config worker.effort). */
   effort?: EffortLevel;
