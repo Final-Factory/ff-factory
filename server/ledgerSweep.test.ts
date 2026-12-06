@@ -9,7 +9,7 @@ import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { LedgerSweep, handledAfterAutoClose } from './ledgerSweep.ts';
-import { handedAway, handedOnTo } from './ledgerRules.ts';
+import { handedAway, handedOnTo, plainHandOverTo } from './ledgerRules.ts';
 import type { PrRecord } from './ledgerRules.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from '../shared/types.ts';
@@ -2225,4 +2225,14 @@ test('w8545 review 7: the hand-over flag waits while another worker with work le
   await sweep.run();
   assert.ok(get('w12').log.some((l) => /w8545/.test(l)), 'the control: flagged');
   store.flush();
+});
+
+test('w8545 review 7: a rescue session lets go only on the plain form a stand-down writes', () => {
+  const to = (line: string) => plainHandOverTo(`Stood down.\n\n${line}`, 'w8500');
+  for (const line of ['w8500: still open: moved to worker e85161c5 on m3; this BEAST session is standing down', 'w8500: still open: handed to worker e85161c5 on m3', 'w8500: still open: handed to worker e85161c5.', 'w8500: still open: handed to worker e85161c5 (w2544 move)', 'w8500: still open: passed it on to worker e85161c5']) {
+    assert.equal(to(line), 'e85161c5', line);
+  }
+  for (const line of ['w8500: still open: passed to worker e85161c5 to rerun the Mac tests on beta; I merge after', 'w8500: still open: moved to worker e85161c5 on m3 but it never picked the fix up, so I keep it', 'w8500: still open: handed to worker e85161c5; back to me after its review', 'w8500: still open: handed to worker e85161c5 for testing', 'w8500: still open: handed to worker e85161c5 on m3; I push the rest next turn', 'w8500: still open: handed to worker e85161c5 once its computer is back']) {
+    assert.equal(to(line), undefined, line);
+  }
 });

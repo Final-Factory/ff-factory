@@ -3734,14 +3734,16 @@ LothDesktop and Beast, not just when BEAST is full").
       session starts, the answer names the worker holding it, says a stand-down needs no message (`stop_agent` ends the old worker; a message without `work_id` that waits for room is forwarded to the holder, w5942), or how to give
       the request back to it (`decide_work` link first), and a `… was not delivered (w8545)` line goes in the request's
       log. With nobody else with work left on it the message starts it again as before. When another worker is still on
-      the request (one that said DONE for its part, as w8500's e85161c5 had), the session it starts is marked as the
+      the request (one that said DONE for its part; at w8500's 00:00 stand-down e85161c5 still had work left, so this refusal is what stops that case), the session it starts is marked as the
       request's rescue session (`WorkItem.rescueSessions`, set in `Agents.startFreshSession` after its link; read with
       `ledgerRules.ts` `isRescueSession`); with nobody on it the new session is its only worker and is not marked. A
       deliberate link (`linkWorker`, `decide_work` link) or a message with its `work_id` to a marked session clears the
       mark (`unmarkRescue`). The w2079 move (`otherWorkerOn` with `workLeft`) does not take the request off its worker
       for a rescue session, and this refusal does not name one as the holder. When a rescue session's turn report hands
       the request to a worker on it or one it was moved off (its own still-open line starts with it: "w8487:
-      still open: handed to worker X", "moved to worker X", "passed to worker X"; `handedOnTo`), it is taken off the
+      still open: handed to worker X", "moved to worker X", "passed to worker X"; `plainHandOverTo`: after the id only
+      "on <computer>", a bracket or the end of a clause, and no "I", "me", "my", "we", "but" or "back" later in the line,
+      so "passed to worker X to rerun the Mac tests; I merge after" keeps it), it is taken off the
       request when the report is kept (`Orchestrators.workerTurnEnded`, a `taken off worker …: its report handed it to
       worker X (w8545)` line; never a pair run's leg), and the request is checked for a close at once (`recheckDone`), so a
       holder's DONE that came first closes it then. A worker placed any other way (start_agent, a link, a move, a later

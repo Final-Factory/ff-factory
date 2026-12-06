@@ -7,7 +7,8 @@
   marked as the request's rescue session (`rescueSessions`), and a deliberate link or message clears the mark. The w2079
   move and this refusal never count a rescue session as the request's holder, and when its turn report's still-open line
   hands the request to a worker on it or one it was moved off ("w8487: still open: handed to worker 1d9bd364", "w8500:
-  still open: moved to worker e85161c5") it is taken off the request and the request is checked for a close at once, so
+  still open: moved to worker e85161c5", the plain form only: "passed to worker X to rerun the tests; I merge after"
+  keeps it) it is taken off the request and the request is checked for a close at once, so
   the real worker's DONE closes it. A worker placed any other way keeps its request whatever its report says. The ledger cleanup now flags, once per report and on
   every pass, a request whose last worker report handed it to worker X while X is off it and no other worker holds it: a
   log line, a note for its people and a notice for the dispatcher. On 2026-12-06 w8487 sat Stalled for 3 h this way, and

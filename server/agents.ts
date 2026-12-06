@@ -3513,7 +3513,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w8545: a message for a worker the request had been moved off starts a stand-down or rescue session: marked, so the w2079
     // move never counts it as the request's worker (otherWorkerOn) and its report handing the request on lets it go
     // (Orchestrators.workerTurnEnded). The message_agent refusal stops it while another worker with work left holds the
-    // request. Only beside another worker still on it (w8500: its worker had said DONE for its part): a request with nobody
+    // request. Only beside another worker still on it (one that said DONE for its part): a request with nobody
     // on it is put back in its old sandbox, and that session is its only worker (w8545 review 7).
     const rescue = !a.moveFrom && !!offSince(item, old.info.id) && item.sessionIds.some((id) => id !== old.info.id && onRequest(item, id) && this.store.sessions.get(id)?.kind === 'worker');
     const s = this.startWorker({ sandbox, prompt, title, from: a.from, requestedBy: a.requestedBy, attachments: files, workId: item.id });
