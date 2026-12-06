@@ -3021,6 +3021,12 @@ export interface WorkItem {
    */
   movedOff?: Record<string, string>;
   /**
+   * Sessions started for it by a message for a worker it had been moved off (w8545: Agents.startFreshSession), session id to
+   * when: a stand-down or rescue session. It is never the worker the w2079 move or a message for its old worker counts as
+   * holding the request, and a report of it that hands the request on (handedOnTo) takes it off.
+   */
+  rescueSessions?: Record<string, string>;
+  /**
    * The repository the work is in, "owner/name" (w1098; request_work `repo`). Placement reads `needs`, which is derived
    * from it when the request is filed, never guessed later from the brief.
    */

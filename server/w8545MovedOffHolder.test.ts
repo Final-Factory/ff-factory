@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setupOnMachine, until, BEN } from './orchestratorsTestKit.ts';
-import type { SessionInfo } from '../shared/types.ts';
+import type { SessionInfo, WorkItem } from '../shared/types.ts';
 import { onRequest } from '../shared/blockers.ts';
 import { handedAway } from './ledgerRules.ts';
 
@@ -16,6 +16,13 @@ import { handedAway } from './ledgerRules.ts';
  */
 
 const OLD = '2026-12-05T22:19:00.000Z';
+
+/** Mark `id` as w1's rescue session, as Agents.startFreshSession does for a message to a worker w1 was moved off. */
+function rescue(store: { work: Map<string, WorkItem>; putWork: (w: WorkItem) => void }, id: string) {
+  const w = store.work.get('w1')!;
+  w.rescueSessions = { ...w.rescueSessions, [id]: new Date().toISOString() };
+  store.putWork(w);
+}
 
 async function started(t: Parameters<typeof setupOnMachine>[0]) {
   const kit = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
@@ -81,6 +88,10 @@ test('w8545: with no other worker on the request, message_agent with work_id for
   const after = store.work.get('w1')!;
   assert.ok(after.sessionIds.some((id) => onRequest(after, id) && store.sessions.get(id)?.kind === 'worker'), `a worker on w1 again: ${r.text} | ${after.log.join('\n')}`);
   assert.ok(!store.work.get('w1')!.log.some((l) => /w8545/.test(l)), store.work.get('w1')!.log.join('\n'));
+  // The session it started is marked as a rescue session: only those let a request go on a hand-over (w8545 review 6).
+  const fresh = after.sessionIds.find((id) => id !== a && onRequest(after, id))!;
+  assert.ok(after.rescueSessions?.[fresh], `${fresh} marked: ${JSON.stringify(after.rescueSessions)}`);
+  assert.equal(after.rescueSessions?.[a], undefined);
 });
 
 test('w8545 review: in the 00:02 state (the stand-down session handed it to the worker it moved to, both off it), message_agent with work_id for that worker is not refused for the stand-down session', async (t) => {
@@ -96,6 +107,7 @@ test('w8545 review: in the 00:02 state (the stand-down session handed it to the 
   const s: SessionInfo = { id: '454c2019', kind: 'worker', title: 'w1: Stand down', status: 'stopped', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'alpha' };
   store.putSession(s);
   o.linkWorker('w1', s, 'started worker 454c2019');
+  rescue(store, s.id);
   await new Promise((res) => setTimeout(res, 20)); // the w2079 move comes after its link (about 40 s in w8487's log)
   const w = store.work.get('w1')!;
   o.moveOff(w, b, 'not moved (w2079): its worker 454c2019 works on it');
@@ -128,6 +140,7 @@ test('w8545 review 3: once the stand-down session handed the request on, it neve
   // a plays the stand-down session: on w1 again, live and idle in alpha; the w2079 move takes w1 off b; a reports.
   await new Promise((res) => setTimeout(res, 20));
   o.linkWorker('w1', store.sessions.get(a)!, 'started worker (stand-down)');
+  rescue(store, a);
   await new Promise((res) => setTimeout(res, 20)); // the w2079 move comes after its link (about 40 s in w8487's log)
   w = store.work.get('w1')!;
   o.moveOff(w, b, 'not moved (w2079): its worker a works on it');
@@ -182,6 +195,7 @@ test('w8545 (w8500): a stand-down session that says "moved to worker X" lets the
   // 00:00: a stand-down session (1972c6ad, here a again) was put on w1 beside b, which stayed on it.
   await new Promise((res) => setTimeout(res, 20));
   o.linkWorker('w1', store.sessions.get(a)!, 'started worker (stand-down)');
+  rescue(store, a);
   assert.equal(onRequest(store.work.get('w1')!, b), true);
   // 00:01: it pushed nothing and said so.
   o.workerTurnEnded(store.sessions.get(a)!, `I've stood down; nothing was unpushed.\n\nw1: still open: moved to worker ${b} on m3; this BEAST session is standing down`);
@@ -219,6 +233,7 @@ test('w8545 review 5: the holder\'s DONE first, then the stand-down\'s hand-over
   await until('b idle', () => sessions.get(b).info.status === 'idle');
   await new Promise((res) => setTimeout(res, 20));
   o.linkWorker('w1', store.sessions.get(a)!, 'started worker (stand-down)');
+  rescue(store, a);
   o.workerTurnEnded(store.sessions.get(b)!, 'Merged on green.\n\nDONE: w1\nLearned: nothing new');
   assert.match(store.work.get('w1')!.log.join('\n'), new RegExp(`still on it: ${a}`), 'held open by the stand-down session');
   o.workerTurnEnded(store.sessions.get(a)!, `Stood down.\n\nw1: still open: moved to worker ${b} on m3; standing down`);
@@ -235,8 +250,56 @@ test('w8545 review 5: a stand-down session linked after the worker it hands to h
   const s: SessionInfo = { id: '5d5d5d5d', kind: 'worker', title: 'w1: Stand down: push w1 work, moved to m3', status: 'idle', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'alpha' };
   store.putSession(s);
   o.linkWorker('w1', s, 'started worker (stand-down)');
+  rescue(store, s.id);
   o.workerTurnEnded(store.sessions.get(s.id)!, `Nothing was unpushed.\n\nw1: still open: handed to worker ${a} on m3`);
   const after = store.work.get('w1')!;
   assert.equal(onRequest(after, s.id), false, after.log.slice(-3).join('\n'));
   assert.equal(handedAway(after)?.to, a, 'nobody holds it: the cleanup flags it');
+});
+
+test('w8545 review 6: a worker placed any other way keeps its request whatever its report says, after a message, beside a helper\'s DONE, or with "stand down" in its title', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Help', title: 'Crafting window', work_id: 'w1', override_duplicate: 'w8545 test: a helper worker' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  // P2: b said DONE for its part; a is sent a message (its link time moves past b's) and reports a hand-over to b.
+  o.workerTurnEnded(store.sessions.get(b)!, 'Tests rerun.\n\nDONE: w1\nLearned: nothing new');
+  const m = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Merge when ready.', work_id: 'w1', title: 'Crafting window' });
+  assert.notEqual(m.isError, true, m.text);
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  o.workerTurnEnded(store.sessions.get(a)!, `w1: still open: passed to worker ${b} to rerun the tests on beta; I merge after`);
+  assert.equal(onRequest(store.work.get('w1')!, a), true, 'P1/P2: a keeps w1 after a message');
+  assert.notEqual(store.work.get('w1')!.status, 'done', 'P2: w1 is not closed on b\'s partial DONE');
+  // P3: a title that says "stand down" for another reason.
+  store.putSession({ ...store.sessions.get(a)!, title: 'w1: Turrets stand down at ceasefire' });
+  o.workerTurnEnded(store.sessions.get(a)!, `w1: still open: handed to worker ${b} for the Mac build; I merge after`);
+  assert.equal(onRequest(store.work.get('w1')!, a), true, 'P3: a keeps w1');
+});
+
+test('w8545 review 6: a rescue session still on the request, before its report, neither makes the w2079 move take it off its worker nor stands as the holder a message is refused for', async (t) => {
+  const kit = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  const { sessions, dispatcher, chat, call, store, o, agents } = kit;
+  await call(chat(BEN).info, 'request_work', { title: 'FFU crafting window', brief: 'Labelled tabs.' });
+  const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Build', title: 'Crafting window', work_id: 'w1' });
+  const a = /Started agent (\w+)/.exec(r.text)![1]!;
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  let w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved off: its computer went offline (w2544)');
+  store.putWork(w);
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Go on', title: 'Crafting window', work_id: 'w1' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  // a plays the rescue session: on w1 again, live and idle in alpha, marked, with no report yet.
+  o.linkWorker('w1', store.sessions.get(a)!, 'started worker (stand-down)');
+  rescue(store, a);
+  w = store.work.get('w1')!;
+  const ag = agents as unknown as { otherWorkerOn: (w: unknown, i: unknown, l?: boolean) => string | undefined };
+  assert.equal(ag.otherWorkerOn(w, store.sessions.get(b)!, true), undefined, 'the w2079 move does not count the rescue session');
+  assert.match(ag.otherWorkerOn(w, store.sessions.get(b)!) ?? '', new RegExp(a), 'outside the move decision it is still a worker at work');
+  // b taken off anyway (as the w2079 move did before the fix): a message for b is not refused for the rescue session.
+  o.moveOff(w, b, 'not moved (w2079): its worker a works on it');
+  store.putWork(w);
+  const m = await call(dispatcher().info, 'message_agent', { session_id: b, text: 'Go on with w1: it is yours.', work_id: 'w1', title: 'Crafting window' });
+  assert.doesNotMatch(m.text, /w8545/, m.text);
+  assert.notEqual(m.isError, true, m.text);
 });

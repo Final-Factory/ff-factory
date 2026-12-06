@@ -2141,6 +2141,7 @@ test('w8545: a request whose last report says "handed to worker X" while X is of
     sessionIds: ['454c2019'],
     movedOff: { c25439db: ago(12.4), '1d9bd364': ago(12) },
     links: { '454c2019': { at: ago(12.2), how: 'sent' } },
+    rescueSessions: { '454c2019': ago(12.2) },
     findings: [{ at: ago(11.9), by: '454c2019', text: report }],
     updatedAt: ago(11.9),
   });
@@ -2163,7 +2164,7 @@ test('w8545: a request whose last report says "handed to worker X" while X is of
 
 test('w8545: handedAway reads only the request\'s own still-open line, and only a hand-over it starts with', () => {
   const at = '2026-12-06T00:02:00.000Z';
-  const req = (id: string, text: string, on: string[] = []) => ({ id, findings: [{ at, by: '454c2019', text }], sessionIds: ['454c2019', ...on], links: Object.fromEntries(['454c2019', ...on].map((s) => [s, { at: '2026-12-06T00:00:00.000Z', how: 'sent' as const }])), movedOff: (on.length ? {} : { '1d9bd364': '2026-12-06T00:00:40.000Z' }) as Record<string, string> });
+  const req = (id: string, text: string, on: string[] = []) => ({ id, findings: [{ at, by: '454c2019', text }], sessionIds: ['454c2019', ...on], links: Object.fromEntries(['454c2019', ...on].map((s) => [s, { at: '2026-12-06T00:00:00.000Z', how: 'sent' as const }])), rescueSessions: { '454c2019': '2026-12-06T00:00:00.000Z' }, movedOff: (on.length ? {} : { '1d9bd364': '2026-12-06T00:00:40.000Z' }) as Record<string, string> });
   const to = (id: string, text: string, on?: string[]) => handedAway(req(id, text, on))?.to;
   assert.equal(to('w8487', 'Stood down.\n\nw8487: still open: handed to worker 1d9bd364 on m3'), '1d9bd364');
   assert.equal(to('w8487', 'w8487: still open: handed over to the new worker on m3 (1d9bd364).'), '1d9bd364');
@@ -2185,4 +2186,11 @@ test('w8545: handedAway reads only the request\'s own still-open line, and only 
   for (const said of ['moved to me from worker e85161c5', 'should be moved to worker e85161c5', 'not moved to worker e85161c5', 'moved to m3; waiting on CI', 'passed to worker e85161c5 for review', 'handed to worker e85161c5 once its computer is back', 'handed to worker e85161c5, if it comes back', 'handed to worker e85161c5? not sure', "moved to e85161c5's branch", 'handed to worker e85161c5 on m3 when it frees up']) {
     assert.equal(handedOnTo(`w8500: still open: ${said}`, 'w8500'), undefined, said);
   }
+});
+
+test('w8545 review 6: handedAway counts a reporter still on the request only when it is a rescue session', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const base = { id: 'w8487', findings: [{ at, by: '454c2019', text: 'w8487: still open: handed to worker 1d9bd364' }], sessionIds: ['454c2019'], links: { '454c2019': { at, how: 'sent' as const } }, movedOff: { '1d9bd364': at } as Record<string, string> };
+  assert.equal(handedAway(base), undefined, 'a worker placed any other way holds it');
+  assert.equal(handedAway({ ...base, rescueSessions: { '454c2019': at } })?.to, '1d9bd364');
 });

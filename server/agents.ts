@@ -41,7 +41,7 @@ import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitO
 import { prsIn, reportTail, whoOf, type NeedsYouWait } from './needsYou.ts';
 import { declineMatches, declineNotes } from './declines.ts';
 import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quoteCovered, quotedPhrases, relatedRequests, settledRefusal } from './priorDecisions.ts';
-import { statusLinesIn, stillOpenIn } from './ledgerRules.ts';
+import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
@@ -1760,11 +1760,12 @@ export class Agents {
    * undefined. lothsahn moved w1853's timing A/B to m3 at 03:58Z on 2026-10-24 ("Move another timed run by m3"): its
    * LothDesktop worker 33bc6316 then sat idle in lothdesktop/slot3 waiting for that run, holding the sandbox from the queue.
    * w4496: with `workLeft` (the w2079 move decision), only a worker with work left on `w` counts (stillWorkingOn), never one
-   * that said DONE for its part.
+   * that said DONE for its part, and never a rescue session (w8545, isRescueSession): at 00:00Z on 2026-12-06 the stand-down
+   * session 454c2019 made the move take w8487 off its worker 1d9bd364.
    */
   private otherWorkerOn(w: WorkItem, i: SessionInfo, workLeft = false): string | undefined {
     const o = w.sessionIds
-      .filter((id) => id !== i.id && onRequest(w, id))
+      .filter((id) => id !== i.id && onRequest(w, id) && !(workLeft && isRescueSession(w, id)))
       .map((id) => this.store.sessions.get(id))
       .find((x) => !!x && x.kind === 'worker' && (isMidTurn(x) || !!this.sessions.sessions.get(x.id)?.live) && !(x.machineId === i.machineId && x.machineSandbox === i.machineSandbox) && (!workLeft || this.stillWorkingOn(w, x)));
     return o ? `its worker ${o.id} works on it in ${o.machineId}/${o.machineSandbox ?? '?'}` : undefined;
@@ -1777,7 +1778,7 @@ export class Agents {
    * it already (Orchestrators.workerTurnEnded).
    */
   private currentWorkerOf(w: WorkItem, old: SessionInfo): SessionInfo | undefined {
-    const on = newestFirst(w).filter((id) => id !== old.id && onRequest(w, id)).map((id) => this.store.sessions.get(id)).filter((x): x is SessionInfo => !!x && x.kind === 'worker');
+    const on = newestFirst(w).filter((id) => id !== old.id && onRequest(w, id) && !isRescueSession(w, id)).map((id) => this.store.sessions.get(id)).filter((x): x is SessionInfo => !!x && x.kind === 'worker');
     const left = on.filter((x) => this.stillWorkingOn(w, x));
     return left.find((x) => isMidTurn(x) || !!this.sessions.sessions.get(x.id)?.live) ?? left[0];
   }
@@ -3509,7 +3510,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const orch = this.orchestrators;
     // A request moved off a worker that had it (w1076): that worker no longer serves it, so its process never starts for it.
     if (a.moveFrom) orch.moveOff(item, old.info.id, `it moves to a new session in the same sandbox: ${a.why}`);
+    // w8545: a message for a worker the request had been moved off starts a stand-down or rescue session: marked, so the w2079
+    // move never counts it as the request's worker (otherWorkerOn) and its report handing the request on lets it go
+    // (Orchestrators.workerTurnEnded). The message_agent refusal stops it while another worker holds the request.
+    const rescue = !a.moveFrom && !!offSince(item, old.info.id);
     const s = this.startWorker({ sandbox, prompt, title, from: a.from, requestedBy: a.requestedBy, attachments: files, workId: item.id });
+    if (rescue && s.info.status !== 'error') item.rescueSessions = { ...item.rescueSessions, [s.info.id]: new Date().toISOString() };
     if (s.info.status === 'error') return `Created agent ${s.info.id} in sandbox ${sandbox} for ${item.id}, but it did not start: ${s.info.statusDetail}`;
     orch.linkWorker(item.id, s.info, `new session ${orch.workerLine(s.info.id)} started in the same sandbox as ${orch.workerLine(old.info.id)}, which ${a.moveFrom ? `had ${item.id} until now` : `is not on ${item.id}`}: ${a.why}`, { overrideGate: a.overrideGate });
     const retired = orch.retireWhenFree(old.info.id);

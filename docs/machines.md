@@ -3733,24 +3733,22 @@ LothDesktop and Beast, not just when BEAST is full").
       the open request (`Agents.currentWorkerOf`: newest first, one at work with work left first), is refused: no new
       session starts, the answer names the worker holding it, says a stand-down needs no message (`stop_agent` ends the old worker; a message without `work_id` that waits for room is forwarded to the holder, w5942), or how to give
       the request back to it (`decide_work` link first), and a `… was not delivered (w8545)` line goes in the request's
-      log. With nobody else with work left on it the message starts it again as before. A worker whose turn report hands
-      the request to another of its workers (its own still-open line starts with it: "w8487: still open: handed to worker
-      X"; `ledgerRules.ts` `handedOnTo`) is taken off it when the report is kept (`Orchestrators.workerTurnEnded`, a
-      `taken off worker …: its report handed it to worker X (w8545)` line; never a pair run's leg; X on it now or moved off
-      after the reporter was put on it, `handedAfterLink`, so a holder telling how it got the request, "handed over to me
-      from worker X", keeps it), so no reader counts it
-      as the request's worker again: not the w2079 move (`otherWorkerOn`), a forwarded message (`heirOf`), start_agent's
-      one-worker check (`workersOn`) or this refusal, even after X is put back on it. That holds after a `session: "new"` restart in
-      the same sandbox too: the restarted worker holds it. At 00:00Z on 2026-12-06 a "Stand down" for w8487's moved
-      worker c25439db started 454c2019 in beast/agent8, the w2079 move then took w8487 off its current worker 1d9bd364
-      on m3 ("its worker 454c2019 works on it"), and 454c2019 ended "handed to 1d9bd364": nobody held it for 3 h. "Moved to
-      worker X" and "passed to worker X" hand over the same way: w8500's stand-down session 1972c6ad ended 00:01Z "still
-      open: moved to worker e85161c5 on m3", pushed nothing, and held w8500 open past e85161c5's DONE at 05:11.
-      With X on the request the reporter must have been put on it after X (`linkedAfter`), so a worker writing "passed to
-      worker X for review" keeps it; text after the id that makes it a guess or a plan ("X's branch", a "?", "once", "when",
-      "if", "until", "unless", "for review") is no hand-over; a session standing down (`standsDown`: its title or its
-      still-open line says "stand down", "standing down" or "stood down") lets go in any order, and the request is checked for
-      a close at once (`recheckDone`), so a holder's DONE that came first closes it then.
+      log. With nobody else with work left on it the message starts it again as before, and the session it starts is
+      marked as the request's rescue session (`WorkItem.rescueSessions`, set in `Agents.startFreshSession`; read with
+      `ledgerRules.ts` `isRescueSession`). A rescue session is never the request's holder: the w2079 move (`otherWorkerOn`
+      with `workLeft`) does not take the request off its worker for it, and this refusal does not name it. When a rescue
+      session's turn report hands the request to another of its workers (its own still-open line starts with it: "w8487:
+      still open: handed to worker X", "moved to worker X", "passed to worker X"; `handedOnTo`), it is taken off the
+      request when the report is kept (`Orchestrators.workerTurnEnded`, a `taken off worker …: its report handed it to
+      worker X (w8545)` line; never a pair run's leg), and the request is checked for a close at once (`recheckDone`), so a
+      holder's DONE that came first closes it then. A worker placed any other way (start_agent, a link, a move, a later
+      message to it) keeps its request whatever its report says: its title, its wording and its link time
+      (`links[].at`, rewritten on every message) say nothing about how it was placed. Text after the id that makes it a
+      guess or a plan ("X's branch", a "?", "once", "when", "if", "until", "unless", "for review") is no hand-over. At
+      00:00Z on 2026-12-06 a "Stand down" for w8487's moved worker c25439db started 454c2019 in beast/agent8, the w2079 move
+      then took w8487 off its current worker 1d9bd364 on m3 ("its worker 454c2019 works on it"), and 454c2019 ended
+      "handed to 1d9bd364": nobody held it for 3 h. w8500's stand-down session 1972c6ad ended 00:01Z "still open: moved to
+      worker e85161c5 on m3", pushed nothing, and held w8500 open past e85161c5's DONE at 05:11.
     - Warn only (lothsahn's lockout rule): a worker whose work moved off it (`movedAway`) and that its daemon's hello still
       reports live, or that a resume after a drop would wake, is journalled and reported "[machines] … (w5942, warn only)"
       (`Machines.warnMovedAway`). On 2026-11-25 beast came back at 06:20:26Z still running d732483b and 847ebd50 while w5869

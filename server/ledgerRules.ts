@@ -839,47 +839,26 @@ export function handedOnTo(text: string, wid: string): string | undefined {
 }
 
 /**
- * w8545 review 5: a session that is standing down: its title ("w8487: Stand down: push w8487 work, moved to m3", as the
- * dispatcher named 454c2019 and 1972c6ad) or its still-open line for `wid` ("this BEAST session is standing down") says so.
- * Its hand-over lets the request go in whatever order it was linked.
+ * w8545 review 6: session `id` was started for request `w` by a message for a worker `w` had been moved off
+ * (Agents.startFreshSession marks it in `rescueSessions`): a stand-down or rescue session, never the request's holder for the
+ * w2079 move, and let go when its report hands `w` on. A mark, not link times or wording: a link's time is rewritten on every
+ * message, and a title can say "stand down" for any reason.
  */
-export function standsDown(title: string | undefined, text: string, wid: string): boolean {
-  const re = /\b(?:stand(?:s|ing)? down|stood down)\b/i;
-  return re.test(title ?? '') || re.test(stillOpenIn(text).get(wid.toLowerCase()) ?? '');
-}
-
-/**
- * w8545 review 5: worker `by` was put on request `w` after worker `to` was (both linked or sent): a stand-down session started
- * beside the worker holding the request. Unknown times count as no.
- */
-export function linkedAfter(w: Pick<WorkItem, 'links'>, by: string, to: string): boolean {
-  const a = Date.parse(w.links?.[by]?.at ?? ''), b = Date.parse(w.links?.[to]?.at ?? '');
-  return Number.isFinite(a) && Number.isFinite(b) && a > b;
-}
-
-/**
- * w8545: worker `to` was moved off request `w` after worker `by` was last put on it (sent it or linked): `by` came first,
- * so its "handed to `to`" is a hand-over, not how the request reached it. w8487's stand-down session 454c2019 was linked at
- * 00:00Z on 2026-12-06 and 1d9bd364 moved off about 40 s later; a new holder is always linked after its predecessor moved
- * off (startFreshSession moves off, then links).
- */
-export function handedAfterLink(w: Pick<WorkItem, 'links' | 'movedOff'>, by: string, to: string): boolean {
-  const off = w.movedOff?.[to];
-  const link = w.links?.[by]?.at;
-  return !!off && !!link && Date.parse(off) > Date.parse(link);
+export function isRescueSession(w: Pick<WorkItem, 'rescueSessions'>, id: string): boolean {
+  return !!w.rescueSessions?.[id];
 }
 
 /**
  * w8545: request `w`'s last worker report handed it to a worker (handedOnTo) that `w` was moved off and is not on now
- * (onRequest), else undefined: nobody may hold it (LedgerSweep.handedAwayStep flags it). The reporter is taken off `w` when
- * its report is kept (Orchestrators.workerTurnEnded), so it holds nothing either.
+ * (onRequest), else undefined: nobody may hold it (LedgerSweep.handedAwayStep flags it). A rescue session reporting it is
+ * taken off `w` when its report is kept (Orchestrators.workerTurnEnded), so it holds nothing either.
  */
-export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 'links' | 'movedOff'>): { by: string; at: string; to: string } | undefined {
+export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 'links' | 'movedOff' | 'rescueSessions'>): { by: string; at: string; to: string } | undefined {
   const last = [...(w.findings ?? [])].reverse().find((f) => f.by !== 'ledger');
   if (!last) return undefined;
   const to = handedOnTo(last.text, w.id);
   if (!to || to === last.by || !w.movedOff?.[to] || onRequest(w, to)) return undefined;
-  // A reporter still on it that was put on it after `to` left holds it (handedAfterLink).
-  if (onRequest(w, last.by) && !handedAfterLink(w, last.by, to)) return undefined;
+  // A reporter still on it holds it, unless it is a rescue session (isRescueSession), which is never the holder.
+  if (onRequest(w, last.by) && !isRescueSession(w, last.by)) return undefined;
   return { by: last.by, at: last.at, to };
 }
