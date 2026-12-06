@@ -452,6 +452,11 @@ machines.offlineAlert = (machineId, title, text) => {
   notifier.host(title, text);
   machines.report?.(text);
 };
+// w8521: a daemon its supervisor could not end, or a stuck episode it gave up on without rebooting, to the orchestrator and the host's devices.
+machines.stuckAlert = (_machineId, title, text) => {
+  notifier.host(title, text);
+  machines.report?.(text);
+};
 // w5555: a machine's worker fence failed (its sandbox workers are held) or is back, to the orchestrator and the host's devices.
 machines.fenceAlert = (_machineId, title, text) => {
   notifier.host(title, text);

@@ -5,6 +5,8 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import * as win from './machineDeployWin.ts';
 import { SELF_REBOOT_STATE } from '../machine/selfReboot.ts';
+import { sanitizeSelfReboot } from '../shared/selfReboot.ts';
+import { spawn } from 'node:child_process';
 import { powershell } from './testPowershell.ts';
 import { tmpDir } from './testTmp.ts';
 import { ELIGIBLE_PS, REAL_REBOOT, REBOOT_AFTER_S, lines, rebootState, rig, skip, skipWhy, stopRun, until } from './supervisorWinRig.ts';
@@ -382,4 +384,65 @@ test('windows: the install and the rollback set supervisor-no-reboot unless the 
   assert.ok(install.includes(guard), 'the install sets it');
   assert.ok(rollback.includes(guard), 'the rollback sets it');
   assert.ok(rollback.indexOf(guard) < rollback.indexOf("Move-Item -LiteralPath ($sup + '.old') -Destination $sup"), 'before the old supervisor comes back');
+});
+
+// w8521: a daemon its supervisor cannot end (its kill a no-op, as a process stuck mid-exit refuses TerminateProcess) is written
+// to the state file the portal reads, with its pid and why, while it runs, and a fresh daemon starts beside it.
+test('windows (real PowerShell): a daemon that ignores the kill is recorded for the portal with its pid while it runs (w8521)', { skip }, async (t) => {
+  const r = rig(t, 'stuck,live', { rebootAfterS: 600, optIn: false });
+  fs.writeFileSync(path.join(r.dir, 'elig.ps1'), ELIGIBLE_PS);
+  const done = r.run({ noKill: true });
+  await until('the record', () => r.log().includes('could not be ended; the portal is told'));
+  await until('the fresh daemon', () => r.pids().length >= 2);
+  await new Promise((res) => setTimeout(res, 1000));
+  const st = rebootState(r.dir);
+  await stopRun(r, done);
+  const [stuck] = r.pids();
+  const log = r.log();
+  assert.match(log, new RegExp(`the daemon, pid ${stuck.pid}, could not be ended; the portal is told, and it is left running \\(w8521\\)`));
+  const ab = Array.isArray(st.abandoned) ? st.abandoned : [st.abandoned];
+  assert.equal(ab.length, 1, JSON.stringify(st));
+  assert.equal(ab[0].pid, stuck.pid);
+  assert.match(ab[0].why, /^it said it ends \(test: stuck\) and did not exit, and ending it did not take/);
+  assert.ok(!Number.isNaN(Date.parse(ab[0].since)));
+  // What the daemon would send passes the portal's sanitizer whole.
+  assert.deepEqual(sanitizeSelfReboot(st)?.abandoned, [{ pid: stuck.pid, since: ab[0].since, why: ab[0].why }]);
+  assert.ok(!fs.existsSync(path.join(r.dir, 'shutdown.txt')) && !fs.existsSync(path.join(r.dir, 'nt.txt')), 'no reboot');
+});
+
+// w8521's review: a daemon a supervisor before this one left behind is still told after the supervisor starts again (an
+// update rewrites run-daemon.ps1 and restarts it), but only the same process: a pid handed out again, or not node, is dropped.
+test('windows (real PowerShell): a daemon left behind before the supervisor started is still told while it runs (w8521)', { skip }, async (t) => {
+  const r = rig(t, 'linked', { rebootAfterS: 600, optIn: false });
+  fs.writeFileSync(path.join(r.dir, 'elig.ps1'), ELIGIBLE_PS);
+  const held = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
+  t.after(() => held.kill());
+  await new Promise((res) => setTimeout(res, 500));
+  const since = new Date().toISOString();
+  fs.mkdirSync(path.join(r.dir, 'logs'), { recursive: true });
+  fs.writeFileSync(
+    path.join(r.dir, 'logs', SELF_REBOOT_STATE),
+    JSON.stringify({
+      mode: 'live',
+      why: 'x',
+      abandoned: [
+        { pid: held.pid, since, why: 'it said it ends (test) and did not exit, and ending it did not take' },
+        // this test's own node, which started long after 2000: a pid handed out again is another process
+        { pid: process.pid, since: '2000-01-01T00:00:00.000Z', why: 'reused pid' },
+      ],
+    }),
+  );
+  const done = r.run({ noKill: true });
+  await until('the leftover kept', () => r.log().includes(`the daemon, pid ${held.pid}, left behind at`));
+  await new Promise((res) => setTimeout(res, 6000));
+  const st = rebootState(r.dir);
+  held.kill();
+  await until('it is dropped once it ends', () => {
+    try { return !rebootState(r.dir)?.abandoned; } catch { return false; }
+  });
+  await stopRun(r, done);
+  const ab = Array.isArray(st.abandoned) ? st.abandoned : [st.abandoned];
+  assert.deepEqual(ab.map((a: { pid: number }) => a.pid), [held.pid], JSON.stringify(st));
+  assert.equal(Date.parse(ab[0].since), Date.parse(since));
+  assert.doesNotMatch(r.log(), new RegExp(`pid ${process.pid}, left behind`));
 });

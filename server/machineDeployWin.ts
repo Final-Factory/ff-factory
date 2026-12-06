@@ -880,6 +880,12 @@ $stopFile = Join-Path $logs '${SUPERVISOR_STOP}'
 # w6784: this file in the daemon's folder keeps the stage-1 behaviour: a daemon stuck mid-exit is only logged, never left behind.
 $warnOnly = Join-Path $F '${SUPERVISOR_WARN_ONLY}'
 $abandoned = New-Object System.Collections.Generic.List[int]
+# w8521: each daemon left behind (pid -> {pid, since, why}) and the held process, so the portal is told while it runs; HasExited
+# on the held handle, not Get-Process by pid, since Windows hands a freed pid out again.
+$abandonedWhy = @{}
+$abandonedProc = @{}
+$abandonedSent = ''
+$killErr = $null
 # w6792: a stuck episode begins when a daemon is found stuck mid-exit and ends when the daemon running then says it works
 # (its heartbeat, machine/selfReboot.ts, fresh and linked to the portal). One still going $rebootAfterS later reboots a machine
 # that comes back by itself, unless someone used its console in the last $rebootIdleS or it rebooted itself in the last
@@ -925,8 +931,12 @@ function Say($line) { "$(Get-Date -Format s) $line" | Out-File $log -Append -Enc
 function Put-File($tmp, $to) {
   if ([IO.File]::Exists($to)) { [IO.File]::Replace($tmp, $to, [NullString]::Value) } else { [IO.File]::Move($tmp, $to) }
 }
+function Abandoned-Alive { @($abandonedWhy.Keys | Where-Object { -not $abandonedProc[$_].HasExited } | Sort-Object) }
 function Beat($daemonPid) {
   $alive = @($abandoned | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+  # w8521: a left-behind daemon that has gone is taken off what the portal is told.
+  $held = (Abandoned-Alive) -join ','
+  if ($held -ne $abandonedSent) { Say "the daemon(s) left behind still running: $(if ($held) { "pid $held" } else { 'none' }) (w8521)"; Write-RebootState }
   try { [pscustomobject]@{ pid = $PID; daemonPid = $daemonPid; abandoned = $alive; at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress | Set-Content -LiteralPath "$state.tmp" -Encoding utf8; Put-File "$state.tmp" $state } catch { }
 }
 # A restart asked over ssh (controlScript): its why, once; the file is taken away so each ask acts once.
@@ -989,7 +999,8 @@ function Rotate-Out($base) {
 # a fresh one); TerminateProcess on that handle fails only for a process already ending, which is the stuck case.
 function Stop-Held($p) { $p.Kill() }
 function End-Daemon($p) {
-  try { Stop-Held $p } catch { Say "ending the daemon, pid $($p.Id), answered: $($_.Exception.Message) (it is already ending)" }
+  $script:killErr = $null
+  try { Stop-Held $p } catch { $script:killErr = $_.Exception.Message; Say "ending the daemon, pid $($p.Id), answered: $($_.Exception.Message) (it is already ending)" }
   $p.WaitForExit(15000)
 }
 # w6792: whether this machine may reboot itself, read off this loop in a runspace (selfRebootEligibilityScript: the registry,
@@ -1014,12 +1025,31 @@ function Write-RebootState {
   if ($rebootLast) { $o.last = $rebootLast }
   if ($skipNow) { $o.skip = $skipNow }
   if ($rebootLastLive) { $o.lastLiveAt = Iso $rebootLastLive }
-  try { [pscustomobject]$o | ConvertTo-Json -Compress -Depth 4 | Set-Content -LiteralPath "$rebootState.tmp" -Encoding utf8; Put-File "$rebootState.tmp" $rebootState } catch { }
+  # w8521: the daemons it could not end, still running, for the portal to tell a person (it never reboots for them unless opted in).
+  $alive = @(Abandoned-Alive)
+  if ($alive.Count) { $o.abandoned = @($alive | ForEach-Object { $abandonedWhy[$_] }) }
+  # what the portal was told, set once it is written: a write that failed is tried again at the next step (w8521's review)
+  try { [pscustomobject]$o | ConvertTo-Json -Compress -Depth 4 | Set-Content -LiteralPath "$rebootState.tmp" -Encoding utf8; Put-File "$rebootState.tmp" $rebootState; $script:abandonedSent = $alive -join ',' } catch { }
 }
 try {
   $r0 = Get-Content -LiteralPath $rebootState -Raw -ErrorAction Stop | ConvertFrom-Json
   if ($r0.last) { $rebootLast = [pscustomobject]@{ at = Iso (To-Utc $r0.last.at); mode = [string]$r0.last.mode; why = [string]$r0.last.why; stuckSince = $(if ($r0.last.stuckSince) { Iso (To-Utc $r0.last.stuckSince) }) }; if ($r0.last.failed) { $rebootLast | Add-Member -NotePropertyName failed -NotePropertyValue ([string]$r0.last.failed) } }
   if ($r0.lastLiveAt) { $rebootLastLive = To-Utc $r0.lastLiveAt }
+  # w8521: a daemon a supervisor before this one left behind (before an update, or a restart of the supervisor) is still told
+  # while it runs. Only the same process: one that started before it was left behind, as Windows hands a freed pid out again
+  # (not its path: an update may move to another node.exe). Its handle is opened now, so HasExited is read on it, not by pid.
+  foreach ($a in @($r0.abandoned)) {
+    try {
+      $ap = Get-Process -Id ([int]$a.pid) -ErrorAction Stop
+      $leftAt = To-Utc $a.since
+      if ($ap.StartTime.ToUniversalTime() -le $leftAt -and [string]$a.why) {
+        $null = $ap.Handle
+        $abandonedProc[$ap.Id] = $ap
+        $abandonedWhy[$ap.Id] = [pscustomobject]@{ pid = $ap.Id; since = Iso $leftAt; why = [string]$a.why }
+        Say "the daemon, pid $($ap.Id), left behind at $(Iso $leftAt), still runs; the portal is still told (w8521)"
+      }
+    } catch { }
+  }
 } catch { }
 function Check-Eligible {
   # A check that hung is stopped and let go once the stop has gone through; none starts beside it meanwhile (w6809's review).
@@ -1204,6 +1234,7 @@ while ($true) {
         Begin-Stuck ((Get-Date).ToUniversalTime().AddSeconds(-15)) "pid $($proc.Id) did not end when a restart was asked ($ask)"
         if (Test-Path -LiteralPath $warnOnly) { Say "the daemon, pid $($proc.Id), is still there 15 s after it was ended; $warnOnly says warn only, so this supervisor goes on waiting for it"; continue }
         $left = $true
+        $leftWhy = "it did not end when a restart was asked ($ask)"
         Say "the daemon, pid $($proc.Id), is still there 15 s after it was ended: it is stuck mid-exit; left behind, a fresh one starts beside it (w6784)"
         break
       }
@@ -1225,11 +1256,16 @@ while ($true) {
       if (End-Daemon $proc) { break }
       Begin-Stuck $stuckFrom $stuckAs
       $left = $true
+      $leftWhy = "it said it ends ($($m.why)) and did not exit"
       Say "the daemon, pid $($proc.Id), is still there: it is stuck mid-exit; left behind, a fresh one starts beside it (w6784)"
       break
     }
     if ($left) {
       $abandoned.Add($proc.Id)
+      $abandonedProc[$proc.Id] = $proc
+      $abandonedWhy[$proc.Id] = [pscustomobject]@{ pid = $proc.Id; since = Iso ([DateTime]::UtcNow); why = "$leftWhy, and ending it did not take$(if ($killErr) { " ($killErr)" })" }
+      Say "the daemon, pid $($proc.Id), could not be ended; the portal is told, and it is left running (w8521)"
+      Write-RebootState
       $why = "was left behind stuck mid-exit"
     } else {
       if ($stuckSaid) { Say "the daemon, pid $($proc.Id), has exited after all" }
