@@ -119,7 +119,7 @@ import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageR
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
+import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, fillRateMode, fillRateModeLine, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -566,6 +566,12 @@ export interface DaemonConfig {
    * Takes effect at the daemon's next start.
    */
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
+  /**
+   * w8623: daemon.json `fillRatePassMode`, every OS: the clean-up's fill-rate start (server/cleanup.ts fillRateDue). warn (the
+   * default): log when the free space falls fast enough to cross the soft threshold before the next hourly pass; on: start
+   * that pass then; off: neither. Takes effect at the daemon's next start.
+   */
+  fillRatePassMode?: 'off' | 'warn' | 'on';
   /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
@@ -1607,6 +1613,7 @@ export class Daemon {
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
+    log(fillRateModeLine(cfg.fillRatePassMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
       try {
@@ -2281,7 +2288,9 @@ export class Daemon {
     });
     this.cleaner = new CleanupRunner({
       // Below the pool's disk_critical_gb a pass may take a live Unity cache, the last resort (w2752).
-      settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput) }),
+      settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput), fillRateMode: fillRateMode(cfg.fillRatePassMode) }),
+      // w8623: the fill-rate start's lines (warn: what it would have started).
+      said: (line) => log(`clean-up: ${line}`),
       // The portal's one soft threshold for every machine, fitted to this one's drive (w1918: an empty 80 GB V: read as low).
       fitSoftToVolume: true,
       // A timed run defers a pass while the disk keeps disk_warn_gb + 5 GB free; below that the pass runs (w3700).

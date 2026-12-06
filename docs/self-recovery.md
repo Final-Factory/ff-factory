@@ -929,6 +929,14 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
   and the sandboxes'; the fullest one counts. A RAM-backed filesystem (tmpfs, ramfs) never counts, and the temp
   folder is shown apart (`temp` in the summary: RAM, or a disk volume of its own) unless it is on that disk (w566:
   the portal VM's `/tmp` is a tmpfs of half its RAM, and as "the disk" it read 1.9 GB free while the disk had 101 GB).
+- **A fill-rate start** (w8623, daemon.json `fillRatePassMode`, `fillRateDue`). The passes started on fixed lines
+  only: on m3 on 2026-12-06 free space fell from 34 to 12 GB in about 20 min (ffu slot targets rebuilding, about
+  60 GB/h), between two hourly passes. The runner now keeps one free-space reading per tick for the last 30 min; from
+  15 min after a pass, when the fall over at least 10 min of readings would take the disk under the soft threshold
+  before the next hourly pass, it says so (`warn`, the default: `clean-up: fill-rate start (w8623): warn-only ...: would
+  start the hourly pass now: free space fell X GB in N min (R GB/h): ...`, at most once per 15 min) or starts that pass
+  at once (`on`). `off` does neither. The daemon's start line says which mode it runs. Already below the soft threshold,
+  the 15-minute low-space pass has it.
 - The critical level, a sandbox drive waiting for space, `host_recovery cleanup` and `machine_cleanup` run
   a pass at once, with every rule.
 - **Each step of a pass removes its plan as soon as it is planned** (w5795): `own` is planned first, then `regular` is

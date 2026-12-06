@@ -1533,6 +1533,60 @@ export interface CleanupSettings {
   criticalFreeGB?: number;
   /** Stale build and run output (server/staleOutput.ts, w459): its own schedule; absent: never looked at. */
   staleOutput?: StaleOutputSettings;
+  /**
+   * w8623: the fill-rate start (fillRateDue), daemon.json `fillRatePassMode`: 'warn' (absent, the default) says when the
+   * free space falls fast enough to cross the soft threshold before the next hourly pass; 'on' then starts that pass early;
+   * 'off' neither.
+   */
+  fillRateMode?: FillRateMode;
+}
+
+export type FillRateMode = 'off' | 'warn' | 'on';
+/** daemon.json `fillRatePassMode` as the runner reads it: anything but the three is the default, warn. */
+export function fillRateMode(v: unknown): FillRateMode {
+  return v === 'off' || v === 'on' || v === 'warn' ? v : 'warn';
+}
+/** The daemon's start line for fillRatePassMode (w8623), so a person sees a daemon.json switch took. */
+export function fillRateModeLine(v: unknown): string {
+  const mode = fillRateMode(v);
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json fillRatePassMode)' : ` (daemon.json fillRatePassMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `clean-up: fill-rate start ${mode}${said} (w8623): ${mode === 'on' ? 'a pass starts early when the free space would cross the soft threshold before the next one' : mode === 'warn' ? 'says when a pass would have started early, starts none' : 'not looked at'}`;
+}
+
+/** Free-space readings the fill rate is taken over (w8623): the newest this long, at least FILL_MIN_SPAN_MS of them. */
+export const FILL_WINDOW_MS = 30 * 60_000;
+export const FILL_MIN_SPAN_MS = 10 * 60_000;
+
+/**
+ * w8623: whether the disk fills fast enough that it would cross the soft threshold before the next hourly pass. The passes
+ * started on fixed lines only: m3 fell from 34 to 12 GB free in about 20 min (2026-12-06 07:51Z, ffu slot targets
+ * rebuilding, about 60 GB/h), between two hourly passes and before the 15-min low-space look saw it. The rate is the fall
+ * from the oldest reading of the last FILL_WINDOW_MS (at least FILL_MIN_SPAN_MS old) to now; a rise (a pass, a deleted
+ * clone) gives no rate. Undefined: not due; otherwise what it found, in words for the log.
+ */
+export function fillRateDue(
+  readings: readonly { at: number; free: number }[],
+  now: number,
+  free: number,
+  softBytes: number,
+  minutesToNext: number,
+): { gbPerHour: number; projectedGB: number; text: string } | undefined {
+  if (free < softBytes || minutesToNext <= 0) return undefined;
+  const window = readings.filter((r) => r.at >= now - FILL_WINDOW_MS && r.at <= now);
+  if (!window.length) return undefined;
+  const oldest = window.reduce((a, b) => (b.at < a.at ? b : a));
+  const span = now - oldest.at;
+  if (span < FILL_MIN_SPAN_MS || oldest.free <= free) return undefined;
+  const perMs = (oldest.free - free) / span;
+  const projected = free - perMs * minutesToNext * 60_000;
+  if (projected >= softBytes) return undefined;
+  const gbPerHour = (perMs * 3_600_000) / GB;
+  const projectedGB = projected / GB;
+  return {
+    gbPerHour,
+    projectedGB,
+    text: `free space fell ${((oldest.free - free) / GB).toFixed(1)} GB in ${Math.round(span / 60_000)} min (${gbPerHour.toFixed(1)} GB/h): ${(free / GB).toFixed(1)} GB free now, about ${projectedGB.toFixed(1)} GB by the next pass in ${Math.round(minutesToNext)} min, under the soft threshold of ${(softBytes / GB).toFixed(1)} GB`,
+  };
 }
 
 /** What one pass covers: the stale-output rules too (their daily turn, low space, asked), and whether it only plans. */
@@ -1623,6 +1677,8 @@ export interface CleanupRunnerDeps {
   holdFloorGB?(): number | undefined;
   /** A pass a hold deferred, said once per held stretch (the clean-up log shows why no pass ran). */
   deferred?(why: string): void;
+  /** w8623: a line for the daemon's log (it adds "clean-up: "): what the fill-rate start did or, in warn, would have done. */
+  said?(line: string): void;
   /** The machine's worker install folder (w896): clean-up deletes only inside it; the notice says so. Absent: none (the portal's host). */
   root?(): string | undefined;
   /** The summary after every pass; `notice` only when clean-up could not get back above the soft threshold. */
@@ -1679,6 +1735,10 @@ export class CleanupRunner {
   private pastFirst = false;
   /** What deferred the last due pass, while it still does (said once). */
   private heldBy?: string;
+  /** w8623: free-space readings of the last FILL_WINDOW_MS, one per tick, for fillRateDue. */
+  private readings: { at: number; free: number }[] = [];
+  /** When warn last said a fill-rate start it did not make (at most once per LOW_PASS_MINUTES). */
+  private fillSaidAt = 0;
   last?: CleanupSummary;
 
   private readonly d: CleanupRunnerDeps;
@@ -1729,7 +1789,27 @@ export class CleanupRunner {
     const since = (this.now() - this.lastPassAt) / 60_000;
     if (freeBytes !== undefined && freeBytes < softFreeBytes(s.softFreeGB, totalBytes) && since >= LOW_PASS_MINUTES) return 'low-space';
     if (s.everyMinutes > 0 && since >= s.everyMinutes) return 'hourly';
+    if (freeBytes !== undefined && since >= LOW_PASS_MINUTES) {
+      const mode = fillRateMode(s.fillRateMode);
+      const fill = mode === 'off' ? undefined : fillRateDue(this.readings, this.now(), freeBytes, softFreeBytes(s.softFreeGB, totalBytes), s.everyMinutes > 0 ? s.everyMinutes - since : 60);
+      if (fill && mode === 'on') {
+        this.d.said?.(`fill-rate start (w8623): the hourly pass starts now: ${fill.text}`);
+        return 'hourly';
+      }
+      if (fill && this.now() - this.fillSaidAt >= LOW_PASS_MINUTES * 60_000) {
+        this.fillSaidAt = this.now();
+        this.d.said?.(`fill-rate start (w8623): warn-only (fillRatePassMode warn): would start the hourly pass now: ${fill.text}`);
+      }
+    }
     return undefined;
+  }
+
+  /** w8623: one free-space reading per tick, the last FILL_WINDOW_MS of them kept. */
+  private read(free: number | undefined) {
+    if (free === undefined) return;
+    const now = this.now();
+    this.readings = this.readings.filter((r) => r.at >= now - FILL_WINDOW_MS);
+    this.readings.push({ at: now, free });
   }
 
   /** The periodic look (the host guard's tick, the daemon's timer). */
@@ -1745,6 +1825,7 @@ export class CleanupRunner {
     }
     const v = await this.volumes();
     const trigger = this.due(v.free, undefined, this.d.fitSoftToVolume ? v.total : undefined);
+    this.read(v.free);
     if (!trigger) return undefined;
     const hold = this.d.hold?.();
     const floor = this.d.holdFloorGB?.();

@@ -6,6 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  fillRateDue,
+  fillRateMode,
+  fillRateModeLine,
   CleanupRunner,
   softFreeBytes,
   DEFAULT_CLEANUP,
@@ -585,4 +588,67 @@ test('w6551: the notice reports free space read when a long pass ends, says when
   assert.equal(s?.overranMinutes, 30);
   assert.match(notices[0], /only 10\.9 GB is free on disk \(read at 00:52:00Z, when the pass ended\)/);
   assert.match(notices[0], /ran 52\.0 min, longer than its 30 min interval/);
+});
+
+test('w8623: fillRateDue: a fall that crosses the soft threshold before the next pass, and nothing else', () => {
+  const now = Date.parse('2026-12-06T08:00:00Z');
+  const min = 60_000;
+  // m3 on 2026-12-06: 34 GB free at 07:51Z, about 12 GB 20 min later (about 60 GB/h).
+  const fast = [{ at: now - 20 * min, free: 54 * GB }];
+  const due = fillRateDue(fast, now, 40 * GB, 30 * GB, 45);
+  assert.ok(due);
+  assert.equal(Math.round(due.gbPerHour), 42);
+  assert.ok(due.projectedGB < 30);
+  assert.match(due.text, /fell 14\.0 GB in 20 min \(42\.0 GB\/h\): 40\.0 GB free now, about 8\.5 GB by the next pass in 45 min, under the soft threshold of 30\.0 GB/);
+  assert.equal(fillRateDue(fast, now, 40 * GB, 30 * GB, 5), undefined, 'the next pass comes before it crosses');
+  assert.equal(fillRateDue([{ at: now - 20 * min, free: 41 * GB }], now, 40 * GB, 30 * GB, 45), undefined, 'a slow fall');
+  assert.equal(fillRateDue([{ at: now - 20 * min, free: 30 * GB }], now, 40 * GB, 30 * GB, 45), undefined, 'a rise (a pass freed space)');
+  assert.equal(fillRateDue([{ at: now - 5 * min, free: 60 * GB }], now, 40 * GB, 30 * GB, 45), undefined, 'under FILL_MIN_SPAN_MS of readings');
+  assert.equal(fillRateDue([{ at: now - 40 * min, free: 90 * GB }], now, 40 * GB, 30 * GB, 45), undefined, 'outside FILL_WINDOW_MS');
+  assert.equal(fillRateDue(fast, now, 25 * GB, 30 * GB, 45), undefined, 'already below: the low-space start has it');
+  assert.equal(fillRateMode(undefined), 'warn');
+  assert.equal(fillRateMode('on'), 'on');
+  assert.equal(fillRateMode('yes'), 'warn');
+  assert.match(fillRateModeLine(undefined), /fill-rate start warn \(the default\)/);
+  assert.match(fillRateModeLine('off'), /fill-rate start off \(daemon\.json fillRatePassMode\)/);
+});
+
+test('w8623: runner: warn says the early start once per LOW_PASS_MINUTES and starts none; on starts the hourly pass early; off is silent', async () => {
+  for (const mode of ['warn', 'on', 'off'] as const) {
+    let now = Date.parse('2026-12-06T08:00:00Z');
+    let free = 200 * GB;
+    const passes: boolean[] = [];
+    const said: string[] = [];
+    const r = new CleanupRunner({
+      settings: () => ({ everyMinutes: 60, softFreeGB: 30, fillRateMode: mode }),
+      diskPaths: () => ['/'],
+      statfs: async () => ({ free, total: 460 * GB }),
+      pass: async (low) => (passes.push(low), { removed: [], failed: [], bytes: 0 }),
+      consumers: async () => [],
+      stale: async () => [],
+      log: () => undefined,
+      said: (l) => void said.push(l),
+      done: () => undefined,
+      now: () => now,
+    });
+    assert.equal((await r.tick())?.trigger, 'hourly', `${mode}: the first pass`);
+    // 60 GB/h from 70 GB free: one reading a minute.
+    free = 70 * GB;
+    for (let i = 0; i < 20; i++) {
+      now += 60_000;
+      free -= GB;
+      await r.tick();
+    }
+    if (mode === 'on') {
+      assert.equal(passes.length, 2, 'on: an early pass, before the hour');
+      assert.match(said[0], /^fill-rate start \(w8623\): the hourly pass starts now: free space fell/);
+    } else if (mode === 'warn') {
+      assert.equal(passes.length, 1, 'warn: no early pass');
+      assert.equal(said.length, 1, 'warn: said once');
+      assert.match(said[0], /warn-only \(fillRatePassMode warn\): would start the hourly pass now/);
+    } else {
+      assert.equal(passes.length, 1);
+      assert.deepEqual(said, []);
+    }
+  }
 });
