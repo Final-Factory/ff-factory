@@ -127,7 +127,7 @@ when the file last changed (w7548: dropping those made the waiter's next rewrite
 cannot be opened); a ticket write, read or delete that fails EPERM, EBUSY or EACCES is tried again on the next poll; and `take --wait`
 looks again after such an error on the lock or its line (5 in a row end it, said as a permissions problem; a lock folder that fails so for 20 polls in a row, 5 s, ends the take naming the code, and a lock whose owner file could not be written is removed at once, w7571), and
 treats a lock still held after 10 min like a held slot and looks again within its own limit. A refused worker goes in
-line (`slots.json` `waiters`, by when it first asked): while it still asks (within 3 min, as `take --wait` does every
+line (`slots.json` `waiters`, by its request's priority and then by when it first asked, w8597): while it still asks (within 3 min, as `take --wait` does every
 30 s), a freed slot goes to it before anyone who asked later (each waiter ahead is set aside one slot it could take, never one it
 holds itself, review w7552), and a later take is refused with exit 4 naming who is
 ahead. One that stopped asking (a wake_me check-in) holds nothing back but keeps its place for 30 min. A worker refused
@@ -179,12 +179,15 @@ A slot is free when (`machine/ffuSlots.ts` `slotFree`):
 - its holder is on no open request (`owners`, while the daemon is connected to the portal): it finished, or
 - its holder stopped, or every request it works on waits (blocked, a question, queued), and the slot went unused for
   `FFU_SLOT_WAIT_GRACE_MS` (30 min), or
-- the slot went unused for `FFU_SLOT_IDLE_MS` (2 h), whatever its holder does.
+- the slot went unused for `FFU_SLOT_IDLE_MS` (2 h), whatever its holder does, or
+- while others wait, the shorter limits below (w8597);
+
+and in no case while a running process names the slot and its holder runs or the slot was used within 2 h (w8597).
 
 **The holder is the session, not its process** (w7295). A holder that does not run now but that a request still waits for
 (`resumable`) while that request is open and not waiting (Working: stopped on a wake_me check-in, or between its process's
 stop and start on an FF Factory update) keeps its slot however long the stop, dirty or clean; the grace and idle limits
-above do not apply to it. On biscuit, 2026-11-30, the daemon's sweep freed w7254's session dfb35944 from slot3 during its
+above do not apply to it (the shorter limits while others wait do, w8597, below). On biscuit, 2026-11-30, the daemon's sweep freed w7254's session dfb35944 from slot3 during its
 90 min check-in; it resumed on the new code, wrote its docs in the released checkout, the hook refused its commit, and its
 own `take` saved them onto `rescue/ffu-slot/slot3-dfb35944-20dbcdf2` and reset the tree to origin/main.
 
@@ -197,6 +200,125 @@ request CI took 123 min at the median and 190 min at p90 (measured, 92 runs, `gh
 2026-11-26), so a slot held through a whole CI wait sat idle for hours, and a resumed worker takes one back cheaply: a
 slot last on its branch is picked first. The 2 h is a guess, long beside the ffu loop's slowest step (a cold workspace
 build, 221 to 366 s), so only a worker that moved on to other work loses its slot.
+
+**While others wait, shorter limits, and never under a running build** (w8597, lothsahn: "A holder that isn't building
+(stopped, waiting on CI, or idle past a sensible limit) gives up its slot"; "Strict priority: an urgent waiter gets the
+next free slot ahead of lower priorities"). On LothDesktop on 2026-12-06 all four slots were held 20 to 50 min while five
+workers waited, urgent w8564 among them. Worker 1225a205 (w8531) held slot1 unused for 47 min while it ran window captures
+from its temp folder; it kept it under the 2 h limit, as a running holder on a working request, until the orchestrator
+asked it to release it by hand at 06:40 UTC. The other three holders built again every 14 to 18 min (measured: their
+targets' `deps` folders and `ffu-slot list`). A stopped holder on a check-in kept its slot however long the stop (w7295).
+So, while another worker asks for a slot (a `take`, or a waiter that asked within 3 min), and the older rules leave none free
+and no new slot can be made (the cap, or under 40 GB free, `FFU_NEW_SLOT_MIN_FREE_GB`), `slotFree` also frees:
+- a running holder on a working request whose slot went unused for `FFU_SLOT_CONTENDED_IDLE_MS` (25 min), and
+- a stopped holder (including a resumable one on a check-in), or one whose requests all wait, after
+  `FFU_SLOT_CONTENDED_WAIT_MS` (10 min).
+
+A take with room makes a new slot instead (review of w8597: a take freed an idle holder's slot with room for a new one).
+The second review of w8597 added four rules:
+- **No more than the line needs:** a sweep frees on these limits only as many slots as the workers asking can take.
+  The lowest priority holder's slot goes first, then a stopped or waiting holder's before a running one's, then the one unused
+  longest (`contendedOrder`, used by `limitContended` and a take's pick).
+- **One waiting in line keeps its own:** a holder that is itself in line for another slot keeps the one it has.
+- **The portal must know the holder:** with no word from the portal on holders (disconnected: state unknown), these limits
+  free nothing.
+- **A freed holder that goes on working:** a running holder freed so is not told. If it writes in the slot afterwards, or a
+  process names the slot, no other take resets it until it goes unused for 25 min again. Its own next take gets it back. One
+  that did not write gets it back only when no waiter of at least its priority asks. Its message says where a rescue put its
+  work and that the checkout was detached. Until then its edits, cargo and git writes in a checkout handed on are refused;
+  other shell writes there (`sed -i`, a script) are not, and land in the next holder's tree (eighth review). Each shell call
+  starts outside the slot, so such a write must name the slot's path, and `ffu-slot where` no longer gives it.
+
+The third review added two more:
+- **Only for a worker with no slot:** the shorter limits free a slot only for a waiter that holds none. A worker that already
+  holds a slot and asks for a second branch has its own clean slot switched, never another worker's slot taken for it.
+- **A partial view and a freed slot:** a take that sees only part of the processes (a Low worker's own take) resets a slot the
+  daemon freed on these limits only within `FREED_FRESH_MS` (3 min) of that free. After that it cannot tell whether the old
+  holder started a process there, so it keeps the slot for the old holder while it runs and used the slot within 2 h.
+
+The fourth review added:
+- **The daemon checks a freed slot again:** while a slot freed on these limits stays unclaimed, each daemon report marks it
+  `recheck` and the auto sweep (on) stamps `freedChecked` when it still finds it unused with the whole view. The 3 min window
+  runs from the latest check, so a waiter back from a 15 min check-in still gets the slot instead of stranding it.
+- **An edit counts as use:** the files `git status` lists in a freed checkout count as writes by their modification time
+  (`editedAt`); the free left the checkout clean, since its work was rescued first.
+- **An unreadable process list keeps a freed slot** for its old holder while it runs, as it keeps a held one.
+- **Priority decides who gives up a slot:** the lowest priority holder's slot goes first, and these limits never free a
+  holder of a higher priority than every worker asking (`top`).
+- **A second look:** a sweep or take reads the process list once more just before a contended free's rescue and reset.
+  Still open: a cargo started in the checkout shows on no command line until its first rustc or build script.
+- **Not changed:** a finished holder's slot is kept while a process names it and its holder runs, with no time limit; a
+  leftover `slotN/bin` server keeps it until it ends. Processes whose command line Windows does not give (elevated, another
+  user) are not in the list.
+
+The fifth review added:
+- **Each slot freed goes to a worker of at least its holder's priority:** for each priority, no more slots of holders at or
+  above it are freed than workers at or above it ask (`askers`, `limitContended`). An urgent and a low waiter free one normal
+  holder's slot, not two.
+- **A slot freed for a worker with none is not another's second:** while a worker with no slot asks, a holder asking for a
+  second branch does not take a slot freed on these limits, and does not stand ahead of it in line for one.
+- **Edits keep a held slot too:** a held slot past the shorter limit by git and target times is kept while a file `git status`
+  lists was changed within the limit. The old holder's take-back counts edits as writes too.
+- **The guards refuse a freed holder's writes in the checkout handed to another** (`slotWriteRefusal`): a cargo whose folder,
+  `cd` or `--manifest-path` names a slot checkout another session holds or none holds (`checkFfuBuildOutsideSlot`, sixth
+  review), and an Edit, Write or NotebookEdit there (`server/guard.ts`, sixth review), as the slot's git hooks refuse its
+  commits. A freed holder is told on its next take.
+- **Lothsahn's w8597 ask overrides w7295 under contention:** a holder stopped on a check-in keeps its slot however long only
+  while nobody waits; with a waiter it gives it up after 10 min, its work rescued first.
+- **A stray process keeps a freed slot no longer than 2 h**, as it keeps a held one.
+- Still open: a waiter on a check-in longer than 3 min loses its place in line, and `freedChecked` is stamped only with the
+  auto sweep on. A rescue whose push fails still frees the slot: the work stays on the rescue branch in the shared clone and
+  a later sweep pushes it again (w6803), as for the older rules.
+
+The seventh review added:
+- **A take that sees every process pairs freed slots with askers too:** a take run by the daemon under the lease, or any take
+  on macOS, applies the same pairing as the sweep (`limitContended`), and never takes a slot of a holder above its own
+  priority on these limits.
+- **A stalled request counts for priority,** as it counts as open for the holder's state.
+- **The leftovers sweep keeps a freed slot as its old holder's** until someone takes it, so its trim does not change the
+  target times the slot rules read as use, and the warm target waits for the next taker.
+- **The cargo guard judges where the command goes:** the folders after `cd`, `pushd`, `-C` and `--manifest-path`, and the
+  shell's folder only when the command does not move. A path the command only mentions (an `ls` of another slot) is not
+  judged, and `cd <own slot>/ffu && cargo` from a freed slot passes.
+- **The eighth review narrowed the cargo guard:** `eval "$(ffu-slot take|where ...)"` counts as a move into the session's
+  own slot, `-C` counts only as cargo's own, and an absolute path counts only under this install's root.
+- **The edit guard follows the slot fence:** it refuses only with `ffuSlotFence` on, as the cargo guard does, so "warn" stays
+  the escape.
+- Still open, documented: between the second look at the process list and the rescue's reset there is a window of a few
+  seconds (the rescue's commit and push) in which a cargo started in the checkout is not seen: the slot is reset and handed on
+  under it. Its target stays warm, and the guards refuse that holder's next cargo there.
+
+No rule frees a slot that a running process names (`slotInUse`) while its holder runs or within 2 h of its last use, not
+these and not the older ones. That covers a cargo,
+rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.
+- **Where the list comes from:** `Win32_Process` on Windows (`listCommandLinesSync`); on LothDesktop one read took 1.5 to
+  3.1 s for about 300 processes. On macOS and Linux it is `ps -axww`.
+- **Only from a whole view:** the shorter limits free a slot only when this process sees every process (`partialView`,
+  `machine/procView.ts`, moved from w8544's take sweep). Below Medium integrity on Windows, `Win32_Process` lists no Medium
+  process, so a Low worker's own take applies only the older rules.
+- **The daemon frees it, and whole-view takes:** the daemon's slot report and sweep run at Medium, and so does a take the
+  daemon runs under the lease; on macOS every take sees every process (seventh review). The report marks such a slot `contended`, and
+  the auto sweep (`staleSlotsOf`, `ffuSlotSweep` on) frees it even from a running holder. The waiter's next look (every
+  30 s) then takes it, so the slot moves within about one report (2 min) of passing its limit.
+- **When the list cannot be read:** the shorter limits free nothing, and the older rules apply as before.
+- **Not checked:** a process's working folder, only its command line. A cargo started in the checkout with no path on its
+  command line is seen through its rustc children (`--out-dir`) and its test binaries, not during its first fingerprint
+  checks.
+- **A ceiling for strays:** a process keeps a slot on the older rules only while its holder runs or the slot was used within
+  `FFU_SLOT_IDLE_MS` (2 h). A leftover process naming a gone holder's slot, with nothing written there for longer, keeps it
+  no more. A real build writes in its target all the time.
+- **Waiting on a check-in:** a waiter that stops asking (a wake_me instead of `take --wait`) loses its place after 3 min,
+  as before, so strict priority holds only for waiters that keep asking.
+- **Process-list timeout:** 20 s, well inside the report's 60 s.
+
+A freed holder's work is saved on a rescue branch first, and its target stays warm. A stopped holder freed so resumes with
+its checkout under someone else: its next `take` tells it where its work went (`rescue/ffu-slot/...`). "Unused" now also
+counts the target's `build` and `incremental` folders.
+
+The line orders waiters by priority first, then by when each first asked. A worker not yet in line goes in by its priority,
+so an urgent worker's first take gets a free slot ahead of normal ones already waiting. The priority is the highest priority
+of the open requests the waiter works on, as the portal sends it in `owners` (`server/resumable.ts`, `sessionPriority`). An
+older portal sends none, and that counts as normal.
 
 **Who frees a stale slot (w6484).** Until w6484 only the next `take` or a hand-run `ffu-slot sweep` freed one: the rule
 above judged a slot free, but nothing acted on it while no worker needed a slot. So stale holds stayed "held" on the page

@@ -24,7 +24,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expandVars, splitCommands } from './guard.ts';
-import { FFU_SLOTS_DIR, heldSlots, readSlotState } from '../machine/ffuSlots.ts';
+import { FFU_SLOTS_DIR, heldSlots, readSlotState, slotWriteRefusal } from '../machine/ffuSlots.ts';
 import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
 
 type ShellEnv = Record<string, string | undefined>;
@@ -426,6 +426,25 @@ export function checkFfuBuildOutsideSlot(cmd: string, cwd: string | undefined, c
   if (!/cargo/i.test(cmd)) return undefined;
   try {
     if (!ctx.root) return undefined;
+    // w8597 (fifth review): a holder the daemon freed while others waited is not told until its next take; a cargo it starts in
+    // that checkout, now another's or released, is refused like a git write there (slotWriteRefusal)
+    // sixth review: also a slot checkout the command names (`cd <slot>/ffu && cargo`, `--manifest-path <slot>/ffu/...`), in any
+    // spelling (Windows, forward slashes, Git Bash): its slot id is read from the name and the checkout built from this root
+    if (ffuSlotFenced(ctx) && /(^|[\s;&|(])cargo(\.exe)?(\s|$)/i.test(cmd)) {
+      // seventh review: only where the command goes (cd, pushd, -C, --manifest-path), not any path it mentions; after a cd the
+      // shell's folder is not judged, so `cd <own slot>/ffu && cargo` from a freed slot passes
+      // eighth review: cargo's own -C only (not git's or tar's), and an absolute path only under this install's root
+      const goes = [...cmd.matchAll(/(?:\b(?:cd|pushd)\s+|\bcargo(?:\.exe)?\b[^;&|]*?\s-C\s+|--manifest-path(?:=|\s+))["']?([^"'\s;&|)]+)/g)].map((m) => m[1]!);
+      const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\/([a-z])\//i, '$1:/').toLowerCase();
+      const ours = (g: string) => !(path.isAbsolute(g) || /^\/[a-z]\//i.test(g)) || norm(g).startsWith(norm(ctx.root!).replace(/\/*$/, '/'));
+      const named = goes.filter(ours).flatMap((g) => [...g.matchAll(/ffu-sandboxes[\\/]+(slot\d+)(?![\w-])/gi)].map((m) => path.join(ctx.root!, FFU_SLOTS_DIR, m[1]!.toLowerCase(), 'ffu')));
+      // eighth review: `eval "$(ffu-slot take|where ...)"` moves the shell into the session's own slot too (tempDelete's ffuSlotAsCd)
+      const moved = /(^|[\s;&|(])(cd|pushd)\s/.test(cmd) || /\beval\s+"\$\(ffu-slot\s+(?:where|take)\b/.test(cmd);
+      for (const dir of [...(cwd && !moved ? [cwd] : []), ...named]) {
+        const other = slotWriteRefusal(dir, ctx.session, '`cargo`');
+        if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return other;
+      }
+    }
     const builds = ffuBuildsOutsideSlots(cmd, cwd, path.join(ctx.root, FFU_SLOTS_DIR), ctx.env, ctx.read);
     if (!builds.length) return undefined;
     if (!ffuSlotFenced(ctx) || holdsSlot(ctx)) return undefined;
