@@ -299,9 +299,9 @@ export interface SlotCachesDeps {
 
 /**
  * w8594 (lothsahn: "The recent cleanups--why did they not get cleaned up by the daemon automatically?"): daemon.json
- * `deadSlotCacheMode`, every OS. "warn" (the default) logs each dead slot cache once with its size and lists it as a
- * DELETE row in ff-leftovers (the cleanup facts' deadSlotCaches); "on" also removes it in the gone lane; "off" does neither
- * (the way back). Anything else is "warn".
+ * `deadSlotCacheMode`, every OS. "warn" (the default) logs each dead slot cache once per daemon start (and again when it
+ * changed) with its size, and lists it in the cleanup facts' deadSlotCaches, an ff-leftovers KEEP row that says it is dead;
+ * "on" also removes it in the gone lane; "off" does neither (the way back). Anything else is "warn".
  */
 export type DeadSlotCacheMode = "off" | "warn" | "on";
 export function deadSlotCacheMode(v: unknown): DeadSlotCacheMode {
@@ -759,19 +759,34 @@ export class SlotCaches {
   private async goneLane(): Promise<string | undefined> {
     if (this.pruning) return undefined;
     this.pruning = true;
+    let all: { id: string; idle: boolean }[] | undefined;
+    const lines: (string | undefined)[] = [];
     try {
-      const all = await this.readSandboxes();
+      all = await this.readSandboxes();
       // review w8594 8: a failed read judges nothing dead, so ff-leftovers lists nothing from an old pass
       if (!all) {
         this.deadIds = [];
         return undefined;
       }
-      const lines = [await this.pruneGone(new Set(all.map((s) => s.id))), await this.pruneDead(all)].filter(Boolean);
-      return lines.length ? lines.join("; ") : undefined;
+      lines.push(await this.pruneGone(new Set(all.map((s) => s.id))));
+      if (this.d.deadMode === "on") lines.push(await this.pruneDead(all));
     } finally {
       this.pruning = false;
     }
+    // w8594 (review 2 of the second look): under warn, which removes nothing, the size walk runs with the lane let go, so
+    // exclusive() and ensure never wait for it; one at a time.
+    if (this.d.deadMode === "warn" && !this.deadWarnRunning) {
+      this.deadWarnRunning = true;
+      try {
+        lines.push(await this.pruneDead(all));
+      } finally {
+        this.deadWarnRunning = false;
+      }
+    }
+    const said = lines.filter(Boolean);
+    return said.length ? said.join("; ") : undefined;
   }
+  private deadWarnRunning = false;
 
   /** The pool's sandboxes now, or undefined when the read failed or timed out. */
   private async readSandboxes(): Promise<{ id: string; idle: boolean }[] | undefined> {
@@ -1257,8 +1272,9 @@ export class SlotCaches {
     for (const f of found) {
       if ((this.goneRetryAt.get(f.id) ?? -Infinity) > this.now()) continue;
       if (this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS)) break;
-      // checked again right before the rename: a worker may have started there since the list was read
-      if (this.busyWith(f.id) || lastTouched(f.dir) !== f.touched) continue;
+      // checked again right before the rename: a worker may have started there since the list was read, or (review 1 of the
+      // second look) a light folder of that id was made again meanwhile (the portal reuses the first free id)
+      if (this.busyWith(f.id) || lastTouched(f.dir) !== f.touched || (!listed.has(f.id.toLowerCase()) && this.stillThere(f.id))) continue;
       const r = await this.removeAway(f.id, f.dir);
       if ("removed" in r) removed.push(`${r.removed} (untouched ${hours(f.touched)}, ${f.why})`);
       else failed.push(r.failed);
@@ -1338,14 +1354,14 @@ export class SlotCaches {
     }
   }
 
+  /** review w8594 5: the sandbox the clones' lane makes or refreshes now (lowercased): pruneDead leaves its folder alone. */
+  private making?: string;
+
   /**
    * Make a sandbox's clones (again). `refresh`: the sandbox is idle and had clones: merge what is new back into the seed
    * first, then replace each clone. A tool whose seed is missing gets an empty folder. `until` (ensure, w6393): when the
    * light folder's create answered and its worker may run; past it a cache folder that is there is never replaced.
    */
-  /** review w8594 5: the sandbox the clones' lane makes or refreshes now (lowercased): pruneDead leaves its folder alone. */
-  private making?: string;
-
   async make(sandbox: string, refresh: boolean, until?: number): Promise<string> {
     const dir = slotCacheDir(this.d.root, sandbox);
     fs.mkdirSync(dir, { recursive: true });

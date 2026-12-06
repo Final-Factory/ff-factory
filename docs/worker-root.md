@@ -1681,12 +1681,13 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
 
     Game sandboxes (`slotN`) are never judged, so their warm caches stay. daemon.json `deadSlotCacheMode` sets what
     happens, and takes effect at the daemon's next start (its start line says the mode):
-    - `"warn"` (the default) logs each dead cache once, with its size measured off the daemon's loop, and lists it in the
+    - `"warn"` (the default) logs each dead cache once per daemon start (and again when it changes), with its size measured
+      off the daemon's loop and outside the gone lane (warn removes nothing), and lists it in the
       cleanup facts (`deadSlotCaches`). `ff-leftovers` shows it as a KEEP row of kind `slot-cache` saying it is dead and
       that the daemon would remove it under `"on"`. It is never a DELETE row: a worker's plain delete has no merge-back and
       no last check, and under warn it would enforce the rule.
     - `"on"` also removes it, as the gone rule does: the in-use check runs again just before the rename, then the folder is
-      renamed, merged back and removed. Under `"on"` the clones' pass neither refreshes an idle light folder's cache nor
+      renamed, merged back and removed (a light folder made again under that id meanwhile keeps it). Under `"on"` the clones' pass neither refreshes an idle light folder's cache nor
       clones one for an idle light folder with no cache folder (otherwise it would be made only to be removed again 2 h
       later). A worker that starts there makes the folder busy, so it gets a clone at the clones' next pass, and its tools
       fill a cold cache until then. A newly made light folder is cloned at once (`ensure()`).

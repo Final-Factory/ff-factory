@@ -10,7 +10,7 @@ import { judgePath, type CleanupFacts } from "../server/cleanupFolders.ts";
  * w8594 (lothsahn: "why did they not get cleaned up by the daemon automatically?"): LothDesktop's V: held 18 dead light-folder
  * slot caches (2.6 to 13.8 GB each) the w8088 gone rule never judged, since a light folder stays listed (idle) and its id is
  * reused. A light folder's cache untouched DEAD_MS, with no worker running or waited for in it, is dead: warn logs it once
- * and lists it as DELETE in ff-leftovers, on removes it, off is the way back. Game sandboxes' warm caches always stay.
+ * and lists it in ff-leftovers as a KEEP row that says so, on removes it, off is the way back. Game sandboxes' warm caches always stay.
  */
 
 function tmp(t: TestContext): string {
@@ -167,6 +167,42 @@ test("w8594: with sharedLock off the gone lane still judges; a failed read of th
   assert.deepEqual(p.caches.deadCaches(), []);
 });
 
+test("w8594 on: a light folder made again under that id between the scan and the rename keeps its folder", async (t) => {
+  // the first removal is where the other light folder gets made again (readdir order differs by OS: either may go first)
+  const root = keeper(t, "on", []).root;
+  let first: string | undefined;
+  const removed: string[] = [];
+  const caches = new SlotCaches({
+    root,
+    setting: "off",
+    sandboxes: async () => [],
+    copy: async () => {},
+    removeTree: async (d) => {
+      removed.push(d);
+      first ??= path.basename(d);
+      fs.rmSync(d, { recursive: true, force: true });
+    },
+    log: () => {},
+    stillThere: () => first !== undefined,
+    deadMode: "on",
+  });
+  age(clone(root, "agent7"), DEAD_MS + 60_000);
+  age(clone(root, "agent8"), DEAD_MS + 60_000);
+  await caches.pruneDead([{ id: "slot1", idle: true }]);
+  assert.equal(removed.length, 1, String(removed));
+  assert.equal([slotCacheDir(root, "agent7"), slotCacheDir(root, "agent8")].filter((d) => fs.existsSync(d)).length, 1, "the one made again before its turn stays");
+});
+
+test("w8594 warn and off: the clones' pass still refreshes an idle light folder's cache", async (t) => {
+  for (const mode of ["warn", "off"] as const) {
+    const list: Sb[] = [{ id: "agent3", idle: true }];
+    const p = keeper(t, mode, list);
+    clone(p.root, "agent3"); // its marker says made long ago
+    for (let i = 0; i < 3; i++) await p.caches.tick();
+    assert.ok(p.log.some((l) => /agent3: made again from the shared seed/.test(l)), `${mode}: ${p.log.join(" | ")}`);
+  }
+});
+
 test("w8594 off (the way back) and unset deps: nothing judged, nothing listed, nothing removed", async (t) => {
   for (const mode of ["off", undefined] as const) {
     const p = keeper(t, mode, [{ id: "agent3", idle: true }]);
@@ -196,7 +232,7 @@ test("w8594 on: the tick removes it and the clones' pass does not clone it again
   assert.ok(!fs.existsSync(dir), "an idle light folder with no cache gets none from the pass under on");
   clone(p.root, "agent3");
   for (let i = 0; i < 3; i++) await p.caches.tick();
-  assert.ok(fs.existsSync(dir), "one with a cache keeps it (refreshed) until it is dead");
+  assert.ok(fs.existsSync(dir), "one with a cache keeps it until it is dead");
   age(dir, DEAD_MS + 60_000);
   await p.caches.tick();
   assert.ok(!fs.existsSync(dir), "the tick's gone lane removed it");

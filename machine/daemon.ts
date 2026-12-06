@@ -560,7 +560,8 @@ export interface DaemonConfig {
   /**
    * w8594: daemon.json `deadSlotCacheMode`, every OS: what the slot caches' gone lane does with a dead slot cache (an idle light
    * folder's, or a just-gone sandbox's, untouched 2 h, no worker running or waited for there; machine/slotCaches.ts pruneDead).
-   * warn (the default): log it once with its size and list it as DELETE in ff-leftovers; on: remove it; off: neither.
+   * warn (the default): log it once with its size and list it in ff-leftovers as a KEEP row that says so; on: remove it;
+   * off: neither.
    * Takes effect at the daemon's next start.
    */
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
