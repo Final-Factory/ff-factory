@@ -1965,12 +1965,19 @@ export class CleanupRunner {
    * w8726: the first step alone (the released ffu slots' targets, at low) because an `ffu-slot take` found the disk cannot
    * hold its cold build (machine/ffuSlotAdmission.ts). Unlike a tick's, it runs with no pass in flight too, and whatever the
    * free space: the take's own sum said the disk is short. Not while one is in flight already, nor beside a pass that has not
-   * decided whether it is low or is still in its own first step (that step takes the same targets). Answers whether it ran,
+   * decided whether it is low or is still in its own first step (that step takes the same targets), nor during a hold above
+   * its floor (`held`). Answers whether it ran,
    * and what `firstAlone` answered. The caller limits how often it asks.
    */
-  async firstForTake(why: string): Promise<{ ran: boolean; answer?: unknown }> {
+  async firstForTake(why: string): Promise<{ ran: boolean; held?: boolean; answer?: unknown }> {
     if (!this.d.firstAlone || this.aloneRunning) return { ran: false };
     if (this.running && !this.mayRunAlone()) return { ran: false };
+    // Second review: a hold (a timed run) defers it as it defers a tick, unless the disk is under the hold's floor.
+    if (this.d.hold?.()) {
+      const floor = this.d.holdFloorGB?.();
+      const v = await this.volumes();
+      if (!(floor !== undefined && v.free !== undefined && v.free < floor * GB)) return { ran: false, held: true };
+    }
     return { ran: true, answer: await this.startAlone('asked', this.running && this.runningLow, why) };
   }
 }

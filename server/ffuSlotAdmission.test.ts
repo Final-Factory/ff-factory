@@ -374,12 +374,14 @@ test('w8726 on: `take --wait` leaves the first refusal to the caller while the c
   const t0 = r.now;
   assert.throws(() => takeSlotWaiting(a, { branch: 'feat', remote }, 9), DiskShort);
   assert.equal(r.now, t0, 'no waiting before the ask');
+  assert.equal(a.admission!.waitUntil, t0 + 9 * 60_000, 'the run after the ask keeps this limit: `--wait 9` stays within 9 min');
   a.admission!.asked = true;
   // Asked: now it waits, and takes the slot at the look where the disk has the room (the fourth, 90 s on).
   const free = a.freeGB;
   a.freeGB = (dir) => (r.now - t0 >= 90_000 ? 60 : free(dir));
   assert.equal(takeSlotWaiting(a, { branch: 'feat', remote }, 9), 'slot1');
   assert.equal(r.now - t0, 90_000);
+  assert.equal(a.admission!.waitUntil, undefined, 'used once');
   assert.ok(a.said.some((l) => /^ffu-slot: no slot is free; waiting up to 9 min for one \(the disk cannot hold this slot's cold build \(w8726 admission\): needs 14 GB, 20 GB free/.test(l)), a.said.join(''));
   assert.deepEqual(r.log.map((l) => l.replace(/: needs.*/, '')), ['ffu-slot w8726 admission (on): waits', 'ffu-slot w8726 admission (on): waits (after the first clean-up step)', 'ffu-slot w8726 admission (on): fits'], 'one line when the wait starts, one after the clean-up ask, one when it ends: how long it waited');
 });
@@ -509,4 +511,25 @@ test('w8726 on: a take refused for disk sets no slot aside: a later take of a wa
   const b = deps(root, 'bbbb2222', r, { live, max: 2 });
   assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot1', 'warm on its own branch: handed over, whoever waits for disk');
   assert.match(r.log.at(-1) ?? '', /warm, nothing to check/);
+});
+
+test('w8726 on (second review): a take with a need waits behind a take refused for disk, as it needs the same room', (t) => {
+  const { root, remote } = world(t);
+  const r = rig({ free: 100 });
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  const c = deps(root, 'cccc3333', r, { live, max: 1 });
+  assert.equal(takeSlot(c, { branch: 'other', remote }), 'slot1');
+  r.now += 2 * FFU_COLD_PENDING_MS;
+  r.sizes = { slot1: 9 };
+  releaseSlot(c, { slot: 'slot1' });
+  // 18 GB free, 3 above the warning line: a feat take of slot1 (other, 9 GB) needs 5.
+  r.free = 18;
+  const a = deps(root, 'aaaa1111', r, { live, max: 1 });
+  assert.throws(() => takeSlot(a, { branch: 'feat', remote }), DiskShort);
+  // The disk has the room now; a main take (the same need) asks first, and is put in line after the one refused for disk.
+  r.free = 40;
+  r.now += 10_000;
+  const b = deps(root, 'bbbb2222', r, { live, max: 1 });
+  assert.throws(() => takeSlot(b, { branch: 'main', remote }), (e: Error) => e instanceof NoFreeSlot && !(e instanceof DiskShort) && /asked for an ffu slot before you/.test(e.message));
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
 });

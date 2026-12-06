@@ -196,7 +196,7 @@ export interface FfuWaiter {
   /** When it last asked. */
   seen: string;
   branch?: string;
-  /** w8726: refused for disk, not for want of a slot: it sets no slot aside for itself (waitersAhead), so a warm take is never held up behind it. */
+  /** w8726: refused for disk, not for want of a slot: a warm take of its own branch goes past it (takeLocked), any other take waits behind it. */
   disk?: boolean;
 }
 
@@ -268,7 +268,7 @@ export interface FfuSlotDeps {
    * target, and take-sweep.log). `canAsk`: a take refused here may ask the daemon's first clean-up step once (ffu-slot's
    * main does, outside the lock, then looks again); `refused` and `asked` are that exchange's marks.
    */
-  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean };
+  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; waitUntil?: number };
   /**
    * w8597: the command lines of the machine's running processes, or undefined when they cannot be read (slotInUse then
    * frees nothing on the shorter limits). Read at most once per call that needs it; absent (tests): not readable.
@@ -1435,6 +1435,42 @@ export const FFU_FIRST_CLEANUP_RPC = 'ffu/first-cleanup';
 export const ADMISSION_ASK_WAIT_MS = 90_000;
 
 /**
+ * w8726: a slot's target size, kept on the slot. A size is used again for ADMISSION_SIZE_FRESH_MS while the target folder's
+ * own mtime is the same: a clean-up that removed or emptied it (the first step a refused take asks for) measures again, as
+ * does an entry added or removed right in it (a build's deeper writes do not change it, hence the time limit too).
+ */
+function admissionSizer(d: FfuSlotDeps, a: NonNullable<FfuSlotDeps['admission']>): (s: FfuSlot) => TargetSize {
+  const now = d.now();
+  const mtimeOf = (dir: string) => {
+    try {
+      return fs.statSync(dir).mtimeMs;
+    } catch {
+      return -1;
+    }
+  };
+  return (s) => {
+    const at = Date.parse(s.sized?.at ?? '') || 0;
+    const dir = slotTarget(d.root, s.id);
+    const mtime = mtimeOf(dir);
+    if (s.sized && now >= at && now - at < ADMISSION_SIZE_FRESH_MS && s.sized.mtime === mtime) return s.sized;
+    const m = (a.sizeOf ?? targetSizeGB)(dir);
+    s.sized = { gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime };
+    return s.sized;
+  };
+}
+
+/**
+ * w8726 (second review): whether this take can have a warm slot of its own branch among `open` (a need of 0), so the waiters
+ * in line for disk do not hold it back; any take with a need waits behind them, as it needs what they need. Mode on only.
+ */
+function warmOwnOpen(d: FfuSlotDeps, o: TakeOptions, open: readonly FfuSlot[]): boolean {
+  const a = d.admission;
+  if (!a || a.mode() !== 'on' || !o.branch) return false;
+  const size = admissionSizer(d, a);
+  return open.some((s) => s.branch === o.branch && admissionNeedGB({ targetGB: size(s).gb, ownBranch: true }) === 0);
+}
+
+/**
  * w8726: judge a hand-over by the disk its build needs, before anything of the slot is touched. `cands` are the slots the
  * take would pick from, the preferred first, or 'new' for a slot about to be made; never a slot the session holds. Answers
  * the slot to hand over. Mode warn: always the first, with one line in take-sweep.log, and the taker told when it would
@@ -1451,24 +1487,7 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   const freeGB = d.freeGB(d.root);
   if (freeGB === undefined) return first;
   const now = d.now();
-  // A size is used again for ADMISSION_SIZE_FRESH_MS while the target folder's own mtime is the same: a clean-up that removed
-  // or emptied it (the first step a refused take asks for) or a build that wrote into it measures again.
-  const mtimeOf = (dir: string) => {
-    try {
-      return fs.statSync(dir).mtimeMs;
-    } catch {
-      return -1;
-    }
-  };
-  const size = (s: FfuSlot): TargetSize => {
-    const at = Date.parse(s.sized?.at ?? '') || 0;
-    const dir = slotTarget(d.root, s.id);
-    const mtime = mtimeOf(dir);
-    if (s.sized && now >= at && now - at < ADMISSION_SIZE_FRESH_MS && s.sized.mtime === mtime) return s.sized;
-    const m = (a.sizeOf ?? targetSizeGB)(dir);
-    s.sized = { gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime };
-    return s.sized;
-  };
+  const size = admissionSizer(d, a);
   const judge = (s?: FfuSlot): AdmissionVerdict => {
     const ownBranch = !!s && !!o.branch && s.branch === o.branch;
     const target = s ? size(s) : { gb: 0, whole: true };
@@ -1636,7 +1655,7 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
   const mine = me < 0 ? sessionPriority(d.facts, d.session) : 0;
-  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && !w.disk && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
 }
 
 /**
@@ -1727,7 +1746,10 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       // Review w7552 P2-1: each waiter ahead is set one slot it could take (never one it holds itself: a slot another waiter
       // ahead holds first, then any other, then a new one), and this take picks only from what is left.
       // fifth review: and a waiter that holds a slot is set none of those aside
-      const ahead = waitersAhead(d, st).filter((w) => !(open.some((s) => !s.holder && s.freedContended) && heldSlots(st, w.session).length > 0));
+      const waiting = waitersAhead(d, st).filter((w) => !(open.some((s) => !s.holder && s.freedContended) && heldSlots(st, w.session).length > 0));
+      // w8726 (second review): a waiter in line for disk holds back every take with a need (it needs the same room), but not a
+      // warm take of its own branch, which needs none
+      const ahead = waiting.some((w) => w.disk) && warmOwnOpen(d, o, open) ? waiting.filter((w) => !w.disk) : waiting;
       const room = open.length + Math.max(0, d.max - st.slots.length);
       const { left, makeable, served } = setAside(ahead, open, Math.max(0, d.max - st.slots.length));
       const inLine = served > 0 && left.length === 0 && makeable === 0 && held.length < FFU_SLOTS_PER_WORKER;
@@ -1770,7 +1792,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       const sorted = pool.sort((a, b) => (cont(a) && cont(b) ? corder(a, b) : cont(a) !== cont(b) ? Number(cont(a)) - Number(cont(b)) : used(b) - used(a)));
       // w8726: before any rescue or reset: under "on" the first of them whose build the disk can hold, else a free slot outside
       // that order with no work to rescue (a full target of another branch rebuilds inside what it has), else the take waits.
-      pick = sorted.length ? admit(d, st, o, sorted, () => clean(free).sort((a, b) => used(b) - used(a))) : undefined;
+      // Second review: the branch's own slots first among those, so a warm one is found even when the order above went elsewhere.
+      pick = sorted.length ? admit(d, st, o, sorted, () => [...onBranch, ...clean(free)].sort((a, b) => Number(b.branch === o.branch) - Number(a.branch === o.branch) || used(b) - used(a))) : undefined;
       // No other slot to lease (or at the cap): a slot of your own with no work switches to the branch, the least used first.
       const own = () => [...held].reverse().find((s) => !checkoutWork(d, s.id));
       if (!pick && held.length && (held.length >= FFU_SLOTS_PER_WORKER || st.slots.length >= d.max)) {
@@ -1872,7 +1895,10 @@ function tellAndKeep(d: FfuSlotDeps, st: FfuSlotState): void {
 
 /** w5885: take a slot, waiting up to `minutes` for one to free (looking every WAIT_POLL_MS, outside the lock) instead of building elsewhere. */
 export function takeSlotWaiting(d: FfuSlotDeps, o: TakeOptions, minutes: number): string {
-  const until = d.now() + minutes * 60_000;
+  // w8726 (second review): the run again after the clean-up ask keeps the first run's limit, so `--wait N` stays within N.
+  const a = d.admission;
+  const until = a?.waitUntil ?? d.now() + minutes * 60_000;
+  if (a) a.waitUntil = undefined;
   let told = false;
   let toldMove = false;
   let fileErrors = 0;
@@ -1890,7 +1916,10 @@ export function takeSlotWaiting(d: FfuSlotDeps, o: TakeOptions, minutes: number)
       }
       if (!(e instanceof NoFreeSlot || e instanceof LockBusy || lockFile) || d.now() + WAIT_POLL_MS > until) throw e;
       // w8726: the first clean-up step is asked before the waiting (ffu-slot's main, which then runs this wait again).
-      if (e instanceof DiskShort && d.admission?.canAsk && !d.admission.asked) throw e;
+      if (e instanceof DiskShort && a?.canAsk && !a.asked) {
+        a.waitUntil = until;
+        throw e;
+      }
       if (lockFile) {
         d.say(`ffu-slot: a file error on the slots' lock (${(e as Error).message}); trying again\n`);
         d.sleep(LOCK_POLL_MS);

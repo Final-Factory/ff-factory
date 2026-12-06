@@ -642,10 +642,13 @@ of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMod
   and a would-wait one is said to the taker too.
 - `on`: a take that does not fit first asks the daemon for the ffu first clean-up step (the released slots' targets,
   w6044/w8603; `CleanupRunner.firstForTake`, at most every 5 min, only with the stale-output step on, never beside a pass
-  still in its own first step), and looks again only when the step freed something. Still short, it answers as "no free
+  still in its own first step, nor during a timed run's hold above its floor, and only for a session that slots.json shows
+  in line refused for disk), and looks again only when the step freed something. Still short, it answers as "no free
   slot" does: exit 4 with the reason and the GB numbers, and the taker keeps its place in line, so `ffu-slot take --wait`
-  queues it. A taker waiting for disk sets no free slot aside (`disk` in the line), so a warm take behind it is never held
-  up. The log gets one `waits` line when the wait starts and one `fits` line when it ends, so a wait's length is the time
+  queues it, and `--wait N` keeps its N minutes across the ask. A taker waiting for disk holds back every later take with
+  a need (it needs the same room; w8597's order stands), but not a warm take of its own branch, which needs none (`disk` in
+  the line). The log gets a `waits` line when the wait starts (and in the worker's own process one more, `waits (after the
+  first clean-up step)`) and one `fits` line when it ends, so a wait's length is the time
   between them. The step takes released slots' targets only, never a live holder's; one of them may be the very slot the
   taker wanted, which then needs its whole cold build, so the step helps through the other released targets it frees.
 - `off`: no check.

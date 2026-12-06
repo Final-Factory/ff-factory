@@ -2558,6 +2558,9 @@ export class Daemon {
   private takeFirstCleanup(session: string): Promise<{ again: boolean; say: string }> {
     const root = this.cfg.root;
     if (!root || liveAdmissionMode(root, { [ADMISSION_VAR]: admissionModeOf(this.cfg) }) !== 'on') return Promise.resolve({ again: false, say: '' });
+    // Second review: only for a take the disk refused (its session in line marked `disk`, which the refusal wrote), so no
+    // other caller can run the step.
+    if (!readSlotState(root).waiters?.some((w) => w.session === session && w.disk)) return Promise.resolve({ again: false, say: '' });
     if (this.admissionCleanup) return this.admissionCleanup;
     const now = Date.now();
     if (now - this.admissionCleanupAt < ADMISSION_CLEANUP_EVERY_MS) return Promise.resolve({ again: false, say: '' });
@@ -2565,7 +2568,9 @@ export class Daemon {
       try {
         const r = await this.cleaner.firstForTake('for a take the disk could not admit (w8726)');
         const got = r.answer as { removed: number; bytes: number } | undefined;
-        const line = !r.ran
+        const line = r.held
+          ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a timed run holds the clean-up, so none ran'
+          : !r.ran
           ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a clean-up pass is in its own first step now, so none ran beside it'
           : `ffu-slot: asked for the ffu first clean-up step (w8726): ${got && got.removed > 0 ? `it freed ${(got.bytes / 1024 ** 3).toFixed(1)} GB of released slots' targets` : 'it found nothing it may take'}`;
         log(`${line.replace(/^ffu-slot: /, 'ffu slots: ')} (for ${session})`);
