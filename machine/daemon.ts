@@ -46,7 +46,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
 import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
-import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
+import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
@@ -557,6 +557,14 @@ export interface DaemonConfig {
    * Set for the daemon's own brokered takes and every agent it starts (FF_FFU_TAKE_SWEEP). Takes effect at the next start.
    */
   ffuTakeSweepMode?: 'off' | 'warn' | 'on';
+  /**
+   * w8594: daemon.json `deadSlotCacheMode`, every OS: what the slot caches' gone lane does with a dead slot cache (an idle light
+   * folder's, or a just-gone sandbox's, untouched 2 h, no worker running or waited for there; machine/slotCaches.ts pruneDead).
+   * warn (the default): log it once with its size and list it in ff-leftovers as a KEEP row that says so; on: remove it;
+   * off: neither.
+   * Takes effect at the daemon's next start.
+   */
+  deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
@@ -1597,6 +1605,7 @@ export class Daemon {
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
+    log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
       try {
@@ -2951,6 +2960,10 @@ export class Daemon {
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
+      // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on
+      ...(this.cfg.root && deadSlotCacheMode(this.cfg.deadSlotCacheMode) !== 'off' && this.slotCachesMemo
+        ? { deadSlotCaches: this.slotCachesMemo.deadCaches(), deadSlotCacheMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode) as 'warn' | 'on' }
+        : {}),
     };
   }
 
@@ -5873,6 +5886,9 @@ export class Daemon {
               // open (the open-handle finder sees the processes below Medium integrity: the Low workers).
               places: () => procPlaces(),
               ...(process.platform === 'win32' ? { openHolders: (dir: string) => openHoldersOf(dir) } : {}),
+              // w8594: a dead slot cache is judged only in a sandbox no worker runs in or that a request still waits for
+              deadMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode),
+              inUse: (id) => this.sandboxInUse(id),
               log: (l) => log(l),
             })
           : null;
@@ -7366,6 +7382,24 @@ export class Daemon {
     const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
     const nights = nightsIn({ roots, checkout: sb.path, platform, alive: isAlive, now: Date.now() });
     return switchHoldRefusal(sb.id, { nights, runs: slotRunsFor(holds.reqs, sb.id, sb.path, platform), batch: batchUnityIn(holds.unity, sb.path, platform) });
+  }
+
+  /**
+   * w8594: whether `id`'s slot cache must stay (names compared without case): true until the portal's welcome and while it
+   * never said who waits (owners); a session of the ledger with a request not closed works there (owners: also a stopped
+   * worker, after a daemon restart, that has no entry here; review w8594 2); an entry there runs (sessionLive: its process
+   * or agent host) or a request waits for it (resumable); or an agent host runs whose sandbox is unknown here (no entry
+   * with a spec), which counts every sandbox in use.
+   */
+  private sandboxInUse(id: string): boolean {
+    if (!this.welcomed || !this.owners) return true;
+    const lower = id.toLowerCase();
+    if (Object.values(this.owners).some((o) => o.sandbox?.toLowerCase() === lower)) return true;
+    for (const [sid, e] of this.entries) {
+      if (e.spec?.sandbox?.toLowerCase() === lower && (this.sessionLive(sid) || this.resumable.has(sid))) return true;
+    }
+    if (this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId))) return true;
+    return false;
   }
 
   /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
