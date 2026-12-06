@@ -327,3 +327,15 @@ test('w8597 (sixth review): cargo aimed at another session\'s slot checkout by a
   fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder aaaa1111\nbranch\n');
   assert.equal(checkFfuBuildOutsideSlot(`cd ${bash} && cargo test`, m.tmp, m.ctx), undefined, 'its own slot');
 });
+
+test('w8597 (seventh review): the cargo guard judges where the command goes, not the shell\'s folder after a cd or a path it only mentions', (t) => {
+  const m = machine(t, { holder: 'aaaa1111' });
+  fs.mkdirSync(path.join(m.slots, 'slot2', 'ffu'), { recursive: true });
+  fs.writeFileSync(path.join(m.slots, 'slot1', 'holder'), 'holder bbbb2222\nbranch feat\n');
+  fs.writeFileSync(path.join(m.slots, 'slot2', 'holder'), 'holder aaaa1111\nbranch\n');
+  const s1 = path.join(m.slots, 'slot1', 'ffu');
+  const s2 = path.join(m.slots, 'slot2', 'ffu').replace(/\\/g, '/');
+  assert.equal(checkFfuBuildOutsideSlot(`cd ${s2} && cargo test`, s1, m.ctx), undefined, 'a cd from the freed slot into its own');
+  assert.equal(checkFfuBuildOutsideSlot(`cargo test && ls ${s1.replace(/\\/g, '/')}/../target`, s2, m.ctx), undefined, 'another slot only mentioned');
+  assert.match(checkFfuBuildOutsideSlot('cargo test', s1, m.ctx) ?? '', /bbbb2222/, 'run in the other slot');
+});

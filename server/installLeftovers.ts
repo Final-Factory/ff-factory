@@ -1637,7 +1637,10 @@ export async function planInstallLeftovers(o: {
         if (!firstOnly || firstSweep) await keptSlot(runs);
         continue;
       }
-      const holder = ffuState.slots.find((x) => x.id === e.name)?.holder;
+      // w8597 (seventh review): a slot freed while others waited and not yet taken counts as its old holder's: a trim there would
+      // change the target times the slot rules read as its use, and its warm target waits for the next taker
+      const rec = ffuState.slots.find((x) => x.id === e.name);
+      const holder = rec?.holder ?? (rec?.freedContended ? rec.freedFrom : undefined);
       const holding = holderUp(holder) ? `held by running or resumable worker ${holder}` : undefined;
       const running = runners.length ? `${runners.length === 1 ? 'a program runs' : `${runners.length} programs run`} from it (pid ${runners[0].pid}: ${runners[0].cmd.slice(0, 120)})` : undefined;
       if (firstOnly && !firstSweep && (holding || running)) continue;

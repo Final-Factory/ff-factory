@@ -423,7 +423,8 @@ export function sandboxGuard(opts: {
         }
         // w8597 (sixth review): a holder the daemon freed while others waited is not told until its next take; an edit it makes in
         // that checkout, now another worker's or released, is refused like a git write there
-        if (opts.session) {
+        // seventh review: only with the slot fence on (ffuSlotFence "on"), as for cargo, so "warn" stays the escape
+        if (opts.session && opts.ffuSlotEnforce) {
           const other = slotWriteRefusal(path.dirname(target), opts.session, tool);
           if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return deny(other);
         }

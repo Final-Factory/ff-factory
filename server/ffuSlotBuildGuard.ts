@@ -431,8 +431,12 @@ export function checkFfuBuildOutsideSlot(cmd: string, cwd: string | undefined, c
     // sixth review: also a slot checkout the command names (`cd <slot>/ffu && cargo`, `--manifest-path <slot>/ffu/...`), in any
     // spelling (Windows, forward slashes, Git Bash): its slot id is read from the name and the checkout built from this root
     if (ffuSlotFenced(ctx) && /(^|[\s;&|(])cargo(\.exe)?(\s|$)/i.test(cmd)) {
-      const named = [...cmd.matchAll(/ffu-sandboxes[\\/]+(slot\d+)(?![\w-])/gi)].map((m) => path.join(ctx.root!, FFU_SLOTS_DIR, m[1]!.toLowerCase(), 'ffu'));
-      for (const dir of [...(cwd ? [cwd] : []), ...named]) {
+      // seventh review: only where the command goes (cd, pushd, -C, --manifest-path), not any path it mentions; after a cd the
+      // shell's folder is not judged, so `cd <own slot>/ffu && cargo` from a freed slot passes
+      const goes = [...cmd.matchAll(/(?:\b(?:cd|pushd)\s+|(?:^|\s)-C\s+|--manifest-path(?:=|\s+))["']?([^"'\s;&|)]+)/g)].map((m) => m[1]!);
+      const named = goes.flatMap((g) => [...g.matchAll(/ffu-sandboxes[\\/]+(slot\d+)(?![\w-])/gi)].map((m) => path.join(ctx.root!, FFU_SLOTS_DIR, m[1]!.toLowerCase(), 'ffu')));
+      const moved = /(^|[\s;&|(])(cd|pushd)\s/.test(cmd);
+      for (const dir of [...(cwd && !moved ? [cwd] : []), ...named]) {
         const other = slotWriteRefusal(dir, ctx.session, '`cargo`');
         if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return other;
       }

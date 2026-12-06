@@ -5,13 +5,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, FREED_FRESH_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, FREED_FRESH_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, sessionPriority, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 import type { ProcPlace } from './procPlaces.ts';
 import { busySlotsOf } from '../machine/ffuBusyRetry.ts';
 import { FfuSlotAutoSweep, staleSlotsOf } from '../machine/ffuSlotAutoSweep.ts';
+import { priorityRank } from '../shared/types.ts';
 
 /**
  * w3764: ffu slots, per-machine ffu worktrees with warm cargo targets (machine/ffuSlots.ts), and the clean-up rule for their
@@ -2203,4 +2204,40 @@ test('w8597 (fifth review): a slot freed for a worker with none is not another h
   const c = low('cccc3333', when + 50_000);
   assert.equal(ffuSlotMain(['take'], c), 0, c.said.join(''));
   assert.equal(readSlotState(root).slots[0].holder, 'cccc3333');
+});
+
+test('w8597 (seventh review): a take that sees every process pairs freed slots with askers too: a low worker takes no normal holder\'s slot beside an urgent waiter', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'cccc3333', 'dddd4444', 'eeee5555'];
+  const owners = { aaaa1111: own('active'), cccc3333: own('active'), dddd4444: ownP('active', 'urgent'), eeee5555: ownP('active', 'low') };
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 2 }), { remote }), 'slot1');
+  assert.equal(takeSlot(at(root, 'cccc3333', NOW, { live, owners, max: 2 }), { remote }), 'slot2');
+  for (const id of ['slot1', 'slot2']) {
+    fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
+    settle(root, id);
+  }
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 2 * 60_000;
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  assert.equal(ffuSlotMain(['take'], Object.assign(at(root, 'dddd4444', when, { live, owners, max: 2 }), { procs: () => ['explorer.exe'], partialView: partial })), 4);
+  // eeee5555's take sees every process (the daemon's under the lease, or macOS)
+  const e = Object.assign(at(root, 'eeee5555', when + 10_000, { live, owners, max: 2 }), { procs: () => ['explorer.exe'] });
+  assert.equal(ffuSlotMain(['take'], e), 4, e.said.join(''));
+  assert.deepEqual(readSlotState(root).slots.map((s) => s.holder), ['aaaa1111', 'cccc3333'], 'both kept: the one slot the line may have is the urgent waiter\'s');
+  const u = Object.assign(at(root, 'dddd4444', when + 20_000, { live, owners, max: 2 }), { procs: () => ['explorer.exe'] });
+  assert.equal(ffuSlotMain(['take'], u), 0, u.said.join(''));
+});
+
+test('w8597 (seventh review): a stalled request counts for its worker\'s priority', () => {
+  const f = { connected: true, live: [], owners: { aaaa1111: { requests: [{ id: 'w1', status: 'stalled', priority: 'urgent' }] } } } as never;
+  assert.equal(sessionPriority(f, 'aaaa1111'), priorityRank('urgent'));
+});
+
+test('w8597 (seventh review): the leftovers sweep keeps a slot freed while others waited as its old holder\'s until someone takes it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8597l-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  target(root, 'slot2', 8 * 24);
+  target(root, 'slot3', 8 * 24);
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', freedFrom: 'gone0002', freedContended: true }, { id: 'slot3', freedFrom: 'live0001', freedContended: true }] }));
+  const p = await plan(root, { inUse: [path.join(root, 'tmp', 'ffa-live0001')] });
+  assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot2/target', 'ffu-sandboxes/slot3/target/debug/incremental'], 'slot3 stays warm as live0001\'s; slot2\'s old holder is gone');
 });

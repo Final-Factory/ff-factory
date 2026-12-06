@@ -828,7 +828,8 @@ export function slotInUse(d: FfuSlotDeps, s: FfuSlot, procs: string[] | undefine
 export function sessionPriority(f: CleanupFacts | undefined, session: string): number {
   const o = f?.owners?.[session];
   if (!o) return priorityRank('normal');
-  const open = o.requests.filter((r) => (WORK_OPEN as readonly string[]).includes(r.status));
+  // seventh review: a stalled request is open here too, as holderState counts it
+  const open = o.requests.filter((r) => (WORK_OPEN as readonly string[]).includes(r.status) || r.status === 'stalled');
   const mine = open.some((r) => r.with) ? open.filter((r) => r.with) : open;
   return mine.length ? Math.max(...mine.map((r) => priorityRank(r.priority ?? 'normal'))) : priorityRank('normal');
 }
@@ -1609,7 +1610,12 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       // fifth review: while a worker with no slot asks, a slot freed on the contended limits is its, not another's second
       const noSlotWaits = lineOf(d, st).some((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length === 0);
       const forOthers = (s: FfuSlot) => held.length > 0 && noSlotWaits && !s.holder && !!s.freedContended;
-      const open = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !forOthers(s) && !barred(s)) : [];
+      // seventh review (a whole-view take, under the lease or on macOS, skipped the sweep's pairing): the same pairing here, and
+      // never a slot of a holder above this taker's priority on the shorter limits
+      if (c.contended) limitContended(d, st, c, verdict);
+      const mineRank = sessionPriority(d.facts, d.session);
+      const above = (s: FfuSlot) => !!verdict.get(s)?.contended && sessionPriority(d.facts, s.holder ?? '') > mineRank;
+      const open = held.length < FFU_SLOTS_PER_WORKER ? st.slots.filter((s) => s.holder !== d.session && verdict.get(s)?.free && !forOthers(s) && !above(s) && !barred(s)) : [];
       // w7548: the free slots (and the new ones the cap allows) go to the workers in line before this one first.
       // Review w7552 P2-1: each waiter ahead is set one slot it could take (never one it holds itself: a slot another waiter
       // ahead holds first, then any other, then a new one), and this take picks only from what is left.

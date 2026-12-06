@@ -268,6 +268,22 @@ The fifth review added:
   auto sweep on. A rescue whose push fails still frees the slot: the work stays on the rescue branch in the shared clone and
   a later sweep pushes it again (w6803), as for the older rules.
 
+The seventh review added:
+- **A take that sees every process pairs freed slots with askers too:** a take run by the daemon under the lease, or any take
+  on macOS, applies the same pairing as the sweep (`limitContended`), and never takes a slot of a holder above its own
+  priority on these limits.
+- **A stalled request counts for priority,** as it counts as open for the holder's state.
+- **The leftovers sweep keeps a freed slot as its old holder's** until someone takes it, so its trim does not change the
+  target times the slot rules read as use, and the warm target waits for the next taker.
+- **The cargo guard judges where the command goes:** the folders after `cd`, `pushd`, `-C` and `--manifest-path`, and the
+  shell's folder only when the command does not move. A path the command only mentions (an `ls` of another slot) is not
+  judged, and `cd <own slot>/ffu && cargo` from a freed slot passes.
+- **The edit guard follows the slot fence:** it refuses only with `ffuSlotFence` on, as the cargo guard does, so "warn" stays
+  the escape.
+- Still open, documented: between the second look at the process list and the rescue's reset there is a window of a few
+  seconds (the rescue's commit and push) in which a cargo started in the checkout is not seen: the slot is reset and handed on
+  under it. Its target stays warm, and the guards refuse that holder's next cargo there.
+
 No rule frees a slot that a running process names (`slotInUse`) while its holder runs or within 2 h of its last use, not
 these and not the older ones. That covers a cargo,
 rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.
@@ -276,7 +292,8 @@ rustc or linker writing into its target, a test binary from it, or a process who
 - **Only from a whole view:** the shorter limits free a slot only when this process sees every process (`partialView`,
   `machine/procView.ts`, moved from w8544's take sweep). Below Medium integrity on Windows, `Win32_Process` lists no Medium
   process, so a Low worker's own take applies only the older rules.
-- **The daemon frees it:** the daemon's slot report and sweep run at Medium. The report marks such a slot `contended`, and
+- **The daemon frees it, and whole-view takes:** the daemon's slot report and sweep run at Medium, and so does a take the
+  daemon runs under the lease; on macOS every take sees every process (seventh review). The report marks such a slot `contended`, and
   the auto sweep (`staleSlotsOf`, `ffuSlotSweep` on) frees it even from a running holder. The waiter's next look (every
   30 s) then takes it, so the slot moves within about one report (2 min) of passing its limit.
 - **When the list cannot be read:** the shorter limits free nothing, and the older rules apply as before.
