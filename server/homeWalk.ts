@@ -63,7 +63,7 @@ export async function homeWalkEntries(
   o: { roots: string[]; platform?: NodeJS.Platform; ms?: number; onLate?: () => void; read?: (dir: string) => Promise<fs.Dirent[]> },
 ): Promise<fs.Dirent[]> {
   if (guardedMediaFolder(dir, o.roots, o.platform)) return [];
-  if (stuck.has(dir) || stuck.size >= HOME_WALK_MAX_STUCK) {
+  if (stuck.has(dir) || stuck.size + sizing.size >= HOME_WALK_MAX_STUCK) {
     o.onLate?.();
     return [];
   }
@@ -121,7 +121,11 @@ export async function boundedSizes<T extends { path: string; why: string }>(
       unmeasured(l, `the listed step's ${Math.round((o.stepMs ?? LISTED_STEP_MS) / 1000)} s were up`);
       continue;
     }
-    if (sizing.has(l.path) || sizing.size + stuck.size >= HOME_WALK_MAX_STUCK) {
+    if (sizing.has(l.path)) {
+      unmeasured(l, 'an earlier walk of it is still stuck');
+      continue;
+    }
+    if (sizing.size + stuck.size >= HOME_WALK_MAX_STUCK) {
       unmeasured(l, `${HOME_WALK_MAX_STUCK} earlier folder reads are still stuck`);
       continue;
     }

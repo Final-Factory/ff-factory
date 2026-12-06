@@ -98,7 +98,7 @@ test('w8623: listed sizes are measured in order; a walk past its deadline is lis
   assert.deepEqual(stuckListedSizes(), ['/stuck']);
   assert.equal(lines.filter((l) => l.includes('left 1 path(s) unmeasured (w8623): /stuck')).length, 1);
   const again = await boundedSizes([{ path: '/stuck', why: 'y' }], size, { ms: 20 });
-  assert.match(again[0].why, /earlier folder reads are still stuck/);
+  assert.match(again[0].why, /an earlier walk of it is still stuck/);
   release();
   await answered;
   await new Promise((r) => setImmediate(r));
@@ -155,5 +155,23 @@ test('w8623 review: listed walks and home-walk folders count together toward HOM
   await walkDone;
   await new Promise((r) => setImmediate(r));
   assert.deepEqual([stuckHomeFolders(), stuckListedSizes()], [[], []]);
+  useHomeWalkLog((l) => console.warn(l));
+});
+
+test('w8623 review: stuck listed walks also hold back the home walk', async () => {
+  const { boundedSizes, stuckListedSizes } = await import('./homeWalk.ts');
+  useHomeWalkLog(() => undefined);
+  let free!: () => void;
+  const never = new Promise<number>((r) => (free = () => r(1)));
+  await boundedSizes([{ path: '/l1', why: '' }, { path: '/l2', why: '' }], () => never, { ms: 10 });
+  assert.equal(stuckListedSizes().length, 2);
+  let late = 0;
+  let reads = 0;
+  const got = await homeWalkEntries(path.join(home, 'h1'), { roots: [home], platform: 'linux', ms: 10, onLate: () => late++, read: async () => (reads++, []) });
+  assert.deepEqual([got, late, reads, stuckHomeFolders()], [[], 1, 0, []], 'two stuck listed walks are the cap: the home read is not started');
+  free();
+  await never;
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(stuckListedSizes(), []);
   useHomeWalkLog((l) => console.warn(l));
 });
