@@ -96,6 +96,7 @@ test('w8545 review: in the 00:02 state (the stand-down session handed it to the 
   const s: SessionInfo = { id: '454c2019', kind: 'worker', title: 'w1: Stand down', status: 'stopped', permissionMode: 'default', createdAt: OLD, lastActivityAt: new Date().toISOString(), turns: 1, costUsd: 0, pendingPermissions: [], machineId: 'pc', machineSandbox: 'alpha' };
   store.putSession(s);
   o.linkWorker('w1', s, 'started worker 454c2019');
+  await new Promise((res) => setTimeout(res, 20)); // the w2079 move comes after its link (about 40 s in w8487's log)
   const w = store.work.get('w1')!;
   o.moveOff(w, b, 'not moved (w2079): its worker 454c2019 works on it');
   store.putWork(w);
@@ -127,6 +128,7 @@ test('w8545 review 3: once the stand-down session handed the request on, it neve
   // a plays the stand-down session: on w1 again, live and idle in alpha; the w2079 move takes w1 off b; a reports.
   await new Promise((res) => setTimeout(res, 20));
   o.linkWorker('w1', store.sessions.get(a)!, 'started worker (stand-down)');
+  await new Promise((res) => setTimeout(res, 20)); // the w2079 move comes after its link (about 40 s in w8487's log)
   w = store.work.get('w1')!;
   o.moveOff(w, b, 'not moved (w2079): its worker a works on it');
   store.putWork(w);
@@ -148,4 +150,22 @@ test('w8545 review 3: once the stand-down session handed the request on, it neve
   const ag = agents as unknown as { otherWorkerOn: (w: unknown, i: unknown, l?: boolean) => string | undefined };
   const other = ag.otherWorkerOn(w2, store.sessions.get(b)!, true);
   assert.ok(!other || !other.includes(a), `otherWorkerOn names the stand-down session: ${other}`);
+});
+
+test('w8545 review 4: the worker holding a moved request that tells how it reached it ("handed over to me from worker X") keeps it', async (t) => {
+  const { store, o, sessions, dispatcher, call, a } = await started(t);
+  const w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved off: its computer went offline (w2544)');
+  store.putWork(w);
+  await new Promise((res) => setTimeout(res, 20));
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Go on', title: 'Crafting window', work_id: 'w1' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  o.workerTurnEnded(store.sessions.get(b)!, `Tabs labelled.\n\nw1: still open: handed over to me from worker ${a} after beast went offline; CI next`);
+  const after = store.work.get('w1')!;
+  assert.equal(onRequest(after, b), true, after.log.join('\n'));
+  assert.equal(handedAway(after), undefined, 'the ledger cleanup sees its holder');
+  o.workerTurnEnded(store.sessions.get(b)!, `w1: still open: handed to worker ${a} earlier (beast offline), now CI`);
+  assert.equal(onRequest(store.work.get('w1')!, b), true, 'X moved off before b was put on it: no hand-over');
+  assert.equal(handedAway(store.work.get('w1')!), undefined);
 });

@@ -827,7 +827,21 @@ export function handedOnTo(text: string, wid: string): string | undefined {
     .replace(/^[*_`]*w\d+[*_`]*\s*[:—–-]?\s*/i, '')
     .replace(/^[*_`]*(?:still open|not done)\b[*_`]*\s*[:—–-]?\s*/i, '');
   const m = /^[*_`\s]*(?:it (?:was|is|has been) |was |has been )?handed(?: it)?(?: back| over| on| off)? to\b([^.;?\n]{0,60}?)[`(]?\b([0-9a-f]{8})\b/i.exec(detail);
-  return m ? m[2]!.toLowerCase() : undefined;
+  // "handed to me from worker X", "handed to this session by X": how it reached the reporter, not where it went.
+  if (!m || /\b(?:me|us|this session|from|by)\b/i.test(m[1]!)) return undefined;
+  return m[2]!.toLowerCase();
+}
+
+/**
+ * w8545: worker `to` was moved off request `w` after worker `by` was last put on it (sent it or linked): `by` came first,
+ * so its "handed to `to`" is a hand-over, not how the request reached it. w8487's stand-down session 454c2019 was linked at
+ * 00:00Z on 2026-12-06 and 1d9bd364 moved off about 40 s later; a new holder is always linked after its predecessor moved
+ * off (startFreshSession moves off, then links).
+ */
+export function handedAfterLink(w: Pick<WorkItem, 'links' | 'movedOff'>, by: string, to: string): boolean {
+  const off = w.movedOff?.[to];
+  const link = w.links?.[by]?.at;
+  return !!off && !!link && Date.parse(off) > Date.parse(link);
 }
 
 /**
@@ -840,5 +854,7 @@ export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 
   if (!last) return undefined;
   const to = handedOnTo(last.text, w.id);
   if (!to || to === last.by || !w.movedOff?.[to] || onRequest(w, to)) return undefined;
+  // A reporter still on it that was put on it after `to` left holds it (handedAfterLink).
+  if (onRequest(w, last.by) && !handedAfterLink(w, last.by, to)) return undefined;
   return { by: last.by, at: last.at, to };
 }

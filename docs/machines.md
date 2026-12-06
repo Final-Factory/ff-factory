@@ -3736,7 +3736,9 @@ LothDesktop and Beast, not just when BEAST is full").
       log. With nobody else with work left on it the message starts it again as before. A worker whose turn report hands
       the request to another of its workers (its own still-open line starts with it: "w8487: still open: handed to worker
       X"; `ledgerRules.ts` `handedOnTo`) is taken off it when the report is kept (`Orchestrators.workerTurnEnded`, a
-      `taken off worker …: its report handed it to worker X (w8545)` line; never a pair run's leg), so no reader counts it
+      `taken off worker …: its report handed it to worker X (w8545)` line; never a pair run's leg; X on it now or moved off
+      after the reporter was put on it, `handedAfterLink`, so a holder telling how it got the request, "handed over to me
+      from worker X", keeps it), so no reader counts it
       as the request's worker again: not the w2079 move (`otherWorkerOn`), a forwarded message (`heirOf`), start_agent's
       one-worker check (`workersOn`) or this refusal, even after X is put back on it. That holds after a `session: "new"` restart in
       the same sandbox too: the restarted worker holds it. At 00:00Z on 2026-12-06 a "Stand down" for w8487's moved

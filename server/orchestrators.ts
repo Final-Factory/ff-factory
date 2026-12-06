@@ -55,7 +55,7 @@ import {
 } from './work.ts';
 import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
-import { LIMIT_END, doneIdsIn, handedOnTo, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
+import { LIMIT_END, doneIdsIn, handedAfterLink, handedOnTo, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
 import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
 import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
@@ -7823,16 +7823,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const named = new Set(this.itemsOf(s.id).filter((w) => (w.findings ?? []).some((f) => f.by === s.id && new RegExp(`\\b${w.id}\\b`, 'i').test(f.text))).map((w) => w.id));
     // w3706: its report, whole, joins the Findings / outcome record of each request it was on, before a marker closes one.
     for (const w of findingTargets(this.itemsOf(s.id), text)) if (recordFinding(w, s.id, text)) this.store.putWork(w);
-    // w8545: a report whose still-open line hands a request to another of its workers lets it go: the reporter comes off it, so
-    // no reader (the w2079 move, forwarding, start_agent's one-worker check, the message_agent refusal) counts it as the
-    // request's worker any more. w8487's stand-down session 454c2019 said "still open: handed to worker 1d9bd364 on m3" at 00:02Z
-    // on 2026-12-06 while still on w8487, and the w2079 move had taken w8487 off 1d9bd364 for it.
-    for (const w of this.itemsOf(s.id)) {
-      const to = handedOnTo(text, w.id);
-      // A pair run's leg naming its partner is no hand-over: its run moves whole (w2304).
-      if (!to || to === s.id || !(w.sessionIds.includes(to) || w.movedOff?.[to]) || this.store.sessions.get(to)?.kind !== 'worker' || w.pair?.started?.legs.some((l) => l.session === s.id)) continue;
-      this.moveOff(w, s.id, `its report handed it to worker ${to} (w8545)`);
-    }
     // w3105: a hand-off's report is kept whole before any marker below can close the request and resume its waiter.
     this.keepHandoffReports(s, text);
     this.dropCutOffGates(s.id);
@@ -7860,6 +7850,18 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.stamp(w, `worker ${s.id}: ${latest}`);
       this.stampPublished(w);
       this.store.putWork(w);
+    }
+    // w8545: a report whose still-open line hands a request to another of its workers lets it go: the reporter comes off it, so
+    // no reader (the w2079 move, forwarding, start_agent's one-worker check, the message_agent refusal) counts it as the
+    // request's worker any more. w8487's stand-down session 454c2019 said "still open: handed to worker 1d9bd364 on m3" at 00:02Z
+    // on 2026-12-06 while still on w8487, and the w2079 move had taken w8487 off 1d9bd364 for it. X must be on the request now,
+    // or moved off it after the reporter was put on it (that incident's order): a holder telling how the request reached it
+    // ("handed over to me from worker X", X moved off before it was linked) keeps it. Never a pair run's leg (w2304).
+    for (const w of this.itemsOf(s.id)) {
+      const to = handedOnTo(text, w.id);
+      if (!to || to === s.id || this.store.sessions.get(to)?.kind !== 'worker' || w.pair?.started?.legs.some((l) => l.session === s.id)) continue;
+      if (!onRequest(w, to) && !handedAfterLink(w, s.id, to)) continue;
+      this.moveOff(w, s.id, `its report handed it to worker ${to} (w8545)`);
     }
     // w3281: a request it is resumed on is not also asked how it stands.
     const resumed = this.resumeNotStarted(s, text, before, named);

@@ -4,7 +4,8 @@
   back (`decide_work` link), and a `… was not delivered (w8545)` line in the request's log; it no longer starts a new
   session in the old sandbox that the w2079 move then counted as the request's worker. With nobody else on it, it
   starts it again as before. A worker whose turn report's still-open line hands the request to another of its workers
-  ("w8487: still open: handed to worker 1d9bd364") is taken off it when the report is kept, so the w2079 move, forwarded
+  ("w8487: still open: handed to worker 1d9bd364", X moved off after the reporter came, not "handed over to me from
+  worker X") is taken off it when the report is kept, so the w2079 move, forwarded
   messages, start_agent's one-worker check and this refusal never count it again. The ledger cleanup now flags, once
   per report and on every pass, a request whose last worker report handed it to worker X while X is off it and no other
   worker holds it: a log line, a note for its people and a notice for the dispatcher. On 2026-12-06 w8487 sat Stalled

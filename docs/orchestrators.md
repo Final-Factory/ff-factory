@@ -2329,7 +2329,8 @@ stalled. Ben's requests are included. In this order, the first that fits applies
 **Handed to a worker that is not on it** (w8545, lothsahn, 2026-12-06). Every pass (the 5-minute one too), before the
 rules above, a request whose last worker report hands it to worker X (its own still-open line starts with the hand-over:
 "w8487: still open: handed to worker X", "still open: handed over to the new worker on m3 (X)"; `handedOnTo`: anything
-before "handed", such as "not", "should be" or "if it is", or a question mark before X, is no hand-over; X a worker it
+before "handed", such as "not", "should be" or "if it is", a question mark before X, or "me", "from" or "by" between
+them, is no hand-over; a reporter still on it counts only when X left after it came, `handedAfterLink`; X a worker it
 was moved off, not a date or a commit) while X is not on it and no other worker with work left is, and the request not
 handed back to the queue, is flagged once
 per report (`LedgerSweep.handedAwayStep`, `handedAway`; `data/ledger.json` `handedNoted`): a `ledger cleanup: its last

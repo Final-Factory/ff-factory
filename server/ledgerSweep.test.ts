@@ -2140,7 +2140,7 @@ test('w8545: a request whose last report says "handed to worker X" while X is of
   request('w8487', {
     sessionIds: ['454c2019'],
     movedOff: { c25439db: ago(12.4), '1d9bd364': ago(12) },
-    links: { '454c2019': { at: ago(12), how: 'sent' } },
+    links: { '454c2019': { at: ago(12.2), how: 'sent' } },
     findings: [{ at: ago(11.9), by: '454c2019', text: report }],
     updatedAt: ago(11.9),
   });
@@ -2173,7 +2173,7 @@ test('w8545: handedAway reads only the request\'s own still-open line, and only 
   assert.equal(to('w8487', 'Stood down and handed over to the new worker on m3 (1d9bd364).'), undefined, 'no still-open line: no hand-over');
   assert.equal(to('w1', 'w1: DONE: merged.\n\nw2: still open: handed to worker 1d9bd364'), undefined, 'another request\'s hand-over');
   assert.equal(to('w2', 'w1: DONE: merged.\n\nw2: still open: handed to worker 1d9bd364'), '1d9bd364');
-  for (const said of ['not handed to worker 1d9bd364 yet', 'should be handed to worker 1d9bd364', 'will be handed to worker 1d9bd364', 'if it is handed to worker 1d9bd364, it goes on', 'was it handed to worker 1d9bd364?', 'handed to whom? 1d9bd364 is gone', 'waiting on CI.', 'handed to the build of 20261206.']) {
+  for (const said of ['not handed to worker 1d9bd364 yet', 'should be handed to worker 1d9bd364', 'will be handed to worker 1d9bd364', 'if it is handed to worker 1d9bd364, it goes on', 'was it handed to worker 1d9bd364?', 'handed to whom? 1d9bd364 is gone', 'handed over to me from worker 1d9bd364', 'handed to this session by 1d9bd364', 'waiting on CI.', 'handed to the build of 20261206.']) {
     assert.equal(to('w8487', `w8487: still open: ${said}`), undefined, said);
   }
   assert.equal(to('w8487', 'w8487: still open: handed to worker 1d9bd364', ['1d9bd364']), undefined, 'that worker is on it');
