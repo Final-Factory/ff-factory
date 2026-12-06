@@ -46,7 +46,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
 import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
-import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
+import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
@@ -557,6 +557,13 @@ export interface DaemonConfig {
    * Set for the daemon's own brokered takes and every agent it starts (FF_FFU_TAKE_SWEEP). Takes effect at the next start.
    */
   ffuTakeSweepMode?: 'off' | 'warn' | 'on';
+  /**
+   * w8594: daemon.json `deadSlotCacheMode`, every OS: what the slot caches' gone lane does with a dead slot cache (an idle light
+   * folder's, or a just-gone sandbox's, untouched 2 h, no worker running or waited for there; machine/slotCaches.ts pruneDead).
+   * warn (the default): log it once with its size and list it as DELETE in ff-leftovers; on: remove it; off: neither.
+   * Takes effect at the daemon's next start.
+   */
+  deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
@@ -1597,6 +1604,7 @@ export class Daemon {
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
+    log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
       try {
@@ -2951,6 +2959,10 @@ export class Daemon {
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
+      // w8594: the dead slot caches (slotCaches.ts pruneDead), DELETE rows in ff-leftovers unless the rule is off
+      ...(this.cfg.root && deadSlotCacheMode(this.cfg.deadSlotCacheMode) !== 'off' && this.slotCachesMemo
+        ? { deadSlotCaches: this.slotCachesMemo.deadCaches() }
+        : {}),
     };
   }
 
@@ -5873,6 +5885,9 @@ export class Daemon {
               // open (the open-handle finder sees the processes below Medium integrity: the Low workers).
               places: () => procPlaces(),
               ...(process.platform === 'win32' ? { openHolders: (dir: string) => openHoldersOf(dir) } : {}),
+              // w8594: a dead slot cache is judged only in a sandbox no worker runs in or that a request still waits for
+              deadMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode),
+              inUse: (id) => this.sandboxInUse(id),
               log: (l) => log(l),
             })
           : null;
@@ -7369,6 +7384,20 @@ export class Daemon {
   }
 
   /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
+  /**
+   * w8594: a worker of `id` (any case) runs, its host runs, or a request still waits for it (resumable): its slot cache is
+   * never judged dead. A host with no entry here, whose sandbox is unknown, counts every light folder in use.
+   */
+  private sandboxInUse(id: string): boolean {
+    const lower = id.toLowerCase();
+    for (const [sid, e] of this.entries) {
+      if (e.spec?.sandbox?.toLowerCase() !== lower) continue;
+      if (e.s.live || this.resumable.has(sid) || this.hostSessions.has(sid)) return true;
+    }
+    if (this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.has(h.sessionId))) return true;
+    return false;
+  }
+
   private liveIn(sandbox: string | undefined) {
     return [...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox === sandbox).length;
   }

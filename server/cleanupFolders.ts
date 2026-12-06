@@ -68,11 +68,17 @@ export interface CleanupFacts {
    * `seed` read-only to fenced workers on every OS (Seatbelt, Landlock, Windows labels). Set: ff-leftovers lists them as one KEEP row.
    */
   seedTrim?: boolean;
+  /**
+   * w8594: the slot caches (<root>/cache/slots/<id>) the daemon's dead-cache rule judged dead (machine/slotCaches.ts pruneDead:
+   * an idle light folder's or a just-gone sandbox's, untouched DEAD_MS, no worker running or waited for there). Each is a
+   * DELETE row; absent (the rule off, or a daemon from before w8594): every slot cache stays KEEP, as before.
+   */
+  deadSlotCaches?: string[];
 }
 
 export interface FolderRow {
   path: string;
-  kind: 'session-temp' | 'session-bulk' | 'scratch' | 'sandbox-output' | 'player-slot' | 'ffu-slot-target' | 'ffu-runner-work' | 'player-cache' | 'sandbox-library' | 'seed-library' | 'named' | 'other';
+  kind: 'session-temp' | 'session-bulk' | 'scratch' | 'sandbox-output' | 'player-slot' | 'ffu-slot-target' | 'ffu-runner-work' | 'player-cache' | 'sandbox-library' | 'seed-library' | 'slot-cache' | 'named' | 'other';
   verdict: 'keep' | 'delete';
   why: string;
   /** What deleting it alone frees (w5168): files hard-linked to a place it does not hold (a build still kept) do not count. */
@@ -610,6 +616,46 @@ export async function judgePlayerCachePath(p: string, f: CleanupFacts, now: numb
   return row('delete', `${what}: no running process, pin, slot in use or worker with a request not closed uses it, last used ${agoMin(now - used)} ago, and not one of the ${PLAYER_CACHE_KEEP_NEWEST} newest builds; the next run that needs this commit builds it again (3 to 23 min). An idle player slot filled from it keeps its hard-linked files until that slot is emptied too`);
 }
 
+/** w8594: as slotCaches.ts DEAD_MS: the dead-cache rule's idle time, checked again here at the verdict. */
+export const DEAD_SLOT_CACHE_MS = 2 * 3600_000;
+
+/**
+ * w8594: the verdict for <root>/cache/slots/<id> when the daemon's rule named it dead (CleanupFacts.deadSlotCaches); undefined
+ * leaves it to the shared caches' KEEP. Kept still when its folder is a link or anything in it (two levels down, as the daemon
+ * reads it) changed within DEAD_SLOT_CACHE_MS: an agent started there since the facts were written.
+ */
+function deadSlotCacheWhy(id: string, f: CleanupFacts, dir: string, now: number): Pick<FolderRow, 'verdict' | 'why'> | undefined {
+  if (!f.deadSlotCaches?.some((d) => d.toLowerCase() === id.toLowerCase())) return undefined;
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dir);
+  } catch {
+    return undefined;
+  }
+  if (!st.isDirectory()) return { verdict: 'keep', why: 'a slot cache that is a link or not a folder: never removed' };
+  let newest = st.mtimeMs;
+  const look = (d: string, depth: number) => {
+    let es: fs.Dirent[];
+    try {
+      es = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of es) {
+      const q = path.join(d, e.name);
+      try {
+        newest = Math.max(newest, fs.lstatSync(q).mtimeMs);
+      } catch {
+        continue;
+      }
+      if (depth > 1 && e.isDirectory()) look(q, depth - 1);
+    }
+  };
+  look(dir, 2);
+  if (now - newest < DEAD_SLOT_CACHE_MS) return { verdict: 'keep', why: `slot cache of ${id}: written ${agoMin(now - newest)} ago, within the ${DEAD_SLOT_CACHE_MS / 3600_000} h the dead-cache rule waits (an agent may have started there)` };
+  return { verdict: 'delete', why: `dead slot cache of ${id} (w8594): no worker runs or waits in that sandbox, which is an idle light folder or one the pool no longer lists, and nothing in it changed for ${agoMin(now - newest)}; an agent that starts there later gets a fresh clone of the seeds` };
+}
+
 /** The agents' temp roots the facts name: the workers' and, once w5862's switch is on, Medium agents' own (w5869). */
 const tempRootsOf = (f: CleanupFacts): string[] => [f.tempRoot, f.mediumTempRoot].filter((t): t is string => !!t);
 
@@ -641,6 +687,11 @@ export function judgePath(p: string, f: CleanupFacts, now = Date.now(), slots?: 
   if (rel[0] === 'scratch' && rel.length >= 2) return row('scratch', judgeNamed(rel[1]!, f, now));
   if (rel[0] === 'players' && rel.length >= 2 && isSlotDir(rel[1]!)) return row('player-slot', judgePlayerSlot(path.join(root, 'players', rel[1]!), slots, now));
   if (rel[0] === 'timing') return row('other', { verdict: 'keep', why: judgeTiming(f) });
+  // w8594: a dead slot cache the daemon's rule named (deadSlotCaches); every other slot cache stays below.
+  if (rel[0] === 'cache' && rel[1] === 'slots' && rel.length === 3) {
+    const dead = deadSlotCacheWhy(rel[2]!, f, path.join(root, 'cache', 'slots', rel[2]!), now);
+    if (dead) return row('slot-cache', dead);
+  }
   // w5281: the machine's shared caches (the uv cache, the determinism audits): the daemon prunes them itself.
   if (rel[0] === 'cache') return row('other', { verdict: 'keep', why: "the machine's shared caches (uv, determinism audits): the daemon prunes uv's daily (uv cache prune), the game keeps its audits to 40 runs and 10 GB" });
   const named = rel.find((seg) => requestIdsIn(seg).length);
@@ -783,6 +834,8 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
     for (const e of entries(path.join(runners, r.name, '_work'))) if (e.isDirectory() && !RUNNER_KEPT.test(e.name)) paths.push(path.join(runners, r.name, '_work', e.name));
   }
   for (const e of entries(path.join(f.root!, 'player-cache'))) if (e.isDirectory() && PLAYER_CACHE_ENTRY.test(e.name)) paths.push(path.join(f.root!, 'player-cache', e.name));
+  // w8594: the dead slot caches the daemon named (judgePath checks each again).
+  for (const id of f.deadSlotCaches ?? []) if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) paths.push(path.join(f.root!, 'cache', 'slots', id));
   for (const sb of f.sandboxes) {
     // w5240: a sandbox's stale Library cache entries, only while it is idle and closed.
     if (judgeSandbox(sb.id, f).verdict === 'delete' && !projectOpen(sb.path)) for (const e of await memoStale('sandbox', sb.path, now, () => sandboxLibraryStale(sb.path))) paths.push(e.path);

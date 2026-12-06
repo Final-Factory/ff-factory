@@ -1666,6 +1666,28 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       per `rd` or `rm` call, as its copies do (on Windows a remove may run `rd` twice, by the plain path and then the
       `\\?\` one). A leftover `.ff-gone-` folder whose remove fails or runs out of time waits an hour and is named in the
       log line, and leftovers go after the gone sandboxes, so one never stops the rest.
+  - *Dead slot caches* (`pruneDead`, w8594, lothsahn: "why did they not get cleaned up by the daemon automatically?"). The
+    gone rule never takes a light folder's cache: a light folder stays listed (idle) until it is deleted, and its id is
+    reused. On 2026-12-06 w8581 freed about 19 GB of V: on LothDesktop by hand from 18 such caches (2.6 to 13.8 GB each).
+    In the same gone lane, a folder under `cache/slots` is dead when all of these hold:
+    - its sandbox is a light folder (`agentN`) the pool lists as idle, or one the pool no longer lists, not on disk, whose
+      folder is younger than `GONE_MS` (older ones are the gone rule's);
+    - no worker of that sandbox runs, has a host running, or is still waited for by a request (`resumable`); an agent host
+      with no entry in the daemon counts every sandbox in use; a check that throws counts as in use;
+    - it is a plain folder, not a link, and its uv clone is not being pruned;
+    - nothing in it two levels down changed for 2 h (`DEAD_MS`).
+
+    Game sandboxes (`slotN`) are never judged, so their warm caches stay. daemon.json `deadSlotCacheMode` sets what
+    happens, and takes effect at the daemon's next start (its start line says the mode):
+    - `"warn"` (the default) logs each dead cache once, with its size, and lists it in the cleanup facts
+      (`deadSlotCaches`), so `ff-leftovers` shows it as a DELETE row (`slot-cache`, judged again there: a folder written
+      within 2 h stays KEEP).
+    - `"on"` also removes it, as the gone rule does: inUse is checked again just before the rename, then the folder is
+      renamed, merged back and removed. The clones' pass then makes no clone for an idle light folder with no cache folder
+      (otherwise it would be made only to be removed again 2 h later). `ensure()` clones it when an agent starts there.
+    - `"off"` is the way back: nothing is judged or listed, as before w8594.
+
+    Turning it `"on"` is lothsahn's call.
   - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
     (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
     - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or

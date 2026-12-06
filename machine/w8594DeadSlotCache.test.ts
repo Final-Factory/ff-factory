@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { DEAD_MS, GONE_MS, MARKER, SlotCaches, deadSlotCacheMode, deadSlotCacheModeLine, slotCacheDir, type DeadSlotCacheMode } from "./slotCaches.ts";
+import { judgePath, type CleanupFacts } from "../server/cleanupFolders.ts";
+
+/**
+ * w8594 (lothsahn: "why did they not get cleaned up by the daemon automatically?"): LothDesktop's V: held 18 dead light-folder
+ * slot caches (2.6 to 13.8 GB each) the w8088 gone rule never judged, since a light folder stays listed (idle) and its id is
+ * reused. A light folder's cache untouched DEAD_MS, with no worker running or waited for in it, is dead: warn logs it once
+ * and lists it as DELETE in ff-leftovers, on removes it, off is the way back. Game sandboxes' warm caches always stay.
+ */
+
+function tmp(t: TestContext): string {
+  const d = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "w8594-"));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  return d;
+}
+const put = (file: string, text = "x") => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+};
+function clone(root: string, id: string) {
+  const dir = slotCacheDir(root, id);
+  put(path.join(dir, MARKER), JSON.stringify({ v: 1, made: 1, tools: ["uv", "cargo"] }));
+  put(path.join(dir, "uv", "archive-v0", `${id}-wheel`, "file"), id);
+  put(path.join(dir, "cargo", "registry", "src", "crate", "lib.rs"), "fn x() {}");
+  return dir;
+}
+function age(dir: string, ms: number) {
+  const when = new Date(Date.now() - ms);
+  const walk = (p: string) => {
+    for (const e of fs.readdirSync(p, { withFileTypes: true }))
+      if (e.isSymbolicLink()) continue;
+      else if (e.isDirectory()) walk(path.join(p, e.name));
+      else fs.utimesSync(path.join(p, e.name), when, when);
+    fs.utimesSync(p, when, when);
+  };
+  walk(dir);
+}
+
+type Sb = { id: string; idle: boolean };
+function keeper(t: TestContext, mode: DeadSlotCacheMode | undefined, list: Sb[], o: { inUse?: (id: string) => boolean; stillThere?: (id: string) => boolean } = {}) {
+  const root = tmp(t);
+  put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
+  const log: string[] = [];
+  const removed: string[] = [];
+  const caches = new SlotCaches({
+    root,
+    setting: "warn",
+    sandboxes: async () => list,
+    copy: async (src, dst) => fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true }),
+    removeTree: async (d) => {
+      removed.push(path.basename(d));
+      fs.rmSync(d, { recursive: true, force: true });
+    },
+    log: (l) => log.push(l),
+    stillThere: o.stillThere,
+    deadMode: mode,
+    inUse: o.inUse,
+    sizeOf: () => 3 * 2 ** 30,
+  });
+  return { root, log, removed, caches };
+}
+
+test("w8594: the mode parser and its start line: warn by default, on and off as said, anything else warn", () => {
+  assert.equal(deadSlotCacheMode(undefined), "warn");
+  assert.equal(deadSlotCacheMode(" ON "), "on");
+  assert.equal(deadSlotCacheMode("off"), "off");
+  assert.equal(deadSlotCacheMode("yes"), "warn");
+  assert.match(deadSlotCacheModeLine(undefined), /warn/);
+  assert.match(deadSlotCacheModeLine("on"), /rule on/);
+  assert.match(deadSlotCacheModeLine("yes"), /warn/);
+});
+
+test("w8594 warn: an idle light folder's cache untouched 2 h is logged once with its size and listed, never removed", async (t) => {
+  const p = keeper(t, "warn", [{ id: "agent3", idle: true }]);
+  const dir = clone(p.root, "agent3");
+  age(dir, DEAD_MS + 60_000);
+  const l = await p.caches.pruneDead([{ id: "agent3", idle: true }]);
+  assert.match(l ?? "", /warn: would remove 1 dead slot cache, 3\.0 GB/);
+  assert.match(l ?? "", /deadSlotCacheMode "on" removes them, "off" stops this/);
+  assert.ok(fs.existsSync(dir), "warn removes nothing");
+  assert.deepEqual(p.caches.deadCaches(), ["agent3"]);
+  // the same folder, unchanged: no second line
+  assert.equal(await p.caches.pruneDead([{ id: "agent3", idle: true }]), undefined);
+  assert.deepEqual(p.caches.deadCaches(), ["agent3"]);
+});
+
+test("w8594 on: the dead cache goes (merged back first); a young one, a busy one, a game slot's and a used sandbox's stay", async (t) => {
+  let used = new Set(["agent5"]);
+  const list: Sb[] = [
+    { id: "agent3", idle: true },
+    { id: "agent4", idle: true },
+    { id: "agent5", idle: true },
+    { id: "agent6", idle: false },
+    { id: "slot1", idle: true },
+  ];
+  const p = keeper(t, "on", list, { inUse: (id) => used.has(id) });
+  for (const id of ["agent3", "agent5", "agent6", "slot1"]) age(clone(p.root, id), DEAD_MS + 60_000);
+  clone(p.root, "agent4"); // written now
+  const l = await p.caches.pruneDead(list);
+  assert.match(l ?? "", /removed 1 dead slot cache: agent3 \(1 new entry merged back first\)/);
+  assert.ok(!fs.existsSync(slotCacheDir(p.root, "agent3")));
+  assert.ok(fs.existsSync(path.join(p.root, "cache", "uv", "archive-v0", "agent3-wheel", "file")), "its download went back to the seed");
+  for (const id of ["agent4", "agent5", "agent6", "slot1"]) assert.ok(fs.existsSync(slotCacheDir(p.root, id)), `${id} stays`);
+  // a worker that ends frees it at a later pass
+  used = new Set();
+  assert.match((await p.caches.pruneDead(list)) ?? "", /removed 1 dead slot cache: agent5/);
+});
+
+test("w8594 on: an inUse that throws keeps the cache; a worker that starts between the list and the rename keeps it", async (t) => {
+  const list: Sb[] = [{ id: "agent3", idle: true }];
+  let calls = 0;
+  const p = keeper(t, "on", list, {
+    inUse: () => {
+      calls++;
+      if (calls === 1) throw new Error("no answer");
+      return calls > 2; // free at the list, taken again just before the rename
+    },
+  });
+  age(clone(p.root, "agent3"), DEAD_MS + 60_000);
+  assert.equal(await p.caches.pruneDead(list), undefined);
+  assert.equal(await p.caches.pruneDead(list), undefined);
+  assert.ok(fs.existsSync(slotCacheDir(p.root, "agent3")));
+  assert.deepEqual(p.removed, []);
+});
+
+test("w8594: a just-gone sandbox's cache (unlisted, not on disk, younger than GONE_MS) is dead; one still on disk is not", async (t) => {
+  const p = keeper(t, "on", [], { stillThere: (id) => id === "agent8" });
+  age(clone(p.root, "agent7"), DEAD_MS + 60_000);
+  age(clone(p.root, "agent8"), DEAD_MS + 60_000);
+  const l = await p.caches.pruneDead([{ id: "slot1", idle: true }]);
+  assert.match(l ?? "", /agent7 .*the pool no longer lists its sandbox/);
+  assert.ok(fs.existsSync(slotCacheDir(p.root, "agent8")));
+  // older than GONE_MS: pruneGone's, not this rule's
+  const q = keeper(t, "warn", []);
+  age(clone(q.root, "agent9"), GONE_MS + 60_000);
+  assert.equal(await q.caches.pruneDead([{ id: "slot1", idle: true }]), undefined);
+});
+
+test("w8594 off (the way back) and unset deps: nothing judged, nothing listed, nothing removed", async (t) => {
+  for (const mode of ["off", undefined] as const) {
+    const p = keeper(t, mode, [{ id: "agent3", idle: true }]);
+    age(clone(p.root, "agent3"), DEAD_MS + 60_000);
+    assert.equal(await p.caches.pruneDead([{ id: "agent3", idle: true }]), undefined);
+    assert.deepEqual(p.caches.deadCaches(), []);
+    assert.ok(fs.existsSync(slotCacheDir(p.root, "agent3")));
+  }
+});
+
+test("w8594 on: a linked slot cache is never judged", async (t) => {
+  const p = keeper(t, "on", [{ id: "agent3", idle: true }]);
+  const real = path.join(p.root, "elsewhere");
+  put(path.join(real, "file"));
+  age(real, DEAD_MS + 60_000);
+  fs.mkdirSync(path.join(p.root, "cache", "slots"), { recursive: true });
+  fs.symlinkSync(real, slotCacheDir(p.root, "agent3"), "junction");
+  assert.equal(await p.caches.pruneDead([{ id: "agent3", idle: true }]), undefined);
+  assert.ok(fs.existsSync(path.join(real, "file")));
+});
+
+test("w8594 on: the tick removes it and the clones' pass does not clone it again; ensure() at an agent's start does", async (t) => {
+  const list: Sb[] = [{ id: "agent3", idle: true }];
+  const p = keeper(t, "on", list);
+  const dir = slotCacheDir(p.root, "agent3");
+  for (let i = 0; i < 3; i++) await p.caches.tick();
+  assert.ok(!fs.existsSync(dir), "an idle light folder with no cache gets none from the pass under on");
+  clone(p.root, "agent3");
+  for (let i = 0; i < 3; i++) await p.caches.tick();
+  assert.ok(fs.existsSync(dir), "one with a cache keeps it (refreshed) until it is dead");
+  age(dir, DEAD_MS + 60_000);
+  await p.caches.tick();
+  assert.ok(!fs.existsSync(dir), "the tick's gone lane removed it");
+  for (let i = 0; i < 3; i++) await p.caches.tick();
+  assert.ok(!fs.existsSync(dir), "not cloned again only to be removed DEAD_MS later");
+  await p.caches.ensure("agent3");
+  assert.ok(fs.existsSync(path.join(dir, MARKER)), "an agent's start clones it");
+});
+
+test("w8594 ff-leftovers: a dead slot cache the daemon named is DELETE; one written since, or not named, stays KEEP", (t) => {
+  const root = tmp(t);
+  const now = Date.now();
+  const facts = { at: new Date(now).toISOString(), connected: true, owners: {}, root, sandboxes: [], live: [], resumable: [], open: [], closed: [], deadSlotCaches: ["agent3", "agent4"] } as unknown as CleanupFacts;
+  age(clone(root, "agent3"), DEAD_MS + 60_000);
+  clone(root, "agent4"); // an agent started there since the facts were written
+  age(clone(root, "agent5"), DEAD_MS + 60_000);
+  const dead = judgePath(slotCacheDir(root, "agent3"), facts, now);
+  assert.equal(dead.kind, "slot-cache");
+  assert.equal(dead.verdict, "delete");
+  assert.match(dead.why, /dead slot cache of agent3/);
+  const young = judgePath(slotCacheDir(root, "agent4"), facts, now);
+  assert.equal(young.verdict, "keep");
+  assert.match(young.why, /within the 2 h/);
+  assert.equal(judgePath(slotCacheDir(root, "agent5"), facts, now).verdict, "keep");
+  assert.equal(judgePath(path.join(root, "cache", "slots", "agent3", "uv"), facts, now).verdict, "keep", "only the slot's folder itself");
+  const noRule = { ...facts, deadSlotCaches: undefined } as CleanupFacts;
+  assert.equal(judgePath(slotCacheDir(root, "agent3"), noRule, now).verdict, "keep", "a daemon with the rule off lists nothing");
+});
