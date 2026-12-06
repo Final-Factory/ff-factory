@@ -173,6 +173,9 @@ A failure on main is labelled by the culprit job's verdict on that red run (w772
 | any other verdict | `unknown` |
 | no verdict at that commit a day later | `unknown` |
 
+A `superseded` verdict (w8718: the bisect ran no check, a newer red's bisect covers it) is not kept, so a failure at that
+commit is `unknown` a day later unless another run judged the commit. The newer run's verdict is kept at its own commit.
+
 The job judges the whole run, not each test. So a flaky test that fails in the same red run as a culprit's failure is
 labelled `detect` too.
 
