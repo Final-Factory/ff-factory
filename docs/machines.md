@@ -131,6 +131,19 @@ daemon, a reboot is the one fix left that needs nobody at the machine, but only 
 It came in two reviewed stages (lothsahn's lockout rule): stage 1 only logged `would reboot now (warn only)`; stage 2
 reboots ("Build the live stage now; it gets its own independent review before it merges", lothsahn). The switch is
 `SUPERVISOR_REBOOT_LIVE` in `server/machineDeployWin.ts`; set to false, the supervisor goes back to warn only.
+- **Opt-in per machine, off by default (w8513).** lothsahn's standing rule: never reboot LothDesktop or BEAST. On
+  2026-12-05 at 23:49:42Z BEAST's supervisor rebooted BEAST (`self-reboot: rebooting now`, then `shutdown.exe started the
+  reboot` in supervisor.log; the System log's event 6008 for the shutdown, no bugcheck) after a daemon the freeze watch
+  killed stayed stuck mid-exit (`Kill`: "Access is denied") under a full-core load. A machine now reboots itself only when
+  its daemon's folder holds the file `supervisor-may-reboot`, which no install or update writes. Without it the episode
+  is logged (`self-reboot: stuck N min, no reboot: this machine has not opted in to rebooting itself (...)`) and the
+  machine's panel shows it not eligible with that reason: the alert, while the supervisor keeps ending and restarting the
+  daemon as a process. `Reboot-Now` and `Nt-Now`, the two functions that call `shutdown.exe` and `NtShutdownSystem`, read
+  the file too, so no path reboots without it (`server/supervisorWinReboot.test.ts`). macOS and Linux have no reboot path:
+  their launchd and systemd supervisors only restart the daemon (`server/noReboot.test.ts`).
+  Each install and each rollback also writes `supervisor-no-reboot` on a machine without `supervisor-may-reboot`, since a
+  supervisor from before w8513 (one a rollback puts back from `run-daemon.ps1.old`) reboots unless that file is there. To
+  opt a machine in, an administrator creates `supervisor-may-reboot` and deletes `supervisor-no-reboot`.
 - **A stuck episode** begins when `run-daemon.ps1` finds its daemon stuck mid-exit (its marker named it and it is still there,
   counted from the marker's time) or a restart asked of it ends nothing. It ends when the daemon running then says it works:
   every 30 s the daemon writes `logs\daemon-alive.json` (`{pid, at, linked}`, `machine/selfReboot.ts`), and one from the
@@ -140,8 +153,8 @@ reboots ("Build the live stage now; it gets its own independent review before it
   welcomed this link, not only that a socket opened.
 - **After 15 minutes** (`SUPERVISOR_REBOOT_AFTER_S`, from when the stuck state began) of an episode still going, the
   supervisor reboots the machine, once per episode, unless a guard holds it, said once per guard: `self-reboot: stuck N
-  min, no reboot: <why> (w6792)`. The guards, in order: a file `supervisor-no-reboot` in the daemon's folder (the off
-  switch); the machine would not come back by itself, or that is not read yet (below); a daemon started under 2 minutes
+  min, no reboot: <why> (w6792)`. The guards, in order: no file `supervisor-may-reboot` in the daemon's folder (the opt-in,
+  w8513); a file `supervisor-no-reboot` there (the off switch); the machine would not come back by itself, or that is not read yet (below); a daemon started under 2 minutes
   ago (it gets as long as a link takes); a daemon that works but cannot reach the portal (below); another session at the
   console; the console's idle time unreadable; keyboard or mouse input at the console in the last 30 minutes
   (`GetLastInputInfo`, the console session's own reading); a reboot of its own in the last 6 hours (`lastLiveAt`, kept

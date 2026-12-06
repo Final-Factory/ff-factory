@@ -3595,7 +3595,12 @@ export class MachineManager {
         this.update(id, { selfReboot });
         if (!was || selfRebootEligibility(was) !== selfRebootEligibility(selfReboot)) console.log(`machine ${id}: ${selfRebootEligibility(selfReboot)}`);
         if (selfReboot.last && (!was?.last || selfRebootEventLine(selfReboot.last) !== selfRebootEventLine(was.last))) console.log(`machine ${id}: ${selfRebootEventLine(selfReboot.last)}`);
-        if (selfReboot.skip && selfReboot.skip.why !== was?.skip?.why) console.log(`machine ${id}: self-reboot held: ${selfReboot.skip.why}`);
+        if (selfReboot.skip && selfReboot.skip.why !== was?.skip?.why) {
+          console.log(`machine ${id}: self-reboot held: ${selfReboot.skip.why}`);
+          // w8513 (lothsahn: "if it can't be killed, alert instead"): a daemon stuck 15 min that its supervisor could not end
+          // and will not end by a reboot (no opt-in, or a guard holds it) needs a person: said to the orchestrator, once per reason.
+          if (selfReboot.stuckSince) this.report?.(`[machine ${id}] Its daemon has been stuck since ${selfReboot.stuckSince} and its supervisor could not end it; it does not reboot the machine: ${selfReboot.skip.why}. The daemon's process needs ending by hand (Task Manager, as the daemon's user or an administrator), or the machine a restart by a person.`);
+        }
         return;
       }
       case 'self_update_ack':

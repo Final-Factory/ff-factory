@@ -697,6 +697,14 @@ export const SUPERVISOR_AUTOLOGON_CONNECT_S = 5;
 /** w6792: this file in the daemon's folder turns the automatic reboot off: a stuck episode is only logged. */
 export const SUPERVISOR_NO_REBOOT = 'supervisor-no-reboot';
 /**
+ * w8513 (lothsahn: "never reboot LothDesktop or BEAST"): the automatic reboot is opt-in. Only a machine whose daemon folder
+ * holds this file may reboot itself; no install or update writes it, so every machine is off until a person makes it. Without
+ * it a stuck episode is only logged and shown on the machine's panel (the portal hears "not opted in"); the stuck daemon is
+ * ended and started again as a process, as before. Reboot-Skip, Reboot-Now and Nt-Now each read it, so no path reboots without it.
+ * supervisor-no-reboot still turns it off where both are there.
+ */
+export const SUPERVISOR_MAY_REBOOT = 'supervisor-may-reboot';
+/**
  * w6792, lothsahn's lockout rule: warn only first (#1579, which had no way to reboot at all), then live once the warn lines on
  * real machines looked right (lothsahn, 2026-11-28: "Build the live stage now; it gets its own independent review before it
  * merges."). False: the supervisor only logs "would reboot now" and tells the portal.
@@ -894,6 +902,9 @@ $eligHungSaid = $false
 $rebootState = Join-Path $logs '${SELF_REBOOT_STATE}'
 $aliveFile = Join-Path $logs '${DAEMON_ALIVE}'
 $noReboot = Join-Path $F '${SUPERVISOR_NO_REBOOT}'
+$mayReboot = Join-Path $F '${SUPERVISOR_MAY_REBOOT}'
+# w8513: whether this machine opted in to rebooting itself: '' when it may, else why not.
+function OptIn-Why { if (-not (Test-Path -LiteralPath $mayReboot)) { return "this machine has not opted in to rebooting itself ($mayReboot is absent): a stuck daemon is reported, never ended by a reboot (w8513)" }; '' }
 $stuckSince = $null
 $stuckWhy = $null
 $rebootSaid = $false
@@ -997,6 +1008,8 @@ function Console-Why { if (-not ('FFSelfReboot' -as [type])) { return "which ses
 function Write-RebootState {
   $o = [ordered]@{ mode = $(if ($rebootLive) { 'live' } else { 'warn' }); why = 'not read yet' }
   if ($elig) { $o.eligible = [bool]$elig.eligible; $o.why = [string]$elig.why; $o.checkedAt = Iso $elig.at }
+  $optOut = OptIn-Why
+  if ($optOut) { $o.eligible = $false; $o.why = $(if ($elig) { "$optOut; it would come back by itself: $(if ($elig.eligible) { 'yes' } else { 'no' }) ($($elig.why))" } else { $optOut }) }
   if ($stuckSince) { $o.stuckSince = Iso $stuckSince }
   if ($rebootLast) { $o.last = $rebootLast }
   if ($skipNow) { $o.skip = $skipNow }
@@ -1026,7 +1039,7 @@ function Check-Eligible {
     $script:eligAsync = $null
     $was = $elig
     $script:elig = [pscustomobject]@{ eligible = [bool]$r.eligible; why = [string]$r.why; task = $r.task; at = (Get-Date).ToUniversalTime() }
-    if (-not $was -or $was.eligible -ne $elig.eligible -or $was.why -ne $elig.why) { Say "self-reboot: $(if ($elig.eligible) { 'eligible' } else { 'not eligible' }): $($elig.why); mode $(if ($rebootLive) { 'live' } else { 'warn only' }) (w6792)" }
+    if (-not $was -or $was.eligible -ne $elig.eligible -or $was.why -ne $elig.why) { Say "self-reboot: $(if ($elig.eligible) { 'eligible' } else { 'not eligible' }): $($elig.why); mode $(if ($rebootLive) { 'live' } else { 'warn only' }); $(if (OptIn-Why) { 'not opted in, so it never reboots (w8513)' } else { 'opted in' }) (w6792)" }
     Write-RebootState
   }
   if ($stuckSince -or (Get-Date) -lt $eligNext) { return }
@@ -1046,7 +1059,7 @@ function Begin-Stuck($since, $why) {
   $script:rebootSaid = $false
   $script:skipSaid = $null
   $script:skipNow = $null
-  Say "self-reboot: a stuck episode began at $(Iso $since) ($why); with no working daemon by $(Iso $since.AddSeconds($rebootAfterS)) this machine $(if ($rebootLive) { 'reboots' } else { 'would reboot (warn only)' }) if it may (w6792)"
+  Say "self-reboot: a stuck episode began at $(Iso $since) ($why); with no working daemon by $(Iso $since.AddSeconds($rebootAfterS)) this machine $(if (OptIn-Why) { 'is only reported (not opted in to rebooting itself, w8513)' } elseif ($rebootLive) { 'reboots if it may' } else { 'would reboot (warn only) if it may' }) (w6792)"
   Write-RebootState
 }
 function End-Stuck($line) {
@@ -1068,6 +1081,8 @@ function Run-Shutdown($comment) {
 }
 function Nt-Reboot { if (-not ('FFSelfReboot' -as [type])) { return 'its helper type is not compiled' }; [FFSelfReboot]::Reboot() }
 function Reboot-Now($mins) {
+  $o = OptIn-Why
+  if ($o) { Say "self-reboot: refused to reboot: $o"; return }
   $script:rebootAsked = Get-Date
   $code = $null
   try { $code = Run-Shutdown "FF Factory: the daemon was stuck $mins min and its supervisor reboots this machine (w6792)" } catch { $code = [string]$_.Exception.Message }
@@ -1076,6 +1091,8 @@ function Reboot-Now($mins) {
 }
 # Answers only when the machine did not reboot: that is said, and kept with the last reboot for the portal.
 function Nt-Now($because) {
+  $o = OptIn-Why
+  if ($o) { $script:rebootAsked = $null; Say "self-reboot: refused to reboot through NtShutdownSystem: $o"; return }
   Say "self-reboot: $because; rebooting through NtShutdownSystem (w6792)"
   $script:rebootAsked = $null
   $r = $null
@@ -1086,6 +1103,8 @@ function Nt-Now($because) {
 }
 # Why not to reboot now ({key, why}: logged once per key), or nothing.
 function Reboot-Skip($daemonPid) {
+  $o = OptIn-Why
+  if ($o) { return @{ key = 'no opt-in'; why = $o } }
   if (Test-Path -LiteralPath $noReboot) { return @{ key = 'off'; why = "$noReboot turns it off" } }
   if (-not $elig) { return @{ key = 'unread'; why = 'whether this machine comes back by itself has not been read yet' } }
   if (-not $elig.eligible) { return @{ key = 'not eligible'; why = "this machine would not come back by itself: $($elig.why)" } }
@@ -1408,6 +1427,11 @@ if (Test-Path -LiteralPath $app) { Move-Retry $app $failed }
 Move-Retry $old $app
 # The supervisor the old code ran with (w6603, installScript keeps it): its node with it. The one that failed is kept as
 # run-daemon.ps1.failed. An install from before w6603 kept none: the supervisor there stays.
+# w8513 (lothsahn: "never reboot LothDesktop or BEAST"): a supervisor from before w8513 reboots unless ${SUPERVISOR_NO_REBOOT}
+# is there, and a rollback can bring one back (run-daemon.ps1.old). So every machine that has not opted in gets the off switch.
+if (-not (Test-Path -LiteralPath (Join-Path $F '${SUPERVISOR_MAY_REBOOT}'))) {
+  try { Set-Content -LiteralPath (Join-Path $F '${SUPERVISOR_NO_REBOOT}') -Value 'w8513: this machine has not opted in to rebooting itself' -ErrorAction Stop; 'noReboot=set' } catch { "noReboot=failed: $($_.Exception.Message)" }
+}
 $sup = Join-Path $F 'run-daemon.ps1'
 if (Test-Path -LiteralPath ($sup + '.old')) {
   if (Test-Path -LiteralPath $sup) { Move-Item -LiteralPath $sup -Destination ($sup + '.failed') -Force }
@@ -1471,6 +1495,11 @@ if (Test-Path -LiteralPath $app) { Move-Retry $app $old }
 # puts both back, so the old code runs on the node it ran on before. With no supervisor there, none is kept.
 $sup = Join-Path $F 'run-daemon.ps1'
 if (Test-Path -LiteralPath $sup) { Copy-Item -LiteralPath $sup -Destination ($sup + '.old') -Force } elseif (Test-Path -LiteralPath ($sup + '.old')) { Remove-Item -LiteralPath ($sup + '.old') -Force }
+# w8513 (lothsahn: "never reboot LothDesktop or BEAST"): a supervisor from before w8513 reboots unless ${SUPERVISOR_NO_REBOOT}
+# is there, and a rollback can bring one back (run-daemon.ps1.old). So every machine that has not opted in gets the off switch.
+if (-not (Test-Path -LiteralPath (Join-Path $F '${SUPERVISOR_MAY_REBOOT}'))) {
+  try { Set-Content -LiteralPath (Join-Path $F '${SUPERVISOR_NO_REBOOT}') -Value 'w8513: this machine has not opted in to rebooting itself' -ErrorAction Stop; 'noReboot=set' } catch { "noReboot=failed: $($_.Exception.Message)" }
+}
 Move-Retry $new $app
 New-Item -ItemType Directory -Force (Join-Path $F 'agents'), (Join-Path $F 'logs') | Out-Null
 function Write-B64($name, $data) { [IO.File]::WriteAllBytes((Join-Path $F $name), [Convert]::FromBase64String($data)) }

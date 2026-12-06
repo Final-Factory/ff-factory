@@ -16,7 +16,11 @@ export const HELPERS = {
   compact: 'ffsb-helper-compact',
   /** Detach the VHDX (the recovery self-test); refuses while any Unity editor uses the drive. */
   detach: 'ffsb-helper-detach',
-  /** Controlled reboot in 2 minutes; refuses unless automatic logon is set up (else the app would not come back). */
+  /**
+   * Controlled reboot in 2 minutes; refuses unless automatic logon is set up (else the app would not come back), and (w8513)
+   * unless an administrator opted the machine in with %ProgramData%\ffsb-helpers\may-reboot. Not installed by default, and
+   * nothing in FF Factory runs it.
+   */
   reboot: 'ffsb-helper-reboot',
   /** Grow the Dev Drive's maximum to devdrive.json's wantGB (detach, expand, reattach, extend); never smaller (w1918). */
   grow: 'ffsb-helper-grow',
