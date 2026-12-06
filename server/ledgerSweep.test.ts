@@ -2129,3 +2129,33 @@ test('w4067: a turn that names none of its requests (an answer to its person) is
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(sent.filter((x) => /You still hold/.test(x)).length, 0);
 });
+
+test('w8545: a request whose last report says "handed to worker X" while X is off it and nobody else holds it is flagged once; not while X is on it', async (t) => {
+  const { request, worker, sweep, get, store } = setup(t);
+  t.mock.method(console, 'warn', () => undefined);
+  // w8487 at 00:02Z on 2026-12-06: moved off c25439db (beast) to 1d9bd364 (m3), taken off 1d9bd364 by the w2079 move for the
+  // stand-down session 454c2019, which then ended "handed to worker 1d9bd364".
+  const report = 'I stood down.\n\nw8487: still open: handed to worker 1d9bd364 on m3; PR #1868 (ffu) is open.';
+  request('w8487', {
+    sessionIds: ['454c2019'],
+    movedOff: { c25439db: ago(12.4), '1d9bd364': ago(12) },
+    links: { '454c2019': { at: ago(12), how: 'sent' } },
+    findings: [{ at: ago(11.9), by: '454c2019', text: report }],
+    updatedAt: ago(11.9),
+  });
+  worker('454c2019', { status: 'stopped', lastActivityAt: ago(11.9), lastResult: report });
+  worker('1d9bd364', { status: 'stopped', lastActivityAt: ago(12) });
+  await sweep.run();
+  const flagged = () => get('w8487').log.filter((l) => /ledger cleanup: its last report \(worker 454c2019, .*\) says it was handed to worker 1d9bd364, but 1d9bd364 is not on it \(moved off .*\) and no other worker holds it \(w8545\)/.test(l));
+  assert.equal(flagged().length, 1, get('w8487').log.join('\n'));
+  await sweep.run();
+  assert.equal(flagged().length, 1, 'told once per report');
+
+  // The worker it names is on it: nothing to flag.
+  request('w2', { sessionIds: ['aaaa1111', 'bbbb2222'], links: { aaaa1111: { at: ago(12), how: 'sent' }, bbbb2222: { at: ago(12), how: 'sent' } }, findings: [{ at: ago(11.9), by: 'aaaa1111', text: 'w2: still open: handed to worker bbbb2222' }], updatedAt: ago(11.9) });
+  worker('aaaa1111', { status: 'stopped', lastActivityAt: ago(11.9) });
+  worker('bbbb2222', { status: 'stopped', lastActivityAt: ago(11.9) });
+  await sweep.run();
+  assert.ok(!get('w2').log.some((l) => /w8545/.test(l)), 'another worker holds it');
+  store.flush();
+});

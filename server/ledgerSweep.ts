@@ -112,6 +112,8 @@ interface Persisted {
   prRepairAt?: string;
   /** The one-time check of the automatic closes before w1870 ran: which closed on an errored turn, and what happens now. */
   errorCloseCheckAt?: string;
+  /** w8545: the report each request was last flagged for as "handed to" a worker no longer on it (`<by>@<at>`), told once. */
+  handedNoted?: Record<string, string>;
 }
 
 /**
@@ -250,6 +252,7 @@ export class LedgerSweep {
         // until the dispatcher places it again), the workers it was moved off. w2443 and w2014 had no worker at 00:00Z on
         // 2026-10-29, three minutes after their move, so their last "still open" reports went unread and they closed.
         const reporters = workers.length ? workers : this.movedOffWorkers(live);
+        if (full) this.handedAwayStep(live, workers, acts);
         // A DONE refused while a PR was open, whose PRs are all merged or closed now (w515): it closes on that DONE, unless its
         // latest worker's turn since ended in an error or was interrupted (w1870): that is handled below instead.
         if (Object.keys(doneOf(live)).length && !(live.prs ?? []).some((p) => p.state === 'open') && !this.troubleOf(workers) && !heldOpenReason(live, reporters) && this.d.orchestrators.recheckDone(live.id, 'its PRs have merged or closed since')) {
@@ -1015,6 +1018,26 @@ export class LedgerSweep {
     return true;
   }
 
+  /**
+   * w8545: a request whose last worker report says it was handed to worker X while X is no longer on it, and no other worker
+   * is: nobody may hold it. Flagged once per report: a line in its log, a note for its people, and the dispatcher told to
+   * place it again. w8487's stand-down session 454c2019 ended at 00:02Z on 2026-12-06 with "still open: handed to worker
+   * 1d9bd364 on m3" after the w2079 move had taken w8487 off 1d9bd364: it sat Stalled for 3 h with no worker.
+   */
+  private handedAwayStep(w: WorkItem, workers: readonly SessionInfo[], acts: Action[]) {
+    const h = handedAway(w);
+    if (!h || workers.some((s) => s.id !== h.by)) return;
+    const key = `${h.by}@${h.at}`;
+    const noted = (this.data.handedNoted ??= {});
+    if (noted[w.id] === key) return;
+    noted[w.id] = key;
+    const off = w.movedOff?.[h.to];
+    const text = `its last report (worker ${h.by}, ${h.at.slice(11, 16)}Z) says it was handed to worker ${h.to}, but ${h.to} is not on it${off ? ` (moved off ${off.slice(11, 16)}Z)` : ''} and no other worker holds it (w8545)`;
+    this.d.orchestrators.noteMove(w.id, `ledger cleanup: ${text}`);
+    this.d.orchestrators.toDispatcher(`[ledger cleanup] ${w.id} "${clip(w.title, 80)}": ${text}. Nobody may hold it: place it again (start_agent with work_id "${w.id}", or message_agent ${h.to} with it if that worker is to go on), or decide_work.`);
+    acts.push({ id: w.id, title: w.title, who: w.requesters, kind: 'note', text });
+  }
+
   /** Nothing running and nothing touched for 24 hours: covered by newer finished work, or simply stalled. Never closed. */
   private stallStep(w: WorkItem, workers: readonly SessionInfo[], acts: Action[]) {
     if (!stallCandidate(w)) return;
@@ -1087,6 +1110,22 @@ export function handledAfterAutoClose(log: readonly string[]): boolean {
     if (/^(reopened by the ledger cleanup|closed automatically|linked PR|pull request states|PR #|the ledger cleanup|stalled by the ledger cleanup|ledger cleanup)/.test(t)) return false;
     return /^dispatcher: (done|declined|rejected|cancelled|merged into)\b/.test(t) || /^worker \S+: (FIX-LANDED|RESOLVED)\b/.test(t) || /^[\w.-]+: (.*; )?(closed as done|cancelled|reopened)\b/.test(t) || /^[\w.-]+: note: .*; (closed as done|cancelled)$/.test(t);
   });
+}
+
+/**
+ * w8545: the worker request `w`'s last worker report says it was handed to ("handed to worker 1d9bd364", "handed it back to
+ * session …") when that worker is not on `w` (onRequest), else undefined. The request's still-open line is read when there is
+ * one, else the whole report.
+ */
+export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 'links' | 'movedOff'>): { by: string; at: string; to: string } | undefined {
+  const last = [...(w.findings ?? [])].reverse().find((f) => f.by !== 'ledger');
+  if (!last) return undefined;
+  const said = stillOpenIn(last.text).get(w.id) ?? last.text;
+  const m = /\bhanded(?: it)?(?: (?:back|over|on))? to (?:its |the )?(?:new |current )?(?:worker|session|agent) ([0-9a-f]{8})\b/i.exec(said);
+  if (!m) return undefined;
+  const to = m[1]!.toLowerCase();
+  if (to === last.by || onRequest(w, to)) return undefined;
+  return { by: last.by, at: last.at, to };
 }
 
 export function summaryOf(acts: readonly { kind: Kind }[]): string {
