@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { OwnLeftoverPlan } from './ownLeftovers.ts';
+import { boundedSizes, guardedMediaFolder } from './homeWalk.ts';
 import { onInstallDrive } from './rootFence.ts';
 import { fenceToRoot, hasLocalWork, neverDelete, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type PassOptions } from './cleanup.ts';
 
@@ -454,20 +456,33 @@ export async function cleanupPass(o: {
     if (plan.strays?.length && o.endStrays) await o.endStrays(plan.strays).catch(() => undefined);
     await removeNow('removeStale', plan.items);
   }
-  const listed: NonNullable<CleanupRun['listed']> = [];
   // On Windows nothing off the install drive is measured or listed (w1755, lothsahn: "You need to only look at v:.  Stop
   // messing with my c:"): a listed C: folder was a clean-up worker's cue to measure it.
   const roots = o.root ? (Array.isArray(o.root) ? o.root : [o.root]) : [];
   const onDrive = (p: string) => !roots.length || roots.some((r) => onInstallDrive(p, r));
-  await timed('listed', async () => {
-    for (const l of [...plan.listed, ...own.listed, ...outside]) if (onDrive(l.path)) listed.push({ ...l, bytes: await sizeOf(l.path, 300_000) });
-  });
-  listed.sort((a, b) => b.bytes - a.bytes);
+  // w8623: listed only measures, so it runs last and bounded (homeWalk.ts boundedSizes): on m3 an unbounded walk here held
+  // the pass for up to 133 min, own's removals waiting behind it.
+  const home = [os.homedir()];
+  const measureListed = async (): Promise<NonNullable<CleanupRun['listed']>> => {
+    const sized = await timed('listed', () =>
+      boundedSizes(
+        [...plan.listed, ...own.listed, ...outside].filter((l) => onDrive(l.path)),
+        (p, stop) => sizeOf(p, 300_000, undefined, { skip: (d) => guardedMediaFolder(d, home), stop }),
+      ),
+    );
+    // Unmeasured paths first: the summary keeps the first 50, and an unmeasured one (a whole home folder) is likely the biggest.
+    const unmeasured = (l: { why: string }) => (l.why.includes('(size not measured: ') ? 1 : 0);
+    return sized.sort((a, b) => unmeasured(b) - unmeasured(a) || b.bytes - a.bytes);
+  };
   const held = (plan.held ?? []).filter((h) => onDrive(h.path)).sort((a, b) => b.bytes - a.bytes);
   const kept = { ...(held.length ? { held } : {}), phasesMs };
-  if (dry) return { removed: [], failed: [], bytes: 0, planned: await timed('size', () => sizePlan([...regular, ...plan.items, ...own.items])), listed, ...kept };
+  if (dry) {
+    const listed = await measureListed();
+    return { removed: [], failed: [], bytes: 0, planned: await timed('size', () => sizePlan([...regular, ...plan.items, ...own.items])), listed, ...kept };
+  }
   own.items = withoutOverlap(attempted, own).own.filter((i) => !firstTaken.some((t) => within(i.path, t.path)));
   if (ownPlan && own.items.length) add(await timed('ownRemove', () => ownPlan.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun)));
+  const listed = await measureListed();
   return { ...r, ...(o.mode === 'dry-run' && plan.items.length ? { planned: await sizePlan(plan.items) } : {}), listed, ...kept };
 }
 
