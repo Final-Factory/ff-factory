@@ -844,6 +844,13 @@ export function handedOnTo(text: string, wid: string): string | undefined {
  * w2079 move, and let go when its report hands `w` on. A mark, not link times or wording: a link's time is rewritten on every
  * message, and a title can say "stand down" for any reason.
  */
+/** Drop the rescue mark of `ids` (w8545 review 7): a session linked or messaged on purpose holds its request as any worker does. */
+export function unmarkRescue(w: Pick<WorkItem, 'rescueSessions'>, ids: string[]) {
+  if (!w.rescueSessions || !ids.some((id) => w.rescueSessions![id])) return;
+  const rest = Object.fromEntries(Object.entries(w.rescueSessions).filter(([id]) => !ids.includes(id)));
+  w.rescueSessions = Object.keys(rest).length ? rest : undefined;
+}
+
 export function isRescueSession(w: Pick<WorkItem, 'rescueSessions'>, id: string): boolean {
   return !!w.rescueSessions?.[id];
 }

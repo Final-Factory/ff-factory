@@ -2194,3 +2194,35 @@ test('w8545 review 6: handedAway counts a reporter still on the request only whe
   assert.equal(handedAway(base), undefined, 'a worker placed any other way holds it');
   assert.equal(handedAway({ ...base, rescueSessions: { '454c2019': at } })?.to, '1d9bd364');
 });
+
+test('w8545 review 7: the hand-over flag waits while another worker with work left holds the request, while the reporter is mid-turn, and while it is queued', async (t) => {
+  const { request, worker, sweep, get, store } = setup(t);
+  t.mock.method(console, 'warn', () => undefined);
+  const report = 'w9: still open: handed to worker 1d9bd364 on m3';
+  const base = (id: string, extra: Record<string, unknown> = {}) => request(id, {
+    sessionIds: ['454c2019', ...((extra.sessionIds as string[]) ?? [])],
+    movedOff: { '1d9bd364': ago(12) },
+    rescueSessions: { '454c2019': ago(12.2) },
+    links: { '454c2019': { at: ago(12.2), how: 'sent' }, cccc3333: { at: ago(12.2), how: 'sent' } },
+    findings: [{ at: ago(11.9), by: '454c2019', text: report.replace('w9', id) }],
+    updatedAt: ago(11.9),
+    ...extra,
+  });
+  worker('1d9bd364', { status: 'stopped', lastActivityAt: ago(12) });
+  worker('cccc3333', { status: 'stopped', lastActivityAt: ago(11.9) });
+  base('w9', { sessionIds: ['454c2019', 'cccc3333'] });
+  worker('454c2019', { status: 'running', lastActivityAt: ago(11.9) });
+  await sweep.run();
+  assert.ok(!get('w9').log.some((l) => /w8545/.test(l)), 'another worker with work left holds it');
+  base('w10');
+  await sweep.run();
+  assert.ok(!get('w10').log.some((l) => /w8545/.test(l)), 'the reporter is mid-turn');
+  worker('454c2019', { status: 'stopped', lastActivityAt: ago(11.9) });
+  base('w11', { status: 'queued' });
+  await sweep.run();
+  assert.ok(!get('w11').log.some((l) => /w8545/.test(l)), 'queued');
+  base('w12');
+  await sweep.run();
+  assert.ok(get('w12').log.some((l) => /w8545/.test(l)), 'the control: flagged');
+  store.flush();
+});

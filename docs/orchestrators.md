@@ -2330,7 +2330,7 @@ stalled. Ben's requests are included. In this order, the first that fits applies
 rules above, a request whose last worker report hands it to worker X (its own still-open line starts with the hand-over:
 "w8487: still open: handed to worker X", "still open: handed over to the new worker on m3 (X)"; `handedOnTo`: anything
 before "handed", such as "not", "should be" or "if it is", a question mark before X, or "me", "from" or "by" between
-them, is no hand-over; a reporter still on it counts only when it is the request's rescue session, `isRescueSession`; X a worker it
+them, is no hand-over; a reporter still on it counts only when it is the request's rescue session, `isRescueSession`, and not mid-turn; X a worker it
 was moved off, not a date or a commit) while X is not on it and no other worker with work left is, and the request not
 handed back to the queue, is flagged once
 per report (`LedgerSweep.handedAwayStep`, `handedAway`; `data/ledger.json` `handedNoted`): a `ledger cleanup: its last

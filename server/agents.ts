@@ -3512,12 +3512,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (a.moveFrom) orch.moveOff(item, old.info.id, `it moves to a new session in the same sandbox: ${a.why}`);
     // w8545: a message for a worker the request had been moved off starts a stand-down or rescue session: marked, so the w2079
     // move never counts it as the request's worker (otherWorkerOn) and its report handing the request on lets it go
-    // (Orchestrators.workerTurnEnded). The message_agent refusal stops it while another worker holds the request.
-    const rescue = !a.moveFrom && !!offSince(item, old.info.id);
+    // (Orchestrators.workerTurnEnded). The message_agent refusal stops it while another worker with work left holds the
+    // request. Only beside another worker still on it (w8500: its worker had said DONE for its part): a request with nobody
+    // on it is put back in its old sandbox, and that session is its only worker (w8545 review 7).
+    const rescue = !a.moveFrom && !!offSince(item, old.info.id) && item.sessionIds.some((id) => id !== old.info.id && onRequest(item, id) && this.store.sessions.get(id)?.kind === 'worker');
     const s = this.startWorker({ sandbox, prompt, title, from: a.from, requestedBy: a.requestedBy, attachments: files, workId: item.id });
-    if (rescue && s.info.status !== 'error') item.rescueSessions = { ...item.rescueSessions, [s.info.id]: new Date().toISOString() };
     if (s.info.status === 'error') return `Created agent ${s.info.id} in sandbox ${sandbox} for ${item.id}, but it did not start: ${s.info.statusDetail}`;
     orch.linkWorker(item.id, s.info, `new session ${orch.workerLine(s.info.id)} started in the same sandbox as ${orch.workerLine(old.info.id)}, which ${a.moveFrom ? `had ${item.id} until now` : `is not on ${item.id}`}: ${a.why}`, { overrideGate: a.overrideGate });
+    if (rescue) {
+      item.rescueSessions = { ...item.rescueSessions, [s.info.id]: new Date().toISOString() };
+      this.store.putWork(item);
+    }
     const retired = orch.retireWhenFree(old.info.id);
     const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
     return `Started a NEW session ${s.info.id} "${s.info.title}" in sandbox ${sandbox} for ${item.id}, requested by ${a.requestedBy.displayName}; ${a.moveFrom ? `${item.id} is taken off ${old.info.id}` : `${old.info.id} was not on ${item.id}, and a request is never sent into another request's conversation`}. Why: ${a.why}. Its first message carries the brief, the request as filed and a handover (sandbox branch, related requests and their PRs). ${retired}.${withFiles}${Agents.goneLine(files)}${this.queuedLine(s.info.id)}${handed.note}`;
