@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { setupOnMachine, until, BEN } from './orchestratorsTestKit.ts';
 import type { SessionInfo } from '../shared/types.ts';
 import { onRequest } from '../shared/blockers.ts';
+import { handedAway } from './ledgerRules.ts';
 
 /**
  * w8545: w8487's log, 2026-12-05/06 UTC.
@@ -97,14 +98,54 @@ test('w8545 review: in the 00:02 state (the stand-down session handed it to the 
   o.linkWorker('w1', s, 'started worker 454c2019');
   const w = store.work.get('w1')!;
   o.moveOff(w, b, 'not moved (w2079): its worker 454c2019 works on it');
-  (w.findings ??= []).push({ at: new Date().toISOString(), by: '454c2019', text: `Stood down.
-
-w1: still open: handed to worker ${b} on m3` });
   store.putWork(w);
+  // Its report, kept as every worker's turn report is: the hand-over takes the stand-down session off w1.
+  o.workerTurnEnded(store.sessions.get('454c2019')!, `Stood down.\n\nw1: still open: handed to worker ${b} on m3`);
+  assert.equal(onRequest(store.work.get('w1')!, '454c2019'), false, 'the stand-down session let w1 go');
+  assert.match(store.work.get('w1')!.log.join('\n'), new RegExp(`taken off worker 454c2019: its report handed it to worker ${b} \\(w8545\\)`));
 
   const r = await call(dispatcher().info, 'message_agent', { session_id: b, text: 'Go on with w1: it is yours.', work_id: 'w1', title: 'Crafting window' });
   assert.doesNotMatch(r.text, /w8545/, r.text);
   assert.notEqual(r.isError, true, r.text);
   const after = store.work.get('w1')!;
   assert.ok(after.sessionIds.some((id) => id !== '454c2019' && onRequest(after, id)), `a worker other than the stand-down session on w1: ${r.text}`);
+});
+
+test('w8545 review 3: once the stand-down session handed the request on, it never counts again: start_agent places it, and putting the handed-to worker back leaves nothing for the w2079 move to take it off for', async (t) => {
+  const kit = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta', 'gamma'] });
+  const { sessions, dispatcher, chat, call, store, o, agents } = kit;
+  await call(chat(BEN).info, 'request_work', { title: 'FFU crafting window', brief: 'Labelled tabs.' });
+  const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Build', title: 'Crafting window', work_id: 'w1' });
+  const a = /Started agent (\w+)/.exec(r.text)![1]!;
+  await until('a idle', () => sessions.get(a).info.status === 'idle');
+  let w = store.work.get('w1')!;
+  o.moveOff(w, a, 'moved off: its computer went offline (w2544)');
+  store.putWork(w);
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Go on', title: 'Crafting window', work_id: 'w1' });
+  const b = /Started agent (\w+)/.exec(r0.text)![1]!;
+  await until('b idle', () => sessions.get(b).info.status === 'idle');
+  // a plays the stand-down session: on w1 again, live and idle in alpha; the w2079 move takes w1 off b; a reports.
+  await new Promise((res) => setTimeout(res, 20));
+  o.linkWorker('w1', store.sessions.get(a)!, 'started worker (stand-down)');
+  w = store.work.get('w1')!;
+  o.moveOff(w, b, 'not moved (w2079): its worker a works on it');
+  store.putWork(w);
+  o.workerTurnEnded(store.sessions.get(a)!, `Stood down.\n\nw1: still open: handed to worker ${b} on m3`);
+  assert.equal(onRequest(store.work.get('w1')!, a), false);
+  assert.equal(handedAway(store.work.get('w1')!)?.to, b, 'the ledger cleanup sees nobody holding it');
+  // The notice's first remedy: start_agent with its work_id is not refused for the stand-down session.
+  const fresh = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/gamma', prompt: 'Go on with w1', title: 'Crafting window', work_id: 'w1' });
+  assert.doesNotMatch(fresh.text, new RegExp(`already has worker ${a}`), fresh.text);
+  assert.notEqual(fresh.isError, true, fresh.text);
+  const c = /Started agent (\w+)/.exec(fresh.text)![1]!;
+  await until('c idle', () => sessions.get(c).info.status === 'idle');
+  await call(dispatcher().info, 'stop_agent', { session_id: c });
+  // The other remedy: link b back. The stand-down session (still live in alpha) is no reason to take w1 off b again.
+  const l = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'link', note: 'It is yours again.', session_ids: [b], title: 'Crafting window' });
+  assert.notEqual(l.isError, true, l.text);
+  const w2 = store.work.get('w1')!;
+  assert.equal(onRequest(w2, b), true);
+  const ag = agents as unknown as { otherWorkerOn: (w: unknown, i: unknown, l?: boolean) => string | undefined };
+  const other = ag.otherWorkerOn(w2, store.sessions.get(b)!, true);
+  assert.ok(!other || !other.includes(a), `otherWorkerOn names the stand-down session: ${other}`);
 });

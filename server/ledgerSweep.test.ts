@@ -9,7 +9,7 @@ import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { LedgerSweep, handledAfterAutoClose } from './ledgerSweep.ts';
-import { handedAway } from './ledgerRules.ts';
+import { handedAway, handedOnTo } from './ledgerRules.ts';
 import type { PrRecord } from './ledgerRules.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from '../shared/types.ts';
@@ -2161,19 +2161,21 @@ test('w8545: a request whose last report says "handed to worker X" while X is of
   store.flush();
 });
 
-test('w8545: handedAway reads the request\'s own line, its common wordings, and no negation or other request\'s hand-over', () => {
+test('w8545: handedAway reads only the request\'s own still-open line, and only a hand-over it starts with', () => {
   const at = '2026-12-06T00:02:00.000Z';
   const req = (id: string, text: string, on: string[] = []) => ({ id, findings: [{ at, by: '454c2019', text }], sessionIds: ['454c2019', ...on], links: Object.fromEntries(['454c2019', ...on].map((s) => [s, { at: '2026-12-06T00:00:00.000Z', how: 'sent' as const }])), movedOff: (on.length ? {} : { '1d9bd364': '2026-12-06T00:00:40.000Z' }) as Record<string, string> });
   const to = (id: string, text: string, on?: string[]) => handedAway(req(id, text, on))?.to;
-  assert.equal(to('w8487', 'w8487: still open: handed to worker 1d9bd364 on m3'), '1d9bd364');
-  assert.equal(to('w8487', 'Stood down and handed over to the new worker on m3 (1d9bd364).'), '1d9bd364', 'no request named: the whole report');
-  assert.equal(to('w8487', 'Handed it back to `1d9bd364`.'), '1d9bd364');
+  assert.equal(to('w8487', 'Stood down.\n\nw8487: still open: handed to worker 1d9bd364 on m3'), '1d9bd364');
+  assert.equal(to('w8487', 'w8487: still open: handed over to the new worker on m3 (1d9bd364).'), '1d9bd364');
+  assert.equal(to('w8487', '**w8487: still open:** handed it back to `1d9bd364`.'), '1d9bd364');
+  assert.equal(to('w8487', 'NOT DONE: w8487 handed off to worker 1d9bd364'), '1d9bd364');
+  assert.equal(to('w8487', 'w8487: still open: it was handed to worker 1d9bd364 (w2544 move)'), '1d9bd364', 'a rule id beside it');
+  assert.equal(to('w8487', 'Stood down and handed over to the new worker on m3 (1d9bd364).'), undefined, 'no still-open line: no hand-over');
   assert.equal(to('w1', 'w1: DONE: merged.\n\nw2: still open: handed to worker 1d9bd364'), undefined, 'another request\'s hand-over');
   assert.equal(to('w2', 'w1: DONE: merged.\n\nw2: still open: handed to worker 1d9bd364'), '1d9bd364');
-  assert.equal(to('w8487', 'I have not handed it to worker 1d9bd364 yet; still on it.'), undefined, 'negated');
-  assert.equal(to('w8487', 'It was never handed to worker 1d9bd364.'), undefined, 'negated');
+  for (const said of ['not handed to worker 1d9bd364 yet', 'should be handed to worker 1d9bd364', 'will be handed to worker 1d9bd364', 'if it is handed to worker 1d9bd364, it goes on', 'was it handed to worker 1d9bd364?', 'handed to whom? 1d9bd364 is gone', 'waiting on CI.', 'handed to the build of 20261206.']) {
+    assert.equal(to('w8487', `w8487: still open: ${said}`), undefined, said);
+  }
   assert.equal(to('w8487', 'w8487: still open: handed to worker 1d9bd364', ['1d9bd364']), undefined, 'that worker is on it');
-  assert.equal(to('w8487', 'w8487: still open: waiting on CI.'), undefined);
-  assert.equal(to('w8487', 'w8487: still open: handed to the build of 20261206.'), undefined, 'a date, not a worker it moved off');
-  assert.equal(to('w8487', "It hasn't yet been handed to worker 1d9bd364."), undefined, 'negated');
+  assert.equal(handedOnTo('w8487: still open: handed to worker 1d9bd364', 'w8487'), '1d9bd364');
 });

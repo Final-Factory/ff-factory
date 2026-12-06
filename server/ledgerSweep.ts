@@ -1049,7 +1049,7 @@ export class LedgerSweep {
     const off = w.movedOff?.[h.to];
     const text = `its last report (worker ${h.by}, ${h.at.slice(11, 16)}Z) says it was handed to worker ${h.to}, but ${h.to} is not on it${off ? ` (moved off ${off.slice(11, 16)}Z)` : ''} and no other worker holds it (w8545)`;
     this.d.orchestrators.noteMove(w.id, `ledger cleanup: ${text}`);
-    this.d.orchestrators.toDispatcher(`[ledger cleanup] ${w.id} "${clip(w.title, 80)}": ${text}. Nobody may hold it: place it again (start_agent with work_id "${w.id}"; or, if worker ${h.to} is to go on, decide_work ${w.id} action "link" with session_ids ["${h.to}"], then message_agent ${h.to}), or decide_work.`);
+    this.d.orchestrators.toDispatcher(`[ledger cleanup] ${w.id} "${clip(w.title, 80)}": ${text}. Nobody may hold it: place it again (start_agent with work_id "${w.id}"; or, if worker ${h.to} is to go on, decide_work id "${w.id}" action "link" with session_ids ["${h.to}"] and a note, then message_agent ${h.to} with its work_id), or close it with decide_work.`);
     acts.push({ id: w.id, title: w.title, who: w.requesters, kind: 'note', text });
   }
 
