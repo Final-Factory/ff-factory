@@ -275,7 +275,7 @@ should use Neon", and "The model setting should be per user, as it is today for 
   the vault page's sign-in check (`AgyAccounts.check`, `server/agyAccounts.ts`), which uses the account owner's setting; agy
   work started later reads the same `geminiModelIdOf`. Neon is not on agy's Free or Plus plans (its docs), so a check of an
   account whose plan lacks it fails once someone picks Neon explicitly: go back to Auto.
-- Tests: `server/modelPrefs.test.ts`, `server/machineSandboxesModel.test.ts` and the w8628 test in
+- Tests: `server/modelPrefs.test.ts`, `server/machineSandboxesModel.test.ts`, `server/w8628DispatcherStart.test.ts` and the w8628 test in
   `server/accountRouting.test.ts`.
 
 **Picking another person's pool (w1717).** lothsahn, 2026-10-21: "Please modify ff-factory so I can use tokens in ben's pool",

@@ -9008,7 +9008,13 @@ A report is for a person who asked for one, and people want very few. File one w
             }
             // w2010: workers start on the default model; another needs a reason, logged on the request (before any sandbox is touched).
             // w8628: the person's own default model, when they picked one, replaces the orchestrator's pick.
-            const picked = workerModelChoice(this.cfg, a, from, this.claudeModelFor(this.modelPersonFor(a.work_id, ctx.role === 'dispatcher' && !a.work_id ? undefined : actor(a.for_user, a.work_id).userId)));
+            // Work nobody asked for: the dispatcher's start with no request, on the system payer (its brief puts a restart or a
+            // stuck editor there), stays on Auto; decided once here and passed to startWorker, which does not work it out again.
+            const modelBy = actor(a.for_user, a.work_id).userId;
+            const forcedModel = this.claudeModelFor(
+              this.modelPersonFor(a.work_id, ctx.role === 'dispatcher' && !a.work_id && isSamePerson(modelBy, this.identity.systemPayer().userId) ? undefined : modelBy),
+            );
+            const picked = workerModelChoice(this.cfg, a, from, forcedModel);
             // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
             if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
             if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
@@ -9139,7 +9145,7 @@ ${w.repo ?? ''}
               // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
               // The request as filed goes with every brief (w496), then the intake rules and the PR line.
               const prompt = `${a.prompt}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}`;
-              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model, effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? forcedModel ?? this.cfg.defaultModel, effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
               const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
               if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
               if (newOn) this.lastPlaced = newOn;

@@ -728,7 +728,9 @@ test("each person's default model (w8628): set_default_model on their own words,
   o.resetPersonal(LOTH);
   assert.equal(o.personalOf('lothsahn')!.info.model, 'sonnet');
   // checked: a bad value changes nothing; a harness turn is not their words
-  assert.equal((await call(human(LOTH).info, 'set_default_model', { model: 'haiku' })).isError, true);
+  const haiku = await call(human(LOTH).info, 'set_default_model', { model: 'haiku' });
+  assert.equal(haiku.isError, true);
+  assert.match(haiku.text, /model is one of auto, fable, opus, sonnet/);
   assert.equal((await call(human(LOTH, 'system').info, 'set_default_model', { model: 'fable' })).isError, true);
   assert.deepEqual(store.settings.model, { lothsahn: 'sonnet' });
   // back to Auto: no key left
@@ -746,5 +748,6 @@ test("each person's default model (w8628): set_default_model on their own words,
   // both values are checked before either is written
   const half = await call(human(LOTH).info, 'set_default_model', { model: 'opus', gemini_model: 'bogus' });
   assert.equal(half.isError, true, half.text);
+  assert.match(half.text, /gemini_model is one of auto, neon, neon-xhigh/);
   assert.deepEqual(store.settings.model, { ben: 'fable' }, 'the valid half was not written');
 });
