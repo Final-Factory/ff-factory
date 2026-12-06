@@ -237,6 +237,8 @@ export const api = {
   setSettings: (patch: Partial<AppSettings>) => request<AppSettings>('POST', '/api/settings', patch),
   /** Whose Claude pool the signed-in person's work runs on (w1717): a user id, or "self". */
   setPool: (from: string) => request<AppSettings>('POST', '/api/settings', { pool: from }),
+  /** The signed-in person's default Claude model and Antigravity model (w8628): "auto" or a choice of server/modelPrefs.ts. */
+  setDefaultModel: (b: { model?: string; geminiModel?: string }) => request<AppSettings>('POST', '/api/settings', b),
   search: (q: { q: string; sandbox?: string; machine?: string; agent?: string; since?: string; until?: string }) =>
     request<{ hits: SearchHit[]; scanned: number; ms: number }>('GET', `/api/search?${new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][])}`),
   eventsFrom: (sessionId: string, seq: number) => request<TranscriptEvent[]>('GET', `/api/sessions/${enc(sessionId)}/events?from=${seq}`),

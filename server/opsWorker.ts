@@ -1503,7 +1503,7 @@ Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.l
     const i = h?.info;
     const state = !i ? 'never started' : `${i.status}${h?.live ? '' : ' (no process)'}, last active ${i.lastActivityAt}, ${i.turns} turn(s), $${i.costUsd.toFixed(2)} so far`;
     const job = this.job ? `job of ${this.job.by.displayName} since ${this.job.at}: ${this.job.what}` : 'no job yet';
-    return `Orchestration worker ${OPS_ID} (portal VM, account fff-ops; not game capacity): ${state}; ${job}. Model ${OPS_LIMITS.model}, effort ${OPS_LIMITS.effort}, $${OPS_LIMITS.budgetUsd} a process, stopped after ${OPS_LIMITS.idleStopMs / 60_000} min idle, a turn interrupted after ${OPS_LIMITS.turnMaxMs / 3_600_000} h. Only Lothsahn's and Ben's own orchestrators message it (ops_worker).`;
+    return `Orchestration worker ${OPS_ID} (portal VM, account fff-ops; not game capacity): ${state}; ${job}. Model ${OPS_LIMITS.model} (or the Default model of the job's person, w8628), effort ${OPS_LIMITS.effort}, $${OPS_LIMITS.budgetUsd} a process, stopped after ${OPS_LIMITS.idleStopMs / 60_000} min idle, a turn interrupted after ${OPS_LIMITS.turnMaxMs / 3_600_000} h. Only Lothsahn's and Ben's own orchestrators message it (ops_worker).`;
   }
 
   /** Its line for list_sandboxes and list_machines: a group of its own, never counted as game capacity. */

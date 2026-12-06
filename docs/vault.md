@@ -237,6 +237,47 @@ entries are unchanged. A worker or standing agent also needs the entry granted t
 `machines`); the ops worker takes the workers' grants on no machine; a person's orchestrator takes no grant (the
 account setting is its consent).
 
+**Default model and Default Gemini model (w8628).** lothsahn, 2026-12-06: "Please urgently add a configuration option for the
+default model for the pool. It should go under "Claude pool" ... Fable/Opus/Sonnet ... this would drive the primary model used
+by the orchestrator, dispatcher, and workers", "I'd also like a Default Gemini model, right under that ... Neon", then "For each
+there should also be an "Auto" option that will pick the best model. That should do what we do today ... For Antigravity, Auto
+should use Neon", and "The model setting should be per user, as it is today for the pool selection".
+- **The settings.** Two per person, beside the pool setting: `AppSettings.model` and `AppSettings.geminiModel`
+  (`data/settings.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
+  deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable
+  `claude-fable-5-2`, Opus `claude-opus-5-5`, Sonnet `claude-sonnet-5-5`) and **Default Gemini model** (Auto, Neon
+  `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
+  `{ geminiModel: "neon" }` (`"auto"` or `null` clears it). Their orchestrator does it with `set_default_model` (`model`,
+  `gemini_model`), only on their own words; an owner's may name another login with `person`. The server refuses, nothing
+  written, an unknown login or a value not in the list, and logs each change (`default model (w8628): lothsahn's Claude
+  sessions now start on sonnet (was auto), set by …`). These are per-person settings, not config.json keys, so
+  `set_app_config` does not take them (as it does not take `pool`); config `defaultModel` and `orchestrator.model` stay the
+  values Auto uses.
+- **Auto** is today's per-role choice: the orchestrators on `orchestrator.model` (opus) with their routine turns on
+  `orchestrator.routineModel` (`server/turnModel.ts`), workers on `defaultModel` (opus) or the model the dispatcher names with
+  `small: …` (Sonnet), the ops worker on Opus, standing agents on the model each was made with.
+- **Fable, Opus or Sonnet forces that model** on the person's own Claude work: their orchestrator on every turn from its next
+  one, routine turns included (`TurnModels.pick`, the session's per-turn `setModel`, so no restart); every worker started for
+  them (`Agents.startWorker`, by the start's `requestedBy`; the dispatcher's `small: …` pick is dropped, `workerModelChoice`); a
+  new orchestrator of theirs; and the ops worker's jobs for them (`Agents.opsModelFor`: each job is a fresh process). A model the
+  person named themselves still wins: a dashboard start with a model, or `start_agent` with `model_reason: "asked: <their
+  words>"`. A running worker keeps its model (a worker moved to another sandbox keeps its own); a new standing agent's form
+  offers the person's model first, and an existing standing agent keeps the model it was made with.
+- **Work nobody asked for** stays on Auto, as the pool setting leaves it on its own config: the dispatcher (it has no person;
+  `ownerOf` is undefined for it), workers started for no person, and work filed under the system payer for nobody (intake,
+  FFBox, nightly and other unattributed work, `vault.ts` `unattributedKind`: `Agents.modelPersonFor`), even when the system
+  payer picked a model for their own work. A request that runs for someone (`runsFor`) takes that person's setting.
+- Both values are checked before either is written: a bad value changes nothing (`set_default_model`, `POST /api/settings`,
+  which answers 400).
+- **Gemini.** The Antigravity CLI (agy 1.5.23) takes `--model <id>` ("Model for the current CLI session", `agy --help`); its
+  docs name Neon `gemini-4-neon` (https://antigravity.google/docs/models), which is also agy's own default. **Auto passes no
+  `--model`**, so agy runs its default, Neon, exactly as before; Neon passes `--model gemini-4-neon`. Today the only agy run is
+  the vault page's sign-in check (`AgyAccounts.check`, `server/agyAccounts.ts`), which uses the account owner's setting; agy
+  work started later reads the same `geminiModelIdOf`. Neon is not on agy's Free or Plus plans (its docs), so a check of an
+  account whose plan lacks it fails once someone picks Neon explicitly: go back to Auto.
+- Tests: `server/modelPrefs.test.ts`, `server/machineSandboxesModel.test.ts`, `server/w8628DispatcherStart.test.ts` and the w8628 test in
+  `server/accountRouting.test.ts`.
+
 **Picking another person's pool (w1717).** lothsahn, 2026-10-21: "Please modify ff-factory so I can use tokens in ben's pool",
 then "Make the pool that we use a setting in the settings menu, and it defaults to "self". Any operator can change that
 setting", "and that setting will affect both new workitems as well as when an operator comments on or pushes an existing

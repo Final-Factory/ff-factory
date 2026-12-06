@@ -243,9 +243,9 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   await sidebar.getByRole('button', { name: 'Settings' }).click();
   const pools = page.getByRole('dialog').getByTestId('pool-settings');
   await expect(pools).toContainText('Claude pool');
-  // one row, the signed-in tester's own
+  // one row, the signed-in tester's own (then their Default model and Default Gemini model, w8628)
   const mine = pools.getByRole('combobox', { name: 'Bill my work to' });
-  await expect(pools.getByRole('combobox')).toHaveCount(1);
+  await expect(pools.getByRole('combobox')).toHaveCount(3);
   await expect(mine).toHaveValue('self');
   // every other login with a Claude token is offered, and not the tester's own (that is "My own pool")
   await expect(mine.locator('option')).toContainText(['My own pool', 'Team Mate’s pool', 'Compact Tester’s pool', 'Ask Tester’s pool']);
@@ -263,4 +263,31 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   // back to self: no key left
   await mine.selectOption('self');
   await expect.poll(async () => (await appState(page.request)).settings.pool).toEqual({});
+});
+
+test("settings: Default model and Default Gemini model under Claude pool (w8628) start on Auto, are the operator's own, and the server checks them", async ({ page }) => {
+  await signIn(page);
+  await page.goto('/');
+  const sidebar = await openSidebar(page);
+  await sidebar.getByRole('button', { name: 'Settings' }).click();
+  const pools = page.getByRole('dialog').getByTestId('pool-settings');
+  const model = pools.getByRole('combobox', { name: 'Default model' });
+  const gemini = pools.getByRole('combobox', { name: 'Default Gemini model' });
+  await expect(model).toHaveValue('auto');
+  await expect(gemini).toHaveValue('auto');
+  await expect(model.locator('option')).toContainText(['Auto', 'Fable', 'Opus', 'Sonnet']);
+  await expect(gemini.locator('option')).toContainText(['Auto (Neon)', 'Neon']);
+  await model.selectOption('sonnet');
+  await expect.poll(async () => (await appState(page.request)).settings.model).toEqual({ tester: 'sonnet' });
+  await gemini.selectOption('neon');
+  await expect.poll(async () => (await appState(page.request)).settings.geminiModel).toEqual({ tester: 'neon' });
+  const bad = await page.request.post('/api/settings', { data: { model: 'haiku' } });
+  expect(bad.status()).toBe(400);
+  expect(await bad.text()).toContain('model: one of auto, fable, opus, sonnet');
+  const badG = await page.request.post('/api/settings', { data: { geminiModel: 'opus' } });
+  expect(badG.status()).toBe(400);
+  await model.selectOption('auto');
+  await gemini.selectOption('auto');
+  await expect.poll(async () => (await appState(page.request)).settings.model).toEqual({});
+  await expect.poll(async () => (await appState(page.request)).settings.geminiModel).toEqual({});
 });

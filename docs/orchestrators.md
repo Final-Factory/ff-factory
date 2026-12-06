@@ -187,6 +187,12 @@ every leg included, and the reply says the model either way (`... on opus, reque
 job's `Model:` line stay suggestions under the same test. Tests: `server/workerModel.test.ts`, and the two w2010 tests in
 `server/orchestrators*.test.ts`.
 
+**A person's Default model (w8628).** When the person a worker is started for picked a Default model (Settings, "Claude pool";
+docs/vault.md section 4, "Default model"), every worker started for them runs on it: a `start_agent` that names no model,
+or names one with `small: …`, starts on the person's model, and only `asked: <their words>` (or a person's own start) keeps
+another. Auto, the default, is the rule above. The person's orchestrator follows it on every turn (`server/turnModel.ts`);
+the dispatcher stays on Auto.
+
 Opus workers in turn hand small, well-specified pieces to a Sonnet implementer subagent: that guidance is the game repo's
 (its `CLAUDE.md` "Delegation agents"), not this portal's.
 
@@ -3901,7 +3907,7 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   `RELAYED_MARK` (`shared/conditional.ts`) in an orchestrator. In such a turn `Orchestrators.turnOwnWords` passes a gate
   above only with `words` quoted from the person's own message (`inPersonWords`), or their click on a card
   (`reactionTurn`); a turn only they wrote passes as before, words or not. The gates: `ops_worker` `send`/`deploy`/
-  `restart` (`deploy`'s text counts as words), `set_app_config`, `set_ffbox_config`, `set_pool`, `approve_delegation`,
+  `restart` (`deploy`'s text counts as words), `set_app_config`, `set_ffbox_config`, `set_pool`, `set_default_model`, `approve_delegation`,
   `delete_memory`, `restore_memory`, `request_work` and `update_work` (`humanAsked`, approve/decline, close/reopen of
   another's, `main_clone`, `when`, an owner acting on another owner's request), the `message_person` loop guard and
   `dispatcherHeardPerson`. A refusal inside `request_work`/`update_work` stays a `GateRefused`, so it is held and
