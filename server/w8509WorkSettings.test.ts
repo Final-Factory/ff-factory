@@ -177,13 +177,22 @@ test('w8539: gpuWorkOf counts FFU work that times or captures the renderer as GP
     [work(W8527) as W, /timed FFU work/],
     [ffu('FFU fog pass', 'measure the GPU time before and after'), /timed FFU work/],
     [work({ title: 'Dyson Bot scale', brief: W8527.brief }) as W, /timed FFU work/],
+    // the delta review: a note or a prompt naming an ffu slot, ffbox or the agent kit does not clear w8527
+    [work({ ...W8527, notes: [{ at: '2026-12-05T19:50:00Z', by: 'dispatcher', text: 'waiting for an ffu slot on lothdesktop; post the numbers in ffbox' }] }) as W, /timed FFU work/],
     [ffu('FFU fog pass', 'compare p95 frame times before and after'), /timed FFU work/],
     [ffu('FFU beams', 'an fps A/B on dy-040'), /timed FFU work/],
     [ffu('FFU belts', 'cargo test', { timedMark: { timed: true, at: '2026-12-05T10:00:00Z', by: 'dispatcher', note: 'timed' } }), /timed FFU work/],
+    [ffu('frame-time A/B of the belt shader', 'in the ffu slot, on a healthy machine'), /timed FFU work/],
+    [ffu('FFU belt shader', 'run a timed leg on m3'), /timed FFU work/],
+    [ffu('FFU belt shader', 'then do two timed runs, before and after'), /timed FFU work/],
     [ffu('FFU fog walls', 'take stills at d1000 and compare with FF1'), /FFU rendering/],
     [ffu('FFU starburst', 'render an offscreen still at d1000'), /FFU rendering/],
     [ffu('FFU: ride a mobile station', 'check it in the ffu window: it draws a window'), /window/],
   ];
+  assert.match(gpuWorkOf(work(W8527) as W, 'ffu move offer: take w8527, it waited 40 min for an ffu slot') ?? '', /timed FFU work/);
+  // the second delta review: portal nouns in a title or brief still name real FFU GPU work
+  assert.match(gpuWorkOf(work({ ...W8527, title: 'rerun the w8527 frame-time A/B in an ffu slot on lothdesktop' }) as W) ?? '', /timed FFU work/);
+  assert.match(gpuWorkOf(work({ title: 'Dyson Bot frame-time A/B', brief: 'run it in an ffu slot, timed_place' }) as W) ?? '', /timed FFU work/);
   for (const [w, re] of gpu) {
     assert.match(gpuWorkOf(w) ?? '', re, w.title);
     assert.equal(barredWorkOf(workBarsOf('lothlaptop'), w)?.key, 'noGpuWork', w.title);
