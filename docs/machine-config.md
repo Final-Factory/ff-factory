@@ -497,6 +497,7 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 | slotClaudeHome | on | unset, off, warn | |
 | workerSsh | refuse | unset, off | |
 | workerIntegrityLockGameData (Windows) | true | unset, false | |
+| ffuSlotLease (w8630) | on | unset, off | |
 | machineConfig | enforce | anything but enforce (unless `--machine-config` is given) | |
 
 - The heal only raises a value from the list. A value it does not know is left alone and stays on the warning line.
