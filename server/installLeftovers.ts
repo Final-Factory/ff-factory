@@ -1080,12 +1080,15 @@ export async function linkOnPath(root: string, p: string, walk: boolean, realRoo
 }
 
 /**
- * The re-check for runCleanup (w6291, review w6301): an ffu-runner-target item again right before its removal, by linkOnPath: the
+ * The re-check for runCleanup (w6291, review w6301): an ffu-runner-target item (and since w8623 an ffu-slot-target one) again right before its removal, by linkOnPath: the
  * whole target walked, or each member (a folder member walked). A link or junction made since the plan keeps the item whole.
  */
 export function runnerTargetLinksNow(root: string | undefined): (it: { rule: string; path: string; members?: string[] }) => Promise<string | undefined> {
   return async (it) => {
-    if (it.rule !== 'ffu-runner-target') return undefined;
+    // w8623 (review of the ffuFirstSweepMode enforce): an ffu slot's target too. Node's lstat calls a junction a folder on
+    // Windows and ReFS (diskUsageWalk.ts), so a recursive removal could follow one out of the install folder (LothDesktop's V:
+    // to C:); the slot sweeps run on every pass once ffuFirstSweepMode is on.
+    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-slot-target') return undefined;
     if (!root) return 'no install folder to check the target against';
     let rr: string;
     try {

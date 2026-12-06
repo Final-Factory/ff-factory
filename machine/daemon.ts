@@ -5894,6 +5894,8 @@ export class Daemon {
               ...(process.platform === 'win32' ? { openHolders: (dir: string) => openHoldersOf(dir) } : {}),
               // w8594: a dead slot cache is judged only in a sandbox no worker runs in or that a request still waits for
               deadMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode),
+              // w8623: a worker resumed in an idle light folder gets no ensure(); under sharedLock "on" it would run on missing clones
+              ...(this.sharedLock === 'on' ? { keepIdleListed: 'sharedLock "on": a worker resumed in its folder would start with empty caches until the clones\' next pass' } : {}),
               inUse: (id) => this.sandboxInUse(id),
               log: (l) => log(l),
             })

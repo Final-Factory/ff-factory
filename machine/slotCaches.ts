@@ -287,6 +287,12 @@ export interface SlotCachesDeps {
   /** w8594: what the dead-cache rule (pruneDead) does: daemon.json deadSlotCacheMode (default here "off"; the daemon's "warn"). */
   deadMode?: DeadSlotCacheMode;
   /**
+   * w8623 (review of the enforce): under deadMode "on", why an IDLE light folder the pool still lists keeps its cache, warn
+   * only: under sharedLock "on" a worker resumed in that folder is started with no create op, so no ensure(), and is pointed at
+   * the missing clones (cold caches for its whole run). Unset: removed as before. A gone folder's cache is removed either way.
+   */
+  keepIdleListed?: string;
+  /**
    * w8594: whether a worker that runs or that a request still waits for (a stopped one, on CI or a person) belongs to this
    * sandbox: its cache is never dead. A throw counts as true. Missing: none (tests).
    */
@@ -1249,9 +1255,11 @@ export class SlotCaches {
     }
     this.deadIds = found.map((f) => f.id);
     const hours = (t: number) => `${((this.now() - t) / 3600_000).toFixed(1)} h`;
-    if (mode === "warn") {
-      const fresh = found.filter((f) => this.deadWarned.get(f.id.toLowerCase()) !== f.touched);
-      if (!fresh.length) return undefined;
+    const keep = mode === "on" ? this.d.keepIdleListed : undefined;
+    const warnOnly = mode === "warn" ? found : keep ? found.filter((f) => listed.has(f.id.toLowerCase())) : [];
+    let said: string | undefined;
+    const fresh = warnOnly.filter((f) => this.deadWarned.get(f.id.toLowerCase()) !== f.touched);
+    if (fresh.length) {
       let total = 0;
       // review w8594 3: measured off the loop (a dead clone is 80k to 110k files; entrySize's walk blocked 8 to 13 s each)
       const sizes: number[] = [];
@@ -1262,14 +1270,17 @@ export class SlotCaches {
         total += b;
         return `${f.id} ${(b / 2 ** 30).toFixed(1)} GB (untouched ${hours(f.touched)}, ${f.why})`;
       });
-      const l = `slot caches: warn: would remove ${fresh.length} dead slot cache${fresh.length === 1 ? "" : "s"}, ${(total / 2 ** 30).toFixed(1)} GB on paper (block-cloned or hard-linked files free less): ${parts.join(", ")}; no worker runs or waits in their sandboxes. daemon.json deadSlotCacheMode "on" removes them, "off" stops this (w8594)`;
-      this.d.log(l);
-      return l;
+      said = keep
+        ? `slot caches: on, kept warn-only: ${fresh.length} idle light folder cache${fresh.length === 1 ? "" : "s"}, ${(total / 2 ** 30).toFixed(1)} GB on paper: ${parts.join(", ")}; ${keep} (w8623)`
+        : `slot caches: warn: would remove ${fresh.length} dead slot cache${fresh.length === 1 ? "" : "s"}, ${(total / 2 ** 30).toFixed(1)} GB on paper (block-cloned or hard-linked files free less): ${parts.join(", ")}; no worker runs or waits in their sandboxes. daemon.json deadSlotCacheMode "on" removes them, "off" stops this (w8594)`;
+      this.d.log(said);
     }
+    if (mode === "warn") return said;
     const t0 = this.now();
     const removed: string[] = [];
     const failed: string[] = [];
     for (const f of found) {
+      if (warnOnly.includes(f)) continue;
       if ((this.goneRetryAt.get(f.id) ?? -Infinity) > this.now()) continue;
       if (this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS)) break;
       // checked again right before the rename: a worker may have started there since the list was read, or (review 1 of the
@@ -1280,7 +1291,7 @@ export class SlotCaches {
       else failed.push(r.failed);
     }
     this.deadIds = this.deadIds.filter((id) => fs.existsSync(path.join(slots, id)));
-    if (!removed.length && !failed.length) return undefined;
+    if (!removed.length && !failed.length) return said;
     const l = `slot caches: removed ${removed.length} dead slot cache${removed.length === 1 ? "" : "s"}${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}; no worker ran or waited in their sandboxes, and a worker that starts there later gets a fresh clone of the seeds at the clones' next pass (w8594)`;
     this.d.log(l);
     return l;

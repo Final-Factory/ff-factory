@@ -42,7 +42,7 @@ function age(dir: string, ms: number) {
 }
 
 type Sb = { id: string; idle: boolean };
-function keeper(t: TestContext, mode: DeadSlotCacheMode | undefined, list: Sb[], o: { inUse?: (id: string) => boolean; stillThere?: (id: string) => boolean } = {}) {
+function keeper(t: TestContext, mode: DeadSlotCacheMode | undefined, list: Sb[], o: { inUse?: (id: string) => boolean; stillThere?: (id: string) => boolean; keepIdleListed?: string } = {}) {
   const root = tmp(t);
   put(path.join(root, "cache", "uv", "archive-v0", "seed1", "file"), "seed one");
   const log: string[] = [];
@@ -59,6 +59,7 @@ function keeper(t: TestContext, mode: DeadSlotCacheMode | undefined, list: Sb[],
     log: (l) => log.push(l),
     stillThere: o.stillThere,
     deadMode: mode,
+    keepIdleListed: o.keepIdleListed,
     inUse: o.inUse,
     sizeOf: async () => 3 * 2 ** 30,
   });
@@ -263,4 +264,19 @@ test("w8594 ff-leftovers: a dead slot cache the daemon named is a KEEP row that 
   assert.equal(judgePath(path.join(root, "cache", "slots", "agent3", "uv"), facts, now).verdict, "keep", "only the slot's folder itself");
   const noRule = { ...facts, deadSlotCaches: undefined } as CleanupFacts;
   assert.equal(judgePath(slotCacheDir(root, "agent3"), noRule, now).verdict, "keep", "a daemon with the rule off lists nothing");
+});
+
+test("w8623 on with keepIdleListed (sharedLock on): an idle listed folder's cache stays, said once; a gone folder's cache goes", async (t) => {
+  const list: Sb[] = [{ id: "agent3", idle: true }];
+  const p = keeper(t, "on", list, { keepIdleListed: "sharedLock on: a resumed worker would start cold", stillThere: () => false });
+  age(clone(p.root, "agent3"), DEAD_MS + 60_000);
+  age(clone(p.root, "agent7"), DEAD_MS + 60_000);
+  const l = await p.caches.pruneDead(list);
+  assert.match(l ?? "", /removed 1 dead slot cache: agent7/);
+  assert.ok(fs.existsSync(slotCacheDir(p.root, "agent3")), "the idle listed folder's cache stays");
+  assert.ok(!fs.existsSync(slotCacheDir(p.root, "agent7")), "the gone folder's cache goes");
+  assert.ok(p.log.some((x) => /on, kept warn-only: 1 idle light folder cache, 3\.0 GB on paper: agent3 .*a resumed worker would start cold \(w8623\)/.test(x)), p.log.join("\n"));
+  const again = await p.caches.pruneDead(list);
+  assert.equal(again, undefined, "said once while unchanged");
+  assert.ok(fs.existsSync(slotCacheDir(p.root, "agent3")));
 });

@@ -441,6 +441,9 @@ test('w6291 (review w6301): a junction made between the plan and the removal kee
   assert.ok(fs.existsSync(path.join(out, 'deps', `libglam-${H.glam}.rlib`)), 'the stale unit outside, behind the junction, stays');
   // The whole-target form is walked too.
   assert.match((await runnerTargetLinksNow(root)({ rule: 'ffu-runner-target', path: w.target })) ?? '', /link or junction/);
+  // w8623: an ffu slot's target item is checked the same way, whole or by members.
+  assert.match((await runnerTargetLinksNow(root)({ rule: 'ffu-slot-target', path: w.target })) ?? '', /link or junction/);
+  assert.match((await runnerTargetLinksNow(root)({ rule: 'ffu-slot-target', path: w.target, members: [path.join(w.target, 'debug', 'deps')] })) ?? '', /link or junction is in the target/);
   // Other rules pass this check untouched.
   assert.equal(await runnerTargetLinksNow(root)({ rule: 'ffu-runner-work', path: w.target }), undefined);
 });
