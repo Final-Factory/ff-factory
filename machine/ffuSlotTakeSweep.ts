@@ -25,7 +25,7 @@
  * (partialView: Windows below Medium integrity, a Low agent's own take without the lease; Linux in a writeLock Landlock
  * domain), mode on only plans; a take the daemon brokers (ffuSlotLease) runs outside the fence and sweeps. One line per take (with the last holder and whether the cargo home changed), in
  * <root>/ffu-sandboxes/take-sweep.log and to the taker: the bytes it would take or took, the entries, and the plan and
- * delete times. It runs as its own process with a time limit (TAKE_SWEEP_TIMEOUT_MS), so a slow disk delays a take by at
+ * delete times. It runs as its own process with a time limit (TAKE_SWEEP_TIMEOUT_MS in on, TAKE_SWEEP_WARN_TIMEOUT_MS in warn), so a slow disk delays a take by at
  * most that and never fails it.
  */
 import fs from 'node:fs';
@@ -49,6 +49,8 @@ export const TAKE_SWEEP_KEEP_HOURS = 1;
 export const TAKE_SWEEP_SETTLE_MS = 15 * 60_000;
 /** The whole sweep's limit, plan and delete; the take goes on without it past this. */
 export const TAKE_SWEEP_TIMEOUT_MS = 120_000;
+/** In warn (the default everywhere): a take runs inside an agent's 2 min tool call, so a measurement may not hold it long. */
+export const TAKE_SWEEP_WARN_TIMEOUT_MS = 45_000;
 export const TAKE_SWEEP_LOG = TAKE_SWEEP_LOG_FILE;
 const GB = 1024 ** 3;
 

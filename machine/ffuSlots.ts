@@ -1814,7 +1814,8 @@ export function slotGitEnv(args: string[], env: NodeJS.ProcessEnv = process.env)
  */
 export function runTakeSweep(root: string, id: string, env: NodeJS.ProcessEnv = process.env, from?: TakeSweepFrom): string | undefined {
   const script = path.join(path.dirname(import.meta.filename), 'ffuSlotTakeSweep.ts');
-  if (liveTakeSweepMode(root, env) === 'off') return undefined; // the daemon's file says off: reaches agents started before the flip
+  const mode = liveTakeSweepMode(root, env);
+  if (mode === 'off') return undefined; // the daemon's file says off: reaches agents started before the flip
   if (!fs.existsSync(script)) return undefined;
   const stamp = () => new Date().toISOString();
   const whose = from ? ` (from ${from.holder ?? 'nobody'}, cargo home ${from.homeChanged ? 'changed' : 'same'})` : '';
@@ -1822,7 +1823,10 @@ export function runTakeSweep(root: string, id: string, env: NodeJS.ProcessEnv = 
     appendTakeSweepLog(root, `${stamp()} ffu-slot take sweep (w8544): ${id} no target yet, nothing to sweep${whose}`);
     return undefined; // no process started
   }
-  const limit = 120_000; // TAKE_SWEEP_TIMEOUT_MS (not imported: that module imports server/installLeftovers.ts, which imports this one)
+  // TAKE_SWEEP_TIMEOUT_MS (on) and TAKE_SWEEP_WARN_TIMEOUT_MS (warn), as numbers here. Warn, which goes everywhere on deploy,
+  // gets 45 s: agents run a take inside a 2 min tool call (or `--wait 9` inside 10 min), and a take killed there has claimed
+  // the slot without giving its environment. A warn line that says "stopped at its 45 s limit" is a measurement too.
+  const limit = mode === 'on' ? 120_000 : 45_000;
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), script, root, id, ...(from ? [from.holder ?? '', from.homeChanged ? 'changed' : 'same'] : [])];
   const r = spawnSync(process.execPath, args, { env, encoding: 'utf8', windowsHide: true, timeout: limit, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1024 * 1024 });
   // The slow and failed sweeps are logged here too: the script writes its own line only when it finishes.
