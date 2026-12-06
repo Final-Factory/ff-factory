@@ -1692,6 +1692,10 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       clones one for an idle light folder with no cache folder (otherwise it would be made only to be removed again 2 h
       later). A worker that starts there makes the folder busy, so it gets a clone at the clones' next pass, and its tools
       fill a cold cache until then. A newly made light folder is cloned at once (`ensure()`).
+      Under `sharedLock` `"on"` (w8623, review of the enforce) it removes only the caches of light folders that are gone;
+      an idle light folder the pool still lists keeps its cache, said once as `slot caches: on, kept warn-only: ...`. A
+      worker resumed in its old light folder is started with no create op, so no `ensure()`, and `slotCacheEnv` points it
+      at the missing clones: it would run on cold caches until the clones' next pass reached that folder.
     - `"off"` is the way back: nothing is judged or listed, as before w8594.
 
     Turning it `"on"` is lothsahn's call.
