@@ -307,8 +307,46 @@ test('windows (real PowerShell): live, a machine that has not opted in is only r
   assert.equal(st.lastLiveAt, undefined);
 });
 
-// w8513: the two functions that reboot (shutdown.exe, NtShutdownSystem) each read the opt-in first, so a future caller that
-// skips Reboot-Skip still cannot reboot a machine that has not opted in.
+// w8513: Reboot-Now and Nt-Now, taken from the supervisor as they are and run under real PowerShell with the two reboot calls
+// replaced by fakes: without the opt-in neither calls one (the fallback path included); with it both do, so this is not blind.
+test('windows (real PowerShell): Reboot-Now and Nt-Now themselves refuse without supervisor-may-reboot, and call the reboot with it (w8513)', { skip }, async (t) => {
+  const s = win.supervisorScript('node', false).replace(/\r\n/g, '\n');
+  const fn = (re: RegExp) => { const m = s.match(re); assert.ok(m, `the supervisor has ${re}`); return m![0]; };
+  const body = [fn(/^\$mayReboot = .*$/m), fn(/^function OptIn-Why \{.*$/m), fn(/^function Reboot-Now\(\$mins\) \{[\s\S]*?\n\}$/m), fn(/^function Nt-Now\(\$because\) \{[\s\S]*?\n\}$/m)].join('\n');
+  for (const optIn of [false, true]) {
+    const dir = tmpDir('ffreboot-', t as never);
+    if (optIn) fs.writeFileSync(path.join(dir, win.SUPERVISOR_MAY_REBOOT), '');
+    const script = path.join(dir, 'r.ps1');
+    fs.writeFileSync(script, [
+      `$F = '${dir.replace(/'/g, "''")}'`,
+      '$shutdownWaitS = 60',
+      '$rebootAsked = $null',
+      '$rebootLast = $null',
+      "function Say($m) { Add-Content -LiteralPath (Join-Path $F 'log.txt') -Value $m }",
+      'function Write-RebootState { }',
+      // shutdown.exe "fails" so Reboot-Now goes on to Nt-Now, the fallback.
+      "function Run-Shutdown($comment) { Add-Content -LiteralPath (Join-Path $F 'shutdown.txt') -Value $comment; 1190 }",
+      "function Nt-Reboot { Add-Content -LiteralPath (Join-Path $F 'nt.txt') -Value 'nt'; 'test: not rebooted' }",
+      body,
+      'Reboot-Now 15',
+      "Nt-Now 'test: the fallback, called directly'",
+    ].join('\n'));
+    await new Promise<void>((res, rej) => execFile(powershell!, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { timeout: 60_000 }, (e, _o, err) => (e ? rej(new Error(`${e.message}\n${err}`)) : res())));
+    const log = lines(path.join(dir, 'log.txt')).join('\n');
+    if (!optIn) {
+      assert.ok(!fs.existsSync(path.join(dir, 'shutdown.txt')), `shutdown.exe was not called: ${log}`);
+      assert.ok(!fs.existsSync(path.join(dir, 'nt.txt')), `NtShutdownSystem was not called: ${log}`);
+      assert.match(log, /self-reboot: refused to reboot: this machine has not opted in/);
+      assert.match(log, /self-reboot: refused to reboot through NtShutdownSystem: this machine has not opted in/);
+    } else {
+      assert.equal(lines(path.join(dir, 'shutdown.txt')).length, 1, `with the opt-in shutdown.exe is called: ${log}`);
+      assert.equal(lines(path.join(dir, 'nt.txt')).length, 2, `with the opt-in the fallback is called (from Reboot-Now and directly): ${log}`);
+    }
+  }
+});
+
+// w8513: every line that can reboot the machine sits in Run-Shutdown, Nt-Reboot or the native helper's source, and their only
+// callers are Reboot-Now and Nt-Now, which read the opt-in first; a new reboot line elsewhere fails here.
 test('the supervisor reboots only through Reboot-Now and Nt-Now, and both refuse without supervisor-may-reboot (w8513)', () => {
   const s = win.supervisorScript('node', false).replace(/\r\n/g, '\n');
   assert.ok(s.includes(`$mayReboot = Join-Path $F '${win.SUPERVISOR_MAY_REBOOT}'`));
@@ -316,8 +354,19 @@ test('the supervisor reboots only through Reboot-Now and Nt-Now, and both refuse
     const body = s.slice(s.indexOf(`function ${fn} {`)).split('\n').slice(1, 3).join('\n');
     assert.match(body, /^  \$o = OptIn-Why\n  if \(\$o\) \{.*refused to reboot.*return \}$/, `${fn} reads the opt-in first`);
   }
-  // Every reboot call sits in those functions: Run-Shutdown's one caller is Reboot-Now, Nt-Reboot's is Nt-Now.
-  const calls = (re: RegExp) => [...s.matchAll(re)].map((m) => s.slice(0, m.index).lastIndexOf('\nfunction ')).map((i) => s.slice(i + 10, s.indexOf(' ', i + 10)));
+  const fnOf = (index: number) => { const i = s.slice(0, index).lastIndexOf('\nfunction '); return i < 0 ? '' : s.slice(i + 10, s.indexOf(' ', i + 10)); };
+  const native = [s.indexOf("$nativeSrc = @'"), s.indexOf("\n'@", s.indexOf("$nativeSrc = @'"))];
+  assert.ok(native[0] > 0 && native[1] > native[0], 'the native helper source is found');
+  // Any way PowerShell or C# can reboot or power off Windows.
+  const POWER = /shutdown(?:\.exe)?\W{0,8}\/[rsp]\b|Restart-Computer|Stop-Computer|::Reboot\(|NtShutdownSystem\(|InitiateSystemShutdown|ExitWindowsEx|Win32Shutdown/gi;
+  const where = [...s.matchAll(POWER)].filter((m) => !s.slice(s.lastIndexOf('\n', m.index) + 1, m.index).trimStart().startsWith('#')).map((m) => (m.index > native[0] && m.index < native[1] ? 'native source' : fnOf(m.index)));
+  assert.ok(where.length >= 3, `the pattern finds the reboot calls: ${where}`);
+  assert.deepEqual([...new Set(where)].sort(), ['Nt-Reboot', 'Run-Shutdown($comment)', 'native source'].sort());
+  // Their callers.
+  const code = (m: RegExpMatchArray) => !s.slice(s.lastIndexOf('\n', m.index) + 1, m.index).trimStart().startsWith('#');
+  const calls = (re: RegExp) => [...s.matchAll(re)].filter(code).map((m) => fnOf(m.index!));
   assert.deepEqual([...new Set(calls(/(?<!function )Run-Shutdown /g))], ['Reboot-Now($mins)']);
   assert.deepEqual([...new Set(calls(/(?<!function )Nt-Reboot\b(?! \{)/g))], ['Nt-Now($because)']);
+  assert.deepEqual([...new Set(calls(/(?<!function )\bNt-Now\b(?!\(\$because\) \{)/g))].sort(), ['Reboot-Now($mins)', 'Watch-RebootStep($daemonPid)'].sort());
+  assert.deepEqual([...new Set(calls(/(?<!function )\bReboot-Now\b(?!\(\$mins\) \{)/g))], ['Watch-RebootStep($daemonPid)']);
 });

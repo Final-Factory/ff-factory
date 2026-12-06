@@ -9,7 +9,7 @@ import * as win from './machineDeployWin.ts';
 // the per-machine opt-in file supervisor-may-reboot (server/supervisorWinReboot.test.ts tests that it holds).
 
 // A command that reboots, powers off or halts the machine, in any of the three shells.
-const POWER = /\b(?:shutdown(?:\.exe)?\s+(?:-[rhPk]|\/[rsp]|now|-r)|(?:^|[;&|]|sudo)\s*reboot\b(?![-.\w'])|poweroff|halt\b|systemctl\s+(?:reboot|poweroff|halt|kexec)|Restart-Computer|Stop-Computer|NtShutdownSystem|InitiateSystemShutdown|ExitWindowsEx|launchctl\s+reboot)/im;
+const POWER = /\b(?:shutdown(?:\.exe)?\W{0,8}(?:-[rhPk]|\/[rsp]|now)|(?:^|[;&|]|sudo)\s*reboot\b(?![-.\w'])|poweroff|halt\b|systemctl\s+(?:reboot|poweroff|halt|kexec)|Restart-Computer|Stop-Computer|NtShutdownSystem|InitiateSystemShutdown|ExitWindowsEx|launchctl\s+reboot)/im;
 
 test('macOS and Linux: the supervisors FF Factory installs never reboot or shut down the machine (w8513)', () => {
   const texts: [string, string][] = [
@@ -24,10 +24,3 @@ test('macOS and Linux: the supervisors FF Factory installs never reboot or shut 
   }
 });
 
-test('windows: the supervisor reboots only through the two opt-in-gated functions, and the pattern above finds them (w8513)', () => {
-  const s = win.supervisorScript('node', false).replace(/\r\n/g, '\n');
-  // The pattern is not blind: it finds the Windows reboot calls, which supervisorWinReboot.test.ts shows are gated.
-  assert.match(s, POWER);
-  const hits = s.split('\n').filter((l) => !l.trimStart().startsWith('#') && POWER.test(l));
-  for (const l of hits) assert.match(l, /shutdown\.exe|NtShutdownSystem|FFSelfReboot|rebooting through NtShutdownSystem/, `an unexpected reboot line: ${l}`);
-});

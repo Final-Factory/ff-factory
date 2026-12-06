@@ -2230,3 +2230,22 @@ test('w6806: daemonStartingSince reads a start after a point in time that still 
   assert.equal(daemonStartingSince(`${iso(since - 1)} probe guard: on\n${iso(now - 1000)} x\n`, since, now), false, 'started before');
   assert.equal(daemonStartingSince('', since, now), false);
 });
+
+test('machine: a stuck daemon its supervisor will not end by a reboot is reported, once per reason (w8513)', async (t) => {
+  const { store, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  const reports: string[] = [];
+  mm.report = (text) => reports.push(text);
+  const send = (selfReboot: unknown) => (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', { type: 'self_reboot', selfReboot });
+  const stuckSince = '2026-12-05T23:34:40.000Z';
+  const why = 'this machine has not opted in to rebooting itself (F:\\ffw\\daemon\\supervisor-may-reboot is absent): a stuck daemon is reported, never ended by a reboot (w8513)';
+  send({ mode: 'live', eligible: false, why: 'not opted in' });
+  send({ mode: 'live', eligible: false, why: 'not opted in', stuckSince });
+  assert.deepEqual(reports, [], 'no alert before the supervisor gives up');
+  send({ mode: 'live', eligible: false, why: 'not opted in', stuckSince, skip: { at: '2026-12-05T23:49:40.000Z', why } });
+  send({ mode: 'live', eligible: false, why: 'not opted in', stuckSince, skip: { at: '2026-12-05T23:49:40.000Z', why } });
+  assert.equal(reports.length, 1, 'once per reason');
+  assert.match(reports[0], /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z and its supervisor could not end it; it does not reboot the machine: this machine has not opted in/);
+});
