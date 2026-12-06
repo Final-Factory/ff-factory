@@ -91,7 +91,7 @@ export const FFU_SLOT_IDLE_MS = 2 * 60 * 60_000;
  * a stopped one on a check-in kept it however long the stop. The three busy holders' gaps between builds that hour were 14-18
  * min (measured, their targets' deps folders and `ffu-slot list`), so a working holder keeps an unused slot 25 min while
  * others wait; a stopped holder, or one whose every request waits (blocked on CI, a question, queued), 10 min. Never while a
- * process names the slot (a cargo, rustc or linker writing into its target, a test binary from it, a shell in its checkout):
+ * process names the slot on its command line (a cargo, rustc or linker writing into its target, a test binary from it):
  * slotInUse. Its work is saved first (rescueWork), its target stays warm, and its next take prefers a slot last on its branch.
  */
 export const FFU_SLOT_CONTENDED_IDLE_MS = 25 * 60_000;
@@ -894,7 +894,7 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   let known: { work: string | undefined } | undefined;
   const workOf = () => (known ??= { work: checkoutWork(d, s.id) }).work;
   const free = (why: string) => { const work = workOf(); return work ? { free: true, why: `${why}; ${work}, saved on a rescue branch first`, rescue: work } : { free: true, why: `${why}, and its work is pushed` }; };
-  // w8597: a slot a running process uses is never taken from its holder (a build, a test binary, a shell in its checkout); the
+  // w8597: a slot a running process names on its command line is never taken from its holder (a build, a test binary); the
   // list is read only when a rule below would free the slot. Unreadable: the older rules go on as before, the shorter not.
   let inUse: { why: string | undefined } | undefined;
   const useOf = () => (inUse ??= { why: slotInUse(d, s, (o.procs ?? d.procs)?.()) }).why;

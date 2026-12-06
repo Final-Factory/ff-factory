@@ -433,9 +433,13 @@ export function checkFfuBuildOutsideSlot(cmd: string, cwd: string | undefined, c
     if (ffuSlotFenced(ctx) && /(^|[\s;&|(])cargo(\.exe)?(\s|$)/i.test(cmd)) {
       // seventh review: only where the command goes (cd, pushd, -C, --manifest-path), not any path it mentions; after a cd the
       // shell's folder is not judged, so `cd <own slot>/ffu && cargo` from a freed slot passes
-      const goes = [...cmd.matchAll(/(?:\b(?:cd|pushd)\s+|(?:^|\s)-C\s+|--manifest-path(?:=|\s+))["']?([^"'\s;&|)]+)/g)].map((m) => m[1]!);
-      const named = goes.flatMap((g) => [...g.matchAll(/ffu-sandboxes[\\/]+(slot\d+)(?![\w-])/gi)].map((m) => path.join(ctx.root!, FFU_SLOTS_DIR, m[1]!.toLowerCase(), 'ffu')));
-      const moved = /(^|[\s;&|(])(cd|pushd)\s/.test(cmd);
+      // eighth review: cargo's own -C only (not git's or tar's), and an absolute path only under this install's root
+      const goes = [...cmd.matchAll(/(?:\b(?:cd|pushd)\s+|\bcargo(?:\.exe)?\b[^;&|]*?\s-C\s+|--manifest-path(?:=|\s+))["']?([^"'\s;&|)]+)/g)].map((m) => m[1]!);
+      const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\/([a-z])\//i, '$1:/').toLowerCase();
+      const ours = (g: string) => !(path.isAbsolute(g) || /^\/[a-z]\//i.test(g)) || norm(g).startsWith(norm(ctx.root!).replace(/\/*$/, '/'));
+      const named = goes.filter(ours).flatMap((g) => [...g.matchAll(/ffu-sandboxes[\\/]+(slot\d+)(?![\w-])/gi)].map((m) => path.join(ctx.root!, FFU_SLOTS_DIR, m[1]!.toLowerCase(), 'ffu')));
+      // eighth review: `eval "$(ffu-slot take|where ...)"` moves the shell into the session's own slot too (tempDelete's ffuSlotAsCd)
+      const moved = /(^|[\s;&|(])(cd|pushd)\s/.test(cmd) || /\beval\s+"\$\(ffu-slot\s+(?:where|take)\b/.test(cmd);
       for (const dir of [...(cwd && !moved ? [cwd] : []), ...named]) {
         const other = slotWriteRefusal(dir, ctx.session, '`cargo`');
         if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return other;

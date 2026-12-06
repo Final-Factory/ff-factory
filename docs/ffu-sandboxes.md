@@ -225,7 +225,9 @@ The second review of w8597 added four rules:
 - **A freed holder that goes on working:** a running holder freed so is not told. If it writes in the slot afterwards, or a
   process names the slot, no other take resets it until it goes unused for 25 min again. Its own next take gets it back. One
   that did not write gets it back only when no waiter of at least its priority asks. Its message says where a rescue put its
-  work and that the checkout was detached.
+  work and that the checkout was detached. Until then its edits, cargo and git writes in a checkout handed on are refused;
+  other shell writes there (`sed -i`, a script) are not, and land in the next holder's tree (eighth review). Each shell call
+  starts outside the slot, so such a write must name the slot's path, and `ffu-slot where` no longer gives it.
 
 The third review added two more:
 - **Only for a worker with no slot:** the shorter limits free a slot only for a waiter that holds none. A worker that already
@@ -278,6 +280,8 @@ The seventh review added:
 - **The cargo guard judges where the command goes:** the folders after `cd`, `pushd`, `-C` and `--manifest-path`, and the
   shell's folder only when the command does not move. A path the command only mentions (an `ls` of another slot) is not
   judged, and `cd <own slot>/ffu && cargo` from a freed slot passes.
+- **The eighth review narrowed the cargo guard:** `eval "$(ffu-slot take|where ...)"` counts as a move into the session's
+  own slot, `-C` counts only as cargo's own, and an absolute path counts only under this install's root.
 - **The edit guard follows the slot fence:** it refuses only with `ffuSlotFence` on, as the cargo guard does, so "warn" stays
   the escape.
 - Still open, documented: between the second look at the process list and the rescue's reset there is a window of a few
