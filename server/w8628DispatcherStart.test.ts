@@ -44,7 +44,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     standingRoot: path.join(dir, '_agents'),
     repo: { url: path.join(dir, 'base'), basePath: path.join(dir, 'base') },
     defaultBase: 'origin/master',
-    models: ['opus'],
+    models: ['opus', 'fable', 'sonnet', 'haiku'],
     defaultModel: 'opus',
     protectedPaths: [],
     limits: {
@@ -87,14 +87,14 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
   return { store, agents, call, sessions, dispatcher: () => sessions.get(agents.dispatcherId).info };
 }
 
-test("w8628: the dispatcher's start with no request, on the system payer, stays on Auto; a start for a person takes theirs over a small: pick", async (t) => {
+test("w8628, w8744: the dispatcher's start with no request, on the system payer, takes the system payer's default; a start for a person takes theirs over a small: pick", async (t) => {
   const { store, call, sessions, dispatcher } = await setup(t);
   store.putSettings({ model: { ben: 'fable', lothsahn: 'sonnet' } });
   const payer = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Restart the stuck editor.', title: 'Unstick the editor', for_user: 'ben' });
   assert.equal(payer.isError, false, payer.text);
   const id = payer.text.match(/agent (\S+)/)?.[1];
   assert.ok(id, payer.text);
-  assert.equal(sessions.get(id!).info.model, 'opus', "work nobody asked for: Auto, not the system payer's fable");
+  assert.equal(sessions.get(id!).info.model, 'fable', "w8744: the system payer's start takes the system payer's own default");
   const now = new Date().toISOString();
   store.putWork({ id: 'w1', title: 'A look for lothsahn', brief: 'Look at it.', priority: 'normal', keys: [], requestedBy: LOTH, requesters: [], humanAsked: true, status: 'queued', createdAt: now, updatedAt: now, sessionIds: [], overlaps: [], asks: 0, log: [] });
   store.workSeq = Math.max(store.workSeq, 1);

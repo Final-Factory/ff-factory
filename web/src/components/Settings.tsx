@@ -149,7 +149,9 @@ function PoolSettings() {
         </label>
       )}
       <label className="voice-engine pool-pick" data-testid="default-model">
-        <span>Default model</span>
+        <span title="Your own default (the one set_default_model and your orchestrator change). It overrides the portal-wide default, which is always Auto, for all your work: new workers and orchestrator turns start on it, and your running workers move to it at their next turn. A model you name for one request still wins.">
+          My default model (overrides the portal’s Auto)
+        </span>
         <select className="input" value={model} onChange={(e) => void attempt(api.setDefaultModel({ model: e.target.value }))}>
           <option value="auto">Auto (Opus for orchestrators, Opus or Sonnet per worker)</option>
           <option value="fable">Fable (claude-fable-5-2)</option>
@@ -158,7 +160,7 @@ function PoolSettings() {
         </select>
       </label>
       <label className="voice-engine pool-pick" data-testid="default-gemini-model">
-        <span>Default Gemini model</span>
+        <span title="Your own default for Antigravity runs. It overrides the portal-wide default, which is always Auto (Neon).">My default Gemini model (overrides the portal’s Auto)</span>
         <select className="input" value={gemini} onChange={(e) => void attempt(api.setDefaultModel({ geminiModel: e.target.value }))}>
           <option value="auto">Auto (Neon)</option>
           <option value="neon">Neon (gemini-4-neon)</option>

@@ -20,9 +20,26 @@ export function modelAllowed(models: string[], model: string): boolean {
   return !!family && models.includes(family);
 }
 
+/** The model Auto starts a worker on (w8744: config defaultModel is "auto", which is Opus; a test rig may name another). */
+export const autoWorkerModel = (cfg: { defaultModel: string }): string => {
+  const m = cfg.defaultModel?.trim().toLowerCase();
+  return m && m !== 'auto' ? m : 'opus';
+};
+
 /** What a model parameter's description says it takes. */
 export const modelChoices = (cfg: { models: string[]; defaultModel: string }) =>
-  `One of ${cfg.models.join(', ')} or their full ids. Default ${cfg.defaultModel}.`;
+  `One of ${cfg.models.join(', ')} or their full ids. Omit it: the person's default (Settings, read live), else Auto (${autoWorkerModel(cfg)}).`;
+
+/** Families a "small: <why>" reason may pick under Auto (w2010: a task the dispatcher is sure is small). */
+const SMALL_MODELS: ReadonlySet<string> = new Set(['sonnet', 'haiku']);
+
+/**
+ * What start_agent answers an orchestrator that names a model under Auto with neither "small:" (sonnet or haiku) nor
+ * "asked:" (w8744: at 22:24Z on 2026-12-06 the dispatcher started w8736 on fable with model_reason "lothsahn's default
+ * model", a copy from its context, 7 minutes after lothsahn set his default back to Auto in Settings).
+ */
+export const autoModelRefusal = (cfg: { defaultModel: string }, model: string, who: string | undefined) =>
+  `${who ? `${who}'s` : "the person's"} default model is Auto now (Settings, "Claude pool", the same setting set_default_model writes; read live at every start, never from your notes): leave model out and the worker starts on ${autoWorkerModel(cfg)}. ${model} needs model_reason "asked: <the person's words naming ${model} for this request>"${SMALL_MODELS.has(modelFamily(model)) ? ' or "small: <why you are sure the task is small>"' : ''}.`;
 
 /** At most this many characters of a reason are kept in the log. */
 export const MODEL_REASON_MAX = 200;
@@ -37,24 +54,32 @@ export function workerModelChoice(
   a: { model?: string; model_reason?: string },
   from: 'human' | 'orchestrator',
   forced?: string,
+  who?: string,
 ): { model?: string; note: string; asked?: true } {
-  const model = a.model?.trim().toLowerCase() || undefined;
+  const raw = a.model?.trim().toLowerCase() || undefined;
+  const model = raw === 'auto' ? undefined : raw;
+  const auto = autoWorkerModel(cfg);
   // w8703: a model a person named (a dashboard start on another model than the default, or "asked: <their words>") is
   // kept on the session (SessionInfo.modelPinned), so a later change of their default model leaves that worker alone.
-  const named = !!model && (isAskedReason(a.model_reason) || (from === 'human' && model !== (forced ?? cfg.defaultModel)));
+  const named = !!model && (isAskedReason(a.model_reason) || (from === 'human' && model !== (forced ?? auto)));
   // w8628: the person's default model (Settings, "Claude pool") replaces the orchestrator's pick; a model the person named
   // (a dashboard start, or "asked: <their words>") still wins. startWorker puts the forced one on a start that names none.
   if (forced) {
     const asked = !!model && (from === 'human' || isAskedReason(a.model_reason));
-    if (!asked || model === forced) return { model: undefined, note: ` on ${forced} (the person's default model)` };
+    if (!asked || model === forced) return { model: undefined, note: ` on ${forced} (${who ? `${who}'s` : "the person's"} default model)` };
     if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${forced})`);
     const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
     return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}`, asked: true };
   }
-  if (!model || model === cfg.defaultModel) return { model, note: '', ...(named ? { asked: true as const } : {}) };
-  if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${cfg.defaultModel})`);
+  if (!model || model === auto) return { model, note: '', ...(named ? { asked: true as const } : {}) };
+  if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${auto})`);
   const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
   if (from === 'orchestrator' && !reason) throw new Error(MODEL_REASON_HELP);
+  // w8744 (lothsahn: "It should be honored unless I specifically tell you to dispatch a workitem with a different model"):
+  // under Auto an orchestrator names another model only for a small task (sonnet, haiku) or on the person's words.
+  if (from === 'orchestrator' && !isAskedReason(reason) && !(/^\s*small\s*:/i.test(reason ?? '') && SMALL_MODELS.has(modelFamily(model)))) {
+    throw new Error(autoModelRefusal(cfg, model, who));
+  }
   return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}`, ...(named ? { asked: true as const } : {}) };
 }
 

@@ -5,7 +5,7 @@ import { NIGHTLY_SENTRY, unattributedPerson } from './vault.ts';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
-import { modelAllowed } from './workerModel.ts';
+import { autoWorkerModel, modelAllowed } from './workerModel.ts';
 import { connectorEnv, ownerLine, publicIdentityOf, type Config } from './config.ts';
 import { workerGitIdentity } from './publicGit.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
@@ -782,7 +782,7 @@ export class StandingAgents {
   // ---------------------------------------------------------------- the agent's Claude session
 
   private model(m: string | undefined) {
-    const model = m?.trim() || this.cfg.defaultModel;
+    const model = m?.trim() || autoWorkerModel(this.cfg);
     if (!modelAllowed(this.cfg.models, model)) throw new Error(`model must be one of ${this.cfg.models.join(', ')} or a full id of one of those families`);
     return model;
   }
