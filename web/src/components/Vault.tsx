@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultView } from '../../../shared/types';
+import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultView } from '../../../shared/types';
 import { ApiError, api } from '../api';
 import { toast, toastError } from '../store';
 
@@ -45,13 +45,14 @@ export function VaultSettings() {
       {view.entries.length ? (
         <ul className="vault-list">
           {view.entries.map((e) => (
-            <VaultRow key={e.id} e={e} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)} onChange={act} />
+            <VaultRow key={e.id} e={e} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)} agy={view.antigravity?.find((g) => g.name === e.name)} onChange={act} />
           ))}
         </ul>
       ) : (
         <p className="small dim">No entries yet.</p>
       )}
       <AddEntry view={view} onChange={act} />
+      <AgySignInPanel view={view} setView={setView} />
       <p className="small dim">
         Every Claude process runs on a token from the vault: the portal's orchestrators, the dispatcher and the orchestration worker, and every machine's runs{view.machines.length ? ` (${view.machines.map((m) => m.id).join(', ')})` : ''}.{' '}
         <small>A person with no usable token waits; nothing falls back to another credential.</small>
@@ -90,7 +91,7 @@ export function VaultSettings() {
 type Act = (p: Promise<VaultView>, done: string) => Promise<boolean>;
 const list = (v: string) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
-function VaultRow({ e, people, github, app, gemini, onChange }: { e: VaultEntryMeta; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; onChange: Act }) {
+function VaultRow({ e, people, github, app, gemini, agy, onChange }: { e: VaultEntryMeta; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; agy?: AgyAccountHealth; onChange: Act }) {
   const [rotating, setRotating] = useState(false);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
@@ -109,6 +110,12 @@ function VaultRow({ e, people, github, app, gemini, onChange }: { e: VaultEntryM
         <span className="mono dim" title="the first 12 hex characters of its SHA-256">
           {e.fingerprint}
         </span>
+        {e.kind === 'antigravity' && e.email && (
+          <>
+            {' '}
+            <span className="small dim">{e.email}</span>
+          </>
+        )}
         {e.kind === 'claude' && (
           <>
             {' '}
@@ -124,6 +131,7 @@ function VaultRow({ e, people, github, app, gemini, onChange }: { e: VaultEntryM
       </div>
       {e.kind === 'github' && <GithubHealth h={github} name={e.name} />}
       {e.kind === 'gemini' && <GeminiHealth h={gemini} />}
+      {e.kind === 'antigravity' && <AgyHealth h={agy} />}
       {e.kind === 'github-app' && <GithubAppLine h={app} e={e} />}
       {rotating && (
         <div className="field-row">
@@ -209,7 +217,7 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
       <div className="field-row">
         <input className="input" aria-label="name" placeholder="name, e.g. ben-max" value={name} onChange={(x) => setName(x.target.value)} />
         <select className="input" aria-label="kind" value={kind} onChange={(x) => setKind(x.target.value as VaultKind)}>
-          {view.kinds.map((k) => (
+          {view.kinds.filter((k) => k !== 'antigravity').map((k) => (
             <option key={k} value={k}>
               {k === 'claude' ? 'Claude token (setup-token)' : k === 'github' ? 'GitHub token' : k === 'github-app' ? 'GitHub App (private key)' : k === 'gemini' ? 'Gemini API key (Google account)' : 'another secret (env)'}
             </option>
@@ -374,6 +382,213 @@ function GeminiHealth({ h }: { h?: GeminiAccountHealth }) {
   return (
     <div className="small dim">
       Gemini: {h.answeredBy} answered ({h.checkedAt}){h.serviceTier ? `, tier ${h.serviceTier}` : ''}; {h.models ?? 0} models visible. Google shows no remaining quota for a key. No run uses it yet.
+    </div>
+  );
+}
+
+/**
+ * Sign a Google account in to the Antigravity CLI on the portal (w8013, server/agyAccounts.ts): the portal runs agy's sign-in,
+ * the person opens Google's link, signs in, and pastes the code Google shows here. agy's files go straight into the vault.
+ */
+function AgySignInPanel({
+  view,
+  setView,
+}: {
+  view: VaultView;
+  setView: (v: VaultView) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("agy-");
+  const [owner, setOwner] = useState("");
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [cur, setCur] = useState<AgySignInView | undefined>(view.agySignIn);
+  const live =
+    cur &&
+    (cur.state === "link" ||
+      cur.state === "starting" ||
+      cur.state === "finishing")
+      ? cur
+      : undefined;
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await f();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!open && !live)
+    return (
+      <button
+        className="btn btn-outline btn-sm"
+        data-testid="agy-signin-open"
+        onClick={() => setOpen(true)}
+      >
+        Sign in a Google account (Antigravity CLI)
+      </button>
+    );
+  return (
+    <div className="vault-add" data-testid="agy-signin">
+      <p className="small dim">
+        Signs a Google account in to Google&apos;s Antigravity CLI on the
+        portal, so it runs on that account&apos;s Google AI plan the way Claude
+        Code runs on a Claude subscription. No run uses it yet.
+      </p>
+      {!live ? (
+        <div className="field-row">
+          <input
+            className="input"
+            aria-label="name"
+            placeholder="name, e.g. agy-ben"
+            value={name}
+            onChange={(x) => setName(x.target.value)}
+          />
+          <select
+            className="input"
+            aria-label="owner"
+            value={owner}
+            onChange={(x) => setOwner(x.target.value)}
+          >
+            <option value="">owner…</option>
+            {view.people.map((p) => (
+              <option key={p.userId} value={p.userId}>
+                {p.displayName}
+              </option>
+            ))}
+          </select>
+          <button
+            className="btn btn-sm"
+            disabled={busy || !name.trim() || !owner}
+            onClick={() =>
+              run(async () => {
+                const r = await api.agySignInStart(name.trim(), owner);
+                setCur(r.signIn);
+                if (r.signIn.state === "failed")
+                  toastError(
+                    new Error(r.signIn.error ?? "the sign-in did not start"),
+                  );
+              })
+            }
+          >
+            {busy ? "Starting…" : "Get the Google sign-in link"}
+          </button>
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={() => setOpen(false)}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : (
+        <>
+          <p className="small">
+            1.{" "}
+            <a
+              href={live.url}
+              target="_blank"
+              rel="noreferrer"
+              data-testid="agy-signin-link"
+            >
+              Open Google&apos;s sign-in
+            </a>{" "}
+            and sign in as {live.owner ?? "the account's owner"}. 2. Copy the
+            code the page shows and paste it here:
+          </p>
+          <div className="field-row">
+            <input
+              className="input mono"
+              aria-label="code"
+              autoComplete="off"
+              placeholder="the code Google shows"
+              value={code}
+              onChange={(x) => setCode(x.target.value)}
+            />
+            <button
+              className="btn btn-sm"
+              disabled={busy || !code.trim()}
+              onClick={() =>
+                run(async () => {
+                  const r = await api.agySignInCode(live.id, code.trim());
+                  setCode("");
+                  setCur(r.signIn);
+                  setView(r.vault);
+                  if (r.signIn.state === "done") {
+                    toast(
+                      r.health?.ok
+                        ? `${r.signIn.name} signed in${r.health.model ? `; ${r.health.model} answered` : ""}`
+                        : `${r.signIn.name} signed in; its check: ${r.health?.error ?? "pending"}`,
+                    );
+                    setOpen(false);
+                  } else
+                    toastError(
+                      new Error(r.signIn.error ?? "the sign-in did not finish"),
+                    );
+                })
+              }
+            >
+              {busy ? "Signing in…" : "Finish sign-in"}
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  setView(await api.agySignInCancel());
+                  setCur(undefined);
+                  setOpen(false);
+                })
+              }
+            >
+              Cancel
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** An Antigravity CLI sign-in's last check (w8013): what `agy usage` shows, and the model that answered at sign-in. */
+function AgyHealth({ h }: { h?: AgyAccountHealth }) {
+  if (!h?.checkedAt)
+    return (
+      <div className="small dim">
+        Antigravity CLI: not checked yet. No run uses it yet.
+      </div>
+    );
+  if (!h.ok)
+    return (
+      <div className="small tone-amber">
+        Antigravity CLI check failed ({new Date(h.checkedAt).toISOString()}):{" "}
+        {h.error}
+      </div>
+    );
+  return (
+    <div className="small dim">
+      Antigravity CLI: checked {new Date(h.checkedAt).toISOString()}
+      {h.model || h.reply
+        ? `; ${h.model ?? "the default model"} answered "${h.reply ?? ""}"`
+        : ""}
+      . No run uses it yet.
+      {h.usage?.length ? (
+        <pre className="mono small">{h.usage.join("\n")}</pre>
+      ) : null}
+      <button
+        className="btn btn-ghost btn-sm"
+        onClick={async () => {
+          try {
+            await api.agyRecheck();
+            toast("Checked again; reload the page to see it");
+          } catch (e) {
+            toastError(e);
+          }
+        }}
+      >
+        Check now
+      </button>
     </div>
   );
 }

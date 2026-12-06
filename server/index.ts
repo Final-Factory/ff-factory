@@ -91,6 +91,7 @@ import { clock, firstFree, outOfPool, poolBanner, poolLabel, poolKind, poolLimit
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
+import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -290,6 +291,11 @@ setGithubTokens(github);
 github.start();
 // w8013: the vault's Gemini credentials, checked once a day with one tiny call; no run is given one yet.
 const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.warn(line) }).start();
+// w8013: Antigravity CLI sign-ins (a person's Google account on agy, made on the vault page), checked daily; no run uses one yet.
+const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) => console.warn(line) };
+const agyAccounts = new AgyAccounts(agyDeps);
+if (!isDryRun) agyAccounts.start();
+const agySignIn = new AgySignIn(agyAccounts, agyDeps);
 // w3758: the portal's gh calls by caller, with the token's budget beside them, every 15 minutes (server/ghBudget.ts).
 startGhCallLog(ghRunner(undefined, 'the rate limit read'));
 // w5888: what a start can put off waits until the coordinators resumed after a restart have answered (their first turns waited
@@ -1602,6 +1608,8 @@ const vaultView = () => ({
   githubPortal: githubFromVault(cfg, PORTAL_MACHINE),
   githubApps: githubApps.list(),
   gemini: gemini.list(),
+  antigravity: agyAccounts.list(),
+  agySignIn: agySignIn.view(),
 });
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean) : undefined);
 const vaultChanged = () => {
@@ -1612,6 +1620,7 @@ const vaultChanged = () => {
   // A grant may have changed which machines get an app: they get the new set either way.
   void Promise.allSettled([github.tick(), githubApps.tick().then(() => machines.pushGhAppTokens())]).then(() => refreshTokenWarnings());
   void gemini.tick();
+  void agyAccounts.tick();
 };
 // Probe every GitHub token and the portal's login now (w904, the banner's and the vault page's "Re-check now"): anyone
 // signed in, as the banner is shown to a token's own person; GitHub reads only, at most every 30 seconds, never a value.
@@ -1664,6 +1673,31 @@ route('POST', '/api/vault', async (req) => {
     ...(b.uninstallOthers === true ? { uninstallOthers: true } : {}),
   });
   vaultChanged();
+  return vaultView();
+});
+// w8013: sign a Google account in to the Antigravity CLI on the portal. The person opens the link this returns, signs in with
+// Google, and pastes the code Google shows into the next route; agy's files go straight into the vault (server/agyAccounts.ts).
+route('POST', '/api/vault-agy/start', async (req) => {
+  requireOwner(req);
+  const b = await readJson<{ name?: unknown; owner?: unknown }>(req, 4 * 1024);
+  const owner = typeof b.owner === 'string' && b.owner.trim() ? b.owner.trim() : undefined;
+  return { signIn: await agySignIn.start(String(b.name ?? '').trim(), owner) };
+});
+route('POST', '/api/vault-agy/([0-9a-f]{12})/code', async (req, [id]) => {
+  requireOwner(req);
+  const b = await readJson<{ code?: unknown }>(req, 4 * 1024);
+  const got = await agySignIn.code(id, typeof b.code === 'string' ? b.code : '');
+  if (got.view.state === 'done') vaultChanged();
+  return { signIn: got.view, health: got.health, vault: vaultView() };
+});
+route('POST', '/api/vault-agy/cancel', async (req) => {
+  requireOwner(req);
+  agySignIn.cancel();
+  return vaultView();
+});
+route('POST', '/api/vault-agy/check', async (req) => {
+  requireOwner(req);
+  await agyAccounts.tick(true, true);
   return vaultView();
 });
 route('POST', '/api/vault/([a-z0-9._-]{1,40})/rotate', async (req, [name]) => {
@@ -3467,7 +3501,7 @@ agents.extraStatusLines = () => {
 const vaultLines = () => {
   const line = vaultStatusLine(vault, machines.list().map((m) => m.id));
   const recent = vaultProblems.filter((p) => Date.now() - Date.parse(p.at) < 24 * 3_600_000);
-  return [...(line ? [line] : []), ...github.statusLines(), ...gemini.statusLines(), ...(recent.length ? [`WARNING: the vault fell short ${recent.length} time(s) in 24 h; latest (${recent.at(-1)!.at}): ${recent.at(-1)!.line}`] : [])];
+  return [...(line ? [line] : []), ...github.statusLines(), ...gemini.statusLines(), ...agyAccounts.statusLines(), ...(recent.length ? [`WARNING: the vault fell short ${recent.length} time(s) in 24 h; latest (${recent.at(-1)!.at}): ${recent.at(-1)!.line}`] : [])];
 };
 /**
  * Each person's Claude token pool as the rules read it now, and the dispatcher's reserve on its pinned token (w739,
