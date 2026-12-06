@@ -467,10 +467,12 @@ daemon logs `clean-up: ffu slots first (w6044): N item(s) planned in S s, M remo
 part (`cleanupPass`'s `firstSweep`, scope `ffu-slots-sweep`), planned only after the first part's released targets are
 removed, so its slower planning never delays them. It gives every slot the first part did not take whole, held or released,
 the later step's verdicts: the stale-unit sweep (`server/cargoGraphSweep.ts`, units no live fingerprint names), the
-incremental trim, and on a low pass the low step's narrowed windows over `ffuSlotTargetCapGB`. A slot a cargo build or a
-program runs in is kept and noted for the busy re-check (`ffuBusyRetry`). Its items get the same re-check right before the
-rename as the cap step's (a program running from the slot); a build that starts after the plan, and whose command line
-names neither the checkout nor the target, is not seen again, as in the cap step today. `warn` (the default) plans the same
+incremental trim and the narrowed windows over `ffuSlotTargetCapGB`. On a low pass it is the low stale step's rule: every
+slot it looks at, held ones included and whatever their size, keeps only the units a workspace build used in the last
+15 minutes. A slot a cargo build or a program runs in is kept and noted for the busy re-check (`ffuBusyRetry`). Its items
+get the same re-check right before the rename as the cap step's (a program running from the slot, or on macOS and Linux a
+process whose working folder is in it); on Windows, which reports no working folder, a build that starts after the plan
+and whose command line names neither the checkout nor the target is not seen again, as in the cap step today. `warn` (the default) plans the same
 and only logs it: `clean-up: ffu slots first, sweep (w8522): N slot item(s) listed, none removed: ...`. `off` skips the part.
 The daemon says the mode in its start line. Why: on m3, 2026-12-05 22:36Z to 2026-12-06 00:42Z, three passes in a row were
 cut off by daemon updates in their `regular` or `own` step (29, 36 and 59 min in) while all three slots were held, so the cap
