@@ -141,6 +141,9 @@ reboots ("Build the live stage now; it gets its own independent review before it
   daemon as a process. `Reboot-Now` and `Nt-Now`, the two functions that call `shutdown.exe` and `NtShutdownSystem`, read
   the file too, so no path reboots without it (`server/supervisorWinReboot.test.ts`). macOS and Linux have no reboot path:
   their launchd and systemd supervisors only restart the daemon (`server/noReboot.test.ts`).
+  Each install and each rollback also writes `supervisor-no-reboot` on a machine without `supervisor-may-reboot`, since a
+  supervisor from before w8513 (one a rollback puts back from `run-daemon.ps1.old`) reboots unless that file is there. To
+  opt a machine in, an administrator creates `supervisor-may-reboot` and deletes `supervisor-no-reboot`.
 - **A stuck episode** begins when `run-daemon.ps1` finds its daemon stuck mid-exit (its marker named it and it is still there,
   counted from the marker's time) or a restart asked of it ends nothing. It ends when the daemon running then says it works:
   every 30 s the daemon writes `logs\daemon-alive.json` (`{pid, at, linked}`, `machine/selfReboot.ts`), and one from the

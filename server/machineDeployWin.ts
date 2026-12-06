@@ -1427,6 +1427,11 @@ if (Test-Path -LiteralPath $app) { Move-Retry $app $failed }
 Move-Retry $old $app
 # The supervisor the old code ran with (w6603, installScript keeps it): its node with it. The one that failed is kept as
 # run-daemon.ps1.failed. An install from before w6603 kept none: the supervisor there stays.
+# w8513 (lothsahn: "never reboot LothDesktop or BEAST"): a supervisor from before w8513 reboots unless ${SUPERVISOR_NO_REBOOT}
+# is there, and a rollback can bring one back (run-daemon.ps1.old). So every machine that has not opted in gets the off switch.
+if (-not (Test-Path -LiteralPath (Join-Path $F '${SUPERVISOR_MAY_REBOOT}'))) {
+  try { Set-Content -LiteralPath (Join-Path $F '${SUPERVISOR_NO_REBOOT}') -Value 'w8513: this machine has not opted in to rebooting itself' -ErrorAction Stop; 'noReboot=set' } catch { "noReboot=failed: $($_.Exception.Message)" }
+}
 $sup = Join-Path $F 'run-daemon.ps1'
 if (Test-Path -LiteralPath ($sup + '.old')) {
   if (Test-Path -LiteralPath $sup) { Move-Item -LiteralPath $sup -Destination ($sup + '.failed') -Force }
@@ -1490,6 +1495,11 @@ if (Test-Path -LiteralPath $app) { Move-Retry $app $old }
 # puts both back, so the old code runs on the node it ran on before. With no supervisor there, none is kept.
 $sup = Join-Path $F 'run-daemon.ps1'
 if (Test-Path -LiteralPath $sup) { Copy-Item -LiteralPath $sup -Destination ($sup + '.old') -Force } elseif (Test-Path -LiteralPath ($sup + '.old')) { Remove-Item -LiteralPath ($sup + '.old') -Force }
+# w8513 (lothsahn: "never reboot LothDesktop or BEAST"): a supervisor from before w8513 reboots unless ${SUPERVISOR_NO_REBOOT}
+# is there, and a rollback can bring one back (run-daemon.ps1.old). So every machine that has not opted in gets the off switch.
+if (-not (Test-Path -LiteralPath (Join-Path $F '${SUPERVISOR_MAY_REBOOT}'))) {
+  try { Set-Content -LiteralPath (Join-Path $F '${SUPERVISOR_NO_REBOOT}') -Value 'w8513: this machine has not opted in to rebooting itself' -ErrorAction Stop; 'noReboot=set' } catch { "noReboot=failed: $($_.Exception.Message)" }
+}
 Move-Retry $new $app
 New-Item -ItemType Directory -Force (Join-Path $F 'agents'), (Join-Path $F 'logs') | Out-Null
 function Write-B64($name, $data) { [IO.File]::WriteAllBytes((Join-Path $F $name), [Convert]::FromBase64String($data)) }

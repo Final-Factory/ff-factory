@@ -91,7 +91,7 @@ export const ELIGIBLE_PS = "param($taskName) [pscustomobject]@{ eligible = $true
 // "hang" for no answer); Nt-Reboot appends to nt.txt and answers as a refused NtShutdownSystem would.
 const FAKE_SHUTDOWN = `function Run-Shutdown($comment) { Add-Content -LiteralPath (Join-Path $F 'shutdown.txt') -Value $comment; $c = Get-Content -LiteralPath (Join-Path $F 'shutdown-code.txt') -Raw -ErrorAction SilentlyContinue; if (-not $c) { return 0 }; if ($c.Trim() -eq 'hang') { return $null }; [int]$c.Trim() }
 function Nt-Reboot { Add-Content -LiteralPath (Join-Path $F 'nt.txt') -Value 'nt'; 'test: NtShutdownSystem answered 0xC0000061' }`;
-const REAL_REBOOT = [/shutdown\.exe'/i, /\[FFSelfReboot\]::Reboot/, /NtShutdownSystem\(/, /DllImport/, /Restart-Computer|InitiateSystemShutdown|ExitWindowsEx/i];
+export const REAL_REBOOT = [/shutdown(?:\.exe)?'?\W{0,8}[-/][rsp]\b/i, /\[FFSelfReboot\]::Reboot/, /::Reboot\(/, /NtShutdownSystem\(/, /DllImport/, /Restart-Computer|Stop-Computer|InitiateSystemShutdown|ExitWindowsEx|Win32Shutdown|-MethodName\s+'?(?:Reboot|Shutdown)|\.Reboot\(\)/i];
 
 interface RigOpts {
   delay?: number;

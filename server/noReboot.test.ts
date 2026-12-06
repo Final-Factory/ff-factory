@@ -9,7 +9,7 @@ import * as win from './machineDeployWin.ts';
 // the per-machine opt-in file supervisor-may-reboot (server/supervisorWinReboot.test.ts tests that it holds).
 
 // A command that reboots, powers off or halts the machine, in any of the three shells.
-const POWER = /\b(?:shutdown(?:\.exe)?\W{0,8}(?:-[rhPk]|\/[rsp]|now)|(?:^|[;&|]|sudo)\s*reboot\b(?![-.\w'])|poweroff|halt\b|systemctl\s+(?:reboot|poweroff|halt|kexec)|Restart-Computer|Stop-Computer|NtShutdownSystem|InitiateSystemShutdown|ExitWindowsEx|launchctl\s+reboot)/im;
+const POWER = /\b(?:shutdown(?:\.exe)?\W{0,8}(?:-[rhPk]|\/[rsp]|now)|(?:^|[;&|/]|sudo|exec)\s*reboot\b(?![-.\w'])|Action\s*=\s*(?:reboot|poweroff|halt|exit-force)|poweroff|halt\b|systemctl\s+(?:reboot|poweroff|halt|kexec)|Restart-Computer|Stop-Computer|NtShutdownSystem|InitiateSystemShutdown|ExitWindowsEx|launchctl\s+reboot)/im;
 
 test('macOS and Linux: the supervisors FF Factory installs never reboot or shut down the machine (w8513)', () => {
   const texts: [string, string][] = [

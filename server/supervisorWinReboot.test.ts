@@ -7,7 +7,7 @@ import * as win from './machineDeployWin.ts';
 import { SELF_REBOOT_STATE } from '../machine/selfReboot.ts';
 import { powershell } from './testPowershell.ts';
 import { tmpDir } from './testTmp.ts';
-import { ELIGIBLE_PS, REBOOT_AFTER_S, lines, rebootState, rig, skip, skipWhy, stopRun, until } from './supervisorWinRig.ts';
+import { ELIGIBLE_PS, REAL_REBOOT, REBOOT_AFTER_S, lines, rebootState, rig, skip, skipWhy, stopRun, until } from './supervisorWinRig.ts';
 
 // w6792: the self-reboot's stuck episode, its guards, the live stage and the eligibility check.
 //
@@ -313,6 +313,8 @@ test('windows (real PowerShell): Reboot-Now and Nt-Now themselves refuse without
   const s = win.supervisorScript('node', false).replace(/\r\n/g, '\n');
   const fn = (re: RegExp) => { const m = s.match(re); assert.ok(m, `the supervisor has ${re}`); return m![0]; };
   const body = [fn(/^\$mayReboot = .*$/m), fn(/^function OptIn-Why \{.*$/m), fn(/^function Reboot-Now\(\$mins\) \{[\s\S]*?\n\}$/m), fn(/^function Nt-Now\(\$because\) \{[\s\S]*?\n\}$/m)].join('\n');
+  // The functions are run for real, so nothing in them may reboot this machine: the two reboot calls are fakes defined below.
+  for (const real of REAL_REBOOT) assert.doesNotMatch(body, real, 'no real reboot in the functions this test runs');
   for (const optIn of [false, true]) {
     const dir = tmpDir('ffreboot-', t as never);
     if (optIn) fs.writeFileSync(path.join(dir, win.SUPERVISOR_MAY_REBOOT), '');
@@ -358,7 +360,7 @@ test('the supervisor reboots only through Reboot-Now and Nt-Now, and both refuse
   const native = [s.indexOf("$nativeSrc = @'"), s.indexOf("\n'@", s.indexOf("$nativeSrc = @'"))];
   assert.ok(native[0] > 0 && native[1] > native[0], 'the native helper source is found');
   // Any way PowerShell or C# can reboot or power off Windows.
-  const POWER = /shutdown(?:\.exe)?\W{0,8}\/[rsp]\b|Restart-Computer|Stop-Computer|::Reboot\(|NtShutdownSystem\(|InitiateSystemShutdown|ExitWindowsEx|Win32Shutdown/gi;
+  const POWER = /shutdown(?:\.exe)?'?\W{0,8}[-/][rsp]\b|Restart-Computer|Stop-Computer|::Reboot\(|\.Reboot\(\)|NtShutdownSystem\(|InitiateSystemShutdown|ExitWindowsEx|Win32Shutdown|-MethodName\s+'?(?:Reboot|Shutdown)/gi;
   const where = [...s.matchAll(POWER)].filter((m) => !s.slice(s.lastIndexOf('\n', m.index) + 1, m.index).trimStart().startsWith('#')).map((m) => (m.index > native[0] && m.index < native[1] ? 'native source' : fnOf(m.index)));
   assert.ok(where.length >= 3, `the pattern finds the reboot calls: ${where}`);
   assert.deepEqual([...new Set(where)].sort(), ['Nt-Reboot', 'Run-Shutdown($comment)', 'native source'].sort());
@@ -369,4 +371,15 @@ test('the supervisor reboots only through Reboot-Now and Nt-Now, and both refuse
   assert.deepEqual([...new Set(calls(/(?<!function )Nt-Reboot\b(?! \{)/g))], ['Nt-Now($because)']);
   assert.deepEqual([...new Set(calls(/(?<!function )\bNt-Now\b(?!\(\$because\) \{)/g))].sort(), ['Reboot-Now($mins)', 'Watch-RebootStep($daemonPid)'].sort());
   assert.deepEqual([...new Set(calls(/(?<!function )\bReboot-Now\b(?!\(\$mins\) \{)/g))], ['Watch-RebootStep($daemonPid)']);
+});
+
+// w8513: an install and a rollback both leave the off switch on a machine that has not opted in, so a supervisor from before
+// w8513 (which reboots unless supervisor-no-reboot is there) cannot reboot it after a rollback puts it back.
+test('windows: the install and the rollback set supervisor-no-reboot unless the machine opted in (w8513)', () => {
+  const install = win.installScript({ sid: 'S-1-5-21-1-2-3-1001', home: 'C:\\Users\\u', config: '{}', node: 'node', flag: false }).replace(/\r\n/g, '\n');
+  const rollback = win.rollbackScript('C:\\ffw\\daemon').replace(/\r\n/g, '\n');
+  const guard = `if (-not (Test-Path -LiteralPath (Join-Path $F '${win.SUPERVISOR_MAY_REBOOT}'))) {\n  try { Set-Content -LiteralPath (Join-Path $F '${win.SUPERVISOR_NO_REBOOT}')`;
+  assert.ok(install.includes(guard), 'the install sets it');
+  assert.ok(rollback.includes(guard), 'the rollback sets it');
+  assert.ok(rollback.indexOf(guard) < rollback.indexOf("Move-Item -LiteralPath ($sup + '.old') -Destination $sup"), 'before the old supervisor comes back');
 });
