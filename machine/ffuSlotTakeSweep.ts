@@ -39,7 +39,7 @@ import { isMainModule } from './isMain.ts';
 import { appendTakeSweepLog, liveTakeSweepMode, takeSweepFile, takeSweepModeText, TAKE_SWEEP_LOG_FILE, type TakeSweepFrom } from './ffuSlots.ts';
 import { integrityOf } from './agentIntegrity.ts';
 import { writeFresh } from '../server/fsLink.ts';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 
 export const TAKE_SWEEP_VAR = 'FF_FFU_TAKE_SWEEP';
 export type TakeSweepMode = 'off' | 'warn' | 'on';
@@ -129,10 +129,14 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
     const runners = cargoTargetRunners(target, procs);
     return (await cargoTargetBusy(target, path.join(slotDir, 'ffu'), procs, Infinity, now, runners)) ?? runsFromDir(target, slotDir, procs, await readPlaces());
   };
-  const kept = await keptWhy();
+  // w8651: with no process list at all, warn still plans (it deletes nothing), so its line carries the bytes on would weigh;
+  // on keeps the slot whole, as before.
+  const blind = o.mode !== 'on' && !(await readProcs());
+  const kept = blind ? undefined : await keptWhy();
   if (kept) return say(`kept whole: ${kept}`);
+  const blindNote = blind ? `; view partial: ${BLIND}, so on would keep it whole` : '';
   // Programs started from the target since (a test binary) pin their units, as the clean-up pass's sweep pins them.
-  const pinned = cargoTargetRunners(target, await readProcs()).map((p) => p.cmd);
+  const pinned = blind ? [] : cargoTargetRunners(target, await readProcs()).map((p) => p.cmd);
   const t0 = clock();
   const plan = await planCargoSweep(target, { keepHours: TAKE_SWEEP_KEEP_HOURS, settleMs: TAKE_SWEEP_SETTLE_MS, now, pinned });
   const incremental = path.join(target, 'debug', 'incremental');
@@ -149,8 +153,8 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   }
   const planMs = clock() - t0;
   const what = `${plan.units - plan.live} stale unit(s) of ${plan.units}, ${plan.objects} superseded object file(s)${incText}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
-  if (!paths.length) return say(`nothing stale (${what})`);
-  if (o.mode !== 'on') return say(`would take ${what}`, bytes, paths.length);
+  if (!paths.length) return say(`nothing stale (${what})${blindNote}`);
+  if (o.mode !== 'on') return say(`would take ${what}${blindNote}`, bytes, paths.length);
   const partial = (o.partialView ?? partialView)();
   if (partial) return say(`would take ${what}; not deleted: ${partial}`, bytes, paths.length);
   // Looked at again right before the delete: a program started from the slot meanwhile keeps it.
@@ -183,10 +187,45 @@ async function sizesOf(paths: string[]): Promise<number> {
 async function listAllProcs(): Promise<ProcLite[] | undefined> {
   try {
     const list = await realDeps(process.platform as UnityPlatform).procs();
-    return list.length ? list : undefined;
+    if (list.length) return list;
   } catch {
-    return undefined;
+    // below: macOS's fenced agents
   }
+  return process.platform === 'darwin' ? macProcsWithoutPs() : undefined;
+}
+
+const BLIND = 'the process list could not be read';
+
+/**
+ * macOS's process list without ps (w8651): inside the worker fence `ps` is refused ("operation not permitted", w8585 on
+ * m3, 2026-12-06), so every agent's take kept its slot whole. `pgrep -lf .` (each process's pid and command line, through
+ * sysctl like ps) and `lsof -R -d cwd` (each of this user's processes with its parent pid) still answer there: 412
+ * processes in 0.23 s on m3. A process lsof gives no parent for (another user's) gets ppid 0: it is in no worker's tree.
+ * Either tool failing, or an empty answer, is undefined (kept whole).
+ */
+async function macProcsWithoutPs(): Promise<ProcLite[] | undefined> {
+  const run = (cmd: string, args: string[]) =>
+    new Promise<string | undefined>((res) => execFile(cmd, args, { timeout: 15_000, maxBuffer: 32 * 1024 * 1024 }, (e, out) => res(e && !out ? undefined : `${out}`)));
+  const [pg, ls] = await Promise.all([run('/usr/bin/pgrep', ['-lf', '.']), run('/usr/sbin/lsof', ['-nP', '-w', '-R', '-d', 'cwd', '-FpR'])]);
+  if (!pg || !ls) return undefined;
+  const list = pgrepLsofProcs(pg, ls);
+  return list.length ? list : undefined;
+}
+
+/** `pgrep -lf` lines (`<pid> <command line>`) joined with `lsof -FpR` records (`p<pid>` then `R<ppid>`). Exported for tests. */
+export function pgrepLsofProcs(pgrep: string, lsof: string): ProcLite[] {
+  const parent = new Map<number, number>();
+  let pid = 0;
+  for (const l of lsof.split('\n')) {
+    if (l.startsWith('p')) pid = Number(l.slice(1));
+    else if (l.startsWith('R') && pid) parent.set(pid, Number(l.slice(1)));
+  }
+  const out: ProcLite[] = [];
+  for (const l of pgrep.split('\n')) {
+    const m = /^(\d+) (.*)$/.exec(l);
+    if (m) out.push({ pid: Number(m[1]), ppid: parent.get(Number(m[1])) ?? 0, cmd: m[2] });
+  }
+  return out;
 }
 
 /** Why this process's view of the machine's processes is partial on this OS, or undefined when it is whole. */

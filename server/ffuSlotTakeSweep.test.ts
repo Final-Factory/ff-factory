@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile, linuxPartialWhy } from '../machine/ffuSlotTakeSweep.ts';
+import { TAKE_SWEEP_LOG, takeSweep, takeSweepMode, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile, linuxPartialWhy, pgrepLsofProcs } from '../machine/ffuSlotTakeSweep.ts';
 import { FFU_SLOT_RPC_OWNED, liveTakeSweepMode, runTakeSweep } from '../machine/ffuSlots.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 
@@ -149,4 +149,25 @@ test('w8544 review: a sweep that fails is logged by the take, with the last hold
   const said = runTakeSweep(w.root, 'slot1', { ...process.env, NODE_OPTIONS: '--require=./no-such-module-w8544.cjs' }, { holder: 'bbbb2222', homeChanged: false });
   assert.match(said ?? '', /slot1 ended 1 \(from bbbb2222, cargo home same\)/);
   assert.match(fs.readFileSync(path.join(w.root, 'ffu-sandboxes', TAKE_SWEEP_LOG), 'utf8'), /slot1 ended 1 \(from bbbb2222/);
+});
+
+test('w8651: with no process list, warn still plans and gives the bytes, saying on would keep it whole; on keeps it whole', async (t) => {
+  const w = slotWorld(t);
+  const warn = await takeSweep({ root: w.root, slot: 'slot1', mode: 'warn', now: NOW, procs: async () => undefined, places: async () => [] });
+  assert.ok(warn.bytes > 0, warn.line);
+  assert.match(warn.line, /\[warn\] would take 2 stale unit\(s\) of 4.*view partial: the process list could not be read, so on would keep it whole/);
+  assert.ok(w.has('2222222222222222'), 'warn deletes nothing');
+  const on = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, procs: async () => undefined, places: async () => [] });
+  assert.match(on.line, /\[on\] kept whole: the process list could not be read/);
+  assert.equal(on.deleted, false);
+});
+
+test('w8651: macOS without ps: pgrep lines joined with lsof parents; a process lsof does not see gets ppid 0', () => {
+  const procs = pgrepLsofProcs('1 /sbin/launchd\n500 -zsh\n501 cargo build --target-dir /w/slot1/target\n77 /usr/libexec/other\n', 'p1\nR0\nfcwd\np500\nR1\nfcwd\np501\nR500\nfcwd\n');
+  assert.deepEqual(procs, [
+    { pid: 1, ppid: 0, cmd: '/sbin/launchd' },
+    { pid: 500, ppid: 1, cmd: '-zsh' },
+    { pid: 501, ppid: 500, cmd: 'cargo build --target-dir /w/slot1/target' },
+    { pid: 77, ppid: 0, cmd: '/usr/libexec/other' },
+  ]);
 });
