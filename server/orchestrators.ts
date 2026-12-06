@@ -4837,6 +4837,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // link on w does not come with it: it is off t since its move (offSince), so it is never t's worker now (answerNeedsYou)
       // and its own stale resumes are refused (staleResume). Linking it to w after the move does not put it back on t.
       t.sessionIds = [...new Set([...t.sessionIds, ...w.sessionIds])];
+      // w8661: a rescue session on w stays one on t (t's own link wins: a worker t placed itself is never marked by the merge).
+      const marks = Object.entries(w.rescueSessions ?? {}).filter(([sid]) => !offT.has(sid) && !t.links?.[sid]);
+      if (marks.length) t.rescueSessions = { ...t.rescueSessions, ...Object.fromEntries(marks) };
       // When each was given it travels with it, so its newest worker stays the newest (latestWorker, w1696).
       if (w.links) t.links = { ...Object.fromEntries(Object.entries(w.links).filter(([sid]) => !offT.has(sid))), ...t.links };
       // w6271 (the w6269 review): workers merged onto a request handed back since their own links join t after that hand-back,
@@ -6616,6 +6619,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
+   * w8545, w8661: marks `sid` as `w`'s rescue session (isRescueSession: a session a message for a worker `w` was moved off
+   * put on it beside another worker), with a line in its log saying so: it never holds `w`, a report handing `w` on lets it
+   * go, and a turn that leaves nothing pending lets it go too (workerTurnEnded). Only a deliberate give-back clears it.
+   */
+  markRescue(w: WorkItem, sid: string, why: string): void {
+    w.rescueSessions = { ...w.rescueSessions, [sid]: this.now().toISOString() };
+    this.store.putWork(w);
+    this.noteMove(w.id, `worker ${sid} is marked as ${w.id}'s rescue session (w8545): ${why}. It never holds ${w.id}; a report handing ${w.id} on, or a turn that leaves nothing pending, takes it off; decide_work link gives ${w.id} back to it`);
+  }
+
+  /**
    * A started timed leg moves to an idle small computer (w2168, Agents.relocateTimedLeg): taken off its old worker and Queued
    * for `to`, where FF Factory starts it next; the request it serves is told in its log.
    */
@@ -7734,13 +7748,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // After the release above: a gate the worker taken off set is no longer another worker's to keep.
     const others = !opts.moved && !w.pair && opts.overrideGate?.trim() ? othersGates(w, s.id) : exempt;
     // w3615: a new worker started on it settles the question it waited on (a message to one already on it does not).
-    const settled = !onRequest(w, s.id) ? this.settleQuestion(w, 'the dispatcher') : undefined;
+    const wasOn = onRequest(w, s.id);
+    const settled = !wasOn ? this.settleQuestion(w, 'the dispatcher') : undefined;
     if (settled) what += `; ${settled.line}`;
     w.sessionIds = [...new Set([...w.sessionIds, s.id])];
     w.links = { ...w.links, [s.id]: { at: this.now().toISOString(), how: 'sent' } };
-    // w8545: started or sent to on purpose, so it holds the request as any worker does (Agents.startFreshSession marks a
-    // rescue session after this link).
-    unmarkRescue(w, [s.id]);
+    // w8545: started or placed on it on purpose, so it holds the request as any worker does (Agents marks a rescue session
+    // after this link). w8661: a message with work_id to a marked session already on it (a second "Stand down") is no
+    // give-back and keeps the mark; decide_work link is one and clears it.
+    if (!wasOn) unmarkRescue(w, [s.id]);
     // Started or sent to a worker: whatever held it is over (stamp drops a blocker or a capacity note).
     const was = w.blocked ? ` (it was blocked on ${gatesName(gatesOf(w))})` : '';
     // w1863: a worker on a computer a leg names is that leg starting; one anywhere else (its own worker, messaged) leaves it.
@@ -7868,10 +7884,23 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const to = plainHandOverTo(text, w.id);
       // X must be on the request or one it was moved off (w8545 review 7): "passed to worker X to run the Mac build" for a
       // worker of another request is delegation, not a hand-over.
-      if (!to || to === s.id || this.store.sessions.get(to)?.kind !== 'worker' || !(onRequest(w, to) || w.movedOff?.[to])) continue;
-      this.moveOff(w, s.id, `its report handed it to worker ${to} (w8545)`);
+      if (to && to !== s.id && this.store.sessions.get(to)?.kind === 'worker' && (onRequest(w, to) || w.movedOff?.[to])) {
+        this.moveOff(w, s.id, `its report handed it to worker ${to} (w8545)`);
+        this.store.putWork(w);
+        this.recheckDone(w.id, `its rescue session ${s.id} handed it to worker ${to} (w8545)`);
+        continue;
+      }
+      // w8661: a rescue session that ends its turn with nothing of its own pending (no check-in, no wait it set such as CI on
+      // a pull request it pushed, no question to a person) and no DONE lets the request go too, while another worker that is
+      // no rescue session is on it, whatever its still-open line says ("w8500: still open: standing down"). Work it pushed
+      // waits on CI with blocked_on, which is a wait it set, so it keeps the request then.
+      if (!onRequest(w, s.id) || doneIdsIn(text).includes(w.id.toLowerCase())) continue;
+      const pending = !!this.d.pendingWake?.(s.id) || gatesOf(w).some((g) => gateSetter(g) === s.id) || w.needsYou?.worker === s.id;
+      const holder = w.sessionIds.find((id) => id !== s.id && onRequest(w, id) && !isRescueSession(w, id) && this.store.sessions.get(id)?.kind === 'worker');
+      if (pending || !holder) continue;
+      this.moveOff(w, s.id, `its rescue session ended its turn with nothing pending beside worker ${holder} (w8661)`);
       this.store.putWork(w);
-      this.recheckDone(w.id, `its rescue session ${s.id} handed it to worker ${to} (w8545)`);
+      this.recheckDone(w.id, `its rescue session ${s.id} ended its turn with nothing pending (w8661)`);
     }
     // w3281: a request it is resumed on is not also asked how it stands.
     const resumed = this.resumeNotStarted(s, text, before, named);
