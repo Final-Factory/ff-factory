@@ -14,16 +14,35 @@ import { WORK_OPEN, type WorkFinding, type WorkItem } from '../shared/types.ts';
  * both in full.
  */
 
-/** One worker report as kept: its head, which carries the TL;DR the worker prompt asks for. */
-export const FINDING_CHARS = 3_000;
+/**
+ * One worker report as kept: its head, which carries the TL;DR the worker prompt asks for, and its tail (FINDING_TAIL).
+ * w8662 (lothsahn: "it cuts reviewers' lists"): 3,000 cut a reviewer's numbered findings and a long DONE report in the
+ * middle; 6,000 keeps them whole.
+ */
+export const FINDING_CHARS = 6_000;
+/**
+ * The tail a report longer than FINDING_CHARS keeps beside its head (w8662): its DONE, still-open and Learned lines come
+ * last, and the hand-over flag (handedAway) reads the request's still-open line there. Cut at 3,000 from the head, a long
+ * report lost exactly that line: its rescue session let the request go (the release reads the whole report) and nothing
+ * was flagged (w8545 review 7).
+ */
+export const FINDING_TAIL = 800;
 /** The whole record's worker reports (a few KB a request; work.json keeps up to 2000 closed ones). */
-export const FINDINGS_CHARS = 9_000;
+export const FINDINGS_CHARS = 15_000;
 /** An older report shrinks to this much of its head before any report is dropped. */
 export const FINDING_HEAD = 600;
 /** The last worker report the outcome quotes when the close note does not hold it. */
 const OUTCOME_REPORT_CHARS = 2_500;
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
+/** A report cut to FINDING_CHARS: its head, a marker, and its last lines (FINDING_TAIL, from a line start). */
+const clipReport = (s: string) => {
+  if (s.length <= FINDING_CHARS) return s;
+  const end = s.slice(-FINDING_TAIL);
+  const tail = end.includes('\n') ? end.slice(end.indexOf('\n') + 1) : end;
+  const mark = '\n…\n';
+  return `${s.slice(0, FINDING_CHARS - tail.length - mark.length)}${mark}${tail}`;
+};
 const size = (fs: readonly WorkFinding[]) => fs.reduce((n, f) => n + f.text.length, 0);
 const isClosed = (w: WorkItem) => !!w.status && !WORK_OPEN.includes(w.status) && w.status !== 'stalled';
 
@@ -41,7 +60,7 @@ export function findingTargets<T extends Pick<WorkItem, 'id'>>(items: readonly T
 export function recordFinding(w: WorkItem, by: string, text: string, now = new Date()): boolean {
   const body = text.trim();
   if (!body) return false;
-  const kept = clip(body, FINDING_CHARS);
+  const kept = clipReport(body);
   const list = (w.findings ??= []);
   const last = list.at(-1);
   if (last && last.by === by && last.text === kept) return false;

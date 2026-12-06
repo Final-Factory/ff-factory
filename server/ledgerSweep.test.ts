@@ -16,6 +16,7 @@ import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { workLiveAll } from '../shared/workState.ts';
 import { doneOf } from './work.ts';
+import { FINDING_CHARS, recordFinding } from './findings.ts';
 import { useFakeVault } from './testVault.ts';
 import { W1829_AT, W1829_MERGES, W1829_PORTAL, W1829_PRS, W1829_REQUEST, W1829_WORKER } from './ledgerSweep.fixtures.ts';
 
@@ -2293,4 +2294,18 @@ test('w8662 (b, review 7 M21): a worker moved off and later linked back is on th
   assert.equal(handedAway({ ...base, sessionIds: ['454c2019', '1d9bd364'], links: { '454c2019': { at: at(1), how: 'sent' as const }, '1d9bd364': { at: at(2.5), how: 'linked' as const } } }), undefined);
   // Listed again by a merge but its link older than its move: still off it (offSince), so flagged.
   assert.equal(handedAway({ ...base, sessionIds: ['454c2019', '1d9bd364'], links: { '454c2019': { at: at(1), how: 'sent' as const }, '1d9bd364': { at: at(0), how: 'linked' as const } } })?.to, '1d9bd364');
+});
+
+test('w8662: a long report keeps its tail, so the still-open line a hand-over is read from survives the cut (FINDING_TAIL)', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const w = { id: 'w8487', title: 't', brief: 'b', sessionIds: ['454c2019'], links: { '454c2019': { at, how: 'sent' as const } }, movedOff: { '1d9bd364': at } as Record<string, string>, rescueSessions: { '454c2019': at } } as unknown as WorkItem;
+  const findings = Array.from({ length: 80 }, (_, i) => `${i + 1}. A finding of a long review, with its file and line and what it means for the change under review.`).join('\n');
+  const report = `TL;DR: stood down.\n\n${findings}\n\nw8487: still open: handed to worker 1d9bd364 on m3`;
+  assert.ok(report.length > FINDING_CHARS, `long enough to be cut: ${report.length}`);
+  recordFinding(w, '454c2019', report);
+  const kept = w.findings!.at(-1)!;
+  assert.ok(kept.text.length <= FINDING_CHARS);
+  assert.ok(kept.text.startsWith('TL;DR: stood down.'), 'the head stays');
+  assert.equal(kept.chars, report.length);
+  assert.equal(handedAway(w)?.to, '1d9bd364', kept.text.slice(-200));
 });
