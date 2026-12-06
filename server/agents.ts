@@ -7246,9 +7246,9 @@ A report is for a person who asked for one, and people want very few. File one w
 
   /** w8518: machines with a firewall_remove_gone a worker started still running (one at a time per machine). */
   private readonly workerRemoveGones = new Set<string>();
-  /** w8518 review: when a machine's last firewall_remove_gone failed (a declined UAC prompt is one): no new prompt for a while. */
-  private readonly removeGoneFailedAt = new Map<string, number>();
-  /** w8518 review: how long after a failed run (a declined or unanswered prompt) the tool refuses on that machine (w6906). */
+  /** w8518 review: when a machine's last firewall_remove_gone ended, finished or failed: no new prompt for a while. */
+  private readonly removeGoneLastAt = new Map<string, number>();
+  /** w8518 review: how long after a run (it may have raised a prompt) the tool refuses on that machine (w6906). */
   static readonly REMOVE_GONE_COOLDOWN_MS = 15 * 60_000;
 
   /**
@@ -7256,19 +7256,20 @@ A report is for a person who asked for one, and people want very few. File one w
    * `worker.ts prompt-rules --remove-gone` (MachineManager.removeGoneNow), since the daemon reads root.json and BEAST's agent
    * account cannot. Its whole output comes back as a message: the run waits up to 20 minutes for the UAC click. It raises a
    * UAC prompt on a person's desktop, so only a worker on a request that asks for it may (as machine_cleanup's diskCleanupOf),
-   * and not again for REMOVE_GONE_COOLDOWN_MS after a failed run (w6906: no prompt after prompt).
+   * and not again for REMOVE_GONE_COOLDOWN_MS after a run (w6906: no prompt after prompt).
    */
   async workerRemoveGone(info: SessionInfo, m: Machine, now = Date.now()): Promise<string> {
     if (m.platform !== 'win32') throw new Error(`firewall_remove_gone is for Windows worker installs; ${m.id} is not one`);
     if (m.local) throw new Error(`${m.id} is the portal's own host, not a worker install`);
-    if (!this.removeGoneRequestsOf(info).length) {
-      throw new Error(`firewall_remove_gone raises a UAC prompt on the PC's desktop, so it is only for a request that asks for it (its title, brief or constraints name remove-gone or firewall_remove_gone), and none you are on does. Say in your report that it is needed and why.`);
+    if (!this.removeGoneRequestsOf(info, m.id).length) {
+      throw new Error(`firewall_remove_gone raises a UAC prompt on the PC's desktop, so it is only for a request that asks for it (its title, brief or constraints name remove-gone or firewall_remove_gone, and this machine), and none you are on does. Say in your report that it is needed and why.`);
     }
     if (this.workerRemoveGones.has(m.id)) return `A firewall_remove_gone a worker started on ${m.id} is still running; its output comes to that worker as a [remove-gone] message.`;
-    const failed = this.removeGoneFailedAt.get(m.id);
-    if (failed !== undefined && now - failed < Agents.REMOVE_GONE_COOLDOWN_MS) {
-      const min = Math.ceil((Agents.REMOVE_GONE_COOLDOWN_MS - (now - failed)) / 60_000);
-      throw new Error(`The last firewall_remove_gone on ${m.id} failed (a declined or unanswered UAC prompt ends it so), so no new prompt for ${min} more min (w6906). Ask the person at ${m.id} with waiting_on_person first, then try again once they are ready.`);
+    if (!this.machines.isOnline(m.id)) throw new Error(`${m.id}'s daemon is offline, so it cannot run firewall_remove_gone now`);
+    const last = this.removeGoneLastAt.get(m.id);
+    if (last !== undefined && now - last < Agents.REMOVE_GONE_COOLDOWN_MS) {
+      const min = Math.ceil((Agents.REMOVE_GONE_COOLDOWN_MS - (now - last)) / 60_000);
+      throw new Error(`A firewall_remove_gone on ${m.id} ended less than ${Agents.REMOVE_GONE_COOLDOWN_MS / 60_000} min ago (its output went to the worker that started it), so no new UAC prompt for ${min} more min (w6906). If it was declined or unanswered, ask the person at ${m.id} with waiting_on_person first.`);
     }
     this.workerRemoveGones.add(m.id);
     const tell = (text: string) => {
@@ -7281,28 +7282,30 @@ A report is for a person who asked for one, and people want very few. File one w
     this.machines
       .removeGoneNow(m.id)
       .then(
-        (r) => {
-          if (r.ok) this.removeGoneFailedAt.delete(m.id);
-          else this.removeGoneFailedAt.set(m.id, Date.now());
-          tell(`${r.ok ? 'finished' : `failed: ${r.error ?? 'no reason given'}`}. Its output:
-${r.output || '(none)'}`);
-        },
-        (e) => {
-          this.removeGoneFailedAt.set(m.id, Date.now());
-          tell(`failed: ${(e as Error)?.message ?? String(e)}`);
-        },
+        (r) => tell(`${r.ok ? 'finished' : `failed: ${r.error ?? 'no reason given'}`}. Its output:\n${r.output || '(none)'}`),
+        (e) => tell(`failed: ${(e as Error)?.message ?? String(e)}`),
       )
-      .finally(() => this.workerRemoveGones.delete(m.id));
+      .finally(() => {
+        // w8518 review: every run that was asked of the daemon may have raised a prompt: no new one for a while, finished or not.
+        this.removeGoneLastAt.set(m.id, Date.now());
+        this.workerRemoveGones.delete(m.id);
+      });
     return `The daemon on ${m.id} is running prompt-rules --remove-gone: the Before list, then one UAC prompt on its desktop (the person at it clicks; ask them with waiting_on_person if nobody has been asked), then the After list. Its whole output comes to you as a [remove-gone] message (up to 20 minutes); end your turn meanwhile with a wake_me of 25 minutes as a fallback (a portal restart loses the message; the daemon keeps the output in its logs folder, remove-gone-*.log).`;
   }
 
-  /** w8518 review: the open requests this worker serves that ask for firewall_remove_gone (title, brief or constraints). */
-  private removeGoneRequestsOf(info: SessionInfo): string[] {
+  /**
+   * w8518 review: the open requests this worker serves that ask for firewall_remove_gone on this machine: their title, brief or
+   * constraints name remove-gone (or the tool) and the machine's id, so a request that only talks about the tool elsewhere is no go.
+   */
+  private removeGoneRequestsOf(info: SessionInfo, machineId: string): string[] {
+    const onMachine = new RegExp(`\\b${machineId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
     return this.workIdsOf(info)
       .map((id) => this.store.work.get(id))
-      .filter((w): w is WorkItem => !!w && (isOpen(w) || w.status === 'stalled') && /remove-gone|firewall_remove_gone|RemoveGone/i.test(`${w.title}
-${w.brief}
-${w.constraints ?? ''}`))
+      .filter((w): w is WorkItem => {
+        if (!w || !(isOpen(w) || w.status === 'stalled')) return false;
+        const text = `${w.title}\n${w.brief}\n${w.constraints ?? ''}`;
+        return /remove-gone|firewall_remove_gone|RemoveGone/i.test(text) && onMachine.test(text);
+      })
       .map((w) => w.id);
   }
 

@@ -9,7 +9,7 @@ import path from 'node:path';
 /** The answer the daemon sends back (remove_gone_result). */
 export interface RemoveGoneAnswer {
   ok: boolean;
-  /** stdout and stderr in the order they came, capped at OUTPUT_CAP characters (the head is kept: the Before list first). */
+  /** stdout and stderr as they came (no order between the two pipes), capped at OUTPUT_CAP characters (the head is kept: the Before list first). */
   output: string;
   error?: string;
 }
@@ -30,6 +30,8 @@ export interface RemoveGoneDeps {
   cwd: string;
   timeoutMs?: number;
   spawnImpl?: typeof spawn;
+  /** Each piece of output as it comes (the daemon writes it to its log file as the run goes). */
+  onOutput?: (text: string) => void;
 }
 
 /** Runs the command once and answers its output; never throws. */
@@ -38,8 +40,14 @@ export function runRemoveGone(d: RemoveGoneDeps): Promise<RemoveGoneAnswer> {
     let out = '';
     let cut = false;
     const add = (b: Buffer | string) => {
+      const piece = b.toString();
+      try {
+        d.onOutput?.(piece);
+      } catch {
+        /* a log write that failed does not end the run */
+      }
       if (out.length >= OUTPUT_CAP) return void (cut = true);
-      out += b.toString();
+      out += piece;
       if (out.length > OUTPUT_CAP) (out = out.slice(0, OUTPUT_CAP)), (cut = true);
     };
     const text = () => (cut ? `${out}\n[output cut at ${OUTPUT_CAP} characters]` : out).trim();
@@ -59,15 +67,20 @@ export function runRemoveGone(d: RemoveGoneDeps): Promise<RemoveGoneAnswer> {
     }
     const ms = d.timeoutMs ?? REMOVE_GONE_TIMEOUT_MS;
     const timer = setTimeout(() => {
-      // w8518 review: end the whole tree (worker.ts's PowerShell and its elevated child), not node alone.
+      // w8518 review: end the unelevated tree (node and its PowerShell), not node alone. An elevated child, or a UAC prompt
+      // still showing, is out of an unelevated daemon's reach: a late "Yes" may still run the removal unread (the After list
+      // of a later run shows it).
       try {
-        if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
+        const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+        if (process.platform === 'win32' && child.pid) spawn(taskkill, ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
         else child.kill();
       } catch {
         /* gone already */
       }
       done({ ok: false, output: text(), error: `prompt-rules --remove-gone did not end within ${ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`} (a UAC prompt nobody answered?); it was ended` });
     }, ms);
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
     child.stdout?.on('data', add);
     child.stderr?.on('data', add);
     child.on('error', (e) => done({ ok: false, output: text(), error: `worker.ts: ${e.message}` }));

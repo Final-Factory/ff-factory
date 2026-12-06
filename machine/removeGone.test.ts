@@ -13,12 +13,14 @@ test('w8518: the daemon runs worker.ts in its install checkout on its own root, 
   assert.deepEqual(args, ['--experimental-strip-types', path.join('F:\\ffw\\daemon', 'src', 'scripts', 'worker', 'worker.ts'), 'prompt-rules', '--root', 'F:\\ffw', '--remove-gone']);
 });
 
-test('w8518: the run answers its whole output in order, ok on exit 0, the exit code otherwise, and ends a run past its limit', async () => {
+test('w8518: the run answers its whole output, ok on exit 0, the exit code otherwise, and ends a run past its limit', async () => {
   const node = process.execPath;
   const ok = await runRemoveGone({ node, args: ['-e', "console.log('Before:'); console.error('removed: r1'); console.log('After:')"], cwd: os.tmpdir() });
   assert.equal(ok.ok, true, ok.error ?? '');
   assert.deepEqual(ok.output.split(/\r?\n/).sort(), ['After:', 'Before:', 'removed: r1']);
-  assert.match(ok.output, /^Before:/);
+  let streamed = '';
+  await runRemoveGone({ node, args: ['-e', "console.log('Before:')"], cwd: os.tmpdir(), onOutput: (s) => (streamed += s) });
+  assert.match(streamed, /^Before:/, 'each piece goes to onOutput as it comes');
   const bad = await runRemoveGone({ node, args: ['-e', "console.log('Before:'); process.exit(3)"], cwd: os.tmpdir() });
   assert.equal(bad.ok, false);
   assert.equal(bad.error, 'prompt-rules --remove-gone exited 3');

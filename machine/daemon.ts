@@ -2920,16 +2920,20 @@ export class Daemon {
     this.removeGoneRunning = true;
     try {
       const appDir = appDirOfConfig(this.cfg);
-      log(`w8518: prompt-rules --remove-gone on ${this.cfg.root}, asked by a worker`);
-      const a = await runRemoveGone({ node: process.execPath, args: removeGoneCommand({ appDir, root: this.cfg.root, nodeArgs: hostNodeArgs() }), cwd: appDir });
-      // w8518 review: keep the whole output here too, so a lost answer (a link drop, a portal restart) loses nothing.
+      // w8518 review: the whole output also goes to a log file as it comes, so a lost answer (a link drop, a portal or
+      // daemon restart) loses nothing.
       const file = path.join(appDir, 'logs', `remove-gone-${new Date().toISOString().replace(/[:.]/g, '-')}.log`);
-      try {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, `${a.ok ? 'OK' : `FAILED: ${a.error}`}\n${a.output}\n`);
-      } catch (e) {
-        log(`w8518: could not write ${file}: ${(e as Error).message}`);
-      }
+      const write = (text: string) => {
+        try {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.appendFileSync(file, text);
+        } catch (e) {
+          log(`w8518: could not write ${file}: ${(e as Error).message}`);
+        }
+      };
+      log(`w8518: prompt-rules --remove-gone on ${this.cfg.root}, asked by a worker; output in ${file}`);
+      const a = await runRemoveGone({ node: process.execPath, args: removeGoneCommand({ appDir, root: this.cfg.root, nodeArgs: hostNodeArgs() }), cwd: appDir, onOutput: write });
+      write(`\n${a.ok ? 'OK' : `FAILED: ${a.error}`}\n`);
       log(`w8518: prompt-rules --remove-gone ${a.ok ? 'finished' : `failed: ${a.error}`}; output in ${file}`);
       return a;
     } finally {

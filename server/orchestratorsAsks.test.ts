@@ -645,9 +645,10 @@ test('w3328: disk_cleanup marks a request a disk clean-up of a machine, from req
 });
 
 test("w8518: firewall_remove_gone has the worker's own Windows machine's daemon run prompt-rules --remove-gone in the background, one at a time, and the whole output comes as a message", async (t) => {
-  const { store, machines, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const { store, agents, machines, dispatcher, chat, call, heard } = await setupOnMachine(t);
   const ben = chat(BEN);
   const m = store.machines.get('pc')!;
+  const coolDown = () => (agents as unknown as { removeGoneLastAt: Map<string, number> }).removeGoneLastAt.clear();
   await call(ben.info, 'request_work', { title: 'Remove gone firewall rules on pc', brief: 'Run prompt-rules --remove-gone on pc.', needs: 'agent' });
   const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'go', title: 'w1: job', work_id: 'w1', override_duplicate: 'separate test request', extra_agent: true });
   assert.equal(r.isError, false, r.text);
@@ -656,6 +657,8 @@ test("w8518: firewall_remove_gone has the worker's own Windows machine's daemon 
   const tool = () => machines.hooks!.handlersFor(info, m)!.firewall_remove_gone!({});
   const asked: string[] = [];
   let finish!: (a: { ok: boolean; output: string; error?: string }) => void;
+  let online = true;
+  t.mock.method(machines, 'isOnline', () => online);
   t.mock.method(machines, 'removeGoneNow', (id: string) => {
     asked.push(id);
     return new Promise((resolve) => (finish = resolve));
@@ -676,21 +679,34 @@ test("w8518: firewall_remove_gone has the worker's own Windows machine's daemon 
   const said = heard(info.id, '[remove-gone]')[0]!.text;
   assert.match(said, /The firewall_remove_gone you started on pc finished\. Its output:\nBefore:\nremoved: r1 .*\nOK: removed 1\nAfter:/);
 
+  // Any run may have raised a prompt: no new one for a while (w6906), finished or failed.
+  await assert.rejects(tool(), /ended less than 15 min ago .* no new UAC prompt for 15 more min/);
+  assert.equal(asked.length, 1);
+  coolDown();
+
+  // An offline daemon: refused at once, not a run that fails later.
+  online = false;
+  await assert.rejects(tool(), /pc's daemon is offline/);
+  online = true;
+
   // A failed run says why, with what it printed.
-  assert.match(String(await tool()), /is running/, 'free again once it finished');
+  assert.match(String(await tool()), /is running/, 'free again once the cool-down passed');
   finish({ ok: false, output: 'Before:\nAfter:', error: 'prompt-rules --remove-gone exited 1' });
   await until('the worker hears the failure', () => heard(info.id, '[remove-gone]').length === 2);
   assert.match(heard(info.id, '[remove-gone]')[1]!.text, /failed: prompt-rules --remove-gone exited 1\. Its output:\nBefore:\nAfter:/);
 
-  // After a failed run (a declined UAC prompt is one), no new prompt for a while (w6906).
-  await assert.rejects(tool(), /The last firewall_remove_gone on pc failed .* no new prompt for 15 more min/);
+  await assert.rejects(tool(), /no new UAC prompt/, 'a failed run (a declined prompt is one) cools down too');
   assert.equal(asked.length, 2);
+  coolDown();
 
-  // A request that does not ask for it: refused before anything is asked of the daemon.
+  // A request that does not ask for it on this machine: refused before anything is asked of the daemon.
   const w = store.work.get('w1')!;
+  w.title = 'Remove gone firewall rules on beast';
+  w.brief = 'Run prompt-rules --remove-gone on beast.';
+  await assert.rejects(tool(), /only for a request that asks for it/, 'one that names another machine');
   w.title = 'Fix a typo';
-  w.brief = 'Fix the typo on the dashboard.';
-  await assert.rejects(tool(), /only for a request that asks for it/);
+  w.brief = 'Fix the typo on the pc dashboard.';
+  await assert.rejects(tool(), /only for a request that asks for it/, 'one that does not name remove-gone');
   assert.equal(asked.length, 2);
 });
 
