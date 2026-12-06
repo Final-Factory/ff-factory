@@ -308,3 +308,44 @@ test('cleanupPass removes the released ffu targets first, before the regular ste
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// w8522: the first step's second part (the ffu slots' stale units by ffuFirstSweepMode) is planned only after the first part's
+// removal, so its slower planning never delays the released targets, and it is removed before the regular step too.
+test('cleanupPass plans firstSweep after the first removal and removes it before the regular step (w8522)', async () => {
+  const { cleanupPass } = await import('./staleOutput.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-ffusweep-'));
+  try {
+    const mk = (slot: string, f: string) => {
+      const t = path.join(root, 'ffu-sandboxes', slot, 'target', 'debug', 'deps');
+      fs.mkdirSync(t, { recursive: true });
+      fs.writeFileSync(path.join(t, f), Buffer.alloc(100));
+      return path.join(t, f);
+    };
+    const released = path.dirname(path.dirname(path.dirname(mk('slot1', 'x.rlib'))));
+    const stale = mk('slot2', 'old-4444444444444444.rlib');
+    const steps: string[] = [];
+    let sweepSawReleased: boolean | undefined;
+    let regularSawStale: boolean | undefined;
+    const said: number[] = [];
+    const r = await cleanupPass({
+      opts: { stale: false, dryRun: false, step: (n: string) => void steps.push(n) },
+      guard: { keep: [], inUse: [], home: path.join(root, 'nobody') },
+      mode: 'on',
+      regular: async () => ((regularSawStale = fs.existsSync(stale)), []),
+      stale: async () => ({ items: [], listed: [] }),
+      first: { plan: async () => ({ items: [{ path: released, rule: 'ffu-slot-target', why: 'test' }], listed: [] }) },
+      firstSweep: {
+        plan: async () => ((sweepSawReleased = fs.existsSync(released)), { items: [{ path: stale, rule: 'ffu-slot-target', why: 'test' }], listed: [] }),
+        report: (items) => void said.push(items.length),
+      },
+      root,
+    });
+    assert.deepEqual(steps.slice(0, 5), ['ffu first', 'ffu firstRemove', 'ffu firstSweep', 'ffu firstSweepRemove', 'regular']);
+    assert.equal(sweepSawReleased, false, 'planned after the released target went');
+    assert.equal(regularSawStale, false);
+    assert.deepEqual(said, [1]);
+    assert.deepEqual(r.removed.map((x) => x.path).sort(), [released, stale].sort());
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

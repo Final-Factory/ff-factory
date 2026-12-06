@@ -454,14 +454,30 @@ any sweep. Setting `ffuBusyRetry` to `off` (portal config `cleanup.staleOutput`)
 **Released targets first (w6044).** A pass plans and removes the released slots' targets before every slower step (the
 `ffu-slots` scope, `cleanupPass`'s `first` step in `server/staleOutput.ts`): a slot no running or resumable worker holds and
 nothing runs from, taken whole only. On a low pass a settled one goes, with no sweep or size walk; on any other pass one idle
-`ffuSlotIdleDays`. Sweeps, trims and over-cap verdicts stay with the later `cap` or `stale` step, and a held slot is never
-touched in the first step. Right before each rename `ffuSlotBusyNow` (`server/installLeftovers.ts`) reads `slots.json` and
+`ffuSlotIdleDays`. Sweeps, trims and over-cap verdicts stay with the later `cap` or `stale` step (and the first step's second
+part below, w8522), and a held slot is never touched in this part. Right before each rename `ffuSlotBusyNow` (`server/installLeftovers.ts`) reads `slots.json` and
 the process list again: a slot taken since the plan (holder or take time moved), a cargo build or a program in it, or an
 unreadable state keeps the target. With the stale-output mode `dry-run` the step only says its plan; `off` skips it. The
 daemon logs `clean-up: ffu slots first (w6044): N item(s) planned in S s, M removed (G GB): ...`. Why: on BEAST,
 2026-11-26, three released targets held 190.6 GB (49.2, 57.7 and 83.6 GB) while no pass had finished since 2026-11-25
 04:09Z; the 09:10Z low pass was cut off 4 min into its `regular` step, before the ffu rule ran in its `stale` step. Stage 1
 (#1353) only said the plan; stage 2 removes it.
+
+**Slots' stale units in the first step (w8522).** With daemon.json `ffuFirstSweepMode` `on`, the first step gets a second
+part (`cleanupPass`'s `firstSweep`, scope `ffu-slots-sweep`), planned only after the first part's released targets are
+removed, so its slower planning never delays them. It gives every slot the first part did not take whole, held or released,
+the later step's verdicts: the stale-unit sweep (`server/cargoGraphSweep.ts`, units no live fingerprint names), the
+incremental trim and the narrowed windows over `ffuSlotTargetCapGB`. On a low pass it is the low stale step's rule: every
+slot it looks at, held ones included and whatever their size, keeps only the units a workspace build used in the last
+15 minutes. A slot a cargo build or a program runs in is kept and noted for the busy re-check (`ffuBusyRetry`). Its items
+get the same re-check right before the rename as the cap step's (a program running from the slot, or on macOS and Linux a
+process whose working folder is in it); on Windows, which reports no working folder, a build that starts after the plan
+and whose command line names neither the checkout nor the target is not seen again, as in the cap step today. `warn` (the default) plans the same
+and only logs it: `clean-up: ffu slots first, sweep (w8522): N slot item(s) listed, none removed: ...`. `off` skips the part.
+The daemon says the mode in its start line. Why: on m3, 2026-12-05 22:36Z to 2026-12-06 00:42Z, three passes in a row were
+cut off by daemon updates in their `regular` or `own` step (29, 36 and 59 min in) while all three slots were held, so the cap
+step never ran; the targets grew to 10, 25 and 15 GB and the disk fell from 30 to 10 GB free in about an hour (w8520).
+Recovery: set it to `off` and restart the daemon; a unit swept by mistake is rebuilt by the next build in that slot.
 
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,

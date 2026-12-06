@@ -145,6 +145,18 @@ export interface InstallLeftoverSettings {
    */
   runnerFirstMode: 'off' | 'warn' | 'on';
   /**
+   * w8522: the ffu slots' stale-unit sweep and over-cap trims of a HELD slot in the first step of every pass (scope 'ffu-slots'),
+   * by the same verdicts the later cap or stale step gives (no slot is taken whole for being held, nothing is swept while a
+   * cargo process builds in it or a program runs from it). Until now the first step took only released slots' targets whole,
+   * and the sweep of a held slot waited for the cap step, which runs after the regular step. On m3, 2026-12-05 22:36Z to
+   * 2026-12-06 00:42Z, three passes in a row were cut off in their regular or own step by daemon updates (29, 36 and 59 min in)
+   * having removed nothing, while all three slots were held: their targets grew to 10, 25 and 15 GB, and the disk fell from 30
+   * to 10 GB free in about an hour (w8520). 'on' takes what the sweep plans, 'warn' (the default) lists it in the log
+   * ("warn-only (ffuFirstSweepMode warn, w8522)"), 'off' leaves the step as it was; a value that is not one of the three falls
+   * back to the default. daemon.json `ffuFirstSweepMode` switches it at the next daemon start (runnerFirstSettings).
+   */
+  ffuFirstSweepMode: 'off' | 'warn' | 'on';
+  /**
    * An idle FFU runner's cargo target keeps what its workspace built within this many hours of its newest build, and everything
    * that build used (server/cargoGraphSweep.ts, w6291); the window narrows to 24, 6, 1 h and 15 min only while the target is over
    * runnerTargetCapGB. Measured on ffu-lothdesktop-1 (2026-11-27, 2049 units): a 48 h window kept all of them (frees 0), 24 h freed
@@ -185,6 +197,7 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   ffuSlotReleasedKeepHours: 1,
   runnerTargetMode: 'off',
   runnerFirstMode: 'on',
+  ffuFirstSweepMode: 'warn',
   runnerTargetKeepHours: 48,
   runnerTargetCapGB: 24,
 };
@@ -193,8 +206,19 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown }): InstallLeftoverSettings {
-  return installLeftoverSettings(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode });
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown }): InstallLeftoverSettings {
+  return installLeftoverSettings({
+    ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
+    ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
+  });
+}
+
+/** The daemon's start line for ffuFirstSweepMode (w8522), so a person sees a daemon.json switch took. */
+export function ffuFirstSweepModeLine(cfg: { ffuFirstSweepMode?: unknown }): string {
+  const v = cfg.ffuFirstSweepMode;
+  const mode = runnerFirstSettings(cfg).ffuFirstSweepMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuFirstSweepMode)' : ` (daemon.json ffuFirstSweepMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `ffu slots' stale units and over-cap trims in the first step's second part: ${mode}${said} (w8522)`;
 }
 
 /** The daemon's start line for runnerFirstMode (w6547), so a person sees a daemon.json switch took. */
@@ -209,7 +233,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -233,6 +257,7 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     ffuSlotReleasedKeepHours: n('ffuSlotReleasedKeepHours', 0, 24 * 365),
     runnerTargetMode: r.runnerTargetMode === 'off' || r.runnerTargetMode === 'warn' || r.runnerTargetMode === 'on' ? r.runnerTargetMode : d.runnerTargetMode,
     runnerFirstMode: r.runnerFirstMode === 'off' || r.runnerFirstMode === 'warn' || r.runnerFirstMode === 'on' ? r.runnerFirstMode : d.runnerFirstMode,
+    ffuFirstSweepMode: r.ffuFirstSweepMode === 'off' || r.ffuFirstSweepMode === 'warn' || r.ffuFirstSweepMode === 'on' ? r.ffuFirstSweepMode : d.ffuFirstSweepMode,
     runnerTargetKeepHours: n('runnerTargetKeepHours', 0, 24 * 365),
     runnerTargetCapGB: n('runnerTargetCapGB', 0, 10_000),
   };
@@ -1113,9 +1138,11 @@ export async function planInstallLeftovers(o: {
    * cargo-target-cap rule over the sessions' temp folders, for the passes the stale-output rules skip (w3471); since w3674 it
    * covers the Unity Library copy cap (library-copy-cap) too. 'ffu-slots': only the released ffu slots' cargo targets, the
    * first step of every pass (w6044: BEAST's released targets held 190.6 GB while every pass was cut off before the rule ran).
+   * 'ffu-slots-sweep' (w8522): right after it, the same slots' later-step verdicts (stale-unit sweeps, trims, whole over the
+   * cap) for every slot the first part did not take whole, by ffuFirstSweepMode; nothing with 'off', a list with 'warn'.
    * 'ffu-busy-retry': only the ffu slots in `slots`, with the same rule a pass runs on them (w6290: the re-check, minutes after a
    * pass, of a slot target that pass kept over ffuSlotTargetCapGB because a build or a test ran from it). */
-  scope?: 'all' | 'sandboxes' | 'cargo-cap' | 'ffu-slots' | 'ffu-busy-retry';
+  scope?: 'all' | 'sandboxes' | 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry';
   /** With scope 'ffu-busy-retry': the slots (slot1, slot2, ...) to judge; the rest are not read. */
   slots?: string[];
   /** Free space is below the soft threshold (or a person asked for a pass): stopped sessions' caches go after lowCacheSettleMinutes (w1813). */
@@ -1520,9 +1547,13 @@ export async function planInstallLeftovers(o: {
   // (25-35 GB each, 11-21 GB of it an idle incremental cache) because the rule ran only in the full plan.
   // w6044: the 'ffu-slots' scope, the first step of a pass, takes released slots' targets whole only (no running or resumable
   // holder, nothing running from the target): on a low pass once settled, without the cargo-graph sweep (up to five plans of
-  // the whole target) or a size walk that the whole removal made moot; on any other pass once idle ffuSlotIdleDays. Every
-  // sweep and trim, a held slot's included, stays with the later step.
-  const firstOnly = o.scope === 'ffu-slots';
+  // the whole target) or a size walk that the whole removal made moot; on any other pass once idle ffuSlotIdleDays. w8522: with
+  // ffuFirstSweepMode warn or on, every other slot then gets the later step's verdicts here too (the stale-unit sweep, the trims
+  // over the cap), so a restart that cuts the pass off in a slow step no longer leaves held slots growing; warn lists them.
+  const firstOnly = o.scope === 'ffu-slots' || o.scope === 'ffu-slots-sweep';
+  const firstSweep = o.scope === 'ffu-slots-sweep' && s.ffuFirstSweepMode !== 'off';
+  // w8522: what the first step planned past its released-whole verdicts, the part warn mode only lists.
+  const sweptFirst = new Set<string>();
   const ffuSlotTargets = async () => {
     // ---- ffu slots' cargo targets (w3764, machine/ffuSlots.ts): <install>/ffu-sandboxes/slot<N>/target, kept warm between
     // workers on purpose (a cold workspace test build costs minutes, a warm one seconds: docs/ffu-sandboxes.md). Only the target
@@ -1596,39 +1627,47 @@ export async function planInstallLeftovers(o: {
       const busy = await cargoTargetBusy(target, path.join(slot, 'ffu'), o.procs, Infinity, now, runners);
       const no = busy ?? neverDelete(target, o.guard);
       if (no) {
-        if (!firstOnly) await keptSlot(no);
+        if (!firstOnly || firstSweep) await keptSlot(no);
         continue;
       }
       // w6240: anything running from the slot keeps its whole target (no sweep, no trim): the test executables a run is about
       // to start are files no unit graph can see in use.
       const runs = runsFromDir(target, slot, o.procs, await places());
       if (runs) {
-        if (!firstOnly) await keptSlot(runs);
+        if (!firstOnly || firstSweep) await keptSlot(runs);
         continue;
       }
       const holder = ffuState.slots.find((x) => x.id === e.name)?.holder;
       const holding = holderUp(holder) ? `held by running or resumable worker ${holder}` : undefined;
       const running = runners.length ? `${runners.length === 1 ? 'a program runs' : `${runners.length} programs run`} from it (pid ${runners[0].pid}: ${runners[0].cmd.slice(0, 120)})` : undefined;
-      if (firstOnly && (holding || running)) continue;
+      if (firstOnly && !firstSweep && (holding || running)) continue;
       const newest = await newestTopWrite(target);
       const recent = newest > now - settleMs ? `written ${agoText(now - newest)} ago, within the settle time` : undefined;
       const kept = holding ?? running ?? recent;
       // w6044: the first step takes a released target whole only, on a low pass once settled, on any other pass once idle
       // ffuSlotIdleDays (the rule below's first verdict). Its sweeps and over-cap verdicts stay with the later cap or stale step,
       // which would plan them again in the same pass (review of #1353). The slot's mark rides the item for ffuSlotBusyNow.
+      // w8522: in the second part (scope 'ffu-slots-sweep', firstSweep), planned after the first part's removal, these whole
+      // verdicts are dropped (they are the first part's) and a slot not taken whole goes on to the sweep below; its items carry no mark (ffuSlotBusyNow
+      // refuses a marked item whose holder runs), only the re-check every ffu slot item gets (a program running from it).
       if (firstOnly) {
         const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) };
         const whose = holder ? `its holder ${holder} neither runs nor can resume` : 'no worker holds the slot';
-        if (kept) continue;
-        if (o.low) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is low, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
+        if (kept) {
+          if (!firstSweep) continue;
+        } else if (o.low) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is low, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
-        continue;
+        if (!firstSweep || items.has(target)) continue;
       }
       const bytes = await sizeOf(target);
       o.ffuSized?.(e.name, bytes);
       const incremental = path.join(target, 'debug', 'incremental');
       const inc = await sizeOf(incremental);
-      const whole = (why: string) => items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot });
+      // w8522: a whole target the first step plans carries the slot's mark, as its released-whole verdicts do (it is never held).
+      const whole = (why: string) => {
+        items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot, ...(firstOnly ? { ffuSlot: { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) } } : {}) });
+        if (firstOnly) sweptFirst.add(target);
+      };
       let trimmed = false;
       const trim = (why: string) => {
         if (inc <= 0 || trimmed) return;
@@ -1641,6 +1680,7 @@ export async function planInstallLeftovers(o: {
           sweep.members = [...sweep.members.filter((m) => !within(m, incremental)), incremental];
           sweep.why += `; and ${text}`;
         } else items.set(incremental, { path: incremental, rule: 'ffu-slot-target', why: text, base: slot });
+        if (firstOnly) sweptFirst.add(sweep?.members ? target : incremental);
       };
       const idleFor = now - newest;
       if (!kept && idleFor > s.ffuSlotIdleDays * DAY) {
@@ -1673,6 +1713,7 @@ export async function planInstallLeftovers(o: {
             base: slot,
             members: plan.paths,
           });
+          if (firstOnly) sweptFirst.add(target);
         }
       }
       const left = bytes - swept.bytes;
@@ -1737,6 +1778,26 @@ export async function planInstallLeftovers(o: {
     await ffuSlotTargets();
     dropNested(items);
     plan.items = [...items.values()];
+    if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
+    return plan;
+  }
+
+  // w8522: the second part of the first step, planned after the first part's removals: only what it plans past the released-whole
+  // verdicts (those are the first part's), taken with 'on', listed with 'warn'; and the slots a build kept, for the busy re-check.
+  if (o.scope === 'ffu-slots-sweep') {
+    if (!firstSweep) return plan;
+    await ffuSlotTargets();
+    dropNested(items);
+    for (const [p, it] of [...items]) {
+      if (sweptFirst.has(p)) {
+        if (s.ffuFirstSweepMode !== 'warn') continue;
+        listed.set(p, `warn-only (ffuFirstSweepMode warn, w8522): the first step would take ${it.why}`);
+      }
+      items.delete(p);
+    }
+    plan.items = [...items.values()];
+    const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
+    if (kept.length) plan.held = kept;
     if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
     return plan;
   }
