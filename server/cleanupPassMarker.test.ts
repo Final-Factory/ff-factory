@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CleanupRunner, passMarkerFile, describeCutOff, cutOffEntry, type CleanupRun } from './cleanup.ts';
+import { CleanupRunner, passMarkerFile, describeCutOff, cutOffEntry, biggestConsumers, type CleanupRun, type CleanupEnv } from './cleanup.ts';
 
 const GB = 1024 ** 3;
 
@@ -373,4 +373,60 @@ test('cutOffEntry: the step, how long, the steps done and what the pass removed 
   assert.equal(bare.freedBytes, 0);
   assert.equal('cutOffStep' in bare, false);
   assert.equal('phasesMs' in bare, false);
+});
+
+// w8623: m3's low pass of 2026-12-06 18:06Z stood 145 min "in its listed step" (the last step the marker knew) until a
+// restart: the runner's consumer scan after the pass had no deadline, and every pass after it answered "already running".
+test('runner: w8623: a consumer scan that never answers is named in the marker, dropped after its deadline, and the next pass runs', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-marker-'));
+  try {
+    let now = Date.parse('2026-12-06T18:06:00Z');
+    const marker = passMarkerFile(dir);
+    let duringConsumers: unknown;
+    let passes = 0;
+    const r = new CleanupRunner({
+      settings: () => ({ everyMinutes: 60, softFreeGB: 30 }),
+      diskPaths: () => ['/'],
+      statfs: async () => ({ free: 12 * GB, total: 460 * GB }),
+      pass: async () => (passes++, { removed: [], failed: [], bytes: 0 }),
+      stale: async () => [],
+      consumers: () => {
+        duringConsumers = marker.load();
+        return new Promise(() => undefined);
+      },
+      log: () => undefined,
+      done: () => undefined,
+      now: () => now,
+      marker,
+      afterPassMs: 40,
+    });
+    const s = await r.tick();
+    assert.equal((duringConsumers as { step?: string }).step, 'consumers');
+    assert.deepEqual(s?.cutShort, ['consumers']);
+    assert.deepEqual(s?.consumers, []);
+    assert.equal(marker.load(), undefined, 'the pass ended');
+    now += 16 * 60_000;
+    assert.ok(await r.tick(), 'the next low pass starts');
+    assert.equal(passes, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('biggestConsumers: w8623: a guarded media library is never opened, and an entry whose walk is late is left out', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-consumers-'));
+  try {
+    fs.mkdirSync(path.join(home, 'Music', 'Music'), { recursive: true });
+    fs.writeFileSync(path.join(home, 'Music', 'Music', 'library.db'), Buffer.alloc(4096));
+    fs.writeFileSync(path.join(home, 'Music', 'loose.bin'), Buffer.alloc(1000));
+    fs.mkdirSync(path.join(home, 'work'));
+    fs.writeFileSync(path.join(home, 'work', 'a.bin'), Buffer.alloc(3000));
+    const env = { platform: 'darwin', home, tmp: path.join(home, 'none-tmp') } as CleanupEnv;
+    const got = await biggestConsumers(env, [], { top: 50 });
+    const by = new Map(got.map((g) => [path.relative(home, g.path), g.bytes]));
+    assert.equal(by.get('work'), 3000);
+    assert.equal(by.get('Music'), 1000, 'Music without its guarded library');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

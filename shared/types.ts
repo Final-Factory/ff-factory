@@ -2285,6 +2285,8 @@ export interface CleanupSummary {
   freeReadAt?: string;
   /** The pass's interval in minutes, set when the pass ran longer than it (w6551). */
   overranMinutes?: number;
+  /** w8623: the after-pass measurements ("stale libraries", "consumers") that did not answer in time and were dropped. */
+  cutShort?: string[];
   /** w8603: a pass a daemon restart cut off (cutOffEntry): its step, how long it was in it, and the line that says so. */
   cutOff?: boolean;
   cutOffStep?: string;

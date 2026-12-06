@@ -11,7 +11,7 @@ import { LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
 import { renameAway } from './renameAway.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
-import { guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
+import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
 
 export { DEFAULT_CLEANUP, type CleanupPolicy } from './config.ts';
@@ -1285,10 +1285,16 @@ async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean>
 /**
  * The biggest folders and files where scratch collects (the home folder's and LocalAppData's children, the
  * temp folders, files at the drive roots such as a VHDX), for a notice that clean-up could not free enough.
- * Stops measuring after `budgetMs`; unmeasured entries are left out. With a Windows install folder (`root`), only its
+ * Stops measuring after `budgetMs`; unmeasured entries are left out. w8623: every read is bounded (homeWalk.ts): a root's
+ * entries by homeWalkEntries, each entry's size by boundedSizes (CONSUMER_SIZE_MS each, the budget in all), and the macOS
+ * privacy-guarded media libraries are never opened. On m3 on 2026-12-06 the low pass of 18:06Z stood 145 min after its
+ * last step, until a restart: this walk of ~ and ~/Library awaited each entry's unbounded sizeOf, and every later pass
+ * answered "already running". With a Windows install folder (`root`), only its
  * drive is measured: the install folder's children, the agents' temp and files at that drive's root, never C: or the home
  * folder on it (w1755, lothsahn, 2026-10-22: "You need to only look at v:.  Stop messing with my c:").
  */
+/** w8623: one entry's size walk in biggestConsumers has this long; past it the entry is left out. */
+export const CONSUMER_SIZE_MS = 30_000;
 export async function biggestConsumers(env: CleanupEnv, extra: string[] = [], opts: { top?: number; budgetMs?: number; root?: string } = {}): Promise<{ path: string; bytes: number }[]> {
   const deadline = Date.now() + (opts.budgetMs ?? 120_000);
   const j = (...a: string[]) => P(a[0]).join(...a);
@@ -1308,22 +1314,25 @@ export async function biggestConsumers(env: CleanupEnv, extra: string[] = [], op
       // unreadable root
     }
   }
-  for (const x of extra) out.push({ path: x, bytes: await sizeOf(x) });
+  const homes = [env.home];
+  const guarded = (d: string) => guardedMediaFolder(d, homes, env.platform);
+  const whole = new Set(extra);
+  const todo = extra.map((x) => ({ path: x, why: '' }));
   for (const r of [...new Set(roots)]) {
-    let names: string[] = [];
-    try {
-      names = await fs.promises.readdir(r);
-    } catch {
-      continue;
-    }
-    for (const n of names) {
-      if (Date.now() > deadline) break;
-      const p = path.join(r, n);
+    if (Date.now() > deadline) break;
+    for (const e of await homeWalkEntries(r, { roots: homes, platform: env.platform })) {
+      const p = path.join(r, e.name);
       // A root measured on its own is not counted again inside its parent.
-      if (seen.has(norm(p))) continue;
-      out.push({ path: p, bytes: await sizeOf(p, 500_000) });
+      if (seen.has(norm(p)) || guarded(p)) continue;
+      todo.push({ path: p, why: '' });
     }
   }
+  const sized = await boundedSizes(todo, (p, stop) => sizeOf(p, whole.has(p) ? undefined : 500_000, undefined, { skip: guarded, stop }), {
+    ms: CONSUMER_SIZE_MS,
+    stepMs: Math.max(1, deadline - Date.now()),
+    what: 'the biggest-consumers scan',
+  });
+  for (const x of sized) if (!x.why) out.push({ path: x.path, bytes: x.bytes });
   return out.sort((a, b) => b.bytes - a.bytes).slice(0, opts.top ?? 8);
 }
 
@@ -1520,6 +1529,8 @@ export function cleanupHoldFloorGB(diskWarnGB: number | undefined): number {
 
 /** A notice that clean-up cannot get above the soft threshold repeats at most this often while it stays so. */
 export const NOTICE_REPEAT_HOURS = 24;
+/** w8623: each measurement the runner makes after the pass (stale libraries, biggest consumers) has this long. */
+export const AFTER_PASS_MS = 5 * 60_000;
 
 export interface CleanupSettings {
   /** A pass this often (0: only when free space is low). */
@@ -1601,6 +1612,8 @@ export interface CleanupRunnerDeps {
   /** One pass: plan and remove (`low`: below the soft threshold); `opts.dryRun`: plan only. */
   pass(low: boolean, opts: PassOptions): Promise<CleanupRun>;
   consumers(): Promise<{ path: string; bytes: number }[]>;
+  /** For tests: AFTER_PASS_MS. */
+  afterPassMs?: number;
   /**
    * When the stale-output rules last had their turn, kept on disk (readStaleAt/writeStaleAt): a computer whose app or
    * daemon restarts more often than once a day still gets its daily turn. Absent: in memory only.
@@ -1845,7 +1858,22 @@ export class CleanupRunner {
         this.d.log({ ...summary, freeBeforeBytes: before, plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
         return summary;
       }
-      const stale = await this.d.stale?.().catch(() => []);
+      // w8623: what follows the pass only measures, and a pass is not over (nor the next one started) until it ends: each
+      // part is named in the marker and has AFTER_PASS_MS; one still out then is dropped (its late answer is not read).
+      const soFar = { removed: r.removed.length, bytes: r.bytes };
+      const after1 = async <T>(name: string, run: (() => Promise<T[]>) | undefined): Promise<T[] | undefined> => {
+        if (!run) return undefined;
+        step?.(name, r.phasesMs ?? {}, soFar);
+        const p = run();
+        let timer: NodeJS.Timeout | undefined;
+        const late = Symbol('late');
+        const got = await Promise.race([p.catch(() => [] as T[]), new Promise<typeof late>((res) => (timer = setTimeout(() => res(late), this.d.afterPassMs ?? AFTER_PASS_MS)))]);
+        clearTimeout(timer);
+        if (got !== late) return got;
+        (summary.cutShort ??= []).push(name);
+        return [];
+      };
+      const stale = await after1('stale libraries', this.d.stale && (() => this.d.stale!()));
       if (stale?.length) summary.staleLibraries = stale.sort((a, b) => b.days - a.days).slice(0, 10);
       let notice: string | undefined;
       // w6551: free space is read again when the pass ends, after the slow steps (stale scan, consumers), so a pass of
@@ -1860,7 +1888,7 @@ export class CleanupRunner {
       await reread();
       if (!summary.belowSoft) this.noticeAt = 0;
       else if (!this.noticeAt || this.now() - this.noticeAt > NOTICE_REPEAT_HOURS * 3_600_000) {
-        summary.consumers = await this.d.consumers().catch(() => []);
+        summary.consumers = await after1('consumers', () => this.d.consumers());
         await reread(); // the consumer scan can be slow too
         if (summary.belowSoft) {
           this.noticeAt = this.now();
