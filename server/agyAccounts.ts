@@ -307,7 +307,8 @@ export class AgyRunner {
         });
       };
       p.on("error", () => done(-1));
-      p.on("exit", (c) => done(c));
+      // "close", not "exit": on Linux "exit" can come before the pipes are drained, losing the output.
+      p.on("close", (c) => done(c));
     });
   }
 }
