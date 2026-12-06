@@ -2332,6 +2332,21 @@ stalled. Ben's requests are included. In this order, the first that fits applies
    its workers' last activity) is stalled with the reason: no worker ever started, its last worker's own status line
    ("its worker said: "w12: still open: the portal deploy"", w631), or its last worker ended and its report is not clear.
 
+**Handed to a worker that is not on it** (w8545, lothsahn, 2026-12-06). Every pass (the 5-minute one too), before the
+rules above, a request whose last worker report hands it to worker X (its own still-open line starts with the hand-over:
+"w8487: still open: handed to worker X", "still open: handed over to the new worker on m3 (X)"; `handedOnTo`: anything
+before "handed", such as "not", "should be" or "if it is", a question mark before X, or "me", "from" or "by" between
+them, is no hand-over; a reporter still on it counts only when it is the request's rescue session, `isRescueSession`, and not mid-turn; X a worker it
+was moved off, not a date or a commit) while X is not on it and no other worker with work left is, and the request not
+handed back to the queue, is flagged once
+per report (`LedgerSweep.handedAwayStep`, `handedAway`; `data/ledger.json` `handedNoted`): a `ledger cleanup: its last
+report (worker …) says it was handed to worker X, but X is not on it … (w8545)` line in its log, a note for its people,
+and a `[ledger cleanup]` notice for the dispatcher to place it again (start_agent with its work_id, or `decide_work` id,
+action link, session_ids [X] and a note, then message_agent X). The reporter itself was taken off it when its report was
+kept (machines.md, w8545), so it holds it no more either. w8487's stand-down session 454c2019 ended at
+00:02Z on 2026-12-06 with "still open: handed to worker 1d9bd364 on m3" after the w2079 move had taken w8487 off
+1d9bd364, and it sat Stalled for 3 h with nobody on it.
+
 **Never while blocked, waiting on a person, or just moved** (w2493, lothsahn, 2026-10-29: "the cleanup never closes a
 request that is blocked (on a time, another request, a machine or a person) ... including after the dispatcher moves it to
 another machine"). w2443 (pausing a machine stops its runs) and w2014 (read-chain pilot) closed at 00:00Z on 2026-10-29

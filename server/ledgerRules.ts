@@ -6,6 +6,7 @@ import type { Config } from './config.ts';
 import { handUpsPending, requestWaitOf } from '../shared/workState.ts';
 import { discordThreadsIn, mergedText } from './mergedIntake.ts';
 import { afterReopen, doneOf, requestDonesOf } from './work.ts';
+import { onRequest } from '../shared/blockers.ts';
 
 export interface CleanupSettings {
   enabled: boolean;
@@ -809,4 +810,62 @@ export function supersededBy(w: WorkItem, finished: readonly WorkItem[], strong:
     if (y) return y;
   }
   return undefined;
+}
+
+/**
+ * w8545: the worker a report hands request `wid` to, from its own still-open line only, when that line's detail starts with
+ * the hand-over: "w8487: still open: handed to worker 1d9bd364 on m3", "still open: handed it back to session `1d9bd364`",
+ * "still open: handed over to the new worker on m3 (1d9bd364)". Anything before "handed" ("should be handed", "not handed",
+ * "if it is handed") or a question mark before the id is no hand-over, so a guess never takes a request off its worker.
+ * w8487's stand-down session 454c2019 ended at 00:02Z on 2026-12-06 with that first line. "moved to worker X" and "passed
+ * to worker X" hand over too: w8500's stand-down session 1972c6ad ended at 00:01Z with "w8500: still open: moved to worker
+ * e85161c5 on m3; this BEAST session is standing down", pushed nothing, and held w8500 open past e85161c5's DONE at 05:11.
+ */
+export function handedOnTo(text: string, wid: string): string | undefined {
+  const line = stillOpenIn(text).get(wid.toLowerCase());
+  if (!line) return undefined;
+  const detail = line
+    .replace(/^.*?\b(?:still open|not[ -]done)\b[*_`]*\s*[:—–-]?\s*/i, '')
+    .replace(/^[*_`]*w\d+[*_`]*\s*[:—–-]?\s*/i, '')
+    .replace(/^[*_`]*(?:still open|not done)\b[*_`]*\s*[:—–-]?\s*/i, '');
+  const m = /^[*_`\s]*(?:it (?:was|is|has been) |was |has been )?(?:handed|moved|passed)(?: it)?(?: back| over| on| off)? to\b([^.;?\n]{0,60}?)[`(]?\b([0-9a-f]{8})\b/i.exec(detail);
+  // "handed to me from worker X", "handed to this session by X": how it reached the reporter, not where it went.
+  if (!m || /\b(?:me|us|this session|from|by)\b/i.test(m[1]!)) return undefined;
+  // After the id (w8545 review 5): "X's branch" names something of X's, a question mark or a condition ("once", "when", "if",
+  // "until", "unless") makes it a guess or a plan, and "for review" sends work to look at, not the request.
+  const after = detail.slice(m.index + m[0].length);
+  if (/^[`)]?['’]s\b/i.test(after) || /^[^.;\n]{0,80}\?/.test(after) || /^[`)]?[\s,]*(?:on [\w/-]+\s*,?\s*)?(?:once|when|if|until|unless|for (?:a )?review)\b/i.test(after)) return undefined;
+  return m[2]!.toLowerCase();
+}
+
+/**
+ * w8545 review 6: session `id` was started for request `w` by a message for a worker `w` had been moved off
+ * (Agents.startFreshSession marks it in `rescueSessions`): a stand-down or rescue session, never the request's holder for the
+ * w2079 move, and let go when its report hands `w` on. A mark, not link times or wording: a link's time is rewritten on every
+ * message, and a title can say "stand down" for any reason.
+ */
+/** Drop the rescue mark of `ids` (w8545 review 7): a session linked or messaged on purpose holds its request as any worker does. */
+export function unmarkRescue(w: Pick<WorkItem, 'rescueSessions'>, ids: string[]) {
+  if (!w.rescueSessions || !ids.some((id) => w.rescueSessions![id])) return;
+  const rest = Object.fromEntries(Object.entries(w.rescueSessions).filter(([id]) => !ids.includes(id)));
+  w.rescueSessions = Object.keys(rest).length ? rest : undefined;
+}
+
+export function isRescueSession(w: Pick<WorkItem, 'rescueSessions'>, id: string): boolean {
+  return !!w.rescueSessions?.[id];
+}
+
+/**
+ * w8545: request `w`'s last worker report handed it to a worker (handedOnTo) that `w` was moved off and is not on now
+ * (onRequest), else undefined: nobody may hold it (LedgerSweep.handedAwayStep flags it). A rescue session reporting it is
+ * taken off `w` when its report is kept (Orchestrators.workerTurnEnded), so it holds nothing either.
+ */
+export function handedAway(w: Pick<WorkItem, 'id' | 'findings' | 'sessionIds' | 'links' | 'movedOff' | 'rescueSessions'>): { by: string; at: string; to: string } | undefined {
+  const last = [...(w.findings ?? [])].reverse().find((f) => f.by !== 'ledger');
+  if (!last) return undefined;
+  const to = handedOnTo(last.text, w.id);
+  if (!to || to === last.by || !w.movedOff?.[to] || onRequest(w, to)) return undefined;
+  // A reporter still on it holds it, unless it is a rescue session (isRescueSession), which is never the holder.
+  if (onRequest(w, last.by) && !isRescueSession(w, last.by)) return undefined;
+  return { by: last.by, at: last.at, to };
 }

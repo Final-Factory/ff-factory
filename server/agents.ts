@@ -41,7 +41,7 @@ import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitO
 import { prsIn, reportTail, whoOf, type NeedsYouWait } from './needsYou.ts';
 import { declineMatches, declineNotes } from './declines.ts';
 import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quoteCovered, quotedPhrases, relatedRequests, settledRefusal } from './priorDecisions.ts';
-import { statusLinesIn, stillOpenIn } from './ledgerRules.ts';
+import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
@@ -1762,14 +1762,27 @@ export class Agents {
    * undefined. lothsahn moved w1853's timing A/B to m3 at 03:58Z on 2026-10-24 ("Move another timed run by m3"): its
    * LothDesktop worker 33bc6316 then sat idle in lothdesktop/slot3 waiting for that run, holding the sandbox from the queue.
    * w4496: with `workLeft` (the w2079 move decision), only a worker with work left on `w` counts (stillWorkingOn), never one
-   * that said DONE for its part.
+   * that said DONE for its part, and never a rescue session (w8545, isRescueSession): at 00:00Z on 2026-12-06 the stand-down
+   * session 454c2019 made the move take w8487 off its worker 1d9bd364.
    */
   private otherWorkerOn(w: WorkItem, i: SessionInfo, workLeft = false): string | undefined {
     const o = w.sessionIds
-      .filter((id) => id !== i.id && onRequest(w, id))
+      .filter((id) => id !== i.id && onRequest(w, id) && !(workLeft && isRescueSession(w, id)))
       .map((id) => this.store.sessions.get(id))
       .find((x) => !!x && x.kind === 'worker' && (isMidTurn(x) || !!this.sessions.sessions.get(x.id)?.live) && !(x.machineId === i.machineId && x.machineSandbox === i.machineSandbox) && (!workLeft || this.stillWorkingOn(w, x)));
     return o ? `its worker ${o.id} works on it in ${o.machineId}/${o.machineSandbox ?? '?'}` : undefined;
+  }
+
+  /**
+   * w8545: the worker holding request `w` now, other than `old` (a worker `w` was moved off), or undefined when no other
+   * worker with work left is on it: newest first (newestFirst, as latestWorker reads it), one at work on it (mid-turn or
+   * live, with work left: stillWorkingOn) first, then the newest with work left. A worker whose report handed `w` on is off
+   * it already (Orchestrators.workerTurnEnded).
+   */
+  private currentWorkerOf(w: WorkItem, old: SessionInfo): SessionInfo | undefined {
+    const on = newestFirst(w).filter((id) => id !== old.id && onRequest(w, id) && !isRescueSession(w, id)).map((id) => this.store.sessions.get(id)).filter((x): x is SessionInfo => !!x && x.kind === 'worker');
+    const left = on.filter((x) => this.stillWorkingOn(w, x));
+    return left.find((x) => isMidTurn(x) || !!this.sessions.sessions.get(x.id)?.live) ?? left[0];
   }
 
   /**
@@ -3499,9 +3512,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const orch = this.orchestrators;
     // A request moved off a worker that had it (w1076): that worker no longer serves it, so its process never starts for it.
     if (a.moveFrom) orch.moveOff(item, old.info.id, `it moves to a new session in the same sandbox: ${a.why}`);
+    // w8545: a message for a worker the request had been moved off starts a stand-down or rescue session: marked, so the w2079
+    // move never counts it as the request's worker (otherWorkerOn) and its report handing the request on lets it go
+    // (Orchestrators.workerTurnEnded). The message_agent refusal stops it while another worker with work left holds the
+    // request. Only beside another worker still on it (one that said DONE for its part): a request with nobody
+    // on it is put back in its old sandbox, and that session is its only worker (w8545 review 7).
+    const rescue = !a.moveFrom && !!offSince(item, old.info.id) && item.sessionIds.some((id) => id !== old.info.id && onRequest(item, id) && this.store.sessions.get(id)?.kind === 'worker');
     const s = this.startWorker({ sandbox, prompt, title, from: a.from, requestedBy: a.requestedBy, attachments: files, workId: item.id });
     if (s.info.status === 'error') return `Created agent ${s.info.id} in sandbox ${sandbox} for ${item.id}, but it did not start: ${s.info.statusDetail}`;
     orch.linkWorker(item.id, s.info, `new session ${orch.workerLine(s.info.id)} started in the same sandbox as ${orch.workerLine(old.info.id)}, which ${a.moveFrom ? `had ${item.id} until now` : `is not on ${item.id}`}: ${a.why}`, { overrideGate: a.overrideGate });
+    if (rescue) {
+      item.rescueSessions = { ...item.rescueSessions, [s.info.id]: new Date().toISOString() };
+      this.store.putWork(item);
+    }
     const retired = orch.retireWhenFree(old.info.id);
     const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
     return `Started a NEW session ${s.info.id} "${s.info.title}" in sandbox ${sandbox} for ${item.id}, requested by ${a.requestedBy.displayName}; ${a.moveFrom ? `${item.id} is taken off ${old.info.id}` : `${old.info.id} was not on ${item.id}, and a request is never sent into another request's conversation`}. Why: ${a.why}. Its first message carries the brief, the request as filed and a handover (sandbox branch, related requests and their PRs). ${retired}.${withFiles}${Agents.goneLine(files)}${this.queuedLine(s.info.id)}${handed.note}`;
@@ -9266,6 +9289,18 @@ ${w.repo ?? ''}
             const requestedBy = actor(for_user, work_id);
             const item = work_id ? this.orchestrators.requireWork(work_id) : undefined;
             const linked = !!item && onRequest(item, w.info.id);
+            // w8545: a request moved off this worker and held by another one now is not this worker's to take back. At 00:00Z on
+            // 2026-12-06 a "Stand down" for w8487's moved worker c25439db (beast/agent8) read as unrelated and started a NEW
+            // session 454c2019 there, which took w8487 off its current worker 1d9bd364 on m3 and then ended "handed to
+            // 1d9bd364": nobody held it for 3 h. The message is refused (the dispatcher hears why and where it goes instead) and
+            // the request's log says so; nothing starts.
+            const holder = item && !linked && (WORK_OPEN.includes(item.status) || item.status === 'stalled') && offSince(item, w.info.id) ? this.currentWorkerOf(item, w.info) : undefined;
+            if (item && holder) {
+              const off = item.movedOff?.[w.info.id] ?? '?';
+              this.orchestrators.noteMove(item.id, `a message_agent for its old worker ${w.info.id} with work_id ${item.id} was not delivered (w8545): it was moved off ${off} and its worker ${holder.id} holds it, so no new session starts`);
+              console.log(`message_agent: ${item.id} for worker ${w.info.id} refused (w8545): moved off it ${off}; worker ${holder.id} holds it`);
+              throw new Error(`${item.id} was moved off worker ${w.info.id} (${off}) and its worker ${holder.id} in ${holder.machineId ?? '?'}/${holder.machineSandbox ?? '?'} holds it now (w8545): a message for its old worker never starts a new session that would take it from ${holder.id}. Updates for ${item.id} go to ${holder.id} (message_agent session_id "${holder.id}" with work_id "${item.id}"). A stand-down needs no message: ${w.info.id} is off ${item.id} already, and stop_agent ${w.info.id} ends it (a message without work_id takes nothing, but one that waits for room is forwarded to the worker holding ${item.id}, w5942, so never send a stand-down that way). To give ${item.id} back to ${w.info.id}, decide_work id "${item.id}" action "link" with session_ids ["${w.info.id}"] and a note first, then send this again.`);
+            }
             // w6931: game work never goes on in a light agent folder: a7cd8f41 on w5403 was sent it there again ("already on it").
             if (item && needsOf(item) === 'game') {
               const own = this.namedSandbox(w.info.machineSandbox && w.info.machineId ? `${w.info.machineId}/${w.info.machineSandbox}` : undefined, undefined);
