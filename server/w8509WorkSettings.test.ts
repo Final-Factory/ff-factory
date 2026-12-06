@@ -168,13 +168,18 @@ test('w8509: noBuildWork set at runtime bars build work; an on entry wins over n
 
 // w8539: the w7581 ffu move offer skips a computer whose work settings bar the waiter's work. 2026-12-05 19:42:43 (portal
 // journal): lothlaptop was offered for worker 481d1fb0 on w8527, "frame-time A/B of the Dyson Bot", GPU work.
-test('w8539: gpuWorkOf counts an FFU frame-time A/B, benchmark, profile, still or window as GPU work; plain cargo work stays CPU work', () => {
-  const ffu = (title: string, brief = 'in the ffu slot') => work({ repo: 'Final-Factory/ffu', title, brief }) as W;
+// The real w8527 as the ledger holds it: no repo (filed so), an agent slot (the dispatcher), its brief naming ffu.
+const W8527 = { id: 'w8527', title: 'w8499 follow-up: frame-time A/B of the Dyson Bot per-axis scale on a healthy machine', brief: "ffu PR #1893 (w8499) adds one select and a vec3 multiply per vertex of aimed instances (vertex.wgsl aim_scale, exhaust.wgsl). It merged without a timing run because BEAST's CPU is failing. Run an offscreen m b b m A/B on another machine (timed_place), on the dy-040 snapshot, 1920x1080 at 600 frames, comparing main before and after the merge. Done when the mean, p50 and p95 are reported. If the change is slower beyond the spread between legs, revert it." };
+
+test('w8539: gpuWorkOf counts FFU work that times or captures the renderer as GPU work; ordinary FFU CPU work, and a ruled-out timing, stay CPU work', () => {
+  const ffu = (title: string, brief = 'in the ffu slot', o: Record<string, unknown> = {}) => work({ repo: 'Final-Factory/ffu', title, brief, ...o }) as W;
   const gpu: [W, RegExp][] = [
-    [ffu("w8499 follow-up: frame-time A/B of the Dyson Bot per-axis sc"), /timed FFU work/],
-    [ffu('FFU belt solver', 'benchmark it before and after the change'), /timed FFU work/],
-    [ffu('Time FFU first-beam hitch before/after warm-up', 'profile the frames'), /timed FFU work/],
+    [work(W8527) as W, /timed FFU work/],
+    [ffu('FFU fog pass', 'measure the GPU time before and after'), /timed FFU work/],
+    [ffu('FFU beams', 'an fps A/B on dy-040'), /timed FFU work/],
+    [ffu('FFU belts', 'cargo test', { timedMark: { timed: true, at: '2026-12-05T10:00:00Z', by: 'dispatcher', note: 'timed' } }), /timed FFU work/],
     [ffu('FFU fog walls', 'take stills at d1000 and compare with FF1'), /FFU rendering/],
+    [ffu('FFU starburst', 'render an offscreen still at d1000'), /FFU rendering/],
     [ffu('FFU: ride a mobile station', 'check it in the ffu window: it draws a window'), /window/],
   ];
   for (const [w, re] of gpu) {
@@ -182,16 +187,36 @@ test('w8539: gpuWorkOf counts an FFU frame-time A/B, benchmark, profile, still o
     assert.equal(barredWorkOf(workBarsOf('lothlaptop'), w)?.key, 'noGpuWork', w.title);
     assert.equal(barredWorkOf(workBarsOf('beast'), w), undefined, `BEAST keeps GPU work: ${w.title}`);
   }
-  for (const w of [ffu('ffu: fix the belt solver', 'cargo build and cargo test'), ffu('FFU parser fix', 'no frame-time A/B needed, just cargo test'), ffu('FFU hold window', 'the Hold window panel logic; unit tests only'), ffu('FFU belts', 'the belt still stalls at the splitter')])
-    assert.equal(gpuWorkOf(w), undefined, w.title);
+  // the review of w8539's false positives: CPU work that names a timing word, an A/B, a frame rate or a still
+  const cpu: W[] = [
+    ffu('ffu: fix the belt solver', 'cargo build and cargo test'),
+    ffu('FFU: perf fix for belt solver allocations', 'cargo test'),
+    ffu('make belt animation frame-rate independent', 'unit tests only'),
+    ffu('clamp the frame time passed to the sim step', 'cargo test'),
+    ffu('pick option A/B for the hold layout', 'cargo test; models/a/b.glb'),
+    ffu('FFU build speed', 'a cold target vs warm sccache build A/B, timed with hyperfine'),
+    ffu('profiling with cargo flamegraph', 'the belt solver'),
+    ffu('fix the bench crate compile error', 'cargo build'),
+    ffu('belt solver benchmark', 'run the criterion benchmark'),
+    ffu('FFU belts', 'cargo test takes a while still; the belt still stalls'),
+    ffu('FFU API', 'Take the clip planes out of the API'),
+    ffu('FFU parser fix', 'no frame-time A/B needed, just cargo test'),
+    ffu('FFU parser fix', 'A frame-time A/B is not needed; just cargo test'),
+    ffu('FFU beams: frame-time A/B', 'first fix it', { notes: [{ text: 'this is not timed work after all: just the fix', at: '2026-12-05T11:00:00Z' }] }),
+    ffu('FFU beams: frame-time A/B', 'first fix it', { timedMark: { timed: false, at: '2026-12-05T10:00:00Z', by: 'dispatcher', note: 'not timed' } }),
+    work({ title: 'portal: frame-time A/B dashboard column', brief: 'show the numbers in the UI table' }) as W,
+  ];
+  for (const w of cpu) assert.equal(gpuWorkOf(w), undefined, `${w.title} / ${w.brief}`);
+  // a CPU benchmark of FFU code stays noLoadTests' (BENCH_WORDS), not noGpuWork
+  assert.equal(barredWorkOf(workBarsOf('lothlaptop'), ffu('belt solver', 'run cargo bench for an hour'))?.key, 'noLoadTests');
 });
 
 test('w8539: the ffu move pass never offers a waiter a computer whose work settings bar its work; a CPU-only waiter is still offered lothlaptop', () => {
-  const NOW = Date.parse('2026-12-05T02:42:43Z');
+  const NOW = Date.parse('2026-12-06T02:42:43Z'); // 19:42:43 at the portal (UTC-7)
   const slots = (free: number): FfuSlotsReport => ({ at: new Date(NOW - 60_000).toISOString(), max: 4, slots: [0, 1, 2, 3].map((i) => (i < free ? { id: `slot${i + 1}`, free: true, stale: false } : { id: `slot${i + 1}`, free: false, stale: false, holder: `h${i}` })) });
   const waiter = (session: string) => ({ session, since: new Date(NOW - 74 * 60_000).toISOString(), seen: new Date(NOW - 30_000).toISOString() });
   const reqs: Record<string, W> = {
-    '481d1fb0': work({ id: 'w8527', repo: 'Final-Factory/ffu', title: "w8499 follow-up: frame-time A/B of the Dyson Bot per-axis sc", brief: 'time it before and after' }) as W,
+    '481d1fb0': work(W8527) as W,
     de31db6e: work({ id: 'w8524', repo: 'Final-Factory/ffu', title: 'FFU rich asteroid models', brief: 'cargo build and cargo test the import' }) as W,
   };
   const run = (sessions: string[], wired: boolean) => {
@@ -225,7 +250,7 @@ test('w8539: the ffu move pass never offers a waiter a computer whose work setti
       places: [box('lothdesktop', { ffuSlotFree: false, ffuSlotsFull: 'all 4 held' }), laptop()],
       statsOf: (id) => ({ ffuSlots: id === 'lothdesktop' ? { ...slots(0), waiters: [waiter('481d1fb0')] } : slots(4) }),
       session: (id) => ({ id, kind: 'worker', status: 'idle', machineId: 'lothdesktop', machineSandbox: 'a', pendingPermissions: [] }) as unknown as SessionInfo,
-      openWork: () => [{ id: 'w8527', title: reqs['481d1fb0']!.title }],
+      openWork: () => [{ id: 'w8527', title: W8527.title }],
       told: new Map(),
       report: () => assert.fail('no offer'),
       barOf: (info, id) => barredWorkOf(workBarsOf(id), reqs[info.id])?.why,

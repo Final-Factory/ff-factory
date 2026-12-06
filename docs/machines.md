@@ -2277,9 +2277,12 @@ visible to you"). Each computer has three settings, each on or off:
 - **noGpuWork**: nothing that runs on its GPU. GPU work is game-repo work (a game sandbox and its Unity editor: play
   mode, EditMode or PlayMode tests in an editor), a Unity editor start or restart, Live view, a pair run or any game player,
   a timed or bench run (built players), a player build, and anything that draws or captures a window or a screenshot
-  (`shared/capacity.ts` `gpuWorkOf`). FFU work counts too when it renders (w8539): a frame-time or frame-rate A/B, a
-  benchmark, a profile or another timing word, an offscreen still, capture or clip, or a window, other than to rule one out
-  ("no frame-time A/B needed"). CPU work still goes there: npm, cargo and other CPU builds and tests, FFU work in an ffu
+  (`shared/capacity.ts` `gpuWorkOf`). FFU work (an ffu-repo request, or agent work naming ffu) counts too when it
+  times or captures the renderer (w8539): a frame-time, frame-rate or fps A/B, comparison, probe or drop, GPU time, a timed
+  run or leg, a decide_work timed mark, taking or rendering stills or an offscreen still, or a window, other than to rule
+  one out ("no frame-time A/B needed", "... is not needed", a later "not timed work" note, decide_work timed false). A bare
+  "A/B" (an sccache build A/B), "perf fix", "profiling" or "frame-rate independent" is CPU work, and a CPU benchmark of
+  FFU code is a load test (noLoadTests). CPU work still goes there: npm, cargo and other CPU builds and tests, FFU work in an ffu
   slot, headless agent work and reading.
 - **noLoadTests**: no load test: work whose title, brief, notes or start prompt name a stress, soak, saturation, burn-in
   or torture test or run, a load test (not a save or scene load's test), CPU saturation, a full-core run, a busy loop or
@@ -2306,8 +2309,8 @@ timed run queue (noBuildWork, noGpuWork), a pinned start, a pair leg, a `message
 `moveWorker`, the room and away moves' targets and `startMoved`, which a lost worker's restart uses too), the w7581 ffu
 move offer's targets (`server/ffuMove.ts` `barOf`, w8539: lothlaptop was offered for w8527, a frame-time A/B), `machinePinOf`
 and the exclusion audit. A worker that starts on a computer with noGpuWork or noLoadTests is
-told so in its first words. Only noBuildWork takes a computer out of `pickComputer` and `roomNow` for agent work; FFU work
-and ffu slots are barred by noBuildWork only. CI runners are not a setting: `machine/noCiRunners.ts` (w8413) still keeps
+told so in its first words. Only noBuildWork takes a computer out of `pickComputer` and `roomNow` for agent work; the ffu kind
+and ffu slots are barred by noBuildWork only, and FFU work that renders by noGpuWork as above. CI runners are not a setting: `machine/noCiRunners.ts` (w8413) still keeps
 LothLaptop's off. Tests: `server/w8509WorkSettings.test.ts`.
 
 **A computer that takes no build or test work** (w8420; since w8509 its noBuildWork setting, set with `machine_settings`;
