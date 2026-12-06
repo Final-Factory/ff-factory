@@ -750,6 +750,8 @@ export interface FfuSlotView {
   stale: boolean;
   /** w8597: free only on the shorter limits while another worker asks and none is free: the daemon's sweep frees it even from a running holder. */
   contended?: boolean;
+  /** w8597: freed on the shorter limits and still unused: the daemon's sweep marks it checked, so a Low worker's take may reset it. */
+  recheck?: boolean;
   /** Why it is or is not free, as `ffu-slot list` says it. Left out of the page state (server/ffuSlotsView.ts pageStats). */
   why?: string;
   /** Its target's size as the daemon's last clean-up pass measured it (bytes), and when (ISO); absent: not measured yet. */

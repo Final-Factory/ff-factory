@@ -1947,6 +1947,7 @@ test('w8597 (review): on a partial process view (a Low worker\'s own take) the s
   assert.deepEqual(sweepSlots(daemon), ['slot1']);
   const b = at(root, 'bbbb2222', when + 60_000, { live, owners });
   b.partialView = low.partialView;
+  b.procs = low.procs;
   assert.equal(ffuSlotMain(['take'], b), 0, b.said.join(''));
 });
 
@@ -2043,7 +2044,7 @@ test('w8597 (third review): a holder asking for a second branch switches its own
   assert.equal(st.slots[1].holder, 'bbbb2222', 'bbbb2222 keeps slot2');
 });
 
-test('w8597 (third review): a take that sees only part of the processes resets a slot the daemon freed while others waited only within 3 min of that, while its old holder still runs', (t) => {
+test('w8597 (third review): a take that sees only part of the processes resets a slot the daemon freed while others waited only within 3 min of the daemon\'s last check, while its old holder still runs; the daemon checks it again each report', (t) => {
   const { root, remote } = world(t);
   const live = ['aaaa1111', 'bbbb2222'];
   const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
@@ -2060,8 +2061,70 @@ test('w8597 (third review): a take that sees only part of the processes resets a
   const late = low(when + 30_000 + FREED_FRESH_MS + 60_000);
   assert.equal(ffuSlotMain(['take'], late), 4, late.said.join(''));
   assert.match(late.said.join(''), /sees only part of the processes, so kept for it/);
-  // within FREED_FRESH_MS of the daemon's whole-view free it takes it
-  const soon = low(when + 90_000);
-  assert.equal(ffuSlotMain(['take'], soon), 0, soon.said.join(''));
+  // fourth review (liveness): the daemon's next report asks for a check, its sweep finds the slot still unused, and the Low take
+  // gets it within FREED_FRESH_MS of that check
+  const t1 = when + 30_000 + FREED_FRESH_MS + 70_000;
+  const seen = Object.assign(at(root, '', t1, { live, owners }), { procs: () => ['explorer.exe'] });
+  assert.equal(slotsReport(seen).slots[0].recheck, true);
+  assert.deepEqual(sweepSlots(seen), []);
+  const back = low(t1 + 60_000);
+  assert.equal(ffuSlotMain(['take'], back), 0, back.said.join(''));
   assert.equal(readSlotState(root).slots[0].holder, 'bbbb2222');
+});
+
+/** w8597 (fourth review): one slot held by aaaa1111, used at NOW; bbbb2222 refused on a Low take; the daemon frees slot1. */
+function freedWhileWaiting(t: { after: (fn: () => void) => void }) {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  takeSlot(at(root, 'aaaa1111', NOW, { live, owners }), { remote });
+  fs.mkdirSync(path.join(slotTarget(root, 'slot1'), 'debug'), { recursive: true });
+  settle(root, 'slot1');
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 60_000;
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  const low = (w: number) => Object.assign(at(root, 'bbbb2222', w, { live, owners }), { procs: () => ['explorer.exe'], partialView: partial });
+  assert.equal(ffuSlotMain(['take'], low(when)), 4);
+  assert.deepEqual(sweepSlots(Object.assign(at(root, '', when + 30_000, { live, owners }), { procs: () => ['explorer.exe'] })), ['slot1']);
+  return { root, live, owners, when, low };
+}
+
+test('w8597 (fourth review): a process list that cannot be read keeps a freed slot for its running old holder', (t) => {
+  const { root, live, owners, when } = freedWhileWaiting(t);
+  const b = Object.assign(at(root, 'bbbb2222', when + 60_000, { live, owners }), { procs: () => undefined });
+  assert.equal(ffuSlotMain(['take'], b), 4, b.said.join(''));
+  assert.match(b.said.join(''), /process list cannot be read, so kept for it/);
+});
+
+test('w8597 (fourth review): an edit in a freed checkout counts as use: no take resets it under its old holder', (t) => {
+  const { root, when, low } = freedWhileWaiting(t);
+  const f = path.join(slotCheckout(root, 'slot1'), 'edit.rs');
+  fs.writeFileSync(f, '// written after the free\n');
+  fs.utimesSync(f, (when + 40_000) / 1000, (when + 40_000) / 1000);
+  const b = low(when + 60_000);
+  assert.equal(ffuSlotMain(['take'], b), 4, b.said.join(''));
+  assert.match(b.said.join(''), /written to 0 min ago since, so kept for it/);
+  assert.ok(fs.existsSync(f), 'the edit is where it was');
+});
+
+test('w8597 (fourth review): the lowest priority holder gives up its slot first, and a lower priority waiter never frees a higher one\'s', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'cccc3333', 'dddd4444', 'eeee5555'];
+  const owners = { aaaa1111: ownP('active', 'urgent'), cccc3333: ownP('active', 'low'), dddd4444: own('active'), eeee5555: ownP('active', 'low') };
+  assert.equal(takeSlot(at(root, 'aaaa1111', NOW, { live, owners, max: 2 }), { remote }), 'slot1');
+  assert.equal(takeSlot(at(root, 'cccc3333', NOW, { live, owners, max: 2 }), { remote }), 'slot2');
+  for (const id of ['slot1', 'slot2']) fs.mkdirSync(path.join(slotTarget(root, id), 'debug'), { recursive: true });
+  age(root, 'slot1', NOW - 5 * 60_000);
+  age(root, 'slot2', NOW);
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 2 * 60_000;
+  const partial = () => 'at low integrity the process list is partial (w8544)';
+  const low = (who: string, w: number) => Object.assign(at(root, who, w, { live, owners, max: 2 }), { procs: () => ['explorer.exe'], partialView: partial });
+  const daemon = (w: number) => Object.assign(at(root, '', w, { live, owners, max: 2 }), { procs: () => ['explorer.exe'] });
+  assert.equal(ffuSlotMain(['take'], low('dddd4444', when)), 4);
+  assert.deepEqual(sweepSlots(daemon(when + 30_000)), ['slot2'], 'the low holder\'s, though the urgent one is unused longer');
+  assert.equal(ffuSlotMain(['take'], low('dddd4444', when + 60_000)), 0);
+  age(root, 'slot2', when + 60_000);
+  // a low waiter now: the urgent holder, unused far past the limit, keeps slot1
+  assert.equal(ffuSlotMain(['take'], low('eeee5555', when + 90_000)), 4);
+  assert.deepEqual(sweepSlots(daemon(when + 120_000)), []);
+  assert.equal(readSlotState(root).slots[0].holder, 'aaaa1111');
 });

@@ -151,6 +151,8 @@ export interface FfuSlot {
   freedAt?: string;
   freedContended?: boolean;
   freedRescue?: string;
+  /** w8597 (fourth review): when the daemon, seeing every process, last found such a freed slot unused: a take with a partial view resets it within FREED_FRESH_MS of this. */
+  freedChecked?: string;
   /**
    * w5616 (review w7445): the CARGO_HOME its target was last built with (`takerCargoHome`). Cargo's fingerprint holds each
    * registry crate's source path, so a take with another CARGO_HOME (each sandbox has its own, slotCaches.ts) rebuilds every
@@ -751,6 +753,31 @@ export function uncommitted(d: FfuSlotDeps, id: string): string | undefined {
 }
 
 /**
+ * w8597 (fourth review: a holder's source edit after a contended free counted as no use, and the next take reset its checkout):
+ * the newest modification time of the files `git status` lists in a slot's checkout, 0 when none or unreadable. A deleted file
+ * has no time and counts as nothing.
+ */
+export function editedAt(d: FfuSlotDeps, id: string): number {
+  const wt = slotCheckout(d.root, id);
+  if (!fs.existsSync(path.join(wt, '.git'))) return 0;
+  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }));
+  if (st.code !== 0) return 0;
+  const parts = st.out.split('\0');
+  let newest = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (e.length < 4) continue;
+    if (/^[RC]/.test(e)) i++; // a rename or copy: the next entry is its old name
+    try {
+      newest = Math.max(newest, fs.statSync(path.join(wt, e.slice(3))).mtimeMs);
+    } catch {
+      // deleted: no time
+    }
+  }
+  return newest;
+}
+
+/**
  * When the slot was last used (ms): the newest of its take, its checkout's git files (the index git status refreshes, HEAD,
  * the reflog) and its target's profile folders (cargo adds files there on a build). A proxy: an edit no command has looked
  * at yet does not count, so the limits above are long.
@@ -834,15 +861,21 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
     // w8597 (second review): a running holder freed on the contended limits is not told; if it wrote there since, or a process
     // uses the slot, the next take would reset it under that work. Kept until it goes unused for the limit again.
     if (s.freedContended && s.freedFrom) {
-      const used = slotLastUsed(d, s);
-      if (used > (Date.parse(s.freedAt ?? '') || 0) && d.now() - used < FFU_SLOT_CONTENDED_IDLE_MS) return { free: false, why: `freed from ${s.freedFrom} while others waited, but written to ${mins(d.now() - used)} ago since, so kept for it` };
+      // fourth review: an edit in its checkout counts as use too (the free left it clean: its work was rescued first)
+      const used = Math.max(slotLastUsed(d, s), editedAt(d, s.id));
+      const freedAt = Date.parse(s.freedAt ?? '') || 0;
+      if (used > freedAt && d.now() - used < FFU_SLOT_CONTENDED_IDLE_MS) return { free: false, why: `freed from ${s.freedFrom} while others waited, but written to ${mins(d.now() - used)} ago since, so kept for it` };
+      const recent = !!d.facts?.live.includes(s.freedFrom) && d.now() - used < FFU_SLOT_IDLE_MS;
       const u = slotInUse(d, s, (o.procs ?? d.procs)?.());
       if (u && u !== 'unknown') return { free: false, why: `freed from ${s.freedFrom} while others waited, but ${u}` };
+      // fourth review: an unreadable list proves nothing unused, as for a held slot
+      if (u === 'unknown' && recent) return { free: false, why: `freed from ${s.freedFrom} while others waited, but the process list cannot be read, so kept for it while it runs` };
       // Third review: a partial view (a Low take) cannot see a Medium holder's processes. It takes the slot only within
-      // FREED_FRESH_MS of the daemon's whole-view free, once the old holder no longer runs, or after 2 h unused.
-      const sinceFree = d.now() - (Date.parse(s.freedAt ?? '') || 0);
-      if ((o.partial ?? d.partialView)?.() && sinceFree > FREED_FRESH_MS && d.facts?.live.includes(s.freedFrom) && d.now() - used < FFU_SLOT_IDLE_MS)
-        return { free: false, why: `freed from ${s.freedFrom} while others waited ${mins(sinceFree)} ago, and this take sees only part of the processes, so kept for it` };
+      // FREED_FRESH_MS of the daemon's last whole-view check (the free, then each report's sweep: fourth review, so a waiter back
+      // from a check-in still gets it), once the old holder no longer runs, or after 2 h unused.
+      const sinceCheck = d.now() - Math.max(freedAt, Date.parse(s.freedChecked ?? '') || 0);
+      if ((o.partial ?? d.partialView)?.() && sinceCheck > FREED_FRESH_MS && recent)
+        return { free: false, why: `freed from ${s.freedFrom} while others waited, last found unused by the daemon ${mins(sinceCheck)} ago, and this take sees only part of the processes, so kept for it` };
     }
     // w6484 (w6510's review of #1500): a holder a sweep freed while it was stopped may resume and edit its old checkout, which
     // the next take would reset; work found in a released slot is saved on a rescue branch first.
@@ -872,7 +905,8 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   // FFU_SLOT_IDLE_MS; a leftover process naming a gone holder's slot unused for longer keeps it no more
   const keep = () => (live || idle < FFU_SLOT_IDLE_MS ? busy() : undefined);
   if (state === 'finished') return keep() ?? free(`held by ${s.holder}, which is on no open request`);
-  if (o.contended && state !== 'unknown' && !o.waiting?.has(s.holder)) {
+  // fourth review: never a holder of a higher priority than every worker asking (strict priority)
+  if (o.contended && state !== 'unknown' && !o.waiting?.has(s.holder) && !(o.top !== undefined && sessionPriority(f, s.holder) > o.top)) {
     const limit = !live || state === 'waiting' ? FFU_SLOT_CONTENDED_WAIT_MS : FFU_SLOT_CONTENDED_IDLE_MS;
     // a partial view (a Low worker's own take) never frees on these limits: the daemon's report and sweep, at Medium, do
     if (idle > limit && !(o.partial ?? d.partialView)?.()) {
@@ -922,6 +956,8 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
       // A held slot another worker may take now: w5885's notion of a stale hold, which the next take frees by itself.
       stale: !!s.holder && j.free,
       ...(j.contended ? { contended: true } : {}),
+      // fourth review: a slot freed on the contended limits and still unused, for the daemon's sweep to mark checked
+      ...(!s.holder && s.freedContended && s.freedFrom && j.free ? { recheck: true } : {}),
       why: j.why,
     };
   });
@@ -1434,7 +1470,8 @@ function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean, never = f
   if (quiet.partial!()) return quiet;
   const verdicts = new Map(st.slots.map((s) => [s, slotFree(d, s, quiet)] as const));
   if (st.slots.some((s) => s.holder !== d.session && verdicts.get(s)!.free && !pinBarred(d, s.id))) return { ...quiet, verdicts };
-  return { ...quiet, contended: true, need: (asking ? 1 : 0) + takers };
+  const askers = [...(asking ? [d.session] : []), ...active.filter((w) => heldSlots(st, w.session).length === 0).map((w) => w.session)];
+  return { ...quiet, contended: true, need: (asking ? 1 : 0) + takers, top: Math.max(...askers.map((x) => sessionPriority(d.facts, x))) };
 }
 
 type SlotVerdict = ReturnType<typeof slotFree>;
@@ -1450,17 +1487,22 @@ interface SlotJudging {
   verdicts?: Map<FfuSlot, SlotVerdict>;
   /** Under contention: how many slots the workers asking can take, so a sweep frees no more than that. */
   need?: number;
+  /** Under contention: the highest priority of the workers asking; a holder above it keeps its slot (fourth review). */
+  top?: number;
 }
 
 /**
  * w8597 (second review: one waiter made the daemon's sweep free three idle slots): of the slots free only on the contended
- * limits, `need` stay free, a stopped or waiting holder's before a running one's and the longest unused first; the rest are kept.
+ * limits, `need` stay free, the lowest priority holder's first, then a stopped or waiting holder's before a running one's and the
+ * longest unused first; the rest are kept.
  */
 function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdict: Map<FfuSlot, SlotVerdict>): void {
   if (!c.contended) return;
   const need = c.need ?? 1;
   const runs = (s: FfuSlot) => (d.facts?.live.includes(s.holder ?? '') && holderState(d.facts, s.holder ?? '') === 'working' ? 1 : 0);
-  const order = st.slots.filter((s) => verdict.get(s)?.contended).sort((a, b) => runs(a) - runs(b) || slotLastUsed(d, a) - slotLastUsed(d, b));
+  // fourth review: the lowest priority holder's first
+  const prio = (s: FfuSlot) => sessionPriority(d.facts, s.holder ?? '');
+  const order = st.slots.filter((s) => verdict.get(s)?.contended).sort((a, b) => prio(a) - prio(b) || runs(a) - runs(b) || slotLastUsed(d, a) - slotLastUsed(d, b));
   for (const s of order.slice(need)) verdict.set(s, { free: false, why: `held by ${s.holder}, unused past the shorter limit, but ${need} worker(s) ask and the slots unused longest go first (w8597)` });
 }
 
@@ -1615,6 +1657,14 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       }
       if (pick && pick.holder !== d.session) {
         const v = verdict.get(pick);
+        // fourth review: one more look at the processes just before a contended pick is rescued and reset
+        if (v?.contended) {
+          const again = slotFree(d, pick, { ...c, procs: () => d.procs?.() });
+          if (!again.free) {
+            tellAndKeep(d, st);
+            throw new NoFreeSlot(`${pick.id} was free on the shorter limits, but on a second look ${again.why}. ${NO_SLOT_ADVICE}`);
+          }
+        }
         if (v?.rescue) (st.rescues ??= []).push(rescueWork(d, pick));
         const other = pick.cargoHome && pick.cargoHome !== recordedCargoHome(d, pick.id) ? '; its target was built with another CARGO_HOME, so its dependencies rebuild once' : '';
         d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}${other}\n`);
@@ -1660,6 +1710,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     delete pick.freedAt;
     delete pick.freedContended;
     delete pick.freedRescue;
+      delete pick.freedChecked;
     pick.usedAt = at;
     pick.cargoHome = recordedCargoHome(d, pick.id);
     // A rescue is listed a fortnight; its branch stays until someone deletes it. One not on origin yet stays listed (w6803).
@@ -1747,6 +1798,14 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
     limitContended(d, st, c, judged);
     for (const [s, f] of judged) {
       if (!f.free) continue;
+      // fourth review: the process list read above is seconds old by now (rescues push): one more look before a contended free
+      if (f.contended) {
+        const again = slotFree(d, s, { ...c, procs: () => d.procs?.() });
+        if (!again.free) {
+          d.say(`ffu-slot: kept ${s.id} held by ${s.holder}: ${again.why}\n`);
+          continue;
+        }
+      }
       let rescued: FfuRescue | undefined;
       if (f.rescue) {
         // w7100: a rescue refused (enforce) or failed skips this slot, still held with its work, and the sweep goes on.
@@ -1767,6 +1826,12 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
       else delete s.freedRescue;
       delete s.holder;
       out.push(s.id);
+    }
+    // w8597 (fourth review): the daemon, seeing every process, finds a slot freed on the contended limits still unused: a take
+    // with a partial view may reset it for FREED_FRESH_MS more (slotFree), so a waiter back from a check-in is not refused
+    if (!d.session && !c.partial?.()) {
+      const now = new Date(d.now()).toISOString();
+      for (const s of st.slots) if (!s.holder && s.freedContended && s.freedFrom && slotFree(d, s, c).free) s.freedChecked = now;
     }
     writeSlotState(d.root, st);
     return out;

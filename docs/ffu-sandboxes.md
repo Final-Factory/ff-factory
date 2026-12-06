@@ -234,6 +234,21 @@ The third review added two more:
   daemon freed on these limits only within `FREED_FRESH_MS` (3 min) of that free. After that it cannot tell whether the old
   holder started a process there, so it keeps the slot for the old holder while it runs and used the slot within 2 h.
 
+The fourth review added:
+- **The daemon checks a freed slot again:** while a slot freed on these limits stays unclaimed, each daemon report marks it
+  `recheck` and the auto sweep (on) stamps `freedChecked` when it still finds it unused with the whole view. The 3 min window
+  runs from the latest check, so a waiter back from a 15 min check-in still gets the slot instead of stranding it.
+- **An edit counts as use:** the files `git status` lists in a freed checkout count as writes by their modification time
+  (`editedAt`); the free left the checkout clean, since its work was rescued first.
+- **An unreadable process list keeps a freed slot** for its old holder while it runs, as it keeps a held one.
+- **Priority decides who gives up a slot:** the lowest priority holder's slot goes first, and these limits never free a
+  holder of a higher priority than every worker asking (`top`).
+- **A second look:** a sweep or take reads the process list once more just before a contended free's rescue and reset.
+  Still open: a cargo started in the checkout shows on no command line until its first rustc or build script.
+- **Not changed:** a finished holder's slot is kept while a process names it and its holder runs, with no time limit; a
+  leftover `slotN/bin` server keeps it until it ends. Processes whose command line Windows does not give (elevated, another
+  user) are not in the list.
+
 No rule frees a slot that a running process names (`slotInUse`), not these and not the older ones. That covers a cargo,
 rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.
 - **Where the list comes from:** `Win32_Process` on Windows (`listCommandLinesSync`); on LothDesktop one read took 1.5 to

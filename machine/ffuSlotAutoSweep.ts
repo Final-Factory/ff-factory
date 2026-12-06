@@ -66,7 +66,9 @@ export class FfuSlotAutoSweep {
     const unpushed = r?.unpushedRescues ?? [];
     const due = unpushed.filter((x) => x.due);
     for (const b of this.warnedRescues) if (!unpushed.some((x) => x.branch === b)) this.warnedRescues.delete(b);
-    if ((!stale.length && !due.length) || mode === 'off' || this.running) return [];
+    // w8597 (fourth review): a slot freed on the contended limits and still unused is checked again by a sweep (on only)
+    const recheck = (r?.slots ?? []).some((s) => s.recheck) && mode === 'on';
+    if ((!stale.length && !due.length && !recheck) || mode === 'off' || this.running) return [];
     if (mode === 'warn') {
       for (const x of due.filter((x) => !this.warnedRescues.has(x.branch))) {
         this.warnedRescues.add(x.branch);
