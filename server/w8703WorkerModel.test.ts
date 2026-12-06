@@ -207,3 +207,63 @@ test('w8703: a model a person asked for, and the dispatcher\'s start for nobody,
   assert.equal(fresh.info.modelAuto, 'opus');
   assert.equal(agents.modelSwitches.switches().length, 0, 'a first start is no switch');
 });
+
+test('w8703 review: a start in flight is not renamed, a closed request moves nobody, a night holds the move without holding compaction, and one person\'s change does not retry another\'s worker', async (t) => {
+  const { store, agents, call, sessions, dispatcher } = await setup(t);
+  store.putWork(item('w1'));
+  store.putWork(item('w2', { userId: 'ben', displayName: 'Ben' }));
+  store.workSeq = Math.max(store.workSeq, 2);
+  const a = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Look at it.', title: 'A look', work_id: 'w1' })).text);
+  const b = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look at it.', title: 'Another look', work_id: 'w2' })).text);
+  const sa = sessions.get(a);
+  const sb = sessions.get(b);
+  await until('both first turns done', () => [sa, sb].every((s) => s.info.status === 'idle') && replies(store, a) === 1 && replies(store, b) === 1);
+  const inner = agents as unknown as { modelMove(s: unknown, ask?: boolean): string | undefined; modelTried: Map<string, string>; machines: { longRunOf(id: string, session: string): string | undefined } };
+
+  // Finding 1: the default changes while a stopped worker's start is in flight. The second message reaches the process
+  // the first one started (on opus): no switch is logged for it, and the worker moves at its next turn instead.
+  sa.stop();
+  await until('stopped', () => !sa.live && sa.info.status === 'stopped');
+  sessions.send(a, 'One.', 'system');
+  agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
+  sessions.send(a, 'Two.', 'system');
+  await until('both answered', () => sa.info.status === 'idle' && sa.live && store.readTranscript(a).filter((e) => e.kind === 'result' && /^Echo: (One|Two)\./.test(e.text ?? '')).length === 2);
+  if (sa.info.model === 'opus') {
+    assert.deepEqual(agents.modelSwitches.switches(), [], 'no switch logged for a process that kept its model');
+    assert.equal(inner.modelTried.has(a), false, 'and it is not marked tried');
+    sessions.send(a, 'Three.', 'system');
+    await until('moved at its next turn', () => sa.info.model === 'fable' && sa.info.status === 'idle' && store.readTranscript(a).some((e) => e.kind === 'result' && e.text === 'Echo: Three.'));
+  }
+  // (Had the second message waited for the first turn's end instead, it moved then: either way it is on fable now, once.)
+  assert.equal(sa.info.model, 'fable');
+  assert.deepEqual(agents.modelSwitches.switches().map((r) => [r.sessionId, r.from, r.to]), [[a, 'opus', 'fable']]);
+  for (const n of ['One', 'Two']) assert.equal(store.readTranscript(a).filter((e) => e.kind === 'result' && e.text === `Echo: ${n}.`).length, 1, `${n} answered once`);
+
+  // A model its account cannot run: its new process reports another one. It is not restarted for the same model again.
+  sa.info.model = 'claude-opus-5-5';
+  assert.equal(inner.modelMove(sa), undefined, 'tried already');
+  assert.deepEqual(agents.modelMovesDue(), []);
+  // Finding 4: Ben's change leaves that mark; lothsahn's own next change asks his worker again.
+  agents.setModelPref('ben', 'claude', 'sonnet', 'Ben');
+  assert.equal(inner.modelTried.get(a), 'fable', "another person's change retries nothing of his");
+  assert.deepEqual(agents.modelMovesDue().map((d) => [d.sessionId, d.to, d.owner]), [[b, 'sonnet', 'ben']], "Ben's worker only");
+  agents.setModelPref('ben', 'claude', 'auto', 'Ben');
+  agents.setModelPref('lothsahn', 'claude', 'sonnet', 'Lothsahn');
+  assert.equal(inner.modelTried.has(a), false);
+  assert.match(inner.modelMove(sa) ?? '', /restarts on sonnet before this turn/);
+
+  // Finding 3: a night under it holds the move (w8417) and says so; compaction is not told a move is coming.
+  const night = t.mock.method(inner.machines, 'longRunOf', () => 'night-run, 2 h');
+  assert.equal(inner.modelMove(sa), undefined, 'not stopped under a night');
+  assert.equal(inner.modelMove(sa, true), undefined, 'and compaction does not wait for it');
+  (agents as unknown as { dueMemo: unknown }).dueMemo = undefined; // the list is kept 5 s for system_status
+  assert.deepEqual(agents.modelMovesDue().map((d) => d.wait), ['a night runs under it: after it (w8417)']);
+  night.mock.restore();
+  (agents as unknown as { dueMemo: unknown }).dueMemo = undefined;
+
+  // Finding 2: its request closed. A worker with no open request in hand follows nobody.
+  store.putWork({ ...store.work.get('w1')!, status: 'done' });
+  (agents as unknown as { dueMemo: unknown }).dueMemo = undefined;
+  assert.deepEqual(agents.modelMovesDue(), [], 'a closed request moves nobody');
+  assert.equal(inner.modelMove(sa), undefined);
+});

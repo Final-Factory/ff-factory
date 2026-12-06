@@ -27,6 +27,8 @@ export interface ModelMoveDue {
   to: string;
   /** Whose default model it follows, or undefined back on Auto. */
   person?: string;
+  /** Whose work it has in hand (the person a change of whose setting moves it), on Auto too. */
+  owner?: string;
   requests: string[];
   /** Why it has not moved yet when it could not at a message now (mid-turn, a background task), else undefined. */
   wait?: string;

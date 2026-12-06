@@ -2805,7 +2805,10 @@ export class MachineManager {
     // w8703: a new process starts on its person's default model when that is not the model its last one ran on; a live
     // process keeps its model (it is stopped between turns first, SessionManager.moveFor). The record changes only once
     // the spec is made: a start its pool holds (PoolHeldError) changes nothing, and is asked again at the next try.
-    const remodel = s.live || s.info.kind !== 'worker' ? undefined : this.hooks.modelFor?.(s.info);
+    // Not while a start is in flight or its daemon has its turn (review of w8703, finding 1): a second message then reaches
+    // the process the first one started, on the model that start named, so naming another here would log a switch that
+    // never happened and its daemon's next report would put the old model back for good.
+    const remodel = s.live || s.info.kind !== 'worker' || isMidTurn(s.info) || this.starting.has(s.info.id) ? undefined : this.hooks.modelFor?.(s.info);
     const hadModel = s.info.model;
     if (remodel) s.info.model = remodel.model;
     let spec: LaunchSpec;

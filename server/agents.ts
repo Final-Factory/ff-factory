@@ -4209,10 +4209,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * follows nobody. MachineManager.dispatchSend asks this at every start of a worker's process (a resume after a stop, a
    * pause, a limit, CI, a blocker or a check-in), so a stopped worker comes back on the model with no restart of its own.
    */
-  private modelPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; requests: string[] } | undefined {
+  private modelPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[] } | undefined {
     if (i.kind !== 'worker' || !i.machineId || i.modelPinned) return undefined;
+    // Nobody has a default model and nothing was forced on it: no reason to read the ledger (every send asks this).
+    const prefs = this.store.settings.model;
+    if (!i.modelAuto && !Object.keys(prefs ?? {}).some((k) => claudeModelOf(prefs, k))) return undefined;
     const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
-    const starting = this.store.work.get(this.startingFor.get(i.id) ?? '');
+    // w6876: before start_agent links a new worker, the request it was started for; never one that closed since or that
+    // it was moved off (review of w8703, finding 2: a worker with no open request in hand follows nobody).
+    const first = hand.length ? undefined : this.store.work.get(this.startingFor.get(i.id) ?? '');
+    const starting = first && isOpen(first) && !first.movedOff?.[i.id] ? first : undefined;
     // Two people's requests in one session (a take-over, vault.ts sessionPerson): the person its process last ran for.
     const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
     if (!w) return undefined;
@@ -4221,7 +4227,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const want = workerModelWant(i, this.claudeModelFor(person));
     if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
     const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
-    return { ...want, why, ...(want.auto ? {} : { person }), requests: hand.map((x) => x.id) };
+    return { ...want, why, ...(want.auto ? {} : { person }), ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id) };
   }
 
   /**
@@ -4229,14 +4235,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * modelPlan names one. Between turns only (a message sent mid-turn reaches the running process, which finishes its turn on
    * the model it has), not while a background task runs (a build the restart would end) and not while a night runs under it
    * (w8417), as accountMove and codeMove. The restart keeps the conversation; it costs one write of the worker's context to
-   * the new model's prompt cache (docs/vault.md section 4). `ask`: only asked (autoCompact), so the night's log line is not said.
+   * the new model's prompt cache (docs/vault.md section 4). `ask`: only asked (autoCompact), so the night's log line is not
+   * said; a night still answers "no move" there, or its worker would go uncompacted until morning for a move that cannot
+   * happen (review of w8703, finding 3).
    */
   private modelMove(s: SessionHandle, ask = false): string | undefined {
     const i = s.info;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
     const plan = this.modelPlan(i);
     if (!plan) return undefined;
-    if (!ask && this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
+    if (ask ? this.machines.longRunOf(i.machineId, i.id) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
     return `its process runs on ${i.model ?? 'another model'} and ${plan.why}, so it restarts on ${plan.model} before this turn (w8703)`;
   }
 
@@ -4244,6 +4252,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private modelMoved(info: SessionInfo, from: string | undefined, why: string): void {
     const to = info.model ?? '';
     this.modelTried.set(info.id, to);
+    this.dueMemo = undefined;
     if (!info.sdkSessionId) return; // its first process: a start, not a switch
     const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
     const line = this.modelSwitches.record({ sessionId: info.id, title: info.title, from: from ?? 'unknown', to, why: `${why}; its conversation is kept`, requests });
@@ -4257,6 +4266,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * worker that is not ended, with why it has not moved yet when a message now would not move it.
    */
   modelMovesDue(): ModelMoveDue[] {
+    // system_status asks twice and the token warnings every 20 s: one read of the ledger serves them (a change of the
+    // setting and a move clear it).
+    if (this.dueMemo && Date.now() - this.dueMemo.at < 5_000) return this.dueMemo.list;
     const out: ModelMoveDue[] = [];
     // One index of the ledger for every worker (w6336: a scan per worker was seconds).
     const { of, byId } = holdsIndex([...this.store.work.values()]);
@@ -4265,14 +4277,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const mine = of.get(i.id);
       if (!mine && !this.startingFor.has(i.id)) continue;
       const h = holdsOf(i.id, mine ?? [], byId);
-      const hand = [...new Set([...h.held, ...h.paused.keys(), ...h.served])].sort().flatMap((id) => byId.get(id) ?? []);
+      // The order requestsInHand gives the move itself: held and paused first, then served.
+      const hand = [...new Set([...[...new Set([...h.held, ...h.paused.keys()])].sort(), ...[...new Set(h.served)].sort()])].flatMap((id) => byId.get(id) ?? []);
       const plan = this.modelPlan(i, hand);
       if (!plan) continue;
-      const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : undefined;
-      out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
+      const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : undefined;
+      out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), ...(plan.owner ? { owner: plan.owner } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
     }
+    this.dueMemo = { at: Date.now(), list: out };
     return out;
   }
+  private dueMemo: { at: number; list: ModelMoveDue[] } | undefined;
 
   /**
    * Why a message to a worker must wait for its process to restart on the FF Factory code its machine runs now (w1166,
@@ -4498,8 +4513,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       this.store.putSettings({ model: withModelPref(this.store.settings.model, who, value, people, CLAUDE_MODEL_CHOICES, 'the default model') });
       const after = this.claudeModelFor(who) ?? 'auto';
       if (before !== after) {
-        this.modelTried.clear();
-        const due = this.modelMovesDue().filter((d) => !d.person || isSamePerson(d.person, who));
+        // Their workers are asked again; another person's worker whose move did not take is not restarted for this change.
+        for (const sid of [...this.modelTried.keys()]) {
+          const w = this.orchestrators.requestsInHand(sid)[0];
+          if (!w || isSamePerson(this.modelPersonFor(w.id, undefined), who)) this.modelTried.delete(sid);
+        }
+        this.dueMemo = undefined;
+        const due = this.modelMovesDue().filter((d) => isSamePerson(d.owner, who));
         console.log(`default model (w8628): ${who}'s Claude sessions now start on ${after} (was ${before}), set by ${by}; ${due.length} of their workers restart on ${after === 'auto' ? 'their Auto model' : after} at their next turn (w8703)${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}`);
       }
       return after;
@@ -9837,7 +9857,7 @@ ${w.repo ?? ''}
             const out: string[] = [];
             if (model !== undefined) out.push(`default model ${this.setModelPref(who, 'claude', model, `${by.displayName}'s orchestrator`)}`);
             if (gemini_model !== undefined) out.push(`default Gemini model ${this.setModelPref(who, 'gemini', gemini_model, `${by.displayName}'s orchestrator`)}`);
-            const due = model !== undefined ? this.modelMovesDue().filter((d) => !d.person || isSamePerson(d.person, canon)) : [];
+            const due = model !== undefined ? this.modelMovesDue().filter((d) => isSamePerson(d.owner, canon)) : [];
             return `${canon}: ${out.join(', ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn${model !== undefined ? `; ${due.length} of ${other ? 'their' : 'your'} workers restart on it at their next turn, between turns, conversation kept (w8703${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}); a worker a person named a model for ("asked: …") keeps that one` : ''}.`;
           }),
         ),

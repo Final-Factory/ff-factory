@@ -279,7 +279,9 @@ should use Neon", and "The model setting should be per user, as it is today for 
     (w8417); automatic compaction waits for the move, so no `/compact` is paid on the old model first.
   - **A stopped worker** (paused, at a limit, waiting on CI, a blocker or a check-in) takes the model with the start it has
     anyway: `MachineManager.dispatchSend` asks `hooks.modelFor` for every new worker process, so no unblock, check-in or
-    resume brings one back on the old model, and it costs no restart of its own.
+    resume brings one back on the old model, and it costs no restart of its own. A second message sent while that start
+    is still in flight reaches the process the first one started, so it names no other model: a default changed in those
+    seconds moves the worker at its next turn.
   - **Who keeps their model.** A worker a person named a model for (`SessionInfo.modelPinned: "asked"`: `start_agent` with
     `asked: …`, or a dashboard start naming another model than their default; a worker from before the pin was recorded is
     read from its start line on the request, `startedAsked`); the dispatcher's own start for nobody (`"auto"`) and
@@ -288,7 +290,8 @@ should use Neon", and "The model setting should be per user, as it is today for 
   - **Back to Auto.** A worker forced onto a default model keeps the model Auto gave it (`SessionInfo.modelAuto`), and moves
     back to it at its next turn once its person is on Auto again.
   - **A model its account cannot run.** A worker whose new process still reports another model is not restarted for the same
-    model again (`modelTried`), so it never restarts at every turn.
+    model again (`modelTried`), so it never restarts at every turn; its own person's next change of the setting asks it again, another
+    person's change does not.
   - **What it costs.** Prompt caches are per model, so a worker's first turn on the new model writes its whole context to the
     cache instead of reading it. By the list prices in `shared/spend.ts` (sourced, 2026-10-06 table), on Fable that is $12.50
     per million tokens written for a 5-minute entry ($20 for a 1-hour one) against $0.25 read: about $1.2 to $2.0 more per
