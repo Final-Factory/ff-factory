@@ -149,7 +149,7 @@ reboots ("Build the live stage now; it gets its own independent review before it
   held process handle, not by pid). The portal tells the orchestrator and the host's devices once per pid (`stuckAlert`),
   even when a fresh daemon links beside it at once, and once per stuck episode whose reboot a guard held back; the
   machine's panel shows the pid. A supervisor that starts again (an update) keeps telling a leftover from the state file, but
-  only the same process (this node.exe, started before it was left behind). A machine offline 30 minutes whose last state
+  only the same process (one started before it was left behind, held by its handle). A machine offline 30 minutes whose last state
   had `stuckSince` is alerted with or without work waiting, saying a daemon process would not end; a leftover beside a
   working daemon was told when it was left behind, so offline after that is the ordinary alert. Ending it is a person's step
   at that machine (Task Manager or `taskkill /F /PID <pid>` as an administrator, or a restart): FF Factory never reboots for

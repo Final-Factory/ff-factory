@@ -1036,16 +1036,17 @@ try {
   if ($r0.last) { $rebootLast = [pscustomobject]@{ at = Iso (To-Utc $r0.last.at); mode = [string]$r0.last.mode; why = [string]$r0.last.why; stuckSince = $(if ($r0.last.stuckSince) { Iso (To-Utc $r0.last.stuckSince) }) }; if ($r0.last.failed) { $rebootLast | Add-Member -NotePropertyName failed -NotePropertyValue ([string]$r0.last.failed) } }
   if ($r0.lastLiveAt) { $rebootLastLive = To-Utc $r0.lastLiveAt }
   # w8521: a daemon a supervisor before this one left behind (before an update, or a restart of the supervisor) is still told
-  # while it runs. Only the same process: one of this node.exe that started before it was left behind, as Windows hands a freed
-  # pid out again.
+  # while it runs. Only the same process: one that started before it was left behind, as Windows hands a freed pid out again
+  # (not its path: an update may move to another node.exe). Its handle is opened now, so HasExited is read on it, not by pid.
   foreach ($a in @($r0.abandoned)) {
     try {
       $ap = Get-Process -Id ([int]$a.pid) -ErrorAction Stop
-      $left = To-Utc $a.since
-      if ($ap.Path -eq $node -and $ap.StartTime.ToUniversalTime() -le $left -and [string]$a.why) {
+      $leftAt = To-Utc $a.since
+      if ($ap.StartTime.ToUniversalTime() -le $leftAt -and [string]$a.why) {
+        $null = $ap.Handle
         $abandonedProc[$ap.Id] = $ap
-        $abandonedWhy[$ap.Id] = [pscustomobject]@{ pid = $ap.Id; since = Iso $left; why = [string]$a.why }
-        Say "the daemon, pid $($ap.Id), left behind at $(Iso $left), still runs; the portal is still told (w8521)"
+        $abandonedWhy[$ap.Id] = [pscustomobject]@{ pid = $ap.Id; since = Iso $leftAt; why = [string]$a.why }
+        Say "the daemon, pid $($ap.Id), left behind at $(Iso $leftAt), still runs; the portal is still told (w8521)"
       }
     } catch { }
   }

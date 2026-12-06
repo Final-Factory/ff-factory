@@ -1647,7 +1647,7 @@ export class MachineManager {
         id,
         `${name}: a daemon process would not end (pid ${a.pid})`,
         `[machine ${id}] Its supervisor could not end daemon pid ${a.pid} (${a.why}); left behind at ${a.since}, it still runs, and a fresh daemon was started beside it. ` +
-          `Nothing in FF Factory ends it: its supervisor does not try again, and a machine reboots itself only if it opted in (w8513). ` +
+          `Nothing in FF Factory ends it: its supervisor does not try again, and no reboot follows while a daemon works (w8513). ` +
           `A person at ${id} needs to end pid ${a.pid} (Task Manager or taskkill /F /PID ${a.pid}, as an administrator) or restart the machine.`,
       );
     }
