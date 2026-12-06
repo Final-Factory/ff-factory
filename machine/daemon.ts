@@ -2916,13 +2916,21 @@ export class Daemon {
   private async removeGoneNow(): Promise<RemoveGoneAnswer> {
     if (process.platform !== 'win32') return { ok: false, output: '', error: 'firewall_remove_gone is Windows only' };
     if (!this.cfg.root) return { ok: false, output: '', error: `${this.cfg.id} has no worker install (no root): nothing to run it on` };
-    if (this.removeGoneRunning) return { ok: false, output: '', error: 'a removal is already running on this machine; its worker gets its answer' };
+    if (this.removeGoneRunning) return { ok: false, output: '', error: 'a removal is already running on this machine; the worker that started it gets its output' };
     this.removeGoneRunning = true;
     try {
       const appDir = appDirOfConfig(this.cfg);
       log(`w8518: prompt-rules --remove-gone on ${this.cfg.root}, asked by a worker`);
       const a = await runRemoveGone({ node: process.execPath, args: removeGoneCommand({ appDir, root: this.cfg.root, nodeArgs: hostNodeArgs() }), cwd: appDir });
-      log(`w8518: prompt-rules --remove-gone ${a.ok ? 'finished' : `failed: ${a.error}`}`);
+      // w8518 review: keep the whole output here too, so a lost answer (a link drop, a portal restart) loses nothing.
+      const file = path.join(appDir, 'logs', `remove-gone-${new Date().toISOString().replace(/[:.]/g, '-')}.log`);
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, `${a.ok ? 'OK' : `FAILED: ${a.error}`}\n${a.output}\n`);
+      } catch (e) {
+        log(`w8518: could not write ${file}: ${(e as Error).message}`);
+      }
+      log(`w8518: prompt-rules --remove-gone ${a.ok ? 'finished' : `failed: ${a.error}`}; output in ${file}`);
       return a;
     } finally {
       this.removeGoneRunning = false;
@@ -7604,7 +7612,9 @@ export class Daemon {
         return;
       case 'remove_gone_now':
         // w8518: the daemon reads root.json, which an agent account may not (BEAST's), and runs the removal for the worker.
-        void this.removeGoneNow().then((a) => this.send({ type: 'remove_gone_result', id: msg.id, ...a }));
+        void this.removeGoneNow()
+          .catch((e): RemoveGoneAnswer => ({ ok: false, output: '', error: `the daemon's run failed: ${(e as Error)?.message ?? String(e)}` }))
+          .then((a) => this.out({ type: 'remove_gone_result', id: msg.id, ...a }));
         return;
       case 'resumable':
         this.resumable = new Set(msg.sessionIds);

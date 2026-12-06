@@ -1486,7 +1486,7 @@ export class MachineManager {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.removeGoneCalls.delete(id);
-        reject(new Error(`${m.id} did not answer within ${Math.round(ms / 60_000)} min (a daemon from before w8518 does not know the ask)`));
+        reject(new Error(`${m.id} did not answer within ${Math.round(ms / 60_000)} min: the link dropped, the portal restarted, or its daemon is from before w8518 and does not know the ask (a run that did happen keeps its output in the daemon's logs folder, remove-gone-*.log)`));
       }, ms);
       this.removeGoneCalls.set(id, { resolve, reject, timer });
       try {

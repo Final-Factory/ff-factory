@@ -59,12 +59,14 @@ export function runRemoveGone(d: RemoveGoneDeps): Promise<RemoveGoneAnswer> {
     }
     const ms = d.timeoutMs ?? REMOVE_GONE_TIMEOUT_MS;
     const timer = setTimeout(() => {
+      // w8518 review: end the whole tree (worker.ts's PowerShell and its elevated child), not node alone.
       try {
-        child.kill();
+        if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
+        else child.kill();
       } catch {
         /* gone already */
       }
-      done({ ok: false, output: text(), error: `prompt-rules --remove-gone did not end within ${Math.round(ms / 60_000)} min (a UAC prompt nobody answered?); it was ended` });
+      done({ ok: false, output: text(), error: `prompt-rules --remove-gone did not end within ${ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`} (a UAC prompt nobody answered?); it was ended` });
     }, ms);
     child.stdout?.on('data', add);
     child.stderr?.on('data', add);

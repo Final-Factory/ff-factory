@@ -681,6 +681,17 @@ test("w8518: firewall_remove_gone has the worker's own Windows machine's daemon 
   finish({ ok: false, output: 'Before:\nAfter:', error: 'prompt-rules --remove-gone exited 1' });
   await until('the worker hears the failure', () => heard(info.id, '[remove-gone]').length === 2);
   assert.match(heard(info.id, '[remove-gone]')[1]!.text, /failed: prompt-rules --remove-gone exited 1\. Its output:\nBefore:\nAfter:/);
+
+  // After a failed run (a declined UAC prompt is one), no new prompt for a while (w6906).
+  await assert.rejects(tool(), /The last firewall_remove_gone on pc failed .* no new prompt for 15 more min/);
+  assert.equal(asked.length, 2);
+
+  // A request that does not ask for it: refused before anything is asked of the daemon.
+  const w = store.work.get('w1')!;
+  w.title = 'Fix a typo';
+  w.brief = 'Fix the typo on the dashboard.';
+  await assert.rejects(tool(), /only for a request that asks for it/);
+  assert.equal(asked.length, 2);
 });
 
 test("w5929: a disk clean-up request's worker runs machine_cleanup on its own machine, in the background, and hears the result; any other worker is refused", async (t) => {

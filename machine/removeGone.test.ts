@@ -23,7 +23,7 @@ test('w8518: the run answers its whole output in order, ok on exit 0, the exit c
   assert.equal(bad.ok, false);
   assert.equal(bad.error, 'prompt-rules --remove-gone exited 3');
   assert.equal(bad.output, 'Before:');
-  const slow = await runRemoveGone({ node, args: ['-e', "console.log('Before:'); setTimeout(() => {}, 60000)"], cwd: os.tmpdir(), timeoutMs: 1500 });
+  const slow = await runRemoveGone({ node, args: ['-e', "console.log('Before:'); setTimeout(() => {}, 60000)"], cwd: os.tmpdir(), timeoutMs: 5000 });
   assert.equal(slow.ok, false);
   assert.match(slow.error!, /did not end within .* it was ended/);
   assert.equal(slow.output, 'Before:');
