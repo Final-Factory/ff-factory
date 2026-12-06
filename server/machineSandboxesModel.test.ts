@@ -21,6 +21,9 @@ test("w8628: a worker starts on its person's default model; Auto and work for no
   (agents as unknown as { sessions: SessionManager }).sessions.remove(ben.info.id);
   const named = agents.startWorker({ sandbox: 'pc/sb1', prompt: 'work', model: 'haiku', from: 'human', requestedBy: { userId: 'lothsahn', displayName: 'Lothsahn' } });
   assert.equal(named.info.model, 'haiku', 'a model the start names is kept');
+  assert.equal(named.info.modelPinned, 'asked', "w8703: a person's own start naming another model keeps it when their default changes");
+  assert.equal(loth.info.modelAuto, 'opus', 'w8703: a start on the default model remembers the model Auto gives');
+  assert.equal(ben.info.modelAuto, undefined);
   const nobody = agents.startWorker({ sandbox: 'pc/sb2', prompt: 'work', from: 'orchestrator' });
   assert.equal(nobody.info.model, cfg.defaultModel, 'work nobody asked for: Auto');
   (agents as unknown as { sessions: SessionManager }).sessions.remove(named.info.id);

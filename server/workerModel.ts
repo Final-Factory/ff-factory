@@ -37,8 +37,11 @@ export function workerModelChoice(
   a: { model?: string; model_reason?: string },
   from: 'human' | 'orchestrator',
   forced?: string,
-): { model?: string; note: string } {
+): { model?: string; note: string; asked?: true } {
   const model = a.model?.trim().toLowerCase() || undefined;
+  // w8703: a model a person named (a dashboard start on another model than the default, or "asked: <their words>") is
+  // kept on the session (SessionInfo.modelPinned), so a later change of their default model leaves that worker alone.
+  const named = !!model && (isAskedReason(a.model_reason) || (from === 'human' && model !== (forced ?? cfg.defaultModel)));
   // w8628: the person's default model (Settings, "Claude pool") replaces the orchestrator's pick; a model the person named
   // (a dashboard start, or "asked: <their words>") still wins. startWorker puts the forced one on a start that names none.
   if (forced) {
@@ -46,11 +49,65 @@ export function workerModelChoice(
     if (!asked || model === forced) return { model: undefined, note: ` on ${forced} (the person's default model)` };
     if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${forced})`);
     const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
-    return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}` };
+    return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}`, asked: true };
   }
-  if (!model || model === cfg.defaultModel) return { model, note: '' };
+  if (!model || model === cfg.defaultModel) return { model, note: '', ...(named ? { asked: true as const } : {}) };
   if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${cfg.defaultModel})`);
   const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
   if (from === 'orchestrator' && !reason) throw new Error(MODEL_REASON_HELP);
-  return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}` };
+  return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}`, ...(named ? { asked: true as const } : {}) };
+}
+
+/**
+ * The family a model names ("fable" for "fable", "claude-fable-5-2" and "claude-fable-5-2[1m]"), else the name itself in
+ * lower case. A session's `model` is the alias it was started with until its process reports the full id (w8703).
+ */
+export function modelFamily(model: string | undefined): string {
+  const m = (model ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '');
+  return /^claude-(opus|sonnet|haiku|fable|mythos)-/.exec(m)?.[1] ?? m;
+}
+
+/** Whether two model names are the same family ("opus" and "claude-opus-5-5"). */
+export const sameModel = (a: string | undefined, b: string | undefined) => !!a && !!b && modelFamily(a) === modelFamily(b);
+
+/**
+ * w8703 (lothsahn, 2026-12-06: "Can we switch the workers to fable?", "When the model is switched on the UI it should
+ * affect running workers too"): the model a worker's next process starts on when that is not the one it runs on, or
+ * undefined (it keeps its model). `forced` is its person's default model (Settings, "Claude pool"; undefined for Auto and
+ * for work nobody asked for). A worker whose model a person named, or that was started for nobody, keeps it
+ * (`modelPinned`). Back on Auto, a worker a default model moved returns to the model Auto gave it (`modelAuto`); one that
+ * no default ever moved keeps its own. docs/vault.md section 4, "Default model".
+ */
+export function workerModelWant(
+  s: { model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string },
+  forced: string | undefined,
+): { model: string; auto: boolean } | undefined {
+  if (s.modelPinned) return undefined;
+  if (forced) return sameModel(forced, s.model) ? undefined : { model: forced, auto: false };
+  return s.modelAuto && !sameModel(s.modelAuto, s.model) ? { model: s.modelAuto, auto: true } : undefined;
+}
+
+/**
+ * w8703: whether worker `sessionId`'s start line in a request's log names a model a person asked for ("started worker
+ * <id> ... on <model> (asked: ...)", workerModelChoice's note): a worker from before SessionInfo.modelPinned was recorded
+ * keeps that model, as one started since does.
+ */
+export function startedAsked(log: readonly string[] | undefined, sessionId: string): boolean {
+  return (log ?? []).some((l) => l.includes(`started worker ${sessionId} `) && /\(asked\s*:/i.test(l));
+}
+
+/**
+ * w8703: system_status's "N running" part of a token's line, with each agent's model: how many run on each model, and the
+ * first agents by title with theirs ("fable", or "opus, fable from its next turn" when its person's default model moves it).
+ * Empty when nothing runs there.
+ */
+export function agentsOnLine(on: readonly { title: string; model?: string; next?: string }[], show = 3): string {
+  if (!on.length) return '';
+  const name = (m: string | undefined) => modelFamily(m) || 'model unknown';
+  const counts = new Map<string, number>();
+  for (const a of on) counts.set(name(a.model), (counts.get(name(a.model)) ?? 0) + 1);
+  const by = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([m, n]) => `${n} on ${m}`).join(', ');
+  const moving = on.filter((a) => a.next).length;
+  const each = on.slice(0, show).map((a) => `${a.title} [${name(a.model)}${a.next ? `, ${modelFamily(a.next)} from its next turn` : ''}]`);
+  return `${on.length} running (${by}${moving ? `; ${moving} move at their next turn, w8703` : ''}): ${each.join(', ')}${on.length > show ? ', …' : ''}`;
 }

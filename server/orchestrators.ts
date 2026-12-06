@@ -2364,6 +2364,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return { held: pick([...h.held, ...h.paused.keys()]), served: pick(h.served) };
   }
 
+  /** w8703: the open requests worker `sessionId` has in hand (held and paused first, then served), for whose default model it follows. */
+  requestsInHand(sessionId: string): WorkItem[] {
+    const { held, served } = this.inHand(sessionId);
+    return [...new Set([...held, ...served])];
+  }
+
   /**
    * Whose Claude pool worker `sessionId`'s next process starts on (w1031, w1076): the person of the requests it has in hand
    * (vault.ts sessionPerson), not whoever started the session. Undefined when it has none (its requester's, as before).

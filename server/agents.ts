@@ -8,7 +8,8 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { modelChoices, workerModelChoice } from './workerModel.ts';
+import { modelChoices, startedAsked, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
+import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -948,12 +949,14 @@ export class Agents {
     });
     // w1384: a person never gets a bare path to review media from their orchestrator: what a reply names is shown inline.
     store.assistantText = (id, text) => this.inlineForPerson(id, text);
-    this.autoCompact = new AutoCompactor(sessions, cfg, { settleMs: cfg.orchestrator?.compactSettleMs, waitsLong: (i) => this.waitsLong(i), moving: (s) => this.accountMoveWhy(s) });
+    this.autoCompact = new AutoCompactor(sessions, cfg, { settleMs: cfg.orchestrator?.compactSettleMs, waitsLong: (i) => this.waitsLong(i), moving: (s) => this.accountMoveWhy(s) ?? this.modelMove(s, true) });
     // IDLE WORKERS (w384): what keeps one from being stopped to make room, and the reaper of finished ones.
     sessions.keepIdle = (s) => this.keepIdle(s);
     // One person's tokens per turn (w1076): a live worker whose requests changed person restarts on theirs first.
     sessions.accountMove = (s) => this.accountMove(s);
     sessions.codeMove = (s) => this.codeMove(s);
+    // w8703: a worker follows its person's default model: its process restarts on it between turns.
+    sessions.modelMove = (s) => this.modelMove(s);
     // w1376: a computer on hold (config placement.hold) resumes nobody, not even the workers it already has.
     sessions.machineHold = (s) => this.machineHold(s);
     sessions.drainOrphan = (s) => this.drainOrphan(s);
@@ -1407,6 +1410,8 @@ export class Agents {
     machines.hooks = {
       accountOf: (id) => this.launchedAs.get(id),
       personOf: (id) => this.launchedFor.get(id),
+      modelFor: (info) => this.modelPlan(info),
+      modelMoved: (info, from, why) => this.modelMoved(info, from, why),
       specFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.spec(this.standing.require(info.standingId ?? ''));
         if (info.machineSandbox) return this.machineSandboxSpec(info, m, machines.requireSandbox(m.id, info.machineSandbox));
@@ -3606,7 +3611,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
   }
 
-  startWorker(req: { sandbox?: string; machine?: string; prompt: string; title?: string; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; from: 'human' | 'orchestrator'; requestedBy?: Requester; attachments?: AttachmentRef[]; workId?: string }) {
+  startWorker(req: { sandbox?: string; machine?: string; prompt: string; title?: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; effort?: EffortLevel; permissionMode?: PermissionMode; from: 'human' | 'orchestrator'; requestedBy?: Requester; attachments?: AttachmentRef[]; workId?: string }) {
     const files = (req.attachments ?? []).map(publicRef);
     const t = this.target(req.sandbox, req.machine);
     if (req.effort && !EFFORT_LEVELS.includes(req.effort)) throw new Error(`effort must be one of ${EFFORT_LEVELS.join(', ')}`);
@@ -3622,10 +3627,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // Refused before a record is made (w536): every worker runs in a sandbox, this host's own daemon's base clone included.
       throw new Error(this.machines.mainCloneRefusal(m, 'worker'));
     }
+    // w8703: a start on its person's default model remembers the model Auto gives, so a return to Auto moves it back; a
+    // model a person named, and the dispatcher's own start for nobody, are pinned (SessionInfo.modelPinned).
+    const forced = req.modelPinned === 'auto' ? undefined : this.claudeModelFor(this.modelPersonFor(req.workId, req.requestedBy?.userId));
+    const model = req.model || forced || this.cfg.defaultModel;
+    // A person's own start from the dashboard naming another model than the form's preselected one (their default): asked.
+    const pinned = req.modelPinned ?? (req.from === 'human' && req.model && !sameModel(req.model, forced ?? this.cfg.defaultModel) ? ('asked' as const) : undefined);
+    const modelAuto = req.modelAuto ?? (!pinned && forced && sameModel(model, forced) && this.cfg.defaultModel && !sameModel(forced, this.cfg.defaultModel) ? this.cfg.defaultModel : undefined);
     const s = this.machines.createSession(m.id, {
       kind: 'worker',
       title,
-      model: req.model || this.claudeModelFor(this.modelPersonFor(req.workId, req.requestedBy?.userId)) || this.cfg.defaultModel,
+      model,
+      ...(pinned ? { modelPinned: pinned } : {}),
+      ...(modelAuto ? { modelAuto } : {}),
       effort: req.effort,
       permissionMode: req.permissionMode || this.cfg.worker.permissionMode,
       requestedBy: req.requestedBy,
@@ -4179,6 +4193,87 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return true;
   }
 
+  /** w8703: the log of workers moved to another model (server/modelSwitch.ts); index.ts gives it its file. */
+  modelSwitches = new ModelSwitches();
+
+  /** w8703: the model each worker was last started on by a move, so one whose process reports another (an account without that model) is not restarted for it at every turn. */
+  private readonly modelTried = new Map<string, string>();
+
+  /**
+   * The model a worker's next process starts on when that is not the one it runs on (w8703, lothsahn, 2026-12-06: "Can we
+   * switch the workers to fable?", "When the model is switched on the UI it should affect running workers too"): the default
+   * model of the person whose request it has in hand (Settings or set_default_model, read here at every start, so both
+   * reach it), or the model Auto gave it once that person is back on Auto. Undefined: it keeps its model. A worker a person
+   * named a model for ("asked: ...", SessionInfo.modelPinned, or the start line of a worker from before w8703) keeps that
+   * one; the dispatcher's own start for nobody and unattributed work stay on Auto; a worker with no open request in hand
+   * follows nobody. MachineManager.dispatchSend asks this at every start of a worker's process (a resume after a stop, a
+   * pause, a limit, CI, a blocker or a check-in), so a stopped worker comes back on the model with no restart of its own.
+   */
+  private modelPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; requests: string[] } | undefined {
+    if (i.kind !== 'worker' || !i.machineId || i.modelPinned) return undefined;
+    const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
+    const starting = this.store.work.get(this.startingFor.get(i.id) ?? '');
+    // Two people's requests in one session (a take-over, vault.ts sessionPerson): the person its process last ran for.
+    const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
+    if (!w) return undefined;
+    if ([...hand, ...(starting ? [starting] : [])].some((x) => startedAsked(x.log, i.id))) return undefined;
+    const person = this.modelPersonFor(w.id, undefined);
+    const want = workerModelWant(i, this.claudeModelFor(person));
+    if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
+    const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
+    return { ...want, why, ...(want.auto ? {} : { person }), requests: hand.map((x) => x.id) };
+  }
+
+  /**
+   * Why a message to a live, idle worker must wait for its process to restart on another model (w8703, sessions.modelMove):
+   * modelPlan names one. Between turns only (a message sent mid-turn reaches the running process, which finishes its turn on
+   * the model it has), not while a background task runs (a build the restart would end) and not while a night runs under it
+   * (w8417), as accountMove and codeMove. The restart keeps the conversation; it costs one write of the worker's context to
+   * the new model's prompt cache (docs/vault.md section 4). `ask`: only asked (autoCompact), so the night's log line is not said.
+   */
+  private modelMove(s: SessionHandle, ask = false): string | undefined {
+    const i = s.info;
+    if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
+    const plan = this.modelPlan(i);
+    if (!plan) return undefined;
+    if (!ask && this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
+    return `its process runs on ${i.model ?? 'another model'} and ${plan.why}, so it restarts on ${plan.model} before this turn (w8703)`;
+  }
+
+  /** A worker's process was started on another model (machines.hooks.modelMoved): logged like a token switch (w1745), when it had a conversation to keep. */
+  private modelMoved(info: SessionInfo, from: string | undefined, why: string): void {
+    const to = info.model ?? '';
+    this.modelTried.set(info.id, to);
+    if (!info.sdkSessionId) return; // its first process: a start, not a switch
+    const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
+    const line = this.modelSwitches.record({ sessionId: info.id, title: info.title, from: from ?? 'unknown', to, why: `${why}; its conversation is kept`, requests });
+    console.log(line);
+    this.store.append(info.id, { kind: 'system', text: `Its process starts on ${to} (was ${from ?? 'unknown'}), its conversation kept: ${why} (w8703).` });
+    for (const id of requests) this.orchestrators.noteMove(id, line);
+  }
+
+  /**
+   * The workers whose next process starts on another model (w8703), for system_status and set_default_model's answer: every
+   * worker that is not ended, with why it has not moved yet when a message now would not move it.
+   */
+  modelMovesDue(): ModelMoveDue[] {
+    const out: ModelMoveDue[] = [];
+    // One index of the ledger for every worker (w6336: a scan per worker was seconds).
+    const { of, byId } = holdsIndex([...this.store.work.values()]);
+    for (const i of this.store.sessions.values()) {
+      if (i.kind !== 'worker' || !i.machineId || i.modelPinned || i.status === 'error') continue;
+      const mine = of.get(i.id);
+      if (!mine && !this.startingFor.has(i.id)) continue;
+      const h = holdsOf(i.id, mine ?? [], byId);
+      const hand = [...new Set([...h.held, ...h.paused.keys(), ...h.served])].sort().flatMap((id) => byId.get(id) ?? []);
+      const plan = this.modelPlan(i, hand);
+      if (!plan) continue;
+      const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : undefined;
+      out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
+    }
+    return out;
+  }
+
   /**
    * Why a message to a worker must wait for its process to restart on the FF Factory code its machine runs now (w1166,
    * sessions.codeMove). An agent host keeps the code it started with (machine/agentHost.ts: the guard hooks, the system
@@ -4390,7 +4485,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /**
    * Set `person`'s default Claude model ("auto", "fable", "opus", "sonnet") or Antigravity model ("auto", "neon",
-   * "neon-xhigh") (w8628). New sessions start on it; their orchestrator's next turn moves to it; running workers keep theirs.
+   * "neon-xhigh") (w8628). New sessions start on it; their orchestrator's next turn moves to it; their running and idle
+   * workers restart on it between turns (w8703, modelPlan: read from this setting at every start, so the Settings page and
+   * set_default_model both reach them).
    * Returns the value kept. Throws, nothing changed, on an unknown login or value.
    */
   setModelPref(person: string, kind: 'claude' | 'gemini', value: string | null | undefined, by: string): string {
@@ -4400,7 +4497,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const before = this.claudeModelFor(who) ?? 'auto';
       this.store.putSettings({ model: withModelPref(this.store.settings.model, who, value, people, CLAUDE_MODEL_CHOICES, 'the default model') });
       const after = this.claudeModelFor(who) ?? 'auto';
-      if (before !== after) console.log(`default model (w8628): ${who}'s Claude sessions now start on ${after} (was ${before}), set by ${by}`);
+      if (before !== after) {
+        this.modelTried.clear();
+        const due = this.modelMovesDue().filter((d) => !d.person || isSamePerson(d.person, who));
+        console.log(`default model (w8628): ${who}'s Claude sessions now start on ${after} (was ${before}), set by ${by}; ${due.length} of their workers restart on ${after === 'auto' ? 'their Auto model' : after} at their next turn (w8703)${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}`);
+      }
       return after;
     }
     const before = geminiChoiceOf(this.store.settings.geminiModel, who);
@@ -6124,7 +6225,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       this.orchestrators.movedForRoom(w, info, hb);
       const t = { machine: to, machineSandbox: sb.id };
       const prompt = `${head}${requestAsFiled(w, head)}${this.handoverFor(w, t, agent ? undefined : branch)}${w.source ? workerRules(w, agent ? this.sandboxBranchOf(t) : branch) : ''}${requestLineRule(w)}`;
-      const s = this.startWorker({ sandbox: key, prompt, title: info.title, model: info.model, ...(info.effort ? { effort: info.effort } : {}), permissionMode: info.permissionMode, from: 'orchestrator', ...(info.requestedBy ? { requestedBy: info.requestedBy } : {}), workId: w.id });
+      const s = this.startWorker({ sandbox: key, prompt, title: info.title, model: info.model, ...(info.modelPinned ? { modelPinned: info.modelPinned } : {}), ...(info.modelAuto ? { modelAuto: info.modelAuto } : {}), ...(info.effort ? { effort: info.effort } : {}), permissionMode: info.permissionMode, from: 'orchestrator', ...(info.requestedBy ? { requestedBy: info.requestedBy } : {}), workId: w.id });
       if (s.info.status === 'error') throw new Error(`its session ${s.info.id} did not start: ${s.info.statusDetail}`);
       try {
         this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)} in ${key}: moved from worker ${info.id} on ${info.machineId}/${info.machineSandbox}, since ${hold} (w2046)`, { moved: true });
@@ -7896,7 +7997,7 @@ A report is for a person who asked for one, and people want very few. File one w
       const others = legs.map((x, k) => `leg ${k + 1}${k ? '' : ' (host)'} ${x.label}`).join(', ');
       const role = `\n\n## Your leg of this pair run (w1945)\n${legs.length === 1 ? `You are the only leg of this pair run, in ${l.label}: run the host and the client on this computer, side by side (an ffnightly.py MP scenario on the default lab starts both), the host held at 20 fps with --slow-host 20 (w4596). No other leg or worker is waiting for you, so there is nobody to message_pair.` : `You are leg ${i + 1} of ${legs.length}${i ? ', a client: join the host once it says it listens' : ', the host: start the run and say where it listens'}, in ${l.label}. The legs, all started together just now: ${others}. Talk to the other legs with \`mcp__machine__message_pair\` (each message reaches every other leg's worker; theirs come back to you as messages, and a message resumes a leg that ended its turn): the host says its address and port once it listens, a client says when it has joined. Wait for each other in one call (an until loop) or end your turn; never poll with short check-ins. Build and run the same commit on every leg.`} ${PLAYERS_IN_SANDBOX}${w.pair?.for ? `. The host leg ends with the result in a line "For ${w.pair.for}:" (what ran, the commit every leg ran, what the check compared and found, any desync report files), which resumes ${w.pair.for}'s worker` : ''}. ${legs.length > 1 ? 'A leg that fails says so to the others with message_pair before it ends. ' : ''}Every leg ends with DONE: ${w.id} once the run is over (Learned: as the request rules say).${this.cachedPlayerLine(w, l.machine) || this.fetchPlayerLine(w, l.machine)}`;
       const prompt = `${a.prompt}${role}${requestAsFiled(w, a.prompt)}${this.handoverFor(w, this.target(l.ref), handed.branch)}${w.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(l.ref))) : ''}${requestLineRule(w)}`;
-      const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: picked.model, effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
+      const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: picked.model, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
       if (s.info.status === 'error') {
         for (const x of started) this.sessions.get(x.session)?.stop();
         throw new Error(`leg ${i + 1} on ${l.label} did not start: ${s.info.statusDetail}.${started.length ? ` The leg${started.length > 1 ? 's' : ''} started before it (${started.map((x) => x.session).join(', ')}) ${started.length > 1 ? 'were' : 'was'} stopped, so no sandbox waits for a pair that is not running.` : ''} Start the pair again on free sandboxes, or queue it.`);
@@ -9046,9 +9147,8 @@ A report is for a person who asked for one, and people want very few. File one w
             // Work nobody asked for: the dispatcher's start with no request, on the system payer (its brief puts a restart or a
             // stuck editor there), stays on Auto; decided once here and passed to startWorker, which does not work it out again.
             const modelBy = actor(a.for_user, a.work_id).userId;
-            const forcedModel = this.claudeModelFor(
-              this.modelPersonFor(a.work_id, ctx.role === 'dispatcher' && !a.work_id && isSamePerson(modelBy, this.identity.systemPayer().userId) ? undefined : modelBy),
-            );
+            const forNobody = ctx.role === 'dispatcher' && !a.work_id && isSamePerson(modelBy, this.identity.systemPayer().userId);
+            const forcedModel = this.claudeModelFor(this.modelPersonFor(a.work_id, forNobody ? undefined : modelBy));
             const picked = workerModelChoice(this.cfg, a, from, forcedModel);
             // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
             if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
@@ -9180,7 +9280,7 @@ ${w.repo ?? ''}
               // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
               // The request as filed goes with every brief (w496), then the intake rules and the PR line.
               const prompt = `${a.prompt}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}`;
-              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? forcedModel ?? this.cfg.defaultModel, effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? forcedModel ?? this.cfg.defaultModel, ...(picked.asked ? { modelPinned: 'asked' as const } : forNobody ? { modelPinned: 'auto' as const } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
               const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
               if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
               if (newOn) this.lastPlaced = newOn;
@@ -9712,7 +9812,7 @@ ${w.repo ?? ''}
         ),
         tool(
           'set_default_model',
-          "Set your person's default models (w8628, docs/vault.md section 4, \"Default model\"), the same as their Settings, \"Claude pool\". model: \"auto\" (the default: today's per-role models, Opus for you, and Opus or Sonnet for each worker as the dispatcher picks), or \"fable\", \"opus\" or \"sonnet\" to put all of their Claude work on it: you (from your next turn), and the workers, and ops jobs started for them from now on (a running worker keeps its model; a start where the person named a model, \"asked: …\", keeps that). gemini_model: the Antigravity CLI's (agy) model for their Google accounts: \"auto\" (agy's default, Neon), \"neon\" (gemini-4-neon) or \"neon-xhigh\" (gemini-4-neon-xhigh). The dispatcher and work nobody asked for stay on Auto. Only when your person asks for it, in their own words.",
+          "Set your person's default models (w8628, docs/vault.md section 4, \"Default model\"), the same as their Settings, \"Claude pool\". model: \"auto\" (the default: today's per-role models, Opus for you, and Opus or Sonnet for each worker as the dispatcher picks), or \"fable\", \"opus\" or \"sonnet\" to put all of their Claude work on it: you (from your next turn), and the workers, and ops jobs started for them from now on; their running, idle and stopped workers restart on it too, each at its next turn, between turns and never mid-turn, its conversation kept (w8703: one prompt-cache write of its context per worker; the answer says how many move). A worker the person named a model for (a start with \"asked: …\") keeps that. gemini_model: the Antigravity CLI's (agy) model for their Google accounts: \"auto\" (agy's default, Neon), \"neon\" (gemini-4-neon) or \"neon-xhigh\" (gemini-4-neon-xhigh). The dispatcher and work nobody asked for stay on Auto. Only when your person asks for it, in their own words.",
           {
             model: z.string().optional().describe('"auto", "fable", "opus" or "sonnet".'),
             gemini_model: z.string().optional().describe('"auto", "neon" or "neon-xhigh".'),
@@ -9737,7 +9837,8 @@ ${w.repo ?? ''}
             const out: string[] = [];
             if (model !== undefined) out.push(`default model ${this.setModelPref(who, 'claude', model, `${by.displayName}'s orchestrator`)}`);
             if (gemini_model !== undefined) out.push(`default Gemini model ${this.setModelPref(who, 'gemini', gemini_model, `${by.displayName}'s orchestrator`)}`);
-            return `${canon}: ${out.join(', ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn; running workers keep theirs.`;
+            const due = model !== undefined ? this.modelMovesDue().filter((d) => !d.person || isSamePerson(d.person, canon)) : [];
+            return `${canon}: ${out.join(', ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn${model !== undefined ? `; ${due.length} of ${other ? 'their' : 'your'} workers restart on it at their next turn, between turns, conversation kept (w8703${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}); a worker a person named a model for ("asked: …") keeps that one` : ''}.`;
           }),
         ),
         tool(
