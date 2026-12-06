@@ -1441,7 +1441,7 @@ export const ADMISSION_ASK_WAIT_MS = 90_000;
  * Others' cold builds count only for a live holder within FFU_COLD_PENDING_MS of its take; a walk cut off by its time
  * counts as a full target (it never makes a need).
  */
-function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[] | 'new'): FfuSlot | undefined {
+function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[] | 'new', more?: () => FfuSlot[]): FfuSlot | undefined {
   const first = cands === 'new' ? undefined : cands[0];
   const a = d.admission;
   const mode = a?.mode() ?? 'off';
@@ -1467,7 +1467,8 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   let pick = first;
   let v = judge(first);
   if (mode === 'on' && !v.fits && cands !== 'new') {
-    for (const s of cands.slice(1)) {
+    // `more` (free slots outside the take's order) is only built here: its git status per slot is paid only for a refusal.
+    for (const s of [...cands.slice(1), ...(more?.() ?? []).filter((x) => !cands.includes(x))]) {
       const w = judge(s);
       if (!w.fits) continue;
       pick = s;
@@ -1742,7 +1743,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       const sorted = pool.sort((a, b) => (cont(a) && cont(b) ? corder(a, b) : cont(a) !== cont(b) ? Number(cont(a)) - Number(cont(b)) : used(b) - used(a)));
       // w8726: before any rescue or reset: under "on" the first of them whose build the disk can hold, else a free slot outside
       // that order with no work to rescue (a full target of another branch rebuilds inside what it has), else the take waits.
-      pick = sorted.length ? admit(d, st, o, [...sorted, ...clean(free).filter((s) => !sorted.includes(s)).sort((a, b) => used(b) - used(a))]) : undefined;
+      pick = sorted.length ? admit(d, st, o, sorted, () => clean(free).sort((a, b) => used(b) - used(a))) : undefined;
       // No other slot to lease (or at the cap): a slot of your own with no work switches to the branch, the least used first.
       const own = () => [...held].reverse().find((s) => !checkoutWork(d, s.id));
       if (!pick && held.length && (held.length >= FFU_SLOTS_PER_WORKER || st.slots.length >= d.max)) {
