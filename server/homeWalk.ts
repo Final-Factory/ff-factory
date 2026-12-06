@@ -106,10 +106,11 @@ const sizing = new Map<string, Promise<unknown>>();
 export async function boundedSizes<T extends { path: string; why: string }>(
   items: T[],
   size: (p: string, stop: () => boolean) => Promise<number>,
-  o: { ms?: number; stepMs?: number } = {},
+  o: { ms?: number; stepMs?: number; what?: string } = {},
 ): Promise<(T & { bytes: number })[]> {
   const ms = o.ms ?? LISTED_SIZE_MS;
   const end = Date.now() + (o.stepMs ?? LISTED_STEP_MS);
+  const what = o.what ?? 'the listed step';
   const out: (T & { bytes: number })[] = [];
   const passed: string[] = [];
   const unmeasured = (l: T, why: string) => {
@@ -118,7 +119,7 @@ export async function boundedSizes<T extends { path: string; why: string }>(
   };
   for (const l of items) {
     if (Date.now() >= end) {
-      unmeasured(l, `the listed step's ${Math.round((o.stepMs ?? LISTED_STEP_MS) / 1000)} s were up`);
+      unmeasured(l, `${what}'s ${Math.round((o.stepMs ?? LISTED_STEP_MS) / 1000)} s were up`);
       continue;
     }
     if (sizing.has(l.path)) {
@@ -146,9 +147,9 @@ export async function boundedSizes<T extends { path: string; why: string }>(
     void walk.finally(() => {
       if (sizing.get(l.path) === walk) sizing.delete(l.path);
     });
-    unmeasured(l, left < ms ? `the listed step's ${Math.round((o.stepMs ?? LISTED_STEP_MS) / 1000)} s were up during its walk` : `its walk did not finish in ${Math.round(wait / 1000)} s`);
+    unmeasured(l, left < ms ? `${what}'s ${Math.round((o.stepMs ?? LISTED_STEP_MS) / 1000)} s were up during its walk` : `its walk did not finish in ${Math.round(wait / 1000)} s`);
   }
-  if (passed.length) say(`clean-up: the listed step left ${passed.length} path(s) unmeasured (w8623): ${passed.slice(0, 5).join(', ')}${passed.length > 5 ? ', ...' : ''}`);
+  if (passed.length) say(`clean-up: ${what} left ${passed.length} path(s) unmeasured (w8623): ${passed.slice(0, 5).join(', ')}${passed.length > 5 ? ', ...' : ''}`);
   return out;
 }
 
