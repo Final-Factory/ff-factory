@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type fs from 'node:fs';
 import path from 'node:path';
-import { guardedMediaFolder, homeWalkEntries, stuckHomeFolders, useHomeWalkLog } from './homeWalk.ts';
+import { HOME_WALK_MAX_STUCK, guardedMediaFolder, homeWalkEntries, stuckHomeFolders, useHomeWalkLog } from './homeWalk.ts';
 
 const home = path.resolve('/Users/someone');
 const dirent = (name: string) => ({ name, isDirectory: () => true }) as fs.Dirent;
@@ -55,4 +55,24 @@ test('w8616: a refused folder is unreadable at once, as before', async () => {
   const read = () => Promise.reject(Object.assign(new Error('EPERM'), { code: 'EPERM' }));
   assert.deepEqual(await homeWalkEntries(path.join(home, 'Refused'), { roots: [home], platform: 'darwin', ms: 30, read }), []);
   assert.deepEqual(stuckHomeFolders(), []);
+});
+
+test('w8616: never more than HOME_WALK_MAX_STUCK folders stuck: past it nothing more is read, and the caller is told', async (t) => {
+  useHomeWalkLog(() => undefined);
+  t.after(() => useHomeWalkLog((l) => console.warn(l)));
+  const answers: ((v: fs.Dirent[]) => void)[] = [];
+  const never = () => new Promise<fs.Dirent[]>((res) => answers.push(res));
+  let late = 0;
+  const onLate = () => late++;
+  for (let n = 0; n < HOME_WALK_MAX_STUCK; n++) await homeWalkEntries(path.join(home, `Cap${n}`), { roots: [home], platform: 'linux', ms: 5, onLate, read: never });
+  assert.equal(stuckHomeFolders().length, HOME_WALK_MAX_STUCK);
+  assert.equal(late, HOME_WALK_MAX_STUCK);
+  let reads = 0;
+  assert.deepEqual(await homeWalkEntries(path.join(home, 'Fine'), { roots: [home], platform: 'linux', ms: 5, onLate, read: async () => (reads++, [dirent('x')]) }), []);
+  assert.equal(reads, 0, 'a third thread is not risked');
+  assert.equal(late, HOME_WALK_MAX_STUCK + 1);
+  for (const a of answers) a([]);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(stuckHomeFolders(), []);
+  assert.equal((await homeWalkEntries(path.join(home, 'Fine'), { roots: [home], platform: 'linux', ms: 5, onLate, read: async () => [dirent('x')] })).length, 1);
 });
