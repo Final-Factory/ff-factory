@@ -1670,21 +1670,26 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
     gone rule never takes a light folder's cache: a light folder stays listed (idle) until it is deleted, and its id is
     reused. On 2026-12-06 w8581 freed about 19 GB of V: on LothDesktop by hand from 18 such caches (2.6 to 13.8 GB each).
     In the same gone lane, a folder under `cache/slots` is dead when all of these hold:
-    - its sandbox is a light folder (`agentN`) the pool lists as idle, or one the pool no longer lists, not on disk, whose
-      folder is younger than `GONE_MS` (older ones are the gone rule's);
-    - no worker of that sandbox runs, has a host running, or is still waited for by a request (`resumable`); an agent host
-      with no entry in the daemon counts every sandbox in use; a check that throws counts as in use;
-    - it is a plain folder, not a link, and its uv clone is not being pruned;
+    - its sandbox is a light folder (`agentN`) the pool lists as idle, or a light folder the pool no longer lists, not on
+      disk, whose folder is younger than `GONE_MS` (older ones are the gone rule's);
+    - the daemon has its welcome and the ledger's owners, and no session of the ledger with a request not closed works in
+      that sandbox (this covers a stopped worker after a daemon restart). No entry of that sandbox runs (its process or agent
+      host) or is waited for (`resumable`). An agent host whose sandbox the daemon does not know counts every sandbox in use,
+      and so does a check that throws;
+    - it is a plain folder, not a link, its uv clone is not being pruned, and the clones' lane is not making or refreshing it;
     - nothing in it two levels down changed for 2 h (`DEAD_MS`).
 
     Game sandboxes (`slotN`) are never judged, so their warm caches stay. daemon.json `deadSlotCacheMode` sets what
     happens, and takes effect at the daemon's next start (its start line says the mode):
-    - `"warn"` (the default) logs each dead cache once, with its size, and lists it in the cleanup facts
-      (`deadSlotCaches`), so `ff-leftovers` shows it as a DELETE row (`slot-cache`, judged again there: a folder written
-      within 2 h stays KEEP).
-    - `"on"` also removes it, as the gone rule does: inUse is checked again just before the rename, then the folder is
-      renamed, merged back and removed. The clones' pass then makes no clone for an idle light folder with no cache folder
-      (otherwise it would be made only to be removed again 2 h later). `ensure()` clones it when an agent starts there.
+    - `"warn"` (the default) logs each dead cache once, with its size measured off the daemon's loop, and lists it in the
+      cleanup facts (`deadSlotCaches`). `ff-leftovers` shows it as a KEEP row of kind `slot-cache` saying it is dead and
+      that the daemon would remove it under `"on"`. It is never a DELETE row: a worker's plain delete has no merge-back and
+      no last check, and under warn it would enforce the rule.
+    - `"on"` also removes it, as the gone rule does: the in-use check runs again just before the rename, then the folder is
+      renamed, merged back and removed. Under `"on"` the clones' pass neither refreshes an idle light folder's cache nor
+      clones one for an idle light folder with no cache folder (otherwise it would be made only to be removed again 2 h
+      later). A worker that starts there makes the folder busy, so it gets a clone at the clones' next pass, and its tools
+      fill a cold cache until then. A newly made light folder is cloned at once (`ensure()`).
     - `"off"` is the way back: nothing is judged or listed, as before w8594.
 
     Turning it `"on"` is lothsahn's call.

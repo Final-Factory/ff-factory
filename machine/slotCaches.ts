@@ -293,8 +293,8 @@ export interface SlotCachesDeps {
   inUse?: (id: string) => boolean;
   /** w8594: how long a dead slot cache must be untouched before the rule takes it (default DEAD_MS). */
   deadMs?: number;
-  /** w8594: a folder's bytes, for the warn line (default entrySize). */
-  sizeOf?: (dir: string) => number;
+  /** w8594: a folder's bytes, for the warn line (default treeBytes, off the loop). */
+  sizeOf?: (dir: string) => Promise<number>;
 }
 
 /**
@@ -667,7 +667,9 @@ export class SlotCaches {
    * w8088: the gone sandboxes' lane (pruneGone), apart from busy, so a refresh that runs long, or whose copy or remove
    * never answers, no longer holds the removal of folders that no sandbox uses. The two lanes touch different folders:
    * pass, ensure and the uv prunes only listed sandboxes' folders, pruneGone only folders of sandboxes neither listed nor
-   * on disk; both may add entries to a seed, each by a rename or a link that never replaces one.
+   * on disk; both may add entries to a seed, each by a rename or a link that never replaces one. w8594: pruneDead removes
+   * idle light folders' folders too, never the one the clones' lane makes or refreshes now (making), and under "on" pass
+   * neither refreshes an idle light folder nor clones one with no folder.
    */
   private pruning = false;
   /** w8088: when the clones' lane took busy, and the step it is at, for the line of a tick that has run STUCK_MS. */
@@ -759,7 +761,11 @@ export class SlotCaches {
     this.pruning = true;
     try {
       const all = await this.readSandboxes();
-      if (!all) return undefined;
+      // review w8594 8: a failed read judges nothing dead, so ff-leftovers lists nothing from an old pass
+      if (!all) {
+        this.deadIds = [];
+        return undefined;
+      }
       const lines = [await this.pruneGone(new Set(all.map((s) => s.id))), await this.pruneDead(all)].filter(Boolean);
       return lines.length ? lines.join("; ") : undefined;
     } finally {
@@ -1162,6 +1168,11 @@ export class SlotCaches {
     return this.deadIds.filter((id) => !this.inUse(id));
   }
 
+  /** w8594: a worker uses `id`'s sandbox (inUse), or this keeper's other lane works in its folder now. */
+  private busyWith(id: string): boolean {
+    return this.inUse(id) || this.pruningUv(id) || this.making === id.toLowerCase();
+  }
+
   /** w8594: inUse; a throw counts as in use. */
   private inUse(id: string): boolean {
     try {
@@ -1174,10 +1185,10 @@ export class SlotCaches {
   /**
    * w8594: the dead slot caches. A folder in cache/slots is dead when:
    * - its sandbox is a light folder (agentN) the pool lists as idle (no live agent, no editor, nothing holding its tree), or
-   *   a sandbox the pool no longer lists and that is not on disk (stillThere) whose folder is younger than GONE_MS (older
-   *   ones are pruneGone's);
+   *   a light folder the pool no longer lists and that is not on disk (stillThere) whose folder is younger than GONE_MS
+   *   (older ones are pruneGone's);
    * - no worker that runs, or that a request still waits for, belongs to that sandbox (inUse);
-   * - it is a plain folder, not a link, and its uv clone is not being pruned;
+   * - it is a plain folder, not a link, and neither its uv clone is being pruned nor the clones' lane makes it (busyWith);
    * - nothing in it, two levels down, changed for DEAD_MS.
    * Game sandboxes (slotN) are never judged: their warm caches stay. "warn" logs each once with its size; "on" removes it as
    * pruneGone does (removeAway: renamed, merged back into the seeds, removed), checking inUse again just before.
@@ -1204,16 +1215,18 @@ export class SlotCaches {
       if (!okSandboxId(id) || id.startsWith(".")) continue;
       const dir = path.join(slots, id);
       if (isLink(dir) || !e.isDirectory()) continue;
+      // review w8594 6: light folders only, listed or not; a game sandbox's (slotN) cache is never this rule's
+      if (!LIGHT_SANDBOX.test(id)) continue;
       const s = listed.get(id.toLowerCase());
       let why: string;
       if (s) {
-        if (!LIGHT_SANDBOX.test(id) || !s.idle) continue;
+        if (!s.idle) continue;
         why = "its light folder is idle";
       } else {
         if (this.stillThere(id)) continue;
-        why = "the pool no longer lists its sandbox";
+        why = "the pool no longer lists its light folder";
       }
-      if (this.inUse(id) || this.pruningUv(id)) continue;
+      if (this.busyWith(id)) continue;
       const touched = lastTouched(dir);
       const age = this.now() - touched;
       if (age < deadMs || (!s && age >= goneMs)) continue;
@@ -1225,9 +1238,12 @@ export class SlotCaches {
       const fresh = found.filter((f) => this.deadWarned.get(f.id.toLowerCase()) !== f.touched);
       if (!fresh.length) return undefined;
       let total = 0;
-      const parts = fresh.map((f) => {
+      // review w8594 3: measured off the loop (a dead clone is 80k to 110k files; entrySize's walk blocked 8 to 13 s each)
+      const sizes: number[] = [];
+      for (const f of fresh) sizes.push(await (this.d.sizeOf ?? treeBytes)(f.dir).catch(() => 0));
+      const parts = fresh.map((f, i) => {
         this.deadWarned.set(f.id.toLowerCase(), f.touched);
-        const b = (this.d.sizeOf ?? ((d: string) => entrySize(d).bytes))(f.dir);
+        const b = sizes[i]!;
         total += b;
         return `${f.id} ${(b / 2 ** 30).toFixed(1)} GB (untouched ${hours(f.touched)}, ${f.why})`;
       });
@@ -1242,14 +1258,14 @@ export class SlotCaches {
       if ((this.goneRetryAt.get(f.id) ?? -Infinity) > this.now()) continue;
       if (this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS)) break;
       // checked again right before the rename: a worker may have started there since the list was read
-      if (this.inUse(f.id) || this.pruningUv(f.id) || lastTouched(f.dir) !== f.touched) continue;
+      if (this.busyWith(f.id) || lastTouched(f.dir) !== f.touched) continue;
       const r = await this.removeAway(f.id, f.dir);
       if ("removed" in r) removed.push(`${r.removed} (untouched ${hours(f.touched)}, ${f.why})`);
       else failed.push(r.failed);
     }
     this.deadIds = this.deadIds.filter((id) => fs.existsSync(path.join(slots, id)));
     if (!removed.length && !failed.length) return undefined;
-    const l = `slot caches: removed ${removed.length} dead slot cache${removed.length === 1 ? "" : "s"}${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}; no worker ran or waited in their sandboxes, and an agent that starts there later gets a fresh clone of the seeds (w8594)`;
+    const l = `slot caches: removed ${removed.length} dead slot cache${removed.length === 1 ? "" : "s"}${removed.length ? `: ${removed.join(", ")}` : ""}${failed.length ? `; failed, tried again in ${RETRY_MS / 60_000} min: ${failed.join("; ")}` : ""}; no worker ran or waited in their sandboxes, and a worker that starts there later gets a fresh clone of the seeds at the clones' next pass (w8594)`;
     this.d.log(l);
     return l;
   }
@@ -1285,6 +1301,8 @@ export class SlotCaches {
           s.idle &&
           due(s.id) &&
           !waitsForEnsure(s) &&
+          // review w8594 5: under on an idle light folder's cache is not refreshed: the dead rule takes it once 2 h old
+          !(this.d.deadMode === "on" && LIGHT_SANDBOX.test(s.id)) &&
           !this.pruningUv(s.id) &&
           this.now() -
             (readMarker(slotCacheDir(this.d.root, s.id))?.made ?? 0) >
@@ -1308,12 +1326,15 @@ export class SlotCaches {
    */
   private async attempt(sandbox: string, refresh: boolean, until?: number): Promise<string> {
     try {
+      this.making = sandbox.toLowerCase();
       return await this.make(sandbox, refresh, until);
     } catch (e) {
       this.retryAt.set(sandbox, this.now() + RETRY_MS);
       const l = `slot caches: ${sandbox}: ${(e as Error).message}; tried again in ${RETRY_MS / 60_000} min (w6284)`;
       this.d.log(l);
       return l;
+    } finally {
+      this.making = undefined;
     }
   }
 
@@ -1322,6 +1343,9 @@ export class SlotCaches {
    * first, then replace each clone. A tool whose seed is missing gets an empty folder. `until` (ensure, w6393): when the
    * light folder's create answered and its worker may run; past it a cache folder that is there is never replaced.
    */
+  /** review w8594 5: the sandbox the clones' lane makes or refreshes now (lowercased): pruneDead leaves its folder alone. */
+  private making?: string;
+
   async make(sandbox: string, refresh: boolean, until?: number): Promise<string> {
     const dir = slotCacheDir(this.d.root, sandbox);
     fs.mkdirSync(dir, { recursive: true });
@@ -1824,4 +1848,28 @@ export function watchShared(
   return () => {
     for (const w of ws) w.close();
   };
+}
+
+/**
+ * w8594 (review 3): the bytes of the files under `dir` by their sizes, read with fs.promises so the daemon's loop keeps
+ * running (a dead slot cache is 80k to 110k files). Links are counted, never followed; an unreadable entry counts 0.
+ */
+export async function treeBytes(dir: string): Promise<number> {
+  let total = 0;
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop()!;
+    let es: fs.Dirent[];
+    try {
+      es = await fs.promises.readdir(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of es) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else if (e.isFile()) total += await fs.promises.lstat(p).then((st) => st.size, () => 0);
+    }
+  }
+  return total;
 }

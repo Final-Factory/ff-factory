@@ -2959,9 +2959,9 @@ export class Daemon {
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
-      // w8594: the dead slot caches (slotCaches.ts pruneDead), DELETE rows in ff-leftovers unless the rule is off
+      // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on
       ...(this.cfg.root && deadSlotCacheMode(this.cfg.deadSlotCacheMode) !== 'off' && this.slotCachesMemo
-        ? { deadSlotCaches: this.slotCachesMemo.deadCaches() }
+        ? { deadSlotCaches: this.slotCachesMemo.deadCaches(), deadSlotCacheMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode) as 'warn' | 'on' }
         : {}),
     };
   }
@@ -7383,21 +7383,25 @@ export class Daemon {
     return switchHoldRefusal(sb.id, { nights, runs: slotRunsFor(holds.reqs, sb.id, sb.path, platform), batch: batchUnityIn(holds.unity, sb.path, platform) });
   }
 
-  /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
   /**
-   * w8594: a worker of `id` (any case) runs, its host runs, or a request still waits for it (resumable): its slot cache is
-   * never judged dead. A host with no entry here, whose sandbox is unknown, counts every light folder in use.
+   * w8594: whether `id`'s slot cache must stay (names compared without case): true until the portal's welcome and while it
+   * never said who waits (owners); a session of the ledger with a request not closed works there (owners: also a stopped
+   * worker, after a daemon restart, that has no entry here; review w8594 2); an entry there runs (sessionLive: its process
+   * or agent host) or a request waits for it (resumable); or an agent host runs whose sandbox is unknown here (no entry
+   * with a spec), which counts every sandbox in use.
    */
   private sandboxInUse(id: string): boolean {
+    if (!this.welcomed || !this.owners) return true;
     const lower = id.toLowerCase();
+    if (Object.values(this.owners).some((o) => o.sandbox?.toLowerCase() === lower)) return true;
     for (const [sid, e] of this.entries) {
-      if (e.spec?.sandbox?.toLowerCase() !== lower) continue;
-      if (e.s.live || this.resumable.has(sid) || this.hostSessions.has(sid)) return true;
+      if (e.spec?.sandbox?.toLowerCase() === lower && (this.sessionLive(sid) || this.resumable.has(sid))) return true;
     }
-    if (this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.has(h.sessionId))) return true;
+    if (this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId))) return true;
     return false;
   }
 
+  /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
   private liveIn(sandbox: string | undefined) {
     return [...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox === sandbox).length;
   }

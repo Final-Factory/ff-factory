@@ -70,10 +70,14 @@ export interface CleanupFacts {
   seedTrim?: boolean;
   /**
    * w8594: the slot caches (<root>/cache/slots/<id>) the daemon's dead-cache rule judged dead (machine/slotCaches.ts pruneDead:
-   * an idle light folder's or a just-gone sandbox's, untouched DEAD_MS, no worker running or waited for there). Each is a
-   * DELETE row; absent (the rule off, or a daemon from before w8594): every slot cache stays KEEP, as before.
+   * an idle light folder's or a just-gone one's, untouched DEAD_MS, no worker running or waited for there). Each is a KEEP
+   * row of kind slot-cache that says so: the daemon removes it itself under "on" (renamed, merged back into the seeds,
+   * checked again just before), never a worker's plain delete (review w8594 1: under warn that delete would enforce the
+   * rule). Absent (the rule off, or a daemon from before w8594): the shared caches' KEEP row, as before.
    */
   deadSlotCaches?: string[];
+  /** w8594: the dead-cache rule's mode, with deadSlotCaches. */
+  deadSlotCacheMode?: 'warn' | 'on';
 }
 
 export interface FolderRow {
@@ -620,9 +624,10 @@ export async function judgePlayerCachePath(p: string, f: CleanupFacts, now: numb
 export const DEAD_SLOT_CACHE_MS = 2 * 3600_000;
 
 /**
- * w8594: the verdict for <root>/cache/slots/<id> when the daemon's rule named it dead (CleanupFacts.deadSlotCaches); undefined
- * leaves it to the shared caches' KEEP. Kept still when its folder is a link or anything in it (two levels down, as the daemon
- * reads it) changed within DEAD_SLOT_CACHE_MS: an agent started there since the facts were written.
+ * w8594: the row for <root>/cache/slots/<id> when the daemon's rule named it dead (CleanupFacts.deadSlotCaches); undefined
+ * leaves it to the shared caches' KEEP. Always KEEP: the daemon removes it (under "on"), merging what it downloaded back into
+ * the seeds first. It says whether it is still dead here: a link, or anything in it (two levels down, as the daemon reads it;
+ * an entry that cannot be read counts as written now) changed within DEAD_SLOT_CACHE_MS, is not.
  */
 function deadSlotCacheWhy(id: string, f: CleanupFacts, dir: string, now: number): Pick<FolderRow, 'verdict' | 'why'> | undefined {
   if (!f.deadSlotCaches?.some((d) => d.toLowerCase() === id.toLowerCase())) return undefined;
@@ -639,6 +644,7 @@ function deadSlotCacheWhy(id: string, f: CleanupFacts, dir: string, now: number)
     try {
       es = fs.readdirSync(d, { withFileTypes: true });
     } catch {
+      newest = now;
       return;
     }
     for (const e of es) {
@@ -646,14 +652,18 @@ function deadSlotCacheWhy(id: string, f: CleanupFacts, dir: string, now: number)
       try {
         newest = Math.max(newest, fs.lstatSync(q).mtimeMs);
       } catch {
+        newest = now;
         continue;
       }
       if (depth > 1 && e.isDirectory()) look(q, depth - 1);
     }
   };
   look(dir, 2);
-  if (now - newest < DEAD_SLOT_CACHE_MS) return { verdict: 'keep', why: `slot cache of ${id}: written ${agoMin(now - newest)} ago, within the ${DEAD_SLOT_CACHE_MS / 3600_000} h the dead-cache rule waits (an agent may have started there)` };
-  return { verdict: 'delete', why: `dead slot cache of ${id} (w8594): no worker runs or waits in that sandbox, which is an idle light folder or one the pool no longer lists, and nothing in it changed for ${agoMin(now - newest)}; an agent that starts there later gets a fresh clone of the seeds` };
+  if (now - newest < DEAD_SLOT_CACHE_MS) return { verdict: 'keep', why: `slot cache of ${id}: written ${agoMin(now - newest)} ago, within the ${DEAD_SLOT_CACHE_MS / 3600_000} h the dead-cache rule waits (a worker may have started there)` };
+  const by = f.deadSlotCacheMode === 'on'
+    ? 'the daemon removes it at its next slot-cache tick (daemon.json deadSlotCacheMode "on"), merging what it downloaded back into the seeds first'
+    : 'the daemon would remove it under daemon.json deadSlotCacheMode "on" (it is "warn": logged only)';
+  return { verdict: 'keep', why: `dead slot cache of ${id} (w8594): no worker runs or waits in that light folder, which is idle or gone, and nothing in it changed for ${agoMin(now - newest)}; ${by}, never a worker's delete. An agent that starts there later gets a fresh clone of the seeds` };
 }
 
 /** The agents' temp roots the facts name: the workers' and, once w5862's switch is on, Medium agents' own (w5869). */
@@ -689,7 +699,7 @@ export function judgePath(p: string, f: CleanupFacts, now = Date.now(), slots?: 
   if (rel[0] === 'timing') return row('other', { verdict: 'keep', why: judgeTiming(f) });
   // w8594: a dead slot cache the daemon's rule named (deadSlotCaches); every other slot cache stays below.
   if (rel[0] === 'cache' && rel[1] === 'slots' && rel.length === 3) {
-    const dead = deadSlotCacheWhy(rel[2]!, f, path.join(root, 'cache', 'slots', rel[2]!), now);
+    const dead = deadSlotCacheWhy(path.basename(p), f, p, now);
     if (dead) return row('slot-cache', dead);
   }
   // w5281: the machine's shared caches (the uv cache, the determinism audits): the daemon prunes them itself.
@@ -834,7 +844,7 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
     for (const e of entries(path.join(runners, r.name, '_work'))) if (e.isDirectory() && !RUNNER_KEPT.test(e.name)) paths.push(path.join(runners, r.name, '_work', e.name));
   }
   for (const e of entries(path.join(f.root!, 'player-cache'))) if (e.isDirectory() && PLAYER_CACHE_ENTRY.test(e.name)) paths.push(path.join(f.root!, 'player-cache', e.name));
-  // w8594: the dead slot caches the daemon named (judgePath checks each again).
+  // w8594: the dead slot caches the daemon named, listed as KEEP rows that say so (judgePath checks each again).
   for (const id of f.deadSlotCaches ?? []) if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) paths.push(path.join(f.root!, 'cache', 'slots', id));
   for (const sb of f.sandboxes) {
     // w5240: a sandbox's stale Library cache entries, only while it is idle and closed.
