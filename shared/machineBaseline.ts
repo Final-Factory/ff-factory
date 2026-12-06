@@ -48,6 +48,7 @@ export const FEATURE_KEYS = [
   'runnerPriority',
   'runnerOwnership',
   'runnerFirstMode',
+  'ffuFirstSweepMode',
   'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',

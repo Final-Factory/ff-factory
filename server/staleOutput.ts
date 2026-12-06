@@ -356,6 +356,12 @@ export async function cleanupPass(o: {
    * removal (absent when nothing was removed); a report that throws costs the pass nothing.
    */
   first?: { plan(): Promise<StalePlan>; report?(items: CleanupItem[], ms: number, run?: CleanupRun): void };
+  /**
+   * w8522: the first step's second part, planned and removed right after `first` the same way: the ffu slots' later-step verdicts
+   * (stale-unit sweeps, trims) that the daemon's ffuFirstSweepMode allows, kept apart so its slower planning never delays the
+   * released targets `first` takes.
+   */
+  firstSweep?: { plan(): Promise<StalePlan>; report?(items: CleanupItem[], ms: number, run?: CleanupRun): void };
   /** FF Factory's own leftovers (server/ownLeftovers.ts, w626): the caller passes them only while free space is low. */
   own?: { plan(): Promise<OwnLeftoverPlan>; run(plan: OwnLeftoverPlan): Promise<CleanupRun> };
   /** Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends); not in a dry run. */
@@ -406,17 +412,17 @@ export async function cleanupPass(o: {
   // would keep own's and drop the first item, which is gone already).
   const firstTaken: CleanupItem[] = [];
   // w6044: the released ffu slots' targets first, removed at once with the mode on, before any slower step can cut the pass off.
-  const first = o.first;
-  if (first && o.mode !== 'off' && !o.opts.dryRun) {
+  for (const [first, label] of [[o.first, 'ffu first'], [o.firstSweep, 'ffu firstSweep']] as const) {
+    if (!first || o.mode === 'off' || o.opts.dryRun) continue;
     const t0 = Date.now();
-    const fp = await timed('ffu first', () => first.plan().catch(() => ({ items: [], listed: [] }) as StalePlan));
+    const fp = await timed(label, () => first.plan().catch(() => ({ items: [], listed: [] }) as StalePlan));
     const items = o.root ? fenceToRoot(fp.items, o.root).inside : fp.items;
     const ms = Date.now() - t0;
     let run: CleanupRun | undefined;
     if (o.mode === 'on' && items.length) {
       attempted.push(...items);
       firstTaken.push(...items);
-      run = await timed('ffu firstRemove', () => remove(items).catch((e) => ({ removed: [], failed: items.map((i) => ({ path: i.path, why: (e as Error).message })), bytes: 0 }) as CleanupRun));
+      run = await timed(`${label}Remove`, () => remove(items).catch((e) => ({ removed: [], failed: items.map((i) => ({ path: i.path, why: (e as Error).message })), bytes: 0 }) as CleanupRun));
       add(run);
     }
     try {

@@ -2338,6 +2338,8 @@ export class Daemon {
             ),
           // w6044: the released ffu slots' targets taken first, before the slow steps a restart cuts off.
           first: this.ffuFirstStep(low, guard, ''),
+          // w8522: then the slots' stale units and over-cap trims by ffuFirstSweepMode, after the released targets went.
+          firstSweep: this.ffuFirstSweep(low, guard),
           busyNow: this.cleanupBusyNow(),
           // w6314: removals inside the shared-lock folders (a player slot nobody holds, a cache seed) are the daemon's writes.
           // w6316 finding 3: only the batch's locked items are marked, each its own path.
@@ -2430,16 +2432,33 @@ export class Daemon {
         // w6524: what the low first step would take of the FFU runners' job folders, in warn mode, said where the log shows it.
         const warned = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (runnerFirstMode'));
         if (warned.length) log(`clean-up: ffu slots first${mid} (w6524): ${warned.length} runner job folder(s) listed, none removed: ${warned.slice(0, 4).map((l) => `${l.path} (${l.why.slice(0, 200)})`).join('; ')}`);
-        // w8522: what the first step would sweep in held slots, in warn mode, said where the log shows it.
-        const swept = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (ffuFirstSweepMode'));
-        if (swept.length) log(`clean-up: ffu slots first${mid} (w8522): ${swept.length} slot item(s) listed, none removed: ${swept.slice(0, 4).map((l) => `${l.path} (${l.why.slice(0, 300)})`).join('; ')}`);
-        // w8522: with the sweep on, the slots a build kept busy go to the busy re-check now, not only after the cap step.
-        return runnerFirstSettings(this.cfg).ffuFirstSweepMode === 'on' ? this.noteFfuBusy(p) : p;
+        return p;
       },
       report: (items: CleanupItem[], ms: number, run?: CleanupRun) =>
         log(
           `clean-up: ffu slots first${mid} (w6044): ${items.length} item(s) planned in ${(ms / 1000).toFixed(1)} s${run ? `, ${run.removed.length} removed (${(run.bytes / 1024 ** 3).toFixed(1)} GB)${run.failed.length ? `, ${run.failed.length} kept: ${run.failed.slice(0, 4).map((f) => `${f.path} (${f.why.slice(0, 160)})`).join('; ')}` : ''}` : items.length ? ', none removed (stale-output mode is not on)' : ''}${items.length ? `: ${items.slice(0, 8).map((i) => `${i.path} (${i.why.slice(0, 160)})`).join('; ')}` : ''}`,
         ),
+    };
+  }
+
+  /**
+   * w8522: the first step's second part (cleanupPass firstSweep), by daemon.json ffuFirstSweepMode: the ffu slots' stale-unit
+   * sweeps and over-cap trims the cap step would plan, for every slot the first part did not take whole. 'warn' only logs them
+   * (with their count and size, so the switch to 'on' can be judged), 'off' plans nothing.
+   */
+  private ffuFirstSweep(low: boolean, guard: CleanupGuard) {
+    const mode = runnerFirstSettings(this.cfg).ffuFirstSweepMode;
+    if (mode === 'off') return undefined;
+    return {
+      plan: async () => {
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots-sweep', low, settings: runnerFirstSettings(this.cfg) });
+        const swept = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (ffuFirstSweepMode'));
+        if (swept.length) log(`clean-up: ffu slots first, sweep (w8522): ${swept.length} slot item(s) listed, none removed: ${swept.map((l) => `${l.path} (${l.why.slice(0, 300)})`).join('; ')}`);
+        // With the sweep on, the slots a build kept busy go to the busy re-check (w6290) from here too.
+        return mode === 'on' ? this.noteFfuBusy(p) : p;
+      },
+      report: (items: CleanupItem[], ms: number, run?: CleanupRun) =>
+        log(`clean-up: ffu slots first, sweep (w8522): ${items.length} item(s) planned in ${(ms / 1000).toFixed(1)} s${run ? `, ${run.removed.length} removed (${(run.bytes / 1024 ** 3).toFixed(1)} GB)` : ''}`),
     };
   }
 
