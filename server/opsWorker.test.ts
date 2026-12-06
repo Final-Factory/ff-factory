@@ -1449,6 +1449,21 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.deepEqual(machineUpdateSshFlags('darwin', { ffuSlotLease: 'off' }), ['--ffu-slot-lease off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuSlotLease: 'on' }), ['--ffu-slot-lease on'], 'every OS');
   assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps what daemon.json has');
+  // w8623: the delete rules' three switches, each alone a valid update over the link on every OS (off, warn or on and nothing else), and the ssh route carries it too.
+  for (const [key, snake, win, sh] of [['ffuTakeSweep', 'ffu_take_sweep', '-FfuTakeSweep', '--ffu-take-sweep'], ['ffuFirstSweep', 'ffu_first_sweep', '-FfuFirstSweep', '--ffu-first-sweep'], ['deadSlotCache', 'dead_slot_cache', '-DeadSlotCache', '--dead-slot-cache']] as const) {
+    for (const m of ['off', 'warn', 'on'] as const) {
+      ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', [key]: m });
+      assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { [key]: m } }, `${key} ${m}`);
+      assert.deepEqual(machineUpdateSshFlags('win32', { [key]: m }), [`${win} ${m}`]);
+      assert.deepEqual(machineUpdateSshFlags('darwin', { [key]: m }), [`${sh} ${m}`]);
+      assert.deepEqual(machineUpdateSshFlags('linux', { [key]: m }), [`${sh} ${m}`], 'every OS');
+    }
+    const before: number = asked.length;
+    for (const bad of ['yes', 'enforce', 'ON', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', [key]: bad as never }), new RegExp(`${snake}: off, warn or on`));
+    assert.equal(asked.length, before, `${key}: a refused value asks nothing`);
+    ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', [key]: 'warn' });
+    assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { [key]: 'warn' } }, 'a Windows PC too');
+  }
   // w5833: the editor temp folder alone is a valid update over the link; a value off the list, or a Windows machine, never goes.
   ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', editorTmpdir: 'on' });
   assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { editorTmpdir: 'on' } });

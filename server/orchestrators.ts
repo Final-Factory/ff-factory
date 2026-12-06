@@ -2,6 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
+import { claudeModelOf } from './modelPrefs.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
 import { crashHoldLine, crashHoldNote, liveCrashHolds } from './crashHolds.ts';
 import fs from 'node:fs';
@@ -55,7 +56,7 @@ import {
 } from './work.ts';
 import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
-import { LIMIT_END, doneIdsIn, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
+import { LIMIT_END, doneIdsIn, isRescueSession, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
 import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
 import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
@@ -1076,7 +1077,7 @@ export class Orchestrators {
   personalFor(r: Requester): SessionHandle {
     return (
       this.personalOf(r.userId) ??
-      this.sessions.create({ kind: 'orchestrator', orchestratorRole: 'personal', title: r.displayName, model: this.d.cfg.orchestrator.model, permissionMode: 'default', options: this.d.options, requestedBy: asRequester(r) })
+      this.sessions.create({ kind: 'orchestrator', orchestratorRole: 'personal', title: r.displayName, model: claudeModelOf(this.store.settings.model, r.userId) ?? this.d.cfg.orchestrator.model, permissionMode: 'default', options: this.d.options, requestedBy: asRequester(r) })
     );
   }
 
@@ -4837,6 +4838,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // link on w does not come with it: it is off t since its move (offSince), so it is never t's worker now (answerNeedsYou)
       // and its own stale resumes are refused (staleResume). Linking it to w after the move does not put it back on t.
       t.sessionIds = [...new Set([...t.sessionIds, ...w.sessionIds])];
+      // w8661: a rescue session on w stays one on t (t's own link wins: a worker t placed itself is never marked by the merge).
+      const marks = Object.entries(w.rescueSessions ?? {}).filter(([sid]) => !offT.has(sid) && !t.links?.[sid]);
+      if (marks.length) t.rescueSessions = { ...t.rescueSessions, ...Object.fromEntries(marks) };
       // When each was given it travels with it, so its newest worker stays the newest (latestWorker, w1696).
       if (w.links) t.links = { ...Object.fromEntries(Object.entries(w.links).filter(([sid]) => !offT.has(sid))), ...t.links };
       // w6271 (the w6269 review): workers merged onto a request handed back since their own links join t after that hand-back,
@@ -4892,6 +4896,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.sessionIds = [...new Set([...w.sessionIds, ...ids])];
       const at = this.now().toISOString();
       w.links = { ...w.links, ...Object.fromEntries(ids.map((sid) => [sid, { at, how: 'linked' as const }])) };
+      unmarkRescue(w, ids); // w8545: linked on purpose, so it holds the request as any worker does
       what = `linked to ${ids.map((sid) => this.workerLine(sid)).join(', ')}, already on it`;
     } else if (input.action === 'ask') {
       // w2867: asked of the person it is for (`for`), else its requester; a question handed on is not asked of the requester.
@@ -6615,6 +6620,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
+   * w8545, w8661: marks `sid` as `w`'s rescue session (isRescueSession: a session a message for a worker `w` was moved off
+   * put on it beside another worker), with a line in its log saying so: it never holds `w`, a report handing `w` on lets it
+   * go, and a turn that leaves nothing pending lets it go too (workerTurnEnded). Only a deliberate give-back clears it.
+   */
+  markRescue(w: WorkItem, sid: string, why: string): void {
+    w.rescueSessions = { ...w.rescueSessions, [sid]: this.now().toISOString() };
+    this.store.putWork(w);
+    this.noteMove(w.id, `worker ${sid} is marked as ${w.id}'s rescue session (w8545): ${why}. It never holds ${w.id}; a report handing ${w.id} on, or a turn that leaves nothing pending, takes it off; decide_work link gives ${w.id} back to it`);
+  }
+
+  /**
    * A started timed leg moves to an idle small computer (w2168, Agents.relocateTimedLeg): taken off its old worker and Queued
    * for `to`, where FF Factory starts it next; the request it serves is told in its log.
    */
@@ -7733,10 +7749,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // After the release above: a gate the worker taken off set is no longer another worker's to keep.
     const others = !opts.moved && !w.pair && opts.overrideGate?.trim() ? othersGates(w, s.id) : exempt;
     // w3615: a new worker started on it settles the question it waited on (a message to one already on it does not).
-    const settled = !onRequest(w, s.id) ? this.settleQuestion(w, 'the dispatcher') : undefined;
+    const wasOn = onRequest(w, s.id);
+    const settled = !wasOn ? this.settleQuestion(w, 'the dispatcher') : undefined;
     if (settled) what += `; ${settled.line}`;
     w.sessionIds = [...new Set([...w.sessionIds, s.id])];
     w.links = { ...w.links, [s.id]: { at: this.now().toISOString(), how: 'sent' } };
+    // w8545: started or placed on it on purpose, so it holds the request as any worker does (Agents marks a rescue session
+    // after this link). w8661: a message with work_id to a marked session already on it (a second "Stand down") is no
+    // give-back and keeps the mark; decide_work link is one and clears it.
+    if (!wasOn) unmarkRescue(w, [s.id]);
     // Started or sent to a worker: whatever held it is over (stamp drops a blocker or a capacity note).
     const was = w.blocked ? ` (it was blocked on ${gatesName(gatesOf(w))})` : '';
     // w1863: a worker on a computer a leg names is that leg starting; one anywhere else (its own worker, messaged) leaves it.
@@ -7850,6 +7871,41 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.stamp(w, `worker ${s.id}: ${latest}`);
       this.stampPublished(w);
       this.store.putWork(w);
+    }
+    // w8545: a rescue session (isRescueSession: started by a message for a worker the request had been moved off) whose
+    // still-open line hands the request to another of its workers lets it go, so no reader (forwarding, start_agent's one-worker
+    // check, the ledger's "still on it") counts it as the request's worker any more. w8487's stand-down session 454c2019 said
+    // "still open: handed to worker 1d9bd364 on m3" at 00:02Z on 2026-12-06; w8500's 1972c6ad said "still open: moved to worker
+    // e85161c5 on m3" at 00:01Z and held w8500 open past e85161c5's DONE at 05:11. Only marked sessions: a worker placed on the
+    // request any other way keeps it whatever it writes (w8545 review 6: link times move on every message, and wording alone
+    // took real workers off). Never a pair run's leg (w2304). Its going may leave only DONE workers on it, so the request is
+    // checked for a close at once.
+    for (const w of this.itemsOf(s.id)) {
+      if (!isRescueSession(w, s.id) || w.pair?.started?.legs.some((l) => l.session === s.id)) continue;
+      const to = plainHandOverTo(text, w.id);
+      // X must be on the request or one it was moved off (w8545 review 7): "passed to worker X to run the Mac build" for a
+      // worker of another request is delegation, not a hand-over.
+      if (to && to !== s.id && this.store.sessions.get(to)?.kind === 'worker' && (onRequest(w, to) || w.movedOff?.[to])) {
+        this.moveOff(w, s.id, `its report handed it to worker ${to} (w8545)`);
+        this.store.putWork(w);
+        this.recheckDone(w.id, `its rescue session ${s.id} handed it to worker ${to} (w8545)`);
+        continue;
+      }
+      // w8661: a rescue session that ends its turn with nothing of its own pending (no check-in, no wait it set such as CI on
+      // a pull request it pushed, no question to a person) and no DONE lets the request go too, while another worker that is
+      // no rescue session is on it, whatever its still-open line says ("w8500: still open: standing down"). Work it pushed
+      // waits on CI with blocked_on, which is a wait it set, so it keeps the request then.
+      if (!onRequest(w, s.id) || doneIdsIn(text).includes(w.id.toLowerCase())) continue;
+      // A question it asked this turn is not in needsYou yet (Agents.turnEnded sends it after this): its waiting_on_person
+      // (waitingOn) and a still-open line waiting on a person count too (PR #2042 review). A CI wait a repo-wide CI hold set
+      // aside (ciHeld, w7945) is still its wait.
+      const asks = (!!s.waitingOn && (!s.waitingOn.request || s.waitingOn.request === w.id)) || !!personWaitIn(text, w.id) || w.needsYou?.worker === s.id;
+      const pending = !!this.d.pendingWake?.(s.id) || [...gatesOf(w), ...(w.ciHeld?.gates ?? [])].some((g) => gateSetter(g) === s.id) || asks;
+      const holder = w.sessionIds.find((id) => id !== s.id && onRequest(w, id) && !isRescueSession(w, id) && this.store.sessions.get(id)?.kind === 'worker');
+      if (pending || !holder) continue;
+      this.moveOff(w, s.id, `its rescue session ended its turn with nothing pending beside worker ${holder} (w8661)`);
+      this.store.putWork(w);
+      this.recheckDone(w.id, `its rescue session ${s.id} ended its turn with nothing pending (w8661)`);
     }
     // w3281: a request it is resumed on is not also asked how it stands.
     const resumed = this.resumeNotStarted(s, text, before, named);

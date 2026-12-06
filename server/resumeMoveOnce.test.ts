@@ -231,3 +231,25 @@ test('w3601: a room move does not take the last free sandbox a waiting pair run 
   await settled();
   assert.match(starts[0] ?? '', /^(m5|biscuit):new1$/);
 });
+
+test('w8662 (a): a resume\'s move carries the request when the other live worker on it is a rescue session (w8545), which never stands as the owner the w2079 move leaves it to', async (t) => {
+  const { store, starts, worker, request, queued, roomMove, settled } = await setup(t);
+  const released = { at: OLD, sandbox: 'slot1', branch: 'w1903-station-stop-circuits', why: 'it waits on w1903: w1982 reporting' };
+  const d5 = worker('d5ab39da', { machineId: 'm3', machineSandbox: 'slot1', placeReleased: released });
+  // eca53c32 is the session a stand-down message started for a worker w1903 was moved off (rescueSessions), mid-turn in
+  // lothdesktop/slot4: in the w2079 test above, the same worker unmarked owns the request and no copy starts.
+  worker('eca53c32', { status: 'running', machineId: 'lothdesktop', machineSandbox: 'slot4', title: 'w1903: stand down for the old worker' });
+  const w = request(['d5ab39da', 'eca53c32']);
+  const now = new Date().toISOString();
+  w.links = { d5ab39da: { at: OLD, how: 'linked' }, eca53c32: { at: now, how: 'sent' } };
+  w.rescueSessions = { eca53c32: now };
+  store.putWork(w);
+
+  assert.equal(roomMove(d5, queued('d5ab39da', 'CI on #2369 cleared')), true, 'its resume moves it');
+  await settled();
+  assert.equal(starts.length, 1, `one moved copy starts (${starts.join(', ')})`);
+  assert.match(starts[0]!, /^(m5|biscuit):new1$/);
+  const after = store.work.get('w1903')!;
+  assert.doesNotMatch(after.log.join('\n'), /not moved \(w2079\)/, `not left to the rescue session: ${after.log.join(' | ')}`);
+  assert.ok(after.sessionIds.includes('new1'), 'the moved copy carries it');
+});

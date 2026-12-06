@@ -203,6 +203,12 @@ export interface LinkUpdateFlags {
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start; unset: carried. */
   ffuSlotLease?: 'off' | 'on';
+  /** w8623: daemon.json `ffuTakeSweepMode` (w8544, ffu-slot take's stale-unit sweep), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
+  ffuTakeSweep?: 'off' | 'warn' | 'on';
+  /** w8623: daemon.json `ffuFirstSweepMode` (w8522, the cleanup first step's stale-unit sweep of the ffu slots), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
+  ffuFirstSweep?: 'off' | 'warn' | 'on';
+  /** w8623: daemon.json `deadSlotCacheMode` (w8594, the slot caches' removal of a dead slot cache), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
+  deadSlotCache?: 'off' | 'warn' | 'on';
 }
 
 /**

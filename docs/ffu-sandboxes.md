@@ -599,7 +599,7 @@ and only logs it: `clean-up: ffu slots first, sweep (w8522): N slot item(s) list
 The daemon says the mode in its start line. Why: on m3, 2026-12-05 22:36Z to 2026-12-06 00:42Z, three passes in a row were
 cut off by daemon updates in their `regular` or `own` step (29, 36 and 59 min in) while all three slots were held, so the cap
 step never ran; the targets grew to 10, 25 and 15 GB and the disk fell from 30 to 10 GB free in about an hour (w8520).
-Recovery: set it to `off` and restart the daemon; a unit swept by mistake is rebuilt by the next build in that slot.
+Recovery: set it to `off` and restart the daemon; a unit swept by mistake is rebuilt by the next build in that slot. From the portal: `ops_worker machine_update` with `ffu_first_sweep: "off"` (w8623; `"on"` and `"warn"` the same way), which writes daemon.json for the daemon's next start.
 
 **A slot's stale units go when it changes hands (w8544).** `ffu-slot take` sweeps the slot's target right after it claims a
 slot whose `lastHolder` (the session that last took it, kept after a release or a sweep frees it) is another session (`machine/ffuSlotTakeSweep.ts`), before the new holder gets its environment: every reuse
@@ -607,17 +607,17 @@ passes through a take (after a release, after the daemon's auto sweep frees a st
 the claim keeps every other session's take off the slot, and the new holder has not built yet. It is `planCargoSweep` with the released
 window (1 h, `ffuSlotReleasedKeepHours`' default: units the last holder built within 1 h of its newest stay), sparing what was
 written in the last 15 min, plus `debug/incremental` once idle that long. A slot a cargo build or a program runs in is kept
-whole, as the clean-up pass keeps it (the process list is `machine/unity.ts` realDeps' on every OS; one that fails or is
+whole, as the clean-up pass keeps it (the process list is `machine/unity.ts` realDeps', with a pgrep and lsof fallback on macOS below; one that fails or is
 empty keeps it whole), and a running program's units are pinned. daemon.json `ffuTakeSweepMode` (every OS): `warn` (the default) logs what it would
 take, `on` takes it, `off` does nothing; the daemon sets `FF_FFU_TAKE_SWEEP` for its brokered takes and every agent, and says
-the mode in its start line. It also writes the mode to `<root>/ffu-take-sweep.json`, which every take reads first: agents' hosts outlive a daemon restart and keep their old environment, so the file is how a flip back to `off` reaches them (as w7100's `checkout-pin.json`). Where the take sees only part of the machine's processes, `on` only plans and says why: on Windows below Medium integrity (a Low agent's own take, without the lease) the process list misses every Medium process (the daemon, a Medium agent's build, a person's shell); on Linux inside a `writeLock` Landlock domain a process outside it refuses a read of its working folder (EACCES), so a test runner working in the slot that names no target is not seen; a localised Windows, whose label `integrityOf` does not read, only plans too. A take the daemon brokers under `ffuSlotLease` runs outside the fence and sweeps. A take run outside FF Factory (no `FF_FFU_TAKE_SWEEP`) sweeps nothing. One line per take goes to the taker and to `<root>/ffu-sandboxes/take-sweep.log`: `ffu-slot take
+the mode in its start line. It also writes the mode to `<root>/ffu-take-sweep.json`, which every take reads first: agents' hosts outlive a daemon restart and keep their old environment, so the file is how a flip back to `off` reaches them (as w7100's `checkout-pin.json`). Where the take sees only part of the machine's processes, `on` only plans and says why: on Windows below Medium integrity (a Low agent's own take, without the lease) the process list misses every Medium process (the daemon, a Medium agent's build, a person's shell); on Linux inside a `writeLock` Landlock domain a process outside it refuses a read of its working folder (EACCES), so a test runner working in the slot that names no target is not seen; a localised Windows, whose label `integrityOf` does not read, only plans too. A take the daemon brokers under `ffuSlotLease` runs outside the fence and sweeps. A take run outside FF Factory (no `FF_FFU_TAKE_SWEEP`) sweeps nothing. On macOS inside the worker fence `ps` is refused ("operation not permitted", w8585 on m3), so the take lists processes with `pgrep -alf .` (command lines; `-a` keeps the take's own ancestors in) and `lsof -R -d cwd` (parent pids) instead (w8651); before that every agent's take on m3 said `kept whole: the process list could not be read`. With no process list at all, `warn` still plans and its line carries `view partial: the process list could not be read, so on would keep it whole` (before the ` (from …)` part), so its bytes can be checked; `on` keeps the slot whole. Checking a warn line against a count of older-hash files per crate name (w8520's `dups.py`) overcounts: on m3 at 09:43Z all 3.12 GB of slot2's and 2.04 GB of slot3's older-hash files were units a build of the last hour still uses (one crate built with two feature sets or for the host and the target has two hashes), and the sweep's 0.06 GB for slot2 was exactly the files with no fingerprint. One line per take goes to the taker and to `<root>/ffu-sandboxes/take-sweep.log`: `ffu-slot take
 sweep (w8544): slotN [mode] would take|took K stale unit(s) of N, ...: E entries, G GB; plan P ms[; delete D ms] (from <last holder>, cargo home same|changed)`; K counts units outside the window, some of which the 15 min settle still spares. It runs as
 its own process with a limit of 45 s in `warn` (a take runs inside an agent's 2 min tool call) and 120 s in `on`, so a slow disk delays a take by at most that and never fails it; a sweep stopped at the limit or ended by an error is logged by the take. Why: the clean-up pass
 skips a slot while a build or a program runs from it and keeps 48 h of units under the cap, and m3's slots are almost always
 busy: its 02:49Z pass on 2026-12-06 planned nothing while about 10 GB of units under older hashes sat in them (w8541 took them
 by hand). Each holder builds with its own `CARGO_HOME`, which is part of cargo's unit hash, so the last holder's units are dead
 weight to the next one when the home changed (the line says whether it did: under the lease and for a sandbox's own reused home it stays the same, and then the 1 h window may take units the next holder could reuse); a per-slot cargo home (`ffuSlotLease` `on`) would leave fewer of them. Recovery: `off` and restart
-the daemon (the file reaches running agents); a unit swept by mistake is rebuilt by the next build.
+the daemon (the file reaches running agents); a unit swept by mistake is rebuilt by the next build. From the portal: `ops_worker machine_update` with `ffu_take_sweep: "off"` (w8623).
 
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,
@@ -628,6 +628,16 @@ pass's own first step had run with the 7-day idle rule: on BEAST, 2026-11-26, ho
 slot2 held a 78 GB target. The daemon logs `clean-up: ffu slots first, alone during a pass that is not low (<trigger>, ...)
 (w6044): ...`. Stage 3a (#1384) only said its plan; stage 3b removes it with the stale-output mode on (dry-run says it,
 off skips it), and writes what it freed to the clean-up history (`cleanup-log.jsonl`, `ffuFirstAlone: true`).
+
+**Alone beside a low pass too, past its own first step (w8603).** A low pass's own first step runs once, at its start.
+Once the pass is past it (its step callback names a later step: `own`, `regular`, ...), a low-space tick (at most every
+15 min, counted from the pass's start) or an asked or critical pass runs the first step alone beside it as well. The
+daemon logs `clean-up: ffu slots first, alone during a low pass past its own first step (w8603) (<trigger>, ...)`, and the
+history entry carries `duringLow: true`. Why: on m3, 2026-12-06 (its daemon.log, read by w8605), an asked pass from 02:49Z
+and a low pass from 03:42Z sat 51 and 62 min in their `own` step until the 03:41 and 04:44Z deploy restarts cut them off,
+and a low pass from 06:29Z ran on past 07:42Z with the disk at 10 to 15 GB free. Beside those low passes nothing ran the
+first step, so a target released after a pass began stayed until a pass finished, which a restart about every hour kept
+from happening. On m5 an asked pass at 06:50Z was refused "already running" with 8.9 GB free.
 
 The sweep and the trims that go with one pass are one clean-up item. Before w5503 the incremental trim, an item inside the
 swept target, was dropped from the plan, so a slot swept on every pass kept its cache. Measured on LothDesktop at

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
+import { guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
 
 /**
@@ -380,7 +381,7 @@ export const projectVersionOf = (text: string) => /m_EditorVersion:\s*(\S+)/.exe
  * version is kept too), and every Unity project up to three folders under `recentRoots` opened within `recentDays`
  * (a person's own project).
  */
-export async function unityVersionsInUse(o: { projects: string[]; clones: string[]; recentRoots: string[]; recentDays?: number; now?: number; git?: GitRunner }): Promise<Set<string>> {
+export async function unityVersionsInUse(o: { projects: string[]; clones: string[]; recentRoots: string[]; recentDays?: number; now?: number; git?: GitRunner; walk?: { late: boolean } }): Promise<Set<string>> {
   const out = new Set<string>();
   const git = o.git ?? runGit;
   const add = (t: string | undefined) => {
@@ -396,6 +397,7 @@ export async function unityVersionsInUse(o: { projects: string[]; clones: string
   const recent = (o.recentDays ?? OWN_LEFTOVER_DEFAULTS.recentProjectDays) * DAY;
   const skip = /^(\.|node_modules$|appdata$|library$|temp$|logs$|packages$|assets$)/i;
   const visit = async (dir: string, left: number) => {
+    if (guardedMediaFolder(dir, roots)) return;
     const pv = path.join(dir, 'ProjectSettings', 'ProjectVersion.txt');
     if (fs.existsSync(pv)) {
       let newest = Math.max(await mtime(path.join(dir, 'Library')), await mtime(path.join(dir, 'Temp')), await mtime(path.join(dir, 'Logs')), await mtime(path.join(dir, 'UserSettings')));
@@ -404,9 +406,10 @@ export async function unityVersionsInUse(o: { projects: string[]; clones: string
       return;
     }
     if (left <= 0) return;
-    for (const e of await children(dir)) if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
+    for (const e of await homeWalkEntries(dir, { roots, onLate: () => o.walk && (o.walk.late = true) })) if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
   };
-  for (const r of new Set(o.recentRoots)) await visit(r, 3);
+  const roots = [...new Set(o.recentRoots)];
+  for (const r of roots) await visit(r, 3);
   return out;
 }
 
@@ -494,9 +497,13 @@ export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftove
   const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now });
   if (!i.procs) return { ...slots, prune: [] };
   const trees = await planWorktrees({ clones: i.clones, sandboxes: i.sandboxes, busy: i.busy, relax: i.relax, guard: i.guard, procs: i.procs, now: i.now, git: i.git, localWork: i.localWork });
-  const keep = i.homeOffLimits ? new Set<string>() : await unityVersionsInUse({ projects: i.sandboxes, clones: i.clones, recentRoots: [i.home], now: i.now, git: i.git });
-  // An empty keep set plans nothing (planUnityEditors): with the home folder off limits no editor goes.
-  const editors = await planUnityEditors({ editorDirs: i.homeOffLimits ? [] : i.editorDirs, keep, procs: i.procs, guard: i.guard });
+  const walk = { late: false };
+  const keep = i.homeOffLimits ? new Set<string>() : await unityVersionsInUse({ projects: i.sandboxes, clones: i.clones, recentRoots: [i.home], now: i.now, git: i.git, walk });
+  // An empty keep set plans nothing (planUnityEditors): with the home folder off limits no editor goes. w8616: nor when a
+  // folder of the home walk went unread for want of time: a person's project in it would not be in `keep`.
+  const editors = walk.late
+    ? { items: [], listed: [{ path: i.home, why: 'Unity editors: none planned, a folder of the home folder did not answer in time, so what its projects use is not known (w8616)' }] }
+    : await planUnityEditors({ editorDirs: i.homeOffLimits ? [] : i.editorDirs, keep, procs: i.procs, guard: i.guard });
   return {
     items: [...slots.items, ...trees.items, ...editors.items],
     listed: [...slots.listed, ...trees.listed, ...editors.listed],

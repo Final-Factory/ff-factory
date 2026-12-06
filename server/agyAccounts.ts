@@ -46,6 +46,11 @@ export interface AgyDeps {
   /** Tests: the agy to run instead of the pinned download. */
   agyPath?: string;
   spawn?: AgySpawn;
+  /**
+   * w8628: the `--model` id agy runs with for an account's owner (their Settings, "Claude pool" > "Default Gemini model",
+   * server/modelPrefs.ts geminiModelIdOf), or undefined for Auto: no --model, agy's own default (Neon).
+   */
+  geminiModelFor?: (owner: string | undefined) => string | undefined;
   /** Tests: the platform whose pinned agy is downloaded. */
   platform?: NodeJS.Platform;
   now?: () => number;
@@ -313,6 +318,9 @@ export class AgyRunner {
   }
 }
 
+/** agy's model flag (agy 1.5.23 --help: "--model  Model for the current CLI session"): none for Auto, agy's default. */
+export const agyModelArgs = (model: string | undefined): string[] => (model ? ["--model", model] : []);
+
 /** The model a `-p --output-format json` answer names, and its reply text, wherever agy puts them. */
 export function readPrintJson(out: string): { model?: string; reply?: string } {
   const start = out.indexOf("{");
@@ -464,6 +472,7 @@ export class AgyAccounts {
             "json",
             "--print-timeout",
             "90s",
+            ...agyModelArgs(this.d.geminiModelFor?.(entry.owner)),
           ],
           home,
         );

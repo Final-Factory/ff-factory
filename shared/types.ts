@@ -2273,6 +2273,14 @@ export interface CleanupSummary {
   freeReadAt?: string;
   /** The pass's interval in minutes, set when the pass ran longer than it (w6551). */
   overranMinutes?: number;
+  /** w8603: a pass a daemon restart cut off (cutOffEntry): its step, how long it was in it, and the line that says so. */
+  cutOff?: boolean;
+  cutOffStep?: string;
+  cutOffStepMs?: number;
+  text?: string;
+  /** w6044/w8603: the released ffu slots' first step run alone beside a pass; duringLow when that pass was low. */
+  ffuFirstAlone?: boolean;
+  duringLow?: boolean;
 }
 
 export interface DrainStatus {
@@ -2407,6 +2415,14 @@ export interface AppSettings {
    * set_pool. Only the Claude token follows it: the GitHub token stays the person's own.
    */
   pool?: Record<string, string>;
+  /**
+   * Each person's default Claude model, by user id (w8628, server/modelPrefs.ts): "fable", "opus" or "sonnet" forces that
+   * model on their orchestrator and the workers and ops jobs started for them; no key is "auto" (today's
+   * per-role models). Set in Settings, "Claude pool", or with set_default_model.
+   */
+  model?: Record<string, string>;
+  /** Each person's Antigravity CLI (agy) model, by user id (w8628): "neon" or "neon-xhigh"; no key is "auto" (agy's default, Neon). */
+  geminiModel?: Record<string, string>;
 }
 
 /** A person as the Settings pool menu lists them (w1717): whether they have a Claude pool another's work could run on. */
@@ -3024,6 +3040,15 @@ export interface WorkItem {
    * such a worker its work here is over (Agents.workOver), so a check-in it set before the move no longer pins its sandbox.
    */
   movedOff?: Record<string, string>;
+  /**
+   * Sessions a message for a worker it had been moved off put on it beside another worker still on it (w8545, w8661:
+   * Orchestrators.markRescue, from Agents.startFreshSession or the same session put back), session id to when: a
+   * stand-down or rescue session. It is never the worker the w2079 move, a message for its old worker or a forwarded
+   * message (heirOf) counts as holding the request. Its turn end takes it off when nothing of its own is pending beside
+   * another worker, or its report hands the request on (plainHandOverTo). Only a give-back (decide_work link) clears it;
+   * a merge and a move for room carry it.
+   */
+  rescueSessions?: Record<string, string>;
   /**
    * The repository the work is in, "owner/name" (w1098; request_work `repo`). Placement reads `needs`, which is derived
    * from it when the request is filed, never guessed later from the brief.

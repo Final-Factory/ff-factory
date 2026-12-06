@@ -92,6 +92,7 @@ import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
+import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, geminiModelIdOf } from './modelPrefs.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -292,7 +293,7 @@ github.start();
 // w8013: the vault's Gemini credentials, checked once a day with one tiny call; no run is given one yet.
 const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.warn(line) }).start();
 // w8013: Antigravity CLI sign-ins (a person's Google account on agy, made on the vault page), checked daily; no run uses one yet.
-const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) => console.warn(line) };
+const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) => console.warn(line), geminiModelFor: (owner: string | undefined) => geminiModelIdOf(store.settings.geminiModel, owner) };
 const agyAccounts = new AgyAccounts(agyDeps);
 if (!isDryRun) agyAccounts.start();
 const agySignIn = new AgySignIn(agyAccounts, agyDeps);
@@ -2386,12 +2387,22 @@ function deviceName(ua: string) {
  * signed-in person's work runs on, a user id or "self"/null (docs/vault.md section 4, "Picking another person's pool").
  */
 route('POST', '/api/settings', async (req) => {
-  const b = await readJson<{ heartbeatMinutes?: number | null; pool?: unknown }>(req);
+  const b = await readJson<{ heartbeatMinutes?: number | null; pool?: unknown; model?: unknown; geminiModel?: unknown }>(req);
   const m = b.heartbeatMinutes;
   if (m !== undefined && m !== null && (!Number.isInteger(m) || m < 5 || m > 240)) throw new HttpError(400, 'heartbeatMinutes: 5 to 240, or null for off');
   const p = b.pool;
   if (p !== undefined && p !== null && typeof p !== 'string') throw new HttpError(400, 'pool: a user id, or "self"');
+  // w8628: the signed-in person's default models (Settings, "Claude pool"); "auto" or null clears theirs.
+  for (const [k, v, choices] of [['model', b.model, CLAUDE_MODEL_CHOICES], ['geminiModel', b.geminiModel, GEMINI_MODEL_CHOICES]] as const) {
+    if (v !== undefined && v !== null && (typeof v !== 'string' || !(choices as readonly string[]).includes(v.toLowerCase()))) throw new HttpError(400, `${k}: one of ${choices.join(', ')}`);
+  }
   if (m !== undefined) agents.setHeartbeat(requesterOf(req).userId, m);
+  try {
+    if (b.model !== undefined) agents.setModelPref(requesterOf(req).userId, 'claude', b.model as string | null, requesterOf(req).displayName);
+    if (b.geminiModel !== undefined) agents.setModelPref(requesterOf(req).userId, 'gemini', b.geminiModel as string | null, requesterOf(req).displayName);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
   if (p !== undefined) {
     const me = requesterOf(req);
     try {

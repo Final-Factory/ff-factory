@@ -9,11 +9,14 @@ import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { LedgerSweep, handledAfterAutoClose } from './ledgerSweep.ts';
+import { handedAway, handedOnTo, plainHandOverTo } from './ledgerRules.ts';
 import type { PrRecord } from './ledgerRules.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from '../shared/types.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { workLiveAll } from '../shared/workState.ts';
+import { doneOf } from './work.ts';
+import { FINDING_CHARS, recordFinding } from './findings.ts';
 import { useFakeVault } from './testVault.ts';
 import { W1829_AT, W1829_MERGES, W1829_PORTAL, W1829_PRS, W1829_REQUEST, W1829_WORKER } from './ledgerSweep.fixtures.ts';
 
@@ -2128,4 +2131,198 @@ test('w4067: a turn that names none of its requests (an answer to its person) is
   o.workerTurnEnded(worker('e2e0001'), 'Echo: Hello');
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(sent.filter((x) => /You still hold/.test(x)).length, 0);
+});
+
+test('w8545: a request whose last report says "handed to worker X" while X is off it and nobody else holds it is flagged once; not while X is on it', async (t) => {
+  const { request, worker, sweep, get, store } = setup(t);
+  t.mock.method(console, 'warn', () => undefined);
+  // w8487 at 00:02Z on 2026-12-06: moved off c25439db (beast) to 1d9bd364 (m3), taken off 1d9bd364 by the w2079 move for the
+  // stand-down session 454c2019, which then ended "handed to worker 1d9bd364".
+  const report = 'I stood down.\n\nw8487: still open: handed to worker 1d9bd364 on m3; PR #1868 (ffu) is open.';
+  request('w8487', {
+    sessionIds: ['454c2019'],
+    movedOff: { c25439db: ago(12.4), '1d9bd364': ago(12) },
+    links: { '454c2019': { at: ago(12.2), how: 'sent' } },
+    rescueSessions: { '454c2019': ago(12.2) },
+    findings: [{ at: ago(11.9), by: '454c2019', text: report }],
+    updatedAt: ago(11.9),
+  });
+  worker('454c2019', { status: 'stopped', lastActivityAt: ago(11.9), lastResult: report });
+  worker('1d9bd364', { status: 'stopped', lastActivityAt: ago(12) });
+  await sweep.run();
+  const flagged = () => get('w8487').log.filter((l) => /ledger cleanup: its last report \(worker 454c2019, .*\) says it was handed to worker 1d9bd364, but 1d9bd364 is not on it \(moved off .*\) and no other worker holds it \(w8545\)/.test(l));
+  assert.equal(flagged().length, 1, get('w8487').log.join('\n'));
+  await sweep.run();
+  assert.equal(flagged().length, 1, 'told once per report');
+
+  // The worker it names is on it: nothing to flag.
+  request('w2', { sessionIds: ['aaaa1111', 'bbbb2222'], links: { aaaa1111: { at: ago(12), how: 'sent' }, bbbb2222: { at: ago(12), how: 'sent' } }, findings: [{ at: ago(11.9), by: 'aaaa1111', text: 'w2: still open: handed to worker bbbb2222' }], updatedAt: ago(11.9) });
+  worker('aaaa1111', { status: 'stopped', lastActivityAt: ago(11.9) });
+  worker('bbbb2222', { status: 'stopped', lastActivityAt: ago(11.9) });
+  await sweep.run();
+  assert.ok(!get('w2').log.some((l) => /w8545/.test(l)), 'another worker holds it');
+  store.flush();
+});
+
+test('w8545: handedAway reads only the request\'s own still-open line, and only a hand-over it starts with', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const req = (id: string, text: string, on: string[] = []) => ({ id, findings: [{ at, by: '454c2019', text }], sessionIds: ['454c2019', ...on], links: Object.fromEntries(['454c2019', ...on].map((s) => [s, { at: '2026-12-06T00:00:00.000Z', how: 'sent' as const }])), rescueSessions: { '454c2019': '2026-12-06T00:00:00.000Z' }, movedOff: (on.length ? {} : { '1d9bd364': '2026-12-06T00:00:40.000Z' }) as Record<string, string> });
+  const to = (id: string, text: string, on?: string[]) => handedAway(req(id, text, on))?.to;
+  assert.equal(to('w8487', 'Stood down.\n\nw8487: still open: handed to worker 1d9bd364 on m3'), '1d9bd364');
+  assert.equal(to('w8487', 'w8487: still open: handed over to the new worker on m3 (1d9bd364).'), '1d9bd364');
+  assert.equal(to('w8487', '**w8487: still open:** handed it back to `1d9bd364`.'), '1d9bd364');
+  assert.equal(to('w8487', 'NOT DONE: w8487 handed off to worker 1d9bd364'), '1d9bd364');
+  assert.equal(to('w8487', 'w8487: still open: it was handed to worker 1d9bd364 (w2544 move)'), '1d9bd364', 'a rule id beside it');
+  assert.equal(to('w8487', 'Stood down and handed over to the new worker on m3 (1d9bd364).'), undefined, 'no still-open line: no hand-over');
+  assert.equal(to('w1', 'w1: DONE: merged.\n\nw2: still open: handed to worker 1d9bd364'), undefined, 'another request\'s hand-over');
+  assert.equal(to('w2', 'w1: DONE: merged.\n\nw2: still open: handed to worker 1d9bd364'), '1d9bd364');
+  for (const said of ['not handed to worker 1d9bd364 yet', 'should be handed to worker 1d9bd364', 'will be handed to worker 1d9bd364', 'if it is handed to worker 1d9bd364, it goes on', 'was it handed to worker 1d9bd364?', 'handed to whom? 1d9bd364 is gone', 'handed over to me from worker 1d9bd364', 'handed to this session by 1d9bd364', 'waiting on CI.', 'handed to the build of 20261206.']) {
+    assert.equal(to('w8487', `w8487: still open: ${said}`), undefined, said);
+  }
+  assert.equal(to('w8487', 'w8487: still open: handed to worker 1d9bd364', ['1d9bd364']), undefined, 'that worker is on it');
+  assert.equal(handedOnTo('w8487: still open: handed to worker 1d9bd364', 'w8487'), '1d9bd364');
+  // w8500's stand-down session 1972c6ad, 00:01Z on 2026-12-06: "moved to" and "passed to" hand over as "handed to" does.
+  assert.equal(handedOnTo('w8500: still open: moved to worker e85161c5 on m3; this BEAST session is standing down', 'w8500'), 'e85161c5');
+  assert.equal(handedOnTo('w8500: still open: passed it on to worker e85161c5', 'w8500'), 'e85161c5');
+  assert.equal(handedOnTo('w8487: still open: handed to worker 1d9bd364 on m3. It merges after CI.', 'w8487'), '1d9bd364', 'a later sentence is not read');
+  for (const said of ['moved to me from worker e85161c5', 'should be moved to worker e85161c5', 'not moved to worker e85161c5', 'moved to m3; waiting on CI', 'passed to worker e85161c5 for review', 'handed to worker e85161c5 once its computer is back', 'handed to worker e85161c5, if it comes back', 'handed to worker e85161c5? not sure', "moved to e85161c5's branch", 'handed to worker e85161c5 on m3 when it frees up']) {
+    assert.equal(handedOnTo(`w8500: still open: ${said}`, 'w8500'), undefined, said);
+  }
+});
+
+test('w8545 review 6: handedAway counts a reporter still on the request only when it is a rescue session', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const base = { id: 'w8487', findings: [{ at, by: '454c2019', text: 'w8487: still open: handed to worker 1d9bd364' }], sessionIds: ['454c2019'], links: { '454c2019': { at, how: 'sent' as const } }, movedOff: { '1d9bd364': at } as Record<string, string> };
+  assert.equal(handedAway(base), undefined, 'a worker placed any other way holds it');
+  assert.equal(handedAway({ ...base, rescueSessions: { '454c2019': at } })?.to, '1d9bd364');
+});
+
+test('w8545 review 7: the hand-over flag waits while another worker with work left holds the request, while the reporter is mid-turn, and while it is queued', async (t) => {
+  const { request, worker, sweep, get, store } = setup(t);
+  t.mock.method(console, 'warn', () => undefined);
+  const report = 'w9: still open: handed to worker 1d9bd364 on m3';
+  const base = (id: string, extra: Record<string, unknown> = {}) => request(id, {
+    sessionIds: ['454c2019', ...((extra.sessionIds as string[]) ?? [])],
+    movedOff: { '1d9bd364': ago(12) },
+    rescueSessions: { '454c2019': ago(12.2) },
+    links: { '454c2019': { at: ago(12.2), how: 'sent' }, cccc3333: { at: ago(12.2), how: 'sent' } },
+    findings: [{ at: ago(11.9), by: '454c2019', text: report.replace('w9', id) }],
+    updatedAt: ago(11.9),
+    ...extra,
+  });
+  worker('1d9bd364', { status: 'stopped', lastActivityAt: ago(12) });
+  worker('cccc3333', { status: 'stopped', lastActivityAt: ago(11.9) });
+  // w8662 (d): the reporter is stopped here, so only cccc3333 (on it, no DONE) keeps the flag off; before, the reporter was
+  // mid-turn for w9 as well, and that alone kept it off, so this case proved nothing about the other worker.
+  worker('454c2019', { status: 'stopped', lastActivityAt: ago(11.9) });
+  base('w9', { sessionIds: ['454c2019', 'cccc3333'] });
+  await sweep.run();
+  assert.ok(!doneOf(get('w9'))['cccc3333'], 'cccc3333 has work left: no DONE of its own');
+  assert.ok(!get('w9').log.some((l) => /w8545/.test(l)), 'another worker with work left holds it');
+  base('w13', { sessionIds: ['454c2019', 'cccc3333'], prs: [{ repo: REPO, number: 9, state: 'open' }], done: { cccc3333: { at: ago(11.95), report: 'w13: DONE: my part is in PR #9' } } });
+  await sweep.run();
+  assert.ok(get('w13').log.some((l) => /w8545/.test(l)), 'the control: one that said DONE for its part does not hold it');
+  worker('454c2019', { status: 'running', lastActivityAt: ago(11.9) });
+  base('w10');
+  await sweep.run();
+  assert.ok(!get('w10').log.some((l) => /w8545/.test(l)), 'the reporter is mid-turn');
+  worker('454c2019', { status: 'stopped', lastActivityAt: ago(11.9) });
+  base('w11', { status: 'queued' });
+  await sweep.run();
+  assert.ok(!get('w11').log.some((l) => /w8545/.test(l)), 'queued');
+  base('w12');
+  await sweep.run();
+  assert.ok(get('w12').log.some((l) => /w8545/.test(l)), 'the control: flagged');
+  store.flush();
+});
+
+test('w8545 review 7: a rescue session lets go only on the plain form a stand-down writes', () => {
+  const to = (line: string) => plainHandOverTo(`Stood down.\n\n${line}`, 'w8500');
+  for (const line of ['w8500: still open: moved to worker e85161c5 on m3; this BEAST session is standing down', 'w8500: still open: handed to worker e85161c5 on m3', 'w8500: still open: handed to worker e85161c5.', 'w8500: still open: handed to worker e85161c5 (w2544 move)', 'w8500: still open: passed it on to worker e85161c5']) {
+    assert.equal(to(line), 'e85161c5', line);
+  }
+  for (const line of ['w8500: still open: passed to worker e85161c5 to rerun the Mac tests on beta; I merge after', 'w8500: still open: moved to worker e85161c5 on m3 but it never picked the fix up, so I keep it', 'w8500: still open: handed to worker e85161c5; back to me after its review', 'w8500: still open: handed to worker e85161c5 for testing', 'w8500: still open: handed to worker e85161c5 on m3; I push the rest next turn', 'w8500: still open: handed to worker e85161c5 once its computer is back']) {
+    assert.equal(to(line), undefined, line);
+  }
+});
+
+test('w8661 (review 8): the plain form takes the stand-down lines workers write, markdown and first person included, and still refuses the ones that keep the work', () => {
+  const to = (line: string) => plainHandOverTo(`Stood down.\n\n${line}`, 'w8500');
+  for (const line of [
+    '**w8500: still open: handed to worker e85161c5 on m3**',
+    'w8500: still open: handed to worker **e85161c5** on m3',
+    'w8500: still open: handed to worker e85161c5**; standing down',
+    'w8500: still open: handed to worker e85161c5 on m3; I am standing down',
+    "w8500: still open: handed to worker e85161c5 on m3; I'm standing down",
+    'w8500: still open: handed to worker e85161c5; my session ends here',
+    'w8500: still open: handed to worker e85161c5; we stand down',
+    'w8500: still open: handed to worker e85161c5 on m3 and this session stands down',
+    'w8500: still open: moved to worker e85161c5 by the w2079 move; standing down',
+    'w8500: still open: handed to worker e85161c5 on the Mac',
+    'w8500: still open: handed to worker e85161c5 on m3 now',
+    'w8500: still open: handed to worker e85161c5 [w2544]',
+    'w8500: still open: handed to worker e85161c5 on m3: it has the branch',
+    'w8500: still open: handed to worker e85161c5 -- standing down',
+    'w8500: still open: handed to worker e85161c5!',
+    'w8500: still open: handed to worker e85161c5, i.e. the m3 worker',
+  ]) assert.equal(to(line), 'e85161c5', line);
+  for (const line of [
+    'w8500: still open: passed to worker e85161c5; merge after its PASS',
+    'w8500: still open: passed to worker e85161c5, to rerun the Mac tests, then the merge here',
+    'w8500: still open: passed to worker e85161c5; this BEAST session merges after',
+    'w8500: still open: passed to worker e85161c5 to rerun the Mac tests on beta; I merge after',
+    'w8500: still open: moved to worker e85161c5 on m3 but it never picked the fix up, so I keep it',
+    'w8500: still open: handed to worker e85161c5; back to me after its review',
+    'w8500: still open: handed to worker e85161c5 for testing',
+    'w8500: still open: handed to worker e85161c5 on m3; I push the rest next turn',
+  ]) assert.equal(to(line), undefined, line);
+});
+
+test('w8661 (review 8): handedAway reads a rescue session still on the request by the release\'s own test, so a line that keeps the work is no hand-over', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const base = { id: 'w8487', sessionIds: ['454c2019'], links: { '454c2019': { at, how: 'sent' as const } }, movedOff: { '1d9bd364': at } as Record<string, string>, rescueSessions: { '454c2019': at } };
+  assert.equal(handedAway({ ...base, findings: [{ at, by: '454c2019', text: 'w8487: still open: passed to worker 1d9bd364 to rerun the Mac tests; I merge after' }] }), undefined);
+  assert.equal(handedAway({ ...base, findings: [{ at, by: '454c2019', text: 'w8487: still open: handed to worker 1d9bd364 on m3' }] })?.to, '1d9bd364');
+});
+
+test('w8662 (b, review 7 M21): a worker moved off and later linked back is on the request, so a rescue session handing to it is no hand-over to flag', () => {
+  const at = (m: number) => new Date(Date.parse('2026-12-06T00:00:00.000Z') + m * 60_000).toISOString();
+  const base = { id: 'w8487', findings: [{ at: at(3), by: '454c2019', text: 'w8487: still open: handed to worker 1d9bd364 on m3' }], rescueSessions: { '454c2019': at(1) }, movedOff: { '1d9bd364': at(2) } as Record<string, string> };
+  // Taken off at 00:02 and not back: flagged.
+  assert.equal(handedAway({ ...base, sessionIds: ['454c2019'], links: { '454c2019': { at: at(1), how: 'sent' as const } } })?.to, '1d9bd364');
+  // Linked again at 00:02:30 (its movedOff entry still there, older than its link): on it, nothing to flag.
+  assert.equal(handedAway({ ...base, sessionIds: ['454c2019', '1d9bd364'], links: { '454c2019': { at: at(1), how: 'sent' as const }, '1d9bd364': { at: at(2.5), how: 'linked' as const } } }), undefined);
+  // Listed again by a merge but its link older than its move: still off it (offSince), so flagged.
+  assert.equal(handedAway({ ...base, sessionIds: ['454c2019', '1d9bd364'], links: { '454c2019': { at: at(1), how: 'sent' as const }, '1d9bd364': { at: at(0), how: 'linked' as const } } })?.to, '1d9bd364');
+});
+
+test('w8662: a long report keeps its tail, so the still-open line a hand-over is read from survives the cut (FINDING_TAIL)', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const w = { id: 'w8487', title: 't', brief: 'b', sessionIds: ['454c2019'], links: { '454c2019': { at, how: 'sent' as const } }, movedOff: { '1d9bd364': at } as Record<string, string>, rescueSessions: { '454c2019': at } } as unknown as WorkItem;
+  const findings = Array.from({ length: 80 }, (_, i) => `${i + 1}. A finding of a long review, with its file and line and what it means for the change under review.`).join('\n');
+  const report = `TL;DR: stood down.\n\n${findings}\n\nw8487: still open: handed to worker 1d9bd364 on m3`;
+  assert.ok(report.length > FINDING_CHARS, `long enough to be cut: ${report.length}`);
+  recordFinding(w, '454c2019', report);
+  const kept = w.findings!.at(-1)!;
+  assert.ok(kept.text.length <= FINDING_CHARS);
+  assert.ok(kept.text.startsWith('TL;DR: stood down.'), 'the head stays');
+  assert.equal(kept.chars, report.length);
+  assert.equal(handedAway(w)?.to, '1d9bd364', kept.text.slice(-200));
+});
+
+test('PR #2042 review: the kept tail keeps the still-open line when a long Learned line follows it, or when it is long itself', () => {
+  const at = '2026-12-06T00:02:00.000Z';
+  const findings = Array.from({ length: 80 }, (_, i) => `${i + 1}. A finding of a long review, with its file and line and what it means for the change under review.`).join('\n');
+  const cases = {
+    'a long Learned line after it': `TL;DR: stood down.\n\n${findings}\n\nw8487: still open: handed to worker 1d9bd364 on m3\nLearned: ${'a lesson '.repeat(95)}`,
+    'a long still-open line': `TL;DR: stood down.\n\n${findings}\n\nw8487: still open: handed to worker 1d9bd364 on m3, ${'with a long account of why '.repeat(35)}`,
+  };
+  for (const [name, report] of Object.entries(cases)) {
+    const w = { id: 'w8487', title: 't', brief: 'b', sessionIds: ['454c2019'], links: { '454c2019': { at, how: 'sent' as const } }, movedOff: { '1d9bd364': at } as Record<string, string>, rescueSessions: { '454c2019': at } } as unknown as WorkItem;
+    recordFinding(w, '454c2019', report);
+    const kept = w.findings!.at(-1)!;
+    assert.ok(kept.text.length <= FINDING_CHARS, name);
+    assert.ok(kept.text.startsWith('TL;DR: stood down.'), name);
+    assert.equal(handedAway(w)?.to, '1d9bd364', `${name}: ${kept.text.slice(-300)}`);
+  }
 });

@@ -46,7 +46,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
 import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
-import { DaemonWrites, SlotCaches, asDaemonWrite, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
+import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
@@ -118,7 +118,8 @@ import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
 import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
-import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
+import { useHomeWalkLog } from '../server/homeWalk.ts';
+import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -557,6 +558,14 @@ export interface DaemonConfig {
    * Set for the daemon's own brokered takes and every agent it starts (FF_FFU_TAKE_SWEEP). Takes effect at the next start.
    */
   ffuTakeSweepMode?: 'off' | 'warn' | 'on';
+  /**
+   * w8594: daemon.json `deadSlotCacheMode`, every OS: what the slot caches' gone lane does with a dead slot cache (an idle light
+   * folder's, or a just-gone sandbox's, untouched 2 h, no worker running or waited for there; machine/slotCaches.ts pruneDead).
+   * warn (the default): log it once with its size and list it in ff-leftovers as a KEEP row that says so; on: remove it;
+   * off: neither.
+   * Takes effect at the daemon's next start.
+   */
+  deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
@@ -1597,6 +1606,7 @@ export class Daemon {
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
+    log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
       try {
@@ -2394,12 +2404,15 @@ export class Daemon {
       // w5795: a pass a restart cuts off said at the next start, and every start said, so the log shows passes lost to restarts.
       marker: passMarkerFile(appDirOfConfig(cfg)),
       started: (trigger, low) => log(`clean-up (${trigger}): pass started${low ? ', below the soft threshold' : ''}`),
+      // w8603: the portal keeps it too (portal_logs cleanup), with the step, the time and what went, sent once linked (out's outbox).
       cutOff: (text, m) => {
         log(text);
-        appendCleanupLog(appDirOfConfig(cfg), { at: new Date().toISOString(), trigger: m.trigger, cutOff: true, startedAt: new Date(m.startedAt).toISOString(), removed: 0, freedBytes: 0 });
+        const e = cutOffEntry(m, Date.now());
+        appendCleanupLog(appDirOfConfig(cfg), e);
+        this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
       // w6044 stage 3: a low trigger that meets a pass in flight that is not low runs the released ffu slots' first step alone.
-      firstAlone: (trigger) => this.ffuFirstAlone(trigger),
+      firstAlone: (trigger, duringLow) => this.ffuFirstAlone(trigger, !!duringLow),
     });
   }
 
@@ -2485,8 +2498,10 @@ export class Daemon {
    * w6044 stage 3: the released ffu slots' first step alone, at low, while a pass that is not low runs (CleanupRunner
    * firstAlone). That pass's own first step ran with the 7-day idle rule, and it runs on for an hour or more (BEAST, 2026-11-26).
    * It removes with the stale-output mode on (stage 3b), and what it freed goes in the clean-up history (cleanup-log.jsonl).
+   * w8603: beside a low pass too (`duringLow`), once that pass is past its own first step (m3, 2026-12-06: low and asked
+   * passes sat up to 62 min in their own step while nothing took a released target).
    */
-  private async ffuFirstAlone(trigger: string) {
+  private async ffuFirstAlone(trigger: string, duringLow = false) {
     const guard = this.cleanupGuard();
     const mode = staleOutputSettings(this.cleanupSettings.staleOutput).mode;
     const startedAt = new Date().toISOString();
@@ -2494,12 +2509,12 @@ export class Daemon {
       mode,
       root: this.cfg.root ? [this.cfg.root, ...(this.cfg.extraRoots ?? [])] : undefined,
       guard,
-      first: this.ffuFirstStep(true, guard, `, alone during a pass that is not low (${trigger}${mode === 'on' ? '' : ', report-only'})`),
+      first: this.ffuFirstStep(true, guard, `, alone during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'} (${trigger}${mode === 'on' ? '' : ', report-only'})`),
       busyNow: this.cleanupBusyNow(),
     });
     // The w6142 review: what the step alone frees shows in the clean-up history, not only in its log line.
     if (run && run.removed.length > 0) {
-      const e = { at: new Date().toISOString(), trigger, ffuFirstAlone: true, startedAt, removed: run.removed.length, freedBytes: run.bytes, items: run.removed.map((r) => r.path) };
+      const e = { at: new Date().toISOString(), trigger, ffuFirstAlone: true, ...(duringLow ? { duringLow: true } : {}), startedAt, removed: run.removed.length, freedBytes: run.bytes, items: run.removed.map((r) => r.path) };
       appendCleanupLog(appDirOfConfig(this.cfg), e);
       // w6166: the portal keeps it too, as it keeps every pass (portal_logs cleanup).
       this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
@@ -2951,6 +2966,10 @@ export class Daemon {
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
+      // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on
+      ...(this.cfg.root && deadSlotCacheMode(this.cfg.deadSlotCacheMode) !== 'off' && this.slotCachesMemo
+        ? { deadSlotCaches: this.slotCachesMemo.deadCaches(), deadSlotCacheMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode) as 'warn' | 'on' }
+        : {}),
     };
   }
 
@@ -5873,6 +5892,9 @@ export class Daemon {
               // open (the open-handle finder sees the processes below Medium integrity: the Low workers).
               places: () => procPlaces(),
               ...(process.platform === 'win32' ? { openHolders: (dir: string) => openHoldersOf(dir) } : {}),
+              // w8594: a dead slot cache is judged only in a sandbox no worker runs in or that a request still waits for
+              deadMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode),
+              inUse: (id) => this.sandboxInUse(id),
               log: (l) => log(l),
             })
           : null;
@@ -7368,6 +7390,24 @@ export class Daemon {
     return switchHoldRefusal(sb.id, { nights, runs: slotRunsFor(holds.reqs, sb.id, sb.path, platform), batch: batchUnityIn(holds.unity, sb.path, platform) });
   }
 
+  /**
+   * w8594: whether `id`'s slot cache must stay (names compared without case): true until the portal's welcome and while it
+   * never said who waits (owners); a session of the ledger with a request not closed works there (owners: also a stopped
+   * worker, after a daemon restart, that has no entry here; review w8594 2); an entry there runs (sessionLive: its process
+   * or agent host) or a request waits for it (resumable); or an agent host runs whose sandbox is unknown here (no entry
+   * with a spec), which counts every sandbox in use.
+   */
+  private sandboxInUse(id: string): boolean {
+    if (!this.welcomed || !this.owners) return true;
+    const lower = id.toLowerCase();
+    if (Object.values(this.owners).some((o) => o.sandbox?.toLowerCase() === lower)) return true;
+    for (const [sid, e] of this.entries) {
+      if (e.spec?.sandbox?.toLowerCase() === lower && (this.sessionLive(sid) || this.resumable.has(sid))) return true;
+    }
+    if (this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId))) return true;
+    return false;
+  }
+
   /** Live agents in one place: a sandbox, or outside sandboxes (standing agents, sandbox undefined). */
   private liveIn(sandbox: string | undefined) {
     return [...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox === sandbox).length;
@@ -8057,6 +8097,8 @@ if (isMainModule(import.meta.filename)) {
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
   // loop up to 35.5 s. FF_SPAWN_THREAD=off (daemon.json "env") starts them on the loop again; a thread that keeps dying does too.
   useSpawnThread(process.env.FF_SPAWN_THREAD !== 'off', (line) => log(line));
+  // w8616: a home walk's folder read that does not answer (a macOS privacy check) is said in the log and passed over.
+  useHomeWalkLog((line) => log(line));
   // w6784: a probe kind whose last one is stuck past its kill (a WMI hang) is not piled up on; FF_PROBE_GUARD=off|warn|enforce.
   log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.

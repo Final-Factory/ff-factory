@@ -102,12 +102,23 @@ export function NewSandboxModal({ app, onClose }: { app: AppState; onClose: () =
 /** Where a new worker runs: a machine's sandbox ("m5/sb1"; never a main clone, w536, docs/machines.md). */
 export type AgentTarget = { sandboxId: string; name: string };
 
+/**
+ * The model a new worker or standing agent starts on for the signed-in person (w8628): their Default model (Settings,
+ * "Claude pool") when they picked one, else the portal's default.
+ */
+export function myDefaultModel(app: AppState): string {
+  const me = app.me?.userId?.toLowerCase();
+  const own = Object.entries(app.settings?.model ?? {}).find(([k]) => k.toLowerCase() === me)?.[1];
+  return own && own !== 'auto' ? own : app.config.defaultModel;
+}
+
 export function NewAgentModal({ app, target, onClose }: { app: AppState; target: AgentTarget; onClose: () => void }) {
   const [prompt, setPrompt] = useState('');
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const voice = useTextareaDictation({ value: prompt, setValue: setPrompt, ref: promptRef });
   const [title, setTitle] = useState('');
-  const [model, setModel] = useState(app.config.defaultModel);
+  const def = myDefaultModel(app);
+  const [model, setModel] = useState(def);
   const [mode, setMode] = useState<PermissionMode | ''>('');
   const [effort, setEffort] = useState<EffortLevel | ''>('');
   const [busy, setBusy] = useState(false);
@@ -134,7 +145,7 @@ export function NewAgentModal({ app, target, onClose }: { app: AppState; target:
     }
   };
 
-  const models = app.config.models.includes(app.config.defaultModel) ? app.config.models : [app.config.defaultModel, ...app.config.models];
+  const models = app.config.models.includes(def) ? app.config.models : [def, ...app.config.models];
 
   return (
     <Modal
@@ -190,7 +201,7 @@ export function NewAgentModal({ app, target, onClose }: { app: AppState; target:
               {models.map((m) => (
                 <option key={m} value={m}>
                   {m}
-                  {m === app.config.defaultModel ? ' (default)' : ''}
+                  {m === def ? ' (default)' : ''}
                 </option>
               ))}
             </select>

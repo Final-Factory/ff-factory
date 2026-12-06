@@ -947,7 +947,8 @@ export class AgentSession implements SessionHandle {
     this.input = new InputQueue();
     this.abort = new AbortController();
     const base = this.makeOptions(this.info);
-    this.liveModel = model ?? this.info.model ?? base.model;
+    // w8628: the ops worker's process lives one job and takes its model from the job's person (Agents.opsOptions), not the last job's.
+    this.liveModel = model ?? (this.info.kind === 'ops' ? base.model : undefined) ?? this.info.model ?? base.model;
     this.liveEffort = base.effort === undefined ? undefined : String(base.effort);
     const options: Options = {
       ...base,

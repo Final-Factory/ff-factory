@@ -100,7 +100,7 @@ test('w6044: an asked or critical pass that meets a pass in flight runs the firs
   await hourly;
 });
 
-test('w6044: a low pass in flight already took the targets at low: nothing runs alone', async () => {
+test('w6044: a low pass in flight that names no step past its first (w8603: so still in it) took the targets at low: nothing runs alone', async () => {
   const g = rig({ free: 40 * GB });
   const low = g.r.tick();
   await new Promise((res) => setImmediate(res));
