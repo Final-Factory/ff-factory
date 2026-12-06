@@ -227,6 +227,11 @@ try {
       Done $true "detached $Vhdx ($($Letter): is gone until ffsb-helper-mount attaches it)"
     }
     'reboot' {
+      # w8513 (lothsahn: "never reboot LothDesktop or BEAST"): only where an administrator opted the machine in, with a file
+      # beside this script (writable only by SYSTEM and Administrators). No install writes it, and nothing in FF Factory starts
+      # this task; the installer no longer registers it unless -Actions names it.
+      $optIn = Join-Path $PSScriptRoot 'may-reboot'
+      if (-not (Test-Path -LiteralPath $optIn)) { Done $false "refused: this machine has not opted in to FF Factory rebooting it ($optIn is absent; w8513)" }
       # Without automatic logon the desktop session (and with it the app and the editors' GPU) would not come
       # back after a reboot, so the reboot would make things worse.
       $wl = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'

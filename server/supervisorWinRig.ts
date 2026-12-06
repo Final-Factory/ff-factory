@@ -95,6 +95,9 @@ const REAL_REBOOT = [/shutdown\.exe'/i, /\[FFSelfReboot\]::Reboot/, /NtShutdownS
 
 interface RigOpts {
   delay?: number;
+  // w8513: whether the machine opted in to rebooting itself (supervisor-may-reboot in its folder); on unless a test says no,
+  // so the w6792 tests below keep testing the guards after it.
+  optIn?: boolean;
   rebootAfterS?: number;
   // The live switch: off (warn only) unless a test asks, whatever SUPERVISOR_REBOOT_LIVE says.
   live?: boolean;
@@ -117,6 +120,7 @@ export function rig(t: { after: (fn: () => void) => void }, plan: string, opts: 
   fs.writeFileSync(path.join(dir, 'plan.txt'), plan);
   fs.writeFileSync(path.join(dir, 'elig.ps1'), NOT_ELIGIBLE_PS);
   fs.writeFileSync(path.join(dir, 'idle.txt'), '99999');
+  if (opts.optIn ?? true) fs.writeFileSync(path.join(dir, win.SUPERVISOR_MAY_REBOOT), '');
   let s = win.supervisorScript(process.execPath, false);
   const swap = (from: string, to: string) => {
     assert.ok(s.includes(from), `the supervisor has ${from}`);

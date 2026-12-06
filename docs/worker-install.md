@@ -251,7 +251,9 @@ later, the supervisor ends it again, and if it is still there leaves it behind a
 supervisor first, by `logs\daemon-restart-request.json`, with no Task Scheduler or WMI. `machine_daemon start` says when the
 task was already running, so the start changed nothing. Details: [machines.md](machines.md), "A daemon stuck mid-exit". A root install the portal sees offline 10 minutes while ssh reaches it gets a `machine_daemon restart` from the portal (warn-only for now: [machines.md](machines.md), "The offline backstop").
 
-**A machine that comes back by itself reboots itself when its daemon stays stuck** (w6792): when the recovery above
+**A machine that opted in and comes back by itself reboots itself when its daemon stays stuck** (w6792; opt-in since
+w8513, off everywhere by default: only a machine whose daemon folder holds a file `supervisor-may-reboot` does this, and
+no install writes it): when the recovery above
 brings back no working daemon (one linked to the portal, `logs\daemon-alive.json`) within 15 minutes, the supervisor logs
 `self-reboot: rebooting now, reason: ...` in supervisor.log and runs `shutdown /r /f /t 0` (with `NtShutdownSystem` as
 the fallback); after the reboot the machine's panel shows when and why. Only a machine with automatic logon to the

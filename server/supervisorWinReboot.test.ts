@@ -27,7 +27,7 @@ test('windows (real PowerShell): a stuck episode with no working daemon 15 minut
   await stopRun(r, done);
   const log = r.log();
   const [stuck] = r.pids();
-  assert.match(log, /self-reboot: eligible: test: eligible; mode warn only \(w6792\)/);
+  assert.match(log, /self-reboot: eligible: test: eligible; mode warn only; opted in \(w6792\)/);
   assert.match(log, new RegExp(`self-reboot: a stuck episode began at \\S+ \\(pid ${stuck.pid} said it ends \\(test: stuck\\) and did not exit\\)`));
   assert.match(log, new RegExp(`self-reboot: would reboot now \\(warn only\\), reason: the daemon was stuck \\d+ min \\(pid ${stuck.pid} said it ends \\(test: stuck\\) and did not exit\\) and this supervisor's own recovery brought back no working daemon \\(w6792\\)`));
   assert.equal(log.match(/would reboot now/g)?.length, 1, 'once per episode');
@@ -61,7 +61,7 @@ test('windows (real PowerShell): a machine that would not come back by itself on
   const done = r.run({ noKill: true });
   await until('not eligible', () => r.log().includes('no reboot: this machine would not come back by itself: test: not eligible'));
   await stopRun(r, done);
-  assert.match(r.log(), /self-reboot: not eligible: test: not eligible; mode warn only \(w6792\)/);
+  assert.match(r.log(), /self-reboot: not eligible: test: not eligible; mode warn only; opted in \(w6792\)/);
   assert.doesNotMatch(r.log(), /would reboot now/);
   const st = rebootState(r.dir);
   assert.equal(st.eligible, false);
@@ -127,7 +127,7 @@ test('windows (real PowerShell): live, a stuck episode 15 minutes on reboots thr
   await stopRun(r, done);
   const log = r.log();
   const [stuck] = r.pids();
-  assert.match(log, /self-reboot: eligible: test: eligible; mode live \(w6792\)/);
+  assert.match(log, /self-reboot: eligible: test: eligible; mode live; opted in \(w6792\)/);
   assert.match(log, /this machine reboots if it may \(w6792\)/);
   assert.match(log, new RegExp(`self-reboot: rebooting now, reason: the daemon was stuck \\d+ min \\(pid ${stuck.pid} said it ends \\(test: stuck\\) and did not exit\\) and this supervisor's own recovery brought back no working daemon \\(w6792\\)`));
   assert.ok(log.indexOf('rebooting now') < log.indexOf('shutdown.exe started the reboot'));
@@ -281,4 +281,43 @@ for ($i = 0; $i -lt ${cases.length}; $i++) {
     assert.match(answers[i].why, c.why, c.name);
     if (c.task !== undefined) assert.equal(answers[i].task, c.task, c.name);
   });
+});
+
+// w8513 (lothsahn: "never reboot LothDesktop or BEAST"): with the live switch on and every other guard passed (a machine that
+// comes back by itself, an idle console, no reboot in 6 hours), a machine without supervisor-may-reboot never calls a reboot.
+test('windows (real PowerShell): live, a machine that has not opted in is only reported, and neither reboot is called (w8513)', { skip }, async (t) => {
+  const r = rig(t, 'stuck,live', { rebootAfterS: REBOOT_AFTER_S, live: true, optIn: false });
+  fs.writeFileSync(path.join(r.dir, 'elig.ps1'), ELIGIBLE_PS);
+  const done = r.run({ noKill: true });
+  await until('the skip', () => r.log().includes('no reboot: this machine has not opted in'));
+  await new Promise((res) => setTimeout(res, 1500));
+  await stopRun(r, done);
+  const log = r.log();
+  assert.match(log, /self-reboot: eligible: test: eligible; mode live; not opted in, so it never reboots \(w8513\) \(w6792\)/);
+  assert.match(log, /this machine is only reported \(not opted in to rebooting itself, w8513\) \(w6792\)/);
+  assert.ok(log.includes(`no reboot: this machine has not opted in to rebooting itself (${path.join(r.dir, win.SUPERVISOR_MAY_REBOOT)} is absent)`), 'names the file');
+  assert.equal(log.match(/no reboot: this machine has not opted in/g)?.length, 1, 'said once');
+  assert.doesNotMatch(log, /rebooting now|shutdown\.exe started|NtShutdownSystem/);
+  assert.ok(!fs.existsSync(path.join(r.dir, 'shutdown.txt')) && !fs.existsSync(path.join(r.dir, 'nt.txt')), 'neither reboot was called');
+  const st = rebootState(r.dir);
+  assert.equal(st.eligible, false, 'the portal shows it not eligible');
+  assert.match(st.why, /has not opted in to rebooting itself .* it would come back by itself: yes \(test: eligible\)/);
+  assert.match(st.skip.why, /has not opted in/);
+  assert.equal(st.last, undefined);
+  assert.equal(st.lastLiveAt, undefined);
+});
+
+// w8513: the two functions that reboot (shutdown.exe, NtShutdownSystem) each read the opt-in first, so a future caller that
+// skips Reboot-Skip still cannot reboot a machine that has not opted in.
+test('the supervisor reboots only through Reboot-Now and Nt-Now, and both refuse without supervisor-may-reboot (w8513)', () => {
+  const s = win.supervisorScript('node', false).replace(/\r\n/g, '\n');
+  assert.ok(s.includes(`$mayReboot = Join-Path $F '${win.SUPERVISOR_MAY_REBOOT}'`));
+  for (const fn of ['Reboot-Now($mins)', 'Nt-Now($because)']) {
+    const body = s.slice(s.indexOf(`function ${fn} {`)).split('\n').slice(1, 3).join('\n');
+    assert.match(body, /^  \$o = OptIn-Why\n  if \(\$o\) \{.*refused to reboot.*return \}$/, `${fn} reads the opt-in first`);
+  }
+  // Every reboot call sits in those functions: Run-Shutdown's one caller is Reboot-Now, Nt-Reboot's is Nt-Now.
+  const calls = (re: RegExp) => [...s.matchAll(re)].map((m) => s.slice(0, m.index).lastIndexOf('\nfunction ')).map((i) => s.slice(i + 10, s.indexOf(' ', i + 10)));
+  assert.deepEqual([...new Set(calls(/(?<!function )Run-Shutdown /g))], ['Reboot-Now($mins)']);
+  assert.deepEqual([...new Set(calls(/(?<!function )Nt-Reboot\b(?! \{)/g))], ['Nt-Now($because)']);
 });
