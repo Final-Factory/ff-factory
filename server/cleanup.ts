@@ -853,16 +853,18 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
 /**
  * Bytes at or under `p` (symlinks not followed), up to `budget` entries. With `links` (w5766), a file with more than one hard
  * link counts once per set: its device and inode (bigint: NTFS file ids pass 2^53, as freeableBytes) go in `links`, and a
- * later link to it adds nothing. One whose inode is unknown (0) counts every time, as without `links`.
+ * later link to it adds nothing. One whose inode is unknown (0) counts every time, as without `links`. `o.skip` names folders
+ * never opened (w8623: the guarded macOS media libraries), `o.stop` ends the walk early (a caller past its deadline).
  */
-export async function sizeOf(p: string, budget = 2_000_000, links?: Set<string>): Promise<number> {
+export async function sizeOf(p: string, budget = 2_000_000, links?: Set<string>, o?: { skip?: (dir: string) => boolean; stop?: () => boolean }): Promise<number> {
   const stack = [p];
   let bytes = 0;
   let seen = 0;
-  while (stack.length && seen++ < budget) {
+  while (stack.length && seen++ < budget && !o?.stop?.()) {
     const cur = stack.pop()!;
     try {
       const st = await fs.promises.lstat(cur);
+      if (st.isDirectory() && o?.skip?.(cur)) continue;
       if (st.isDirectory()) for (const n of await childrenNotLinks(cur)) stack.push(n);
       else if (links && st.nlink > 1) {
         const big = await fs.promises.lstat(cur, { bigint: true });

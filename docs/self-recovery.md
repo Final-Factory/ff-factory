@@ -933,7 +933,7 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
   a pass at once, with every rule.
 - **Each step of a pass removes its plan as soon as it is planned** (w5795): `own` is planned first, then `regular` is
   planned and removed (`remove`), then `stale` or `cap` is planned, its strays ended and its items removed
-  (`removeStale`), then `listed` is sized and `ownRemove` runs. Each step's removals keep clear of what `own` keeps or
+  (`removeStale`), then `ownRemove` runs and `listed` is sized last (w8623; before it, `listed` came first). Each step's removals keep clear of what `own` keeps or
   removes (`withoutOverlap`), as the single removal did. Until then a pass removed nothing until every plan was made: on
   LothDesktop four low passes in a row (2026-11-25, started 21:28Z to 23:04Z) were cut off by daemon restarts after 26 to
   58 min and removed nothing. The last one named its steps: `quick 21 min, regular 3 min, stale 28 min, own 0 min,
@@ -953,6 +953,16 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
     `server/cleanup.ts`).
   - The summary and the log carry `passMs` and `phasesMs`, which time each step: `regular`, `stale` or `cap`, `own`,
     `listed` (sizing what is kept for a person), `remove` and `ownRemove`.
+  - **The `listed` step is bounded** (w8623). It only measures what the pass keeps for a person. On m3 on 2026-12-06 it
+    held the 06:29Z low pass for 133 min and the 08:44Z pass for 25 min, each until a daemon restart cut it off, and every
+    later pass waited behind it. Its size walk (`sizeOf`) had no deadline and opened whatever it met, the privacy-guarded
+    media libraries included (w8616, `server/homeWalk.ts`). Now (`boundedSizes`):
+    - each path's walk gets `LISTED_SIZE_MS` (60 s) and the step `LISTED_STEP_MS` (5 min);
+    - the guarded libraries are never opened;
+    - at most two late walks are left running (each holds a libuv thread until its read answers);
+    - a path not measured in time is listed with 0 bytes and `(size not measured: ...)` added to its reason, and the
+      daemon logs `clean-up: the listed step left N path(s) unmeasured (w8623): ...`;
+    - it runs after `ownRemove`, so own's removals no longer wait for it.
   - The marker carries the step in flight and the steps done, so a cut-off pass names the step that held it: `clean-up:
     the previous hourly pass, started ..., was cut off 61 min later, in its stale step (57 min in it), ...; steps done
     before: stray temp 0 min, regular 4 min`. The steps: `stray temp`, `regular`, `stale` (stale output),
