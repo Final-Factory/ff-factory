@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CleanupRunner, passMarkerFile, describeCutOff, cutOffEntry, biggestConsumers, type CleanupRun, type CleanupEnv } from './cleanup.ts';
+import { CleanupRunner, passMarkerFile, describeCutOff, cutOffEntry, biggestConsumers, describeShortfall, type CleanupRun, type CleanupEnv } from './cleanup.ts';
 
 const GB = 1024 ** 3;
 
@@ -404,6 +404,7 @@ test('runner: w8623: a consumer scan that never answers is named in the marker, 
     assert.equal((duringConsumers as { step?: string }).step, 'consumers');
     assert.deepEqual(s?.cutShort, ['consumers']);
     assert.deepEqual(s?.consumers, []);
+    assert.match(describeShortfall(s!), /did not answer in time and was dropped/);
     assert.equal(marker.load(), undefined, 'the pass ended');
     now += 16 * 60_000;
     assert.ok(await r.tick(), 'the next low pass starts');
@@ -413,7 +414,7 @@ test('runner: w8623: a consumer scan that never answers is named in the marker, 
   }
 });
 
-test('biggestConsumers: w8623: a guarded media library is never opened, and an entry whose walk is late is left out', async () => {
+test('biggestConsumers: w8623: a guarded media library is never opened', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-consumers-'));
   try {
     fs.mkdirSync(path.join(home, 'Music', 'Music'), { recursive: true });

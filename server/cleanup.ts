@@ -1282,19 +1282,20 @@ async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean>
   return bytes > 0;
 }
 
+/** w8623: one entry's size walk in biggestConsumers has this long: it then answers with what it counted, or, stuck in a read, is left out. */
+export const CONSUMER_SIZE_MS = 30_000;
 /**
  * The biggest folders and files where scratch collects (the home folder's and LocalAppData's children, the
  * temp folders, files at the drive roots such as a VHDX), for a notice that clean-up could not free enough.
- * Stops measuring after `budgetMs`; unmeasured entries are left out. w8623: every read is bounded (homeWalk.ts): a root's
- * entries by homeWalkEntries, each entry's size by boundedSizes (CONSUMER_SIZE_MS each, the budget in all), and the macOS
- * privacy-guarded media libraries are never opened. On m3 on 2026-12-06 the low pass of 18:06Z stood 145 min after its
+ * Stops measuring after `budgetMs`; unmeasured entries are left out. w8623: the walks are bounded (homeWalk.ts): a root's
+ * entries by homeWalkEntries, each entry's size by boundedSizes (CONSUMER_SIZE_MS each, the budget in all; a slow walk
+ * stops itself 2 s before and answers with what it counted, so only a walk stuck in one read is left out), and the macOS
+ * privacy-guarded media libraries are never opened. The files at the drive roots are read as before. On m3 on 2026-12-06 the low pass of 18:06Z stood 145 min after its
  * last step, until a restart: this walk of ~ and ~/Library awaited each entry's unbounded sizeOf, and every later pass
  * answered "already running". With a Windows install folder (`root`), only its
  * drive is measured: the install folder's children, the agents' temp and files at that drive's root, never C: or the home
  * folder on it (w1755, lothsahn, 2026-10-22: "You need to only look at v:.  Stop messing with my c:").
  */
-/** w8623: one entry's size walk in biggestConsumers has this long; past it the entry is left out. */
-export const CONSUMER_SIZE_MS = 30_000;
 export async function biggestConsumers(env: CleanupEnv, extra: string[] = [], opts: { top?: number; budgetMs?: number; root?: string } = {}): Promise<{ path: string; bytes: number }[]> {
   const deadline = Date.now() + (opts.budgetMs ?? 120_000);
   const j = (...a: string[]) => P(a[0]).join(...a);
@@ -1327,11 +1328,18 @@ export async function biggestConsumers(env: CleanupEnv, extra: string[] = [], op
       todo.push({ path: p, why: '' });
     }
   }
-  const sized = await boundedSizes(todo, (p, stop) => sizeOf(p, whole.has(p) ? undefined : 500_000, undefined, { skip: guarded, stop }), {
+  const sized = await boundedSizes(
+    todo,
+    (p, stop) => {
+      const until = Math.min(Date.now() + CONSUMER_SIZE_MS - 2_000, deadline);
+      return sizeOf(p, whole.has(p) ? undefined : 500_000, undefined, { skip: guarded, stop: () => stop() || Date.now() > until });
+    },
+    {
     ms: CONSUMER_SIZE_MS,
     stepMs: Math.max(1, deadline - Date.now()),
-    what: 'the biggest-consumers scan',
-  });
+      what: 'the biggest-consumers scan',
+    },
+  );
   for (const x of sized) if (!x.why) out.push({ path: x.path, bytes: x.bytes });
   return out.sort((a, b) => b.bytes - a.bytes).slice(0, opts.top ?? 8);
 }
@@ -1960,7 +1968,8 @@ export function describeShortfall(s: CleanupSummary): string {
   const tag = (p: string) => (root ? (strictlyWithin(p, root) ? ' [inside the install folder]' : ' [outside it: measure only]') : '');
   // On Windows nothing off the install drive is named (w1755): a C: folder in the notice is a worker's cue to measure it.
   const consumers = (s.consumers ?? []).filter((c) => !root || onInstallDrive(c.path, root));
-  const biggest = consumers.length ? ` Biggest remaining: ${consumers.map((c) => `${c.path} ${gb(c.bytes)}${tag(c.path)}`).join(', ')}.` : '';
+  const short = s.cutShort?.includes('consumers') ? ' The scan for the biggest remaining folders did not answer in time and was dropped (w8623).' : '';
+  const biggest = (consumers.length ? ` Biggest remaining: ${consumers.map((c) => `${c.path} ${gb(c.bytes)}${tag(c.path)}`).join(', ')}.` : '') + short;
   // The rule (w896, lothsahn: "in general we should only be clearing data in the install folder for the worker"). Without a root
   // (the portal's own host) there is no folder to name, and the notice says nothing about one.
   const rule = !root
