@@ -929,10 +929,11 @@ reachable. Workers off that LAN build as they did before.
   In a test crate of those three crates, writer on and reader off gave 0 of 74, both off 74 of 74 from another checkout, cargo
   home and target (measured on LothDesktop). A clean LothDesktop slot build hit 74 of 74 from the machine folder (measured by
   w8432); that a slot wrote those entries is inferred (slots write since w8290; LothDesktop runs no ffu CI). A slot against a real
-  CI job's entries hit 74 of 74 too (measured by w8463, LothDesktop, 2026-12-06): a repeat.yml job on ffu-lothdesktop-2 (run
-  47585262519) built into a clean target and wrote into an empty folder (74 C/C++ misses, 74 `-EP` calls and no `-E` in its debug
-  log), and a clean build of the same commit in slot1, into its own target, with a READ_ONLY server reading only that folder, hit
-  74 of 74 C/C++. Both ran on one machine, so the same cl.exe and Windows SDK; across two machines it is not measured. Normal CI
+  CI job's entries hit 74 of 74 too (measured by w8463, LothDesktop, 2026-12-06 UTC): a repeat.yml job on ffu-lothdesktop-2 (run
+  47585262519, CI's env), on a throwaway probe branch whose `build_gate.sh` built into a clean target with its own sccache server
+  writing into an empty folder, missed 74 C/C++ (74 `-EP` calls and no `-E` in its debug log); a build of the same commit in
+  slot1, into a new empty target, with a READ_ONLY server reading only that folder, hit 74 of 74 C/C++ (stopped once they were
+  done). Both ran on one machine, so the same cl.exe and Windows SDK; across two machines it is not measured. Normal CI
   jobs keep their target warm and rarely rebuild the C/C++ crates, so they seldom write these entries.
   The slots stay off because of w8218; change the two together. Rust keys do not read the variable: sccache's rust.rs hashes
   CARGO_* and rustc's env-deps, and the test crate's Rust hits were 19 of 23 either way). A slot
