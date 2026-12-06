@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
-import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, OUTSIDE_ROOT_WHY, within } from './cleanup.ts';
+import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, volumeStat, OUTSIDE_ROOT_WHY, within } from './cleanup.ts';
 import { requestIdsIn, CONTEXT_MAX_AGE_HOURS } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
 import { finishedBulkIn, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, newestTopWrite, newestWrite, runnerJobWhy, runnerWorkRoute, RUNNER_KEPT, type ProcLite } from './installLeftovers.ts';
@@ -62,6 +62,12 @@ export interface CleanupFacts {
   librarySeed?: string;
   /** Free space was below the soft threshold at the daemon's last clean-up pass: a finished worker's bulk goes after minutes, not a day (w2223). */
   low?: boolean;
+  /**
+   * w8691: the pool's critical line (diskCriticalGB, the daemon's CleanupSettings.criticalFreeGB). Only with free space
+   * below it is an idle FFU runner's job folder a DELETE row (judgeRunnerWorkPath); absent (no pool, or a daemon from
+   * before w8691): never, the disk cannot be shown critical.
+   */
+  criticalFreeGB?: number;
   /**
    * w8391: the daemon trims the Library seed's stale cache entries itself on every clean-up pass (machine/daemon.ts
    * trimSeedLibrary). A worker's `remove` of one failed with EPERM on m3 (422 rows, 8.3 GB): the shared lock (w5615) keeps
@@ -180,6 +186,8 @@ export interface SlotContext {
   platform?: NodeJS.Platform;
   /** A runner's newest listener _diag log tail (machine/benchRunners.ts readListenerLog); tests give their own. */
   runnerLog?: (runner: string) => string | undefined;
+  /** w8691: free bytes on the volume of a path now, undefined when it cannot be read (default: cleanup.ts volumeStat); tests give their own. */
+  freeBytes?: (p: string) => Promise<number | undefined>;
 }
 
 /**
@@ -484,7 +492,9 @@ export async function judgeSeedLibraryPath(p: string, f: CleanupFacts, ctx?: Slo
  * missing workspace, the runner writes _temp and _PipelineMapping afresh, and cargo rebuilds a missing target (a cold build
  * costs minutes, the price of the space). Its tool cache (_tool) and action downloads (_actions) stay, as the daemon keeps
  * them; so do bin/, _diag/ and the runner's settings. Nothing goes while the runner runs a job (runnerJobWhy: its
- * Runner.Worker, a process run from its _work, a listener just handed a job) or within the settle time of a write.
+ * Runner.Worker, a process run from its _work, a listener just handed a job) or within the settle time of a write. And
+ * since w8691 the row is DELETE only while free space is below the critical line (CleanupFacts.criticalFreeGB): above it
+ * the workspace stays warm and only the stale units of its cargo targets go (the daemon's rule ffu-runner-target).
  */
 export async function judgeRunnerWorkPath(p: string, f: CleanupFacts, now: number, ctx?: SlotContext): Promise<FolderRow | undefined> {
   if (factsProblem(f, now) || !f.root) return undefined;
@@ -506,7 +516,19 @@ export async function judgeRunnerWorkPath(p: string, f: CleanupFacts, now: numbe
   const newest = await newestTopWrite(entry);
   if (newest > now - settle * 60_000) return row('keep', `${what}: written ${agoMin(now - newest)} ago, within the ${settle} min settle time (a job may have just ended or begun)`);
   const inside = norm(p) === norm(entry) ? '' : `inside ${what}: `;
-  return row('delete', `${inside}${what}, no job running on the runner (no Runner.Worker, no process from its _work, its listener not handed a job) and nothing in it written for ${settle} min; the next job checks out and builds again (rule ffu-runner-work, w3502)${(ctx.platform ?? process.platform) === 'win32' ? `. A fenced worker cannot delete it on Windows (the runners' Medium integrity label): ${runnerWorkRoute()}` : ''}`);
+  // w8691 (lothsahn, 2026-12-06: "Prune only stale build parts; delete the whole workspace only when critical."): the
+  // job folder is a DELETE row only below the pool's critical line, measured now. Above it the workspace stays warm (on
+  // LothDesktop a wiped one cost 115 to 140 s of checkout and a cold build of up to 1815 s, w8507) and the daemon prunes
+  // its cargo targets' stale units (rule ffu-runner-target at runnerLowKeepHours, installLeftovers.ts).
+  const idle = `no job running on the runner (no Runner.Worker, no process from its _work, its listener not handed a job) and nothing in it written for ${settle} min`;
+  const line = f.criticalFreeGB;
+  const free = line === undefined ? undefined : await (ctx.freeBytes ?? (async (q: string) => (await volumeStat(q))?.free))(entry).catch(() => undefined);
+  const gb = (b: number) => (b / 2 ** 30).toFixed(1);
+  if (line === undefined || free === undefined || free >= line * 2 ** 30) {
+    const disk = line === undefined ? "the pool's critical line (disk_critical_gb) is not known here" : free === undefined ? `free space could not be read against the critical line (${line} GB)` : `${gb(free)} GB free, not below the critical line (${line} GB)`;
+    return row('keep', `${inside}${what}, ${idle}, but the disk is not shown critically low (${disk}): ff-leftovers lists the whole job folder only below that line, so the next job keeps its checkout and warm build (w8691). Above it the daemon's rule ffu-runner-target prunes the stale units of its cargo targets (those no workspace build of the last ${INSTALL_LEFTOVER_DEFAULTS.runnerLowKeepHours} h uses, in a low or machine_cleanup pass): ${runnerWorkRoute()}`);
+  }
+  return row('delete', `${inside}${what}, ${idle}, and the disk is critically low (${gb(free)} GB free, below the critical line of ${line} GB); the next job checks out and builds again (rule ffu-runner-work, w3502, w8691)${(ctx.platform ?? process.platform) === 'win32' ? `. A fenced worker cannot delete it on Windows (the runners' Medium integrity label): ${runnerWorkRoute()}` : ''}`);
 }
 
 /**
