@@ -208,22 +208,39 @@ workers waited, urgent w8564 among them. Worker 1225a205 (w8531) held slot1 unus
 from its temp folder; it kept it under the 2 h limit, as a running holder on a working request, until the orchestrator
 asked it to release it by hand at 06:40 UTC. The other three holders built again every 14 to 18 min (measured: their
 targets' `deps` folders and `ffu-slot list`). A stopped holder on a check-in kept its slot however long the stop (w7295).
-So, while another worker asks for a slot (a `take`, or a waiter that asked within 3 min), `slotFree` also frees:
+So, while another worker asks for a slot (a `take`, or a waiter that asked within 3 min), and the older rules leave none free
+and no new slot can be made (the cap, or under 40 GB free, `FFU_NEW_SLOT_MIN_FREE_GB`), `slotFree` also frees:
 - a running holder on a working request whose slot went unused for `FFU_SLOT_CONTENDED_IDLE_MS` (25 min), and
 - a stopped holder (including a resumable one on a check-in), or one whose requests all wait, after
   `FFU_SLOT_CONTENDED_WAIT_MS` (10 min).
 
-No rule frees a slot that a running process names (`slotInUse`), not these and not the older ones: a cargo, rustc or linker
-writing into its target, a test binary from it, or a shell whose command works in its checkout. The command lines come from
-`Win32_Process` on Windows (a Low-integrity worker sees the other workers' builds: on LothDesktop one read took 1.5 to 3.1 s
-for about 300 processes, and it named slot2, slot3 and slot4's builds) and from `ps -axww` on macOS and Linux
-(`listCommandLinesSync`). The list is read only when a rule would free a slot, at most once per take, sweep or report. If
-it cannot be read, the shorter limits free nothing and the older rules apply as before. A freed holder's work is saved on a
-rescue branch first, and its target stays warm. "Unused" now also counts the target's `build` and `incremental` folders.
+A take with room makes a new slot instead (review of w8597: a take freed an idle holder's slot with room for a new one).
 
-The line orders waiters by priority first, then by when each first asked. The priority is the highest priority of the open
-requests the waiter works on, as the portal sends it in `owners` (`server/resumable.ts`, `sessionPriority`); an older portal
-sends none, and that counts as normal.
+No rule frees a slot that a running process names (`slotInUse`), not these and not the older ones. That covers a cargo,
+rustc or linker writing into its target, a test binary from it, or a process whose command line names its checkout.
+- **Where the list comes from:** `Win32_Process` on Windows (`listCommandLinesSync`); on LothDesktop one read took 1.5 to
+  3.1 s for about 300 processes. On macOS and Linux it is `ps -axww`.
+- **Only from a whole view:** the shorter limits free a slot only when this process sees every process (`partialView`,
+  `machine/procView.ts`, moved from w8544's take sweep). Below Medium integrity on Windows, `Win32_Process` lists no Medium
+  process, so a Low worker's own take applies only the older rules.
+- **The daemon frees it:** the daemon's slot report and sweep run at Medium. The report marks such a slot `contended`, and
+  the auto sweep (`staleSlotsOf`, `ffuSlotSweep` on) frees it even from a running holder. The waiter's next look (every
+  30 s) then takes it, so the slot moves within about one report (2 min) of passing its limit.
+- **When the list cannot be read:** the shorter limits free nothing, and the older rules apply as before.
+- **Not checked:** a process's working folder, only its command line. A cargo started in the checkout with no path on its
+  command line is seen through its rustc children (`--out-dir`) and its test binaries, not during its first fingerprint
+  checks.
+- **No upper limit:** a slot a long-lived process names (a forgotten `ffu-server` from its `bin`) stays held. FF Factory
+  ends a stopped session's processes within minutes, which then frees it.
+
+A freed holder's work is saved on a rescue branch first, and its target stays warm. A stopped holder freed so resumes with
+its checkout under someone else: its next `take` tells it where its work went (`rescue/ffu-slot/...`). "Unused" now also
+counts the target's `build` and `incremental` folders.
+
+The line orders waiters by priority first, then by when each first asked. A worker not yet in line goes in by its priority,
+so an urgent worker's first take gets a free slot ahead of normal ones already waiting. The priority is the highest priority
+of the open requests the waiter works on, as the portal sends it in `owners` (`server/resumable.ts`, `sessionPriority`). An
+older portal sends none, and that counts as normal.
 
 **Who frees a stale slot (w6484).** Until w6484 only the next `take` or a hand-run `ffu-slot sweep` freed one: the rule
 above judged a slot free, but nothing acted on it while no worker needed a slot. So stale holds stayed "held" on the page

@@ -46,6 +46,7 @@ import path from 'node:path';
 import { gitSpawnSync, splitGlobal } from '../server/safeGit.ts';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
 import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
+import { partialView } from './procView.ts';
 import { WORK_OPEN, priorityRank, type FfuSlotsReport, type FfuSlotView } from '../shared/types.ts';
 import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
 import { workerCargoHome } from './sharedCaches.ts';
@@ -253,6 +254,12 @@ export interface FfuSlotDeps {
    * frees nothing on the shorter limits). Read at most once per call that needs it; absent (tests): not readable.
    */
   procs?: () => string[] | undefined;
+  /**
+   * w8597 (review: w8544 measured Win32_Process below Medium lists no Medium process): why this process sees only part of the
+   * machine's processes, or undefined when it sees them all (machine/procView.ts). On a partial view the shorter limits free
+   * nothing: a missing process is no proof the slot is unused. Absent (tests): whole.
+   */
+  partialView?: () => string | undefined;
 }
 
 /** w7548: whether process `pid` runs here. EPERM (another user's) counts as running; only "no such process" says it is gone. */
@@ -760,15 +767,15 @@ export function slotLastUsed(d: FfuSlotDeps, s: FfuSlot): number {
 
 /** w8597: the forms a command line names a slot folder in: `V:/ffw/...` (and `V:\...`, mentions folds it) and Git Bash's `/v/ffw/...`. */
 function slotPathForms(p: string): string[] {
-  const f = p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const f = p.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase();
   const m = /^([a-z]):(\/.*)$/.exec(f);
   return m ? [f, `/${m[1]}${m[2]}`] : [f];
 }
 
 /** w8597: whether `cmd` names `p` or something inside it (not merely a longer name starting the same). */
 export function namesPath(cmd: string, p: string): boolean {
-  const c = cmd.replace(/\\/g, '/').toLowerCase();
-  for (const n of slotPathForms(p)) for (let i = c.indexOf(n); i >= 0; i = c.indexOf(n, i + 1)) if (i + n.length === c.length || /["'\s/;:)&|]/.test(c[i + n.length]!)) return true;
+  const c = cmd.replace(/\\/g, '/').replace(/(?<!^)\/{2,}/g, '/').toLowerCase();
+  for (const n of slotPathForms(p)) for (let i = c.indexOf(n); i >= 0; i = c.indexOf(n, i + 1)) if (i + n.length === c.length || /["'\s/;:)&|=,<>\]}$`]/.test(c[i + n.length]!)) return true;
   return false;
 }
 
@@ -816,7 +823,7 @@ function holderRuns(d: FfuSlotDeps, holder: string): boolean {
  * Whether another worker may take `s` now, and if not why. `rescue` is set when the slot is free only once its holder's work
  * is saved (rescueWork): a finished holder, or one stopped, waiting or idle past its limit (w5885).
  */
-export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: { contended?: boolean; procs?: () => string[] | undefined } = {}): { free: boolean; why: string; rescue?: string } {
+export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { free: boolean; why: string; rescue?: string; contended?: boolean } {
   if (!s.holder) {
     // w6484 (w6510's review of #1500): a holder a sweep freed while it was stopped may resume and edit its old checkout, which
     // the next take would reset; work found in a released slot is saved on a rescue branch first.
@@ -845,10 +852,11 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: { contended?: boolean; p
   if (state === 'finished') return busy() ?? free(`held by ${s.holder}, which is on no open request`);
   if (o.contended) {
     const limit = !live || state === 'waiting' ? FFU_SLOT_CONTENDED_WAIT_MS : FFU_SLOT_CONTENDED_IDLE_MS;
-    if (idle > limit) {
+    // a partial view (a Low worker's own take) never frees on these limits: the daemon's report and sweep, at Medium, do
+    if (idle > limit && !(o.partial ?? d.partialView)?.()) {
       const b = busy();
       if (b) return b;
-      if (!useOf()) return free(`held by ${s.holder}, ${!live ? 'stopped' : state === 'waiting' ? 'which waits' : 'which runs'}, unused for ${mins(idle)} while other workers wait (limit ${mins(limit)}; no process uses it)`);
+      if (!useOf()) return { ...free(`held by ${s.holder}, ${!live ? 'stopped' : state === 'waiting' ? 'which waits' : 'which runs'}, unused for ${mins(idle)} while another worker asks for a slot and none is free (limit ${mins(limit)}; no process uses it)`), contended: true };
     }
   }
   // w7295: the holder is the session, not its process. One stopped on a wake_me check-in, or between its process's stop and
@@ -888,6 +896,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
       free: j.free,
       // A held slot another worker may take now: w5885's notion of a stale hold, which the next take frees by itself.
       stale: !!s.holder && j.free,
+      ...(j.contended ? { contended: true } : {}),
       why: j.why,
     };
   });
@@ -1379,10 +1388,25 @@ function lineOf(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
  * w8597: whether another worker asks for a slot now (`asking`: this take; else a waiter still asking in line), and one read of
  * the process list shared by every slot judged in this call.
  */
-function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean): { contended: boolean; procs: () => string[] | undefined } {
+function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean): SlotJudging {
   let read: { v: string[] | undefined } | undefined;
-  const contended = asking || lineOf(d, st).some((w) => d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS);
-  return { contended, procs: () => (read ??= { v: d.procs?.() }).v };
+  let part: { v: string | undefined } | undefined;
+  const quiet: SlotJudging = { procs: () => (read ??= { v: d.procs?.() }).v, partial: () => (part ??= { v: d.partialView?.() }).v };
+  const wants = asking || lineOf(d, st).some((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS);
+  if (!wants) return quiet;
+  // Review: only when the older rules leave no slot free for another and no new slot can be made (the cap, or the disk): a take
+  // with room makes a slot instead of resetting a holder's checkout
+  const gb = d.freeGB(d.root);
+  const room = st.slots.length < d.max && !(gb !== undefined && gb < FFU_NEW_SLOT_MIN_FREE_GB);
+  if (room || st.slots.some((s) => s.holder !== d.session && slotFree(d, s, quiet).free)) return quiet;
+  return { ...quiet, contended: true };
+}
+
+/** w8597: how slotFree judges a slot: under contention (another asks, nothing is free), and the process list read once per call. */
+interface SlotJudging {
+  contended?: boolean;
+  procs?: () => string[] | undefined;
+  partial?: () => string | undefined;
 }
 
 /** w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in line). */
@@ -1390,7 +1414,9 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   const line = lineOf(d, st);
   const me = line.findIndex((w) => w.session === d.session);
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
-  return (me < 0 ? line : line.slice(0, me)).filter((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
+  const mine = me < 0 ? sessionPriority(d.facts, d.session) : 0;
+  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
 }
 
 /**
@@ -1440,7 +1466,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     if (back) d.say(`ffu-slot: gave you back ${back.id}${back.branch ? ` on ${back.branch}` : ''}, which a sweep freed while you were stopped; its checkout is as you left it\n`);
     let pick = mine ?? back;
     if (!pick) {
-      // w8597: this take asks for a slot, so the shorter limits apply (contention); one process read for every slot judged
+      // w8597: this take asks for a slot: if nothing is free and none can be made, the shorter limits apply (contention); one
+      // process read for every slot judged
       const c = contention(d, st, true);
       const verdict = new Map(st.slots.map((s) => [s, slotFree(d, s, c)]));
       // w7100 (w7321's M2): under enforce a free slot whose checkout the pin refuses is skipped, not picked: picked, its rescue or
@@ -1513,7 +1540,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       }
       if (!pick && inLine) {
         throw new NoFreeSlot(
-          `${ahead.length} worker(s) asked for an ffu slot before you and still wait (${ahead.map((w) => w.session).join(', ')}), and ${room} slot(s) are free or can be made: they go to them first, in the order they asked; you are in line after them (w7548). ${NO_SLOT_ADVICE}`,
+          `${ahead.length} worker(s) asked for an ffu slot before you and still wait (${ahead.map((w) => w.session).join(', ')}), and ${room} slot(s) are free or can be made: they go to them first, by priority and then in the order they asked; you are in line after them (w7548, w8597). ${NO_SLOT_ADVICE}`,
         );
       }
       if (!pick && st.slots.length >= d.max) {
@@ -1639,9 +1666,11 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
     retryRescuePushes(d, st);
     for (const s of st.slots) {
       if (!s.holder || s.holder === d.session) continue;
-      if (!d.session && holderRuns(d, s.holder)) continue;
       const f = slotFree(d, s, c);
       if (!f.free) continue;
+      // w8597: a running holder's slot only when another worker asks for one and none is free (the contended limits), so the
+      // next take in line gets it within a poll; else it is left to the next take, as before
+      if (!d.session && holderRuns(d, s.holder) && !f.contended) continue;
       if (f.rescue) {
         // w7100: a rescue refused (enforce) or failed skips this slot, still held with its work, and the sweep goes on.
         try {
@@ -2027,6 +2056,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     say: (s) => void process.stderr.write(s),
     sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     procs: () => listCommandLinesSync(),
+    partialView: () => partialView(),
   };
 }
 

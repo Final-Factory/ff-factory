@@ -11,7 +11,7 @@ import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
 import type { ProcPlace } from './procPlaces.ts';
 import { busySlotsOf } from '../machine/ffuBusyRetry.ts';
-import { FfuSlotAutoSweep } from '../machine/ffuSlotAutoSweep.ts';
+import { FfuSlotAutoSweep, staleSlotsOf } from '../machine/ffuSlotAutoSweep.ts';
 
 /**
  * w3764: ffu slots, per-machine ffu worktrees with warm cargo targets (machine/ffuSlots.ts), and the clean-up rule for their
@@ -72,6 +72,7 @@ function deps(root: string, session: string, o: { live?: string[]; max?: number;
   return {
     ...real,
     procs: undefined, // w8597: the machine's process list is not read; a test that needs it sets its own
+    partialView: undefined, // w8597: a whole view unless a test says otherwise (this worker itself runs at Low)
     max: o.max ?? 2,
     facts: { at: new Date(o.factsAt ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: o.live ?? [session], resumable: [], open: [], closed: [] } as FfuSlotDeps['facts'],
     freeGB: () => o.freeGB ?? 500,
@@ -1798,6 +1799,7 @@ test('w8597: namesPath finds a slot folder in a command line in its Windows, for
   assert.ok(!namesPath('rustc --out-dir V:\\ffw\\ffu-slots\\slot10\\target\\debug\\deps', dir), 'slot10 is not slot1');
   assert.ok(!namesPath('rustc --out-dir V:\\ffw\\ffu-slots\\slot2\\target', dir));
   assert.ok(namesPath('/home/w/ffw/ffu-slots/slot1/target/release/ffu', '/home/w/ffw/ffu-slots/slot1'), 'macOS and Linux paths');
+  assert.ok(namesPath('cargo test --target-dir=V:\\\\ffw\\\\ffu-slots\\\\slot1=x', dir), 'doubled backslashes and an = after it');
 });
 
 test('w8597: slotInUse names the process using a slot, says unknown when the list is unreadable, and nothing otherwise', (t) => {
@@ -1870,7 +1872,7 @@ test('w8597: while others wait, a stopped holder (even one on a check-in) or one
   const r = slotsReport(mk(NOW + FFU_SLOT_CONTENDED_WAIT_MS + 60_000));
   assert.deepEqual(r.slots.filter((s) => s.holder === 'bbbb2222').length, 1);
   // with nobody else asking (no take, nobody in line) the older rules hold: the sweep keeps the other slot
-  const quiet = at(root, 'bbbb2222', NOW + FFU_SLOT_CONTENDED_WAIT_MS + 2 * 60_000, { live: ['cccc3333', 'bbbb2222'], owners, max: 2 });
+  const quiet = at(root, '', NOW + FFU_SLOT_CONTENDED_WAIT_MS + 2 * 60_000, { live: ['cccc3333', 'bbbb2222'], owners, max: 2 });
   Object.assign(quiet.facts!, { resumable: ['aaaa1111'] });
   quiet.procs = () => ['explorer.exe'];
   assert.deepEqual(sweepSlots(quiet), [], 'the sweep frees nothing on the shorter limits while nobody waits');
@@ -1892,6 +1894,72 @@ test('w8597: an urgent waiter goes ahead of older normal ones in line and gets t
   assert.equal(ffuSlotMain(['take'], b), 4, 'the older normal waiter is held back for the urgent one');
   assert.match(b.said.join(''), /before you and still wait \(dddd4444\)/);
   assert.equal(ffuSlotMain(['take'], at(root, 'dddd4444', NOW + 130_000, { live, owners })), 0);
-  // an older portal sends no priority: normal, first come first served as before
-  assert.equal(ffuSlotMain(['take'], at(root, 'cccc3333', NOW + 140_000, { live, owners: { ...owners, cccc3333: own('active') } })), 4);
+});
+
+test('w8597 (review): a take with room makes a new slot and leaves an idle holder\'s alone; the shorter limits wait until none is free', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW, { max: 2 }), { remote });
+  settle(root, 'slot1');
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  const b = at(root, 'bbbb2222', NOW + FFU_SLOT_CONTENDED_IDLE_MS + 60_000, { live, owners, max: 2 });
+  b.procs = () => ['explorer.exe'];
+  assert.equal(takeSlot(b, { remote }), 'slot2', b.said.join(''));
+  assert.equal(readSlotState(root).slots[0].holder, 'aaaa1111', 'aaaa1111 keeps its slot1');
+});
+
+test('w8597 (review): an urgent worker\'s first take gets a free slot ahead of a normal one already in line', (t) => {
+  const { root, remote } = world(t);
+  const live = ['aaaa1111', 'bbbb2222', 'dddd4444'];
+  const owners = { aaaa1111: own('active'), bbbb2222: ownP('active', 'normal'), dddd4444: ownP('active', 'urgent') };
+  const a = at(root, 'aaaa1111', NOW, { live, owners });
+  takeSlot(a, { remote });
+  assert.equal(ffuSlotMain(['take'], at(root, 'bbbb2222', NOW + 60_000, { live, owners })), 4);
+  releaseSlot(a);
+  const d = at(root, 'dddd4444', NOW + 90_000, { live, owners });
+  assert.equal(ffuSlotMain(['take'], d), 0, d.said.join(''));
+  assert.equal(readSlotState(root).slots[0].holder, 'dddd4444');
+  assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session), ['bbbb2222'], 'bbbb2222 keeps its place for the next slot');
+});
+
+test('w8597 (review): on a partial process view (a Low worker\'s own take) the shorter limits free nothing; the daemon\'s sweep, seeing every process, frees a running holder while another waits', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { remote });
+  settle(root, 'slot1');
+  const live = ['aaaa1111', 'bbbb2222'];
+  const owners = { aaaa1111: own('active'), bbbb2222: own('active') };
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 60_000;
+  const low = at(root, 'bbbb2222', when, { live, owners });
+  low.procs = () => ['explorer.exe'];
+  low.partialView = () => 'at low integrity the process list is partial (w8544)';
+  assert.equal(ffuSlotMain(['take'], low), 4, 'refused, and now in line');
+  assert.match(low.said.join(''), /which runs, used 26 min ago/);
+  // the daemon (no session, whole view) reports the slot stale on the shorter limit and its sweep frees it
+  const daemon = at(root, '', when + 30_000, { live, owners });
+  daemon.procs = () => ['explorer.exe'];
+  const r = slotsReport(daemon);
+  assert.equal(r.slots[0].contended, true, JSON.stringify(r.slots[0]));
+  assert.deepEqual(staleSlotsOf(r).map((s) => s.id), ['slot1'], 'the auto sweep acts on a running holder\'s contended slot');
+  assert.deepEqual(sweepSlots(daemon), ['slot1']);
+  const b = at(root, 'bbbb2222', when + 60_000, { live, owners });
+  b.partialView = low.partialView;
+  assert.equal(ffuSlotMain(['take'], b), 0, b.said.join(''));
+});
+
+test('w8597 (review): the daemon\'s sweep leaves a running holder\'s idle slot alone while nobody waits, and under a build while someone does', (t) => {
+  const { root, remote } = world(t);
+  takeSlot(at(root, 'aaaa1111', NOW), { remote });
+  settle(root, 'slot1');
+  const owners = { aaaa1111: own('active') };
+  const when = NOW + FFU_SLOT_CONTENDED_IDLE_MS + 60_000;
+  const quiet = at(root, '', when, { live: ['aaaa1111'], owners });
+  quiet.procs = () => ['explorer.exe'];
+  assert.deepEqual(sweepSlots(quiet), [], 'nobody in line');
+  const b = at(root, 'bbbb2222', when, { live: ['aaaa1111', 'bbbb2222'], owners: { ...owners, bbbb2222: own('active') } });
+  const build = `rustc --out-dir ${path.join(slotTarget(root, 'slot1'), 'debug', 'deps')}`;
+  b.procs = () => [build];
+  assert.equal(ffuSlotMain(['take'], b), 4, 'the build keeps it');
+  const busy = at(root, '', when + 30_000, { live: ['aaaa1111', 'bbbb2222'], owners: { ...owners, bbbb2222: own('active') } });
+  busy.procs = () => [build];
+  assert.deepEqual(sweepSlots(busy), [], 'the daemon keeps it while the build runs');
 });

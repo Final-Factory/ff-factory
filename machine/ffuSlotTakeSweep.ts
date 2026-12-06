@@ -37,9 +37,10 @@ import { realDeps, type UnityPlatform } from './unity.ts';
 import { sizeOf, within } from '../server/cleanup.ts';
 import { isMainModule } from './isMain.ts';
 import { appendTakeSweepLog, liveTakeSweepMode, takeSweepFile, takeSweepModeText, TAKE_SWEEP_LOG_FILE, type TakeSweepFrom } from './ffuSlots.ts';
-import { integrityOf } from './agentIntegrity.ts';
+import { partialView } from './procView.ts';
 import { writeFresh } from '../server/fsLink.ts';
-import { spawnSync } from 'node:child_process';
+// w8597: moved to procView.ts so machine/ffuSlots.ts reads it too without an import cycle
+export { linuxPartialWhy, partialView } from './procView.ts';
 
 export const TAKE_SWEEP_VAR = 'FF_FFU_TAKE_SWEEP';
 export type TakeSweepMode = 'off' | 'warn' | 'on';
@@ -187,53 +188,6 @@ async function listAllProcs(): Promise<ProcLite[] | undefined> {
   } catch {
     return undefined;
   }
-}
-
-/** Why this process's view of the machine's processes is partial on this OS, or undefined when it is whole. */
-export function partialView(platform: NodeJS.Platform = process.platform): string | undefined {
-  if (platform === 'win32') {
-    // integrityOf reads the English label only: a localised Windows reads as unread, and only plans (fails safe).
-    const level = windowsIntegrity();
-    return level === 'medium' || level === 'high' || level === 'system' ? undefined : `at ${level ?? 'an unread'} integrity the process list is partial (w8544)`;
-  }
-  if (platform === 'linux') return linuxPartialWhy(linuxOwnLinks());
-  return undefined; // macOS: Seatbelt is (allow default) and lsof lists this user's processes
-}
-
-/** Each of this user's processes and the error code reading its working folder gave (undefined: read). */
-function linuxOwnLinks(): { pid: number; code?: string }[] {
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-  let names: string[] = [];
-  try {
-    names = fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n));
-  } catch {
-    return [{ pid: 0, code: 'NOPROC' }];
-  }
-  const out: { pid: number; code?: string }[] = [];
-  for (const n of names) {
-    try {
-      if (uid !== undefined && fs.statSync(`/proc/${n}`).uid !== uid) continue; // another user's: never readable, not ours to judge
-      fs.readlinkSync(`/proc/${n}/cwd`);
-      out.push({ pid: Number(n) });
-    } catch (e) {
-      out.push({ pid: Number(n), code: (e as NodeJS.ErrnoException).code });
-    }
-  }
-  return out;
-}
-
-/** A Landlock domain shows as EACCES or EPERM on a same-user process's cwd; one that ended meanwhile (ENOENT) says nothing. */
-export function linuxPartialWhy(links: { pid: number; code?: string }[]): string | undefined {
-  if (links.some((l) => l.code === 'NOPROC')) return 'no /proc to read: the process list is partial (w8544)';
-  const refused = links.filter((l) => l.code === 'EACCES' || l.code === 'EPERM');
-  return refused.length ? `${refused.length} of this user's processes refuse a read of their working folder (pid ${refused[0].pid}; a Landlock fence): the process list is partial (w8544)` : undefined;
-}
-
-/** This process's integrity level from `whoami /groups` (machine/agentIntegrity.ts), or undefined when it cannot be read. */
-function windowsIntegrity(): string | undefined {
-  const whoami = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'whoami.exe');
-  const r = spawnSync(whoami, ['/groups'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 });
-  return r.status === 0 ? integrityOf(r.stdout ?? '') : undefined;
 }
 
 if (isMainModule(import.meta.filename)) {
