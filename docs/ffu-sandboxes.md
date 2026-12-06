@@ -494,8 +494,8 @@ its own process with a limit of 45 s in `warn` (a take runs inside an agent's 2 
 skips a slot while a build or a program runs from it and keeps 48 h of units under the cap, and m3's slots are almost always
 busy: its 02:49Z pass on 2026-12-06 planned nothing while about 10 GB of units under older hashes sat in them (w8541 took them
 by hand). Each holder builds with its own `CARGO_HOME`, which is part of cargo's unit hash, so the last holder's units are dead
-weight to the next one when the home changed (the line says whether it did: under the lease and for a sandbox's own reused home it stays the same, and then the 1 h window may take units the next holder could reuse); a per-slot cargo home (`ffuSlotLease` `on`) would leave fewer of them. Recovery: `off` and restart From the portal: `ops_worker machine_update` with `ffu_take_sweep: "off"` (w8623).
-the daemon (the file reaches running agents); a unit swept by mistake is rebuilt by the next build.
+weight to the next one when the home changed (the line says whether it did: under the lease and for a sandbox's own reused home it stays the same, and then the 1 h window may take units the next holder could reuse); a per-slot cargo home (`ffuSlotLease` `on`) would leave fewer of them. Recovery: `off` and restart
+the daemon (the file reaches running agents); a unit swept by mistake is rebuilt by the next build. From the portal: `ops_worker machine_update` with `ffu_take_sweep: "off"` (w8623).
 
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,
