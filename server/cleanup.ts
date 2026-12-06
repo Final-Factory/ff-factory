@@ -1892,7 +1892,8 @@ export class CleanupRunner {
     if (v.free === undefined || v.free >= softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? v.total : undefined)) return;
     const floor = this.d.holdFloorGB?.();
     if (this.d.hold?.() && !(floor !== undefined && v.free < floor * GB)) return;
-    await this.alone('low-space');
+    // w8507: below the critical line the step alone is critical too, so it may still take a runner's whole job folder.
+    await this.alone(s.criticalFreeGB !== undefined && v.free < s.criticalFreeGB * GB ? 'critical' : 'low-space');
   }
 
   /** Whether the first step may run alone beside the pass in flight now (w6044; w8603: a low one once past its first step). */

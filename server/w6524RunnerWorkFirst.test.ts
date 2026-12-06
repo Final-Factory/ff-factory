@@ -56,6 +56,8 @@ async function first(root: string, o: { low?: boolean; settings?: Partial<Instal
     now: NOW,
     localWork: async () => false,
     low: o.low ?? true,
+    // w8507: the whole job folder goes in a low pass only below the critical line.
+    critical: true,
     heldMinBytes: 0,
     alive: () => true,
     runnerLog: () => idleLog(NOW - HOUR),
@@ -72,7 +74,7 @@ test('w6524: warn: the low first step lists an idle runner\'s settled job folder
   const p = await first(root, { settings: { runnerFirstMode: 'warn' } });
   assert.deepEqual(runnerItems(root, p), []);
   assert.deepEqual(warned(root, p), ['ffu-runners/r1/_work/ffu']);
-  assert.match(p.listed.find((l) => l.why.includes('w6524'))!.why, /no job running, untouched for 15 min \(the disk is low\)/);
+  assert.match(p.listed.find((l) => l.why.includes('w6524'))!.why, /no job running, untouched for 15 min \(the disk is critically low\)/);
 });
 
 test('w6524: on, the low first step plans the job folder under rule ffu-runner-work, with its runner for the re-check', async (t) => {

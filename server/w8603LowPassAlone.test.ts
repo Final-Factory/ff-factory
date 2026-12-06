@@ -10,7 +10,7 @@ const tickOnce = () => new Promise((res) => setImmediate(res));
 // restart cut them off, and a low pass from 06:29Z ran on past 07:42Z. The released ffu slots' first step ran alone only
 // beside a pass that is not low, so for those hours nothing took a target released after the pass began (m5: an asked pass
 // at 06:50Z was refused with 8.9 GB free). Past its own first step, a low pass now has the first step run alone beside it.
-function rig(o: { free: number }) {
+function rig(o: { free: number; criticalFreeGB?: number }) {
   let now = Date.parse('2026-12-06T03:42:00Z');
   const s = { free: o.free };
   const alone: { trigger: string; duringLow: boolean }[] = [];
@@ -20,7 +20,7 @@ function rig(o: { free: number }) {
   const inFlight = new Promise<void>((res) => (release = res));
   const passes: boolean[] = [];
   const r = new CleanupRunner({
-    settings: () => ({ everyMinutes: 60, softFreeGB: 60 }),
+    settings: () => ({ everyMinutes: 60, softFreeGB: 60, ...(o.criticalFreeGB !== undefined ? { criticalFreeGB: o.criticalFreeGB } : {}) }),
     diskPaths: () => ['/'],
     statfs: async () => ({ free: s.free, total: 900 * GB }),
     // As the daemon's pass says its steps: its own two, cleanupPass's first step, then (once let on) own, where it sits.
@@ -85,6 +85,23 @@ test('w8603: past its first step, a low pass has the first step run alone beside
   assert.deepEqual(g.alone[2], { trigger: 'critical', duringLow: true });
   assert.equal(await g.r.run('asked', { dryRun: true }), undefined);
   assert.equal(g.alone.length, 3, 'a dry run never runs it');
+  g.release();
+  await low;
+});
+
+test('w8507: beside a low pass past its first step, below the critical line the first step alone runs as critical', async () => {
+  const g = rig({ free: 40 * GB, criticalFreeGB: 50 });
+  const low = g.r.tick();
+  await tickOnce();
+  g.pastFirst();
+  await tickOnce();
+  g.advance(15);
+  await g.r.tick();
+  assert.deepEqual(g.alone, [{ trigger: 'critical', duringLow: true }], 'it may take a whole runner job folder');
+  g.s.free = 55 * GB;
+  g.advance(15);
+  await g.r.tick();
+  assert.deepEqual(g.alone[1], { trigger: 'low-space', duringLow: true }, 'above the critical line: low, prune only');
   g.release();
   await low;
 });

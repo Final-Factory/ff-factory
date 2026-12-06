@@ -2337,6 +2337,9 @@ export class Daemon {
                 self: [process.pid, process.ppid],
                 // Below the soft threshold (or asked), stopped sessions' caches go after minutes, not a day (w1813).
                 low,
+                // w8507: below the critical line only, a low pass takes an idle FFU runner's whole job folder; above it, its stale units.
+                ...(opts.critical ? { critical: true } : {}),
+                settings: runnerFirstSettings(this.cfg),
                 // Finished workers' clones, Library copies and test output go too, published evidence with them (w2223).
                 finished: this.finishedSessionDirs(),
                 // Stopped workers whose requests all closed: their whole folder goes (w3656).
@@ -2366,7 +2369,7 @@ export class Daemon {
               }),
             ),
           // w6044: the released ffu slots' targets taken first, before the slow steps a restart cuts off.
-          first: this.ffuFirstStep(low, guard, ''),
+          first: this.ffuFirstStep(low, guard, '', !!opts.critical),
           // w8522: then the slots' stale units and over-cap trims by ffuFirstSweepMode, after the released targets went.
           firstSweep: this.ffuFirstSweep(low, guard),
           busyNow: this.cleanupBusyNow(),
@@ -2457,10 +2460,10 @@ export class Daemon {
   }
 
   /** The released ffu slots' first step (w6044), its plan at `low` and its log line; `mid` names a step run apart from a pass. */
-  private ffuFirstStep(low: boolean, guard: CleanupGuard, mid: string) {
+  private ffuFirstStep(low: boolean, guard: CleanupGuard, mid: string, critical = false) {
     return {
       plan: async () => {
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low, settings: runnerFirstSettings(this.cfg) });
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots', low, ...(critical ? { critical } : {}), settings: runnerFirstSettings(this.cfg) });
         // w6524: what the low first step would take of the FFU runners' job folders, in warn mode, said where the log shows it.
         const warned = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (runnerFirstMode'));
         if (warned.length) log(`clean-up: ffu slots first${mid} (w6524): ${warned.length} runner job folder(s) listed, none removed: ${warned.slice(0, 4).map((l) => `${l.path} (${l.why.slice(0, 200)})`).join('; ')}`);
@@ -2509,7 +2512,7 @@ export class Daemon {
       mode,
       root: this.cfg.root ? [this.cfg.root, ...(this.cfg.extraRoots ?? [])] : undefined,
       guard,
-      first: this.ffuFirstStep(true, guard, `, alone during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'} (${trigger}${mode === 'on' ? '' : ', report-only'})`),
+      first: this.ffuFirstStep(true, guard, `, alone during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'} (${trigger}${mode === 'on' ? '' : ', report-only'})`, trigger === 'critical'),
       busyNow: this.cleanupBusyNow(),
     });
     // The w6142 review: what the step alone frees shows in the clean-up history, not only in its log line.

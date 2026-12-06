@@ -74,6 +74,7 @@ function quiet(target: string, ageH: number) {
 
 interface Opts {
   low?: boolean;
+  critical?: boolean;
   procs?: ProcLite[];
   settings?: Partial<InstallLeftoverSettings>;
   warnFile?: string;
@@ -92,6 +93,7 @@ async function plan(root: string, o: Opts = {}) {
     now: NOW,
     localWork: async () => false,
     low: o.low,
+    ...(o.critical ? { critical: true } : {}),
     heldMinBytes: 0,
     alive: () => true,
     runnerLog: o.runnerLog ?? (() => idleLog(NOW - HOUR)),
@@ -233,13 +235,13 @@ test('w6291: mode off does nothing, and writes nothing', async (t) => {
   assert.ok(!fs.existsSync(warnFile));
 });
 
-test('w6291: a low pass keeps today\'s rule: the whole job folder after the settle time, no ffu-runner-target item', async (t) => {
+test('w6291/w8507: a critical low pass keeps today\'s rule: the whole job folder after the settle time, no ffu-runner-target item', async (t) => {
   const root = install(t);
   world(root);
   const warnFile = path.join(root, 'daemon', 'ffu-runner-sweep-warn.json');
   ageAll(path.join(runnerOf(root), '_work', 'ffu'), 2);
   for (const mode of ['warn', 'on'] as const) {
-    const p = await plan(root, { low: true, settings: { runnerTargetMode: mode, runnerTargetCapGB: 0.00001 }, warnFile });
+    const p = await plan(root, { low: true, critical: true, settings: { runnerTargetMode: mode, runnerTargetCapGB: 0.00001 }, warnFile });
     assert.deepEqual(p.items.filter((i) => /^ffu-runner/.test(i.rule)).map((i) => `${i.rule} ${rel(root, i.path)}`), ['ffu-runner-work ffu-runners/r1/_work/ffu'], mode);
     assert.equal(targetItems(p).length, 0);
     assert.equal(warnLines(root, p).length, 0);
