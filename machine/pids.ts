@@ -83,6 +83,10 @@ export const anchorFromEarlierBoot = (s: { boot?: unknown; uptime?: unknown; at?
  * the file as `suspect` (w7214 review P2: each save writes a fresh `at`, which would hide the earlier boot from readers),
  * in every save while the anchor is still that boot, and dropped once a raw boot earlier than it moves the anchor; a
  * restarted daemon carries it on. Readers that can take the anchor less (player_slots.py) treat a suspect one as none.
+ * w8850: the line is written for EVERY restart of the computer the file shows, once each: also when the uptime went back
+ * and the anchor starts again anyway (no `suspect` then: the new anchor is this boot's own), since that is nearly every
+ * real restart and the warn period must show what the save-time rule makes of them. A daemon restart within a boot and a
+ * forward clock step no larger than the saved uptime plus the slack write none.
  */
 export let bootAnchorWarning: string | undefined;
 
@@ -93,6 +97,7 @@ export function initBootAnchor(file: string | undefined, now = Date.now(), uptim
   let suspect: AnchorSuspect | undefined;
   bootAnchorWarning = undefined;
   if (file) {
+    sweepAnchorTmp(file);
     try {
       const s = JSON.parse(fs.readFileSync(file, 'utf8')) as { boot?: number; uptime?: number; at?: string; suspect?: { boot?: unknown } };
       if (typeof s.boot === 'number' && typeof s.uptime === 'number' && uptimeS >= s.uptime) {
@@ -106,6 +111,19 @@ export function initBootAnchor(file: string | undefined, now = Date.now(), uptim
             `boot anchor: ${file} was last saved ${s.at ?? '?'} (uptime ${s.uptime} s), before this boot began ` +
             `${iso(raw)}: an earlier boot's (w7207, warn-only: kept, so its boot ${iso(s.boot)} is used)`;
         }
+      } else if (typeof s.boot === 'number' && typeof s.uptime === 'number') {
+        // w8850: the uptime went back, so the computer restarted and the anchor starts again here, as before. Say what the
+        // save-time rule (anchorFromEarlierBoot) makes of the same file, one line per restart: until this line, the rule
+        // spoke only when the uptime test had missed the restart (a boot shorter than this one's uptime at daemon start),
+        // and a daemon starts about a minute into a boot, so no restart in the warn week left a line (5 of 5, 0 lines).
+        // No `suspect` here: the anchor written below is this boot's own, and a suspect one frees nothing in player_slots.py.
+        bootAnchorWarning = anchorFromEarlierBoot(s, boot)
+          ? `boot anchor: ${file} was last saved ${s.at ?? '?'} (uptime ${s.uptime} s), before this boot began ` +
+            `${iso(boot)}: an earlier boot's (w7207, warn-only: the uptime, ${uptimeS} s now, says so too, so the anchor ` +
+            `starts again at ${iso(boot)} as before; its boot was ${iso(s.boot)})`
+          : `boot anchor: ${file} was last saved ${s.at ?? '?'} (uptime ${s.uptime} s), not before this boot began ` +
+            `${iso(boot)}, but the uptime went back to ${uptimeS} s: an earlier boot's that the save time misses, a clock ` +
+            `set back since (w7207, warn-only: the anchor starts again at ${iso(boot)} as before; its boot was ${iso(s.boot)})`;
       }
     } catch {
       // none yet, or unreadable: this boot starts its anchor here
@@ -116,13 +134,44 @@ export function initBootAnchor(file: string | undefined, now = Date.now(), uptim
   return boot;
 }
 
+/**
+ * w8850: the temp files earlier saves left beside the anchor (`<file>.<pid>.tmp`): a daemon killed between its write and
+ * its rename, or a rename the system refused (BEAST kept boot-anchor.json.73100.tmp). Nothing reads them, and each failed
+ * save would add one. Removed at daemon start unless a running process's fresh one: another daemon of this root that is
+ * mid-save (an update's hand-over) keeps the file it is about to rename. Answers how many it removed.
+ */
+export const ANCHOR_TMP_FRESH_MS = 60_000;
+export function sweepAnchorTmp(file: string, alive: (pid: number) => boolean = pidAlive, nowMs = Date.now()): number {
+  let removed = 0;
+  try {
+    const dir = path.dirname(file);
+    const base = path.basename(file);
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(`${base}.`) || !name.endsWith('.tmp')) continue;
+      const pid = name.slice(base.length + 1, -'.tmp'.length);
+      if (!/^\d+$/.test(pid)) continue;
+      const tmp = path.join(dir, name);
+      try {
+        if (Number(pid) !== process.pid && alive(Number(pid)) && nowMs - fs.statSync(tmp).mtimeMs < ANCHOR_TMP_FRESH_MS) continue;
+        fs.unlinkSync(tmp);
+        removed++;
+      } catch {
+        // gone meanwhile, or not ours to remove: the next start tries again
+      }
+    }
+  } catch {
+    // no folder yet
+  }
+  return removed;
+}
+
 function save(uptimeS: number, now = Date.now()) {
   if (!anchor?.file) return;
+  const tmp = `${anchor.file}.${process.pid}.tmp`;
   try {
     // w7132 review: written to a temp file, flushed, then renamed over the old one, so a daemon killed mid-write leaves
     // the last whole anchor (a torn file would start the anchor again at a boot a forward clock step has moved later).
     fs.mkdirSync(path.dirname(anchor.file), { recursive: true });
-    const tmp = `${anchor.file}.${process.pid}.tmp`;
     const fd = fs.openSync(tmp, 'w');
     try {
       const suspect = anchor.suspect && anchor.suspect.boot === anchor.boot ? { suspect: anchor.suspect } : {};
@@ -135,6 +184,11 @@ function save(uptimeS: number, now = Date.now()) {
     anchor.savedUptime = uptimeS;
   } catch {
     // the anchor in memory still holds for this process
+    try {
+      fs.unlinkSync(tmp); // w8850: a save that failed (a rename the system refused) leaves no temp file behind
+    } catch {
+      // none was written
+    }
   }
 }
 
