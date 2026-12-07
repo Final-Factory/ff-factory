@@ -1441,6 +1441,69 @@ reachable. Workers off that LAN build as they did before.
   server on the same folder hits the first one's miss); a runner hits a slot's only when its CARGO_* equal CI's (above). A build that
   gets no hit builds as it did. The Windows form of `SCCACHE_BASEDIRS` (forward slashes, `;`) has not been run on a Windows machine, and nothing here has been run on Linux or Windows.
 
+## Shared caches: one cargo home, one store, a throwaway target (w8814, daemon.json `ffuCacheShare`)
+
+A prototype, on for LothDesktop only (lothsahn, w8814: "I want to trust the workers. We need to share data as much as
+possible to reduce disk, and we need compiles to go faster. However, I'm worried about things like baked in absolute
+paths, which is a form of cache poisoning"). Off everywhere else, and no machine's standard turns it on: the rollout is
+lothsahn's to decide. Set it through the ops worker (`machine_update` with `ffu_cache_share: "on"`) or the installer
+(`--ffu-cache-share on`, `-FfuCacheShare on`); the daemon then gives each agent `FF_FFU_CACHE_SHARE=on`, and an
+`ffu-slot take` after that is in the mode. A slot switches over at its next take; nothing is wiped under a holder.
+
+What the mode changes for a slot:
+
+| | Before | With `ffuCacheShare` on |
+|---|---|---|
+| Cargo home | one per slot (`ffu-sandboxes/<slot>/cargo-home`, the lease) | one for every slot: `cache/ffu-shared/cargo` |
+| sccache store | `cache/sccache`, 10 GiB, shared with the CI runners' servers | `cache/ffu-shared/sccache`, 40 GiB at least (`compileCache.gb` when that is more), slots only |
+| `SCCACHE_BASEDIRS` | the slot's checkout, cargo home and target's folder | none, and take unsets one an earlier take left in the shell |
+| `--remap-path-prefix` of the cargo home | set | not set |
+| The cross-machine server (`compileCache.url`) | read when it answers | not used |
+| A released slot's target | stays warm for the next holder | set aside in one rename under the slots lock, then deleted |
+
+**Why no base dirs.** `SCCACHE_BASEDIRS` strips the listed folders from a compile's key, so two slots get the same key
+for a crate that reads its own path at compile time (`env!("CARGO_MANIFEST_DIR")`, `env!("OUT_DIR")`), and one slot is
+handed the other's build with the other's path in it. Measured before w8814: `cargo test -p ffu-lint` ran another slot's
+`tools/` scripts (32 of 34 tests), and sdl3-sys's build script failed on another slot's cargo registry path. Without
+base dirs sccache's key holds the compiler's whole command line and the `CARGO_*` variables cargo sets, absolute paths
+included. So:
+
+- a registry crate has the same paths in every slot, because the cargo home is one folder: every slot shares its build.
+  That is the bulk of a cold build;
+- a crate of the workspace, and anything that reads a build script's `OUT_DIR`, has the slot's own path in its key: it is
+  served only to a build at the same path, which is the same slot. No slot can be handed a path that is not its own.
+
+What is given up is sharing the workspace's own crates between slots. They are the crates a worker's branch changes,
+and ffu's own check, `tools/canary_checkouts.py`, fails a cache that shares them wrongly.
+
+**Why sccache and not cargo's own shared build folder.** Cargo 1.94 has `build.build-dir` (stable), which may point
+several checkouts at one folder of intermediate files. Cargo holds that folder's lock for a whole build, so four slots
+on one build-dir would build one at a time, and its fingerprints hold a workspace crate's path, so the slots would
+share only the registry crates, which sccache shares already without a lock. Cargo's docs name sccache as the tool for
+sharing builds across workspaces (doc.rust-lang.org/cargo/reference/build-cache.html, "Shared cache").
+
+**Why one server per slot still.** Each slot's own sccache server (its port from the registry) writes the one store. A
+single server for the machine would have to be the daemon's, run every worker's compiler outside the worker's fence,
+and write files a Low-integrity worker cannot replace. The cost of several servers on one folder: each keeps its own
+list of what the folder holds, read when it starts, so a crate another slot compiled after this slot's server started
+is compiled once more here, and each server evicts by its own count. Take starts the server anew, so every take begins
+with all that the store holds.
+
+**The target.** `ffu-slot release` renames `<slot>/target` to `<slot>/target.gone-<ms>` while it holds the slots lock
+(`setTargetAside`), so the next holder never waits for a delete, and the folder is deleted afterwards: by the daemon
+once it answered (`ffuSlotRpcHandler`, `dropTargets`), or by the worker's own `ffu-slot` where the lease is off
+(`dropTargetsSync`). A target that will not move (on Windows, a program still running from it) stays as it was, and a
+`target.gone-*` a delete left behind goes with the slot's next release. A slot that is held all day is not released, so
+its target still grows until its holder's request ends; the clean-up rule `ffu-slot-target` (above) is unchanged.
+
+**The CI runners** keep `cache/sccache` and their base dirs. The path they could be handed was the same hazard; ffu's
+`ffu_lint::repo()` now finds its checkout when it runs (ffu's `tools/check_baked_paths.py` holds the list of the
+compile-time paths left).
+
+Code: `machine/compileCache.ts` (`compileCacheLines`, `ffuSharedCargoHome`, `ffuSharedSccacheDir`),
+`machine/ffuSlots.ts` (`cargoHomeFor`, `sharedCacheEnv`, `setTargetAside`, `dropTargets`), `machine/sharedLockPaths.ts`
+(`cache/ffu-shared` is a folder workers write). Tests: `server/w8814FfuCacheShare.test.ts`.
+
 ## Windows Firewall: ffu-server (w5442)
 
 lothsahn, 2026-11-24: "What ports does ffu-server need? These should be added for all the ffu sandboxes so that it can

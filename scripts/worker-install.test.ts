@@ -18,7 +18,7 @@ import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
 import { healKeep } from '../shared/machineStandard.ts';
-import { healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1504,6 +1504,23 @@ test('w5616: worker update --ffu-slot-lease writes ffuSlotLease to daemon.json o
   assert.equal(ffuSlotLeaseFlag(undefined), undefined);
   for (const m of ['off', 'on']) assert.equal(ffuSlotLeaseFlag(m), m);
   for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuSlotLeaseFlag(bad), /--ffu-slot-lease is off or on/);
+});
+
+test('w8814: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-fcs-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { ffuCacheShare?: 'off' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('ffuCacheShare' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuCacheShare: m }, p).ffuCacheShare, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, ffuCacheShare: 'on' };
+  assert.equal(written(had, {}).ffuCacheShare, 'on', 'unset carries it');
+  assert.equal(written(had, { ffuCacheShare: 'off' }).ffuCacheShare, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyFfuCacheShare(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyFfuCacheShare(cfg, 'on'), { a: 1, ffuCacheShare: 'on' });
+  assert.equal(ffuCacheShareFlag(undefined), undefined);
+  for (const m of ['off', 'on']) assert.equal(ffuCacheShareFlag(m), m);
+  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuCacheShareFlag(bad), /--ffu-cache-share is off or on/);
 });
 
 test('w8623: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cache and --ffu-take-admission write their daemon.json Mode key on every OS; unset carries it; anything but off, warn or on is refused', () => {

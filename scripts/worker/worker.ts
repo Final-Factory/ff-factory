@@ -2863,6 +2863,8 @@ export interface UpdateFlags {
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
   ffuSlotLease?: 'off' | 'on';
+  /** w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`) and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. A prototype on LothDesktop only. Takes effect at the daemon's next start. */
+  ffuCacheShare?: 'off' | 'on';
   /** w8623: daemon.json `ffuTakeSweepMode` (w8544, ffu-slot take's stale-unit sweep), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
   ffuTakeSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `ffuFirstSweepMode` (w8522, the cleanup first step's stale-unit sweep of the ffu slots), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
@@ -3177,6 +3179,13 @@ export function ffuSlotLeaseFlag(v: string | undefined): 'off' | 'on' | undefine
   return v;
 }
 
+/** `--ffu-cache-share off|on` (w8814): anything else is refused, never guessed at. Exported for tests. */
+export function ffuCacheShareFlag(v: string | undefined): 'off' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'on') throw new Error(`--ffu-cache-share is off or on, not "${v}"`);
+  return v;
+}
+
 /** `--ffu-take-sweep off|warn|on`, `--ffu-first-sweep`, `--dead-slot-cache` (w8623), `--ffu-take-admission` (w8726) and `--runner-target-cap` (w8741): anything else is refused, never guessed at. Exported for tests. */
 export function sweepModeFlag(flag: 'ffu-take-sweep' | 'ffu-first-sweep' | 'dead-slot-cache' | 'ffu-take-admission' | 'runner-target-cap', v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
@@ -3325,6 +3334,11 @@ export function applyFfuSlotLease(config: Record<string, unknown>, setting: 'off
   return setting ? { ...config, ffuSlotLease: setting } : config;
 }
 
+/** daemon.json with ffuCacheShare set (w8814); every platform. Exported for tests. */
+export function applyFfuCacheShare(config: Record<string, unknown>, setting: 'off' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, ffuCacheShare: setting } : config;
+}
+
 /** `--runner-priority off|warn|enforce` (w6163): anything else is refused, never guessed at. Exported for tests. */
 export function runnerPriorityFlag(v: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
   if (v === undefined) return undefined;
@@ -3404,7 +3418,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.editorFence), f.workerPrefFence, platform), f), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3860,6 +3874,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
   if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
   if (f.ffuSlotLease) say(`ffu slot lease: ${f.ffuSlotLease}`);
+  if (f.ffuCacheShare) say(`ffu cache share: ${f.ffuCacheShare}`);
   if (f.ffuTakeSweep) say(`ffu take sweep: ${f.ffuTakeSweep}`);
   if (f.ffuFirstSweep) say(`ffu first sweep: ${f.ffuFirstSweep}`);
   if (f.deadSlotCache) say(`dead slot cache: ${f.deadSlotCache}`);
@@ -5414,6 +5429,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              session (the daemon writes the slot table, lock and shared clone) and each slot build with its own cargo home; off, the
              default and the way back, has the worker's ffu-slot write them itself; daemon.json ffuSlotLease; takes effect at the daemon's
              next start; default: as daemon.json has it, off if it has none)
+            [--ffu-cache-share off|on] (w8814, every OS, a prototype on LothDesktop only: on has the ffu slots share one cargo home
+             (<root>/cache/ffu-shared/cargo) and one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and
+             deletes a released slot's target folder; off, the default and the way back, leaves each slot its own; daemon.json
+             ffuCacheShare; takes effect at the daemon's next start; default: as daemon.json has it, off if it has none)
             [--ffu-take-sweep off|warn|on] [--ffu-first-sweep off|warn|on] [--dead-slot-cache off|warn|on] (w8623, every OS: the
              delete rules' switches, daemon.json ffuTakeSweepMode (w8544, ffu-slot take's stale-unit sweep), ffuFirstSweepMode (w8522,
              the cleanup first step's sweep of the ffu slots) and deadSlotCacheMode (w8594, a dead slot cache); warn only logs what
@@ -5609,6 +5628,7 @@ export async function main(argv = process.argv.slice(2)) {
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
     const ffuSlotLease = flags.has('ffu-slot-lease') ? ffuSlotLeaseFlag('') : ffuSlotLeaseFlag(opts['ffu-slot-lease']);
+    const ffuCacheShare = flags.has('ffu-cache-share') ? ffuCacheShareFlag('') : ffuCacheShareFlag(opts['ffu-cache-share']);
     const ffuTakeSweep = flags.has('ffu-take-sweep') ? sweepModeFlag('ffu-take-sweep', '') : sweepModeFlag('ffu-take-sweep', opts['ffu-take-sweep']);
     const ffuFirstSweep = flags.has('ffu-first-sweep') ? sweepModeFlag('ffu-first-sweep', '') : sweepModeFlag('ffu-first-sweep', opts['ffu-first-sweep']);
     const deadSlotCache = flags.has('dead-slot-cache') ? sweepModeFlag('dead-slot-cache', '') : sweepModeFlag('dead-slot-cache', opts['dead-slot-cache']);
@@ -5658,6 +5678,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(slotFence ? { slotFence } : {}),
       ...(slotClaudeHome ? { slotClaudeHome } : {}),
       ...(ffuSlotLease ? { ffuSlotLease } : {}),
+      ...(ffuCacheShare ? { ffuCacheShare } : {}),
       ...(ffuTakeSweep ? { ffuTakeSweep } : {}),
       ...(ffuFirstSweep ? { ffuFirstSweep } : {}),
       ...(deadSlotCache ? { deadSlotCache } : {}),

@@ -42,7 +42,7 @@ export const SHARED_LOCK_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'pytho
  * rest; slotCaches.ts slotCacheDir). On Windows `cache` turns Medium, so a missing one could no longer be made by a worker:
  * the daemon makes them before it labels.
  */
-export const WORKER_CACHE_CHILDREN = ['slots', 'uv-tools', 'uv-bin', 'asset-store', 'determinism-audit', 'xdg', 'sccache'] as const;
+export const WORKER_CACHE_CHILDREN = ['slots', 'uv-tools', 'uv-bin', 'asset-store', 'determinism-audit', 'xdg', 'sccache', 'ffu-shared'] as const;
 
 /** The locked paths relative to the root, '/'-separated. `withTools`: and the tools children (Windows keeps those already). */
 export function sharedLockRel(withTools = true): string[] {

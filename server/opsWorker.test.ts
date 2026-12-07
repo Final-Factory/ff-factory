@@ -1449,6 +1449,19 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.deepEqual(machineUpdateSshFlags('darwin', { ffuSlotLease: 'off' }), ['--ffu-slot-lease off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuSlotLease: 'on' }), ['--ffu-slot-lease on'], 'every OS');
   assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps what daemon.json has');
+  // w8814: the shared compile caches switch, the same way: off or on alone is a valid update over the link, and the ssh route carries it.
+  for (const m of ['off', 'on'] as const) {
+    ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: m });
+    assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { ffuCacheShare: m } });
+  }
+  const beforeFcs = asked.length;
+  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: bad as never }), /ffu_cache_share: off or on/);
+  assert.equal(asked.length, beforeFcs, 'a refused value asks nothing');
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuCacheShare: 'on' });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuCacheShare: 'on' } }, 'a Windows PC too');
+  assert.deepEqual(machineUpdateSshFlags('win32', { ffuCacheShare: 'on' }), ['-FfuCacheShare on']);
+  assert.deepEqual(machineUpdateSshFlags('darwin', { ffuCacheShare: 'off' }), ['--ffu-cache-share off']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { ffuCacheShare: 'on' }), ['--ffu-cache-share on'], 'every OS');
   // w8623: the four delete-and-cap switches and the take admission's, each alone a valid update over the link on every OS (off, warn or on and nothing else), and the ssh route carries it too.
   for (const [key, snake, win, sh] of [['ffuTakeSweep', 'ffu_take_sweep', '-FfuTakeSweep', '--ffu-take-sweep'], ['ffuFirstSweep', 'ffu_first_sweep', '-FfuFirstSweep', '--ffu-first-sweep'], ['deadSlotCache', 'dead_slot_cache', '-DeadSlotCache', '--dead-slot-cache'], ['ffuTakeAdmission', 'ffu_take_admission', '-FfuTakeAdmission', '--ffu-take-admission'], ['runnerTargetCap', 'runner_target_cap', '-RunnerTargetCap', '--runner-target-cap']] as const) {
     for (const m of ['off', 'warn', 'on'] as const) {
