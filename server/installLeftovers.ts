@@ -182,6 +182,9 @@ export interface InstallLeftoverSettings {
    * afresh (115 to 140 s) and built cold (503 sccache misses, 1815 s on check (Windows), run 47619320025), while runners that
    * kept theirs missed 12 or 13. lothsahn, 2026-12-06: "Prune only stale build parts; delete the whole workspace only when
    * critical." daemon.json `runnerLowMode` ("whole") switches back with no code change at the next daemon start.
+   * w8825: the prune reached no real runner, whose targets have no CACHEDIR.TAG (keep_target.sh), so a low pass above the
+   * critical line freed nothing from an idle runner; an untagged target (isRunnerCargoTarget) is pruned by runnerTargetMode
+   * ('warn' lists, 'on' takes, 'off' skips).
    */
   runnerLowMode: 'prune' | 'whole';
   /**
@@ -247,7 +250,7 @@ export function runnerTargetModeLine(cfg: { runnerTargetMode?: unknown }): strin
   const v = cfg.runnerTargetMode;
   const mode = runnerFirstSettings(cfg).runnerTargetMode;
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerTargetMode)' : ` (daemon.json runnerTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
-  return `idle FFU runners' cargo targets between jobs (stale units, then the runner cap): ${mode}${said} (w6291, w8741)`;
+  return `idle FFU runners' cargo targets between jobs (stale units, then the runner cap): ${mode}${said} (w6291, w8741); a low pass's prune of a target without CACHEDIR.TAG goes by it too (w8825)`;
 }
 
 /** The daemon's start line for runnerFirstMode (w6547), so a person sees a daemon.json switch took. */
@@ -547,7 +550,8 @@ export function isCargoTarget(p: string): boolean {
  * An FFU CI runner's cargo target (w8741): cargo's CACHEDIR.TAG, or else cargo's own `.rustc_info.json` file at its top.
  * Cargo writes the tag only when it makes target/ itself, and ffu's keep_target.sh runs `mkdir -p target` after a `cargo clean`
  * to leave its mark, so a runner's target loses the tag for good after its first clean (the 2026-11-28 warn listed nothing on
- * LothDesktop for that reason). Used only for `_work/<entry>/target` and `_work/<entry>/<child>/target` of a runner.
+ * LothDesktop for that reason). Used only for `_work/<entry>/target` and `_work/<entry>/<child>/target` of a runner. In a low
+ * pass a target known only by this mark goes by runnerTargetMode (w8825), a tagged one as before.
  */
 export function isRunnerCargoTarget(p: string): boolean {
   if (isCargoTarget(p)) return true;
@@ -1820,7 +1824,7 @@ export async function planInstallLeftovers(o: {
   // over the cap once settled. Mode 'warn' (the default) plans nothing: it lists what 'on' would take and counts the units a later
   // pass found live again (runnerWarnFile), the measure of "zero misses" before enforcement flips the default.
   // w8507: a low pass that is not critical runs the same sweep on an idle runner (`low`, runnerLowMode 'prune') at
-  // runnerLowKeepHours instead of taking the whole job folder, whatever runnerTargetMode says; `listOnly` is the low first
+  // runnerLowKeepHours instead of taking the whole job folder, whatever runnerTargetMode says for a tagged target (an untagged one goes by it, w8825); `listOnly` is the low first
   // step in runnerFirstMode 'warn'. Defined before runnerJobs, which the first step's scope runs before the rest of the plan.
   const warn = s.runnerTargetMode === 'warn';
   const runnerWarn = warn ? readRunnerWarn(o.runnerWarnFile) : {};
@@ -1839,8 +1843,14 @@ export async function planInstallLeftovers(o: {
     const keep = low ? s.runnerLowKeepHours : s.runnerTargetKeepHours;
     const warnHere = low ? listOnly : warn;
     for (const target of found) {
-      // w8741: outside a low pass a runner's target also counts by cargo's .rustc_info.json (isRunnerCargoTarget); the low prune keeps the tag only.
-      if (items.has(target) || !(low ? isCargoTarget(target) : isRunnerCargoTarget(target)) || neverDelete(target, relaxed(runner))) continue;
+      // w8741: a runner's target also counts by cargo's .rustc_info.json (isRunnerCargoTarget): no real runner's target has the
+      // tag (w8822 biscuit, w8823 LothDesktop, 2026-12-07). w8825: so the low prune (w8507) saw none of them. It takes a tagged
+      // target as before; one known only by .rustc_info.json goes by runnerTargetMode, the per-machine switch of the same
+      // recognition between jobs: 'off' skips it (the rule before w8825), 'warn' lists what the low prune would take, 'on' takes it.
+      if (items.has(target) || !isRunnerCargoTarget(target) || neverDelete(target, relaxed(runner))) continue;
+      const untagged = low && !isCargoTarget(target);
+      if (untagged && s.runnerTargetMode === 'off') continue;
+      const untaggedWarn = untagged && s.runnerTargetMode === 'warn';
       // Review w6301 of #1427: a junction on the way to the target, or inside it, led the removal outside the install folder.
       const link = await linkOnPath(root, target, true);
       if (link) {
@@ -1889,7 +1899,8 @@ export async function planInstallLeftovers(o: {
         why = `FFU runner ${name}'s cargo target (${gbs(bytes)}) is over the ${s.runnerTargetCapGB} GB runner cap${stale ? ` even without its ${gbs(stale.bytes)} of stale units` : ''}, no job runs and nothing in it was written for ${settleMs / 60_000} min; the next job rebuilds it cold (w6291)`;
       }
       if (!why) continue;
-      if (warnHere) listed.set(target, low ? `warn-only (runnerFirstMode warn, w8507): the low first step would take ${why}` : `warn-only (runnerTargetMode warn, w6291): would take ${why}${tail}`);
+      if (untaggedWarn) listed.set(target, `warn-only (runnerTargetMode warn, w8825): the low prune would take ${why}`);
+      else if (warnHere) listed.set(target, low ? `warn-only (runnerFirstMode warn, w8507): the low first step would take ${why}` : `warn-only (runnerTargetMode warn, w6291): would take ${why}${tail}`);
       else items.set(target, { path: target, rule: 'ffu-runner-target', why, base: runner, runner, ...(members ? { members } : {}) });
     }
   };
