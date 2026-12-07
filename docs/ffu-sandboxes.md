@@ -647,13 +647,15 @@ of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMod
   still in its own first step, nor during a timed run's hold above its floor, and only for a session that slots.json shows
   in line refused for disk), and looks again only when the step freed something. Still short, it answers as "no free
   slot" does: exit 4 with the reason and the GB numbers, and the taker keeps its place in line, so `ffu-slot take --wait`
-  queues it, and `--wait N` keeps its N minutes across the ask. A taker waiting for disk (`disk` in the line) sets no slot
+  queues it, and `--wait N` (or `--wait=N`) keeps its N minutes across the ask. A taker waiting for disk (`disk` in the line) sets no slot
   aside, but while it still asks every later take with a need waits behind it, whatever the free slots or the slots that
   can be made (it needs the same room; w8597's order stands): only a warm take of its own branch, which needs none, goes
   past it. The log gets a `waits` line when the wait starts (and in the worker's own process one more, `waits (after the
   first clean-up step)`) and one `fits` line when it ends, so a wait's length is the time
   between them. The step takes released slots' targets only, never a live holder's; one of them may be the very slot the
   taker wanted, which then needs its whole cold build, so the step helps through the other released targets it frees.
+  A worker already holding a slot, at the machine's limit, whose free slots none fit waits too: its own clean slot is not
+  switched instead (that would be a cold build in its own target all the same).
 - `off`: no check.
 
 The daemon sets `FF_FFU_TAKE_ADMISSION` for its brokered takes and every agent, says the mode in its start line and writes

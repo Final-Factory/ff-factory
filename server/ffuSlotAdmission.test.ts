@@ -603,6 +603,11 @@ test('w8726 (fourth review): the need a take was judged is kept for its own hold
   r.now += 3 * 60_000;
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
   assert.deepEqual(readSlotState(root).slots[0].admitted, { gb: 0, at: new Date(r.now).toISOString(), holder: 'bbbb2222', targetGB: 10 });
+  // Fifth review: its take again on the branch (each command's eval) keeps the record.
+  const rec = readSlotState(root).slots[0].admitted;
+  r.now += 60_000;
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
+  assert.deepEqual(readSlotState(root).slots[0].admitted, rec);
   // Judged warm: bbbb2222's slot adds nothing to cccc3333's sum.
   r.now += 3 * 60_000;
   assert.equal(takeSlot(c, { branch: 'other', remote }), 'slot2');
@@ -622,7 +627,7 @@ test('w8726 (fourth review): the need a take was judged is kept for its own hold
   assert.deepEqual(readSlotState(root).slots.map((s) => s.admitted), before);
 });
 
-test('w8726 (fourth review): after the ask, the take looks again when the step freed something or a wait is owed (--wait N and --wait=N)', async () => {
+test('w8726 (fourth review): after the ask, the take looks again when the step freed something or a wait is owed', async () => {
   const run = async (o: { code?: number; argv?: string[]; refused?: boolean; asked?: boolean; canAsk?: boolean; waitUntil?: number; freed: boolean }) => {
     const calls = { ask: 0, again: 0 };
     const a = { mode: () => 'on' as const, refused: o.refused ?? true, asked: o.asked, canAsk: o.canAsk ?? true, waitUntil: o.waitUntil };

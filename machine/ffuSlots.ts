@@ -1714,6 +1714,7 @@ function waitInLine(d: FfuSlotDeps, st: FfuSlotState, branch: string | undefined
 }
 
 function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: () => void): string {
+  if (d.admission) d.admission.judged = undefined; // w8726: only this look's judgement is written on the slot
   const base = o.base ?? 'main';
   {
     tellRescues(d, st);
@@ -1897,10 +1898,13 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     delete pick.freedChecked;
     pick.usedAt = at;
     pick.cargoHome = recordedCargoHome(d, pick.id);
-    // w8726 (fourth review): the need admit judged, on the slot only now that this take has it.
+    // w8726 (fourth review): the need admit judged, on the slot only now that this take has it. Fifth review: a take again of a
+    // slot this session holds on the branch (each command's `eval "$(ffu-slot take ...)"`) is not judged and keeps its record.
     const judged = d.admission?.judged;
-    if (judged?.slot === pick.id) pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB };
-    else delete pick.admitted;
+    if (pick !== mine) {
+      if (judged?.slot === pick.id) pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB };
+      else delete pick.admitted;
+    }
     if (d.admission) d.admission.judged = undefined;
     // A rescue is listed a fortnight; its branch stays until someone deletes it. One not on origin yet stays listed (w6803).
     if (st.rescues) st.rescues = st.rescues.filter((r) => !r.pushed || d.now() - Date.parse(r.at) < 14 * 24 * 3_600_000);
