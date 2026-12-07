@@ -1977,6 +1977,8 @@ export class CleanupRunner {
       const floor = this.d.holdFloorGB?.();
       const v = await this.volumes();
       if (!(floor !== undefined && v.free !== undefined && v.free < floor * GB)) return { ran: false, held: true };
+      // Third review: a tick or a pass may have started during that look at the disk.
+      if (this.aloneRunning || (this.running && !this.mayRunAlone())) return { ran: false };
     }
     return { ran: true, answer: await this.startAlone('asked', this.running && this.runningLow, why) };
   }

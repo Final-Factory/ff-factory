@@ -164,6 +164,8 @@ export interface FfuSlot {
   lastHolder?: string;
   /** w8726: its cargo target's size as a take's admission last measured it (admit), used again for ADMISSION_SIZE_FRESH_MS. */
   sized?: { gb: number; whole: boolean; at: string; mtime?: number };
+  /** w8726: what its last hand-over was judged to need (GB), and when: a warm take adds nothing to others' sums. */
+  admitted?: { gb: number; at: string };
 }
 
 /** w5885: work a freed slot's holder had left in it, kept on a branch of the shared clone (and pushed to origin when it could be). */
@@ -196,7 +198,7 @@ export interface FfuWaiter {
   /** When it last asked. */
   seen: string;
   branch?: string;
-  /** w8726: refused for disk, not for want of a slot: a warm take of its own branch goes past it (takeLocked), any other take waits behind it. */
+  /** w8726: refused for disk, not for want of a slot: it sets no slot aside (waitersAhead), but every later take with a need waits behind it (admit). */
   disk?: boolean;
 }
 
@@ -1459,15 +1461,11 @@ function admissionSizer(d: FfuSlotDeps, a: NonNullable<FfuSlotDeps['admission']>
   };
 }
 
-/**
- * w8726 (second review): whether this take can have a warm slot of its own branch among `open` (a need of 0), so the waiters
- * in line for disk do not hold it back; any take with a need waits behind them, as it needs what they need. Mode on only.
- */
-function warmOwnOpen(d: FfuSlotDeps, o: TakeOptions, open: readonly FfuSlot[]): boolean {
-  const a = d.admission;
-  if (!a || a.mode() !== 'on' || !o.branch) return false;
-  const size = admissionSizer(d, a);
-  return open.some((s) => s.branch === o.branch && admissionNeedGB({ targetGB: size(s).gb, ownBranch: true }) === 0);
+/** w8726: the need its current take was judged to have, when that judgement belongs to this take (within a minute of it). */
+function admittedNeed(s: FfuSlot): number | undefined {
+  const at = Date.parse(s.admitted?.at ?? '');
+  const taken = Date.parse(s.takenAt ?? '');
+  return s.admitted && at >= taken - 60_000 ? s.admitted.gb : undefined;
 }
 
 /**
@@ -1495,26 +1493,35 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
     const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch }) > 0;
     const others = !needs ? [] : st.slots
       .filter((x) => x !== s && !!x.holder && now - (Date.parse(x.takenAt ?? '') || 0) <= FFU_COLD_PENDING_MS && (x.holder === d.session || holderRuns(d, x.holder)))
-      .map((x) => ({ slot: x.id, gb: pendingGB({ targetGB: size(x).gb, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true }) }))
+      .map((x) => ({ slot: x.id, gb: pendingGB({ targetGB: size(x).gb, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true, needGB: admittedNeed(x) }) }))
       .filter((x) => x.gb >= 0.5);
     return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB, others, warnGB: d.facts?.warnFreeGB });
   };
   const log = (v: AdmissionVerdict) => (a.log ?? ((l: string) => appendTakeSweepLog(d.root, `${new Date(now).toISOString()} ${l}`)))(admissionLine(mode, d.session, v, a.asked));
+  // Third review: the workers refused for disk who asked before this one (by w8597's order) wait for the same room, so while
+  // any still asks only a hand-over that needs nothing (a warm slot of the own branch) goes past them. Mode on only.
+  const diskAhead = mode === 'on' ? waitersAhead(d, st, true) : [];
+  const ok = (w: AdmissionVerdict) => w.fits && (!diskAhead.length || w.needGB === 0);
   let pick = first;
   let v = judge(first);
-  if (mode === 'on' && !v.fits && cands !== 'new') {
+  if (mode === 'on' && !ok(v) && cands !== 'new') {
     // `more` (free slots outside the take's order) is only built here: its git status per slot is paid only for a refusal.
     for (const s of [...cands.slice(1), ...(more?.() ?? []).filter((x) => !cands.includes(x))]) {
       const w = judge(s);
-      if (!w.fits) continue;
+      if (!ok(w)) continue;
       pick = s;
       v = w;
       break;
     }
   }
+  if (mode === 'on' && v.fits && !ok(v)) {
+    v = { ...v, fits: false, text: `${v.text}; ${diskAhead.length} worker(s) refused for disk asked before you and wait for that room (${diskAhead.map((w) => w.session).join(', ')})` };
+  }
   if (v.fits || mode !== 'on') {
     log(v);
     if (!v.fits) d.say(`${admissionLine(mode, '', v)}; warn mode refuses nothing, the take goes on\n`);
+    // Third review: what this hand-over was judged to need, so others' sums charge a warm take nothing (pendingGB).
+    if (pick) pick.admitted = { gb: v.needGB, at: new Date(now).toISOString() };
     return pick;
   }
   a.refused = true;
@@ -1648,14 +1655,17 @@ function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdic
   for (const s of order) if (!kept.includes(s)) verdict.set(s, { free: false, why: `held by ${s.holder}, unused past the shorter limit, but ${need} worker(s) ask, and the lowest priority holders' slots, then the ones unused longest, go first, each to a worker of at least its holder's priority (w8597)` });
 }
 
-/** w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in line). */
-export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
+/**
+ * w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in
+ * line). w8726: those refused a slot, or with `disk` those refused for disk (they wait for room, not a slot: admit holds them).
+ */
+export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): FfuWaiter[] {
   const line = lineOf(d, st);
   const me = line.findIndex((w) => w.session === d.session);
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
   const mine = me < 0 ? sessionPriority(d.facts, d.session) : 0;
-  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && !!w.disk === disk && d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
 }
 
 /**
@@ -1746,10 +1756,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       // Review w7552 P2-1: each waiter ahead is set one slot it could take (never one it holds itself: a slot another waiter
       // ahead holds first, then any other, then a new one), and this take picks only from what is left.
       // fifth review: and a waiter that holds a slot is set none of those aside
-      const waiting = waitersAhead(d, st).filter((w) => !(open.some((s) => !s.holder && s.freedContended) && heldSlots(st, w.session).length > 0));
-      // w8726 (second review): a waiter in line for disk holds back every take with a need (it needs the same room), but not a
-      // warm take of its own branch, which needs none
-      const ahead = waiting.some((w) => w.disk) && warmOwnOpen(d, o, open) ? waiting.filter((w) => !w.disk) : waiting;
+      const ahead = waitersAhead(d, st).filter((w) => !(open.some((s) => !s.holder && s.freedContended) && heldSlots(st, w.session).length > 0));
       const room = open.length + Math.max(0, d.max - st.slots.length);
       const { left, makeable, served } = setAside(ahead, open, Math.max(0, d.max - st.slots.length));
       const inLine = served > 0 && left.length === 0 && makeable === 0 && held.length < FFU_SLOTS_PER_WORKER;
@@ -1791,8 +1798,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       const corder = contendedOrder(d);
       const sorted = pool.sort((a, b) => (cont(a) && cont(b) ? corder(a, b) : cont(a) !== cont(b) ? Number(cont(a)) - Number(cont(b)) : used(b) - used(a)));
       // w8726: before any rescue or reset: under "on" the first of them whose build the disk can hold, else a free slot outside
-      // that order with no work to rescue (a full target of another branch rebuilds inside what it has), else the take waits.
-      // Second review: the branch's own slots first among those, so a warm one is found even when the order above went elsewhere.
+      // that order: the branch's own free slots (a warm one is found even when the order above went elsewhere), then those with
+      // no work to rescue (a full target of another branch rebuilds inside what it has); else the take waits.
       pick = sorted.length ? admit(d, st, o, sorted, () => [...onBranch, ...clean(free)].sort((a, b) => Number(b.branch === o.branch) - Number(a.branch === o.branch) || used(b) - used(a))) : undefined;
       // No other slot to lease (or at the cap): a slot of your own with no work switches to the branch, the least used first.
       const own = () => [...held].reverse().find((s) => !checkoutWork(d, s.id));
@@ -1914,12 +1921,13 @@ export function takeSlotWaiting(d: FfuSlotDeps, o: TakeOptions, minutes: number)
       if (lockFile && fileErrors > LOCK_FILE_RETRIES) {
         throw new Error(`the ffu slots' lock files failed ${fileErrors} times in a row: ${(e as Error).message} (check that folder's permissions)`);
       }
-      if (!(e instanceof NoFreeSlot || e instanceof LockBusy || lockFile) || d.now() + WAIT_POLL_MS > until) throw e;
-      // w8726: the first clean-up step is asked before the waiting (ffu-slot's main, which then runs this wait again).
+      // w8726: the first clean-up step is asked before the waiting (ffu-slot's main, which then runs this wait again, to the
+      // same limit: third review, so a refusal in the last look still ends the wait there).
       if (e instanceof DiskShort && a?.canAsk && !a.asked) {
         a.waitUntil = until;
         throw e;
       }
+      if (!(e instanceof NoFreeSlot || e instanceof LockBusy || lockFile) || d.now() + WAIT_POLL_MS > until) throw e;
       if (lockFile) {
         d.say(`ffu-slot: a file error on the slots' lock (${(e as Error).message}); trying again\n`);
         d.sleep(LOCK_POLL_MS);

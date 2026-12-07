@@ -138,7 +138,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -2559,8 +2559,8 @@ export class Daemon {
     const root = this.cfg.root;
     if (!root || liveAdmissionMode(root, { [ADMISSION_VAR]: admissionModeOf(this.cfg) }) !== 'on') return Promise.resolve({ again: false, say: '' });
     // Second review: only for a take the disk refused (its session in line marked `disk`, which the refusal wrote), so no
-    // other caller can run the step.
-    if (!readSlotState(root).waiters?.some((w) => w.session === session && w.disk)) return Promise.resolve({ again: false, say: '' });
+    // other caller can run the step (and only while it still asks: seen within WAITER_ACTIVE_MS).
+    if (!readSlotState(root).waiters?.some((w) => w.session === session && w.disk && Date.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS)) return Promise.resolve({ again: false, say: '' });
     if (this.admissionCleanup) return this.admissionCleanup;
     const now = Date.now();
     if (now - this.admissionCleanupAt < ADMISSION_CLEANUP_EVERY_MS) return Promise.resolve({ again: false, say: '' });
@@ -2572,7 +2572,7 @@ export class Daemon {
           ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a timed run holds the clean-up, so none ran'
           : !r.ran
           ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a clean-up pass is in its own first step now, so none ran beside it'
-          : `ffu-slot: asked for the ffu first clean-up step (w8726): ${got && got.removed > 0 ? `it freed ${(got.bytes / 1024 ** 3).toFixed(1)} GB of released slots' targets` : 'it found nothing it may take'}`;
+          : `ffu-slot: asked for the ffu first clean-up step (w8726): ${got && got.removed > 0 ? `it freed ${(got.bytes / 1024 ** 3).toFixed(1)} GB of released slots' targets` : 'it removed nothing (nothing it may take, or the stale-output mode is dry-run)'}`;
         log(`${line.replace(/^ffu-slot: /, 'ffu slots: ')} (for ${session})`);
         // The 5 min spacing counts from a step that ran; a look again only when it freed something.
         if (r.ran) this.admissionCleanupAt = now;

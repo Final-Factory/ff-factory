@@ -149,9 +149,10 @@ export function admissionNeedGB(o: { targetGB: number; ownBranch: boolean }): nu
 }
 
 /** What another holder's cold build still has to write: only within FFU_COLD_PENDING_MS of its take, and only while it runs. */
-export function pendingGB(o: { targetGB: number; takenMsAgo: number; live: boolean }): number {
+export function pendingGB(o: { targetGB: number; takenMsAgo: number; live: boolean; needGB?: number }): number {
   if (!o.live || !(o.takenMsAgo >= 0) || o.takenMsAgo > FFU_COLD_PENDING_MS) return 0;
-  return Math.max(0, FFU_COLD_BUILD_GB - o.targetGB);
+  // A take judged to need less (a warm slot of its own branch: 0) writes no more than that.
+  return Math.max(0, Math.min(FFU_COLD_BUILD_GB - o.targetGB, o.needGB ?? Infinity));
 }
 
 export interface AdmissionInput {

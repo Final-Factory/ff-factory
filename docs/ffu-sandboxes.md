@@ -632,7 +632,8 @@ clean-up pass could act. So before `takeLocked` hands a slot over (before any re
   target, so a slow disk never makes a worker wait. A size is reused for 2 min while the target folder's mtime is unchanged
   (a taker in line looks every 30 s). The other holders' targets are walked only when the slot has a need.
 - **the room**: free disk, less what the other live holders' cold builds still have to write (a holder counts for an hour
-  after its take, a guess from m3's three cold builds taking 22 to 40 min), less the machine's warning line
+  after its take, a guess from m3's three cold builds taking 22 to 40 min, and at most what its take was judged to need:
+  a warm take of its own branch adds nothing), less the machine's warning line
   (cleanup-facts.json `warnFreeGB`, the pool's `diskWarnGB`, else 15 GB).
 
 A slot the worker already holds is never judged. With several free slots, the first that fits is handed over (a full target
@@ -645,9 +646,10 @@ of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMod
   still in its own first step, nor during a timed run's hold above its floor, and only for a session that slots.json shows
   in line refused for disk), and looks again only when the step freed something. Still short, it answers as "no free
   slot" does: exit 4 with the reason and the GB numbers, and the taker keeps its place in line, so `ffu-slot take --wait`
-  queues it, and `--wait N` keeps its N minutes across the ask. A taker waiting for disk holds back every later take with
-  a need (it needs the same room; w8597's order stands), but not a warm take of its own branch, which needs none (`disk` in
-  the line). The log gets a `waits` line when the wait starts (and in the worker's own process one more, `waits (after the
+  queues it, and `--wait N` keeps its N minutes across the ask. A taker waiting for disk (`disk` in the line) sets no slot
+  aside, but while it still asks every later take with a need waits behind it, whatever the free slots or the slots that
+  can be made (it needs the same room; w8597's order stands): only a warm take of its own branch, which needs none, goes
+  past it. The log gets a `waits` line when the wait starts (and in the worker's own process one more, `waits (after the
   first clean-up step)`) and one `fits` line when it ends, so a wait's length is the time
   between them. The step takes released slots' targets only, never a live holder's; one of them may be the very slot the
   taker wanted, which then needs its whole cold build, so the step helps through the other released targets it frees.

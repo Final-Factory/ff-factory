@@ -492,7 +492,7 @@ test('w8726: the clean-up runner runs the first step for a take with no pass in 
   await pass;
 });
 
-test('w8726 on: a take refused for disk sets no slot aside: a later take of a warm slot on its own branch is not held up behind it', (t) => {
+test('w8726 on: a take refused for disk holds back no warm take: a later take of a warm slot on its own branch is handed it', (t) => {
   const { root, remote } = world(t);
   const r = rig({ free: 100 });
   const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
@@ -513,7 +513,7 @@ test('w8726 on: a take refused for disk sets no slot aside: a later take of a wa
   assert.match(r.log.at(-1) ?? '', /warm, nothing to check/);
 });
 
-test('w8726 on (second review): a take with a need waits behind a take refused for disk, as it needs the same room', (t) => {
+test('w8726 on (second, third review): a take with a need waits behind a take refused for disk, as it needs the same room', (t) => {
   const { root, remote } = world(t);
   const r = rig({ free: 100 });
   const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
@@ -526,10 +526,65 @@ test('w8726 on (second review): a take with a need waits behind a take refused f
   r.free = 18;
   const a = deps(root, 'aaaa1111', r, { live, max: 1 });
   assert.throws(() => takeSlot(a, { branch: 'feat', remote }), DiskShort);
-  // The disk has the room now; a main take (the same need) asks first, and is put in line after the one refused for disk.
+  // The disk has the room now; a main take (the same need) asks first, and waits behind the one refused for disk.
   r.free = 40;
   r.now += 10_000;
   const b = deps(root, 'bbbb2222', r, { live, max: 1 });
-  assert.throws(() => takeSlot(b, { branch: 'main', remote }), (e: Error) => e instanceof NoFreeSlot && !(e instanceof DiskShort) && /asked for an ffu slot before you/.test(e.message));
+  assert.throws(() => takeSlot(b, { branch: 'main', remote }), (e: Error) => e instanceof DiskShort && /1 worker\(s\) refused for disk asked before you and wait for that room \(aaaa1111\)/.test(e.message));
   assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+});
+
+test('w8726 on (third review): with slots to spare, a take with a need still waits behind one refused for disk (a new slot too); a warm take goes past', (t) => {
+  const { root, remote } = world(t);
+  const r = rig({ free: 100 });
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'];
+  const c = deps(root, 'cccc3333', r, { live, max: 3 });
+  assert.equal(takeSlot(c, { branch: 'other', remote }), 'slot1');
+  r.now += 2 * FFU_COLD_PENDING_MS;
+  r.sizes = { slot1: 9 };
+  releaseSlot(c, { slot: 'slot1' });
+  r.free = 18;
+  const a = deps(root, 'aaaa1111', r, { live, max: 3 });
+  assert.throws(() => takeSlot(a, { branch: 'feat', remote }), DiskShort);
+  // 41 GB free: room for a new slot's build, and slot1 is free too; a main take needs 5 or 14, and A asked first.
+  r.free = 41;
+  r.now += 10_000;
+  const b = deps(root, 'bbbb2222', r, { live, max: 3 });
+  assert.throws(() => takeSlot(b, { branch: 'main', remote }), (e: Error) => e instanceof DiskShort && /refused for disk asked before you/.test(e.message));
+  assert.equal(readSlotState(root).slots.length, 1, 'no new slot made past it');
+  const w = deps(root, 'dddd4444', r, { live, max: 3 });
+  assert.equal(takeSlot(w, { branch: 'other', remote }), 'slot1', 'warm on its own branch: needs nothing');
+  assert.equal(readSlotState(root).slots.find((x) => x.id === 'slot1')?.admitted?.gb, 0, 'judged to need nothing');
+});
+
+test("w8726 (third review): a holder whose take was judged warm adds nothing to the others' sum; one judged cold adds what it lacks", () => {
+  assert.equal(pendingGB({ targetGB: 9, takenMsAgo: 0, live: true, needGB: 0 }), 0);
+  assert.equal(pendingGB({ targetGB: 9, takenMsAgo: 0, live: true }), FFU_COLD_BUILD_GB - 9);
+  assert.equal(pendingGB({ targetGB: 0, takenMsAgo: 0, live: true, needGB: 20 }), FFU_COLD_BUILD_GB);
+});
+
+test("w8726 (third review): a timed run's hold defers the first step for a take, unless the disk is under its floor", async () => {
+  const GB = 1024 ** 3;
+  let free = 200 * GB;
+  const runs: string[] = [];
+  const r = new CleanupRunner({
+    settings: () => ({ everyMinutes: 60, softFreeGB: 60 }),
+    diskPaths: () => ['F:/'],
+    statfs: async () => ({ free, total: 900 * GB }),
+    pass: async () => ({ removed: [], failed: [], bytes: 0 }),
+    consumers: async () => [],
+    log: () => undefined,
+    done: () => undefined,
+    now: () => NOW,
+    hold: () => 'a timed run',
+    holdFloorGB: () => 10,
+    firstAlone: async (trigger) => {
+      runs.push(trigger);
+      return { removed: 1, bytes: GB };
+    },
+  });
+  assert.deepEqual(await r.firstForTake('for a take'), { ran: false, held: true });
+  free = 5 * GB;
+  assert.equal((await r.firstForTake('for a take')).ran, true, 'under the floor: it runs');
+  assert.deepEqual(runs, ['asked']);
 });
