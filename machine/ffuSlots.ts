@@ -2902,6 +2902,8 @@ export const brokeredDeadlineMs = (waitMin?: number) => (waitMin ?? 0) * 60_000 
  * (slotFence.ts slotOwnedTop skips it under the lease).
  */
 export const FFU_SLOT_RPC_OWNED = ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', 'repo', 'hooks', 'take-sweep.log'] as const;
+/** Those entries as paths under `<root>/ffu-sandboxes`: what every ffu-slot run of the daemon's own (the brokered run, the automatic sweep) is marked with. */
+export const ffuSlotOwnedPaths = (root: string): string[] => FFU_SLOT_RPC_OWNED.map((n) => path.join(slotsBase(root), n));
 
 export interface FfuSlotRpcDeps {
   root: string;
@@ -2950,7 +2952,7 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
       throw new RpcRefused(`ffu/slot: ${(e as Error).message}`, 400);
     }
     const checkoutPin = o.checkoutPin();
-    const owned = FFU_SLOT_RPC_OWNED.map((n) => path.join(slotsBase(o.root), n));
+    const owned = ffuSlotOwnedPaths(o.root);
     const run = o.run ?? runFfuSlotBrokered;
     // Review w7766 2: each run is marked as the daemon's while it runs, not the whole wait between runs.
     const share = o.shareOn?.() === true;

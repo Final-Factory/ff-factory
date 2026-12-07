@@ -1439,6 +1439,35 @@ m5's warn day, 2026-11-29 00:07:58 to 18:00:22 UTC (macOS; read by w5616's secon
 | `test-history/` | 14 | the game repo's test recorder | done: each slot's own subfolder `test-history/<sandbox>` (below) |
 | `ffu-sandboxes`, `cache/cargo`, `tmp/bench-status`, `home/.unity-mcp` | 9 | ffu-slot, cargo, the bench queue client, the editor's HOME | `tmp/bench-status`: done, a worker's ticket keeps it in its own temp folder (`benchStatusDir`); `cache/cargo`: done, each slot's own clone ("Cargo home" below); `home/.unity-mcp`: done, each fenced editor's own home (`editorHomeDir`, below); `ffu-sandboxes/build-gate`: done, each slot's own `claims/<slot>` and read-only locks (ffu #1572, `buildGateClaimsDir`, above); the rest each its own route |
 
+m5 under the ffu-slot lease, 2026-12-06 18:00 to 12-07 08:40 UTC (macOS; `slot_fence warn`, slot repos, slot Claude homes
+and the lease all on; read by a later w5616 worker): 75 lines.
+
+| Folder | Lines | What writes it | Route |
+|---|---|---|---|
+| `ffu-sandboxes` top (`slots.json` 11, `take-sweep.log` 6) and `.lock-line` 10 | 27 | 24 of them the daemon's own takes and releases (`ffu/slot`), reported late; 2 a worker's own take; 1 not traced: see below | the late ones: done, an event is dated by its entry (`DaemonWrites.owns`, `changed`); a worker's own take: the lease's stage 3 |
+| `cache/sccache` | 15 | CI runners, and the slots' sccache servers (`ffu-slot take` starts one in its holder's fence) | open: `slotWriteSet` has no route for it, and without one the take falls back to read-only (`compileCache.ts`), which undoes w8290's read-write choice: a person's decision |
+| `ffu-sandboxes/repo` (`config` 10, `FETCH_HEAD` 2, `gc.pid` 1) | 13 | the worker's own git in its ffu slot, a worktree of that shared clone (`git push -u` writes the branch's upstream) | the lease's stage 2, each slot its own clone (docs/ffu-sandboxes.md) |
+| `unity-slots/shell-groups` top `.tsv` | 11 | the daemon's 7-day prune of files from before the per-slot subfolders | none needed: all 11 named files were gone on 12-07 and the newest top-level file is of 12-01 |
+| `claude/plugins` | 8 | an agent started in the shared home (its slot home not ready, `server/claudeHome.ts`), and the agent tools publish | the enforce stage must start no agent in the shared home |
+| `tmp/bench-status` | 1 | not traced to a process; the daemon's own tickets write there (`machine/benchQueue.ts`) | to check before enforce |
+
+**Late events** (w5616). Of those 27 `ffu-sandboxes` lines, 22 came 2.0 to 9.0 s after the daemon.log line of a daemon-run
+take or release (`ffu slots: ... exit 0`), and 8 of the 10 `.lock-line` lines named a lock ticket (`<time>-<pid>-<random>`)
+whose own time lay inside such a run: made and removed by the daemon's run, reported late. Two more tickets were of runs
+16 min and 2 h 12 min before their line. The daemon marked those runs (`sharedWrite`, `FFU_SLOT_RPC_OWNED`), but the watch
+judged an event by when it arrived, and `DAEMON_GRACE_MS` (2 s) had passed: the 28 and 33 ms measured for w6274 do not hold
+on a loaded Mac (on 12-07 the repo's own watch tests, which allow a real file's event 2 s, failed on m5 with and without
+this change). Now the watch passes the entry's last change (mtime or ctime, the later; null when it is gone) to
+`DaemonWrites.owns`, which remembers each finished write for an hour (`DAEMON_WINDOW_KEEP_MS`): an entry that changed inside
+a daemon write there is the daemon's however late its event comes, and a gone entry's event is for `DAEMON_GONE_GRACE_MS`
+(30 s) after the write ended. A worker's write after the run has a later time and is logged as before, so a line that still
+comes after a daemon run now names a real writer. A ticket's event more than 30 s late still makes a line.
+Not the daemon's: one ticket and `slots.json` at 12-06 18:09:23 with `repo/FETCH_HEAD`, no daemon run within 6 min (a take a
+worker ran itself, the fallback of a host older than the lease), and one `take-sweep.log` line 20 s after a run (its file
+changed after that run; not traced).
+The daemon's automatic `ffu-slot sweep` (`ffuAutoSweep`, machine/daemon.ts) took the same lock unmarked; it is marked now
+with the same list (`ffuSlotOwnedPaths`).
+
 **Unity slots mailbox** (w5616). Two folders in `<root>/unity-slots` were written by every slot, and each now has a route that
 is a folder of the writer's own. `unity-slot run --detach` writes `job-<id>.json` and `job-<id>.exit.json` to
 `<TMPDIR>/unity-slot-jobs` when its `TMPDIR` is the agent's own `ffa-<session>` temp folder (`sessionTempOf`,

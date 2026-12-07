@@ -870,6 +870,8 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
    slot-fence warn watch skips each `slot<N>` under the lease (`slotOwnedTop`); writes to `repo`, `slots.json` (and its
    `.tmp`), the lock or `hooks` (the native hooks' `.build-*` folders are inside it) outside the daemon's run are still
    logged (`FFU_SLOT_RPC_OWNED`).
+   The daemon's automatic sweep is marked with the same list (`ffuSlotOwnedPaths`, w5616), and an event that arrives after
+   the run is dated by its entry (docs/worker-fence.md, "Late events").
    Before the fence closes (stage 3), `seedCargoHome` must refuse a link in its target or `.seed`, and the lease must
    require the checkout pin's enforce mode (review w7747 F, a note for later; not done in stage 1).
    One thing to watch on the first machine: the daemon's run fetches the private ffu repo with the daemon's git
