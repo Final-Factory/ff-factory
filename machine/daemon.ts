@@ -5705,7 +5705,7 @@ export class Daemon {
   }
   private stopSharedWatch?: () => void;
   private startSharedWatch(): void {
-    if (this.cfg.root) this.stopSharedWatch = watchShared(sharedLockedFolders(this.cfg.root), (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
+    if (this.cfg.root) this.stopSharedWatch = watchShared(sharedLockedFolders(this.cfg.root), (l) => log(l), { daemonOwns: (file, t, changed) => this.sharedWrites.owns(file, t, changed) });
   }
   private stopSlotFenceWatch?: () => void;
   /**
@@ -5773,7 +5773,7 @@ export class Daemon {
     if (slotFenceMode(asked) === 'off' || !this.cfg.root || this.stopSlotFenceWatch) return;
     try {
       const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off', ffuSlotLease: this.cfg.ffuSlotLease === 'on' };
-      this.stopSlotFenceWatch = watchSlotFence(watch, (l) => log(l), { daemonOwns: (file, t) => this.sharedWrites.owns(file, t) });
+      this.stopSlotFenceWatch = watchSlotFence(watch, (l) => log(l), { daemonOwns: (file, t, changed) => this.sharedWrites.owns(file, t, changed) });
     } catch (e) {
       log(`slot fence: could not start the watch: ${(e as Error).message}`);
     }

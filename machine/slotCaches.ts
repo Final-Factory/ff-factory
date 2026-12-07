@@ -1627,6 +1627,8 @@ export function inFolder(folder: string, p: string): boolean {
 export class DaemonWrites {
   private readonly active = new Map<string, number>();
   private readonly ended = new Map<string, number>();
+  /** w5616: the finished writes (folder, start, end), oldest first, kept DAEMON_WINDOW_KEEP_MS for events that arrive late. */
+  private past: { f: string; from: number; to: number }[] = [];
   private readonly o: { graceMs?: number; now?: () => number };
   constructor(o: { graceMs?: number; now?: () => number } = {}) {
     this.o = o;
@@ -1637,6 +1639,7 @@ export class DaemonWrites {
   /** Marks `folders` as being written; the answer ends the mark (once). */
   begin(folders: string[]): () => void {
     const fs0 = [...new Set(folders.map((f) => path.resolve(f)))];
+    const from = this.now();
     for (const f of fs0) this.active.set(f, (this.active.get(f) ?? 0) + 1);
     let done = false;
     return () => {
@@ -1648,7 +1651,10 @@ export class DaemonWrites {
         if (n > 0) this.active.set(f, n);
         else this.active.delete(f);
         this.ended.set(f, t);
+        this.past.push({ f, from, to: t });
       }
+      if (this.past.length > DAEMON_WINDOWS_MAX || this.past[0].to < t - DAEMON_WINDOW_KEEP_MS)
+        this.past = this.past.filter((w) => w.to >= t - DAEMON_WINDOW_KEEP_MS).slice(-DAEMON_WINDOWS_MAX);
     };
   }
   async run<T>(folders: string[], f: () => T | Promise<T>): Promise<T> {
@@ -1662,14 +1668,24 @@ export class DaemonWrites {
   /**
    * Whether a change to `file` is the daemon's: it is inside a folder being written or written within the grace, or it
    * is a folder above one (a watch that names the folder it watches, or FSEvents coalescing to a parent).
+   *
+   * w5616, `changed`: when the entry last changed (its mtime or ctime, whichever is later), or null when it is gone; left
+   * out, only the event's arrival `t` is judged, as before. An event that arrives after the grace is still the daemon's when
+   * the entry changed inside one of its writes there (the change is dated, not its report), and a gone entry's when a write
+   * there ended within DAEMON_GONE_GRACE_MS (a delete leaves no date to read).
    */
-  owns(file: string, t = this.now()): boolean {
+  owns(file: string, t = this.now(), changed?: number | null): boolean {
     const grace = this.o.graceMs ?? DAEMON_GRACE_MS;
     const hit = (f: string) => inFolder(f, file) || inFolder(file, f);
     for (const f of this.active.keys()) if (hit(f)) return true;
     for (const [f, at] of this.ended) {
       if (t - at >= grace) this.ended.delete(f);
       else if (hit(f)) return true;
+    }
+    if (changed === undefined) return false;
+    for (const w of this.past) {
+      if (!hit(w.f)) continue;
+      if (changed === null ? t - w.to < DAEMON_GONE_GRACE_MS : changed > w.from - DAEMON_MTIME_SLACK_MS && changed < w.to + grace) return true;
     }
     return false;
   }
@@ -1738,6 +1754,23 @@ export function sharedLockBlockers(
  * after it. 2 s covers that with room; a worker's write inside the window goes unlogged, which warn-only can afford.
  */
 export const DAEMON_GRACE_MS = 2_000;
+/**
+ * w5616: how long a finished daemon write is remembered, to judge an event that arrives after the grace by when its entry
+ * changed. On m5 (2026-12-06 and 12-07, 15 h) 22 of the 27 `ffu-sandboxes` warn lines came 2.0 to 9.0 s after a daemon-run
+ * take or release ended, and two named a lock ticket of a run 16 min and 2 h 12 min before: reports of the daemon's own
+ * writes, late (docs/worker-fence.md, "Late events").
+ */
+export const DAEMON_WINDOW_KEEP_MS = 3600_000;
+/** At most this many finished writes are remembered (a busy hour's oldest go first). */
+export const DAEMON_WINDOWS_MAX = 512;
+/**
+ * w5616: a gone entry in a folder the daemon wrote counts as its own this long after that write ended. A lock ticket is
+ * made and removed inside the run, so its late event finds nothing to date; m5's came within 9 s of the run's end, but for those two.
+ * A worker's delete there inside the window goes unlogged, which warn-only can afford.
+ */
+export const DAEMON_GONE_GRACE_MS = 30_000;
+/** An entry's time may be up to this much before the write began (a file system that keeps whole seconds). */
+export const DAEMON_MTIME_SLACK_MS = 1_000;
 /** An event on an entry whose mtime and ctime are both older than this is no write (a clone's read, an atime). */
 export const STALE_MS = 10_000;
 /**
@@ -1757,8 +1790,8 @@ export interface SharedWatchOptions {
   daemonBusy?: () => boolean;
   /** When the daemon's last write in these folders ended (ms); events within graceMs of it are its own. */
   lastDaemonWrite?: () => number;
-  /** A change to this file is the daemon's own, per folder (DaemonWrites.owns; w6314). */
-  daemonOwns?: (file: string, t: number) => boolean;
+  /** A change to this file is the daemon's own, per folder (DaemonWrites.owns; w6314). `changed`: when the entry last changed, null when it is gone (w5616). */
+  daemonOwns?: (file: string, t: number, changed?: number | null) => boolean;
   graceMs?: number;
   now?: () => number;
   /** w5616: a first-level entry of a watched folder that is neither logged nor watched (a slot's own folder there). */
@@ -1804,15 +1837,19 @@ export function sharedEventHandler(
       return;
     if (dir === top && o.skipTop?.(top, n)) return;
     const written = path.join(dir, n);
-    if (o.daemonOwns?.(written, t)) return;
+    // w5616: dated by when the entry changed, not only by when its event arrived (macOS reports a daemon write seconds late
+    // under load): null when it is gone.
+    let changed: number | null | undefined;
     if (n) {
       try {
         const st = fs.lstatSync(written);
-        if (Math.max(st.mtimeMs, st.ctimeMs) < t - STALE_MS) return;
+        changed = Math.max(st.mtimeMs, st.ctimeMs);
       } catch {
-        // gone: a delete counts
+        changed = null; // gone: a delete counts
       }
     }
+    if (o.daemonOwns?.(written, t, changed)) return;
+    if (typeof changed === "number" && changed < t - STALE_MS) return;
     const grouped = RANDOM_TMP.test(n);
     const atomicOf = n.replace(ATOMIC_TMP, "");
     if (!grouped && atomicOf) n = atomicOf;
