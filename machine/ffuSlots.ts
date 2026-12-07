@@ -54,7 +54,7 @@ import { guardRemoteSync } from '../server/remoteGuard.ts';
 import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { type SlotCacheEnv, type SlotServerAddr, compileCacheLines, slotCacheEnv, stopSlotServer } from './compileCache.ts';
+import { type SlotCacheEnv, type SlotServerAddr, FFU_CACHE_SHARE_VAR, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, admissionLine, admissionNeedGB, judgeAdmission, liveAdmissionMode, pendingGB, targetSizeGB, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
@@ -259,6 +259,11 @@ export interface FfuSlotDeps {
   pid?: number;
   /** w5616: daemon.json `ffuSlotLease` is on (FFU_SLOT_LEASE_VAR): each slot builds with its own CARGO_HOME (slotLeaseCargoHome). */
   lease?: boolean;
+  /**
+   * w8814: daemon.json `ffuCacheShare` is on (FFU_CACHE_SHARE_VAR): every slot builds with the machine's one cargo home
+   * (ffuSharedCargoHome) and one sccache store, with no base dirs, and a released slot's target is deleted (dropTargets).
+   */
+  share?: boolean;
   /** w7548: whether a process runs (a lock or a place in its line whose process is gone is dropped at once); absent: pidRuns. */
   pidRuns?: (pid: number) => boolean;
   /** w8544: sweep a slot's stale cargo units right after a take claims it from someone else (machine/ffuSlotTakeSweep.ts);
@@ -1799,7 +1804,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       // is not known to be one folder, so nobody prefers it.
       const home = takerCargoHome(d);
       // w5616: under the lease each slot has its own home, so no slot is preferred for it.
-      const sameHome = (l: FfuSlot[]) => (d.lease || home === INHERITED_CARGO_HOME ? [] : l.filter((s) => s.cargoHome === home));
+      const sameHome = (l: FfuSlot[]) => (d.lease || d.share || home === INHERITED_CARGO_HOME ? [] : l.filter((s) => s.cargoHome === home));
       const instead = () => {
         const b = clean(sameHome(onBranch));
         if (b.length) return b;
@@ -2076,11 +2081,28 @@ export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: str
       delete s.holder;
       s.usedAt = new Date(d.now()).toISOString();
       out.push(s.id);
+      // w8814: the slot's target is throwaway under the shared caches; whoever ran the release deletes it after the lock (dropTargets)
+      if (d.share) setTargetAside(d.root, s.id, d.now());
     }
     writeSlotState(d.root, st);
     if (kept.length) throw new Error(`${out.length ? `released ${out.join(', ')}; ` : ''}${kept.join('; ')}. Commit and push first; a slot with work stays yours`);
     return out;
   });
+}
+
+/**
+ * w8814: the compile cache's settings for a machine that shares its slots' caches: the slots' own store (ffuSharedSccacheDir),
+ * made here when missing (its parent is a worker's to write). Unchanged without the mode, or with no cache configured.
+ */
+export function sharedCacheEnv(root: string, env: SlotCacheEnv, mkdir: (d: string) => void = (d) => void fs.mkdirSync(d, { recursive: true })): SlotCacheEnv {
+  if (!env.share || !env.dir) return env;
+  const dir = ffuSharedSccacheDir(root);
+  try {
+    mkdir(dir);
+  } catch {
+    // compileCacheLines then says the folder is missing and the build runs without the cache
+  }
+  return { ...env, dir };
 }
 
 /** `take` and `where`'s exit when a Medium agent is refused a slot (w5870; 4 is "no slot free", w5946 F4). */
@@ -2093,7 +2115,63 @@ export const FFU_SLOT_LEASE_VAR = 'FF_FFU_SLOT_LEASE';
 /** w5616: a slot's own CARGO_HOME under the lease, beside its checkout and target; the daemon seeds it from the machine's (seedCargoHome). */
 export const slotLeaseCargoHome = (root: string, id: string) => path.join(slotDir(root, id), 'cargo');
 /** The CARGO_HOME `take` and `where` export for slot `id`: under the lease the slot's own, else slotCargoHome's (none for a Medium agent). */
-export const cargoHomeFor = (d: Pick<FfuSlotDeps, 'root' | 'cargoHome' | 'medium' | 'lease'>, id: string) => (d.medium ? undefined : d.lease ? slotLeaseCargoHome(d.root, id) : d.cargoHome);
+export const cargoHomeFor = (d: Pick<FfuSlotDeps, 'root' | 'cargoHome' | 'medium' | 'lease' | 'share'>, id: string) =>
+  d.medium ? undefined : d.share ? ffuSharedCargoHome(d.root) : d.lease ? slotLeaseCargoHome(d.root, id) : d.cargoHome;
+
+/** w8814: where a released slot's target waits to be deleted: beside it, so the move is one rename on the same disk. */
+export const GONE_TARGET_PREFIX = 'target.gone-';
+
+/**
+ * w8814: moves slot `id`'s target aside (`<slot>/target.gone-<ms>`), so the next holder builds in an empty one at once, from
+ * the shared cache. One rename, cheap enough for the slots lock. False when there is none or it will not move (on Windows a
+ * program still running from it holds it): the target then stays, as before w8814.
+ */
+export function setTargetAside(root: string, id: string, now: number, rename: (a: string, b: string) => void = fs.renameSync): boolean {
+  try {
+    rename(slotTarget(root, id), path.join(slotDir(root, id), `${GONE_TARGET_PREFIX}${now}`));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** w8814: the folders setTargetAside left in these slots' folders (an earlier release's too, when its delete was cut short). */
+export function goneTargets(root: string, ids: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const id of ids) {
+    try {
+      out.push(...fs.readdirSync(slotDir(root, id)).filter((n) => n.startsWith(GONE_TARGET_PREFIX)).map((n) => path.join(slotDir(root, id), n)));
+    } catch {
+      // no such slot folder: nothing to delete
+    }
+  }
+  return out;
+}
+
+/** w8814: dropTargets for a release that runs in the worker's own process (no lease), which has no event loop to leave it to. */
+export function dropTargetsSync(root: string, ids: readonly string[], rm: (p: string) => void = (p) => fs.rmSync(p, { recursive: true, force: true, maxRetries: 2 })): string[] {
+  return goneTargets(root, ids).filter((p) => {
+    try {
+      rm(p);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+}
+
+/** w8814: deletes what setTargetAside left in these slots' folders (an earlier release's too, when its delete was cut short). Never throws; the folders it could not delete. */
+export async function dropTargets(root: string, ids: readonly string[], rm: (p: string) => Promise<void> = (p) => fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 })): Promise<string[]> {
+  const left: string[] = [];
+  for (const p of goneTargets(root, ids)) {
+    try {
+      await rm(p);
+    } catch {
+      left.push(p);
+    }
+  }
+  return left;
+}
 /** What a slot's `cargoHome` records for a taker whose CARGO_HOME is not known (a Medium agent with no `keptCargoHome`). */
 export const INHERITED_CARGO_HOME = '(inherited)';
 /**
@@ -2243,7 +2321,10 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       stopCacheServers(d, ids);
       // w6977: a plain release gives back every slot you hold; it says so when that was more than one.
       const all = !which.branch && !which.slot && ids.length > 1 ? ' (every slot you held; --slot <id> gives back one)' : '';
-      d.say(ids.length ? `ffu-slot: released ${ids.join(', ')}${all}; ${ids.length > 1 ? 'their targets stay' : 'its target stays'} warm for the next worker\n` : 'ffu-slot: you hold no slot\n');
+      const targets = d.share ? `${ids.length > 1 ? 'their targets are' : 'its target is'} deleted: the next build is made from the shared compile cache (w8814)` : `${ids.length > 1 ? 'their targets stay' : 'its target stays'} warm for the next worker`;
+      d.say(ids.length ? `ffu-slot: released ${ids.join(', ')}${all}; ${targets}\n` : 'ffu-slot: you hold no slot\n');
+      // w8814: the daemon's own run leaves the delete to the daemon (ffuSlotRpcHandler), which outlives this run's time limit
+      if (d.share && ids.length && process.env[FFU_SLOT_LEASE_VAR] !== 'run') dropTargetsSync(d.root, ids);
       return 0;
     }
     if (cmd === 'list' && opts.has('--json')) {
@@ -2395,11 +2476,12 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     facts,
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
     ...(env[FFU_SLOT_LEASE_VAR] === 'on' || env[FFU_SLOT_LEASE_VAR] === 'run' ? { lease: true } : {}),
+    ...(env[FFU_CACHE_SHARE_VAR] === 'on' ? { share: true } : {}),
     keptCargoHome: env.CARGO_HOME?.trim() ? path.resolve(env.CARGO_HOME.trim()) : path.join(os.homedir(), '.cargo'),
     pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     readPinMode: () => liveCheckoutPinMode(root, env),
     rust: { bin: env.FF_PINNED_RUST_BIN || undefined, why: env.FF_PINNED_RUST_WHY || undefined, home: env.RUSTUP_HOME || undefined, before: env.FF_RUSTUP_HOME_BEFORE || undefined },
-    cache: { env: slotCacheEnv(env) },
+    cache: { env: sharedCacheEnv(root, slotCacheEnv(env)) },
     identity: rescueIdentity(env),
     readFacts,
     // w8544: only where FF Factory set the mode (the daemon sets it for its agents and brokered takes): a hand-run take and the tests sweep nothing.
@@ -2619,7 +2701,7 @@ export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.
  * too), so no orphan writes the shared clone after the lock's dead-pid rule passes the lock on. A caller that hangs up does
  * not kill it (brokeredTake stops asking and gives back what it took).
  */
-export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
+export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; share?: boolean; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
   const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
   // Review w7796 2: the run's own limit (armRunWatchdog), a minute past the daemon's, for when the daemon is gone.
   delete env[FFU_RUN_LIMIT_VAR];
@@ -2629,6 +2711,9 @@ export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: nu
   // w7864: and none of the compile cache's (FF_SCCACHE, FF_SCCACHE_PORT, FF_SCCACHE_SLOT_PORTS, FF_COMPILE_CACHE_*, whatever daemon.json's
   // env set): `take` would start an sccache server from them, and the daemon's own are not for a take it runs for an agent.
   for (const k of Object.keys(env)) if (/^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)) delete env[k];
+  // w8814: the mode itself the run does need: it records the slot's cargo home and sets a released slot's target aside
+  delete env[FFU_CACHE_SHARE_VAR];
+  if (o.share) env[FFU_CACHE_SHARE_VAR] = 'on';
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, ...o.argv];
   return new Promise((resolve) => {
     let pid = 0;
@@ -2822,6 +2907,10 @@ export interface FfuSlotRpcDeps {
   root: string;
   /** daemon.json ffuSlotLease is "on" now (read per call, so a flip needs no restart). */
   leaseOn: () => boolean;
+  /** w8814: daemon.json ffuCacheShare is "on" now (read per call): the run records the shared cargo home, and a released slot's target is deleted. */
+  shareOn?: () => boolean;
+  /** Tests: the delete of the targets a release set aside (default: dropTargets). */
+  dropTargets?: typeof dropTargets;
   factsFile: () => string;
   /** The checkout pin mode for the run (the daemon keeps its pin first). */
   checkoutPin: () => CheckoutPinMode;
@@ -2864,7 +2953,21 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
     const owned = FFU_SLOT_RPC_OWNED.map((n) => path.join(slotsBase(o.root), n));
     const run = o.run ?? runFfuSlotBrokered;
     // Review w7766 2: each run is marked as the daemon's while it runs, not the whole wait between runs.
-    const once = (args: string[]) => o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS }), owned);
+    const share = o.shareOn?.() === true;
+    const once = async (args: string[]) => {
+      const r = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS, ...(share ? { share } : {}) }), owned);
+      // w8814: a released slot's target, set aside by the run, is deleted here, after the answer: the delete of some 15 GB
+      // would outlast the run's time limit, and the daemon lives on. Not awaited.
+      if (share && args[0] === 'release' && r.code === 0) {
+        const ids = [...new Set([...r.say.matchAll(/\bslot\d+\b/g)].map((m) => m[0]))];
+        if (ids.length)
+          void o
+            .sharedWrite(() => (o.dropTargets ?? dropTargets)(o.root, ids), owned)
+            .then((left) => o.log(`ffu slots: ${ids.join(', ')} released: ${left.length ? `could not delete ${left.join(', ')}: the next release tries again` : 'the old target is deleted (w8814)'}`))
+            .catch((e: unknown) => o.log(`ffu slots: ${ids.join(', ')} released: deleting the old target failed: ${(e as Error).message}`));
+      }
+      return r;
+    };
     // w8726: a look the disk refused asks the first clean-up step (outside the slots' lock: the look has ended), waits at
     // most ADMISSION_ASK_WAIT_MS for it, and looks once more; its notices are kept, its refusal is the second look's.
     const look = async (args: string[]): Promise<BrokeredAnswer> => {

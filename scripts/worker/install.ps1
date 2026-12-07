@@ -122,6 +122,12 @@
   release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each
   slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
   the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER FfuCacheShare
+  With -Update (w8814, a prototype on LothDesktop only): set daemon.json's ffuCacheShare, as ops_worker machine_update
+  ffu_cache_share does, every OS. on: ffu slots on this machine share one cargo home (<root>/cache/ffu-shared/cargo) and one
+  sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is
+  deleted; off or unset: each slot keeps its own, as before. Takes effect at the daemon's next start. Left out: the install
+  keeps what it has.
 .PARAMETER FfuTakeSweep
   With -Update (w8623): set daemon.json's ffuTakeSweepMode (w8544, ffu-slot take's stale-unit sweep), as ops_worker machine_update ffu_take_sweep does, every OS. warn (the
   daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
@@ -278,6 +284,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on')][string]$FfuSlotLease,
+    [ValidateSet('off', 'on')][string]$FfuCacheShare,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
     [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
@@ -582,6 +589,7 @@ if ($Update) {
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
+    if ($FfuCacheShare) { $argv += @('--ffu-cache-share', $FfuCacheShare) }
     if ($FfuTakeSweep) { $argv += @('--ffu-take-sweep', $FfuTakeSweep) }
     if ($FfuFirstSweep) { $argv += @('--ffu-first-sweep', $FfuFirstSweep) }
     if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }

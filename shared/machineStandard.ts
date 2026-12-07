@@ -7,7 +7,8 @@
 // - Sizing (agents, editors, sandboxes, disk thresholds, a cache trim's kept builds): never compared (w6603).
 // - OS capability: a switch that acts on one OS only (OS_KEYS) is compared only on that OS.
 // - A machine's role (ROLE_KEYS): winCiFirst acts on LothDesktop only (WIN_CI_FIRST) and runnerPriority never enforces on
-//   BEAST (runnerPriority.ts), so the value is left to the machine.
+//   BEAST (runnerPriority.ts), so the value is left to the machine. ffuCacheShare is a prototype on LothDesktop alone
+//   (w8814) until lothsahn decides its rollout.
 // Everything else is drift: two machines of one OS on different values, or one machine off the standard.
 //
 // The standard value is the furthest stage that already runs on some machine of that OS, plus the end state the w7745
@@ -73,6 +74,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   unityMcpScopedHome: 'true',
   pinnedClaude: '"on"',
   ffuSlotLease: '"off"',
+  // w8814: off everywhere; a prototype on LothDesktop only, set by hand (--ffu-cache-share on). No STANDARD or HEAL entry: nothing raises it.
+  ffuCacheShare: '"off"',
   ffuTakeSweepMode: '"warn"',
   ffuFirstSweepMode: '"warn"',
   deadSlotCacheMode: '"warn"',
@@ -108,7 +111,7 @@ export const OS_KEYS: Record<string, readonly Os[]> = {
 };
 
 /** Switches whose value follows the machine's role, not its OS: never compared (see the header). */
-export const ROLE_KEYS: ReadonlySet<string> = new Set(['winCiFirst', 'runnerPriority']);
+export const ROLE_KEYS: ReadonlySet<string> = new Set(['winCiFirst', 'runnerPriority', 'ffuCacheShare']);
 
 /** A probe's answer, not a setting: a helper the daemon has not read yet is never drift. */
 const UNREAD = new Set(['unread', 'pending']);

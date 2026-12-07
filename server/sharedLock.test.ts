@@ -40,6 +40,8 @@ test('one list: the seeds are the slot caches\' folders and the tools are the on
   // w8290 (lothsahn, 2026-12-05: "Fix the caches and just make them work"): the compile cache's folder is a worker child of
   // `cache` under "on" too, so every slot's sccache writes it; its port registry and its program stay the daemon's alone
   assert.ok((WORKER_CACHE_CHILDREN as readonly string[]).includes('sccache'));
+  // w8814 (daemon.json ffuCacheShare): the slots' one cargo home and sccache store are a worker child too, never locked
+  assert.ok((WORKER_CACHE_CHILDREN as readonly string[]).includes('ffu-shared') && !parents.get('cache')!.has('ffu-shared') && !sharedLockRel(false).includes('cache/ffu-shared'));
   assert.ok(!parents.get('cache')!.has('sccache') && !sharedLockRel(false).includes('cache/sccache'));
   assert.ok(parents.get('cache')!.has('sccache-ports') && sharedLockRel(false).includes('cache/sccache-ports'));
   assert.ok(!(SHARED_SEED_DIRS as readonly string[]).includes('sccache'), 'no seed: nothing is cloned from it');

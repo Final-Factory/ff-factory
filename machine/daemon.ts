@@ -158,7 +158,7 @@ import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResum
 import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
-import { COMPILE_CACHE_CARGO_ENV_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
+import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, ffuSharedCargoHome, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
@@ -561,6 +561,12 @@ export interface DaemonConfig {
    * worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start.
    */
   ffuSlotLease?: 'off' | 'on';
+  /**
+   * w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`)
+   * and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is
+   * deleted. Off or unset: as before. A prototype on LothDesktop only. Takes effect at the daemon's next start.
+   */
+  ffuCacheShare?: 'off' | 'on';
   /**
    * w8544: daemon.json `ffuTakeSweepMode`, every OS: what `ffu-slot take` does with the last holder's stale cargo units when
    * a slot changes hands (machine/ffuSlotTakeSweep.ts). warn (the default): log what it would take; on: take them; off: nothing.
@@ -1024,6 +1030,8 @@ export class Daemon {
   readonly benchQuiet: BenchQuiet;
   /** w8095: resolves once shutdown() resumed what benchQuiet paused. */
   private quietReleased: Promise<void> = Promise.resolve();
+  /** w8814: the seeding of the one shared cargo home (ffuCacheShare), a take at a time. */
+  private sharedCargoSeed: Promise<string> = Promise.resolve('');
   readonly loadGate: LoadGate;
   readonly runnerUnits: RunnerUnits;
   /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
@@ -5509,7 +5517,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && this.cfg.ffuCacheShare === 'on' ? { [FFU_CACHE_SHARE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**
@@ -5525,6 +5533,7 @@ export class Daemon {
       'ffu/slot': ffuSlotRpcHandler({
         root,
         leaseOn: () => this.cfg.ffuSlotLease === 'on',
+        shareOn: () => this.cfg.ffuCacheShare === 'on',
         factsFile: () => cleanupFactsFile(appDirOfConfig(this.cfg)),
         checkoutPin: () => {
           this.keepCheckoutPin();
@@ -5532,7 +5541,15 @@ export class Daemon {
         },
         sharedWrite: (f, folders) => this.sharedWrite(f, folders),
         // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
-        seed: (id) => seedCargoHome(process.env.CARGO_HOME || workerCargoHomeDir(root), slotLeaseCargoHome(root, id)),
+        // w8814: under ffuCacheShare every slot builds with the one shared home, so that is what gets seeded (seedCargoHome skips pieces already there).
+        seed: (id) => {
+          const from = process.env.CARGO_HOME || workerCargoHomeDir(root);
+          if (this.cfg.ffuCacheShare !== 'on') return seedCargoHome(from, slotLeaseCargoHome(root, id));
+          // one at a time: two takes at once would both stage their copies in the one home's .seed folder
+          const next = this.sharedCargoSeed.then(() => seedCargoHome(from, ffuSharedCargoHome(root)));
+          this.sharedCargoSeed = next.catch(() => '');
+          return next;
+        },
         log,
         firstCleanup: (session) => this.takeFirstCleanup(session),
       }),

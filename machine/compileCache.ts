@@ -266,7 +266,34 @@ export interface SlotCacheEnv {
   ports?: Record<string, number>;
   /** The CARGO_* the slots export for CI's keys (FF_COMPILE_CACHE_CARGO_ENV, JSON; compileCacheCargoEnv); absent: ciCargoEnv. */
   cargoEnv?: Record<string, string>;
+  /**
+   * w8814: the machine shares its slots' compile caches (FFU_CACHE_SHARE_VAR "on", daemon.json `ffuCacheShare` "on"): `dir` is the
+   * machine's one store for slots, every slot builds with one cargo home, and compileCacheLines exports no SCCACHE_BASEDIRS, no
+   * cargo home remap and no remote level.
+   */
+  share?: boolean;
 }
+
+/**
+ * w8814: what the daemon sets to "on" in its agents' environment and in its own runs of ffu-slot under daemon.json
+ * `ffuCacheShare` "on". Not an FF_COMPILE_CACHE_* name: the daemon's run of a take drops those (runFfuSlotBrokered), and it must
+ * know the mode to record the slot's cargo home.
+ */
+export const FFU_CACHE_SHARE_VAR = 'FF_FFU_CACHE_SHARE';
+/**
+ * w8814: the shared mode's folders under `<root>/cache` (a worker child, sharedLockPaths.ts WORKER_CACHE_CHILDREN): the one cargo
+ * home every slot builds with, and the slots' one sccache store. Not `cache/sccache`: the CI runners' servers write that one with
+ * base dirs, and each sccache server evicts what it finds in its folder to its own cap.
+ */
+export const FFU_SHARED_DIR = 'ffu-shared';
+export const ffuSharedCargoHome = (root: string) => path.join(root, 'cache', FFU_SHARED_DIR, 'cargo');
+export const ffuSharedSccacheDir = (root: string) => path.join(root, 'cache', FFU_SHARED_DIR, 'sccache');
+/**
+ * w8814: the shared store's cap in GiB when daemon.json's `compileCache.gb` is smaller. Measured on LothDesktop: the 10 GiB
+ * store was full with four slots at 54 to 58 % hits; the shared store holds the dependencies once and each slot path's own
+ * workspace crates.
+ */
+export const FFU_SHARED_MIN_GB = 40;
 
 /** The name the daemon gives its agents the setting `cargoEnv` in (a JSON object): not a runner's, which the rust-cache action reads no such thing from. */
 export const COMPILE_CACHE_CARGO_ENV_VAR = 'FF_COMPILE_CACHE_CARGO_ENV';
@@ -293,6 +320,7 @@ export function slotCacheEnv(env: NodeJS.ProcessEnv): SlotCacheEnv {
     ...(env.FF_COMPILE_CACHE_URL ? { url: env.FF_COMPILE_CACHE_URL } : {}),
     ...(Object.keys(slotPorts).length ? { ports: slotPorts } : {}),
     ...(cargoEnv ? { cargoEnv } : {}),
+    ...(env[FFU_CACHE_SHARE_VAR] === 'on' ? { share: true } : {}),
   };
 }
 
@@ -474,7 +502,9 @@ const sameDir = (a: string, b: string, platform: NodeJS.Platform) => spell(a, pl
 
 /** Whether the server's `basedirs` are the slot's SCCACHE_BASEDIRS (its checkout, CARGO_HOME and target's folder, so one slot's and no other's). */
 function sameBasedirs(got: unknown, want: string | undefined, platform: NodeJS.Platform): boolean {
-  if (!want || !Array.isArray(got) || !got.every((x) => typeof x === 'string')) return false;
+  // w8814: a shared-mode server has no base dirs, and one that has any is another mode's
+  if (!want) return (got === undefined || got === null || (Array.isArray(got) && got.length === 0));
+  if (!Array.isArray(got) || !got.every((x) => typeof x === 'string')) return false;
   const w = want.split(platform === 'win32' ? ';' : ':').filter(Boolean).map((x) => spell(x, platform)).sort();
   const g = (got as string[]).map((x) => spell(x, platform)).sort();
   return w.length > 0 && w.length === g.length && w.every((x, k) => x === g[k]);
@@ -557,7 +587,8 @@ export function slotLocalPairs(dir: string, basedirs: string, at: SlotServerAddr
     ['SCCACHE_DIR', fwd(dir)],
     ['SCCACHE_CACHE_SIZE', writable ? slotCacheSize(gb) : SLOT_READ_ONLY_CACHE_SIZE],
     ['SCCACHE_LOCAL_RW_MODE', writable ? 'READ_WRITE' : 'READ_ONLY'],
-    ['SCCACHE_BASEDIRS', basedirs],
+    // w8814: none in the shared mode, so every key holds the build's own absolute paths
+    ...(basedirs ? [['SCCACHE_BASEDIRS', basedirs] as [string, string]] : []),
     ...addrPairs(at),
     ['SCCACHE_IDLE_TIMEOUT', '600'],
     ['SCCACHE_ALLOW_INCREMENTAL', '1'],
@@ -651,13 +682,19 @@ export function writeConfFile(file: string, text: string): void {
  * on: sccache hashes them, so a slot that does not have CI's never hits CI's entries.
  */
 export function compileCacheLines(i: CompileCacheLinesInput): string[] {
-  const { sccache, dir, url } = i.env;
+  const { sccache, dir } = i.env;
+  // w8814: the shared mode has no remote level (the cross-machine server's entries are keyed with base dirs) and no base dirs:
+  // a key then holds the checkout's, the cargo home's and the target's absolute paths, so a build is served only what was
+  // compiled from the same paths. The dependencies' paths are the same in every slot (one cargo home), so those are shared;
+  // a workspace crate's and a build script's output are served only to the slot path that made them.
+  const share = i.env.share === true;
+  const url = share ? undefined : i.env.url;
   const cargo: Record<string, string> = { ...(i.env.cargoEnv ?? ciCargoEnv()) };
   // cargo splits the variable on whitespace, so a cargo home with a space would break every rustc call: not remapped (CI's step
   // skips it the same way)
   // w8433: every OS, after whatever the variable already has (CI's linker flag on Linux)
   const remapVar = cargoHomeRemapVar(i.platform, i.arch);
-  if (remapVar && i.cargoHome && !/\s/.test(i.cargoHome)) cargo[remapVar] = [cargo[remapVar], cargoHomeRemap(i.cargoHome)].filter(Boolean).join(' ');
+  if (!share && remapVar && i.cargoHome && !/\s/.test(i.cargoHome)) cargo[remapVar] = [cargo[remapVar], cargoHomeRemap(i.cargoHome)].filter(Boolean).join(' ');
   // A machine with no compile cache set (no program, folder or server in the environment: nothing was ever configured here) gets no
   // line at all, as before w7864; one that has it set and could not use it clears what an earlier take left in the shell.
   const configured = Boolean(sccache || dir || url);
@@ -685,7 +722,7 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
   const sep = i.platform === 'win32' ? ';' : ':';
   const writable = (i.dirWritable ?? writableDir)(dir);
   if (!writable) i.say(`ffu-slot: the compile cache folder ${fwd(dir)} is not writable from this slot: this build reads it and writes nothing there\n`);
-  const local = slotLocalPairs(dir, slotBasedirs(i).join(sep), at, i.env.gb, writable);
+  const local = slotLocalPairs(dir, share ? '' : slotBasedirs(i).join(sep), at, share ? Math.max(i.env.gb ?? 0, FFU_SHARED_MIN_GB) : i.env.gb, writable);
   // The remote level lives in the slot's conf file (SLOT_CONF_FILE: remoteConf, the endpoint and the level order). What a conf file
   // cannot hold goes in the environment, with the remote level only: sccache's check of the level, a GET of <prefix>/.sccache_check
   // with no timeout, runs again after every miss, READ_ONLY too: a stalled server would hang the build, so it is off (the probe
@@ -780,7 +817,10 @@ export function compileCacheLines(i: CompileCacheLinesInput): string[] {
     i.say(`ffu-slot: WARNING: no sccache server could be had on ${addrText(at)} within ${COMPILE_CACHE_START_MS / 1000} s: this build runs without the compile cache\n`);
     return none();
   }
-  return [`export RUSTC_WRAPPER=${shq(fwd(sccache))}`, ...[...pairs, ...Object.entries(cargo)].map(([k, v]) => `export ${k}=${/^[\w.,=-]+$/.test(v) ? v : shq(v)}`)];
+  // w8814: what the other mode exports and this one does not, cleared from a shell that took a slot before the mode changed
+  const exported = new Set([...pairs.map(([k]) => k), ...Object.keys(cargo)]);
+  const gone = ['SCCACHE_BASEDIRS', ...(remapVar ? [remapVar] : [])].filter((k) => share && !exported.has(k));
+  return [...(gone.length ? [`unset ${gone.join(' ')}`] : []), `export RUSTC_WRAPPER=${shq(fwd(sccache))}`, ...[...pairs, ...Object.entries(cargo)].map(([k, v]) => `export ${k}=${/^[\w.,=-]+$/.test(v) ? v : shq(v)}`)];
 }
 
 function readText(file: string): string | undefined {
