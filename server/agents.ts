@@ -8,7 +8,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { autoWorkerModel, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
+import { autoWorkerModel, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -9191,7 +9191,8 @@ A report is for a person who asked for one, and people want very few. File one w
             // person's own default model, as their own requests do.
             const modelPerson = this.modelPersonFor(a.work_id, modelBy);
             const forcedModel = this.claudeModelFor(modelPerson);
-            const picked = workerModelChoice(this.cfg, a, from, forcedModel, modelPerson && this.identity.get(modelPerson)?.displayName || modelPerson);
+            const modelWho = modelPerson && this.identity.get(modelPerson)?.displayName || modelPerson;
+            const picked = workerModelChoice(this.cfg, a, from, forcedModel, modelWho);
             // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
             if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
             if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
@@ -9322,7 +9323,11 @@ ${w.repo ?? ''}
               // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
               // The request as filed goes with every brief (w496), then the intake rules and the PR line.
               const prompt = `${a.prompt}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}`;
-              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? forcedModel ?? autoWorkerModel(this.cfg), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+              // w8888: a model that only follows the person's default is left to startWorker, which reads it live: the default
+              // read above can be a minute old by now (w8872 started on fable at 09:04:31Z on 2026-12-07, 23 s after lothsahn
+              // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
+              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? (picked.asked ? forcedModel : undefined), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+              const modelNote = picked.model || picked.asked ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.claudeModelFor(modelPerson), modelWho);
               const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
               if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
               if (newOn) this.lastPlaced = newOn;
@@ -9330,14 +9335,14 @@ ${w.repo ?? ''}
               let item = '';
               if (w) {
                 const why = override ? ` (not a repeat: ${override})` : '';
-                this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${picked.note}${why}`, { overrideGate: a.override_gate });
+                this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate });
                 this.failedStarts.delete(w.id); // w6432: started now, it holds no sandbox as a failed start any more
                 item = ` for ${w.id}; ${names(w.requesters)}'s orchestrator is told`;
                 if (ffuShared.length) this.tellFfuShared(w, ffuShared);
               } else {
                 const id =
                   ctx.role === 'dispatcher'
-                    ? this.orchestrators.recordDirectStart(s.info, a.prompt, requestedBy, `${where}${picked.note}`)
+                    ? this.orchestrators.recordDirectStart(s.info, a.prompt, requestedBy, `${where}${modelNote}`)
                     : this.orchestrators.recordStart(s.info, a.prompt, requestedBy, `started over /mcp for ${requestedBy.displayName}: worker ${s.info.id} ${where}`, from === 'human');
                 this.sessions.setTitle(s.info.id, jobTitle(id, a.title ?? s.info.title, { clip: true }));
                 item = `; recorded in the ledger as ${id}`;
@@ -9345,7 +9350,7 @@ ${w.repo ?? ''}
               const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
               const shared = ffuShared.length ? ` It may edit files other ffu work in flight edits (w5197): ${ffuShared.map(clashLine).join('; ')}; it was told, and so was each of those requests' worker: the later pull request merges origin/main in and resolves the conflicts (only on a conflict).` : '';
               const lightNote = movedFrom ? ` It is in a new light agent folder, not in ${movedFrom} (not free): ${w ? `${w.id} needs` : 'work without a request needs'} an agent slot only${w ? ` (${needsHow(w)})` : ''}, so it has no editor, no slot player and no game tree there (w5924, w6931). If it needs them, stop_agent it, mark it needs game (decide_work seat "game") and start it in a FREE game sandbox.` : '';
-              return `Started agent ${s.info.id} "${s.info.title}" ${where}${picked.note || ` on ${s.info.model ?? autoWorkerModel(this.cfg)}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
+              return `Started agent ${s.info.id} "${s.info.title}" ${where}${modelNote || ` on ${s.info.model ?? autoWorkerModel(this.cfg)}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
             };
             if (!plan.pending) {
               // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
