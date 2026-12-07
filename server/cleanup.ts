@@ -1251,17 +1251,28 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun): Promise<boole
 }
 
 /**
- * w8623: the write times of the folders between `member` and `root` (both ends' folders included), read before a member is
- * deleted, so removeMembers can put them back. Deleting an entry moves its folder's write time, and the slot rules read
- * those times as the last build (newestTopWrite): a sweep that removed a few MB each low pass kept a released 23 GB target
- * "written within the settle time" for good (measured, m3 slot2, 2026-12-07 03:54Z to 04:17Z).
+ * w8623: a member's folder's write time, read before the member is deleted, so removeMembers can put it back. Deleting an
+ * entry moves its folder's write time, and the slot rules read those times as the last build (newestTopWrite): a sweep that
+ * removed a few MB each low pass kept a released 23 GB target "written within the settle time" for good (measured, m3 slot2,
+ * 2026-12-07 03:54Z to 04:17Z). `ours` is the time our own last delete left there: a folder that moved past it was written
+ * by someone else (a build), and keeps that time.
  */
-export async function rememberFolderTimes(member: string, root: string, times: Map<string, { atime: Date; mtime: Date }>): Promise<void> {
-  for (let dir = path.dirname(member); within(dir, root); dir = path.dirname(dir)) {
-    if (times.has(dir)) break;
-    const st = await fs.promises.lstat(dir).catch(() => undefined);
-    if (st?.isDirectory()) times.set(dir, { atime: st.atime, mtime: st.mtime });
-    if (norm(dir) === norm(root)) break;
+type FolderTimes = Map<string, { atime: Date; mtime: Date; ours?: number }>;
+async function rememberFolderTime(member: string, times: FolderTimes): Promise<void> {
+  const dir = path.dirname(member);
+  if (times.has(dir)) return;
+  const st = await fs.promises.lstat(dir).catch(() => undefined);
+  if (st?.isDirectory()) times.set(dir, { atime: st.atime, mtime: st.mtime });
+}
+async function noteOurDelete(member: string, times: FolderTimes): Promise<void> {
+  const t = times.get(path.dirname(member));
+  if (t) t.ours = (await fs.promises.lstat(path.dirname(member)).catch(() => undefined))?.mtimeMs;
+}
+async function restoreFolderTimes(times: FolderTimes): Promise<void> {
+  for (const [dir, t] of times) {
+    if (t.ours === undefined) continue;
+    const now = (await fs.promises.lstat(dir).catch(() => undefined))?.mtimeMs;
+    if (now === t.ours) await fs.promises.utimes(dir, t.atime, t.mtime).catch(() => {});
   }
 }
 
@@ -1270,12 +1281,12 @@ async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean>
   let bytes = 0;
   let skipped = 0;
   let first = '';
-  const times = new Map<string, { atime: Date; mtime: Date }>();
+  const times: FolderTimes = new Map();
   for (const m of it.members ?? []) {
     if (!within(m, it.path) || norm(m) === norm(it.path)) continue;
     const st = await fs.promises.lstat(m).catch(() => undefined);
     if (!st) continue;
-    await rememberFolderTimes(m, it.path, times);
+    await rememberFolderTime(m, times);
     const size = st.isDirectory() ? await sizeOf(m) : st.size;
     try {
       if (st.isDirectory()) {
@@ -1285,13 +1296,14 @@ async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean>
         await fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 });
       } else await fs.promises.unlink(m);
       bytes += size;
+      await noteOurDelete(m, times);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; // gone meanwhile (w5284)
       skipped++;
       first ||= `${m}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`;
     }
   }
-  for (const [dir, t] of times) await fs.promises.utimes(dir, t.atime, t.mtime).catch(() => {});
+  await restoreFolderTimes(times);
   if (bytes) {
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
     out.bytes += bytes;
