@@ -176,7 +176,7 @@ test("w8703: a stopped worker's next start is on its person's default model (an 
   assert.doesNotMatch(store.readTranscript(a).filter((e) => e.kind === 'system').map((e) => e.text).join('\n'), /stops and starts again/, 'no restart of its own: the start it had anyway');
 });
 
-test('w8703: a model a person asked for, and the dispatcher\'s start for nobody, keep theirs; a worker from before the pin was recorded is read from its start line', async (t) => {
+test('w8703: a model a person asked for, and the dispatcher\'s start for nobody under someone else\'s change, keep theirs; a worker from before the pin was recorded is read from its start line', async (t) => {
   const { store, agents, call, sessions, dispatcher } = await setup(t);
   store.putWork(item('w1'));
   store.putWork(item('w2'));
@@ -187,12 +187,15 @@ test('w8703: a model a person asked for, and the dispatcher\'s start for nobody,
   const all = [asked, nobody, old].map((id) => sessions.get(id));
   await until('first turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 1));
   assert.equal(all[0].info.modelPinned, 'asked');
-  assert.equal(all[1].info.modelPinned, 'auto');
+  // w8744: the system payer's start for nobody is no longer pinned to Auto (it took Ben's setting at the start); with no
+  // request in hand it follows nobody's change.
+  assert.equal(all[1].info.modelPinned, undefined);
   // As a worker from before w8703: no pin on its record, its start line on the request says "asked:".
   delete all[2].info.modelPinned;
   assert.ok(store.work.get('w2')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes('(asked:')), store.work.get('w2')!.log.join('\n'));
   agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
-  agents.setModelPref('ben', 'claude', 'fable', 'Ben');
+  // w8744: Ben's own change would move the start for nobody too (its request bills to Ben, the system payer), so only
+  // lothsahn's changes here.
   assert.deepEqual(agents.modelMovesDue(), [], 'none of the three moves');
   for (const s of all) sessions.send(s.info.id, 'Carry on.', 'orchestrator');
   await until('second turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 2));
@@ -266,4 +269,34 @@ test('w8703 review: a start in flight is not renamed, a closed request moves nob
   (agents as unknown as { dueMemo: unknown }).dueMemo = undefined;
   assert.deepEqual(agents.modelMovesDue(), [], 'a closed request moves nobody');
   assert.equal(inner.modelMove(sa), undefined);
+});
+
+test("w8742: back on Auto, a worker whose model came from a default follows it (one from before modelAuto was kept, one a dispatcher named on a stale default); an asked-for one keeps its model", async (t) => {
+  const { store, agents, call, sessions, dispatcher } = await setup(t);
+  for (const w of ['w1', 'w2', 'w3']) store.putWork(item(w));
+  store.workSeq = Math.max(store.workSeq, 3);
+  agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
+  const old = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Look at it.', title: 'A look', work_id: 'w1' })).text);
+  const asked = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look at it.', title: 'Another look', work_id: 'w2', model: 'fable', model_reason: 'asked: "Fable for this one"' })).text);
+  const all = [old, asked].map((id) => sessions.get(id));
+  await until('first turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 1));
+  assert.deepEqual(all.map((s) => s.info.model), ['fable', 'fable']);
+  // As a worker started before w8703 kept the model Auto gives: no modelAuto, its start line says the default put it there.
+  delete all[0].info.modelAuto;
+  assert.ok(store.work.get('w1')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes("on fable (Lothsahn's default model)")), store.work.get('w1')!.log.join('\n'));
+
+  agents.setModelPref('lothsahn', 'claude', 'auto', 'Lothsahn');
+  // The dispatcher names fable from a stale copy of the default: the start reads the default now, and it is Auto.
+  const stale = await call(dispatcher(), 'start_agent', { sandbox: 'pc/gamma', prompt: 'Look at it.', title: 'A third look', work_id: 'w3', model: 'fable', model_reason: "lothsahn's default model" });
+  assert.equal(stale.isError, false, stale.text);
+  assert.match(stale.text, /on opus \(not fable: the person's default is Auto now\)/);
+  const fresh = sessions.get(idOf(stale.text));
+  assert.equal(fresh.info.model, 'opus');
+  assert.equal(fresh.info.modelPinned, undefined);
+
+  assert.deepEqual(agents.modelMovesDue().map((d) => [d.sessionId, d.from, d.to]), [[old, 'fable', 'opus']], 'the asked-for worker stays');
+  for (const s of all) sessions.send(s.info.id, 'Carry on.', 'orchestrator');
+  await until('second turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 2));
+  assert.deepEqual(all.map((s) => s.info.model), ['opus', 'fable']);
+  assert.deepEqual(agents.modelMovesDue(), [], 'moved once; the start line does not move it again');
 });

@@ -140,6 +140,10 @@
   machine_update ffu_take_admission does. off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait
   (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 
+.PARAMETER RunnerTargetCap
+  With -Update (w8741): set daemon.json's runnerTargetMode (w6291, an idle FFU CI runner's cargo target: stale units, then
+  the 24 GB cap), as ops_worker machine_update runner_target_cap does, every OS. off (the daemon's default) leaves it, warn
+  only logs what would go, on deletes. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
   With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
   an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
@@ -278,6 +282,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
     [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeAdmission,
+    [ValidateSet('off', 'warn', 'on')][string]$RunnerTargetCap,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
@@ -581,6 +586,7 @@ if ($Update) {
     if ($FfuFirstSweep) { $argv += @('--ffu-first-sweep', $FfuFirstSweep) }
     if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }
     if ($FfuTakeAdmission) { $argv += @('--ffu-take-admission', $FfuTakeAdmission) }
+    if ($RunnerTargetCap) { $argv += @('--runner-target-cap', $RunnerTargetCap) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }

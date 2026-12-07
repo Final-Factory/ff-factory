@@ -492,23 +492,51 @@ export const slotStageDir = (workerDir: string): string => path.join(path.dirnam
  * after everything in it (so no Low process can plant a junction in a folder it has yet to walk) and Medium before it reads
  * a folder's entries. Loaded at the call, on Windows only: transcriptLabels.ts imports this module. Undefined elsewhere,
  * where the fences are by path (Landlock, Seatbelt) and tools-medium is read-only to every worker. Exported for its test.
+ *
+ * w8730: `helperDir` (the worker root's tools-medium, which no worker can write) is where the label helper is built and
+ * run from (transcriptLabels.ts labelHelper, machine/winLabel.cs): a slot's labels then take about 15 processes, not one
+ * icacls per folder, twice (390 a slot; on LothDesktop at 100% CPU each start took 2.5-3 s, a tools publish over 40
+ * minutes for 54 slots). Built at the first walk; without `helperDir`, or when it cannot be built or set a label, icacls
+ * sets them as before. `launches` counts the processes both started, for the seed's log line.
  */
-export function stageLabels(platform: NodeJS.Platform = process.platform): { low: (p: string, fresh?: boolean) => void; medium: (p: string) => { links: string[]; odd: string[] } } | undefined {
+export function stageLabels(
+  platform: NodeJS.Platform = process.platform,
+  helperDir?: string,
+): { low: (p: string, fresh?: boolean) => void; medium: (p: string) => { links: string[]; odd: string[] }; launches: () => number } | undefined {
   if (platform !== 'win32') return undefined;
   const t = createRequire(import.meta.url)('./transcriptLabels.ts') as typeof import('./transcriptLabels.ts');
+  const said = new Set<string>();
+  // Once per process, to stderr: the child's stdout is its one JSON line (slotHomeChild.ts).
+  const log = (line: string) => {
+    if (said.has(line.slice(0, 60))) return;
+    said.add(line.slice(0, 60));
+    console.error(line);
+  };
+  let batch: import('./transcriptLabels.ts').LabelBatch | undefined;
+  let looked = false;
+  const opts = () => {
+    if (!looked && helperDir) {
+      looked = true;
+      const exe = t.labelHelper(helperDir, log);
+      if (exe) batch = t.helperBatch(exe, log);
+    }
+    return batch ? { oneCall: true, batch } : { oneCall: true };
+  };
+  const at = t.labelLaunches.icacls + t.labelLaunches.helper;
   return {
     low: (p, fresh = false) => {
       const found: string[] = [];
       const odd: string[] = [];
-      t.labelTreeSync(p, 'low', undefined, undefined, found, odd, { fresh, oneCall: true });
+      t.labelTreeSync(p, 'low', undefined, undefined, found, odd, { fresh, ...opts() });
       if (found.length || odd.length) throw new Error(`${p} holds a junction or link, or a name ending in a dot or a space (${[...found, ...odd][0]}): not put in`);
     },
     medium: (p) => {
       const links: string[] = [];
       const odd: string[] = [];
-      t.labelTreeSync(p, 'medium', undefined, undefined, links, odd, { oneCall: true });
+      t.labelTreeSync(p, 'medium', undefined, undefined, links, odd, opts());
       return { links, odd };
     },
+    launches: () => t.labelLaunches.icacls + t.labelLaunches.helper - at,
   };
 }
 
@@ -578,7 +606,8 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     const build = path.join(stage, 'plugins');
     const old = path.join(stage, 'old');
     const stateFile = path.join(stage, STAGE_STATE);
-    const labels = stageLabels();
+    // w8730: the label helper is built in and run from tools-medium, checked just above to be the root's own folder.
+    const labels = stageLabels(undefined, path.dirname(parent));
     let state: StageState = { key, copied: false, low: false };
     const save = () => {
       fs.writeFileSync(`${stateFile}.new`, JSON.stringify(state));
@@ -641,7 +670,7 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
       // Seeded now: a backup that cannot be kept is a note, never a "not seeded" (review w7436 P3-1).
       if (had) kept = [kept, safeKeep(old, path.join(parent, `${slot}.replaced`), labels)].filter(Boolean).join('; ');
       finished = true;
-      const notes = [resumed ? 'resumed the stage folder an ended try left' : '', settingsMoved, kept].filter(Boolean);
+      const notes = [resumed ? 'resumed the stage folder an ended try left' : '', settingsMoved, kept, labels ? `${labels.launches()} label processes` : ''].filter(Boolean);
       return `plugins seeded from ${medium}${notes.length ? ` (${notes.join('; ')})` : ''}`;
     } finally {
       // Never throws, so the stage folder is always removed here (review w7436 P3-1): after a seed, and after a step that
@@ -788,11 +817,13 @@ const REPLACED_SUFFIX = '.replaced';
  * one a live seed holds. A listed slot's `<slot>.stage` stays: the next seed resumes it. A listed slot's `<slot>.replaced` (the
  * one backup) stays; a gone slot's goes, under the same rules (5 of 30 on BEAST, 21 MB each, 2026-12-02). Answers what it removed, for the log.
  */
-export function sweepSlotStages(workerDir: string, slots: string[], now = Date.now(), labels = stageLabels()): string[] {
+export function sweepSlotStages(workerDir: string, slots: string[], now = Date.now(), labels?: ReturnType<typeof stageLabels>): string[] {
   const parent = slotStageDir(workerDir);
   if (!fs.existsSync(parent)) return [];
   const root = realOf(path.dirname(workerDir));
   if (!root || isLink(parent) || realOf(parent) !== keyOf(path.join(root, TOOLS_MEDIUM_CHILD, SLOT_STAGE_CHILD))) throw new Error(`${parent} is not a folder of its own (a link?): not swept`);
+  // w8730: after the check, so the label helper is only ever built in the root's own tools-medium.
+  labels ??= stageLabels(undefined, path.dirname(parent));
   const listed = new Set(slots);
   const removed: string[] = [];
   const old = (p: string): boolean => {

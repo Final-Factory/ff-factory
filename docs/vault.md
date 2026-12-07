@@ -253,8 +253,19 @@ should use Neon", and "The model setting should be per user, as it is today for 
   sessions now start on sonnet (was auto), set by …`). These are per-person settings, not config.json keys, so
   `set_app_config` does not take them (as it does not take `pool`); config `defaultModel` and `orchestrator.model` stay the
   values Auto uses.
+- **One setting, read live (w8744).** lothsahn, 2026-12-06: "The portal setting should be per user and apply a per user
+  setting. The global default should always be auto", "It should be honored unless I specifically tell you to dispatch a
+  workitem with a different model". The Settings select (now labelled "My default model (overrides the portal's Auto)") and
+  `set_default_model` write the same per-person setting, and every start reads it then (`Agents.claudeModelFor`). The
+  portal-wide default is config `defaultModel: "auto"` (Opus for a worker, `autoWorkerModel`); a portal that still says
+  `"opus"` has it rewritten to `"auto"` at start (`pruneRetiredConfig`, the old file kept as `config.json.prev`). Under Auto
+  an orchestrator names another model only with `small: …` (Sonnet or Haiku) or `asked: <the person's words>`; anything
+  else is refused with the person's live setting (on 2026-12-06 at 22:24Z the dispatcher started w8736 on Fable with
+  `model_reason: "lothsahn's default model"`, a copy from its context, 7 minutes after lothsahn had set Auto in Settings).
+  Work billed to a person takes that person's setting: intake, FFBox and nightly work the person `vault.unattributed`
+  names, and the dispatcher's start for nobody on the system payer (`Agents.modelPersonFor`).
 - **Auto** is today's per-role choice: the orchestrators on `orchestrator.model` (opus) with their routine turns on
-  `orchestrator.routineModel` (`server/turnModel.ts`), workers on `defaultModel` (opus) or the model the dispatcher names with
+  `orchestrator.routineModel` (`server/turnModel.ts`), workers on Opus (`defaultModel: "auto"`) or the model the dispatcher names with
   `small: …` (Sonnet), the ops worker on Opus, standing agents on the model each was made with.
 - **Fable, Opus or Sonnet forces that model** on the person's own Claude work: their orchestrator on every turn from its next
   one, routine turns included (`TurnModels.pick`, the session's per-turn `setModel`, so no restart); every worker started for
@@ -288,7 +299,12 @@ should use Neon", and "The model setting should be per user, as it is today for 
     unattributed work, which stay on Auto; a worker with no open request in hand; standing agents. A worker moved to another
     sandbox carries its pin.
   - **Back to Auto.** A worker forced onto a default model keeps the model Auto gave it (`SessionInfo.modelAuto`), and moves
-    back to it at its next turn once its person is on Auto again.
+    back to it at its next turn once its person is on Auto again. A worker with no `modelAuto` whose start line on its request
+    says a default put it on its model ("on fable (the person's default model)", from before w8703 kept `modelAuto`, or an
+    orchestrator's "on fable (lothsahn's default model)") moves back to config `defaultModel` the same way (w8742,
+    `startedOnDefault`). Only a model a person asked for ("asked: …") is kept, also when it is the same as their default.
+  - **No stale default at a start.** The default model is read when the worker is placed; on Auto, a model an orchestrator
+    names because it is "the person's default model" is not taken, and the worker starts on `defaultModel` (w8742).
   - **A model its account cannot run.** A worker whose new process still reports another model is not restarted for the same
     model again (`modelTried`), so it never restarts at every turn; its own person's next change of the setting asks it again, another
     person's change does not.
@@ -423,7 +439,9 @@ code and covered by `server/tokenSwitch.test.ts`:
   on any session, the dispatcher's included. It marks the token's refused window (the event's type, else the line's words, else
   the fuller meter) **used up** until that window's reset (the event's `resetsAt`, else the meter's, else an hour):
   `UsageTracker.markOut` in `server/usage.ts`, kept in `usage.json` as `outs` so a restart keeps it, and never lowered by a
-  poll before the reset (a poll at 98% would otherwise put it back in the pool, and its agents back onto it). The journal says
+  poll before the reset (a poll at 98% would otherwise put it back in the pool, and its agents back onto it; the meters also do not show every limit: a model's own weekly limit refuses a token whose weekly meter is low).
+  **Ending a mark early is a person's (w8737).** A plan limit reset on the Claude account makes the token work again while the mark stays (2026-12-06: vault-lothsahn-1 refused at 21:57Z, reset at 22:08Z, polls at weekly 13%, pool still "used up" until 12-13). Two ways, both `UsageTracker.clearOuts` (the mark goes from memory and `usage.json`, one journal line each, `usage: … is no longer out (w8737): ...`, then a poll): the portal's **Refresh usage** button (POST `/api/usage/refresh`) clears **every** mark, and an owner's orchestrator has **`clear_token_mark`** (`account`: a token's label, vault name or last four characters, or `all`; without it, the marks are listed). A token Claude still refuses is marked again at its next refusal.
+  **One re-check at the reset (w8737).** When a mark's reset time has passed, the portal asks that token one real request (`probeToken`, a one-token Haiku request; `UsageTracker.recheckOuts`), once per mark, never before the reset and never on the 15-minute usage poll: served, the mark has ended; refused, the token is marked again until the reset that refusal names (else the next weekly reset) and re-checked once then. A usage reading never clears a mark. The journal says
   `usage: vault-ben-1 …nQAA is out (w1745): ...`.
 - **Every agent on it moves at its next turn** (w1375's path: `Agents.accountMove`, `tokenUnusable`): an idle worker's
   process stops before its next message and the message starts a new one, in the same conversation, sandbox and requests, on

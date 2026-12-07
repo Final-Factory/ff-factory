@@ -52,6 +52,7 @@ export const FEATURE_KEYS = [
   'ffuTakeSweepMode',
   'deadSlotCacheMode',
   'ffuTakeAdmissionMode',
+  'runnerTargetMode',
   'benchQuiet',
   'ciHookRefresh',
   'ciHookInstall',

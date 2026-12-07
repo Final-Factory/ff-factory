@@ -303,6 +303,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.ffuFirstSweep === 'off' || f.ffuFirstSweep === 'warn' || f.ffuFirstSweep === 'on' ? { ffuFirstSweep: f.ffuFirstSweep } : {}),
     ...(f.deadSlotCache === 'off' || f.deadSlotCache === 'warn' || f.deadSlotCache === 'on' ? { deadSlotCache: f.deadSlotCache } : {}),
     ...(f.ffuTakeAdmission === 'off' || f.ffuTakeAdmission === 'warn' || f.ffuTakeAdmission === 'on' ? { ffuTakeAdmission: f.ffuTakeAdmission } : {}),
+    ...(f.runnerTargetCap === 'off' || f.runnerTargetCap === 'warn' || f.runnerTargetCap === 'on' ? { runnerTargetCap: f.runnerTargetCap } : {}),
     ...(f.helperHeal === 'off' || f.helperHeal === 'warn' || f.helperHeal === 'on' ? { helperHeal: f.helperHeal } : {}),
     ...(f.machineConfig === 'warn' || f.machineConfig === 'enforce' ? { machineConfig: f.machineConfig } : {}),
     ...(f.machineConfigWriters === 'warn' || f.machineConfigWriters === 'enforce' ? { machineConfigWriters: f.machineConfigWriters } : {}),

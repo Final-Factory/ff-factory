@@ -83,7 +83,7 @@ import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
-import { agentsOnLine } from './workerModel.ts';
+import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
 import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
 import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
@@ -178,13 +178,16 @@ const webBrand: WebBrand | undefined = productName(cfg) === FINAL_FACTORY_PRODUC
 // config is not its own to change, and one that cannot be written keeps them: named once, here and in system_status.
 // A defaultBase naming the retired develop becomes origin/master in the file the same way, in the same write (w1518,
 // lothsahn: "Yes, set defaultBase to origin/master now"); loadConfig already read it as the trunk (w1517).
-if ((cfg.retiredKeys?.length || cfg.retiredBase) && !dryRun()) {
+if ((cfg.retiredKeys?.length || cfg.retiredBase || cfg.retiredModel) && !dryRun()) {
   try {
-    const { keys: removed, base } = pruneRetiredConfig(configPath());
+    const { keys: removed, base, model } = pruneRetiredConfig(configPath());
     if (removed.length) console.warn(`config: took ${removed.join(', ')} out of config.json, which nothing reads any more (w852; the file as it was is config.json.prev)`);
     if (base) console.warn(`config: changed config.json's "defaultBase" from "${base.from}", a retired branch, to "${base.to}" (w1518; the file as it was is config.json.prev)`);
     cfg.retiredKeys = (cfg.retiredKeys ?? []).filter((k) => !removed.includes(k));
     if (base) cfg.retiredBase = undefined;
+    // w8744: the portal-wide default model is Auto; each person's own default (Settings, "Claude pool") overrides it.
+    if (model) console.warn(`config: changed config.json's "defaultModel" from "${model.from}" to "auto" (w8744: the portal-wide default is Auto, which starts workers on Opus; each person's default model in Settings overrides it; the file as it was is config.json.prev)`);
+    cfg.retiredModel = undefined;
   } catch (e) {
     console.warn(`config: could not take the retired keys or base out of config.json: ${(e as Error).message}`);
   }
@@ -1171,6 +1174,15 @@ agents.blockerWatch = blockerWatch;
 agents.usageRef = (ref) => usageRefOf(ref);
 // w8685: a usage gate naming a pool its person no longer runs on is released or moved when their pool setting changes.
 agents.usagePool = (ref) => poolForRef(ref, gatePools());
+// w8737: an owner's orchestrator lists and clears token-out marks (clear_token_mark); a clear polls at once, as the button does.
+agents.tokenMarks = {
+  list: () => usage.outsList(),
+  clear: (which, by) => {
+    const cleared = usage.clearOuts(which, by);
+    if (cleared.length) usage.refreshNow();
+    return cleared;
+  },
+};
 // A ci: wait is checked against its pull request when set (w907): a conflict or a push that did not land is refused.
 agents.prHealth = (ref) => ghPrHealth(ref, ghRunner(undefined, `the head of ${ref}`));
 // w4498: merge on green runs the merge's Evidence check when it is armed, so a PR that would be refused is refused then.
@@ -1406,7 +1418,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     ...roomExtras,
     intake: intakeSummary,
     ledger,
-    config: { defaultModel: cfg.defaultModel, models: cfg.models, defaultBase: cfg.defaultBase, attachments: attachments.settings, live: { enabled: cfg.live?.enabled === true }, project: projectView(cfg), ...(quietChatOn(cfg.orchestrator?.quietChat, me.userId) ? { quietChat: true } : {}) },
+    config: { defaultModel: autoWorkerModel(cfg), models: cfg.models, defaultBase: cfg.defaultBase, attachments: attachments.settings, live: { enabled: cfg.live?.enabled === true }, project: projectView(cfg), ...(quietChatOn(cfg.orchestrator?.quietChat, me.userId) ? { quietChat: true } : {}) },
     settings: store.settings,
     poolPeople: people,
     live,
@@ -1782,7 +1794,12 @@ route('GET', '/api/spend/report', async (_r, _m, url) => {
   const dir = store.transcriptsDir;
   return { report: buildReport(spend, Date.now(), { days, top }), footprint: footprint(dir, Date.now(), gzipRatioCached(dir)), guard: dataGuardSettings(cfg), backfill: spend.backfill ?? null };
 });
-route('POST', '/api/usage/refresh', async () => ({ started: usage.refreshNow(), machines: machines.requestUsage() }));
+// The Refresh usage button (w8737): it also clears every token-out mark (w1745) first, so the meters and the pools show the
+// readings; a token Claude still refuses is marked again at its next refusal (docs/vault.md "When a token runs out").
+route('POST', '/api/usage/refresh', async () => {
+  const cleared = usage.clearOuts('all', 'Refresh usage').map((x) => x.label);
+  return { started: usage.refreshNow(), machines: machines.requestUsage(), cleared };
+});
 
 route('GET', '/api/sessions/([\\w-]+)/events', async (_r, [id], url) => {
   sessions.get(id);

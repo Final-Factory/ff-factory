@@ -127,8 +127,9 @@ export interface InstallLeftoverSettings {
    * one of the three falls back to the default. Off by default since w6291's decision (lothsahn, 2026-11-28: "Drop FF Factory's
    * sweep; the CI's own cap is enough."): ffu's tools/ci-runners/keep_target.sh trims the runner's target/ at every job's end
    * (units unused 3 days, a 20 GB cap, cargo clean under 30 GB free), and in warn this rule listed nothing on LothDesktop: CI
-   * makes target/ before cargo does, so it has no CACHEDIR.TAG and isCargoTarget skips it. Not wired yet: installLeftoverSettings(raw) parses it, but machine/daemon.ts reads
-   * no daemon.json key into it and passes planInstallLeftovers no `settings`, so today the default is what runs.
+   * makes target/ before cargo does, so it has no CACHEDIR.TAG and isCargoTarget skips it (2026-11-28; w8741 re-measures it).
+   * w8741: daemon.json `runnerTargetMode` sets it (runnerFirstSettings, the daemon's start line says it), switched per machine
+   * by `ops_worker machine_update runner_target_cap off|warn|on`.
    */
   runnerTargetMode: 'off' | 'warn' | 'on';
   /**
@@ -224,11 +225,12 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown }): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown }): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
     ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
+    ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
   });
 }
 
@@ -238,6 +240,14 @@ export function ffuFirstSweepModeLine(cfg: { ffuFirstSweepMode?: unknown }): str
   const mode = runnerFirstSettings(cfg).ffuFirstSweepMode;
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuFirstSweepMode)' : ` (daemon.json ffuFirstSweepMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `ffu slots' stale units and over-cap trims in the first step's second part: ${mode}${said} (w8522)`;
+}
+
+/** The daemon's start line for runnerTargetMode (w8741, rule ffu-runner-target of w6291), so a person sees a daemon.json switch took. */
+export function runnerTargetModeLine(cfg: { runnerTargetMode?: unknown }): string {
+  const v = cfg.runnerTargetMode;
+  const mode = runnerFirstSettings(cfg).runnerTargetMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerTargetMode)' : ` (daemon.json runnerTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `idle FFU runners' cargo targets between jobs (stale units, then the runner cap): ${mode}${said} (w6291, w8741)`;
 }
 
 /** The daemon's start line for runnerFirstMode (w6547), so a person sees a daemon.json switch took. */
@@ -528,6 +538,21 @@ export function isCargoTarget(p: string): boolean {
   try {
     const tag = fs.readFileSync(path.join(p, 'CACHEDIR.TAG'), 'utf8');
     return tag.startsWith(CARGO_TAG) && /created by cargo/i.test(tag);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * An FFU CI runner's cargo target (w8741): cargo's CACHEDIR.TAG, or else cargo's own `.rustc_info.json` file at its top.
+ * Cargo writes the tag only when it makes target/ itself, and ffu's keep_target.sh runs `mkdir -p target` after a `cargo clean`
+ * to leave its mark, so a runner's target loses the tag for good after its first clean (the 2026-11-28 warn listed nothing on
+ * LothDesktop for that reason). Used only for `_work/<entry>/target` and `_work/<entry>/<child>/target` of a runner.
+ */
+export function isRunnerCargoTarget(p: string): boolean {
+  if (isCargoTarget(p)) return true;
+  try {
+    return fs.lstatSync(path.join(p, '.rustc_info.json')).isFile() && fs.lstatSync(p).isDirectory();
   } catch {
     return false;
   }
@@ -1814,7 +1839,8 @@ export async function planInstallLeftovers(o: {
     const keep = low ? s.runnerLowKeepHours : s.runnerTargetKeepHours;
     const warnHere = low ? listOnly : warn;
     for (const target of found) {
-      if (items.has(target) || !isCargoTarget(target) || neverDelete(target, relaxed(runner))) continue;
+      // w8741: outside a low pass a runner's target also counts by cargo's .rustc_info.json (isRunnerCargoTarget); the low prune keeps the tag only.
+      if (items.has(target) || !(low ? isCargoTarget(target) : isRunnerCargoTarget(target)) || neverDelete(target, relaxed(runner))) continue;
       // Review w6301 of #1427: a junction on the way to the target, or inside it, led the removal outside the install folder.
       const link = await linkOnPath(root, target, true);
       if (link) {

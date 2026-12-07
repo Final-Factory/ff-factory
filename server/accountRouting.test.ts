@@ -741,10 +741,11 @@ test("each person's default model (w8628): set_default_model on their own words,
   assert.deepEqual(store.settings.model, { ben: 'fable' });
   assert.equal(turn(disp.info, 'system', '[work request] w1'), cfg.orchestrator.model, "the dispatcher stays on Auto with the system payer's pick set");
   assert.throws(() => agents.setModelPref('sam', 'claude', 'opus', 'Ben'), /sam is not a login here/);
-  // work nobody asked for, filed under the system payer (Ben here), takes nobody's setting though Ben picked fable for his own
+  // w8744: work nobody asked for, filed under the system payer (Ben here), takes the setting of the person it bills to
+  // (vault.unattributed, lothsahn by default), not Ben's
   const w = bug();
   assert.equal(w.requestedBy.userId, 'ben');
-  assert.equal(agents.modelPersonFor(w.id, 'ben'), undefined, 'unattributed work: nobody (Auto)');
+  assert.equal(agents.modelPersonFor(w.id, 'ben'), 'lothsahn', "unattributed work: its payer's setting");
   assert.equal(agents.modelPersonFor(undefined, 'ben'), 'ben', 'no request: the start is for Ben');
   // both values are checked before either is written
   const half = await call(human(LOTH).info, 'set_default_model', { model: 'opus', gemini_model: 'bogus' });
