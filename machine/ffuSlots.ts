@@ -1481,6 +1481,9 @@ function contention(d: FfuSlotDeps, st: FfuSlotState, asking: boolean, never = f
   // with room makes a slot instead of resetting a holder's checkout
   const gb = d.freeGB(d.root);
   if (st.slots.length < d.max && !(gb !== undefined && gb < FFU_NEW_SLOT_MIN_FREE_GB)) return quiet;
+  // w8623 (first review of #2058): with take admission on and the disk under its line, a slot freed from an idle holder while
+  // another slot stays held would go to a taker that admission then refuses: the holder would lose it and nobody gain it
+  if (d.admissionMode?.() === 'on' && gb !== undefined && gb < FFU_TAKE_MIN_FREE_GB && st.slots.filter((s) => s.holder).length > 1) return quiet;
   // second review: a partial view frees nothing on the shorter limits, so it judges nothing twice for them
   if (quiet.partial!()) return quiet;
   const verdicts = new Map(st.slots.map((s) => [s, slotFree(d, s, quiet)] as const));
@@ -1599,6 +1602,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       d.say(`ffu-slot: gave you back ${back.id}${back.branch ? ` on ${back.branch}` : ''}, which a sweep freed while you were ${why}; ${state}\n`);
     }
     let pick = mine ?? back;
+    let judged: Map<FfuSlot, { free: boolean }> | undefined;
+    let admitWarn: (() => void) | undefined;
     if (!pick) {
       // w8597: this take asks for a slot: if nothing is free and none can be made, the shorter limits apply (contention); one
       // process read for every slot judged
@@ -1606,6 +1611,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       // shorter limits never take another worker's slot for a second one (nor read the process list for it)
       const c = held.length ? contention(d, st, false, true) : contention(d, st, true);
       const verdict = c.verdicts && !c.contended ? new Map(c.verdicts) : new Map(st.slots.map((s) => [s, slotFree(d, s, c)] as const));
+      judged = verdict;
       // w7100 (w7321's M2): under enforce a free slot whose checkout the pin refuses is skipped, not picked: picked, its rescue or
       // reset would be refused and every take on this machine would fail on that one slot. It stays as it is, work and all.
       const barred = (s: FfuSlot): boolean => {
@@ -1705,7 +1711,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
             throw new NoFreeSlot(`${pick.id} was free on the shorter limits, but on a second look ${again.why}. ${NO_SLOT_ADVICE}`);
           }
         }
-        takeAdmission(d, st, pick.id);
+        admitWarn = takeAdmission(d, st, pick, judged);
         if (v?.rescue) (st.rescues ??= []).push(rescueWork(d, pick));
         const other = pick.cargoHome && pick.cargoHome !== recordedCargoHome(d, pick.id) ? '; its target was built with another CARGO_HOME, so its dependencies rebuild once' : '';
         d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}${other}\n`);
@@ -1718,7 +1724,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
         throw new NoFreeSlot(`no free ffu slot, and a new one is not made with ${gb.toFixed(0)} GB free (under ${FFU_NEW_SLOT_MIN_FREE_GB} GB). ${NO_SLOT_ADVICE}`);
       }
       // w8623: the floor above is the stricter today; this keeps the rule one place if either number moves.
-      takeAdmission(d, st, undefined);
+      admitWarn = takeAdmission(d, st, undefined, judged);
       pick = { id: nextId(st) };
       st.slots.push(pick);
       d.say(`ffu-slot: made ${pick.id}: its first build is cold\n`);
@@ -1763,29 +1769,37 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     if (line.length) st.waiters = line;
     else delete st.waiters;
     writeSlotState(d.root, st);
+    admitWarn?.();
     return pick.id;
   }
 }
 
 /**
- * w8623: a take that adds a concurrent holder (another worker holds a slot) is held up while the disk cannot hold one more
- * build. The caller has already excluded the taker's own slot and one given back. Mode on throws NoFreeSlot, before the slot
- * is rescued, reset or written, so a refused take changes nothing; warn says what it would do and logs it; off does nothing.
+ * w8623: a take that adds a concurrent build is held up while the disk cannot hold one more. A concurrent build is any slot
+ * other than the one taken that is still in use: the taker's own other slot (a second branch), or another worker's slot
+ * that slotFree did not judge free. The slot taken itself is a swap, not an extra build, and a holder slotFree judged free
+ * (gone, finished, idle) is no build either (first review of #2058). The caller has already excluded the taker's own slot
+ * and one given back. Mode on throws NoFreeSlot, before the slot is rescued, reset or written, so a refused take changes
+ * nothing; warn returns what to say and log once the take has gone through; off does nothing.
  */
-function takeAdmission(d: FfuSlotDeps, st: FfuSlotState, slot: string | undefined): void {
+function takeAdmission(d: FfuSlotDeps, st: FfuSlotState, pick: FfuSlot | undefined, judged: Map<FfuSlot, { free: boolean }> | undefined): (() => void) | undefined {
   const mode = d.admissionMode?.() ?? 'off';
-  if (mode === 'off') return;
-  const others = new Set(st.slots.filter((s) => s.holder && s.holder !== d.session).map((s) => s.holder)).size;
-  if (!others) return;
+  if (mode === 'off') return undefined;
+  const busy = st.slots.filter((s) => s !== pick && s.holder && (s.holder === d.session || !judged?.get(s)?.free));
+  if (!busy.length) return undefined;
   const gb = d.freeGB(d.root);
-  if (gb === undefined || gb >= FFU_TAKE_MIN_FREE_GB) return;
-  const why = `${slot ? `${slot} is free` : 'no free ffu slot'}, but ${gb.toFixed(1)} GB is free on this disk and ${others} other worker(s) hold ffu slots: a second build here needs about 20 GB more than the 15 GB warning line (under ${FFU_TAKE_MIN_FREE_GB} GB), so this take waits until one releases its slot or the clean-up frees space (w8623 take admission).`;
+  if (gb === undefined || gb >= FFU_TAKE_MIN_FREE_GB) return undefined;
+  const slot = pick?.id;
+  const what = busy.map((s) => `${s.id} (${s.holder === d.session ? 'yours' : s.holder})`).join(', ');
+  const why = `${slot ? `${slot} is free` : 'no free ffu slot'}, but ${gb.toFixed(1)} GB is free on this disk and ${busy.length} other ffu slot(s) are in use (${what}): another build here needs about 20 GB more than the 15 GB warning line (under ${FFU_TAKE_MIN_FREE_GB} GB), so this take waits until one is released or the clean-up frees space (w8623 take admission).`;
   if (mode === 'on') {
     tellAndKeep(d, st);
     throw new NoFreeSlot(`${why} ${NO_SLOT_ADVICE}`);
   }
-  d.say(`ffu-slot: warn-only (take admission warn, w8623): would wait: ${why}\n`);
-  appendTakeSweepLog(d.root, JSON.stringify({ at: new Date(d.now()).toISOString(), session: d.session, slot, freeGB: Number(gb.toFixed(1)), others, mode }), TAKE_ADMISSION_LOG_FILE);
+  return () => {
+    d.say(`ffu-slot: warn-only (take admission warn, w8623): would wait: ${why}\n`);
+    appendTakeSweepLog(d.root, JSON.stringify({ at: new Date(d.now()).toISOString(), session: d.session, slot, freeGB: Number(gb.toFixed(1)), busy: busy.map((s) => s.id), mode }), TAKE_ADMISSION_LOG_FILE);
+  };
 }
 
 /** Keep the told marks a refused take set. */
@@ -2192,7 +2206,7 @@ export const TAKE_SWEEP_LOG_FILE = 'take-sweep.log';
 export const TAKE_ADMISSION_LOG_FILE = 'take-admission.log';
 const TAKE_SWEEP_LOG_MAX = 1024 * 1024;
 
-/** One line in <root>/ffu-sandboxes/take-sweep.log, halved past 1 MB; never throws (the log is a measurement). */
+/** One line in <root>/ffu-sandboxes/<name> (take-sweep.log by default), halved past 1 MB; never throws (the log is a measurement). */
 export function appendTakeSweepLog(root: string, line: string, name = TAKE_SWEEP_LOG_FILE): void {
   try {
     const file = path.join(slotsBase(root), name);

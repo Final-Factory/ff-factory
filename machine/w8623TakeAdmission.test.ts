@@ -72,7 +72,7 @@ function world(t: { after: (fn: () => void) => void }) {
   return { root, remote };
 }
 
-function deps(root: string, session: string, o: { mode?: TakeAdmissionModeName; freeGB?: number; env?: NodeJS.ProcessEnv } = {}): FfuSlotDeps & { said: string[] } {
+function deps(root: string, session: string, o: { mode?: TakeAdmissionModeName; freeGB?: number; env?: NodeJS.ProcessEnv; live?: readonly string[]; owners?: object } = {}): FfuSlotDeps & { said: string[] } {
   const said: string[] = [];
   const real = realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: session, ...o.env });
   return {
@@ -80,7 +80,7 @@ function deps(root: string, session: string, o: { mode?: TakeAdmissionModeName; 
     procs: undefined,
     partialView: undefined,
     max: 2,
-    facts: { at: new Date(NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: LIVE, resumable: [], open: [], closed: [] } as FfuSlotDeps['facts'],
+    facts: { at: new Date(NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: [...(o.live ?? LIVE)], resumable: [], open: [], closed: [], ...(o.owners ? { owners: o.owners } : {}) } as FfuSlotDeps['facts'],
     freeGB: () => o.freeGB ?? 500,
     ...(o.mode ? { admissionMode: () => o.mode! } : {}),
     write: () => {},
@@ -108,7 +108,7 @@ test('w8623: mode on, low disk, another worker holds a slot: the take waits with
   const b = deps(root, B, { mode: 'on', freeGB: 20 });
   assert.throws(
     () => takeSlot(b, { remote }),
-    (e: unknown) => e instanceof NoFreeSlot && /slot2 is free, but 20\.0 GB is free on this disk and 1 other worker\(s\) hold ffu slots/.test(e.message) && /\(w8623 take admission\)/.test(e.message) && /ffu-slot take --wait/.test(e.message),
+    (e: unknown) => e instanceof NoFreeSlot && /slot2 is free, but 20\.0 GB is free on this disk and 1 other ffu slot\(s\) are in use \(slot1 \(aaaa1111\)\)/.test(e.message) && /\(w8623 take admission\)/.test(e.message) && /ffu-slot take --wait/.test(e.message),
   );
   const after = readSlotState(root);
   assert.deepEqual(after.slots, before.slots, 'no holder field, branch, time or rescue of any slot changed');
@@ -139,12 +139,12 @@ test('w8623: mode warn (the default): the take goes through, says it would wait,
   assert.equal(takeSlot(b, { remote }), 'slot2');
   const line = b.said.find((s) => s.startsWith('ffu-slot: warn-only (take admission warn, w8623): would wait: '));
   assert.ok(line, b.said.join(''));
-  assert.match(line, /slot2 is free, but 20\.0 GB is free on this disk and 1 other worker\(s\) hold ffu slots/);
+  assert.match(line, /slot2 is free, but 20\.0 GB is free on this disk and 1 other ffu slot\(s\) are in use \(slot1 \(aaaa1111\)\)/);
   assert.doesNotMatch(line, /ffu-slot take --wait/, 'the advice is for a worker that waits');
   const logged = fs.readFileSync(path.join(slotsBase(root), TAKE_ADMISSION_LOG_FILE), 'utf8').trim().split('\n');
   assert.equal(logged.length, 1);
   const row = JSON.parse(logged[0]!);
-  assert.deepEqual({ ...row, at: typeof row.at }, { at: 'string', session: B, slot: 'slot2', freeGB: 20, others: 1, mode: 'warn' });
+  assert.deepEqual({ ...row, at: typeof row.at }, { at: 'string', session: B, slot: 'slot2', freeGB: 20, busy: ['slot1'], mode: 'warn' });
   assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot2')?.holder, B);
 });
 
@@ -215,4 +215,25 @@ test('w8623: daemon.json ffuTakeAdmissionMode parses on, warn and off, falls bac
   assert.match(takeAdmissionModeLine({ ffuTakeAdmissionMode: 'on' }), /: on \(daemon\.json ffuTakeAdmissionMode\) \(w8623\)$/);
   assert.match(takeAdmissionModeLine({ ffuTakeAdmissionMode: 1 }), /: warn \(daemon\.json ffuTakeAdmissionMode 1 is not "on", "warn" or "off"\)/);
   assert.ok((FFU_SLOT_RPC_OWNED as readonly string[]).includes(TAKE_ADMISSION_LOG_FILE), "a brokered take's write of the log is the daemon's, not a worker's");
+});
+
+test('w8623 (first review): a slot whose holder is gone, or runs on no open request, is a swap, not another build: on takes it at low disk', (t) => {
+  for (const [what, o] of [['gone', { live: [B] }], ['on no open request', { owners: {} }]] as const) {
+    const { root, remote } = world(t);
+    assert.equal(takeSlot(deps(root, A), { remote }), 'slot1');
+    const b = deps(root, B, { mode: 'on', freeGB: 20, ...o });
+    assert.equal(takeSlot(b, { remote }), 'slot1', what);
+    assert.equal(readSlotState(root).slots[0]?.holder, B, what);
+  }
+});
+
+test('w8623 (first review): a worker’s second slot is another build: on holds it up at low disk, warn logs it after the take', (t) => {
+  const { root, remote } = crowded(t);
+  const work = path.join(path.dirname(root), 'src');
+  git(['push', '-q', remote, 'main:feat'], work);
+  assert.throws(() => takeSlot(deps(root, A, { mode: 'on', freeGB: 20 }), { remote, branch: 'feat' }), (e: unknown) => e instanceof NoFreeSlot && /slot2 is free, .*\(slot1 \(yours\)\)/.test(e.message));
+  const a = deps(root, A, { mode: 'warn', freeGB: 20 });
+  assert.equal(takeSlot(a, { remote, branch: 'feat' }), 'slot2');
+  const i = a.said.findIndex((s) => s.includes('would wait'));
+  assert.ok(i >= 0 && i === a.said.length - 1, 'the warn line comes once the take went through');
 });
