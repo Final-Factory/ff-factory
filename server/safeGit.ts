@@ -922,7 +922,7 @@ export function fenceArgs(args: string[]): string[] {
  * `worktree` only as `list` and `prune` (`add` checks files out, `remove` runs status), and those calls also carry
  * GIT_NO_LAZY_FETCH=1 (git 2.45.1 on; an older git ignores it, and the list alone holds). Every scan is one more process
  * start, about a third of ffu-slot's (w5991: 266 of 861 in server/ffuSlots.test.ts). A per-repository cache of the scan was
- * not taken: the shared ffu clone's config is written by every worker holding a slot, and a cache would let a key planted
+ * not taken: an ffu slot's config is written by every worker who holds it (the shared clone's too, which the take reads), and a cache would let a key planted
  * after the first call of a run win every later call (take --wait runs for minutes), where the scan's own race is the gap
  * between two process starts.
  */

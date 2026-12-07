@@ -579,7 +579,9 @@ const own = (status: string): Owners[string] => ({ requests: [{ id: 'w1', status
 /** Date a slot's git files and target to NOW, as if nothing touched it since the take (the git steps above take real minutes). */
 function settle(root: string, id: string) {
   const wt = slotCheckout(root, id);
-  const gd = path.resolve(wt, fs.readFileSync(path.join(wt, '.git'), 'utf8').replace(/^gitdir:\s*/, '').trim());
+  // w5616: a slot clone's git folder is its .git folder; a worktree's .git file names one in the shared clone
+  const dot = path.join(wt, '.git');
+  const gd = fs.statSync(dot).isDirectory() ? dot : path.resolve(wt, fs.readFileSync(dot, 'utf8').replace(/^gitdir:\s*/, '').trim());
   const t = NOW / 1000;
   for (const f of ['index', 'HEAD', path.join('logs', 'HEAD')]) if (fs.existsSync(path.join(gd, f))) fs.utimesSync(path.join(gd, f), t, t);
   for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps', 'build', 'incremental']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
@@ -835,7 +837,8 @@ function age(root: string, id: string, when: number) {
   s.takenAt = s.usedAt = new Date(when).toISOString();
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify(st, null, 2));
   const wt = slotCheckout(root, id);
-  const gd = path.resolve(wt, fs.readFileSync(path.join(wt, '.git'), 'utf8').replace(/^gitdir:\s*/, '').trim());
+  const dot = path.join(wt, '.git');
+  const gd = fs.statSync(dot).isDirectory() ? dot : path.resolve(wt, fs.readFileSync(dot, 'utf8').replace(/^gitdir:\s*/, '').trim());
   const t = when / 1000;
   for (const f of ['index', 'HEAD', path.join('logs', 'HEAD')]) if (fs.existsSync(path.join(gd, f))) fs.utimesSync(path.join(gd, f), t, t);
   for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps', 'build', 'incremental']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
@@ -1002,7 +1005,9 @@ test("w6803: a rescue made before the fix as a private address (m5's slot2-5a78d
   git(['-c', 'user.name=Some One', '-c', 'user.email=someone@private.example', 'commit', '-qm', 'ffu-slot rescue: what aaaa1111 left uncommitted in slot1 on feat (w5885)'], wt);
   const sha = git(['rev-parse', 'HEAD'], wt);
   const branch = `rescue/ffu-slot/slot1-aaaa1111-${sha.slice(0, 8)}`;
-  git(['branch', '-f', branch, sha], repo);
+  // as rescueWork keeps it (w5616): made in the slot's clone, fetched into the shared clone
+  git(['branch', '-f', branch, sha], wt);
+  git(['fetch', '-q', '--no-tags', wt, `+refs/heads/${branch}:refs/heads/${branch}`], repo);
   git(['checkout', '-q', '--detach'], wt);
   const file = path.join(root, 'ffu-sandboxes', 'slots.json');
   const st = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1378,7 +1383,8 @@ test('w7548: a refused take fetches the shared clone at most every FETCH_FRESH_M
     let n = 0;
     const g = d.git;
     d.git = (args, cwd, env) => {
-      if (args[0] === 'fetch') n++;
+      // the shared clone's fetch from origin (a slot clone's refs then come from it: w5616)
+      if (args[0] === 'fetch' && args.at(-1) === 'origin') n++;
       return g(args, cwd, env);
     };
     return () => n;
@@ -2240,4 +2246,99 @@ test('w8597 (seventh review): the leftovers sweep keeps a slot freed while other
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', freedFrom: 'gone0002', freedContended: true }, { id: 'slot3', freedFrom: 'live0001', freedContended: true }] }));
   const p = await plan(root, { inUse: [path.join(root, 'tmp', 'ffa-live0001')] });
   assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot2/target', 'ffu-sandboxes/slot3/target/debug/incremental'], 'slot3 stays warm as live0001\'s; slot2\'s old holder is gone');
+});
+
+// w5616 (lease stage 2): each slot's checkout is a clone of its own that borrows the shared clone's objects.
+const slotIsClone = (wt: string) => fs.statSync(path.join(wt, '.git')).isDirectory();
+
+test('w5616: a fresh take makes the checkout a clone of its own: it borrows the shared clone\'s objects, its commits stay in it, and the shared clone keeps what slots borrow', (t) => {
+  const { root, remote } = world(t);
+  const repo = path.join(root, 'ffu-sandboxes', 'repo');
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { branch: 'feat', remote });
+  const wt = slotCheckout(root, 'slot1');
+  assert.ok(slotIsClone(wt), 'its .git is a folder');
+  assert.equal(fs.readFileSync(path.join(wt, '.git', 'objects', 'info', 'alternates'), 'utf8').trim(), path.resolve(repo, 'objects').replace(/\\/g, '/'));
+  assert.deepEqual(fs.readdirSync(path.join(wt, '.git', 'objects', 'pack')), [], 'no objects of its own: they are borrowed');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), 'feat');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'feat@{upstream}'], wt), 'origin/feat');
+  assert.equal(git(['config', '--get', 'remote.origin.url'], wt), git(['config', '--get', 'remote.origin.url'], repo), 'it pushes where the shared clone fetches from');
+  assert.equal(git(['config', '--local', '--get', 'core.autocrlf'], wt), 'input');
+  assert.equal(git(['config', '--local', '--get', 'core.hooksPath'], wt), git(['config', '--local', '--get', 'core.hooksPath'], repo));
+  assert.equal(git(['config', '--local', '--get', 'gc.pruneExpire'], repo), 'never');
+  assert.ok(!fs.existsSync(path.join(repo, 'worktrees')) || fs.readdirSync(path.join(repo, 'worktrees')).length === 0, 'no worktree of the shared clone');
+  // A commit in the slot is the slot's alone: the shared clone (every slot's) never sees it.
+  fs.writeFileSync(path.join(wt, 'mine.rs'), '// mine\n');
+  git(['add', '-A'], wt);
+  git(['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'mine'], wt);
+  const sha = git(['rev-parse', 'HEAD'], wt);
+  assert.notEqual(spawnSync('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: repo, env: GIT_ENV }).status, 0, 'the slot\'s commit is not in the shared clone');
+  // A worker that set gc.pruneExpire on the shared clone has it set back at the next take: slots borrow unreachable objects.
+  git(['config', 'gc.pruneExpire', '2.weeks.ago'], repo);
+  takeSlot(a, { branch: 'feat', remote });
+  assert.equal(git(['config', '--local', '--get', 'gc.pruneExpire'], repo), 'never');
+});
+
+test('w5616: a slot that is a worktree of the shared clone (the layout before) becomes a clone at its next reset; a branch the shared clone held then comes along', (t) => {
+  const { root, remote } = world(t);
+  const repo = path.join(root, 'ffu-sandboxes', 'repo');
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { remote });
+  const wt = slotCheckout(root, 'slot1');
+  // The layout before w5616: the checkout a worktree of the shared clone, a stopped holder's branch kept there only.
+  fs.rmSync(wt, { recursive: true, force: true });
+  git(['worktree', 'add', '-q', '--detach', wt, 'origin/main'], repo);
+  git(['checkout', '-qb', 'legacy'], wt);
+  fs.writeFileSync(path.join(wt, 'legacy.rs'), '// legacy\n');
+  git(['add', '-A'], wt);
+  git(['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'legacy'], wt);
+  const sha = git(['rev-parse', 'HEAD'], wt);
+  git(['checkout', '-q', '--detach', 'origin/main'], wt);
+  assert.ok(!slotIsClone(wt));
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  const b = deps(root, 'bbbb2222', { live: ['bbbb2222'] });
+  assert.equal(takeSlot(b, { branch: 'legacy', remote }), 'slot1');
+  assert.ok(slotIsClone(wt), `converted: ${b.said.join('')}`);
+  assert.match(b.said.join(''), /made a clone of its own \(it was a worktree of the shared clone\)/);
+  assert.equal(git(['rev-parse', 'HEAD'], wt), sha, 'on the branch the shared clone held, its commit kept');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), 'legacy');
+  assert.ok(fs.existsSync(path.join(wt, 'legacy.rs')));
+  assert.equal(git(['worktree', 'list', '--porcelain'], repo).split(/\n\n/).length, 1, 'the shared clone forgot the worktree');
+  assert.equal(git(['status', '--porcelain'], wt), '', 'nothing in the checkout changed');
+});
+
+test('w5616: a branch another slot\'s clone is on gets a detached checkout of that slot\'s tip, its unpushed commit included', (t) => {
+  const { root, remote } = world(t);
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { branch: 'feat', remote });
+  const wa = slotCheckout(root, 'slot1');
+  fs.writeFileSync(path.join(wa, 'more.rs'), '// more\n');
+  git(['add', '-A'], wa);
+  git(['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'more'], wa);
+  const sha = git(['rev-parse', 'HEAD'], wa);
+  const b = deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'] });
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot2');
+  const wb = slotCheckout(root, 'slot2');
+  assert.equal(git(['rev-parse', 'HEAD'], wb), sha, b.said.join(''));
+  assert.equal(spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: wb, env: GIT_ENV }).status, 1, 'detached');
+  assert.match(b.said.join(''), /feat is checked out in slot1: this one is detached at its tip/);
+  // Once slot1's commit is on origin, the tip is origin's.
+  git(['push', '-q', 'origin', 'feat'], wa);
+  const c = deps(root, 'cccc3333', { live: ['aaaa1111', 'bbbb2222', 'cccc3333'], max: 3 });
+  assert.equal(takeSlot(c, { branch: 'feat', remote }), 'slot3');
+  assert.equal(git(['rev-parse', 'HEAD'], slotCheckout(root, 'slot3')), sha);
+});
+
+test('w5616: a worktree record left in the shared clone for a checkout that is a clone now is dropped at the next take, so its branch is free there', (t) => {
+  const { root, remote } = world(t);
+  const repo = path.join(root, 'ffu-sandboxes', 'repo');
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { remote });
+  // A conversion cut off before its last step: a record naming slot1's .git, which is a folder now.
+  const rec = path.join(repo, 'worktrees', 'ffu');
+  fs.mkdirSync(rec, { recursive: true });
+  fs.writeFileSync(path.join(rec, 'gitdir'), `${path.join(slotCheckout(root, 'slot1'), '.git')}\n`);
+  fs.writeFileSync(path.join(rec, 'HEAD'), 'ref: refs/heads/feat\n');
+  takeSlot(deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'] }), { remote });
+  assert.ok(!fs.existsSync(rec), 'the stale record is gone');
 });
