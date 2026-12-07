@@ -137,7 +137,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, TAKE_ADMISSION_VAR, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase, takeAdmissionModeLine, takeAdmissionModeOf, writeTakeAdmissionFile } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -566,6 +566,12 @@ export interface DaemonConfig {
    * Set for the daemon's own brokered takes and every agent it starts (FF_FFU_TAKE_SWEEP). Takes effect at the next start.
    */
   ffuTakeSweepMode?: 'off' | 'warn' | 'on';
+  /**
+   * w8623: daemon.json `ffuTakeAdmissionMode`, every OS: whether `ffu-slot take` waits (on) while the disk has under 35 GB free
+   * and another worker already holds a slot (ffuSlots.ts FFU_TAKE_MIN_FREE_GB). warn (the default): take, and log what it would
+   * have waited for; off: nothing. Set for the daemon's own brokered takes and every agent it starts (FF_FFU_TAKE_ADMISSION).
+   */
+  ffuTakeAdmissionMode?: 'off' | 'warn' | 'on';
   /**
    * w8594: daemon.json `deadSlotCacheMode`, every OS: what the slot caches' gone lane does with a dead slot cache (an idle light
    * folder's, or a just-gone sandbox's, untouched 2 h, no worker running or waited for there; machine/slotCaches.ts pruneDead).
@@ -1615,6 +1621,8 @@ export class Daemon {
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
+    process.env[TAKE_ADMISSION_VAR] = takeAdmissionModeOf(cfg);
+    log(takeAdmissionModeLine(cfg));
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
@@ -1622,6 +1630,11 @@ export class Daemon {
         writeTakeSweepFile(cfg.root, takeSweepModeOf(cfg));
       } catch (e) {
         log(`ffu take sweep: could not write its mode file: ${(e as Error).message}`);
+      }
+      try {
+        writeTakeAdmissionFile(cfg.root, takeAdmissionModeOf(cfg));
+      } catch (e) {
+        log(`ffu take admission: could not write its mode file: ${(e as Error).message}`);
       }
     }
     const ownerMode: unknown = cfg.runnerOwnership;
@@ -5442,7 +5455,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [TAKE_ADMISSION_VAR]: takeAdmissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**

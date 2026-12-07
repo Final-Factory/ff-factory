@@ -57,6 +57,7 @@ import { PINNED_RUST } from '../server/rustPin.ts';
 import { type SlotCacheEnv, type SlotServerAddr, compileCacheLines, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
+import { writeFresh } from '../server/fsLink.ts';
 import { RPC_ENV, TOKEN_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
@@ -65,6 +66,13 @@ export const FFU_SLOTS_DIR = 'ffu-sandboxes';
 export const FFU_SLOTS_DEFAULT_MAX = 4;
 /** A new slot (a cold target: 6.8 GB after a workspace test build, up to the 16 GB clean-up cap) is not made below this much free disk. */
 export const FFU_NEW_SLOT_MIN_FREE_GB = 40;
+/**
+ * w8623: a take that would add a second concurrent holder (any slot, not only a new one) waits below this much free disk: the
+ * pool's 15 GB warning line plus 20 GB, the measured cost of one FFU worker's long session on m3 (11-14 GB fresh, 20-24 GB
+ * long). m3 fell to 10 GB free with three workers on slot1..slot3. A take with nobody else holding a slot, or of a slot the
+ * taker already holds or was given back, is never held up by it.
+ */
+export const FFU_TAKE_MIN_FREE_GB = 35;
 /** The facts file is trusted for other holders' liveness only while this fresh; older, every other holder counts as live. */
 const FACTS_FRESH_MS = 15 * 60_000;
 /**
@@ -245,6 +253,8 @@ export interface FfuSlotDeps {
   /** `env` is added to the run's own (w7089: the pin of a slot's checkout to its own work tree and git folder). */
   git: (args: string[], cwd?: string, env?: NodeJS.ProcessEnv) => Ran;
   freeGB: (dir: string) => number | undefined;
+  /** w8623: what a take does when the disk cannot hold another worker's build (FFU_TAKE_MIN_FREE_GB), read at each take; absent (tests): off. */
+  admissionMode?: () => TakeAdmissionModeName;
   write: (s: string) => void;
   say: (s: string) => void;
   sleep: (ms: number) => void;
@@ -1695,6 +1705,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
             throw new NoFreeSlot(`${pick.id} was free on the shorter limits, but on a second look ${again.why}. ${NO_SLOT_ADVICE}`);
           }
         }
+        takeAdmission(d, st, pick.id);
         if (v?.rescue) (st.rescues ??= []).push(rescueWork(d, pick));
         const other = pick.cargoHome && pick.cargoHome !== recordedCargoHome(d, pick.id) ? '; its target was built with another CARGO_HOME, so its dependencies rebuild once' : '';
         d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}${other}\n`);
@@ -1706,6 +1717,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
         tellAndKeep(d, st);
         throw new NoFreeSlot(`no free ffu slot, and a new one is not made with ${gb.toFixed(0)} GB free (under ${FFU_NEW_SLOT_MIN_FREE_GB} GB). ${NO_SLOT_ADVICE}`);
       }
+      // w8623: the floor above is the stricter today; this keeps the rule one place if either number moves.
+      takeAdmission(d, st, undefined);
       pick = { id: nextId(st) };
       st.slots.push(pick);
       d.say(`ffu-slot: made ${pick.id}: its first build is cold\n`);
@@ -1752,6 +1765,27 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     writeSlotState(d.root, st);
     return pick.id;
   }
+}
+
+/**
+ * w8623: a take that adds a concurrent holder (another worker holds a slot) is held up while the disk cannot hold one more
+ * build. The caller has already excluded the taker's own slot and one given back. Mode on throws NoFreeSlot, before the slot
+ * is rescued, reset or written, so a refused take changes nothing; warn says what it would do and logs it; off does nothing.
+ */
+function takeAdmission(d: FfuSlotDeps, st: FfuSlotState, slot: string | undefined): void {
+  const mode = d.admissionMode?.() ?? 'off';
+  if (mode === 'off') return;
+  const others = new Set(st.slots.filter((s) => s.holder && s.holder !== d.session).map((s) => s.holder)).size;
+  if (!others) return;
+  const gb = d.freeGB(d.root);
+  if (gb === undefined || gb >= FFU_TAKE_MIN_FREE_GB) return;
+  const why = `${slot ? `${slot} is free` : 'no free ffu slot'}, but ${gb.toFixed(1)} GB is free on this disk and ${others} other worker(s) hold ffu slots: a second build here needs about 20 GB more than the 15 GB warning line (under ${FFU_TAKE_MIN_FREE_GB} GB), so this take waits until one releases its slot or the clean-up frees space (w8623 take admission).`;
+  if (mode === 'on') {
+    tellAndKeep(d, st);
+    throw new NoFreeSlot(`${why} ${NO_SLOT_ADVICE}`);
+  }
+  d.say(`ffu-slot: warn-only (take admission warn, w8623): would wait: ${why}\n`);
+  appendTakeSweepLog(d.root, JSON.stringify({ at: new Date(d.now()).toISOString(), session: d.session, slot, freeGB: Number(gb.toFixed(1)), others, mode }), TAKE_ADMISSION_LOG_FILE);
 }
 
 /** Keep the told marks a refused take set. */
@@ -2154,12 +2188,14 @@ export interface TakeSweepFrom {
 }
 
 export const TAKE_SWEEP_LOG_FILE = 'take-sweep.log';
+/** w8623: one JSON line per take the admission rule (FFU_TAKE_MIN_FREE_GB) would have held up in mode warn; appendTakeSweepLog writes it. */
+export const TAKE_ADMISSION_LOG_FILE = 'take-admission.log';
 const TAKE_SWEEP_LOG_MAX = 1024 * 1024;
 
 /** One line in <root>/ffu-sandboxes/take-sweep.log, halved past 1 MB; never throws (the log is a measurement). */
-export function appendTakeSweepLog(root: string, line: string): void {
+export function appendTakeSweepLog(root: string, line: string, name = TAKE_SWEEP_LOG_FILE): void {
   try {
-    const file = path.join(slotsBase(root), TAKE_SWEEP_LOG_FILE);
+    const file = path.join(slotsBase(root), name);
     const size = fs.existsSync(file) ? fs.statSync(file).size : 0;
     if (size > TAKE_SWEEP_LOG_MAX) {
       const text = fs.readFileSync(file, 'utf8');
@@ -2191,6 +2227,35 @@ export function liveTakeSweepMode(root: string, env: NodeJS.ProcessEnv = process
   }
 }
 
+export const TAKE_ADMISSION_VAR = 'FF_FFU_TAKE_ADMISSION';
+export type TakeAdmissionModeName = 'off' | 'warn' | 'on';
+export const takeAdmissionModeText = (v: unknown): TakeAdmissionModeName => takeSweepModeText(v);
+/** w8623: the file the daemon writes at start with daemon.json's ffuTakeAdmissionMode (as takeSweepFile), read before the environment on every take. */
+export const takeAdmissionFile = (root: string) => path.join(root, 'ffu-take-admission.json');
+export function liveTakeAdmissionMode(root: string, env: NodeJS.ProcessEnv = process.env): TakeAdmissionModeName {
+  try {
+    return takeAdmissionModeText((JSON.parse(fs.readFileSync(takeAdmissionFile(root), 'utf8')) as { mode?: unknown }).mode);
+  } catch {
+    return takeAdmissionModeText(env[TAKE_ADMISSION_VAR]);
+  }
+}
+
+/** daemon.json `ffuTakeAdmissionMode`: on, warn or off; anything else (unset included) is warn. */
+export const takeAdmissionModeOf = (cfg: { ffuTakeAdmissionMode?: unknown }): TakeAdmissionModeName => takeAdmissionModeText(cfg.ffuTakeAdmissionMode);
+
+/** The daemon's start line for the mode (as takeSweepModeLine): a value that is not on, warn or off says so. */
+export function takeAdmissionModeLine(cfg: { ffuTakeAdmissionMode?: unknown }): string {
+  const v = cfg.ffuTakeAdmissionMode;
+  const mode = takeAdmissionModeOf(cfg);
+  const said = v === undefined ? ' (the default)' : typeof v === 'string' && v.trim().toLowerCase() === mode ? ' (daemon.json ffuTakeAdmissionMode)' : ` (daemon.json ffuTakeAdmissionMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `ffu slots' take admission (wait while the disk cannot hold another build): ${mode}${said} (w8623)`;
+}
+
+/** The daemon, at start: the mode where every take reads it first (liveTakeAdmissionMode), so a flip reaches running agents. */
+export function writeTakeAdmissionFile(root: string, mode: TakeAdmissionModeName): void {
+  writeFresh(takeAdmissionFile(root), `${JSON.stringify({ mode })}\n`, true);
+}
+
 export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDeps {
   const readFacts = () => {
     try {
@@ -2218,6 +2283,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     cache: { env: slotCacheEnv(env) },
     identity: rescueIdentity(env),
     readFacts,
+    admissionMode: () => liveTakeAdmissionMode(root, env),
     // w8544: only where FF Factory set the mode (the daemon sets it for its agents and brokered takes): a hand-run take and the tests sweep nothing.
     ...(['warn', 'on'].includes(env.FF_FFU_TAKE_SWEEP?.trim().toLowerCase() ?? '') ? { takeSweep: (id: string, from?: TakeSweepFrom) => runTakeSweep(root, id, env, from) } : {}),
     now: () => Date.now(),
@@ -2630,7 +2696,7 @@ export const brokeredDeadlineMs = (waitMin?: number) => (waitMin ?? 0) * 60_000 
  * hooks with their `.build-*` folders (ensureNativeSlotHooks builds inside `hooks`). A slot's own folder is its holder's
  * (slotFence.ts slotOwnedTop skips it under the lease).
  */
-export const FFU_SLOT_RPC_OWNED = ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', 'repo', 'hooks', 'take-sweep.log'] as const;
+export const FFU_SLOT_RPC_OWNED = ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', 'repo', 'hooks', 'take-sweep.log', 'take-admission.log'] as const;
 
 export interface FfuSlotRpcDeps {
   root: string;

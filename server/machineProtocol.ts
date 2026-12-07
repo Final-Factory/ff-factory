@@ -205,6 +205,8 @@ export interface LinkUpdateFlags {
   ffuSlotLease?: 'off' | 'on';
   /** w8623: daemon.json `ffuTakeSweepMode` (w8544, ffu-slot take's stale-unit sweep), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
   ffuTakeSweep?: 'off' | 'warn' | 'on';
+  /** w8623: daemon.json `ffuTakeAdmissionMode` (take admission: a take that adds a second concurrent holder waits while the disk has under 35 GB free), every OS: off, warn (the daemon's default, logs what it would wait for) or on, which waits. Takes effect at the daemon's next start; unset: as daemon.json has it. */
+  ffuTakeAdmission?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `ffuFirstSweepMode` (w8522, the cleanup first step's stale-unit sweep of the ffu slots), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
   ffuFirstSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `deadSlotCacheMode` (w8594, the slot caches' removal of a dead slot cache), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */

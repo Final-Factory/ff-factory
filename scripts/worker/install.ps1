@@ -122,6 +122,10 @@
   release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each
   slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
   the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER FfuTakeAdmission
+  With -Update (w8623): set daemon.json's ffuTakeAdmissionMode (take admission: ffu-slot take waits while the disk has under 35 GB free and another worker holds a slot), as ops_worker machine_update ffu_take_admission does, every OS. warn (the
+  daemon's default) only logs what it would wait for, on waits, off is the way back. Takes effect at the daemon's next start.
+  Left out: the install keeps what it has.
 .PARAMETER FfuTakeSweep
   With -Update (w8623): set daemon.json's ffuTakeSweepMode (w8544, ffu-slot take's stale-unit sweep), as ops_worker machine_update ffu_take_sweep does, every OS. warn (the
   daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
@@ -272,6 +276,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on')][string]$FfuSlotLease,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuTakeAdmission,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
     [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
@@ -575,6 +580,7 @@ if ($Update) {
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
+    if ($FfuTakeAdmission) { $argv += @('--ffu-take-admission', $FfuTakeAdmission) }
     if ($FfuTakeSweep) { $argv += @('--ffu-take-sweep', $FfuTakeSweep) }
     if ($FfuFirstSweep) { $argv += @('--ffu-first-sweep', $FfuFirstSweep) }
     if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }

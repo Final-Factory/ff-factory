@@ -300,6 +300,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
     ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' ? { ffuSlotLease: f.ffuSlotLease } : {}),
     ...(f.ffuTakeSweep === 'off' || f.ffuTakeSweep === 'warn' || f.ffuTakeSweep === 'on' ? { ffuTakeSweep: f.ffuTakeSweep } : {}),
+    ...(f.ffuTakeAdmission === 'off' || f.ffuTakeAdmission === 'warn' || f.ffuTakeAdmission === 'on' ? { ffuTakeAdmission: f.ffuTakeAdmission } : {}),
     ...(f.ffuFirstSweep === 'off' || f.ffuFirstSweep === 'warn' || f.ffuFirstSweep === 'on' ? { ffuFirstSweep: f.ffuFirstSweep } : {}),
     ...(f.deadSlotCache === 'off' || f.deadSlotCache === 'warn' || f.deadSlotCache === 'on' ? { deadSlotCache: f.deadSlotCache } : {}),
     ...(f.runnerTargetCap === 'off' || f.runnerTargetCap === 'warn' || f.runnerTargetCap === 'on' ? { runnerTargetCap: f.runnerTargetCap } : {}),

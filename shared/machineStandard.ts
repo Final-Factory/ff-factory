@@ -74,6 +74,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   pinnedClaude: '"on"',
   ffuSlotLease: '"off"',
   ffuTakeSweepMode: '"warn"',
+  ffuTakeAdmissionMode: '"warn"',
   ffuFirstSweepMode: '"warn"',
   deadSlotCacheMode: '"warn"',
   runnerTargetMode: '"off"',
