@@ -2571,8 +2571,8 @@ export class Daemon {
         const line = r.held
           ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a timed run holds the clean-up, so none ran'
           : !r.ran
-          ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a clean-up pass is in its own first step now, so none ran beside it'
-          : `ffu-slot: asked for the ffu first clean-up step (w8726): ${got && got.removed > 0 ? `it freed ${(got.bytes / 1024 ** 3).toFixed(1)} GB of released slots' targets` : 'it removed nothing (nothing it may take, or the stale-output mode is dry-run)'}`;
+          ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a clean-up pass is in its own first step or deciding whether the disk is low, so none ran beside it'
+          : `ffu-slot: asked for the ffu first clean-up step (w8726): ${got && got.removed > 0 ? `it freed ${(got.bytes / 1024 ** 3).toFixed(1)} GB of released slots' targets` : 'it removed nothing (nothing it may take, or the stale-output step is off or in dry-run)'}`;
         log(`${line.replace(/^ffu-slot: /, 'ffu slots: ')} (for ${session})`);
         // The 5 min spacing counts from a step that ran; a look again only when it freed something.
         if (r.ran) this.admissionCleanupAt = now;

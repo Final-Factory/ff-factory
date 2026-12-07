@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ADMISSION_REFUSED, DiskShort, FFU_FIRST_CLEANUP_RPC, NoFreeSlot, askFirstCleanup, ffuSlotMain, ffuSlotRpcHandler, readSlotState, realFfuSlotDeps, releaseSlot, slotTarget, takeSlot, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { ADMISSION_REFUSED, DiskShort, FFU_FIRST_CLEANUP_RPC, NoFreeSlot, askFirstCleanup, ffuSlotMain, ffuSlotRpcHandler, readSlotState, realFfuSlotDeps, releaseSlot, retakeAfterAsk, slotTarget, takeSlot, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import {
   ADMISSION_VAR,
   FFU_COLD_BUILD_GB,
@@ -587,4 +587,54 @@ test("w8726 (third review): a timed run's hold defers the first step for a take,
   free = 5 * GB;
   assert.equal((await r.firstForTake('for a take')).ran, true, 'under the floor: it runs');
   assert.deepEqual(runs, ['asked']);
+});
+
+test('w8726 (fourth review): the need a take was judged is kept for its own holder only, and not once its target shrank', (t) => {
+  const { root, remote } = world(t);
+  const r = rig({ free: 100 });
+  const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
+  const a = deps(root, 'aaaa1111', r, { live });
+  const b = deps(root, 'bbbb2222', r, { live });
+  const c = deps(root, 'cccc3333', r, { live });
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+  assert.equal(readSlotState(root).slots[0].admitted, undefined, 'a new slot is a cold build: no cap');
+  releaseSlot(a, {});
+  r.sizes = { slot1: 10 };
+  r.now += 3 * 60_000;
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
+  assert.deepEqual(readSlotState(root).slots[0].admitted, { gb: 0, at: new Date(r.now).toISOString(), holder: 'bbbb2222', targetGB: 10 });
+  // Judged warm: bbbb2222's slot adds nothing to cccc3333's sum.
+  r.now += 3 * 60_000;
+  assert.equal(takeSlot(c, { branch: 'other', remote }), 'slot2');
+  assert.doesNotMatch(r.log.at(-1) ?? '', /slot1/);
+  releaseSlot(c, {});
+  // Its target emptied after the judgement (a clean-up's step): the build is cold again, and counts whole.
+  r.sizes = { slot1: 0 };
+  r.now += 3 * 60_000;
+  assert.equal(takeSlot(c, { branch: 'other', remote }), 'slot2');
+  assert.match(r.log.at(-1) ?? '', /other holders' cold builds still have to write \(slot1 14\)/);
+  releaseSlot(c, {});
+  // A look the disk refused writes nothing on any slot.
+  r.free = 20;
+  r.now += 3 * 60_000;
+  const before = readSlotState(root).slots.map((s) => s.admitted);
+  assert.throws(() => takeSlot(a, { branch: 'third', remote }), DiskShort);
+  assert.deepEqual(readSlotState(root).slots.map((s) => s.admitted), before);
+});
+
+test('w8726 (fourth review): after the ask, the take looks again when the step freed something or a wait is owed (--wait N and --wait=N)', async () => {
+  const run = async (o: { code?: number; argv?: string[]; refused?: boolean; asked?: boolean; canAsk?: boolean; waitUntil?: number; freed: boolean }) => {
+    const calls = { ask: 0, again: 0 };
+    const a = { mode: () => 'on' as const, refused: o.refused ?? true, asked: o.asked, canAsk: o.canAsk ?? true, waitUntil: o.waitUntil };
+    const code = await retakeAfterAsk(o.argv ?? ['take', '--branch', 'feat'], o.code ?? 4, a, async () => (calls.ask++, o.freed), () => (calls.again++, 0));
+    return { code, ...calls, asked: a.asked };
+  };
+  assert.deepEqual(await run({ freed: true }), { code: 0, ask: 1, again: 1, asked: true }, 'it freed something: look again');
+  assert.deepEqual(await run({ freed: false }), { code: 4, ask: 1, again: 0, asked: true }, 'nothing freed, no wait owed: exit 4');
+  assert.deepEqual(await run({ freed: false, argv: ['take', '--wait=9'], waitUntil: NOW + 9 * 60_000 }), { code: 0, ask: 1, again: 1, asked: true }, 'a wait owed: look again');
+  assert.deepEqual(await run({ freed: true, asked: true }), { code: 4, ask: 0, again: 0, asked: true }, 'asked once only');
+  assert.deepEqual(await run({ freed: true, canAsk: false }), { code: 4, ask: 0, again: 0, asked: undefined }, 'no daemon to ask');
+  assert.deepEqual(await run({ freed: true, refused: false }), { code: 4, ask: 0, again: 0, asked: undefined }, 'not a disk refusal');
+  assert.deepEqual(await run({ freed: true, argv: ['release'] }), { code: 4, ask: 0, again: 0, asked: undefined }, 'not a take');
+  assert.deepEqual(await run({ freed: true, code: 0 }), { code: 0, ask: 0, again: 0, asked: undefined }, 'it was not refused');
 });

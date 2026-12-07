@@ -165,7 +165,7 @@ export interface FfuSlot {
   /** w8726: its cargo target's size as a take's admission last measured it (admit), used again for ADMISSION_SIZE_FRESH_MS. */
   sized?: { gb: number; whole: boolean; at: string; mtime?: number };
   /** w8726: what its last hand-over was judged to need (GB), and when: a warm take adds nothing to others' sums. */
-  admitted?: { gb: number; at: string };
+  admitted?: { gb: number; at: string; holder?: string; targetGB?: number };
 }
 
 /** w5885: work a freed slot's holder had left in it, kept on a branch of the shared clone (and pushed to origin when it could be). */
@@ -270,7 +270,7 @@ export interface FfuSlotDeps {
    * target, and take-sweep.log). `canAsk`: a take refused here may ask the daemon's first clean-up step once (ffu-slot's
    * main does, outside the lock, then looks again); `refused` and `asked` are that exchange's marks.
    */
-  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; waitUntil?: number };
+  admission?: { mode: () => AdmissionMode; sizeOf?: (dir: string) => TargetSize; log?: (line: string) => void; canAsk?: boolean; refused?: boolean; asked?: boolean; askLogged?: boolean; waitUntil?: number; judged?: { slot: string; gb: number; targetGB: number } };
   /**
    * w8597: the command lines of the machine's running processes, or undefined when they cannot be read (slotInUse then
    * frees nothing on the shorter limits). Read at most once per call that needs it; absent (tests): not readable.
@@ -990,7 +990,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
     max: d.max,
     slots,
     ...(unpushed.length ? { unpushedRescues: unpushed.map((r) => ({ branch: r.branch, holder: r.holder, slot: r.slot, at: r.at, due: rescueDue(d, r), ...(r.pushError ? { error: r.pushError } : {}) })) } : {}),
-    ...(line.length ? { waiters: line.map((w) => ({ session: w.session, since: w.since, seen: w.seen, ...(w.branch ? { branch: w.branch } : {}) })) } : {}),
+    ...(line.length ? { waiters: line.map((w) => ({ session: w.session, since: w.since, seen: w.seen, ...(w.branch ? { branch: w.branch } : {}), ...(w.disk ? { disk: true } : {}) })) } : {}),
   };
 }
 
@@ -1461,11 +1461,19 @@ function admissionSizer(d: FfuSlotDeps, a: NonNullable<FfuSlotDeps['admission']>
   };
 }
 
-/** w8726: the need its current take was judged to have, when that judgement belongs to this take (within a minute of it). */
-function admittedNeed(s: FfuSlot): number | undefined {
-  const at = Date.parse(s.admitted?.at ?? '');
+/**
+ * w8726: the need its current take was judged to have, when that judgement belongs to this take: written by the hand-over
+ * to this holder (within a minute of its take), and the target not shrunk since by more than half a GB (a clean-up that
+ * emptied it after the judgement makes the build cold again, so the cap no longer holds).
+ */
+function admittedNeed(s: FfuSlot, targetGB: number): number | undefined {
+  const m = s.admitted;
+  if (!m || m.holder !== s.holder) return undefined;
+  const at = Date.parse(m.at);
   const taken = Date.parse(s.takenAt ?? '');
-  return s.admitted && at >= taken - 60_000 ? s.admitted.gb : undefined;
+  if (!(at >= taken - 60_000)) return undefined;
+  if (m.targetGB !== undefined && targetGB < m.targetGB - 0.5) return undefined;
+  return m.gb;
 }
 
 /**
@@ -1480,6 +1488,7 @@ function admittedNeed(s: FfuSlot): number | undefined {
 function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[] | 'new', more?: () => FfuSlot[]): FfuSlot | undefined {
   const first = cands === 'new' ? undefined : cands[0];
   const a = d.admission;
+  if (a) a.judged = undefined; // a look's judgement, never an earlier look's
   const mode = a?.mode() ?? 'off';
   if (!a || mode === 'off') return first;
   const freeGB = d.freeGB(d.root);
@@ -1493,7 +1502,10 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
     const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch }) > 0;
     const others = !needs ? [] : st.slots
       .filter((x) => x !== s && !!x.holder && now - (Date.parse(x.takenAt ?? '') || 0) <= FFU_COLD_PENDING_MS && (x.holder === d.session || holderRuns(d, x.holder)))
-      .map((x) => ({ slot: x.id, gb: pendingGB({ targetGB: size(x).gb, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true, needGB: admittedNeed(x) }) }))
+      .map((x) => {
+        const t = size(x).gb;
+        return { slot: x.id, gb: pendingGB({ targetGB: t, takenMsAgo: now - (Date.parse(x.takenAt ?? '') || 0), live: true, needGB: admittedNeed(x, t) }) };
+      })
       .filter((x) => x.gb >= 0.5);
     return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB, others, warnGB: d.facts?.warnFreeGB });
   };
@@ -1520,8 +1532,9 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   if (v.fits || mode !== 'on') {
     log(v);
     if (!v.fits) d.say(`${admissionLine(mode, '', v)}; warn mode refuses nothing, the take goes on\n`);
-    // Third review: what this hand-over was judged to need, so others' sums charge a warm take nothing (pendingGB).
-    if (pick) pick.admitted = { gb: v.needGB, at: new Date(now).toISOString() };
+    // Third review: what this hand-over was judged to need, so others' sums charge a warm take nothing (pendingGB). Kept
+    // aside here and written on the slot only by a hand-over that completes (takeLocked), never by a look that is refused.
+    a.judged = pick ? { slot: pick.id, gb: v.needGB, targetGB: size(pick).gb } : undefined;
     return pick;
   }
   a.refused = true;
@@ -1884,6 +1897,11 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     delete pick.freedChecked;
     pick.usedAt = at;
     pick.cargoHome = recordedCargoHome(d, pick.id);
+    // w8726 (fourth review): the need admit judged, on the slot only now that this take has it.
+    const judged = d.admission?.judged;
+    if (judged?.slot === pick.id) pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB };
+    else delete pick.admitted;
+    if (d.admission) d.admission.judged = undefined;
     // A rescue is listed a fortnight; its branch stays until someone deletes it. One not on origin yet stays listed (w6803).
     if (st.rescues) st.rescues = st.rescues.filter((r) => !r.pushed || d.now() - Date.parse(r.at) < 14 * 24 * 3_600_000);
     // w7548: out of the line once it has a slot.
@@ -1893,6 +1911,18 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     writeSlotState(d.root, st);
     return pick.id;
   }
+}
+
+/**
+ * w8726: a take the disk refused in this process (not the daemon's, which asks by itself) asks the first clean-up step once,
+ * then looks again when that freed something, or when a wait is still owed: takeSlotWaiting left `waitUntil` for this, for
+ * `--wait N` and `--wait=N` alike.
+ */
+export async function retakeAfterAsk(argv: readonly string[], code: number, a: FfuSlotDeps['admission'], ask: () => Promise<boolean>, again: () => number): Promise<number> {
+  if (code !== 4 || argv[0] !== 'take' || !a?.refused || !a.canAsk || a.asked) return code;
+  a.asked = true;
+  const freed = await ask();
+  return freed || a.waitUntil !== undefined ? again() : code;
 }
 
 /** Keep the told marks a refused take set. */
@@ -2924,15 +2954,11 @@ if (isMainModule(import.meta.filename)) {
       if (answered !== undefined) return;
       armRunWatchdog();
       const d = realFfuSlotDeps();
-      const local = (dd: FfuSlotDeps = d) => ffuSlotMain(argv, dd);
+      // Fourth review: the look again runs with the deps the first run used (a broker fallback's lease: false).
+      let last = d;
+      const local = (dd: FfuSlotDeps = d) => ffuSlotMain(argv, (last = dd));
       let code = brokerWanted(argv, process.env, d) ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local();
-      // w8726: a take the disk refused here (not the daemon's, which asks by itself) asks the first clean-up step once, then
-      // looks again when that may have freed something, or when a wait is still owed (takeSlotWaiting left it for this).
-      if (code === 4 && argv[0] === 'take' && d.admission?.refused && d.admission.canAsk && !d.admission.asked) {
-        d.admission.asked = true;
-        const again = await askFirstCleanup(process.env, d.say);
-        if (again || argv.includes('--wait')) code = local();
-      }
+      code = await retakeAfterAsk(argv, code, d.admission, () => askFirstCleanup(process.env, d.say), () => local(last));
       const stop = failedSetupStdout(argv, code);
       if (stop) process.stdout.write(stop, () => process.exit(code));
       else process.exit(code);

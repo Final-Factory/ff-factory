@@ -633,7 +633,8 @@ clean-up pass could act. So before `takeLocked` hands a slot over (before any re
   (a taker in line looks every 30 s). The other holders' targets are walked only when the slot has a need.
 - **the room**: free disk, less what the other live holders' cold builds still have to write (a holder counts for an hour
   after its take, a guess from m3's three cold builds taking 22 to 40 min, and at most what its take was judged to need:
-  a warm take of its own branch adds nothing), less the machine's warning line
+  a warm take of its own branch adds nothing, unless its target has shrunk since, as a clean-up that emptied it makes the
+  build cold again; a take that was refused records nothing), less the machine's warning line
   (cleanup-facts.json `warnFreeGB`, the pool's `diskWarnGB`, else 15 GB).
 
 A slot the worker already holds is never judged. With several free slots, the first that fits is handed over (a full target
