@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { FfuSlotAutoSweep, staleSlotsOf, type FfuSlotSweepMode } from './ffuSlotAutoSweep.ts';
-import { FFU_SLOT_SWEEP_KILL_MS, runFfuSlotSweep } from './ffuSlots.ts';
+import { FFU_SLOT_RPC_OWNED, FFU_SLOT_SWEEP_KILL_MS, ffuSlotOwnedPaths, runFfuSlotSweep } from './ffuSlots.ts';
 import { staleOutputSettings } from '../server/staleOutput.ts';
 import type { FfuSlotsReport } from '../shared/types.ts';
 
@@ -141,4 +141,19 @@ test('w6803: a due unpushed rescue runs a sweep with no stale slot; a failed res
   await warn.a.onReport({ ...quiet, unpushedRescues: [{ ...rescue, due: true, error: 'GH007' }] });
   assert.equal(warn.sweeps(), 0);
   assert.equal(warn.logs.filter((l) => /auto sweep failed: rescue push of .* warn-only/.test(l)).length, 1, 'warn names it once');
+});
+
+test("w5616: the daemon's automatic sweep is marked as the daemon's own write, as the brokered run is", () => {
+  // The sweep takes the slots' lock (a ticket in .lock-line) and writes slots.json again. Unmarked, the slot-fence warn
+  // watch logs both as changes no slot owns (read from the code; m5's log does not show it apart from a take's lines).
+  const root = path.join(os.tmpdir(), 'ffw-root');
+  const owned = ffuSlotOwnedPaths(root);
+  assert.equal(owned.length, FFU_SLOT_RPC_OWNED.length);
+  for (const n of ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', 'take-sweep.log', 'repo']) assert.ok(owned.includes(path.join(root, 'ffu-sandboxes', n)), n);
+  assert.ok(!owned.some((p) => /slot\d+$/.test(p)), "a slot's own folder is its holder's, never the daemon's mark");
+  const daemon = fs.readFileSync(new URL('./daemon.ts', import.meta.url), 'utf8');
+  const sweep = daemon.slice(daemon.indexOf('private readonly ffuAutoSweep = new FfuSlotAutoSweep({'), daemon.indexOf("/** The machine's continuous clean-up"));
+  assert.match(sweep, /this\.sharedWrite\(\(\) => runFfuSlotSweep\(\{[^}]*\}\), ffuSlotOwnedPaths\(this\.cfg\.root!\)\)/);
+  const rpc = fs.readFileSync(new URL('./ffuSlots.ts', import.meta.url), 'utf8');
+  assert.match(rpc, /const owned = ffuSlotOwnedPaths\(o\.root\);/, 'the brokered run marks the same entries');
 });
