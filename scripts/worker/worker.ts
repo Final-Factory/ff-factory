@@ -2869,6 +2869,8 @@ export interface UpdateFlags {
   ffuFirstSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `deadSlotCacheMode` (w8594, the slot caches' removal of a dead slot cache), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
   deadSlotCache?: 'off' | 'warn' | 'on';
+  /** w8726: daemon.json `ffuTakeAdmissionMode` (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. */
+  ffuTakeAdmission?: 'off' | 'warn' | 'on';
   /** w8741: daemon.json `runnerTargetMode` (w6291, rule ffu-runner-target: an idle FFU CI runner's cargo target, its stale units then the 24 GB cap), every OS: off (the daemon's default), warn (lists what on would take, ffu-runner-sweep-warn.json counts misses) or on, which deletes. Takes effect at the daemon's next start. */
   runnerTargetCap?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json helperHeal: on (unset) is the heal, an unattended update that finds the machine off the installer's helper baseline (firewall rules, slot config, the portal's key) makes them again in one administrator prompt, asked again after a decline only when something new is missing; warn only reports, on every update and tools run; off says nothing. */
@@ -3175,8 +3177,8 @@ export function ffuSlotLeaseFlag(v: string | undefined): 'off' | 'on' | undefine
   return v;
 }
 
-/** `--ffu-take-sweep off|warn|on`, `--ffu-first-sweep`, `--dead-slot-cache` (w8623) and `--runner-target-cap` (w8741): anything else is refused, never guessed at. Exported for tests. */
-export function sweepModeFlag(flag: 'ffu-take-sweep' | 'ffu-first-sweep' | 'dead-slot-cache' | 'runner-target-cap', v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+/** `--ffu-take-sweep off|warn|on`, `--ffu-first-sweep`, `--dead-slot-cache` (w8623), `--ffu-take-admission` (w8726) and `--runner-target-cap` (w8741): anything else is refused, never guessed at. Exported for tests. */
+export function sweepModeFlag(flag: 'ffu-take-sweep' | 'ffu-first-sweep' | 'dead-slot-cache' | 'ffu-take-admission' | 'runner-target-cap', v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
   if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--${flag} is off, warn or on, not "${v}"`);
   return v;
@@ -3303,16 +3305,17 @@ export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'o
 }
 
 /**
- * daemon.json with the delete rules' switches set (w8623: ffuTakeSweepMode, ffuFirstSweepMode, deadSlotCacheMode; w8741: runnerTargetMode), every
+ * daemon.json with the delete rules' switches set (w8623: ffuTakeSweepMode, ffuFirstSweepMode, deadSlotCacheMode; w8726: ffuTakeAdmissionMode; w8741: runnerTargetMode), every
  * platform; one named stays as daemon.json has it otherwise. None is a HEAL key (shared/machineStandard.ts), so no
  * machineStandardKeep entry is made: the heal never raises them. Exported for tests.
  */
-export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateFlags, 'ffuTakeSweep' | 'ffuFirstSweep' | 'deadSlotCache' | 'runnerTargetCap'>): Record<string, unknown> {
+export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateFlags, 'ffuTakeSweep' | 'ffuFirstSweep' | 'deadSlotCache' | 'ffuTakeAdmission' | 'runnerTargetCap'>): Record<string, unknown> {
   return {
     ...config,
     ...(f.ffuTakeSweep ? { ffuTakeSweepMode: f.ffuTakeSweep } : {}),
     ...(f.ffuFirstSweep ? { ffuFirstSweepMode: f.ffuFirstSweep } : {}),
     ...(f.deadSlotCache ? { deadSlotCacheMode: f.deadSlotCache } : {}),
+    ...(f.ffuTakeAdmission ? { ffuTakeAdmissionMode: f.ffuTakeAdmission } : {}),
     ...(f.runnerTargetCap ? { runnerTargetMode: f.runnerTargetCap } : {}),
   };
 }
@@ -3860,6 +3863,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.ffuTakeSweep) say(`ffu take sweep: ${f.ffuTakeSweep}`);
   if (f.ffuFirstSweep) say(`ffu first sweep: ${f.ffuFirstSweep}`);
   if (f.deadSlotCache) say(`dead slot cache: ${f.deadSlotCache}`);
+  if (f.ffuTakeAdmission) say(`ffu take admission: ${f.ffuTakeAdmission}`);
   if (f.runnerTargetCap) say(`runner target cap: ${f.runnerTargetCap}`);
   if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
   if (f.machineConfig) say(`machine config: ${f.machineConfig}`);
@@ -5415,6 +5419,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the cleanup first step's sweep of the ffu slots) and deadSlotCacheMode (w8594, a dead slot cache); warn only logs what
              would go, on deletes, off is the way back; takes effect at the daemon's next start; default: as daemon.json has it, warn
              if it has none)
+            [--ffu-take-admission off|warn|on] (w8726, every OS: daemon.json ffuTakeAdmissionMode, ffu-slot take's admission by projected
+             disk need; warn only logs "would wait", on makes a take wait (exit 4) when the disk cannot hold the slot's cold build, off
+             is the way back; takes effect at the daemon's next start; default: as daemon.json has it, warn if it has none)
             [--runner-target-cap off|warn|on] (w8741, every OS: daemon.json runnerTargetMode (w6291, an idle FFU CI runner's cargo
              target: stale units, then the 24 GB cap); warn only logs what would go, on deletes, off is the way back; takes effect at
              the daemon's next start; default: as daemon.json has it, off if it has none)
@@ -5605,6 +5612,7 @@ export async function main(argv = process.argv.slice(2)) {
     const ffuTakeSweep = flags.has('ffu-take-sweep') ? sweepModeFlag('ffu-take-sweep', '') : sweepModeFlag('ffu-take-sweep', opts['ffu-take-sweep']);
     const ffuFirstSweep = flags.has('ffu-first-sweep') ? sweepModeFlag('ffu-first-sweep', '') : sweepModeFlag('ffu-first-sweep', opts['ffu-first-sweep']);
     const deadSlotCache = flags.has('dead-slot-cache') ? sweepModeFlag('dead-slot-cache', '') : sweepModeFlag('dead-slot-cache', opts['dead-slot-cache']);
+    const ffuTakeAdmission = flags.has('ffu-take-admission') ? sweepModeFlag('ffu-take-admission', '') : sweepModeFlag('ffu-take-admission', opts['ffu-take-admission']);
     const runnerTargetCap = flags.has('runner-target-cap') ? sweepModeFlag('runner-target-cap', '') : sweepModeFlag('runner-target-cap', opts['runner-target-cap']);
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
@@ -5653,6 +5661,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(ffuTakeSweep ? { ffuTakeSweep } : {}),
       ...(ffuFirstSweep ? { ffuFirstSweep } : {}),
       ...(deadSlotCache ? { deadSlotCache } : {}),
+      ...(ffuTakeAdmission ? { ffuTakeAdmission } : {}),
       ...(runnerTargetCap ? { runnerTargetCap } : {}),
       ...(helperHeal ? { helperHeal } : {}),
       ...(machineConfig ? { machineConfig } : {}),

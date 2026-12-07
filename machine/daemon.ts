@@ -121,6 +121,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
+import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
@@ -137,7 +138,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -566,6 +567,14 @@ export interface DaemonConfig {
    * Set for the daemon's own brokered takes and every agent it starts (FF_FFU_TAKE_SWEEP). Takes effect at the next start.
    */
   ffuTakeSweepMode?: 'off' | 'warn' | 'on';
+  /**
+   * w8726: daemon.json `ffuTakeAdmissionMode`, every OS: whether `ffu-slot take` waits when the disk cannot hold the cold
+   * build its hand-over will cause (machine/ffuSlotAdmission.ts). warn (the default): log "would wait: needs N GB, M GB free"
+   * in ffu-sandboxes/take-sweep.log and refuse nothing; on: ask the ffu first clean-up step, then answer exit 4 as "no free
+   * slot" does; off: nothing. Set for the daemon's own brokered takes and every agent it starts (FF_FFU_TAKE_ADMISSION).
+   * Takes effect at the next start. `ops_worker machine_update ffu_take_admission` writes it.
+   */
+  ffuTakeAdmissionMode?: 'off' | 'warn' | 'on';
   /**
    * w8594: daemon.json `deadSlotCacheMode`, every OS: what the slot caches' gone lane does with a dead slot cache (an idle light
    * folder's, or a just-gone sandbox's, untouched 2 h, no worker running or waited for there; machine/slotCaches.ts pruneDead).
@@ -1624,6 +1633,16 @@ export class Daemon {
         log(`ffu take sweep: could not write its mode file: ${(e as Error).message}`);
       }
     }
+    // w8726: the same three places for the take's admission by disk: the daemon's brokered takes, the start line, the file.
+    process.env[ADMISSION_VAR] = admissionModeOf(cfg);
+    log(admissionModeLine(cfg));
+    if (cfg.root) {
+      try {
+        writeAdmissionFile(cfg.root, admissionModeOf(cfg));
+      } catch (e) {
+        log(`ffu take admission: could not write its mode file: ${(e as Error).message}`);
+      }
+    }
     const ownerMode: unknown = cfg.runnerOwnership;
     // w7013: the runner environment heal's mode, said at start on every OS (it reads daemon.json again at every look)
     log(runnerEnvHealLine(cfg.runnerEnvHeal));
@@ -2424,7 +2443,7 @@ export class Daemon {
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
       // w6044 stage 3: a low trigger that meets a pass in flight that is not low runs the released ffu slots' first step alone.
-      firstAlone: (trigger, duringLow) => this.ffuFirstAlone(trigger, !!duringLow),
+      firstAlone: (trigger, duringLow, why) => this.ffuFirstAlone(trigger, !!duringLow, why),
     });
   }
 
@@ -2513,7 +2532,7 @@ export class Daemon {
    * w8603: beside a low pass too (`duringLow`), once that pass is past its own first step (m3, 2026-12-06: low and asked
    * passes sat up to 62 min in their own step while nothing took a released target).
    */
-  private async ffuFirstAlone(trigger: string, duringLow = false) {
+  private async ffuFirstAlone(trigger: string, duringLow = false, why?: string): Promise<{ removed: number; bytes: number } | undefined> {
     const guard = this.cleanupGuard();
     const mode = staleOutputSettings(this.cleanupSettings.staleOutput).mode;
     const startedAt = new Date().toISOString();
@@ -2521,7 +2540,7 @@ export class Daemon {
       mode,
       root: this.cfg.root ? [this.cfg.root, ...(this.cfg.extraRoots ?? [])] : undefined,
       guard,
-      first: this.ffuFirstStep(true, guard, `, alone during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'} (${trigger}${mode === 'on' ? '' : ', report-only'})`, trigger === 'critical'),
+      first: this.ffuFirstStep(true, guard, `, alone ${why ?? `during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'}`} (${trigger}${mode === 'on' ? '' : ', report-only'})`, trigger === 'critical'),
       busyNow: this.cleanupBusyNow(),
     });
     // The w6142 review: what the step alone frees shows in the clean-up history, not only in its log line.
@@ -2531,6 +2550,52 @@ export class Daemon {
       // w6166: the portal keeps it too, as it keeps every pass (portal_logs cleanup).
       this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
     }
+    return run ? { removed: run.removed.length, bytes: run.bytes } : undefined;
+  }
+
+  /** w8726: the last first clean-up step a take asked for, and the one in flight (every asker waits for the same one). */
+  private admissionCleanupAt = 0;
+  private admissionCleanup: Promise<{ again: boolean; say: string }> | undefined;
+
+  /**
+   * w8726: an `ffu-slot take` the disk could not admit asks for the ffu first clean-up step (the released slots' targets,
+   * w6044/w8603) before it waits. Only under daemon.json ffuTakeAdmissionMode "on"; at most one every
+   * ADMISSION_CLEANUP_EVERY_MS, and askers during one wait for that one. It removes what the step removes on a low tick,
+   * by the same rules and guard (nothing of a live holder's, nothing with the stale-output mode off). Answers a line for the
+   * taker, and whether the take should look again.
+   */
+  private takeFirstCleanup(session: string): Promise<{ again: boolean; say: string }> {
+    const root = this.cfg.root;
+    if (!root || liveAdmissionMode(root, { [ADMISSION_VAR]: admissionModeOf(this.cfg) }) !== 'on') return Promise.resolve({ again: false, say: '' });
+    // Second review: only for a take the disk refused (its session in line marked `disk`, which the refusal wrote), so no
+    // other caller can run the step (and only while it still asks: seen within WAITER_ACTIVE_MS).
+    if (!readSlotState(root).waiters?.some((w) => w.session === session && w.disk && Date.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS)) return Promise.resolve({ again: false, say: '' });
+    if (this.admissionCleanup) return this.admissionCleanup;
+    const now = Date.now();
+    if (now - this.admissionCleanupAt < ADMISSION_CLEANUP_EVERY_MS) return Promise.resolve({ again: false, say: '' });
+    const run = (async (): Promise<{ again: boolean; say: string }> => {
+      try {
+        const r = await this.cleaner.firstForTake('for a take the disk could not admit (w8726)');
+        const got = r.answer as { removed: number; bytes: number } | undefined;
+        const line = r.held
+          ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a timed run holds the clean-up, so none ran'
+          : !r.ran
+          ? 'ffu-slot: asked for the ffu first clean-up step (w8726): a clean-up pass is in its own first step or deciding whether the disk is low, so none ran beside it'
+          : `ffu-slot: asked for the ffu first clean-up step (w8726): ${got && got.removed > 0 ? `it freed ${(got.bytes / 1024 ** 3).toFixed(1)} GB of released slots' targets` : 'it removed nothing (nothing it may take, or the stale-output step is off or in dry-run)'}`;
+        log(`${line.replace(/^ffu-slot: /, 'ffu slots: ')} (for ${session})`);
+        // The 5 min spacing counts from a step that ran; a look again only when it freed something.
+        if (r.ran) this.admissionCleanupAt = now;
+        return { again: r.ran && !!got && got.removed > 0, say: `${line}\n` };
+      } catch (e) {
+        this.admissionCleanupAt = now;
+        log(`ffu slots: the first clean-up step a take asked for (w8726) failed: ${(e as Error).message}`);
+        return { again: false, say: '' };
+      } finally {
+        this.admissionCleanup = undefined;
+      }
+    })();
+    this.admissionCleanup = run;
+    return run;
   }
 
   /**
@@ -2975,6 +3040,8 @@ export class Daemon {
       ...(this.cleaner.last ? { low: !!this.cleaner.last.belowSoft } : {}),
       // w8691: the pool's critical line; ff-leftovers lists an idle FFU runner's job folder DELETE only with free space below it.
       ...(this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
+      // w8726: the pool's warning line; an ffu-slot take keeps a cold build from taking free disk below it (ffuSlotAdmission.ts).
+      ...(this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
@@ -5442,7 +5509,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**
@@ -5467,7 +5534,13 @@ export class Daemon {
         // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
         seed: (id) => seedCargoHome(process.env.CARGO_HOME || workerCargoHomeDir(root), slotLeaseCargoHome(root, id)),
         log,
+        firstCleanup: (session) => this.takeFirstCleanup(session),
       }),
+      // w8726: the same ask from a take that runs in the worker's own process (no lease): ffu-slot's main asks, then looks again.
+      [FFU_FIRST_CLEANUP_RPC]: async (c) => {
+        if (!c.sandbox) throw new RpcRefused(`${FFU_FIRST_CLEANUP_RPC}: only a sandbox worker's take asks for it`, 403);
+        return this.takeFirstCleanup(c.session);
+      },
     };
   }
 

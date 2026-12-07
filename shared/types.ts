@@ -788,7 +788,7 @@ export interface FfuSlotsReport {
    * `since` is when each first asked, `seen` when it last did. The portal offers one that has waited long a move to a computer
    * with a free slot (shared/capacity.ts ffuMoveOffers).
    */
-  waiters?: { session: string; since: string; seen: string; branch?: string }[];
+  waiters?: { session: string; since: string; seen: string; branch?: string; disk?: boolean }[];
 }
 
 /**

@@ -134,6 +134,12 @@
   With -Update (w8623): set daemon.json's deadSlotCacheMode (w8594, a dead slot cache), as ops_worker machine_update dead_slot_cache does, every OS. warn (the
   daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
   out: the install keeps what it has.
+
+.PARAMETER FfuTakeAdmission
+  With -Update (w8726): set daemon.json's ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS), as ops_worker
+  machine_update ffu_take_admission does. off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait
+  (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+
 .PARAMETER RunnerTargetCap
   With -Update (w8741): set daemon.json's runnerTargetMode (w6291, an idle FFU CI runner's cargo target: stale units, then
   the 24 GB cap), as ops_worker machine_update runner_target_cap does, every OS. off (the daemon's default) leaves it, warn
@@ -275,6 +281,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
     [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuTakeAdmission,
     [ValidateSet('off', 'warn', 'on')][string]$RunnerTargetCap,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
@@ -578,6 +585,7 @@ if ($Update) {
     if ($FfuTakeSweep) { $argv += @('--ffu-take-sweep', $FfuTakeSweep) }
     if ($FfuFirstSweep) { $argv += @('--ffu-first-sweep', $FfuFirstSweep) }
     if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }
+    if ($FfuTakeAdmission) { $argv += @('--ffu-take-admission', $FfuTakeAdmission) }
     if ($RunnerTargetCap) { $argv += @('--runner-target-cap', $RunnerTargetCap) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }

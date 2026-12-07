@@ -69,6 +69,11 @@ export interface CleanupFacts {
    */
   criticalFreeGB?: number;
   /**
+   * w8726: the pool's warning line (diskWarnGB). An `ffu-slot take` keeps the cold build it hands over from taking free
+   * disk below it (machine/ffuSlotAdmission.ts); absent (no pool, an older daemon): DISK_WARN_GB_DEFAULT.
+   */
+  warnFreeGB?: number;
+  /**
    * w8391: the daemon trims the Library seed's stale cache entries itself on every clean-up pass (machine/daemon.ts
    * trimSeedLibrary). A worker's `remove` of one failed with EPERM on m3 (422 rows, 8.3 GB): the shared lock (w5615) keeps
    * `seed` read-only to fenced workers on every OS (Seatbelt, Landlock, Windows labels). Set: ff-leftovers lists them as one KEEP row.

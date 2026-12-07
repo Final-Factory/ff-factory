@@ -97,7 +97,8 @@ slot you hold. Test: `server/ffuSlots.test.ts`, "one worker, two branches".
 `take` keeps the slot you already hold on that branch (with no `--branch`, the one you used last). Otherwise it picks a free slot: first one last used on your branch, then the
 one used most recently (the warmest target), a slot with no work to save before one whose holder's work must be rescued.
 It makes a new slot (a cold target) only when no slot is free. Exit 4 means no slot can be had now: all
-`FF_FFU_SLOTS_MAX` slots are held, or the drive has under 40 GB free. Exit 3 is any other failure.
+`FF_FFU_SLOTS_MAX` slots are held, the drive has under 40 GB free, or (admission `on`, w8726, below) the disk cannot hold
+the cold build the hand-over would start. Exit 3 is any other failure.
 
 **No free slot: wait, never build elsewhere** (w5885, lothsahn: "Update instructions so workers block on those slots
 instead of doing builds in temp directories to workaround and causing space issues"). Until w5885 the exit 3 message said
@@ -618,6 +619,49 @@ busy: its 02:49Z pass on 2026-12-06 planned nothing while about 10 GB of units u
 by hand). Each holder builds with its own `CARGO_HOME`, which is part of cargo's unit hash, so the last holder's units are dead
 weight to the next one when the home changed (the line says whether it did: under the lease and for a sandbox's own reused home it stays the same, and then the 1 h window may take units the next holder could reuse); a per-slot cargo home (`ffuSlotLease` `on`) would leave fewer of them. Recovery: `off` and restart
 the daemon (the file reaches running agents); a unit swept by mistake is rebuilt by the next build. From the portal: `ops_worker machine_update` with `ffu_take_sweep: "off"` (w8623).
+
+**A take is admitted by the disk its cold build needs (w8726, part of w8623).** The 40 GB check above covers only a NEW slot,
+yet a take of an existing slot whose target is empty, or was emptied by the clean-up, starts the same cold build: on m3 on
+2026-12-06 two or three cold builds started together and took the disk under its 10 GB critical line (17:18Z) before any
+clean-up pass could act. So before `takeLocked` hands a slot over (before any rescue or reset), `admit`
+(`machine/ffuSlots.ts`, numbers in `machine/ffuSlotAdmission.ts`) works out:
+- **what the hand-over is likely to write**: nothing for a target of 3.5 GB or more on the taker's own branch (a warm slot,
+  never refused); else a cold build less what the target holds. A cold build is **14 GB, measured on m3 on 2026-12-06**
+  (11 to 14 GB into a fresh target; 20 to 24 GB over a long session), **a guess on every other machine**. The target is
+  sized by a walk of at most 2 s that follows no link and counts a hard-linked file once; a walk cut off counts as a full
+  target, so a slow disk never makes a worker wait. A size is reused for 2 min while the target folder's mtime is unchanged
+  (a taker in line looks every 30 s). The other holders' targets are walked only when the slot has a need.
+- **the room**: free disk, less what the other live holders' cold builds still have to write (a holder counts for an hour
+  after its take, a guess from m3's three cold builds taking 22 to 40 min, and at most what its take was judged to need:
+  a warm take of its own branch adds nothing, unless its target has shrunk since, as a clean-up that emptied it makes the
+  build cold again; a take that was refused records nothing), less the machine's warning line
+  (cleanup-facts.json `warnFreeGB`, the pool's `diskWarnGB`, else 15 GB).
+
+A slot the worker already holds is never judged. With several free slots, the first that fits is handed over (a full target
+of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMode` (every OS):
+- `warn` (the default): refuses nothing. Every judged hand-over writes one line to `ffu-sandboxes/take-sweep.log`
+  (`<iso> ffu-slot w8726 admission (warn): fits|would wait|warm, nothing to check: needs N GB, M GB free (...) for <session>`),
+  and a would-wait one is said to the taker too.
+- `on`: a take that does not fit first asks the daemon for the ffu first clean-up step (the released slots' targets,
+  w6044/w8603; `CleanupRunner.firstForTake`, at most every 5 min, only with the stale-output step on, never beside a pass
+  still in its own first step, nor during a timed run's hold above its floor, and only for a session that slots.json shows
+  in line refused for disk), and looks again only when the step freed something. Still short, it answers as "no free
+  slot" does: exit 4 with the reason and the GB numbers, and the taker keeps its place in line, so `ffu-slot take --wait`
+  queues it, and `--wait N` (or `--wait=N`) keeps its N minutes across the ask. A taker waiting for disk (`disk` in the line) sets no slot
+  aside, but while it still asks every later take with a need waits behind it, whatever the free slots or the slots that
+  can be made (it needs the same room; w8597's order stands): only a warm take of its own branch, which needs none, goes
+  past it. The log gets a `waits` line when the wait starts (and in the worker's own process one more, `waits (after the
+  first clean-up step)`) and one `fits` line when it ends, so a wait's length is the time
+  between them. The step takes released slots' targets only, never a live holder's; one of them may be the very slot the
+  taker wanted, which then needs its whole cold build, so the step helps through the other released targets it frees.
+  A worker already holding a slot, at the machine's limit, whose free slots none fit waits too: its own clean slot is not
+  switched instead (accepted, fifth review).
+- `off`: no check.
+
+The daemon sets `FF_FFU_TAKE_ADMISSION` for its brokered takes and every agent, says the mode in its start line and writes
+`<root>/ffu-take-admission.json`, which every take reads first (as `ffu-take-sweep.json`). A take run by hand outside FF
+Factory checks nothing. Recovery: `off` and restart the daemon. From the portal: `ops_worker machine_update` with
+`ffu_take_admission: "on"` (or `"warn"`, `"off"`), which writes daemon.json for the daemon's next start.
 
 **Alone during a pass that is not low (w6044 stage 3).** A low-space tick, an asked pass or a critical one that meets a
 pass in flight that is not low (an hourly one) runs the first step alone, at low (`CleanupRunner`'s `firstAlone`,
