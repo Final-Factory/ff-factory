@@ -41,6 +41,16 @@ const SMALL_MODELS: ReadonlySet<string> = new Set(['sonnet', 'haiku']);
 export const autoModelRefusal = (cfg: { defaultModel: string }, model: string, who: string | undefined) =>
   `${who ? `${who}'s` : "the person's"} default model is Auto now (Settings, "Claude pool", the same setting set_default_model writes; read live at every start, never from your notes): leave model out and the worker starts on ${autoWorkerModel(cfg)}. ${model} needs model_reason "asked: <the person's words naming ${model} for this request>"${SMALL_MODELS.has(modelFamily(model)) ? ' or "small: <why you are sure the task is small>"' : ''}.`;
 
+/**
+ * w8888: the start line's model words when the person's default changed between start_agent reading it (`was`) and the
+ * worker's start reading it again (`now`): startWorker took `now`, so the line says that, not the note made from `was`.
+ */
+export function liveDefaultNote(cfg: { defaultModel: string }, note: string, was: string | undefined, now: string | undefined, who: string | undefined): string {
+  if (was === now) return note;
+  const whose = who ? `${who}'s` : "the person's";
+  return now ? ` on ${now} (${whose} default model)` : ` on ${autoWorkerModel(cfg)} (${whose} default model is Auto now)`;
+}
+
 /** At most this many characters of a reason are kept in the log. */
 export const MODEL_REASON_MAX = 200;
 

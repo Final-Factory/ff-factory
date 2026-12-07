@@ -103,3 +103,36 @@ test("w8628, w8744: the dispatcher's start with no request, on the system payer,
   const lid = loth.text.match(/agent (\S+)/)?.[1];
   assert.equal(sessions.get(lid!).info.model, 'sonnet', "lothsahn's default replaces the dispatcher's small: pick");
 });
+
+test("w8888: a start on the person's default reads it when the worker starts, not when start_agent began (a change in between wins)", async (t) => {
+  const { store, agents, call, sessions, dispatcher } = await setup(t);
+  const now = new Date().toISOString();
+  for (const id of ['w1', 'w2']) store.putWork({ id, title: `Work ${id}`, brief: 'Do it.', priority: 'normal', keys: [], requestedBy: LOTH, requesters: [], humanAsked: true, status: 'queued', createdAt: now, updatedAt: now, sessionIds: [], overlaps: [], asks: 0, log: [] });
+  store.workSeq = Math.max(store.workSeq, 2);
+  // The setting changes while start_agent places the worker (on 2026-12-07 a light folder took 55 s to make).
+  const inner = agents as unknown as { sharedSandboxProblem: (...x: unknown[]) => unknown };
+  const real = inner.sharedSandboxProblem.bind(agents);
+  let next: Record<string, string> | undefined;
+  inner.sharedSandboxProblem = (...x: unknown[]) => {
+    if (next) store.putSettings({ model: next });
+    return real(...x);
+  };
+
+  store.putSettings({ model: { lothsahn: 'fable' } });
+  next = {};
+  const toAuto = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it.', title: 'One', work_id: 'w1', model: 'fable', model_reason: "lothsahn's default model" });
+  assert.equal(toAuto.isError, false, toAuto.text);
+  const a = toAuto.text.match(/agent (\S+)/)?.[1];
+  assert.equal(sessions.get(a!).info.model, 'opus', 'set back to Auto during the start: the worker starts on Auto, not the stale fable');
+  assert.match(toAuto.text, /on opus \(Lothsahn's default model is Auto now\)/);
+  assert.ok(store.work.get('w1')!.log.some((l) => /on opus \(Lothsahn's default model is Auto now\)/.test(l)), 'the request log says the model it really started on');
+
+  next = { lothsahn: 'sonnet' };
+  store.putSettings({ model: {} });
+  const toSonnet = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Do it.', title: 'Two', work_id: 'w2' });
+  assert.equal(toSonnet.isError, false, toSonnet.text);
+  const b = toSonnet.text.match(/agent (\S+)/)?.[1];
+  assert.equal(sessions.get(b!).info.model, 'sonnet', 'a default picked during the start applies to it');
+  assert.equal(sessions.get(b!).info.modelAuto, 'opus', 'and a return to Auto moves it back');
+  assert.match(toSonnet.text, /on sonnet \(Lothsahn's default model\)/);
+});
