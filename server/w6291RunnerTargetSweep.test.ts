@@ -502,7 +502,7 @@ test('w8741: the daemon start line says runnerTargetMode and where it came from'
   assert.match(runnerTargetModeLine({ runnerTargetMode: 'yes' }), /: off \(daemon\.json runnerTargetMode "yes" is not "on", "warn" or "off"\)/);
 });
 
-test('w8741: a runner target without CACHEDIR.TAG (keep_target.sh made target/ after a cargo clean) counts by cargo\'s .rustc_info.json between jobs; the low prune still needs the tag', async (t) => {
+test('w8741: a runner target without CACHEDIR.TAG (keep_target.sh made target/ after a cargo clean) counts by cargo\'s .rustc_info.json between jobs', async (t) => {
   const root = install(t);
   const w = world(root);
   fs.rmSync(path.join(w.target, 'CACHEDIR.TAG'));
@@ -511,11 +511,33 @@ test('w8741: a runner target without CACHEDIR.TAG (keep_target.sh made target/ a
   assert.equal(isRunnerCargoTarget(w.target), true);
   assert.deepEqual(warnLines(root, await plan(root, { settings: WARN })).map((l) => l.path), [TARGET], 'warn lists it');
   assert.equal(targetItems(await plan(root, { settings: { runnerTargetMode: 'on' } })).length, 1, 'on plans it');
-  assert.equal(targetItems(await plan(root, { low: true, settings: { runnerTargetMode: 'on' } })).length, 0, 'the low prune (already enforcing, w8507) is unchanged: tag only');
-  fs.writeFileSync(path.join(w.target, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n');
-  assert.equal(targetItems(await plan(root, { low: true, settings: { runnerTargetMode: 'on' } })).length, 1, 'with the tag the low prune plans it as before');
   const notFile = path.join(root, 'x', 'target');
   fs.mkdirSync(path.join(notFile, '.rustc_info.json'), { recursive: true });
   assert.equal(isRunnerCargoTarget(notFile), false, 'a folder named .rustc_info.json is no mark');
   assert.equal(isRunnerCargoTarget(path.join(root, 'missing')), false);
+});
+
+test('w8825: the low prune (w8507) takes a runner target known only by .rustc_info.json by runnerTargetMode: off skips it, warn lists it, on takes it; a tagged one as before, whatever the mode', async (t) => {
+  const root = install(t);
+  const w = world(root);
+  const lowWarn = (p: { listed: { path: string; why: string }[] }) => p.listed.filter((l) => /^warn-only \(runnerTargetMode warn, w8825\): the low prune would take /.test(l.why)).map((l) => rel(root, l.path));
+  for (const mode of ['off', 'warn', 'on'] as const) {
+    assert.equal(targetItems(await plan(root, { low: true, settings: { runnerTargetMode: mode } })).length, 1, `tagged, ${mode}: the low prune plans it as before w8825`);
+  }
+  fs.rmSync(path.join(w.target, 'CACHEDIR.TAG'));
+  fs.writeFileSync(path.join(w.target, '.rustc_info.json'), '{"rustc_fingerprint":1,"outputs":{}}');
+  const unset = await plan(root, { low: true });
+  assert.equal(targetItems(unset).length, 0, 'unset (off): skipped, as before w8825');
+  assert.deepEqual(lowWarn(unset), []);
+  const off = await plan(root, { low: true, settings: { runnerTargetMode: 'off' } });
+  assert.equal(targetItems(off).length, 0, 'off is the way back');
+  assert.deepEqual(lowWarn(off), []);
+  const warn = await plan(root, { low: true, settings: WARN });
+  assert.equal(targetItems(warn).length, 0, 'warn removes nothing');
+  assert.deepEqual(lowWarn(warn), [TARGET], 'warn lists what the low prune would take');
+  assert.deepEqual(warnLines(root, warn), [], 'and not as the between-jobs rule');
+  const on = targetItems(await plan(root, { low: true, settings: { runnerTargetMode: 'on' } }));
+  assert.equal(on.length, 1, 'on takes its stale units');
+  assert.ok(on[0]!.members?.length, 'as members, never the whole target under the cap');
+  assert.equal(targetItems(await plan(root, { low: true, critical: true, settings: { runnerTargetMode: 'on' } })).length, 0, 'a critical pass does not prune: the whole-job-folder rule is its own (w8507)');
 });
