@@ -496,8 +496,8 @@ test('w8741: daemon.json runnerTargetMode reaches the plan through runnerFirstSe
 });
 
 test('w8741: the daemon start line says runnerTargetMode and where it came from', () => {
-  assert.equal(runnerTargetModeLine({}), "idle FFU runners' cargo targets between jobs (stale units, then the runner cap): off (the default) (w6291, w8741)");
-  assert.match(runnerTargetModeLine({ runnerTargetMode: 'warn' }), /: warn \(daemon\.json runnerTargetMode\) \(w6291, w8741\)$/);
+  assert.equal(runnerTargetModeLine({}), "idle FFU runners' cargo targets between jobs (stale units, then the runner cap): off (the default) (w6291, w8741); a low pass's prune of a target without CACHEDIR.TAG goes by it too (w8825)");
+  assert.match(runnerTargetModeLine({ runnerTargetMode: 'warn' }), /: warn \(daemon\.json runnerTargetMode\) \(w6291, w8741\); a low pass/);
   assert.match(runnerTargetModeLine({ runnerTargetMode: 'on' }), /: on \(daemon\.json runnerTargetMode\)/);
   assert.match(runnerTargetModeLine({ runnerTargetMode: 'yes' }), /: off \(daemon\.json runnerTargetMode "yes" is not "on", "warn" or "off"\)/);
 });
@@ -540,4 +540,32 @@ test('w8825: the low prune (w8507) takes a runner target known only by .rustc_in
   assert.equal(on.length, 1, 'on takes its stale units');
   assert.ok(on[0]!.members?.length, 'as members, never the whole target under the cap');
   assert.equal(targetItems(await plan(root, { low: true, critical: true, settings: { runnerTargetMode: 'on' } })).length, 0, 'a critical pass does not prune: the whole-job-folder rule is its own (w8507)');
+});
+
+test('w8825: an untagged runner target in a low pass: a runner running a job is never planned or listed, and the low first step (scope ffu-slots) follows runnerTargetMode too', async (t) => {
+  const root = install(t);
+  const w = world(root);
+  fs.rmSync(path.join(w.target, 'CACHEDIR.TAG'));
+  fs.writeFileSync(path.join(w.target, '.rustc_info.json'), '{"rustc_fingerprint":1,"outputs":{}}');
+  const lowWarn = (p: { listed: { path: string; why: string }[] }) => p.listed.filter((l) => l.why.startsWith('warn-only (runnerTargetMode warn, w8825)'));
+  for (const mode of ['warn', 'on'] as const) {
+    const busy = await plan(root, { low: true, settings: { runnerTargetMode: mode }, procs: [listener(root, 'r1', 100), worker(root, 'r1', 101, 100)] });
+    assert.equal(targetItems(busy).length, 0, `${mode}: a Runner.Worker runs, nothing planned`);
+    assert.equal(lowWarn(busy).length, 0, `${mode}: a Runner.Worker runs, nothing listed`);
+  }
+  const guard: CleanupGuard = { keep: [path.join(root, 'sandboxes'), path.join(root, 'repo')], inUse: [], home: path.join(root, 'home') };
+  const first = (settings: Partial<InstallLeftoverSettings>) =>
+    planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard, procs: [listener(root, 'r1', 100)], settings: { ...installLeftoverSettings({}), ...settings }, now: NOW, localWork: async () => false, low: true, scope: 'ffu-slots', alive: () => true, runnerLog: () => idleLog(NOW - HOUR) });
+  for (const firstMode of ['warn', 'on'] as const) {
+    const off = await first({ runnerFirstMode: firstMode, runnerTargetMode: 'off' });
+    assert.equal(targetItems(off).length, 0, `first step ${firstMode}, off: skipped`);
+    assert.equal(lowWarn(off).length, 0);
+    const warn = await first({ runnerFirstMode: firstMode, runnerTargetMode: 'warn' });
+    assert.equal(targetItems(warn).length, 0, `first step ${firstMode}, warn: nothing planned`);
+    assert.equal(lowWarn(warn).length, 1, `first step ${firstMode}, warn: listed`);
+  }
+  assert.equal(targetItems(await first({ runnerFirstMode: 'on', runnerTargetMode: 'on' })).length, 1, 'first step on, on: planned');
+  const both = await first({ runnerFirstMode: 'warn', runnerTargetMode: 'on' });
+  assert.equal(targetItems(both).length, 0, 'first step warn, on: the first step still only lists');
+  assert.equal(both.listed.filter((l) => l.why.startsWith('warn-only (runnerFirstMode warn, w8507)')).length, 1);
 });

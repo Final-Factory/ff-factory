@@ -250,7 +250,7 @@ export function runnerTargetModeLine(cfg: { runnerTargetMode?: unknown }): strin
   const v = cfg.runnerTargetMode;
   const mode = runnerFirstSettings(cfg).runnerTargetMode;
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerTargetMode)' : ` (daemon.json runnerTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
-  return `idle FFU runners' cargo targets between jobs (stale units, then the runner cap): ${mode}${said} (w6291, w8741)`;
+  return `idle FFU runners' cargo targets between jobs (stale units, then the runner cap): ${mode}${said} (w6291, w8741); a low pass's prune of a target without CACHEDIR.TAG goes by it too (w8825)`;
 }
 
 /** The daemon's start line for runnerFirstMode (w6547), so a person sees a daemon.json switch took. */
@@ -1824,7 +1824,7 @@ export async function planInstallLeftovers(o: {
   // over the cap once settled. Mode 'warn' (the default) plans nothing: it lists what 'on' would take and counts the units a later
   // pass found live again (runnerWarnFile), the measure of "zero misses" before enforcement flips the default.
   // w8507: a low pass that is not critical runs the same sweep on an idle runner (`low`, runnerLowMode 'prune') at
-  // runnerLowKeepHours instead of taking the whole job folder, whatever runnerTargetMode says; `listOnly` is the low first
+  // runnerLowKeepHours instead of taking the whole job folder, whatever runnerTargetMode says for a tagged target (an untagged one goes by it, w8825); `listOnly` is the low first
   // step in runnerFirstMode 'warn'. Defined before runnerJobs, which the first step's scope runs before the rest of the plan.
   const warn = s.runnerTargetMode === 'warn';
   const runnerWarn = warn ? readRunnerWarn(o.runnerWarnFile) : {};
