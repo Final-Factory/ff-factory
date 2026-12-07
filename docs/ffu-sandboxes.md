@@ -655,7 +655,7 @@ of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMod
   between them. The step takes released slots' targets only, never a live holder's; one of them may be the very slot the
   taker wanted, which then needs its whole cold build, so the step helps through the other released targets it frees.
   A worker already holding a slot, at the machine's limit, whose free slots none fit waits too: its own clean slot is not
-  switched instead (that would be a cold build in its own target all the same).
+  switched instead (accepted, fifth review).
 - `off`: no check.
 
 The daemon sets `FF_FFU_TAKE_ADMISSION` for its brokered takes and every agent, says the mode in its start line and writes
