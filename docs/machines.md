@@ -2734,7 +2734,14 @@ fewest agent slots. On a worker computer the daemon (`machine/timedRunner.ts` `w
   with the boot, so a pid that answers now is another process's. The boot is the earliest `wall clock - os.uptime` seen
   in this boot (`bootedAtMs`), kept in `<root>/daemon/boot-anchor.json` across daemon restarts and sampled each minute:
   a wall clock set forward moves `os.uptime`'s boot later by the step, and would make a live lock read as older than the
-  boot. A process with no anchor (anything but the daemon) keeps the old answer. The run's leases carry no `pid_created`: the
+  boot. At each start the daemon logs one line when the anchor file is an earlier boot's, `boot anchor: ... an earlier
+  boot's (w7207, warn-only: ...)`: once per restart of the computer, never for a daemon restart within a boot (w8850;
+  before it the line came only when the uptime test had missed the restart, so five real restarts left none). The line
+  says whether the anchor started again (the uptime went back: what happens today) or was kept (`kept`: the boot ran
+  less long than this one had at daemon start; the file then carries `suspect`, and only then). A restart whose clock was
+  set back past the last save logs `an earlier boot's that the save time misses` instead. Temp files that interrupted
+  saves left beside the anchor (`boot-anchor.json.<pid>.tmp`) are removed at daemon start. Warn-only: no line changes
+  which boot is used (enforce is w7228). A process with no anchor (anything but the daemon) keeps the old answer. The run's leases carry no `pid_created`: the
   daemon reads its owner's start from `ps -o lstart` (local time, so wrong by an hour in the repeated hour of a
   daylight-saving change, and moved by a Linux clock step), and `player_slots.py` would then free the live lease. EPERM still means a process with that pid runs (Windows: OpenProcess refused access; macOS and Linux: another
   user's), so it counts for a lock written after the boot. Only one written within 10 minutes before the boot (a clock

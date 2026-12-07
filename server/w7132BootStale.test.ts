@@ -194,11 +194,12 @@ test('w7207: an anchor saved before this boot began is an earlier boot\'s (power
   // a long boot, then a cut: the anchor file says boot BOOT, last saved at uptime 3 h
   initBootAnchor(file, BOOT + 60_000, 60);
   bootedAtMs(BOOT + 3 * 3600_000, 3 * 3600);
-  // a short boot after it: 20 min, cut again. Its uptime (20 min) is less than the saved 3 h: started again, no warning
+  // a short boot after it: 20 min, cut again. Its uptime (20 min) is less than the saved 3 h: started again, and since
+  // w8850 with the line that says the save-time rule saw this restart too (server/w8850BootAnchorWarn.test.ts)
   resetBootAnchor();
   const short = BOOT + 3 * 3600_000 + 30_000;
   assert.equal(initBootAnchor(file, short + 60_000, 60), short);
-  assert.equal(bootAnchorWarning, undefined);
+  assert.match(bootAnchorWarning ?? '', /an earlier boot's \(w7207, warn-only: the uptime, 60 s now, says so too/);
   bootedAtMs(short + 20 * 60_000, 20 * 60);
   // the next boot comes up 10 s after that cut and its daemon starts at uptime 25 min (longer than the short boot ran):
   // the uptime test alone takes the short boot's anchor; its last save (the short boot's minute 20) is before this boot began
