@@ -72,7 +72,7 @@ function world(t: { after: (fn: () => void) => void }) {
   return { root, remote };
 }
 
-function deps(root: string, session: string, o: { mode?: TakeAdmissionModeName; freeGB?: number; env?: NodeJS.ProcessEnv; live?: readonly string[]; owners?: object } = {}): FfuSlotDeps & { said: string[] } {
+function deps(root: string, session: string, o: { mode?: TakeAdmissionModeName; freeGB?: number; env?: NodeJS.ProcessEnv; live?: readonly string[]; owners?: object; resumable?: readonly string[]; when?: number } = {}): FfuSlotDeps & { said: string[] } {
   const said: string[] = [];
   const real = realFfuSlotDeps({ FF_WORKER_ROOT: root, FF_SESSION_ID: session, ...o.env });
   return {
@@ -80,8 +80,9 @@ function deps(root: string, session: string, o: { mode?: TakeAdmissionModeName; 
     procs: undefined,
     partialView: undefined,
     max: 2,
-    facts: { at: new Date(NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: [...(o.live ?? LIVE)], resumable: [], open: [], closed: [], ...(o.owners ? { owners: o.owners } : {}) } as FfuSlotDeps['facts'],
+    facts: { at: new Date(NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: [...(o.live ?? LIVE)], resumable: [...(o.resumable ?? [])], open: [], closed: [], ...(o.owners ? { owners: o.owners } : {}) } as FfuSlotDeps['facts'],
     freeGB: () => o.freeGB ?? 500,
+    ...(o.when ? { now: () => o.when! } : {}),
     ...(o.mode ? { admissionMode: () => o.mode! } : {}),
     write: () => {},
     say: (s) => void said.push(s),
@@ -108,7 +109,7 @@ test('w8623: mode on, low disk, another worker holds a slot: the take waits with
   const b = deps(root, B, { mode: 'on', freeGB: 20 });
   assert.throws(
     () => takeSlot(b, { remote }),
-    (e: unknown) => e instanceof NoFreeSlot && /slot2 is free, but 20\.0 GB is free on this disk and 1 other ffu slot\(s\) are in use \(slot1 \(aaaa1111\)\)/.test(e.message) && /\(w8623 take admission\)/.test(e.message) && /ffu-slot take --wait/.test(e.message),
+    (e: unknown) => e instanceof NoFreeSlot && /slot2 is free, but 20\.0 GB is free on this disk and 1 other worker\(s\) are building in ffu slots \(slot1 \(aaaa1111\)\)/.test(e.message) && /\(w8623 take admission\)/.test(e.message) && /ffu-slot take --wait/.test(e.message),
   );
   const after = readSlotState(root);
   assert.deepEqual(after.slots, before.slots, 'no holder field, branch, time or rescue of any slot changed');
@@ -137,14 +138,14 @@ test('w8623: mode warn (the default): the take goes through, says it would wait,
   const { root, remote } = crowded(t);
   const b = deps(root, B, { mode: 'warn', freeGB: 20 });
   assert.equal(takeSlot(b, { remote }), 'slot2');
-  const line = b.said.find((s) => s.startsWith('ffu-slot: warn-only (take admission warn, w8623): would wait: '));
+  const line = b.said.find((s) => s.startsWith('ffu-slot: warn-only (take admission warn, w8623): with the rule on this take would have waited: '));
   assert.ok(line, b.said.join(''));
-  assert.match(line, /slot2 is free, but 20\.0 GB is free on this disk and 1 other ffu slot\(s\) are in use \(slot1 \(aaaa1111\)\)/);
+  assert.match(line, /slot2 is free, but 20\.0 GB is free on this disk and 1 other worker\(s\) are building in ffu slots \(slot1 \(aaaa1111\)\)/);
   assert.doesNotMatch(line, /ffu-slot take --wait/, 'the advice is for a worker that waits');
   const logged = fs.readFileSync(path.join(slotsBase(root), TAKE_ADMISSION_LOG_FILE), 'utf8').trim().split('\n');
   assert.equal(logged.length, 1);
   const row = JSON.parse(logged[0]!);
-  assert.deepEqual({ ...row, at: typeof row.at }, { at: 'string', session: B, slot: 'slot2', freeGB: 20, busy: ['slot1'], mode: 'warn' });
+  assert.deepEqual({ ...row, at: typeof row.at }, { at: 'string', session: B, slot: 'slot2', freeGB: 20, building: ['slot1'], mode: 'warn' });
   assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot2')?.holder, B);
 });
 
@@ -154,7 +155,7 @@ test('w8623: the default with no mode file and no variable is warn, and a log th
   assert.equal(b.admissionMode?.(), 'warn');
   fs.mkdirSync(path.join(slotsBase(root), TAKE_ADMISSION_LOG_FILE));
   assert.equal(takeSlot(b, { remote }), 'slot2');
-  assert.ok(b.said.some((s) => s.includes('would wait')));
+  assert.ok(b.said.some((s) => s.includes('would have waited')));
 });
 
 test('w8623: mode off is as before, and so is mode on with enough disk', (t) => {
@@ -227,13 +228,27 @@ test('w8623 (first review): a slot whose holder is gone, or runs on no open requ
   }
 });
 
-test('w8623 (first review): a worker’s second slot is another build: on holds it up at low disk, warn logs it after the take', (t) => {
+test('w8623 (second review): a worker’s second slot is its own build, so it is not held up; a stopped holder or one idle past 25 min holds up nobody', (t) => {
+  {
+    const { root, remote } = crowded(t);
+    git(['push', '-q', remote, 'main:feat'], path.join(path.dirname(root), 'src'));
+    assert.equal(takeSlot(deps(root, A, { mode: 'on', freeGB: 20 }), { remote, branch: 'feat' }), 'slot2');
+  }
+  const own = () => ({ requests: [{ id: 'w1', status: 'active', with: true }] });
+  const owners = { [A]: own(), [B]: own(), [C]: own() };
+  for (const [what, o] of [
+    ['stopped with its request open, an hour on', { live: [B], resumable: [A], when: NOW + 60 * 60_000 }],
+    ['running but idle for 26 min', { when: NOW + 26 * 60_000 }],
+  ] as const) {
+    const { root, remote } = crowded(t);
+    assert.equal(takeSlot(deps(root, B, { mode: 'on', freeGB: 20, owners, ...o }), { remote }), 'slot2', what);
+  }
+});
+
+test('w8623 (second review): the warn line comes once the take went through', (t) => {
   const { root, remote } = crowded(t);
-  const work = path.join(path.dirname(root), 'src');
-  git(['push', '-q', remote, 'main:feat'], work);
-  assert.throws(() => takeSlot(deps(root, A, { mode: 'on', freeGB: 20 }), { remote, branch: 'feat' }), (e: unknown) => e instanceof NoFreeSlot && /slot2 is free, .*\(slot1 \(yours\)\)/.test(e.message));
-  const a = deps(root, A, { mode: 'warn', freeGB: 20 });
-  assert.equal(takeSlot(a, { remote, branch: 'feat' }), 'slot2');
-  const i = a.said.findIndex((s) => s.includes('would wait'));
-  assert.ok(i >= 0 && i === a.said.length - 1, 'the warn line comes once the take went through');
+  const b = deps(root, B, { mode: 'warn', freeGB: 20 });
+  assert.equal(takeSlot(b, { remote }), 'slot2');
+  const i = b.said.findIndex((s) => s.includes('would have waited'));
+  assert.ok(i >= 0 && i === b.said.length - 1, b.said.join(''));
 });
