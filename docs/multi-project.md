@@ -1,12 +1,37 @@
 # One portal, many projects (w8913)
 
-Status: plan, revised after the adversarial review in
-[multi-project-review.md](multi-project-review.md). Each stage below is its own pull request.
+Status: plan, second revision. It answers the adversarial review [multi-project-review.md](multi-project-review.md)
+(Fable 5.2, of commit f7eb59d1, findings F1 to F16). Stage S1 is built: PR #2070 (open on 2026-12-08). Each stage below is
+its own pull request. Line numbers in `server/` are S1's tree. A statement marked *[unverified]* was not checked
+against the code or the machines.
 
 Ben's ask (w8913, 2026-12-08), in short: stop peeling off a package and a portal for each new project. One portal shows
 a tab per project, the way Claude Desktop does. Each computer is registered once. Each project names the computers that
 take its work. Every project's agents can see what every computer is doing. Ben adds a person and ticks the projects
-they may see: Scott gets Wingman, Lothsahn gets Final Factory, and Ben gets everything.
+they may see: Scott gets Wingman, Cassidy gets Lens Scout, Lothsahn gets Final Factory, and Ben gets everything.
+
+## Review status
+
+| Finding (review) | Severity | Answered in | Status |
+|---|---|---|---|
+| F1. A cell's agents on the VM can read the hub's data | Blocker | §4.7 | designed; gates S2 |
+| F2. One origin lets a cell act as its visitors on the hub | Blocker | §4.2, §4.9 | designed: one origin, the hub owns headers and script. An origin per project waits on a probe (§4.9) |
+| F3. `/mcp` described wrongly, and ungated | Major | §4.1, §4.2 | partly settled in S1 (a key of a login without the Final Factory grant is refused); the rest designed, S2 |
+| F4. The hub's logic treats every login as a Final Factory person | Major | §3.2 | settled in S1 |
+| F5. Grant defaults fail open; "revert" is not an undo | Major | §3.2, §9 | settled in S1; rollback rule in §9 |
+| F6. Cell mode must turn off the host's singletons | Major | §4.8 | designed, S2 |
+| F7. The identity header, and remote cells | Major | §4.2, §4.6 | designed, S2 and S5a |
+| F8. Notifications across one origin | Major | §4.9 | designed, S2 |
+| F9. The page cache is keyed by user only | Major | §4.9, §8 | designed, S2 |
+| F10. A cell can block hub deploys | Major | §4.7 | designed, S2 |
+| F11. Migration loses in-flight work; undo not symmetric | Major | §5, §9.1 | designed, S5a and S5b |
+| F12. The child daemon's config | Major | §5 | designed, S3 |
+| F13. Nothing enforces a machine's total | Major | §5, §7 | designed, S3 |
+| F14. Backups and vault keys of cells | Minor | §4.7 | designed, S2 |
+| F15. The 404 rule leaks through `mcp` and `machine` | Minor | §4.2 | designed, S2 |
+| F16. The proxy must keep Origin, Host, CSRF and the base path | Minor | §4.2, §8 | designed, S2 |
+
+S2 and S5a do not start while a finding they are gated by (§9) is open.
 
 ## 1. What exists today
 
@@ -17,26 +42,33 @@ they may see: Scott gets Wingman, Lothsahn gets Final Factory, and Ben gets ever
   ([instances.md](instances.md)). *(sourced: the files named)*
 - **Five instances run this way on BEAST** today. They are listed in `F:/ffw/instances/instances.json`:
 
-  | Instance | Project | Folder | Port | Machines | Logins (role) | Requests | `data/` |
-  |---|---|---|---|---|---|---|---|
-  | lens-scout | Lens Scout (bryding/lens-scout) | F:/ffw/lens-factory | 8892 | beast, m3, m5 | ben (owner), cassidy (member) | 94 | 2.4 GB |
-  | light-tree | Light Tree (bryding/light-tree) | F:/ffw/ben-factory | 8891 | beast, m3, m5 | ben (owner) | 20 | 631 MB |
-  | left-to-solve | Left to Solve (bryding/left-to-solve) | F:/ffw/math-factory | 8893 | beast | ben (owner) | 15 | 478 MB |
-  | wingman | Wingman (bryding/wingman) | F:/ffw/wingman-factory | 8894 | m5 | ben (owner), scott (member) | 1 | 294 MB |
-  | audiology-demo | Ken Martin Audiology (a local origin.git) | F:/ffw/demos/audiology-demo | 8890 | beast | ben (owner) | none | 1 MB |
+  | Instance | Project (repo) | Folder | Port and address | Machines | Logins (role) | Requests | `data/` | GitHub token in its vault |
+  |---|---|---|---|---|---|---|---|---|
+  | lens-scout | Lens Scout (bryding/lens-scout) | F:/ffw/lens-factory | 8892, BEAST's Funnel on 443 | beast, m3, m5 | ben (owner), cassidy (member) | 94 | 2.4 GB | Ben's (`vault-ben-github`) |
+  | light-tree | Light Tree (bryding/light-tree) | F:/ffw/ben-factory | 8891, BEAST's tailnet address | beast, m3, m5 | ben (owner) | 20 | 631 MB | Ben's (`vault-ben-github`) |
+  | left-to-solve | Left to Solve (bryding/left-to-solve) | F:/ffw/math-factory | 8893, no `publicUrl` | beast | ben (owner) | 15 | 478 MB | none |
+  | wingman | Wingman (bryding/wingman) | F:/ffw/wingman-factory | 8894, BEAST's Funnel on 10000 | m5 | ben (owner), scott (member) | 1 | 294 MB | none (no vault file) |
+  | audiology-demo | Ken Martin Audiology (a local bare repo, `F:/ffw/demos/audiology-demo/origin.git`) | F:/ffw/demos/audiology-demo | 8890, BEAST's tailnet address | beast | ben (owner) | none | 1 MB | none |
 
-  Each instance also runs a second daemon on every machine in its list, so BEAST, M3 and M5 each run up to five
-  daemons. None of the instances sets `agentProvider`, so all of them run on Claude. *(measured: read each instance's
-  config.json and data folder, 2026-12-08)*
+  Every instance listens on `0.0.0.0`. Each also runs a second daemon on every machine in its list, so BEAST, M3 and M5
+  each run up to five daemons. None sets `agentProvider`, so all run on Claude. A run with no GitHub token for its
+  person falls back to the machine's own `gh` login ([vault.md](vault.md) §13) *[unverified: which account each
+  machine's `gh` login is]*. Lothsahn has no login on any instance. *(measured: each instance's config.json,
+  data/users.json and data/vault.json, 2026-12-08)*
 - **The legal harness** is the Aether Case Room on M5. It is a separate app, not an FF Factory portal, with its own
   chat history format. Its repo is `~/projects/save-aether`, local only. *(measured, and r76, w2931's report)*
-- **Everyone reads everything.** Roles are `owner` and `member` (server/auth.ts, data/users.json). A member acts only on
-  their own work (shared/actAccess.ts). No read path filters by user ([privacy.md](privacy.md)). *(sourced)*
-- **The main portal** is the VM `fff.tailedfcad.ts.net`: 2 vCPUs, 4 GiB of RAM. The portal itself peaks at 1.1 GB
-  resident. It deploys itself on every merge to main (server/autoDeploy.ts), and server/machineRollout.ts updates the
-  daemons. *(sourced: [portal-on-ffbox-host.md](portal-on-ffbox-host.md) §9)*
-- **The agy runtime** (w8912, [agy-runtime.md](agy-runtime.md)) is chosen per portal by `agentProvider`, either for every
-  role or one role at a time. A project on Gemini 4 Neon is a portal setting. This plan builds on that: a project's
+- **Before S1, everyone read everything.** Roles were `owner` and `member` (server/auth.ts, data/users.json). A member
+  acts only on their own work (shared/actAccess.ts). No read path filters by user ([privacy.md](privacy.md)). S1 added
+  grants (§3.2).
+- **The main portal** is the VM `fff.tailedfcad.ts.net`: 2 vCPUs, 4 GiB of RAM. The portal peaks at 1.1 GB resident. It
+  deploys itself on every merge to main (server/autoDeploy.ts), and server/machineRollout.ts updates the daemons.
+  Releases are folders, `/srv/fff/app/releases/<sha12>`, with `current` and `previous` links (deploy/vm/guest/fff-update:6-7).
+- **How the VM is reached.** Its only way in from outside is its own Tailscale Funnel, which serves
+  `https://fff.tailedfcad.ts.net` on 443 and proxies it to `127.0.0.1:8790`. There is no Caddy or other web front.
+  Funnel serves only the node's `ts.net` name, on 443, 8443 or 10000. The tailnet policy (Ben is its admin) lets
+  `tag:fff-portal` reach the machines on port 22, and BEAST for backups, and nothing else. *(sourced:
+  [portal-on-ffbox-host.md](portal-on-ffbox-host.md) §3 items 2 and 6, §4.1)*
+- **The agy runtime** (w8912, [agy-runtime.md](agy-runtime.md)) is chosen per portal by `agentProvider`. A project's
   runtime is its cell's `agentProvider`.
 
 ## 2. The choice: one process with a project id everywhere, or a hub with a cell per project
@@ -59,26 +91,30 @@ Placement would need the project at about 9 sites: `places()` and `placesWork()`
 (agents.ts:9145-9264). `cfg.repo` is read in 51 places, and the game repo is hardcoded in several.
 
 The dispatcher would be shared, and so would each person's orchestrator, so one transcript would mix projects. That is
-the leak Ben's grants exist to prevent. *(measured: two code maps of this commit, b291b7fc)*
+the leak Ben's grants exist to prevent. *(measured: two code maps of commit b291b7fc)*
 
 Under A, every new read path added later has to remember the filter. One that forgets leaks a project, quietly.
 
 **B. A hub with project cells.** The hub stays a single login and a single URL. Each project other than Final Factory
-runs as a **cell**: its own portal process, from the same app folder and commit, with its own config, data folder,
-vault, dispatcher, orchestrators and ledger. The hub starts each cell, routes `/p/<project>/…` to it, and tells it who
-the signed-in person is. Separation comes from separate folders and separate processes, not from filters, so a read
-path nobody remembered still reads only its own project's data. This is also the shape the instances already have
-(`new.ts`). What is new is one login, one URL, one daemon per machine, grants, and a shared view of the machines.
+runs as a **cell**: its own portal process, from the same release, with its own config, data folder, vault,
+dispatcher, orchestrators and ledger, and on the VM its own OS account (§4.7). The hub routes `/p/<project>/…` to it and
+tells it who the signed-in person is. A project's content is separated by folders, processes and accounts, not by
+filters, so a read path nobody remembered still reads only its own project's data. This is also the shape the
+instances already have (`new.ts`).
 
-**Chosen: B.** Final Factory stays in the hub's own process, unchanged, so the work that runs today is not touched at
-all. It is the hub's built-in project (`final-factory`). Every later project is a cell.
+The hub itself is still shared. It holds the logins, the push store, the origin and the MCP endpoint, and each of those
+needs a filter, as under A (review, "Was option A dismissed fairly?"). S1 put in the login filters (§3.2). §4.1 and §4.9
+list the rest.
+
+**Chosen: B.** Final Factory stays in the hub's own process, so the work that runs today is not touched. It is the
+hub's built-in project (`final-factory`). Every later project is a cell.
 
 What B costs:
 
 - **Memory.** One Node process per cell, about 150-300 MB each at a small ledger *(guess; S2 measures it on the VM)*.
-  Two cells fit in the VM's headroom. Past about 5 cells, the VM needs more RAM or the cells run on another host.
-  Remote cells (§4.6) already allow the second option.
-- **Code shared between projects.** Cells run the hub's commit, so every project gets the same FF Factory. A
+  Past about 5 cells, the VM needs more RAM or the cells run on another host (§4.6).
+- **An OS account, a systemd unit and an agent unit per cell on the VM** (§4.7), made by a root step.
+- **Code shared between projects.** Cells run the hub's release, so every project gets the same FF Factory. A
   project-specific feature is a project setting, as it is today.
 
 ## 3. Data model
@@ -92,185 +128,362 @@ What B costs:
     {
       "id": "wingman", "name": "Wingman",
       "cell": {
-        "dir": "/srv/fff/projects/wingman",   // config.json, data/, secrets/, claude-portal/
+        "dir": "/srv/fff/projects/wingman",   // owned by the OS account fff-wingman, mode 0700 (§4.7)
         "port": 7411,                          // loopback only
-        "url": null                            // or "http://beast.tailedfcad.ts.net:7400" for a remote cell (§4.6)
+        "url": null                            // or "http://<BEAST's tailnet address>:8894" for a remote cell (§4.6)
       },
-      "machines": { "m5": { "maxWorkers": 3 } },
+      "github": { "login": "bryding", "token": "vault-ben-github" },   // §3.4: a vault entry's name, never a token
+      "machines": { "m5": { "cap": 3, "reserve": 1 } },               // §5, §7
       "createdBy": "ben", "createdAt": "2026-12-08T…"
     }
   ]
 }
 ```
 
-- `id` is a slug, `[a-z0-9-]{2,32}`, and never changes. `final-factory` is reserved.
-- `machines` lists the computers that take the project's work. Each has a cap on how many of the project's workers run
-  there at once.
-- Final Factory's own machines are the hub's machine list, as today. Its entry has no `machines` field: every
-  enrolled machine takes Final Factory work, so nothing changes for it.
-- The cell's own `config.json` holds everything else about the project: `project`, `repo`, `agentProvider`,
-  `vault.githubRepos`, briefs and suggestions. The hub writes it when the project is created. The project's owners edit
-  it afterwards through the cell's own settings, as they do today.
+- `id` is a slug, `[a-z0-9-]{2,32}`, and never changes. `final-factory` is reserved. S1 reads `id`, `name`, `builtIn`
+  and `archived` (server/projects.ts); S2 adds the rest.
+- `machines` lists the computers that take the project's work, each with a cap and a reserve (§7).
+- Final Factory's entry has no `machines`: every enrolled machine takes its work, as today, under the parent daemon's
+  admission (§5).
+- The cell's own `config.json` holds the rest: `project`, `repo`, `agentProvider`, `vault.githubRepos`, briefs and
+  suggestions. The hub writes it when the project is created, and the project's owners edit it through the cell's
+  settings. The cell refuses edits to the keys the hub owns: `cellMode`, `basePath`, `publicUrl` and the GitHub identity.
 
-### 3.2 Users and grants: `<hub dataDir>/users.json`, extended
+### 3.2 Users and grants (S1, built)
 
-```jsonc
-{ "username": "scott", "role": "member",
-  "admin": false,
-  "projects": { "wingman": "owner" } }        // project id -> role there
-```
+S1 (PR #2070; server/auth.ts, [identity.md](identity.md) "Projects and grants") stores them this way:
 
-- **Missing `projects` reads as `{"final-factory": <role>}`.** That is exactly today's access. Lothsahn keeps
-  `owner` on Final Factory, the game, FFU, FFBox and FF Factory, because those are all the Final Factory project.
-- **`admin`** may create projects, create and delete logins, change grants and assign machines to projects. The first
-  owner (Ben) is made admin by the migration. Admin also means a grant to every project as owner: this is Ben's
-  portal.
-- The role is per project. A person can own Wingman and be a member of Final Factory.
-- **Grants are checked on every request.** A request reads the grant from the in-memory user table, which is reloaded
-  when the file changes, as `auth.userInfo` already is. Removing a grant takes effect at once, and the hub closes that
-  person's open sockets to that project (§4.2).
+- **Two files.** `data/users.json` holds Final Factory's logins and the admins. `data/people.json` holds the logins
+  with no Final Factory grant. Code from before S1 never reads `people.json`, so rolling back past S1 locks those
+  logins out instead of letting them into Final Factory.
+- **A record:** `{ "username": "scott", "hash": "…", "displayName": "Scott", "role": "member", "projects": { "wingman": "member" } }`.
+- **Normalised on every read** (`users()`). A `users.json` record without `projects` holds `{"final-factory": role}`,
+  as code before S1 reads it. A `people.json` record loses `admin` and any `final-factory` grant, whatever it says.
+  `writeExplicitGrants()` writes every record's grants out at each portal start, so a missing `projects` is read at
+  most until the next start. `projectRole` returns nothing for a login without a grant: it fails closed.
+- **The top-level `role`** is kept equal to the Final Factory grant (`syncRole`): the admin is an owner, and a login of
+  other projects only is a member. Code from before S1 reads the same role, so a rollback changes nobody's access.
+- **`admin`** (Ben) creates projects and logins, sets grants and assigns machines, and holds every project as owner.
+  Nothing sets it automatically: Ben is made admin by hand once S1 is deployed (`node server/user.ts ben --admin`).
+  `setGrants` refuses to leave no admin, or Final Factory without an owner.
+- **Grants are read on every request** from the files, so a change takes effect at once.
+
+**How S1 settles F4.** The hub's `Identity` is built from `auth.userInfos()`, which holds only the logins with a Final
+Factory grant, with their role there. So the app state's people list, the orchestrator set, `message_person` targets,
+the vault's people and device notices name only Final Factory people. `notifier.mayHear` drops a push to a login
+without the grant. An owner of Final Factory sees and decides only Final Factory people's browsers; the admin decides
+every login's (`decidesDevicesOf`). A login without the grant gets 403 "no access to this project" on every `/api`
+route but `/api/me`, `/api/projects` and `/api/admin/*`, no page socket, and a page listing its projects as `/p/<id>/`
+links. *(measured: S1's server/auth.ts and server/index.ts)*
+
+**How S1 settles F5.** Grants are explicit on every `users.json` record after the first start. Logins outside Final
+Factory live where old code never looks. The top-level role equals the Final Factory grant. One default stays on
+purpose: a `users.json` record with neither `projects` nor `role` (a hand edit) still reads as a Final Factory owner,
+exactly as code before S1 reads it. So nothing writes another project's login into `users.json` by hand: S5a imports
+logins through `auth.setUser` and `setGrants`, which put each record in its file (§9.1). The login paths older than S1
+(`server/user.ts` without `--projects`, `fffctl apikey issue --create-member` through server/memberKeys.ts:67) still
+make Final Factory logins, which is what they are for.
 
 ### 3.3 What a cell is told
 
 The hub sends each cell, over the internal channel (§4.5):
 
 - **The people.** Only the people with a grant to that project, with their display name and their role there. The
-  cell's `users.json` becomes a copy the hub writes. Its own login routes are refused.
+  cell's `users.json` becomes a copy the hub writes. Its own login, password and API-key routes are off.
 - **The census** (§6). The other projects show only as counts.
-- **A per-cell secret,** for checking the identity the hub asserts. It sits in `<cell dir>/secrets/hub-secret`, mode
-  0600.
+- **The settings the hub owns:** the GitHub identity (§3.4), `basePath` (`/p/<id>`) and `publicUrl`
+  (`<hub URL>/p/<id>`).
+- **A per-cell secret** for the signed identity (§4.2). The hub keeps its copy in `/srv/fff/secrets/cells/<id>`; the
+  cell's copy is `<cell dir>/secrets/hub-secret`, mode 0600, owned by the cell's account.
+
+### 3.4 Which GitHub account a project pushes as
+
+- `github.login` is the GitHub login the project's workers push and open pull requests as. `github.token` names a vault
+  entry of kind `github` in that project's own vault: the cell's, or the hub's for Final Factory. `projects.json` never
+  holds a token.
+- Today a run gets the GitHub token of the person its work is for, where `machines.githubFromVault` is on, else the
+  machine's `gh` login ([vault.md](vault.md) §13). §1 shows what each instance holds.
+- With `github` set, every run of the project, and the cell's own `gh` calls, use that token for the project's
+  repositories instead of the person's. A GitHub App installation still wins for the repositories it covers
+  ([github-apps.md](github-apps.md)). Without `github`, today's per-person rule holds.
+- Ben's projects push as Ben (`bryding`), with Ben's token in each project's vault. Final Factory has no `github`, so
+  nothing changes for it.
+- Only the admin changes `github`, on the Projects page. The hub sends it to the cell over `/internal/project`. When it
+  is saved, the cell checks that the token answers GitHub's `GET /user` with that login, and says so if not. Every
+  change is logged with who made it.
 
 ## 4. Where permissions are enforced
 
 The rule: **the hub decides who reaches a project, and the cell decides what that person may do inside it,** the way
-the portal decides today. A cell holds only its own data, so a cell has nothing to leak about another project.
+the portal decides today. A cell holds only its own data. The hub is shared, so it keeps its own filters (§4.1, §4.9).
 
 ### 4.1 The hub's own routes (Final Factory)
 
-Every route of the hub that serves Final Factory content needs the person to hold the `final-factory` grant. The check
-goes where login is checked today:
-
-| Path | Today | Under w8913 |
+| Path | Before S1 | S1 (built) and later |
 |---|---|---|
-| `/api/*` (index.ts:2895) | `auth.user(req)` | A login, plus the `final-factory` grant. These routes stay open without it: `/api/me`, `/api/projects`, `/api/logout`, `/api/set-password`, and the device routes about one's own devices. |
-| `/ws` page socket (index.ts:3022) | login and same origin | plus the grant |
-| `/live/<id>` (index.ts:3005) | `liveHub.canWatch` | plus the grant |
-| `/mcp` (index.ts:2727) | agent token | unchanged. Agent tokens are per portal, so a cell's agent token is unknown to the hub (§4.4). |
-| API keys (server/apikey.ts) | bound to a user | the user's grants apply, with the same check |
-| static files, `/set-password` | open | open. The SPA shell is the same for every project. |
+| `/api/*` | `auth.user(req)`: the session cookie | S1: a login plus the `final-factory` grant. Open without the grant: `/api/me`, `/api/projects`, `/api/admin/*` (which check the admin flag), and the branches before the gate: `/api/health`, `/api/login`, `/api/set-password`, `/api/logout`. `/api/intake/*` takes its own scoped key. |
+| `/ws` page socket | login and same origin | S1: plus the grant |
+| `/live/<id>` | `liveHub.canWatch` | S1: plus the grant |
+| `/mcp`, `/mcp/upload` (server/mcp.ts:66-82) | tailnet only, then an API key; a bound key acts as its login, an unbound one as the owner | S1: a key bound to a login without the grant is refused, because `routeMcp` looks the login up in `auth.userInfo`, which holds only Final Factory people. S2: an unbound key is refused once `projects.json` lists a second project. |
+| `/provider`, `/machine` | FFBox's provider, the daemons' links | unchanged: Final Factory's own |
+| static files, `/set-password` | open | open |
 
-The check is one function, `auth.mayEnter(user, projectId)`, used in each of those places. A test walks the route table
-and checks that a login without the grant gets 403 from every content route (§8).
+The first plan said `/mcp` takes an "agent token". No such token exists (review F3). `/mcp` serves people's remote
+Claude Code sessions with API keys, and API keys reach nothing under `/api/*`. Workers reach their tools over their
+daemon's machine link (`machine/daemon.ts`: `cfg.portalUrl` with `cfg.token`).
 
-### 4.2 The proxy to a cell: `/p/<id>/{api,ws,live,mcp,machine,provider}`
+Before S2 deploys, each unbound key is issued again as a key bound to its person. The portal logs how many unbound keys
+it holds at each start (server/index.ts, "unbound MCP key(s) act for the owner").
 
-The hub handles every `/p/<id>/…` request:
+The route sweep (§12) walks the `routes` table and, by hand, every branch the request handler takes before it: `/mcp`,
+`/mcp/upload`, `/api/intake/*`, `/provider`, `/machine`, `/live`, `/ws` and `/p/*`.
 
-1. **Who.** Agent and machine routes (`mcp`, `machine`) carry the cell's own credentials and pass through as they are:
-   the cell checks them (§4.4). Every other route needs a hub login (cookie or API key), and the person must hold a
-   grant to `<id>`. Without one, it answers 404 `no such project`. A 404 instead of a 403 keeps a project's existence
-   private.
-2. **What is stripped.** The hub removes `cookie`, `authorization`, and any `x-ff-*` header the browser sent. The cell
-   never sees a hub session or a key. A browser cannot forge an identity header, because the hub removes it.
-3. **What is added.** The hub adds `x-ff-user: <username>`, `x-ff-ts: <unix ms>` and
-   `x-ff-sig: HMAC-SHA256(secret, "<username>\n<ts>\n<method>\n<path>")`.
-4. **What the cell checks.** The request must come from loopback, or from the hub's tailnet address for a remote cell.
-   The signature must be valid and less than 30 seconds old, and the user must be in the hub's people list for this
-   cell. `auth.user(req)` in a cell returns that user. In a cell, the cookie and password paths are switched off
-   (`cell: true` in its config).
-5. **Sockets.** A page socket to a cell carries its user. When a grant is removed, the hub closes that person's sockets
-   to the cell, and the cell's next message about people does the same. The cell already closes a page whose login has
-   gone (index.ts `openPages`, w5533).
+### 4.2 The proxy to a cell: `/p/<id>/{api,ws,live,mcp,machine}`
+
+`provider` is not proxied: a cell has no FFBox provider (§4.8). The page, its scripts and every other static file under
+`/p/<id>/` come from the hub (§4.9), never from the cell.
+
+**Requests.**
+
+1. **Who.**
+   - `api`, `ws`, `live`: the hub's session cookie, and a grant to `<id>`.
+   - `mcp`: the hub applies `tailnetOnly` and the Funnel refusal itself, then takes a hub API key bound to a login with
+     a grant to `<id>`. Cells hold no API keys, and the key never reaches the cell.
+   - `machine`: the hub applies `checkMachineLink` (w5575's tailnet rule) itself, because `isMachineLinkPath` matches
+     only `/machine` (server/machineLinkGate.ts:34). It then pipes the link, and the cell checks the machine credential
+     as today.
+   - **One answer for no (F15).** Without a hub login or key, every path answers the same 401, whether or not the
+     project exists. With one, an unknown project and a project without a grant both answer 404 `no such project`.
+     For `machine`, the hub answers an unknown project with the same 401 body a cell gives a bad credential.
+2. **Stripped.** `cookie`, `authorization`, every `x-ff-*`, `x-forwarded-*`, `forwarded` and `tailscale-*` header the
+   client sent. The cell never sees a hub session or key, and a browser cannot forge an identity.
+3. **Kept (F16).** The original `Host` and `Origin`, and the content, range, caching and WebSocket upgrade headers.
+   The hub runs the same-origin test on `ws` and `live` upgrades itself, and refuses an upgrade with no `Origin`. It
+   applies the CSRF content-type rule to non-GET `/p/<id>/api/*`, since its own rule matches only paths starting
+   `/api/` (index.ts:2831-2842). The cell sees the path without `/p/<id>` and runs both checks again.
+4. **Added.** `x-ff-user`, `x-ff-ts` (unix ms), `x-ff-nonce` (128 random bits), `x-ff-reach` (`tailnet`, `funnel` or
+   `outside`, as the hub's own `tailnetOnly` judged the request) and
+   `x-ff-sig: HMAC-SHA256(cell secret, "v1\n<cell id>\n<user>\n<ts>\n<nonce>\n<reach>\n<method>\n<path and query as the cell sees them>")`.
+5. **Checked by the cell (F7).** The socket's peer address (`req.socket.remoteAddress`), never `clientAddress()` and
+   never a forwarded header: loopback for a local cell, the hub's tailnet address for a remote one (§4.6). Then a valid
+   signature under 30 seconds old, a nonce not seen in the last 60 seconds, and a user in the hub's people list for
+   this cell. In cell mode, the cell's tailnet-only checks (server/remoteChat.ts:58-65) read the signed `reach`, so a
+   Funnel request the hub passed on is still a Funnel request to the cell.
+6. **Sockets.** A page socket to a cell carries its user. When a grant is removed, the hub closes that person's
+   sockets to the cell, and the cell's next message about people does the same. The cell already closes a page whose
+   login has gone (index.ts `openPages`, w5533).
+
+The signed string has no body digest, which the review asked for. The nonce makes a captured header single-use, the
+channel is loopback or WireGuard, and a digest would make the hub hold every upload before sending it.
+
+**Responses (F2).** The hub owns every header a cell's response carries to a browser:
+
+- dropped: `set-cookie`, `service-worker-allowed`, `clear-site-data`, `content-security-policy*`, `access-control-*`,
+  `refresh` and `link`;
+- forced: `x-content-type-options: nosniff` on every response, and on every response that is not JSON or an event
+  stream, the hub's `FILE_CSP` (`default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox`,
+  index.ts:2139);
+- retyped: a JavaScript or WebAssembly type becomes `application/octet-stream`, since no cell route serves script.
 
 The proxy is plain Node: `http.request` for HTTP and a raw socket pipe for upgrades. It adds no dependency. Uploads
-stream through. Large state messages pass through unchanged, since the cell's per-message deflate goes end to end over
-the pipe.
+stream through. Bodies are not touched, so large state messages keep the cell's per-message deflate end to end.
 
 ### 4.3 The data a cell holds, and why each is private
 
 | Data | Where it lives | Why another project cannot read it |
 |---|---|---|
-| Ledger (work.json), state, sessions | the cell's `data/` | another process, another folder; the hub never serves it |
+| Ledger (work.json), state, sessions | the cell's `data/` | another process, folder and (on the VM) OS account; the hub never serves it |
 | Transcripts and transcript search | the cell's `data/transcripts` | `search_transcripts` and `agent_transcript` read only their own portal's folder |
-| Attachments, uploads, reports, review media | the cell's `data/` | served only by the cell's routes, behind the proxy's grant |
-| Vault (Claude, agy, GitHub and Steam entries) | the cell's own `vault.json` and `secrets/` | another file; each cell has its own key |
+| Attachments, uploads, reports, review media | the cell's `data/` | served only by the cell's routes, behind the proxy's grant and response rules |
+| Vault (Claude, agy, GitHub and Steam entries) | the cell's `vault.json` | its own key, `/etc/fff/cells/<id>/vault.key` (§4.7) |
 | Orchestrator memory | the cell's `data/orchestrator-memory` | as above |
-| Discord, FFBox and the nightly lab | the hub only (the Final Factory project) | a cell has no FFBox intake: `/api/intake/*` exists only on the hub |
-| Notifications (ntfy, push) | each portal's own | a cell notifies only the people it was told about |
+| Discord, FFBox, the nightly lab, the ops worker | the hub only | a cell runs none of them (§4.8) |
+| Notifications | the hub only: one key pair and one subscription store | a cell hands its notices to the hub, which checks the grant at send time (§4.9) |
 
 ### 4.4 Agents and machines
 
-- **Agent tokens.** Every portal issues and checks its own agent tokens. A Wingman worker's MCP calls go to
-  `<hub>/p/wingman/mcp`, and the hub pipes them to the Wingman cell. The same token at the hub's `/mcp` is unknown
-  there, and is refused.
+- **Agents.** A worker's tools ride its daemon's machine link. A Wingman worker's daemon is Wingman's child daemon,
+  which dials `<hub>/p/wingman/machine`, so its calls reach only the Wingman cell. A person's remote Claude Code uses
+  `/p/wingman/mcp` with a hub API key (§4.2).
 - **Machine credentials, per project.** When Ben assigns M5 to Wingman, the hub:
   1. asks the cell to issue a machine credential for `m5` (the code `vaultCli machine-credential issue` runs today);
   2. sends it to M5's daemon over M5's own link, as a `project-assign` message;
   3. records the assignment.
 
-  M5's daemon starts a child daemon for Wingman (§5) with that credential. The child dials
-  `<hub>/p/wingman/machine`. The hub applies the tailnet rule (`checkMachineLink`, w5575) and pipes the link to the
-  cell, which checks the credential the way it does today.
+  M5's daemon starts a child daemon for Wingman (§5) with that credential. Unassigning reverses this: the hub tells the
+  daemon to stop the child, and tells the cell to revoke the credential. A cell knows only the credentials of the
+  machines assigned to it, and a Wingman credential cannot open Final Factory's `/machine`, because the hub's machine
+  store never had it.
+- **Workers on a shared machine.** The worker guard (server/guard.ts, the worker fence) confines writes to the worker's
+  sandbox. Reads are not fenced: a worker can `cat` a file in another project's folder on the same disk. This is true
+  today with separate instances, and the guard is a seatbelt, not a boundary ([privacy.md](privacy.md)). An OS account
+  per project on worker machines is a follow-up (§10). On the VM it is not deferred (§4.7), because portal-side agents
+  hold read tools by design.
 
-  Unassigning reverses this: the hub tells the daemon to stop the child, and tells the cell to revoke the credential.
-  A cell therefore knows only the credentials of the machines assigned to it. A Wingman credential cannot open
-  Final Factory's `/machine`, because the hub's machine store never had it.
-- **Workers on a shared machine.** A Wingman worker on M5 runs under a child daemon whose root, sandboxes and Claude
-  folder sit under `<M5 root>/projects/wingman`. The worker guard (server/guard.ts, the worker fence) confines writes
-  to that root. Reads are not fenced: a worker can `cat` a file in another project's folder on the same disk. This is
-  true today with separate instances, and the guard is a seatbelt, not a boundary ([privacy.md](privacy.md)). The
-  real boundary on a shared machine is an OS account per project. This plan leaves that for a later request, which is
-  noted in §10.
+### 4.5 The hub-cell channel
 
-### 4.5 The hub ↔ cell channel
-
-The hub calls `http://127.0.0.1:<port>/internal/*` with the HMAC header. The cell refuses `/internal/*` from anywhere
-else, and the hub never proxies `/internal`.
+The hub calls `http://<cell>/internal/*` with the signed headers of §4.2 (user `hub`). The cell refuses `/internal/*`
+from any other peer, and the hub never proxies `/internal`. Cells never call the hub: the hub opens every connection.
+Each call carries a channel version, and both sides accept the current and the previous one, so a hub and a cell may
+run different releases for a while (§4.7).
 
 | Call | Purpose |
 |---|---|
 | `PUT /internal/people` | the people with a grant here, with their roles |
+| `PUT /internal/project` | the settings the hub owns: GitHub identity, `basePath`, `publicUrl`, `cellMode` |
 | `PUT /internal/census` | the machine census (§6), every 15 s |
 | `POST /internal/machine-credential` | issue or revoke a credential for a machine |
+| `GET /internal/notices` | a long-lived stream of the cell's notices for the hub to send (§4.9) |
 | `GET /internal/badge` | counts for the tab bar: needs-attention and waiting on you, per person; no titles |
 
 ### 4.6 Remote cells
 
-A cell may run on another host (`cell.url`). The proxy then goes over the tailnet with the same signed headers. The
-cell accepts them only from the hub's tailnet address. Stage S5a (§7) uses this to bring the running Wingman portal on
-BEAST under the hub without moving its data first.
+A cell may run on another host (`cell.url`), reached over the tailnet with the signed headers of §4.2. S5a uses this to
+put the running instances on BEAST under the hub before their data moves.
 
-## 5. Machines: registered once, one daemon each
+- **The hub does not trust a remote cell (F7).** On a worker machine (BEAST, M5) every agent there can read the cell's
+  files, its `hub-secret` included (§4.4). That exposes that one project, as today. It never exposes the hub: the
+  secret is per cell, and the hub treats the cell's responses by the rules of §4.2.
+- **A remote cell accepts only the hub's tailnet address,** judged by the socket's peer. It refuses loopback, so an
+  agent on the same machine that read the secret cannot use it, and traffic from that machine's `tailscale serve` or
+  Funnel (which arrives from loopback) cannot reach it.
+- **Before an instance becomes a remote cell:** its Funnel or serve entry comes off (Lens Scout's on BEAST's 443,
+  Wingman's on BEAST's 10000); `trustProxy` goes off; it keeps its port for the hub only.
+- **The tailnet policy** lets `tag:fff-portal` reach only the machines' port 22 and BEAST for backups (§1). Ben, as
+  tailnet admin, adds a grant for each remote cell's port.
+- Hub-to-cell traffic is plain HTTP inside WireGuard.
 
-- A machine enrolls once, with the hub, exactly as it does today. Its daemon is the **parent**. It keeps running Final
-  Factory's work as now, and its config and folders do not change.
-- When the hub assigns the machine to a project, the parent writes `<root>/projects/<id>/daemon.json`, built from its
-  own config:
-  - `root` is that folder;
-  - `portalUrl` is `<hub>/p/<id>`;
-  - the credential is the one the hub sent, in `<root>/projects/<id>/secrets/machine-token`;
-  - `repoPath` is none, so the child runs light folders only (game sandboxes stay Final Factory's);
-  - the agent-slot count is the project's cap;
-  - it has its own `CLAUDE_CONFIG_DIR`.
+### 4.7 A cell on the VM
+
+- **An OS account per cell (F1).** `fff-<id>` owns `/srv/fff/projects/<id>`, mode 0700. The cell's portal runs as that
+  account in its own unit, `fff-cell@<id>.service`. It reads the release folder it runs (public code) and nothing else
+  under `/srv/fff`. Before the first cell starts, S2 checks that `/srv/fff/data`, `secrets`, `config` and `home` are
+  closed to other accounts *[unverified: their modes today]*.
+- **Its agents in their own unit and views (F1).** Each cell gets an agent socket and unit template of its own
+  (`fff-<id>-agent.socket`, `fff-<id>-agent@.service`), made from `fff-agent@.service.in`, whose views hold only the
+  cell's folders and nothing of `/srv/fff/data`. The hub's unit stops `fff-agent@*.service` before each start
+  (fff-portal.service:33); that pattern does not match the cells' names, so a hub restart no longer kills a cell's
+  agents.
+- **No fallback (F1).** When the launcher refuses, a cell's agent does not start, and the cell's owners and the admin
+  are told. A cell never runs an agent as its portal account, as the hub can today (`tokenPipeSpawner`,
+  server/agentAccount.ts:456).
+- **Until this exists, no project with a person outside Final Factory runs as a local cell.**
+- **Creating a cell takes root.** The hub writes a request file that a root path unit acts on, the way
+  `data/update.wanted` starts `fff-update` today (fff-update.path). `fffctl cell create <id>` adds the account, the
+  folder, the units, the vault key and the hub secret. `fffctl cell archive <id>` stops the units and keeps the folder.
+- **Supervision (F10).** `fff-cell@<id>` has a `MemoryMax` set from S2's measurement, `Restart=on-failure` and a start
+  limit of 5 starts in 10 minutes. Past that it stays down, its tab says "<name> is not running", and the admin is
+  told. A hub restart does not restart cells. Their page sockets and machine links drop with the hub and reconnect.
+- **Deploys (F10).** The hub's verify (`fff-update`) never looks at cells. After the hub is verified, the cells
+  restart one at a time onto the new release, each after draining its own coordinator turns. A cell that was healthy
+  on the previous release and fails on the new one, with its config unchanged, goes back to the previous release
+  alone, and the admin is told. A cell never rolls the hub back. For `/p/<id>/` the hub serves the web build of the
+  cell's own release, so the page always matches its cell.
+- **Backups (F14).** `fff-backup` archives `projects` beside `config data agents home secrets` (fff-backup:54). Each
+  cell's vault key is `/etc/fff/cells/<id>/vault.key`, root's and outside `/srv/fff`, so the backup's key check passes.
+  It reaches the cell by `OpenFile=`, as the hub's key does (fff-portal.service:55). S2 adds one cell to
+  `fff-backup-drill`.
+
+### 4.8 What a cell does not run (F6)
+
+One switch, `cellMode`, set by the hub (§4.5) and read where each service is built. A test starts a cell and checks
+that none of the "off" rows runs.
+
+| Service | Built at | In a cell |
+|---|---|---|
+| Ops worker (root tools on the VM; its people `lothsahn` and `ben` are fixed) | agents.ts:1329, opsWorker.ts:50-55 | off |
+| AutoDeploy | index.ts:4019-4021 (`systemdSupervised()`) | off |
+| Machine rollout | server/machineRollout.ts | off: the parent daemon restarts children (§5) |
+| FFBox provider (`/provider`) and Max | index.ts:364-366 | off, and not proxied |
+| Intake (nightly, FFBox, Discord), bug threads, lab fixtures | index.ts:732, :1103-1143 | off |
+| Outside watch, host health, path health, unit watchdog | index.ts:538, :965, :1042, :1067 | off: they watch the host |
+| Backup trigger | the host's | off |
+| Push keys and subscriptions | notify.ts:72-79 | off: the hub's (§4.9) |
+| Logins, passwords, API keys, device approval | auth.ts | off: the hub's |
+| Bench holds, timed runs, Unity slots | index.ts:602-628, :686 | off: machine-wide, the parent daemon's (§5) |
+| Dispatcher, orchestrators, ledger, vault, data guard, GitHub tokens | | on: the cell's own |
+
+Wingman's instance today has `auto-deploy.json`, `intake.json`, `max.json`, `ffu-postmerge.json` and
+`machine-rollout.json` in its data folder, so these services start in an instance portal now *(measured; whether each
+acts there is not checked)*.
+
+### 4.9 The browser: one origin (F2, F8, F9)
+
+**What the deployment allows** (§1): one public name, `fff.tailedfcad.ts.net`, through Funnel, which serves only the
+node's `ts.net` name and the ports 443, 8443 and 10000. There is no front that could give `wingman.<host>`. Ports
+would give two more origins, not six, and cookies ignore the port, so a port would separate script and storage but
+not the session cookie.
+
+**Chosen: one origin, and the hub owns what the browser runs.**
+
+- The hub serves the page, scripts, styles, workers and manifest for every project from its release folders. The
+  proxy carries data only (§4.2).
+- The page's CSP names script sources by path: `script-src 'self'` (server/webStatic.ts:97-114) becomes the hub's
+  `/assets/`, `/voice-tap.js` and `/sw.js`, and `worker-src` becomes `/sw.js`. Nothing under `/p/` can then run as
+  script on the hub's origin, even through markup injected into the page.
+- The proxy owns response headers (§4.2).
+- What is left is a bug in the page that turns a cell's JSON into markup. The one `innerHTML` site is Mermaid's SVG,
+  drawn with `securityLevel: 'strict'` (web/src/components/Mermaid.tsx:12). That is the exposure the page already has
+  to agent text.
+
+**Why not an origin per project now.** No host name per project exists, and each origin would need its own login
+hand-off, device approval and push subscription. If a probe shows Funnel serves a Tailscale Service name
+(`wingman.tailedfcad.ts.net`), a later stage (S7) gives each project its own name, with the hub's session cookie
+host-only and a signed one-time hand-off; the rules above stay *[unverified: Funnel on Service names]*.
+
+**Push (F8).** One VAPID key pair and one subscription store, the hub's (`data/vapid.json`, notify.ts:72-79). The hub
+reads each cell's notices (§4.5) and sends them with the project's id and path, after checking the grant at send time
+(S1's `mayHear` does this for the hub's own notices). The service worker's click opens the path in the payload
+(web/public/sw.js opens `/` today). The manifest keeps `start_url` and `scope` `/`. The hub's `/` shows a login without
+the Final Factory grant its projects, as S1 does.
+
+**Saved state (F9).** The project id goes into every key the page stores: the IndexedDB `ff-page` key `last`
+(web/src/pageCache.ts), the `ffsb.kept.*` drafts (web/src/keep.ts), `ffsb.meters` and the service worker's cache, and
+into `holdsOwnCopy` (shared/pageCache.ts:62). The base-path helper (§8) builds them. When `/api/projects` stops listing
+a project, the page deletes that project's keys.
+
+## 5. Machines: registered once, one daemon per project
+
+- A machine enrolls once, with the hub, as today. Its daemon is the **parent**. It keeps running Final Factory's work,
+  and its config and folders do not change.
+- When the hub assigns the machine to a project, the parent writes the child's `daemon.json`:
+  - `root` is a sibling of the parent's root, `<parent of root>/ff-<id>`, never inside it (F12). For an instance that
+    moves (S5b), it is that instance daemon's existing root, adopted in place (F11);
+  - `appDir` is `<root>/daemon`, always derived and never copied from the parent's config (machine/daemon.ts:795);
+  - `portalUrl` is `<hub>/p/<id>`, and the credential is the one the hub sent, in `<root>/secrets/machine-token`;
+  - `repoPath` is the project's own clone under the child's root: the instance daemon's clone for a moved instance,
+    else made at first start from the project's repo. Game sandboxes stay Final Factory's;
+  - the agent-slot count is the project's cap, and `CLAUDE_CONFIG_DIR` is its own, under its root.
 
   The parent then starts `node machine/daemon.ts` from its own app folder, with that config.
-- **The parent supervises its children.** It restarts a child that exits, with backoff. When the parent updates
-  (machineRollout), it stops its children and starts them again on the new code. When the parent stops, they stop too.
-  On unassign, the parent stops the child and leaves its folder. A later clean-up may remove the folder once no
-  repository in it holds unpushed work, the same rule light folders follow today.
-- **The parent's own sweeps skip `<root>/projects/**`.** This covers clean-up, leftovers and the disk scan. A test
-  proves it (§8), because a sweep that reached a child's folder would delete another project's work.
+- **The parent supervises its children.** It restarts a child that exits, with backoff, and stops them when it stops.
+  When the parent updates (machineRollout), it restarts its children on the new code. A child that does not say hello
+  on the new commit within 10 minutes is a failed rollout of that project on that machine: its cell and the admin are
+  told, and the parent's own rollout is not failed by it. On unassign, the parent stops the child and leaves its
+  folder; a later clean-up may remove it once no repository in it holds unpushed work.
+- **Machine-wide state is the parent's (F12).** Pause, bench holds, quiet, Unity and editor slots and the slot queue
+  stay in the parent's `appDir` (machine/daemon.ts:1370-1524). A child asks the parent over a local channel (loopback,
+  with a per-child token the parent writes into the child's folder) before it starts a worker. A paused machine or a
+  held bench refuses the child too.
+- **Admission (F13).** The parent sees the whole machine, so it decides every start, its own and its children's,
+  against the machine's total (`max_sandbox_agents`), each project's cap and reserve, and the holds. A reserve is a
+  floor only while the project has work waiting: when a slot frees, a project under its reserve with a start waiting
+  gets it first. Nothing running is stopped. A refused start goes back to its dispatcher's queue with the reason.
+- **Sweeps.** Children's roots are siblings, so the parent's clean-up, leftovers and disk scan never walk them. The
+  leftover reaper compares worker roots exactly (`sameRoot`, machine/leftovers.ts:956), so another root's processes
+  are left alone. A test proves both (§12).
 - **Every OS.** The child is the same daemon, started the same way on Windows, macOS and Linux (CLAUDE.md, w6996).
   macOS's Seatbelt profile takes the child's root as its write root.
 
 ## 6. The machine census: shared machine state, private content
 
-Every project's agents see what every machine is doing, without seeing whose work it is.
+Every project's agents see what every machine is doing, without seeing whose work it is. The census is information
+for people, agents and each dispatcher's first guess. It enforces nothing; the parent's admission does (§5).
 
 - **Where the data comes from.** The parent daemon puts its children's occupancy into its beat: per project, the
-  workers running, busy folders and open editors, read from each child's own status file. It also sends what it sends
-  today: load, memory, disk, screen locked, holds such as a bench ticket, `noLoadTests`, pause, and the person using
-  the machine. The hub thus holds the census without trusting any cell.
+  workers running, busy folders and open editors. It also sends what it sends today: load, memory, disk, screen
+  locked, holds such as a bench ticket, `noLoadTests`, pause, and the person using the machine. The hub holds the
+  census without trusting any cell.
 - **What each project sees.**
   - Its own work there, in full, from its own ledger.
   - Every machine's load, holds, pause and person-in-use, in full. These are machine facts, not project content.
@@ -278,120 +491,190 @@ Every project's agents see what every machine is doing, without seeing whose wor
     "another project".
   - No titles, request ids, branches or repos of another project.
 - **Where it shows.** On the Machines tab of every project, and in the agents' `list_machines`, as a new `others`
-  field per machine. Agents then know that M5 is running another project's 3 workers and that a bench ticket is held
-  there.
+  field per machine.
 
 ## 7. Placement and fairness
 
-- **Each cell has its own dispatcher** on its own runtime. It places only on the machines whose child daemons dialled
-  it, and those are exactly the machines assigned to the project, because no other machine has a credential for it.
-  "Each project's work runs only on its assigned machines" therefore follows from the credentials, with no new
-  placement code in the dispatcher.
-- **The cap per machine** is the child's slot count. A project cannot run more workers on M5 than its cap.
-- **Final Factory's placement sees the other projects.** `unfitWhy` (shared/capacity.ts:747) and `pickComputer`
-  (placement.ts:712) count the census's other-project workers against a machine's free slots and its load gate. A
-  machine full of Wingman work is then not chosen for Final Factory work either. The cells read the same census, so the
-  rule is symmetric. *(The load gate today reads measured load per machine, which already includes another project's
-  processes: the census adds the slot count, which load alone hides until the work starts. To confirm in S4.)*
-- **Fairness between projects** comes from the caps, which Ben sets per project and machine (default 2), plus that
-  shared slot count. A queue that crosses projects, with weighted shares, is left for later. With three projects and
-  four machines, caps are enough *(guess)*.
+- **Each cell has its own dispatcher.** It places only on the machines whose child daemons dialled it, which are
+  exactly the machines assigned to the project, because no other machine has a credential for it.
+- **The cap and the machine's total** are enforced by the parent daemon (§5), not by each dispatcher.
+- **Final Factory's placement sees the other projects.** The census's other-project workers count in `hasRoomFor`
+  (server/placement.ts:451), which `pickComputer` uses. (`unfitWhy` decides fit, not room; the first plan named the
+  wrong function.) A dispatcher that guesses wrong from a census up to 15 s old gets the parent's refusal and places
+  elsewhere.
+- **Fairness between projects** comes from a cap and a reserve per project and machine (defaults: cap 2, reserve 1),
+  which the admin sets. A queue that crosses projects, with weighted shares, is left for later.
 
 ## 8. The UI
 
-- **A tab bar** across the top, Claude-Desktop style. It shows one tab per project the person holds a grant to, each
-  with its needs-attention badge (`/internal/badge` through the hub's `/api/projects`). A `+` at the end, for admins,
-  adds a project. A person with one project sees no bar, just as today.
-- **A tab is a URL.** Final Factory is `/`, Wingman is `/p/wingman/`. The hub serves the same page for both, and the
-  page takes its base from `location.pathname`. Every API call and socket in the page goes through one helper:
-  - `web/src/api.ts:407`'s `url()` and its fetch helper;
-  - the 4 bare `fetch('/api…')` sites;
-  - the 6 `/api` image and link sites;
-  - LiveStage.tsx:103.
-
-  The page then talks to its own project only. Switching tabs is a navigation. Because each tab is its own page
-  state, a long Final Factory state never sits in memory while you look at Wingman. Browser tabs work too.
-- **Admin: Projects & People** (Settings, admins only):
-  - **People.** Add a person: a login name, a display name, a one-time set-password link (the flow `/set-password`
-    has), and a tick box per project with its role. Change ticks later. Delete a login.
-  - **Projects.** New project: a name, a repo URL, the runtime (Claude, or agy and Gemini 4 Neon), the machines to
-    assign with their caps, and who gets it. Archive a project.
-  - **Machines** per project: tick or untick, and set the cap.
-- **Branding.** The header reads "Ryding Factory — <project>" in a cell and keeps "FF Factory" on Final Factory, as
-  `config.project` does today.
+- **A tab bar** across the top, Claude-Desktop style: one tab per project the person holds a grant to, each with its
+  needs-attention badge (`/internal/badge` through the hub's `/api/projects`). A `+` at the end, for the admin, adds a
+  project. A person with one project sees no bar.
+- **A tab is a URL.** Final Factory is `/`, Wingman is `/p/wingman/`. The page takes its base from `location.pathname`.
+  The web source has 112 absolute `/api`, `/live` or `/ws` strings (review F16, measured), not the 11 sites the first
+  plan counted. All of them go through one base-path helper, and a test fails on a new absolute one outside it. The
+  server's link builders (49 `publicUrl` or `originOf` uses) read the cell's `basePath`. Switching tabs is a
+  navigation, so a long Final Factory state never sits in memory while you look at Wingman.
+- **Admin: Projects & People** (Settings, admin only). S1 built the People part: add a login with its grants in one
+  write and a one-time set-password link, change grants, delete a login. S2 adds:
+  - **Projects:** a name, a repo URL, the runtime (Claude, or agy and Gemini 4 Neon), the GitHub identity (§3.4), the
+    machines with their caps and reserves, and who gets it. Archive a project.
+  - **Machines** per project: tick or untick, and set the cap and reserve.
+- **Branding.** In a cell the header reads "Ryding Factory" and the project's name; Final Factory keeps "FF Factory",
+  as `config.project` does today.
 
 ## 9. Rollout: each stage shippable and reversible
 
-| Stage | What ships | Seen by people | How to undo it |
-|---|---|---|---|
-| **S1. Grants** | `projects.json` holding only Final Factory; `admin` and `projects` on users; `auth.mayEnter` at every hub route in §4.1; the Projects & People page; `/api/projects`. The migration makes Ben admin. | Ben sees a new page. Nobody loses anything: a missing `projects` reads as today's role. | Revert. The extra fields in users.json are ignored by the old code. |
-| **S2. Cells** | The cell supervisor in the hub; the `/p/<id>` proxy with signed identity; cell mode in the server; the client base path and the tab bar; creating a project from the UI. | Ben can create a project. It runs as a cell on the VM. | Archive the project. The cell stops and its folder stays. A revert leaves the folder untouched. |
-| **S3. Child daemons** | `project-assign` and `project-unassign`; the parent spawns, supervises and updates children; per-project credentials; sweeps that skip `projects/**`. Built for Windows, macOS and Linux. | A project's work runs on its machines. | Unassign. The child stops and Final Factory work on that machine was never touched. |
-| **S4. Census** | `others` in the beat, `list_machines` and the Machines tab; the placement counts. | Agents see the other projects' load. | Revert. The field is additive. |
-| **S5a. Instances under the hub** | The hub proxies `/p/<id>` to each instance portal still running on BEAST (remote cells, §4.6), and each is switched to cell mode. The instance's logins move into the hub's `users.json`, with their password hashes and their grant to that project, so nobody sets a new password: Scott gets Wingman, Cassidy gets Lens Scout, Ben gets all. A login whose name already exists in the hub (Ben's) keeps the hub's record. The migration refuses a name that exists in both places with a different display name, and asks first. Order: Wingman (smallest), Left to Solve, Light Tree, Lens Scout, then the audiology demo. | Each person opens their projects in the one portal. Cassidy and Scott approve their new browser once, since a device cookie belongs to the old origin. | Switch cell mode off on that instance. Its old URL and logins work again. |
-| **S5b. Instances move** | One instance at a time. The ops worker stops the instance and copies its folder to the VM, checking sizes and SHA-256 file by file. The hub then supervises it as a local cell. Each machine's child daemon replaces that instance's second daemon. The old logon task, `instances.json` entry and second daemons are retired. BEAST's folder is kept read-only as an archive for 30 days. Wingman goes first. | Same as S5a, and the instance no longer runs on BEAST. | Start the BEAST copy again and point the remote cell's URL at it. |
-| **S6. Legal** | A Legal project: a cell on M5's work only, with the repo `~/projects/save-aether`. The Case Room's old history is handled as Ben decides (§11). | Ben sees the Legal tab. | Archive the project. |
+| Stage | What ships | Gated by | Seen by people | How to undo it |
+|---|---|---|---|---|
+| **S1. Grants** (built, PR #2070) | `people.json`; `admin` and `projects` on logins, written out at start; Final Factory's Identity, notices and device decisions for its own people only; the grant at `/api`, `/ws`, `/live` and on `/mcp` keys; `projects.json` with Final Factory only; `/api/projects`; the People page. Ben is made admin by hand after it deploys. | F4, F5 (settled here) | Ben sees a new page. Nobody loses access. | Revert. Before S5a, `users.json` reads as before and `people.json` is ignored. |
+| **S2. Cells** | Cells as `fff-cell@<id>` units with an OS account, agent unit, vault key and backup each; the `/p/<id>` proxy with signed identity and owned response headers; `cellMode`; the hub's push for every project; per-project page storage; the base path and the tab bar; projects from the UI; unbound `/mcp` keys refused. | F1, F2, F3, F6, F7 (local cells), F8, F9, F10, F14, F15, F16 | Ben can create a project. It runs as a local cell on the VM. | Archive the project. The cell stops and its folder stays. |
+| **S3. Child daemons** | `project-assign` and `project-unassign`; children as siblings of the parent; the parent's admission and machine-wide state; per-project credentials; children in the rollout. Built for Windows, macOS and Linux. | F12, F13 | A project's work runs on its machines. | Unassign. The child stops; Final Factory's work on that machine was never touched. |
+| **S4. Census** | `others` in the beat, `list_machines` and the Machines tab; the counts in `hasRoomFor`. | S3's admission | Agents see the other projects' load. | Revert. The field is additive. |
+| **S5a. Instances under the hub** | Each instance on BEAST becomes a remote cell, in place (§9.1). | F7 (remote cells), F11 point 5, and S2 to S4 | Each person opens their projects in the one portal, and approves their browser there once. | §9.1, per instance. |
+| **S5b. Instances move** | One instance at a time, to a local cell on the VM (§9.1). | F11, F14 | Same as S5a; the instance no longer runs on BEAST. | §9.1, per instance, before its retirement step. |
+| **S6. Legal** | A Legal project, where Ben decides (§11), with the repo `~/projects/save-aether`. | Ben's answer in §11 | Ben sees the Legal tab. | Archive the project. |
 
-Deploys are automatic on merge. A restart of the VM portal after S2 and S5b goes through the ops worker; Ben asked
-for the restart in w8913.
+**Rollback rules.**
+
+- **After S5a, never roll the hub back past S1.** Past S1, `people.json` is not read, so Scott and Cassidy are locked
+  out; past S2, every cell is unreachable. `fff-update` enforces it: it refuses to activate a release without
+  `server/projects.ts` while `data/projects.json` lists a cell. AutoDeploy's own rollback only goes to the previous
+  release.
+- **Before reverting S2,** archive every cell.
+- **A cell is never rolled back with the hub, nor the hub with a cell** (§4.7).
+
+Deploys are automatic on merge. A restart of the VM portal after S2 and S5b goes through the ops worker; Ben asked for
+the restart in w8913.
+
+### 9.1 Moving one instance
+
+**Before either stage, for every instance:** a backup of its folder; PR #2071 (the updater restarting a down portal,
+§10) on BEAST, since each instance stays separate until its own stage; and left-to-solve's base clone repaired (§10).
+
+**S5a, per instance (under the hub, data stays on BEAST):**
+
+1. Ben adds the tailnet grant for the hub to reach the instance's port (§4.6).
+2. The ops worker takes the instance's Funnel or serve entry off, sets `cellMode`, `trustProxy: false` and the hub's
+   tailnet address in its config, and restarts it.
+3. The hub imports the instance's logins with their password hashes through `auth.setUser` and `setGrants`, never by
+   editing `users.json`, so a login without a Final Factory grant lands in `people.json`. A name that already exists
+   at the hub (Ben's) keeps the hub's record and gains the grant. A name that exists in both places with a different
+   display name is asked about first.
+4. Each person signs in at the hub and approves their browser once, since a device cookie belongs to its origin.
+
+Undo: write each password hash changed at the hub back into the instance's `users.json`; remove that project's grants
+at the hub, and delete a `people.json` login left with none; switch cell mode off; put the Funnel or serve entry back.
+
+**S5b, per instance (the data moves to the VM):**
+
+1. Pause the instance's dispatcher. Wait until no worker is mid-turn, for at most 2 hours, then ask Ben.
+2. Push every sandbox branch that has commits. Bundle any branch that cannot be pushed into the instance's folder.
+3. Stop the instance. Copy its folder to `/srv/fff/projects/<id>`, checking sizes and SHA-256 file by file. Provision
+   the cell (§4.7) and start it.
+4. On each of its machines, the parent daemon starts a child that adopts the instance daemon's root in place, with a
+   new credential from the new cell. The instance's second daemon is stopped, not removed.
+5. Run one request end to end on the new path.
+6. Only then retire the logon task, the `instances.json` entry and the second daemons. BEAST's folder is kept
+   read-only for 30 days.
+
+Undo, before step 6: stop the VM cell, copy its `data/` back to BEAST with the same checks, and start the instance and
+its second daemons. Nothing is lost if the copy back succeeds; otherwise the work since step 3 is lost. After step 6,
+the undo is a migration the other way, run by the same steps.
+
+**Order:** Wingman (1 request, 294 MB, M5 only), Left to Solve (after its repair), Light Tree, Lens Scout (94 requests,
+2.4 GB, three machines), then the audiology demo. The demo's repo is a local bare repo on BEAST, so it stays a remote
+cell until that repo has a home the VM reaches.
 
 ## 10. What this plan does not do, and the risks
 
-- **A worker can read another project's files on a shared machine** (§4.4). It is the same as today. An OS account per
-  project on shared machines is the fix, and goes to a follow-up request.
-- **Root on the VM reads every cell.** It reads the hub today too. Nothing changes.
-- **The cells run the hub's commit.** A bad deploy breaks every project at once. AutoDeploy's health check now counts a
-  cell that fails to start as a failed deploy, and rolls back.
-- **Memory and disk on the VM** grow with each cell (§2). Five instances plus Legal make six cells. At an estimated
-  150-300 MB each, that is 0.9-1.8 GB next to the hub's 1.1 GB peak, inside 4 GiB but with little headroom *(guess)*.
-  Their data adds 3.8 GB on a 120 GiB disk *(measured: §1)*.
-  - S2 measures a cell's resident size.
-  - The hub refuses a new local cell when the VM's free memory is under 1 GiB, and says to use a remote host.
-  - If the measured size does not fit, either the VM's RAM grows or some cells stay remote on BEAST, M3 or M5. The
-    VM's RAM was set by Lothsahn (w537), so the decision is Lothsahn's.
-- **The Case Room** is not an FF Factory portal. It cannot become a cell. The Legal project starts fresh, and the old
+- **A worker can read another project's files on a shared machine** (§4.4), as today. An OS account per project on
+  worker machines is a follow-up. On M5 it means Wingman's workers (Scott's project) can read the Case Room's files
+  now, and the Legal cell's data if Legal runs on M5 (§11) *[unverified: whether Wingman's daemon and the Case Room run
+  as one OS account on M5]*.
+- **Root on the VM reads every cell.** It reads the hub today too.
+- **The cells run the hub's release,** so a bad commit can break every project. A cell's failure stays that cell's,
+  and a failing cell goes back to the previous release alone (§4.7).
+- **Memory and disk on the VM** grow with each cell (§2). Five instances plus Legal make six cells: at an estimated
+  150-300 MB each, 0.9-1.8 GB next to the hub's 1.1 GB peak, inside 4 GiB with little headroom *(guess)*. Their data
+  adds 3.8 GB on a 120 GiB disk *(measured: §1)*. S2 measures a cell's resident size and start time, and each cell
+  gets a `MemoryMax`. The hub refuses a new local cell while the VM has under 1 GiB free. If the cells do not fit,
+  either the VM's RAM grows or some cells stay remote. The VM's RAM was set by Lothsahn (w537), so that decision is
+  Lothsahn's.
+- **One origin.** A bug in the page that turns a cell's data into markup would act on the hub as the viewer (§4.9).
+- **Left to Solve was down 2.5 days.** Its portal (:8893) stopped answering at 2026-12-06 08:45 UTC and came back at
+  2026-12-08 22:16 UTC. `scripts/instance/update-all.ts` could not stop it within its time, then the portal exited
+  cleanly on its restart request, and its task restarts only a failing exit, so nothing started it again. PR #2071
+  (open on 2026-12-08) starts the task of a portal that has been down 10 minutes while its task is enabled. Every
+  instance depends on it until its migration stage.
+- **Left to Solve's base clone has a corrupt git index.** `git ls-files` in `F:/ffw/math-factory/base` answers
+  "error: bad signature 0x00000000 / fatal: index file corrupt"; the index file was last written 2026-11-30
+  *(measured, 2026-12-08)*. Before its migration, the ops worker backs up `.git/index`, rebuilds it with
+  `git read-tree HEAD` (a mixed `git reset` does the same), and checks `git status` against the backup of the folder.
+- **The Case Room** is not an FF Factory portal, so it cannot become a cell. The Legal project starts fresh, and the old
   history is archived or imported as Ben decides.
 
 ## 11. Decisions
 
-- (a) **Lothsahn** keeps everything they have today: owner of the Final Factory project, which holds the game, FFU, FFBox
-  and FF Factory itself. Lothsahn does not get Wingman or Legal. What is new and admin-only (Ben): creating projects and
-  logins, grants, and assigning machines to projects. Today logins are made on the host with `server/user.ts`, so no
-  owner has that in the UI now, and Lothsahn loses nothing they had. *(sourced: docs/identity.md, scripts/instance/new.ts:381)*
-- (b) **Scott**: Wingman only, as a member, which is Scott's role on the Wingman portal today. Scott gets Legal only if Ben
-  ticks it. *(measured: F:/ffw/wingman-factory/data/users.json)*
-- (b2) **Cassidy** (Ben, 2026-12-08: "include LensScout and Cassidy as a user too"): Lens Scout only, as a member,
-  which is Cassidy's role on the Lens Scout portal today. Cassidy gets no Final Factory grant. *(measured: Cassidy is a login on
-  F:/ffw/lens-factory and on no other instance)*
-- (c) **Machine state is shared and project content is private** (§6).
+**Who gets what after the migration:**
+
+| Login | Grants | Source |
+|---|---|---|
+| ben | admin: every project, as owner. Set by hand after S1 deploys. | Ben, w8913 |
+| lothsahn | Final Factory, owner, as today (the game, FFU, FFBox and FF Factory are all that project). Not Wingman, not Legal. No grant to the other four projects, since he has no login on any instance today. | Ben; measured for the instances |
+| scott | Wingman, member, his role on the Wingman portal today. Legal only if Ben ticks it. | measured: F:/ffw/wingman-factory/data/users.json |
+| cassidy | Lens Scout, member, and nothing else. | Ben confirmed; measured: F:/ffw/lens-factory/data/users.json |
+
+- **Creating projects and logins, grants, machine assignment and each project's GitHub identity are the admin's**
+  (Ben). Logins were made on the host with `server/user.ts` before S1, so no owner had this in the UI, and Lothsahn
+  loses nothing he had.
+- **GitHub identity:** Ben's projects push as `bryding` (§3.4). Final Factory is unchanged.
+- **Machine state is shared and project content is private** (§6).
+- **One origin for now** (§4.9).
 - **For Ben** (real forks, asked on one card):
-  1. Should the Case Room's old chat history be imported into the Legal project, or archived read-only on M5?
-     Recommended: archive it on M5. Legal data then never reaches the shared VM.
-  2. Should the Legal project's cell run on the VM like the others, or on M5, which holds the legal files today?
-     Recommended: on M5, as a remote cell (§4.6). Its ledger and transcripts then stay off the VM.
+  1. Where does Legal run? On the VM as a local cell under its own account: off M5's shared disk, but on the VM whose
+     root reads every cell. Or on M5 as a remote cell: then Wingman's workers, which run only on M5, can read it until
+     M5 has an OS account per project, unless Wingman moves to another machine. No recommendation: the choice is whose
+     reach Ben trusts more.
+  2. Should the Case Room's old chat history be imported into Legal, or archived read-only on M5? Recommended: archived.
   3. When is the Case Room switched off? Recommended: once Ben has used the Legal tab for a week.
+  4. Does Lothsahn get Lens Scout, Light Tree, Left to Solve or the audiology demo? This plan gives him none, as today.
 
 ## 12. Tests
 
 - **Unit tests.**
-  - `mayEnter` for every role and grant shape, including the missing `projects` field.
-  - The HMAC: a bad signature, an old timestamp, a non-loopback source and a forged browser header are each refused.
-  - The proxy strips `cookie` and `authorization`.
+  - `projectRole`, `users()` and `writeExplicitGrants` for every grant shape and both files (S1 has these:
+    server/projectGrants.test.ts).
+  - The signed identity: a bad signature, an old timestamp, a reused nonce, a changed query, a non-loopback peer for a
+    local cell, a loopback peer for a remote cell, a forwarded `X-Forwarded-For` naming the hub, and a forged browser
+    header are each refused.
+  - The proxy strips the headers of §4.2, keeps `Host` and `Origin`, and refuses an upgrade without `Origin`.
   - The projects store: id rules and the reserved id.
-- **A route sweep.** Every route the hub registers is called with a login that has no `final-factory` grant. Each
-  answers 403, or is on the open list. A new route added without a grant check fails this test.
+- **A route sweep.** Every route the hub registers, and by hand every branch before the table (§4.1), called with a
+  login that has no `final-factory` grant and with a key bound to it. Each answers 403 or 401, or is on the open
+  list. A new route added without a grant check fails this test. S1 has the table half.
 - **A cell end to end in CI.** The test starts a hub and a cell on loopback, signs in as `scott-test`, holding Wingman
   only, and checks:
-  - `/api/projects` lists only Wingman;
-  - `/api/work` at the hub is 403;
-  - `/p/wingman/api/work` works;
-  - `/p/other/…` is 404;
-  - the page socket for `/p/wingman/ws` gets the cell's state;
-  - removing the grant closes that socket.
-- **The child daemon** on Windows, macOS and Linux CI: assign, the child dials and its credential is accepted;
-  unassign, the child stops; a parent sweep leaves `projects/**` alone.
-- **On the deployed portal,** after S2 and after S5: log in as a test login for each role, check what each sees, and
-  record it in the PR:
-  - an FF-only member, like Lothsahn;
-  - a Wingman-only owner, like Scott;
+  - `/api/projects` lists only Wingman; `/api/work` at the hub is 403; `/p/wingman/api/work` works;
+  - `/p/other/…` and `/p/wingman/…` without a grant give the same 404, and `/p/<any>/machine` without a credential the
+    same 401;
+  - a hub key bound to `scott-test` is refused at `/mcp` and accepted at `/p/wingman/mcp`; an unbound key is refused;
+  - the page socket for `/p/wingman/ws` gets the cell's state; a cross-site upgrade is refused; removing the grant
+    closes the socket;
+  - a fake cell answering HTML with a script, `set-cookie` and `service-worker-allowed` reaches the browser sandboxed
+    and without those headers;
+  - the cell runs none of the "off" services of §4.8;
+  - a cell notice reaches a person with the grant and not one without; the click URL is `/p/wingman/…`;
+  - the page keeps Wingman's and Final Factory's saved state apart.
+- **On the VM, after S2:** a cell's orchestrator cannot read `/srv/fff/data/work.json`, another cell's folder or the
+  hub secret, and a refused launch starts no agent; a hub restart leaves a cell's agents running; a cell that cannot
+  start leaves the hub's deploy green; one cell is restored by `fff-backup-drill`.
+- **The child daemon** on Windows, macOS and Linux CI: assign, the child dials and its credential is accepted; the
+  child's root is a sibling and its `appDir` its own; the parent's and child's host watches leave each other's agents
+  alone; three children asking at once never pass the machine's total; a paused parent refuses a child's start;
+  unassign stops the child; the parent's sweeps and the leftover reaper leave the child's root alone.
+- **On the deployed portal,** after S2 and after each S5 step: log in as a test login for each role, check what each
+  sees, and record it in the PR:
+  - a Final Factory member, like Lothsahn;
+  - a Wingman-only member, like Scott;
   - the admin.
