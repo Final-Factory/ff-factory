@@ -25,6 +25,7 @@ import { tempSizeHook } from './tempSizeHook.ts';
 import { capNotesHook } from './workerCapNotes.ts';
 import { ffuSlotBuildHook } from './ffuSlotBuildHook.ts';
 import { tmpWriteHook } from './tmpWriteFence.ts';
+import { agyQuery, isAgyEnv } from './agyQuery.ts';
 
 /** A session is mid-turn: working, starting or waiting for a permission answer. Only these count toward the agent limits (w384). */
 export const MID_TURN: ReadonlySet<SessionInfo['status']> = new Set(['running', 'starting', 'waiting_permission']);
@@ -190,6 +191,11 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
 
 /** The Agent SDK's query(). The E2E server (e2e/server.ts) swaps in a scripted fake agent. */
 let runQuery: typeof query = query;
+/** w8912: the query() a session on agy runs (server/agyQuery.ts); tests swap it with setAgyQueryForTesting. */
+let runAgy: typeof query = agyQuery() as unknown as typeof query;
+export function setAgyQueryForTesting(q: typeof query | undefined) {
+  runAgy = q ?? (agyQuery() as unknown as typeof query);
+}
 export function setQueryForTesting(q: typeof query) {
   runQuery = q;
 }
@@ -990,6 +996,24 @@ export class AgentSession implements SessionHandle {
     // from Claude Code's transcript when it was not (w1556). From here on the transcript's new lines say what the stream does not.
     const sid = this.info.sdkSessionId;
     const cwd = typeof options.cwd === 'string' ? options.cwd : process.cwd();
+    if (isAgyEnv(options.env as Record<string, string | undefined>)) {
+      // w8912: on agy (server/agyQuery.ts) there is no Claude Code transcript to tail or seal: agy keeps its own conversation,
+      // resumed over ACP by the id its init gave (sdkSessionId).
+      this.cli = undefined;
+      this.sealGen = undefined;
+      this.firstResult = true;
+      this.backgroundTasks = 0;
+      this.info.backgroundTasks = undefined;
+      this.info.backgroundJobs = undefined;
+      this.q = runAgy({ prompt: this.input!, options: { ...options, model: this.liveModel ?? options.model } });
+    } else this.startClaude(sid, cwd, options);
+    // What this process runs on, whatever the config says later (the account meters, docs/accounts.md).
+    this.update({ status: 'starting', account: accountKeyOf(options.env ?? process.env) });
+    void this.consume(this.q!, this.abort);
+  }
+
+  /** Claude Code's start: its transcript tailed and sealed (w5563), resumed through launchResumed. */
+  private startClaude(sid: string | undefined, cwd: string, options: Options) {
     this.cli = { cwd, env: options.env ?? process.env, fromStart: !sid, misses: 0 };
     // w5563: a new conversation's id is ours from the start, so a fence can name its transcript before the process writes it.
     const gen: SealGen = { sid: sid ?? randomUUID(), fresh: !sid, cwd, env: this.cli.env };
@@ -1001,10 +1025,7 @@ export class AgentSession implements SessionHandle {
     this.backgroundTasks = 0;
     this.info.backgroundTasks = undefined;
     this.info.backgroundJobs = undefined;
-    this.q = sid ? this.launchResumed(sid, options) : runQuery({ prompt: this.input, options });
-    // What this process runs on, whatever the config says later (the account meters, docs/accounts.md).
-    this.update({ status: 'starting', account: accountKeyOf(options.env ?? process.env) });
-    void this.consume(this.q, this.abort);
+    this.q = sid ? this.launchResumed(sid, options) : runQuery({ prompt: this.input!, options });
   }
 
   /** `abort` is this query's own: a stop and a quick restart (a fresh job) replace this.abort before this one ends. */

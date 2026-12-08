@@ -753,3 +753,25 @@ test("each person's default model (w8628): set_default_model on their own words,
   assert.match(half.text, /gemini_model is one of auto, neon, neon-xhigh/);
   assert.deepEqual(store.settings.model, { ben: 'fable' }, 'the valid half was not written');
 });
+
+test('w8912: a role on agy (config agentProvider) gets the person\'s Antigravity sign-in and no Claude token; none, no start', (t) => {
+  const { v } = vaultOf(t);
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{}').toString('base64') } });
+  v.add({ name: 'agy-ben', kind: 'antigravity', value: bundle, owner: 'ben', share: 'owner' });
+  const ctx = { ...ctxOf(v), providerOf: (role: string) => (role === 'workers' || role === 'orchestrator' ? 'agy' : 'claude') as 'agy' | 'claude', agyPath: () => '/opt/agy', agyModelFor: () => 'gemini-4-neon' };
+  const w = machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: BEN, sessionId: 's1' }, ctx);
+  assert.equal(w.env.FF_AGY_BUNDLE, bundle);
+  assert.equal(w.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.equal(w.env.FF_AGY_PATH, undefined, 'a machine runs its own pinned agy from PATH');
+  assert.equal(w.env.FF_AGY_MODEL, 'gemini-4-neon');
+  assert.ok(w.secretEnv.includes('FF_AGY_BUNDLE'));
+  assert.match(w.account, /^Antigravity sign-in agy-ben/);
+  const o = poolRunEnv({ role: 'orchestrator', personId: 'ben', sessionId: 's2' }, ctx);
+  assert.equal(o.env.FF_AGY_BUNDLE, bundle);
+  assert.equal(o.env.FF_AGY_PATH, '/opt/agy');
+  assert.equal(o.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  // the orchestration worker stays on Claude here
+  assert.equal(poolRunEnv({ role: 'ops', personId: 'ben', sessionId: 's3' }, ctx).env.CLAUDE_CODE_OAUTH_TOKEN, B1);
+  // lothsahn has no sign-in of his own and none is shared: his agy run does not start, with the reason
+  assert.throws(() => machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: LOTH, sessionId: 's4' }, ctx), /no Antigravity sign-in of lothsahn's/);
+});

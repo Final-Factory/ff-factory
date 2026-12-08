@@ -11949,7 +11949,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     // w5891: "pool:<login>": any token of that person's own pool with room, never another pool (their pool setting included).
     const pool = dispatcherPoolPerson(this.cfg);
     if (pool !== undefined) return poolRunEnv({ role: 'orchestrator', personId: pool, sessionId, ownPool: true }).env;
-    return (pinnedDispatcherEnv(this.cfg) ?? poolRunEnv({ role: 'orchestrator', personId: this.identity.systemPayer().userId, sessionId })).env;
+    return (pinnedDispatcherEnv(this.cfg) ?? poolRunEnv({ role: 'orchestrator', personId: this.identity.systemPayer().userId, sessionId, dispatcher: true })).env;
   }
 
   /**

@@ -832,6 +832,15 @@ export class Vault {
       .filter((x): x is { entry: VaultEntryMeta; token: string } => !!x.token);
   }
 
+  /**
+   * The Antigravity CLI sign-in a person's agy session runs on (w8912, config agentProvider): their own (owner), else one
+   * shared with anyone, oldest first. Undefined when there is none or none opens.
+   */
+  agyFor(person: string | undefined): { entry: VaultEntryMeta; token: string } | undefined {
+    const all = this.agySignIns();
+    return all.find((x) => same(x.entry.owner, person)) ?? all.find((x) => x.entry.share === 'anyone');
+  }
+
   /** Every enabled Gemini entry the key opens, with its value: the daily check's list (server/geminiAccounts.ts, w8013). */
   geminiKeys(): { entry: VaultEntryMeta; token: string }[] {
     this.reload();
@@ -1032,6 +1041,12 @@ export interface VaultContext {
    * reserve is kept on the token it is on now. Unset or not running: no reserve.
    */
   dispatcherOn?: () => string | undefined;
+  /** w8912: the runtime a role's sessions run on (config agentProvider, config.ts agentProviderFor); unset, Claude. */
+  providerOf?: (role: import('./config.ts').ProviderRole) => import('./config.ts').AgentProvider;
+  /** w8912: the agy this host runs for a portal-side agy session (agyAccounts.ts AgyRunner), once it is in place. */
+  agyPath?: () => string | undefined;
+  /** w8912: the Gemini model a person picked for agy (Settings, modelPrefs.ts geminiModelIdOf); undefined: agy's default. */
+  agyModelFor?: (person: string | undefined) => string | undefined;
   /** A run that wanted a vault Claude token and fell back, or an entry that would not open: for the log and system_status. */
   onProblem?: (line: string) => void;
   /** Whether a GitHub token may be handed out (not refused by GitHub, not expired: server/githubTokens.ts, w868). */

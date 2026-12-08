@@ -52,6 +52,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/procView.ts|whoami': "whoami.exe by full path (System32 under SystemRoot), `whoami /groups` for the process view's integrity level (windowsIntegrity, w8544; moved from ffuSlotTakeSweep.ts in w8597)",
   'machine/ffuSlotTakeSweep.ts|cmd': "/usr/bin/pgrep and /usr/sbin/lsof by full path, the macOS process list where ps is refused inside the worker fence (macProcsWithoutPs, w8651)",
   'server/agyAccounts.ts|cmd': "tar, `tar -xzf` of the pinned Antigravity CLI download into the portal's data folder (AgyRunner.agy, w8013)",
+  'server/agyQuery.ts|c': "the Antigravity CLI, `agy acp` (FF_AGY_PATH or agy on PATH) for a session on agy (agyQuery, w8912)",
   'server/agyAccounts.ts|c': "the portal's pinned agy, or python3 running its pty relay around it (AgyRunner.run and pty, w8013)",
   'server/sessionGit.ts|path.join(dir': "the session Git's own cygpath.exe (usr/bin of <root>/tools/git-session/<session>), asked only `-w /tmp` (probeSessionTmp, w8269)",
   'machine/diskUsage.ts|cmd': "ionice by full path (/usr/bin/ionice or /bin/ionice), `ionice -c 3 -p <pid>` on the disk breakdown's walker (realWalk, w8091)",

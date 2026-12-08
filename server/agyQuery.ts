@@ -1,0 +1,564 @@
+/**
+ * w8912: an agent session on Google's Antigravity CLI (`agy`) instead of Claude Code, behind the same `query()` shape the
+ * portal's sessions use (server/sessions.ts runQuery). It speaks the Agent Client Protocol (ACP, https://agentclientprotocol.com)
+ * to `agy acp` over stdio: JSON-RPC lines, a session per conversation (session/new, or session/resume with the id the portal
+ * kept), session/prompt per message, session/update notifications while a turn runs, session/cancel to interrupt, and
+ * session/request_permission for the portal's permission answer (canUseTool) and its PreToolUse guards.
+ *
+ * Measured on agy 1.5.23 (LothDesktop, 2026-12-08): `initialize` answers loadSession, sessionCapabilities resume/close/load/
+ * list/fork, `_meta.antigravity.systemPrompt.append`, and authMethods oauth-personal (a Google sign-in) among others; an
+ * unauthenticated session/new answers -32000 "Authentication required".
+ *
+ * The sign-in comes from the vault (kind `antigravity`, server/agyAccounts.ts) as FF_AGY_BUNDLE in the session's env: it is
+ * restored into a private folder for this process alone and never passed on to agy's tools. The portal's in-process MCP
+ * servers (createSdkMcpServer) are reached through agyMcpRelay.mjs, a stdio relay agy starts, joined to them over a loopback
+ * socket with a one-time key.
+ */
+import type { HookCallbackMatcher, McpServerConfig, Options, PermissionResult, Query, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { spawn as nodeSpawn, spawnSync, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { restoreBundle } from './agyAccounts.ts';
+
+/** The env variable that carries the vault's sign-in into a session (and marks it as an agy session). */
+export const AGY_BUNDLE_ENV = 'FF_AGY_BUNDLE';
+/** The env variable naming the agy to run (the machine's pinned install, server/sharedCaches.ts pinnedAgy). */
+export const AGY_PATH_ENV = 'FF_AGY_PATH';
+/** The model id the portal's spend record files an agy session's turns under (agy's own default, Gemini 4 Neon). */
+export const AGY_DEFAULT_MODEL = 'gemini-4-neon';
+
+/** Variables never handed to agy or its tools: the sign-in itself and every Claude credential. */
+const WITHHELD = /^(FF_AGY_BUNDLE|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_.*TOKEN.*)$/;
+
+export function isAgyEnv(env: Record<string, string | undefined> | undefined): boolean {
+  return !!env?.[AGY_BUNDLE_ENV];
+}
+
+type Json = Record<string, unknown>;
+
+/** One JSON-RPC peer over a child's stdio, newline-delimited (ACP's stdio transport). */
+class Rpc {
+  private next = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private buf = '';
+  onNotify: (method: string, params: Json) => void = () => {};
+  onRequest: (method: string, params: Json) => Promise<unknown> = async (m) => {
+    throw Object.assign(new Error(`method not found: ${m}`), { code: -32601 });
+  };
+  private proc: ChildProcess;
+  constructor(proc: ChildProcess) {
+    this.proc = proc;
+    proc.stdout!.setEncoding('utf8');
+    proc.stdout!.on('data', (s: string) => {
+      this.buf += s;
+      let i: number;
+      while ((i = this.buf.indexOf('\n')) >= 0) {
+        const line = this.buf.slice(0, i).trim();
+        this.buf = this.buf.slice(i + 1);
+        if (line) this.take(line);
+      }
+    });
+  }
+  private take(line: string) {
+    let m: Json;
+    try {
+      m = JSON.parse(line) as Json;
+    } catch {
+      return; // agy's own log lines, if any reach stdout
+    }
+    if (typeof m.method === 'string') {
+      const params = (m.params ?? {}) as Json;
+      if (m.id === undefined || m.id === null) return this.onNotify(m.method, params);
+      this.onRequest(m.method, params).then(
+        (result) => this.write({ jsonrpc: '2.0', id: m.id, result: result ?? null }),
+        (e: Error & { code?: number }) => this.write({ jsonrpc: '2.0', id: m.id, error: { code: e.code ?? -32603, message: e.message } }),
+      );
+      return;
+    }
+    const p = this.pending.get(m.id as number);
+    if (!p) return;
+    this.pending.delete(m.id as number);
+    const err = m.error as { code?: number; message?: string } | undefined;
+    if (err) p.reject(Object.assign(new Error(err.message ?? 'agy error'), { code: err.code }));
+    else p.resolve(m.result);
+  }
+  private write(o: Json) {
+    if (this.proc.stdin?.writable) this.proc.stdin.write(JSON.stringify(o) + '\n');
+  }
+  request<T = Json>(method: string, params: Json): Promise<T> {
+    const id = this.next++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this.write({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+  notify(method: string, params: Json) {
+    this.write({ jsonrpc: '2.0', method, params });
+  }
+  failAll(e: Error) {
+    for (const p of this.pending.values()) p.reject(e);
+    this.pending.clear();
+  }
+}
+
+/** An MCP transport over one relay connection: newline-delimited JSON-RPC, as MCP's stdio transport frames it. */
+class SocketTransport {
+  onclose?: () => void;
+  onerror?: (e: Error) => void;
+  onmessage?: (m: unknown) => void;
+  private buf = '';
+  private sock: net.Socket;
+  constructor(sock: net.Socket, rest: string) {
+    this.sock = sock;
+    this.buf = rest;
+  }
+  async start() {
+    this.sock.setEncoding('utf8');
+    this.sock.on('data', (s: string) => this.feed(s));
+    this.sock.on('close', () => this.onclose?.());
+    this.sock.on('error', (e) => this.onerror?.(e));
+    if (this.buf) queueMicrotask(() => this.feed(''));
+  }
+  private feed(s: string) {
+    this.buf += s;
+    let i: number;
+    while ((i = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, i).trim();
+      this.buf = this.buf.slice(i + 1);
+      if (!line) continue;
+      try {
+        this.onmessage?.(JSON.parse(line));
+      } catch (e) {
+        this.onerror?.(e as Error);
+      }
+    }
+  }
+  async send(m: unknown) {
+    if (!this.sock.destroyed) this.sock.write(JSON.stringify(m) + '\n');
+  }
+  async close() {
+    this.sock.destroy();
+  }
+}
+
+type SdkServer = { type: 'sdk'; name: string; instance: { connect(t: unknown): Promise<void>; close?(): Promise<void> } };
+
+/** The relay agy runs for each in-process MCP server; beside this file (and in the app folder a machine runs). */
+export function relayScript(): string {
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), 'agyMcpRelay.mjs');
+}
+
+/** ACP mcpServers for the session's MCP servers: stdio and http ones as they are, in-process ones through the relay. */
+export async function bridgeMcp(servers: Record<string, McpServerConfig> | undefined, node = process.execPath): Promise<{ list: Json[]; close: () => void }> {
+  const list: Json[] = [];
+  const sdk = new Map<string, SdkServer>();
+  for (const [name, cfg] of Object.entries(servers ?? {})) {
+    const c = cfg as Json & { type?: string };
+    if (c.type === 'sdk' && 'instance' in c) sdk.set(name, c as unknown as SdkServer);
+    else if (c.type === 'http' || c.type === 'sse')
+      list.push({ type: c.type, name, url: c.url, headers: Object.entries((c.headers ?? {}) as Record<string, string>).map(([n, value]) => ({ name: n, value })) });
+    else if (!c.type || c.type === 'stdio')
+      list.push({ name, command: c.command, args: (c.args ?? []) as string[], env: Object.entries((c.env ?? {}) as Record<string, string>).map(([n, value]) => ({ name: n, value })) });
+  }
+  if (!sdk.size) return { list, close: () => {} };
+  const keys = new Map<string, string>();
+  for (const name of sdk.keys()) keys.set(crypto.randomBytes(18).toString('hex'), name);
+  const live = new Map<string, SocketTransport>();
+  const server = net.createServer((sock) => {
+    let head = '';
+    const first = (s: Buffer) => {
+      head += s.toString('utf8');
+      const i = head.indexOf('\n');
+      if (i < 0) {
+        if (head.length > 200) sock.destroy();
+        return;
+      }
+      sock.off('data', first);
+      const name = keys.get(head.slice(0, i).trim());
+      if (!name) return sock.destroy();
+      const t = new SocketTransport(sock, head.slice(i + 1));
+      void (async () => {
+        // agy may start a server's relay again (a restarted session): the newest connection serves it
+        const before = live.get(name);
+        live.set(name, t);
+        const inst = sdk.get(name)!.instance;
+        if (before) await inst.close?.().catch(() => {});
+        await inst.connect(t).catch(() => sock.destroy());
+      })();
+    };
+    sock.on('data', first);
+    sock.on('error', () => {});
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as net.AddressInfo).port;
+  for (const [key, name] of keys) list.push({ name, command: node, args: [relayScript(), String(port)], env: [{ name: 'FF_MCP_RELAY_KEY', value: key }] });
+  return {
+    list,
+    close: () => {
+      server.close();
+      for (const t of live.values()) void t.close();
+    },
+  };
+}
+
+/** The environment agy (and so every tool it runs) gets: the session's, without the sign-in or any Claude credential. */
+export function agyRunEnv(env: Record<string, string | undefined>, home: string, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) if (v !== undefined && !WITHHELD.test(k)) out[k] = v;
+  // HOME stays the run's own (git's and gh's settings live there); agy is pointed at the sign-in with --gemini-dir (agyArgs)
+  out.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1';
+  out.AGY_CLI_HIDE_LOGO = '1';
+  void home;
+  void platform;
+  return out;
+}
+
+/**
+ * `agy acp`'s arguments: its .gemini folder is the restored sign-in's (measured 1.5.23: --gemini-dir takes the place of
+ * ~/.gemini, and nothing was written to HOME), and its app data folder too when the bundle holds one.
+ */
+export function agyArgs(home: string): string[] {
+  const args = ['acp', '--gemini-dir', path.join(home, '.gemini')];
+  const app = path.join(home, '.config', 'antigravity');
+  if (fs.existsSync(app)) args.push('--app-data-dir', app);
+  return args;
+}
+
+/** The tool name the portal's guards and canUseTool see for an agy tool call: Claude Code's for the same kind of act. */
+export function toolNameOf(call: Json): string {
+  const title = String(call.title ?? call.name ?? '');
+  const mcp = /^mcp__[\w-]+__[\w-]+$/.exec(title);
+  if (mcp) return title;
+  switch (call.kind) {
+    case 'execute':
+      return 'Bash';
+    case 'edit':
+      return 'Edit';
+    case 'delete':
+      return 'Edit';
+    case 'read':
+      return 'Read';
+    case 'search':
+      return 'Grep';
+    case 'fetch':
+      return 'WebFetch';
+    default:
+      return title || String(call.kind ?? 'tool');
+  }
+}
+
+/** The tool input the portal sees: agy's raw input, with a shell command also under `command` as Claude Code's Bash has it. */
+export function toolInputOf(call: Json): Record<string, unknown> {
+  const raw = (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
+  if (call.kind === 'execute' && typeof raw.command !== 'string') {
+    const cmd = raw.CommandLine ?? raw.commandLine ?? raw.cmd ?? (typeof call.title === 'string' ? call.title : undefined);
+    if (typeof cmd === 'string') return { ...raw, command: cmd };
+  }
+  return raw;
+}
+
+function blocksText(content: unknown): string {
+  const list = Array.isArray(content) ? content : content ? [content] : [];
+  const out: string[] = [];
+  for (const b of list as Json[]) {
+    if (b.type === 'text' && typeof b.text === 'string') out.push(b.text);
+    else if (b.type === 'content') out.push(blocksText(b.content));
+    else if (b.type === 'diff') out.push(`edited ${String(b.path ?? '')}`);
+  }
+  return out.join('\n');
+}
+
+/** The PreToolUse hooks the session's options carry (the portal's guards), run as Claude Code would before a tool. */
+async function preToolUse(options: Options | undefined, name: string, input: Record<string, unknown>, ids: { sessionId: string; toolUseID: string; cwd: string }, signal: AbortSignal): Promise<{ deny?: string }> {
+  const matchers = (options?.hooks?.PreToolUse ?? []) as HookCallbackMatcher[];
+  for (const m of matchers) {
+    if (m.matcher && !new RegExp(`^(?:${m.matcher})$`).test(name)) continue;
+    for (const h of m.hooks) {
+      const r = (await h({ hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, session_id: ids.sessionId, transcript_path: '', cwd: ids.cwd, tool_use_id: ids.toolUseID } as never, ids.toolUseID, { signal })) as Json | undefined;
+      const spec = r?.hookSpecificOutput as Json | undefined;
+      if (spec?.permissionDecision === 'deny') return { deny: String(spec.permissionDecisionReason ?? 'refused by a guard') };
+      if (r?.decision === 'block') return { deny: String(r.reason ?? 'refused by a guard') };
+    }
+  }
+  return {};
+}
+
+function killTree(p: ChildProcess) {
+  if (p.exitCode !== null || p.pid === undefined) return;
+  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  else p.kill('SIGKILL');
+}
+
+export interface AgyQueryDeps {
+  /** Tests: start this instead of the agy the env names. */
+  spawn?: (cmd: string, args: string[], o: { cwd: string; env: Record<string, string> }) => ChildProcess;
+  /** Where the private sign-in folders go (default the OS temp folder). */
+  tmpDir?: string;
+}
+
+/** A `query()` that runs the session on agy over ACP. */
+export function agyQuery(deps: AgyQueryDeps = {}) {
+  return ({ prompt, options }: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options }): Query => {
+    const abort = options?.abortController ?? new AbortController();
+    const env = { ...(process.env as Record<string, string | undefined>), ...(options?.env ?? {}) };
+    const bundle = env[AGY_BUNDLE_ENV];
+    const cwd = options?.cwd ?? process.cwd();
+    const runTmp = options?.env?.TMPDIR || options?.env?.TEMP;
+    const home = fs.mkdtempSync(path.join(deps.tmpDir ?? runTmp ?? os.tmpdir(), 'ffagy-'));
+    let proc: ChildProcess | undefined;
+    let rpc: Rpc | undefined;
+    let mcpClose = () => {};
+    let sessionId = options?.resume ?? '';
+    const picked = env.FF_AGY_MODEL || (options?.model && /^gemini/.test(options.model) ? options.model : undefined);
+    let model = picked ?? AGY_DEFAULT_MODEL;
+    let msgId = 0;
+    let context = { used: 0, size: 1_000_000 };
+    let costUSD = 0;
+    let turn: { cancelled: boolean } | undefined;
+    const cleanup = () => {
+      mcpClose();
+      if (proc) killTree(proc);
+      try {
+        fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      } catch {
+        /* a busy file on Windows; the temp sweep takes it */
+      }
+    };
+    abort.signal.addEventListener('abort', cleanup, { once: true });
+
+    // What the stream yields, in order: SDK messages, then the end of the current turn (or the process's).
+    type Item = { msg: SDKMessage } | { end: Json } | { error: Error };
+    const items: Item[] = [];
+    let wake: (() => void) | undefined;
+    const push = (i: Item) => {
+      items.push(i);
+      wake?.();
+    };
+    const take = async (): Promise<Item> => {
+      while (!items.length) await new Promise<void>((r) => (wake = r));
+      wake = undefined;
+      return items.shift()!;
+    };
+    const base = () => ({ parent_tool_use_id: null, session_id: sessionId, uuid: `g${++msgId}` });
+    const usage = () => ({ input_tokens: 0, cache_read_input_tokens: context.used, cache_creation_input_tokens: 0, output_tokens: 0 });
+    let text = '';
+    let thought = '';
+    const flush = () => {
+      const content: Json[] = [];
+      if (thought) content.push({ type: 'thinking', thinking: thought, signature: '' });
+      if (text) content.push({ type: 'text', text });
+      thought = '';
+      const said = text;
+      text = '';
+      if (content.length) push({ msg: { type: 'assistant', ...base(), message: { id: `m${msgId}`, role: 'assistant', model, content, usage: usage() } } as never });
+      return said;
+    };
+    let lastSaid = '';
+    const toolsSeen = new Set<string>();
+    const done = new Set<string>();
+
+    const onUpdate = (u: Json) => {
+      switch (u.sessionUpdate) {
+        case 'agent_message_chunk': {
+          const t = blocksText(u.content);
+          if (!t) return;
+          if (thought) {
+            const keep = text;
+            text = '';
+            flush();
+            text = keep;
+          }
+          text += t;
+          push({ msg: { type: 'stream_event', ...base(), event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } } } as never });
+          return;
+        }
+        case 'agent_thought_chunk':
+          thought += blocksText(u.content);
+          return;
+        case 'tool_call':
+        case 'tool_call_update': {
+          const id = String(u.toolCallId);
+          if (!toolsSeen.has(id) && (u.sessionUpdate === 'tool_call' || u.title || u.kind)) {
+            toolsSeen.add(id);
+            const said = flush();
+            if (said) lastSaid = said;
+            push({ msg: { type: 'assistant', ...base(), message: { id: `m${msgId}`, role: 'assistant', model, content: [{ type: 'tool_use', id, name: toolNameOf(u), input: toolInputOf(u) }], usage: usage() } } as never });
+          }
+          if ((u.status === 'completed' || u.status === 'failed') && !done.has(id)) {
+            done.add(id);
+            const out = blocksText(u.content) || (u.rawOutput === undefined ? '' : typeof u.rawOutput === 'string' ? u.rawOutput : JSON.stringify(u.rawOutput));
+            push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: out.slice(0, 200_000), is_error: u.status === 'failed' }] } } as never });
+          }
+          return;
+        }
+        case 'usage_update': {
+          if (typeof u.used === 'number') context.used = u.used;
+          if (typeof u.size === 'number' && u.size > 0) context.size = u.size;
+          const cost = u.cost as { amount?: number; currency?: string } | null | undefined;
+          if (cost && typeof cost.amount === 'number' && (!cost.currency || cost.currency === 'USD')) costUSD = cost.amount;
+          return;
+        }
+        default:
+          return; // plans, modes, commands: nothing the portal shows yet
+      }
+    };
+
+    const onPermission = async (p: Json) => {
+      const call = (p.toolCall ?? {}) as Json;
+      const options_ = (p.options ?? []) as { optionId: string; kind: string }[];
+      const pick = (kinds: string[]) => options_.find((o) => kinds.includes(o.kind))?.optionId;
+      if (turn?.cancelled || abort.signal.aborted) return { outcome: { outcome: 'cancelled' } };
+      const name = toolNameOf(call);
+      const input = toolInputOf(call);
+      const toolUseID = String(call.toolCallId ?? `p${++msgId}`);
+      const hook = await preToolUse(options, name, input, { sessionId, toolUseID, cwd }, abort.signal);
+      let decision: PermissionResult = hook.deny ? { behavior: 'deny', message: hook.deny } : { behavior: 'allow', updatedInput: input };
+      if (!hook.deny && options?.canUseTool) decision = (await options.canUseTool(name, input, { signal: abort.signal, toolUseID } as never)) ?? { behavior: 'deny', message: 'no answer' };
+      if (decision.behavior === 'allow') {
+        const id = pick(['allow_once', 'allow_always']);
+        return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };
+      }
+      // ACP carries no reason with a refusal: the agent learns it was refused, and the portal's words reach it as a tool result
+      push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseID, content: decision.message, is_error: true }] } } as never });
+      const id = pick(['reject_once', 'reject_always']);
+      return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };
+    };
+
+    async function start(): Promise<void> {
+      if (!bundle) throw new Error('no Antigravity sign-in for this session (the vault holds none for it)');
+      restoreBundle(home, bundle);
+      const agy = env[AGY_PATH_ENV] || 'agy';
+      const runEnv = agyRunEnv(env, home);
+      const sp = deps.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: 'pipe', windowsHide: true }));
+      proc = sp(agy, agyArgs(home), { cwd, env: runEnv });
+      const r = new Rpc(proc);
+      rpc = r;
+      let errTail = '';
+      proc.stderr?.on('data', (b: Buffer) => (errTail = (errTail + b.toString('utf8')).slice(-600)));
+      proc.on('exit', (code) => {
+        const e = new Error(`agy exited with code ${code}${errTail ? `: ${errTail.trim().split('\n').slice(-2).join(' ')}` : ''}`);
+        r.failAll(e);
+        push({ error: e });
+      });
+      proc.on('error', (e) => push({ error: e }));
+      r.onNotify = (method, params) => {
+        if (method === 'session/update' && (!sessionId || params.sessionId === sessionId)) onUpdate((params.update ?? {}) as Json);
+      };
+      r.onRequest = async (method, params) => {
+        if (method === 'session/request_permission') return onPermission(params);
+        throw Object.assign(new Error(`not offered: ${method}`), { code: -32601 });
+      };
+      await r.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+      const mcp = await bridgeMcp(options?.mcpServers);
+      mcpClose = mcp.close;
+      const sp_ = options?.systemPrompt;
+      const append = typeof sp_ === 'string' ? sp_ : sp_ && typeof sp_ === 'object' && 'append' in sp_ ? String(sp_.append ?? '') : '';
+      const common: Json = {
+        cwd,
+        mcpServers: mcp.list,
+        ...(options?.additionalDirectories?.length ? { additionalDirectories: options.additionalDirectories } : {}),
+        ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}),
+      };
+      if (sessionId) {
+        try {
+          await r.request('session/resume', { sessionId, ...common });
+        } catch {
+          sessionId = '';
+        }
+      }
+      if (!sessionId) sessionId = String((await r.request<{ sessionId: string }>('session/new', common)).sessionId);
+      if (picked) await r.request('session/set_model', { sessionId, modelId: picked }).catch(() => {});
+    }
+
+    async function* stream(): AsyncGenerator<SDKMessage, void> {
+      await start();
+      yield { type: 'system', subtype: 'init', session_id: sessionId, model, cwd, tools: [], mcp_servers: [], uuid: 'init' } as never;
+      if (typeof prompt === 'string') return;
+      try {
+        for await (const m of prompt) {
+          if (abort.signal.aborted) return;
+          const content = m.message.content;
+          const blocks: Json[] = [];
+          for (const b of typeof content === 'string' ? [{ type: 'text', text: content }] : (content as unknown as Json[])) {
+            if (b.type === 'text') blocks.push({ type: 'text', text: b.text });
+            else if (b.type === 'image') {
+              const src = b.source as { type?: string; data?: string; media_type?: string };
+              if (src?.type === 'base64') blocks.push({ type: 'image', data: src.data, mimeType: src.media_type });
+            }
+          }
+          const t0 = Date.now();
+          const mine = { cancelled: false };
+          turn = mine;
+          lastSaid = '';
+          yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
+          rpc!.request('session/prompt', { sessionId, prompt: blocks }).then(
+            (r) => push({ end: r as Json }),
+            (e: Error) => push({ error: e }),
+          );
+          for (;;) {
+            const it = await take();
+            if ('msg' in it) {
+              yield it.msg;
+              continue;
+            }
+            if ('error' in it) {
+              if (abort.signal.aborted) return;
+              throw it.error;
+            }
+            const said = flush();
+            if (said) lastSaid = said;
+            while (items.length && 'msg' in items[0]) yield (items.shift() as { msg: SDKMessage }).msg;
+            const stop = String(it.end.stopReason ?? 'end_turn');
+            if (stop === 'cancelled' || mine.cancelled) break; // the portal ended this turn itself (interrupt)
+            const ok = stop === 'end_turn' || stop === 'max_turn_requests';
+            yield {
+              type: 'result',
+              subtype: ok ? 'success' : 'error_during_execution',
+              is_error: !ok,
+              result: ok ? lastSaid : `${lastSaid}${lastSaid ? '\n\n' : ''}(agy stopped: ${stop})`,
+              total_cost_usd: costUSD,
+              modelUsage: { [model]: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD, contextWindow: context.size } },
+              usage: usage(),
+              num_turns: 1,
+              duration_ms: Date.now() - t0,
+              user_message_uuids: m.uuid ? [m.uuid] : [],
+              session_id: sessionId,
+              uuid: `x${++msgId}`,
+            } as never;
+            yield { type: 'system', subtype: 'session_state_changed', state: 'idle', session_id: sessionId, uuid: `s${++msgId}` } as never;
+            break;
+          }
+          turn = undefined;
+        }
+      } finally {
+        cleanup();
+      }
+    }
+
+    const gen = stream();
+    const q = Object.assign(gen, {
+      async interrupt() {
+        if (turn) turn.cancelled = true;
+        if (rpc && sessionId) rpc.notify('session/cancel', { sessionId });
+      },
+      async setPermissionMode() {},
+      async getContextUsage() {
+        return { categories: [], totalTokens: context.used, maxTokens: context.size, settings: {} };
+      },
+      async setModel(m?: string) {
+        if (m && /^gemini/.test(m) && rpc && sessionId) {
+          await rpc.request('session/set_model', { sessionId, modelId: m }).catch(() => {});
+          model = m;
+        }
+      },
+      close() {
+        abort.abort();
+      },
+    });
+    return q as unknown as Query;
+  };
+}
