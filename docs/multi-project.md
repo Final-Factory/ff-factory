@@ -164,7 +164,10 @@ S1 (PR #2070; server/auth.ts, [identity.md](identity.md) "Projects and grants") 
 - **The top-level `role`** is kept equal to the Final Factory grant (`syncRole`): the admin is an owner, and a login of
   other projects only is a member. Code from before S1 reads the same role, so a rollback changes nobody's access.
 - **`admin`** (Ben) creates projects and logins, sets grants and assigns machines, and holds every project as owner.
-  Nothing sets it automatically: Ben is made admin by hand once S1 is deployed (`node server/user.ts ben --admin`).
+  Nothing sets it automatically: Ben is made admin once S1 is deployed, by the ops worker's `fffctl user admin ben --by ben`
+  (`server/userCli.ts`, as the portal's account; the ops worker cannot act as that account, so `node server/user.ts ben
+  --admin` was out of its reach). Owners are not admins: Lothsahn is an owner of Final Factory, and an admin could grant
+  himself Wingman, which Ben ruled out.
   `setGrants` refuses to leave no admin, or Final Factory without an owner.
 - **Grants are read on every request** from the files, so a change takes effect at once.
 

@@ -110,13 +110,15 @@
 #                                       it to FILE (0600), never the screen, and --create-member makes the login first (a member,
 #                                       a random password nobody sees). Never an owner's login, never ben's or lothsahn's, never a
 #                                       key that acts for the owner or has a scope (node server/apikey.ts; docs/ops-worker.md)
-#   fffctl user list | delete ID --by LOGIN [--members-only]
+#   fffctl user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off]
 #                                       the portal's logins (w1864): list shows id, role and display name (never a hash); delete
 #                                       removes a login with its API keys, sessions, pool entry and other settings, push
 #                                       subscriptions and its own orchestrator (session and memory, the memory to its trash),
 #                                       done by the running portal in one step. --by is the login it is run as or for, never the
 #                                       one deleted; the last owner is refused; --members-only refuses an owner. Prints what it
-#                                       removed (key names, counts), never a key or a password (node server/userCli.ts)
+#                                       removed (key names, counts), never a key or a password (node server/userCli.ts). admin
+#                                       makes a login the portal's admin (w8913: Settings > People, every project), at once;
+#                                       --off takes it back, never from the last admin
 #   fffctl scrub-secrets [--dry-run]    mask every vault value and token shape already on disk (w1584): the data folder (transcripts,
 #                                       saved generations of state.json and work.json, logs) and the portal account's Claude Code
 #                                       transcripts. Prints paths and counts, never a value; the last line is "remaining: N", and

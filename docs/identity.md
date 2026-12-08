@@ -14,7 +14,7 @@ worker then runs on that person's Claude account when FF Factory holds one for t
 - **Projects and grants** (w8913, [multi-project.md](multi-project.md)). A login holds the projects it may enter, each
   with its role there (`projects` in its record, `server/auth.ts`); the portal's **admin** (`admin: true`, Ben) holds every
   project as owner, creates logins and sets grants on Settings > Projects & People (or `node server/user.ts <login>
-  --admin`, `--projects "final-factory=owner,wingman=member"`). A login of Final Factory sits in `data/users.json`; a login
+  --admin` or `fffctl user admin <login> --by <login>` in the VM, `--projects "final-factory=owner,wingman=member"`). A login of Final Factory sits in `data/users.json`; a login
   of other projects only sits in `data/people.json`, which code from before projects never reads, so rolling the portal
   back past w8913 locks those logins out instead of letting them into Final Factory (review F5). A `users.json` record
   without `projects` (written before projects) holds Final Factory with its role, and the portal writes every record's
