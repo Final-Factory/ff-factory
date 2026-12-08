@@ -1366,7 +1366,7 @@ export class Agents {
     // After a verified portal deploy, every worker machine's daemon is updated by FF Factory itself (w887), and its agent tools (w1476).
     this.rollout = new MachineRollout({
       dataDir: cfg.dataDir,
-      enabled: () => !dryRun() && cfg.machines?.autoUpdateAfterDeploy !== false,
+      enabled: () => !dryRun() && !cfg.cellMode && cfg.machines?.autoUpdateAfterDeploy !== false,
       // ...and publishes the latest agent tools on them (w1476).
       tools: () => cfg.machines?.publishAgentToolsAfterDeploy !== false,
       host: {
@@ -3120,8 +3120,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const owed = this.autoCompact.boot();
     if (owed) console.log(`auto-compact: ${owed} compaction(s) owed across the restart`);
     // The orchestration worker is never resumed by itself after a restart: the person whose job it was hears it.
-    this.ops.start();
-    this.rollout.start();
+    // w8913 (docs/multi-project.md §4.8): a project's cell runs neither; they are the host's.
+    if (!this.cfg.cellMode) {
+      this.ops.start();
+      this.rollout.start();
+    }
     const opsCut = cutOff.find((i) => i.id === OPS_ID);
     const opsBy = opsCut?.lastRequestedBy ?? opsCut?.requestedBy;
     if (opsBy) setTimeout(() => {
@@ -9684,6 +9687,8 @@ ${w.repo ?? ''}
           wrap(async ({ action, text, fresh, follow_up, diagnose, work_ids, machine, runner, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, update_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, worker_isolation, worker_ssh, editor_git_packages, read_log, slot_fence, helper_heal, machine_config, machine_config_writers, machine_standard, runner_place, integrity_lock_game_data, transcript_labels, slot_claude_home, ffu_slot_lease, ffu_cache_share, ffu_take_sweep, ffu_first_sweep, dead_slot_cache, ffu_take_admission, runner_target_cap, runner_env_heal, player_max_fps, player_refused_args, editor_fence, worker_pref_fence, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
+            // w8913 (§4.8): the ops worker is the host's; a project's cell has none.
+            if (this.cfg.cellMode) throw new Error('the ops worker belongs to the hub (Final Factory); a project cell has none');
             if (action === 'send') return this.ops.send(caller, text ?? '', fresh === true, work_ids ?? [], false, follow_up === true, words, diagnose === true);
             if (action === 'deploy') return this.ops.deploy(caller, text ?? '', work_ids ?? [], words);
             if (action === 'restart') return this.ops.restart(caller, text ?? '', work_ids ?? [], words);

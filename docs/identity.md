@@ -23,6 +23,12 @@ worker then runs on that person's Claude account when FF Factory holds one for t
   answers 403 "no access to this project", the page socket is refused, no list, notice or orchestrator names it, and its
   page lists its own projects. The top-level `role` follows the grants (Final Factory's role, or member), and an owner
   sees and decides only the browsers of their own project's people; the admin decides every login's.
+- **A project cell** (w8913 S2a, `cellMode` in its config, [multi-project.md](multi-project.md) §4.2 and §4.5) has no
+  login of its own. Its people come from the hub (`PUT /internal/people`, written to its `users.json` with no password),
+  and every request reaches it through the hub's `/p/<id>/` proxy, signed with the cell's secret (HMAC over the user,
+  time, nonce, reach, method and path; `server/cellIdentity.ts`). A cell refuses an unsigned or replayed request, answers
+  its login, password, API-key, device and intake routes 404, and takes the hub's `x-ff-reach` in place of judging the
+  address itself. The hub signs only a person granted the project, and answers everyone else the same 401 or 404.
 - Failed logins are throttled per attempted username and per client address, never globally (w5521,
   `server/loginThrottle.ts`): an address (an IPv6 /64) is refused for 15 minutes after 5 failures; a username, from
   any address, after 10, with a backoff of 1 s that doubles on each further failure and stops at 60 s, so its owner

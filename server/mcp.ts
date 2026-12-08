@@ -54,6 +54,11 @@ export interface McpRouteDeps {
   attachments: AttachmentStore | undefined;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   readJson(req: http.IncomingMessage): Promise<unknown>;
+  /**
+   * w8913 cell mode (docs/multi-project.md §4.2): the person the hub signed the request for. The hub took the API key and
+   * checked the grant; a cell holds no keys. Set only in a cell.
+   */
+  cellUser?: (req: http.IncomingMessage) => string | undefined;
 }
 
 /**
@@ -66,6 +71,16 @@ export interface McpRouteDeps {
 export async function routeMcp(d: McpRouteDeps, req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   const outside = tailnetOnly(req, '/mcp');
   if (outside) return d.send(res, 403, { error: `refused: ${outside}` });
+  if (d.cellUser) {
+    const signed = d.auth.userInfo(d.cellUser(req));
+    if (!signed) return d.send(res, 401, { error: 'API key required' });
+    const person = asRequester(signed);
+    if (url.pathname === '/mcp/upload') {
+      const r = await mcpUpload(d.attachments, { who: person, bound: true, refuse: tailnetOnly(req) }, req, url.searchParams.get('name'));
+      return d.send(res, r.status, r.body);
+    }
+    return await handleMcp(d.agents, 'a hub key', person, true, req, res, req.method === 'POST' ? await d.readJson(req) : undefined);
+  }
   const who = d.auth.bearer(req);
   if (!who.ok) return d.send(res, who.status, { error: who.status === 429 ? 'too many failures' : 'API key required' });
   if (who.scope) return d.send(res, 403, { error: `this key is for ${who.scope} reports only` });
