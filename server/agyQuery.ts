@@ -307,7 +307,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const env = { ...(process.env as Record<string, string | undefined>), ...(options?.env ?? {}) };
     const bundle = env[AGY_BUNDLE_ENV];
     const cwd = options?.cwd ?? process.cwd();
-    const home = fs.mkdtempSync(path.join(deps.tmpDir ?? os.tmpdir(), 'ffagy-'));
+    const runTmp = options?.env?.TMPDIR || options?.env?.TEMP;
+    const home = fs.mkdtempSync(path.join(deps.tmpDir ?? runTmp ?? os.tmpdir(), 'ffagy-'));
     let proc: ChildProcess | undefined;
     let rpc: Rpc | undefined;
     let mcpClose = () => {};
