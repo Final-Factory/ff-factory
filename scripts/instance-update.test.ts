@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { type Deps, type InstanceList, type State, followSelf, listProblem, lockHeld, logExits, takeLock, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
+import { type Deps, type InstanceList, type State, DOWN_ALERT_STARTS, DOWN_START_MINUTES, followSelf, listProblem, lockHeld, logExits, takeLock, readState, rollTasks, settingsDiff, stableTarget, startScriptProblem, tick, writeJson } from './instance/update-all.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 const A = 'a'.repeat(40);
@@ -574,6 +574,50 @@ test('w7265: a portal that is down with its tasks disabled and no roll of ours i
   await tick(w.list, s, w.d);
   assert.ok(w.log.some((l) => l.startsWith('lens: alert over')));
   assert.equal(s.alerts?.lens, undefined);
+});
+
+test('w8913: a portal down with its task enabled and no roll of ours gets its task started after 10 minutes, lead or no lead', async () => {
+  // left-to-solve, 2026-12-06: the roll's stop timed out, its Start found the task still running, then the portal exited
+  // cleanly; nothing started it again for 2.5 days.
+  const w = world(['demo', 'lens']);
+  const s = stableState(w.root);
+  w.setLead(undefined);
+  w.up.lens = false;
+  await tick(w.list, s, w.d);
+  w.advance(6);
+  await tick(w.list, s, w.d);
+  assert.ok(!w.calls.includes('lens: start'), `not before ${DOWN_START_MINUTES} min: ${w.calls.join(' | ')}`);
+  assert.ok(w.log.some((l) => l.startsWith('lens: its portal on') && l.includes('it may be starting')));
+  w.advance(5);
+  await tick(w.list, s, w.d, { dryRun: true });
+  assert.ok(!w.calls.includes('lens: start'), 'a dry run only says so');
+  assert.ok(w.log.some((l) => l.includes('lens: ') && l.includes('would start its task (dry run)')));
+  await tick(w.list, s, w.d);
+  assert.deepEqual(w.calls.filter((c) => c.endsWith(': start')), ['lens: start'], 'only the one that is down');
+  assert.equal(s.down?.lens?.starts, 1);
+  await tick(w.list, s, w.d);
+  assert.equal(s.down?.lens, undefined, 'it answers again');
+  assert.ok(w.log.some((l) => l.startsWith('lens: its portal answers again')));
+  assert.equal(s.alerts?.lens, undefined);
+
+  // A portal its starts do not bring back: started every 10 minutes, and a person alerted once after the third.
+  const start = w.d.start;
+  w.d.start = (i) => {
+    w.calls.push(`${i.name}: start`);
+  };
+  w.up.lens = false;
+  for (let k = 0; k < 5; k++) {
+    await tick(w.list, s, w.d);
+    w.advance(DOWN_START_MINUTES);
+  }
+  assert.equal(w.calls.filter((c) => c === 'lens: start').length, 1 + 4);
+  assert.equal(w.log.filter((l) => l.startsWith('lens: ALERT:') && l.includes(`started ${DOWN_ALERT_STARTS} times or more`)).length, 1, w.log.join(' | '));
+  w.d.start = start;
+  w.up.lens = true;
+  w.setLead(B.slice(0, 7));
+  await tick(w.list, s, w.d);
+  assert.equal(s.down?.lens, undefined);
+  assert.ok(w.log.some((l) => l.startsWith('lens: alert over')), 'the alert ends once it answers');
 });
 
 test('w7265: readState keeps the marker, the alerts and the last pass', (t) => {
