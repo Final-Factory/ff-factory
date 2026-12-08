@@ -45,7 +45,11 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 - **Rate limits.** agy sends no `rate_limit_event`, so the token switch and pool caps do not apply to agy runs. When agy refuses for quota, the turn ends in an error with agy's words.
 - **Claude Code only features.**
   - Subagents (Task)
-  - Claude Code plugins and skills from the ff-agents marketplace. agy reads `AGENTS.md`/`GEMINI.md` and `.agents/skills/` in the repo instead.
+  - Claude Code plugin subagents and hooks. A plugin's skills do reach agy when its marketplace ships an Antigravity plugin list (below). In the repo agy reads `AGENTS.md`/`GEMINI.md` (not `CLAUDE.md`) and `.agents/skills/`.
   - Permission modes such as plan or acceptEdits
   - Hooks other than PreToolUse, such as the PostToolUse nudges (temp-folder size, read chains)
 - **The account meters.** An agy session's account is `agy:<hash of its sign-in>`. Claude's usage meters do not track it.
+
+## Skills from the Claude plugin marketplaces
+
+A session on agy gets its own global `config/plugins.json` in its `--gemini-dir` (server/agyQuery.ts `writePluginBridge`). It inherits the `.agents/plugins.json` of every Claude Code plugin marketplace the run has (`<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/marketplaces/<name>/`). So a marketplace that is also an Antigravity plugin source (each plugin folder holds a `plugin.json` and `skills/<name>/SKILL.md`, and the repo root lists the plugins folder in `.agents/plugins.json`) gives its skills to the person's agy sessions with no install step. A marketplace without that file is skipped.

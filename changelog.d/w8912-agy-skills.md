@@ -1,0 +1,1 @@
+- w8912: sessions on the Antigravity CLI get the skills of the Claude plugin marketplaces that ship an Antigravity plugin list (`.agents/plugins.json`), through a global plugins.json in the session's own gemini dir.

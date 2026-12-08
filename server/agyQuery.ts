@@ -300,6 +300,43 @@ export interface AgyQueryDeps {
   tmpDir?: string;
 }
 
+/**
+ * w8912: the Claude Code plugin marketplaces this run has (`<CLAUDE_CONFIG_DIR or HOME/.claude>/plugins/marketplaces/<name>`)
+ * that also ship an Antigravity plugin list (`.agents/plugins.json`, e.g. bryding/wingman-agents). Reads only.
+ */
+export function marketplacePluginLists(env: Record<string, string | undefined>): string[] {
+  const claudeDir = env.CLAUDE_CONFIG_DIR || (env.HOME || env.USERPROFILE ? path.join((env.HOME || env.USERPROFILE)!, '.claude') : '');
+  if (!claudeDir) return [];
+  const dir = path.join(claudeDir, 'plugins', 'marketplaces');
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).sort();
+  } catch {
+    return [];
+  }
+  return names.map((n) => path.join(dir, n, '.agents', 'plugins.json')).filter((f) => fs.existsSync(f));
+}
+
+/**
+ * w8912: agy's global plugin list in the session's own --gemini-dir (`<gemini-dir>/config/plugins.json`) inherits every
+ * marketplace's list, so the skills a person's Claude plugins carry reach the session on agy too. Paths use forward slashes.
+ */
+export function writePluginBridge(geminiDir: string, lists: string[]): string | undefined {
+  if (!lists.length) return undefined;
+  const file = path.join(geminiDir, 'config', 'plugins.json');
+  let cur: { inherits?: { path: string }[]; entries?: unknown[] } = {};
+  try {
+    cur = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    /* none yet */
+  }
+  const have = new Set((cur.inherits ?? []).map((i) => i.path));
+  const inherits = [...(cur.inherits ?? []), ...lists.map((l) => l.replace(/\\/g, '/')).filter((l) => !have.has(l)).map((l) => ({ path: l }))];
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ ...cur, inherits }, null, 2), { mode: 0o600 });
+  return file;
+}
+
 /** A `query()` that runs the session on agy over ACP. */
 export function agyQuery(deps: AgyQueryDeps = {}) {
   return ({ prompt, options }: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options }): Query => {
@@ -431,6 +468,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     async function start(): Promise<void> {
       if (!bundle) throw new Error('no Antigravity sign-in for this session (the vault holds none for it)');
       restoreBundle(home, bundle);
+      writePluginBridge(path.join(home, '.gemini'), marketplacePluginLists(env));
       const agy = env[AGY_PATH_ENV] || 'agy';
       const runEnv = agyRunEnv(env, home);
       const sp = deps.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: 'pipe', windowsHide: true }));
