@@ -273,6 +273,8 @@ export const machineLogin = (machineId: string) => `login:${machineId}`;
  * SessionInfo.account when the process starts (server/sessions.ts).
  */
 export function accountKeyOf(env: Record<string, string | undefined>): string {
+  // w8912: a session on agy runs on a Google sign-in, never on the host's Claude login: its own key, by the bundle's hash
+  if (env.FF_AGY_BUNDLE) return tokenKey(env.FF_AGY_BUNDLE).replace(/^token:/, 'agy:');
   const t = env.CLAUDE_CODE_OAUTH_TOKEN;
   return t ? tokenKey(t) : HOST_LOGIN;
 }

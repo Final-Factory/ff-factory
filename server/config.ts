@@ -567,6 +567,12 @@ export interface Config {
    */
   claudeAiConnectors?: Partial<Record<ConnectorRole, boolean>>;
   /**
+   * Which agent runtime each role's sessions run on (w8912): `claude` (Claude Code, the default) or `agy` (Google's
+   * Antigravity CLI over ACP, signed in with a person's Google account from the vault: server/agyQuery.ts). One value for
+   * every role, or an object of role → value (orchestrator, dispatcher, ops, workers, standing). docs/agy-runtime.md.
+   */
+  agentProvider?: AgentProvider | Partial<Record<ProviderRole, AgentProvider>>;
+  /**
    * The token vault (docs/vault.md, w512): `keyFile`, the file holding its key (32 bytes, base64), outside the data folder.
    * In the VM the systemd credential fff-vault-key wins (deploy/vm/guest/units/fff-portal.service). The vault itself is
    * data/vault.json.
@@ -1315,6 +1321,7 @@ export function loadConfig(): Config {
   if (windowsOnly.length) throw new Error(`config.json names Windows paths on ${process.platform}: ${windowsOnly.join(', ')}. Use this computer's paths (the portal VM's template is deploy/vm/guest/config.vm.example.json).`);
   checkAccountConfig(cfg);
   checkConnectorConfig(cfg);
+  checkProviderConfig(cfg);
   checkProjectConfig(cfg);
   cfg.dataDir = path.resolve(ROOT, cfg.dataDir);
   cfg.sandboxRoot = path.resolve(cfg.sandboxRoot || path.join(cfg.dataDir, 'sandboxes'));
@@ -1440,6 +1447,35 @@ export function claudeAiConnectorsFor(cfg: Pick<Config, 'claudeAiConnectors'>, r
 /** The environment that keeps a process's claude.ai connectors from loading when its role has them off (any machine). */
 export function connectorEnv(cfg: Pick<Config, 'claudeAiConnectors'>, role: ConnectorRole): Record<string, string> {
   return claudeAiConnectorsFor(cfg, role) ? {} : { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' };
+}
+
+/** The agent runtimes config agentProvider names (w8912). */
+export type AgentProvider = 'claude' | 'agy';
+export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'agy'];
+/** The roles config agentProvider names: the connector roles and the orchestration worker. */
+export type ProviderRole = ConnectorRole | 'ops';
+export const PROVIDER_ROLES: readonly ProviderRole[] = [...CONNECTOR_ROLES, 'ops'];
+
+/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. */
+export function agentProviderFor(cfg: Pick<Config, 'agentProvider'>, role: ProviderRole): AgentProvider {
+  const v = cfg.agentProvider;
+  if (typeof v === 'string') return v;
+  return v?.[role] ?? 'claude';
+}
+
+/** Throws when config agentProvider is malformed. */
+export function checkProviderConfig(cfg: Pick<Config, 'agentProvider'>) {
+  const c: unknown = cfg.agentProvider;
+  if (c === undefined) return;
+  const one = (v: unknown, where: string) => {
+    if (!AGENT_PROVIDERS.includes(v as AgentProvider)) throw new Error(`config ${where} is ${AGENT_PROVIDERS.map((x) => `"${x}"`).join(' or ')}`);
+  };
+  if (typeof c === 'string') return one(c, 'agentProvider');
+  if (typeof c !== 'object' || c === null || Array.isArray(c)) throw new Error('config agentProvider is "claude", "agy", or an object of role → one of them, e.g. { "workers": "agy" }');
+  for (const [role, v] of Object.entries(c)) {
+    if (!PROVIDER_ROLES.includes(role as ProviderRole)) throw new Error(`config agentProvider.${role}: no such role (${PROVIDER_ROLES.join(', ')})`);
+    one(v, `agentProvider.${role}`);
+  }
 }
 
 /** Throws when config claudeAiConnectors is malformed: an object of role → true or false. */

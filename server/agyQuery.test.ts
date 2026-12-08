@@ -1,0 +1,192 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
+import { agyQuery, agyArgs, isAgyEnv, toolInputOf, toolNameOf } from './agyQuery.ts';
+import { agentProviderFor, checkProviderConfig } from './config.ts';
+
+/** w8912: sessions on the Antigravity CLI over ACP (server/agyQuery.ts), against a fake `agy acp` (testdata/fakeAcpAgent.mjs). */
+
+const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'testdata', 'fakeAcpAgent.mjs');
+const BUNDLE = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{"t":"x"}').toString('base64') } });
+
+function inputQueue() {
+  const items: SDKUserMessage[] = [];
+  let wake: (() => void) | undefined;
+  let ended = false;
+  return {
+    push(text: string) {
+      items.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: '', uuid: `u-${text}` } as SDKUserMessage);
+      wake?.();
+    },
+    end() {
+      ended = true;
+      wake?.();
+    },
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        while (!items.length && !ended) await new Promise<void>((r) => (wake = r));
+        if (!items.length) return;
+        yield items.shift()!;
+      }
+    },
+  };
+}
+
+function run(opts: Partial<Options> = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agyq-'));
+  const logFile = path.join(dir, 'acp.log');
+  const input = inputQueue();
+  const q = agyQuery({
+    tmpDir: dir,
+    spawn: (_cmd, args, o) => spawn(process.execPath, [FAKE, ...args], { cwd: o.cwd, env: { ...o.env, FAKE_ACP_LOG: logFile }, stdio: 'pipe' }),
+  })({ prompt: input, options: { cwd: dir, env: { FF_AGY_BUNDLE: BUNDLE, CLAUDE_CODE_OAUTH_TOKEN: 'sk-should-not-pass', PATH: process.env.PATH ?? '' }, ...opts } as Options });
+  const seen: SDKMessage[] = [];
+  const it = q[Symbol.asyncIterator]();
+  const until = async (pred: (m: SDKMessage) => boolean) => {
+    for (;;) {
+      const r = await it.next();
+      if (r.done) throw new Error('the stream ended');
+      seen.push(r.value);
+      if (pred(r.value)) return r.value;
+    }
+  };
+  const sent = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { method: string; params: Record<string, unknown> }) : []);
+  return { q, input, seen, until, sent, dir };
+}
+
+const isResult = (m: SDKMessage) => m.type === 'result';
+const textOf = (m: SDKMessage) => (m as { result?: string }).result;
+
+test('a turn on agy streams its words and ends with a result and idle, as Claude Code does', async () => {
+  const r = run();
+  const init = await r.until((m) => m.type === 'system');
+  assert.equal((init as { session_id: string }).session_id, 'acp-1');
+  r.input.push('hello');
+  const res = await r.until(isResult);
+  assert.equal(textOf(res), 'Hi there');
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  const deltas = r.seen.filter((m) => m.type === 'stream_event').map((m) => (m as { event: { delta: { text: string } } }).event.delta.text);
+  assert.deepEqual(deltas, ['Hi ', 'there']);
+  const kinds = r.seen.filter((m) => m.type === 'assistant').flatMap((m) => (m as { message: { content: { type: string }[] } }).message.content.map((c) => c.type));
+  assert.deepEqual(kinds, ['thinking', 'text']);
+  const idle = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'session_state_changed');
+  assert.equal((idle as { state: string }).state, 'idle');
+  assert.deepEqual(await r.q.getContextUsage(), { categories: [], totalTokens: 1234, maxTokens: 1000000, settings: {} } as never);
+  r.q.close();
+});
+
+test('the sign-in reaches agy through --gemini-dir, never its environment, and no Claude token passes', async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('env');
+  assert.equal(textOf(await r.until(isResult)), 'bundle=false claude=false signedIn=true');
+  r.q.close();
+});
+
+test("a tool agy asks to run goes through the portal's guard and canUseTool; a refusal reaches agy as a rejection", async () => {
+  const asked: string[] = [];
+  let allow = true;
+  const r = run({
+    canUseTool: async (name, input) => {
+      asked.push(`${name}:${String((input as { command?: string }).command)}`);
+      return allow ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'no' };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'ran it');
+  const use = r.seen.find((m) => m.type === 'assistant' && JSON.stringify(m).includes('tool_use')) as { message: { content: { name: string; id: string }[] } };
+  assert.equal(use.message.content[0].name, 'Bash');
+  assert.ok(r.seen.some((m) => m.type === 'user' && JSON.stringify(m).includes('"tool_use_id":"t1"') && JSON.stringify(m).includes('clean')));
+  allow = false;
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, ['Bash:git status', 'Bash:git status']);
+  r.q.close();
+});
+
+test('a PreToolUse guard that denies stops the tool before canUseTool is asked', async () => {
+  let asked = 0;
+  const r = run({
+    canUseTool: async (_n, input) => {
+      asked++;
+      return { behavior: 'allow', updatedInput: input };
+    },
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'fenced' } })] }] },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.equal(asked, 0);
+  r.q.close();
+});
+
+test('interrupt cancels the turn over ACP: no result for it, and the next turn runs', async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('slow');
+  await r.until((m) => m.type === 'stream_event');
+  await r.q.interrupt();
+  r.input.push('hello');
+  const res = await r.until(isResult);
+  assert.equal(textOf(res), 'Hi there');
+  assert.equal(r.seen.filter(isResult).length, 1, 'the cancelled turn gave no result');
+  assert.ok(r.sent().some((m) => m.method === 'session/cancel'));
+  r.q.close();
+});
+
+test('a conversation resumes by its ACP id; one agy no longer has starts afresh', async () => {
+  const a = run({ resume: 'acp-7' });
+  const init = await a.until((m) => m.type === 'system');
+  assert.equal((init as { session_id: string }).session_id, 'acp-7');
+  assert.ok(a.sent().some((m) => m.method === 'session/resume' && m.params.sessionId === 'acp-7'));
+  a.q.close();
+  const b = run({ resume: 'gone' });
+  const init2 = await b.until((m) => m.type === 'system');
+  assert.equal((init2 as { session_id: string }).session_id, 'acp-1');
+  b.q.close();
+});
+
+test("the portal's in-process MCP servers reach agy as stdio servers through the relay", async () => {
+  const srv = createSdkMcpServer({ name: 'machine', version: '1', tools: [tool('read_work', 'reads', { id: z.string() }, async () => ({ content: [{ type: 'text', text: 'ok' }] }))] });
+  const r = run({ mcpServers: { machine: srv } });
+  await r.until((m) => m.type === 'system');
+  r.input.push('mcp');
+  assert.equal(textOf(await r.until(isResult)), 'machine: read_work');
+  r.q.close();
+});
+
+test('the system prompt is appended through ACP _meta; the model a person picked is set', async () => {
+  const r = run({ systemPrompt: { type: 'preset', preset: 'claude_code', append: 'You are on Wingman.' }, env: { FF_AGY_BUNDLE: BUNDLE, FF_AGY_MODEL: 'gemini-4-neon-pro', PATH: process.env.PATH ?? '' } });
+  await r.until((m) => m.type === 'system');
+  const created = r.sent().find((m) => m.method === 'session/new')!;
+  assert.deepEqual((created.params._meta as { antigravity: unknown }).antigravity, { systemPrompt: { append: 'You are on Wingman.' } });
+  assert.ok(r.sent().some((m) => m.method === 'session/set_model' && m.params.modelId === 'gemini-4-neon-pro'));
+  r.q.close();
+});
+
+test('tool names and inputs map to the ones the portal guards know; agy args and the env marker', () => {
+  assert.equal(toolNameOf({ kind: 'execute', title: 'ls' }), 'Bash');
+  assert.equal(toolNameOf({ kind: 'edit' }), 'Edit');
+  assert.equal(toolNameOf({ title: 'mcp__machine__read_work', kind: 'other' }), 'mcp__machine__read_work');
+  assert.deepEqual(toolInputOf({ kind: 'execute', rawInput: { CommandLine: 'ls -la' } }), { CommandLine: 'ls -la', command: 'ls -la' });
+  assert.deepEqual(agyArgs('/h').slice(0, 2), ['acp', '--gemini-dir']);
+  assert.equal(isAgyEnv({ FF_AGY_BUNDLE: 'x' }), true);
+  assert.equal(isAgyEnv({}), false);
+});
+
+test('config agentProvider: one value, or per role; Claude by default; a bad one refused', () => {
+  assert.equal(agentProviderFor({}, 'workers'), 'claude');
+  assert.equal(agentProviderFor({ agentProvider: 'agy' }, 'dispatcher'), 'agy');
+  assert.equal(agentProviderFor({ agentProvider: { workers: 'agy' } }, 'workers'), 'agy');
+  assert.equal(agentProviderFor({ agentProvider: { workers: 'agy' } }, 'orchestrator'), 'claude');
+  assert.doesNotThrow(() => checkProviderConfig({ agentProvider: { ops: 'agy', standing: 'claude' } }));
+  assert.throws(() => checkProviderConfig({ agentProvider: 'gemini' as never }), /agentProvider is "claude" or "agy"/);
+  assert.throws(() => checkProviderConfig({ agentProvider: { worker: 'agy' } as never }), /agentProvider\.worker: no such role/);
+});
