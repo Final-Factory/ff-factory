@@ -5,4 +5,5 @@
   the run at it), a 2-hour limit and one run per session, and what it spent is charged to the worker's request in the spend
   ledger (turn log `ev`) and the day's total. Before, such an eval from a worker's shell answered "Not logged in". The
   deploy now ships `scripts/eval*.ts` and `scripts/*Eval*.ts` with the daemon's code. daemon.json `evalRuns: "off"` refuses
-  it on a machine. Needs a portal deploy and each machine's daemon update.
+  it on a machine. `promptEval.ts` and `ownerAckEval.ts` report each call's spend for it (`scripts/evalSpend.ts`). Needs a
+  portal deploy and each machine's daemon update.
