@@ -4,6 +4,7 @@ import type { AppState, HostStatus } from '../../shared/types';
 import { OnYouProvider, useAttention } from './attention';
 import { WaitingPanel } from './components/WaitingPanel';
 import { Login } from './components/Login';
+import { NoAccess } from './components/Projects';
 import { DeviceRequests } from './components/DeviceRequests';
 import { NewSandboxModal } from './components/Modals';
 import { OrchestratorView } from './components/OrchestratorView';
@@ -34,6 +35,7 @@ export function App() {
   const app = useStore((s) => s.app);
 
   if (auth === 'needed') return <Login />;
+  if (auth === 'elsewhere') return <NoAccess />;
   if (auth === 'unknown' || !app) {
     return (
       <div className="splash">

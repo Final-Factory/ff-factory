@@ -8674,3 +8674,46 @@ a.wc-pr:hover {
     padding: var(--s-2) var(--s-4) var(--s-6);
   }
 }
+
+/* w8913: the admin's Projects & People, and the page of a login with no access to this project. */
+.people-grid {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.9em;
+}
+.people-grid th,
+.people-grid td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border, #333);
+  text-align: left;
+  vertical-align: middle;
+}
+.people-new input {
+  display: block;
+  width: 100%;
+  margin: 2px 0;
+}
+.people-link {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 8px;
+}
+.people-link p {
+  flex-basis: 100%;
+  margin: 0;
+}
+.people-link input {
+  flex: 1;
+  min-width: 200px;
+}
+.project-list {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 16px;
+}
+.project-list li {
+  padding: 6px 0;
+  font-size: 1.1em;
+}

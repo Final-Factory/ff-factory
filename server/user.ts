@@ -7,6 +7,8 @@
 // --link (w3714) makes a one-time link (<publicUrl>/set-password#t=...) with which the login's person sets their own
 // password, so none passes through a chat. It is written to data/password-link-<username>.txt (0600), never printed:
 // the output names the file and the token's last 4 characters. A new link replaces the login's earlier one.
+// w8913 (docs/multi-project.md §3.2): --admin / --no-admin set the portal's admin, and --projects
+// "final-factory=owner,wingman=member" sets the projects a login may enter ("" for none); both keep the password.
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -17,17 +19,35 @@ import type { UserRole } from '../shared/types.ts';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { name: { type: 'string' }, role: { type: 'string' }, 'keep-password': { type: 'boolean' }, link: { type: 'boolean' }, hours: { type: 'string' } },
+  options: { name: { type: 'string' }, role: { type: 'string' }, 'keep-password': { type: 'boolean' }, link: { type: 'boolean' }, hours: { type: 'string' }, admin: { type: 'boolean' }, 'no-admin': { type: 'boolean' }, projects: { type: 'string' } },
 });
 const username = positionals[0];
 if (!username || (values.role !== undefined && values.role !== 'owner' && values.role !== 'member')) {
-  console.error('usage: node server/user.ts <username> [--name "Display Name"] [--role owner|member] [--keep-password | --link [--hours N]]');
+  console.error('usage: node server/user.ts <username> [--name "Display Name"] [--role owner|member] [--keep-password | --link [--hours N]] | --admin | --no-admin | --projects "id=role,..."');
   process.exit(2);
 }
 const profile = { displayName: values.name, role: values.role as UserRole | undefined };
 const cfg = loadConfig();
 const auth = new Auth(cfg.dataDir, { trustProxy: false });
-if (values.link) {
+/** "a=owner,b=member" as a project map; "" is none. */
+function parseProjects(v: string): Record<string, UserRole> {
+  const out: Record<string, UserRole> = {};
+  for (const part of v.split(',').map((x) => x.trim()).filter(Boolean)) {
+    const [id, role] = part.split('=');
+    if (role !== 'owner' && role !== 'member') throw new Error(`--projects: "${part}" is not id=owner or id=member`);
+    out[id] = role;
+  }
+  return out;
+}
+const say = (u: string) => {
+  const a = auth.account(u)!;
+  return `${u} ("${a.displayName}")${a.admin ? ', admin' : ''}, projects ${Object.entries(a.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'none'}`;
+};
+if (values.admin || values['no-admin'] || values.projects !== undefined) {
+  if (values.admin && values['no-admin']) throw new Error('--admin or --no-admin, not both');
+  auth.setGrants(username, { ...(values.admin ? { admin: true } : values['no-admin'] ? { admin: false } : {}), ...(values.projects !== undefined ? { projects: parseProjects(values.projects) } : {}) });
+  console.log(`saved ${say(username)}; password and sessions unchanged`);
+} else if (values.link) {
   const hours = values.hours === undefined ? 24 : Number(values.hours);
   if (!(hours > 0 && hours <= 168)) throw new Error('--hours: more than 0, at most 168');
   const { token, expires } = auth.mintPasswordLink(username, hours * 3600 * 1000);
@@ -37,8 +57,7 @@ if (values.link) {
   console.log(`one-time set-password link for ${username} (token …${token.slice(-4)}, until ${new Date(expires).toISOString()}) written to ${file}`);
 } else if (values['keep-password']) {
   auth.setProfile(username, profile);
-  const u = auth.userInfo(username)!;
-  console.log(`saved ${username}: "${u.displayName}", ${u.role}; password and sessions unchanged`);
+  console.log(`saved ${say(username)}; password and sessions unchanged`);
 } else {
   let password = process.env.FFSB_PASSWORD;
   if (!password) {
@@ -47,6 +66,5 @@ if (values.link) {
     rl.close();
   }
   await auth.setUser(username, password, profile);
-  const u = auth.userInfo(username)!;
-  console.log(`saved ${username} ("${u.displayName}", ${u.role}); their existing sessions were signed out`);
+  console.log(`saved ${say(username)}; their existing sessions were signed out`);
 }
