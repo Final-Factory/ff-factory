@@ -1850,7 +1850,7 @@ section 15 `gemini` key kind stays: no run is given one, and it checks only keys
   for answers to its terminal probes before drawing (measured).
 
 **Signing in** (`server/agyAccounts.ts`, `AgySignIn`): Settings → Vault → "Sign in a Google account (Antigravity CLI)", a name
-(e.g. `agy-ben`) and its owner. The portal runs `agy` in a pseudo-terminal (a small python3 relay) in a fresh, empty HOME under
+(e.g. `agy-ben`) and its owner. The portal runs `agy` in a pseudo-terminal (a small python3 relay; on Windows, pipes, below) in a fresh, empty HOME under
 its data folder, with a minimal environment of its own (never the portal's), answers the probes, picks Google OAuth and shows
 Google's link. The owner opens it, signs in with their Google account, and pastes the code into the page. The portal then
 collects the token files agy wrote under `.gemini/` and `.config/antigravity/` (names holding oauth, token, credential or
@@ -1859,7 +1859,17 @@ HOME and checks it at once. One sign-in runs at a time; it expires after 15 minu
 the files are never logged or shown; agy's output is masked before it is kept.
 
 The portal runs the pinned agy 1.5.23 build (the one w8014 put on machines), downloaded into its data folder and checked by
-SHA-256; Windows is refused.
+SHA-256.
+
+**On a Windows portal** (w8912: the Wingman instance portal runs on BEAST): the pinned `agy_cli_windows_x64.zip` holds one
+`antigravity.exe`, opened with Windows' own `System32\tar.exe` (Git Bash's tar cannot read a zip) and kept as `bin\agy.exe`.
+agy finds its home through `USERPROFILE` there, so the environment sets it, `HOME`, `APPDATA`, `LOCALAPPDATA` and `TEMP` inside
+the private home, plus `SystemRoot`. There is no pty: the sign-in runs `agy acp --login` on plain pipes, which prints "Open
+this link in a browser to log in with Google:", the link, and "Then paste the authorization code, or the full URL of the page
+you land on, and press Enter:", reads one line ending in `\n`, and exits once signed in. It waits for the code with no time
+limit (measured on LothDesktop, agy 1.5.23: still waiting at 100 s). `agy -p` would also print the link, but it gives up
+after 60 s ("Error: authentication timed out"), which is too short for a person. A killed agy.exe keeps its home's files
+busy until it has exited (EBUSY, measured), so a cancelled sign-in removes the home on its exit.
 
 **What the portal does with it today.** No run is given one: `eligible` is false for every `antigravity` entry. Once a day,
 and on demand ("Check now" on the vault page), the portal restores each entry's files into a fresh HOME, runs `agy usage`, and
