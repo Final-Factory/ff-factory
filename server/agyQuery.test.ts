@@ -190,3 +190,22 @@ test('config agentProvider: one value, or per role; Claude by default; a bad one
   assert.throws(() => checkProviderConfig({ agentProvider: 'gemini' as never }), /agentProvider is "claude" or "agy"/);
   assert.throws(() => checkProviderConfig({ agentProvider: { worker: 'agy' } as never }), /agentProvider\.worker: no such role/);
 });
+
+test("the Claude plugin marketplaces' Antigravity plugin lists reach agy's global plugins.json in the session's gemini dir", async () => {
+  const { marketplacePluginLists, writePluginBridge } = await import('./agyQuery.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agyb-'));
+  const claude = path.join(root, 'claude');
+  fs.mkdirSync(path.join(claude, 'plugins', 'marketplaces', 'wingman-agents', '.agents'), { recursive: true });
+  fs.mkdirSync(path.join(claude, 'plugins', 'marketplaces', 'claude-only'), { recursive: true });
+  const list = path.join(claude, 'plugins', 'marketplaces', 'wingman-agents', '.agents', 'plugins.json');
+  fs.writeFileSync(list, '{"entries":[{"path":"../plugins"}]}');
+  assert.deepEqual(marketplacePluginLists({ CLAUDE_CONFIG_DIR: claude }), [list]);
+  assert.deepEqual(marketplacePluginLists({}), []);
+  const gem = path.join(root, '.gemini');
+  assert.equal(writePluginBridge(gem, []), undefined);
+  const file = writePluginBridge(gem, [list])!;
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { inherits: [{ path: list.replace(/\\/g, '/') }] });
+  writePluginBridge(gem, [list]);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inherits.length, 1, 'no duplicate on a second write');
+  fs.rmSync(root, { recursive: true, force: true });
+});
