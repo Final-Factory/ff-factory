@@ -11,3 +11,4 @@
     its own project's page.
   - Final Factory's page is unchanged for a login that holds Final Factory alone.
   - Tests: `webBase.test.ts`, `webStatic.test.ts`, `pageCache.test.ts`, `e2e/projects.spec.ts`.
+  - A login with one project that is not Final Factory (Scott, Wingman only) goes straight to that project's page.
