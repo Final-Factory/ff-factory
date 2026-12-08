@@ -70,6 +70,8 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     // w1864: the logins, and deleting a member login for the person whose job it is
     'fffctl user list',
     'fffctl user delete w1021-test --by lothsahn',
+    // w8913: Ben's login made the portal's admin (fff-ops-priv passes only this form)
+    'fffctl user admin ben --by ben',
     // w676: the portal's machine ssh tool, through fff-ops-priv (which takes only --check, --key and --pin)
     'fff-machine-ssh --check',
     'fff-machine-ssh --key',

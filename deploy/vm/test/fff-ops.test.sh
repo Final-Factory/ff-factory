@@ -457,7 +457,9 @@ EOF
   # ---- user (w1864): list, and delete a member login for the person whose job it is, always with --members-only.
   for bad in 'user' 'user list extra' 'user delete' 'user delete w1021-test' 'user delete w1021-test --by carol' 'user delete w1021-test --by Ben' \
     'user delete ben --by lothsahn' 'user delete LOTHSAHN --by ben' 'user delete a;id --by ben' 'user delete w1021-test --by ben --members-only' \
-    'user delete w1021-test --by ben extra' 'user delete w1021-test --as ben' 'user remove w1021-test' 'user add x'; do
+    'user delete w1021-test --by ben extra' 'user delete w1021-test --as ben' 'user remove w1021-test' 'user add x' \
+    'user admin' 'user admin ben' 'user admin lothsahn --by ben' 'user admin ben --by lothsahn' 'user admin ben --by ben --off' \
+    'user admin w1021-test --by ben' 'user admin Ben --by ben' 'user admin ben --by ben extra'; do
     clear_logs
     rc=0
     # shellcheck disable=SC2086 # the words are the arguments
@@ -468,6 +470,7 @@ EOF
   clear_logs
   kpriv user list >/dev/null || fail "priv: user list failed"
   kpriv user delete w1021-test --by lothsahn >/dev/null || fail "priv: user delete failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only')" ] || fail "priv: user list and delete: $(cat "$klib/fffctl.log")"
-  echo "ok: fff-ops-priv user passes list, and delete only for a member login, --by ben or lothsahn, with --members-only; it refuses ben, lothsahn and every other word"
+  kpriv user admin ben --by ben >/dev/null || fail "priv: user admin failed"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben')" ] || fail "priv: user list, delete and admin: $(cat "$klib/fffctl.log")"
+  echo "ok: fff-ops-priv user passes list, delete only for a member login, --by ben or lothsahn, with --members-only, and admin only as 'admin ben --by ben'; it refuses every other word"
 fi
