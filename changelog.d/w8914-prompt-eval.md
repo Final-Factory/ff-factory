@@ -1,0 +1,1 @@
+- `scripts/promptEval.ts` runs the worker brief and tool descriptions against ten incident scenarios (S1 to S14 of the w8914 plan) on the real model, with every tool call recorded and refused, and compares arms (`--arm name=file`, `--dump` saves the current brief). Not part of `npm test`; the judges are tested offline in `scripts/promptEval.fixtures.test.ts` (w8914).
