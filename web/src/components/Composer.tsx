@@ -17,6 +17,7 @@ import { onScreenKeyboard } from '../viewport';
 import { VoiceModeButton, VoiceModeOverlay, useVoiceMode } from './VoiceMode';
 import { Icon, Menu } from './ui';
 import { glance } from './MessageActions';
+import { storeKey } from '../base';
 
 /** Images go to the agent as images (converted when needed); one the browser cannot read is uploaded as a file. */
 const IMAGE_INPUT = /^image\//;
@@ -72,7 +73,8 @@ export const Composer = memo(function Composer({
   /** A text-only message the page handles itself instead of sending (w518: `/clear`): true when it did. */
   onCommand?: (text: string) => boolean;
 }) {
-  const key = `ffsb.draft.${session.id}`;
+  // w8913 (F9): per project, since session ids (the dispatcher, an orchestrator's) repeat across projects.
+  const key = `${storeKey('ffsb.draft')}.${session.id}`;
   const [text, setText] = useState(() => lsGet(key) ?? '');
   // Messages sent and not yet answered. The box empties when a message is sent (w893), not when the server answers.
   const [inFlight, setInFlight] = useState(0);

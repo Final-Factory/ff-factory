@@ -5,6 +5,7 @@ import { OnYouProvider, useAttention } from './attention';
 import { WaitingPanel } from './components/WaitingPanel';
 import { Login } from './components/Login';
 import { NoAccess } from './components/Projects';
+import { ProjectDown, ProjectTabs } from './components/ProjectTabs';
 import { DeviceRequests } from './components/DeviceRequests';
 import { NewSandboxModal } from './components/Modals';
 import { OrchestratorView } from './components/OrchestratorView';
@@ -31,11 +32,21 @@ import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRout
 import { brandOf, productOf, useProduct } from './brand';
 
 export function App() {
+  // w8913: the project tab bar, over whatever the page shows (none for a login with one project).
+  return (
+    <ProjectTabs>
+      <Page />
+    </ProjectTabs>
+  );
+}
+
+function Page() {
   const auth = useStore((s) => s.auth);
   const app = useStore((s) => s.app);
 
   if (auth === 'needed') return <Login />;
   if (auth === 'elsewhere') return <NoAccess />;
+  if (auth === 'down' && !app) return <ProjectDown />;
   if (auth === 'unknown' || !app) {
     return (
       <div className="splash">
@@ -68,6 +79,7 @@ function Shell({ app }: { app: AppState }) {
   const [newSandbox, setNewSandbox] = useState(false);
   const [newStanding, setNewStanding] = useState(false);
   const [newMachine, setNewMachine] = useState(false);
+  useStore((s) => s.tabs); // w8913: a cell's page takes its tab's name
   const brand = brandOf(app.config?.project);
 
   useEffect(() => {

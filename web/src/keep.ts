@@ -3,8 +3,10 @@
 // without) and read back when the page is drawn again. Anything a page cannot keep this way makes it wait instead
 // (web/src/freshness.ts, shared/freshness.ts busyLevel).
 import { useEffect, useState } from 'react';
+import { storeKey } from './base';
 
-const PREFIX = 'ffsb.kept.';
+// w8913 (F9): a cell's tab keeps its own (`ffsb.kept@wingman.`); Final Factory's key is unchanged.
+const PREFIX = `${storeKey('ffsb.kept')}.`;
 /** A kept value this old belongs to something long gone (a card nobody opened again). */
 const MAX_AGE_MS = 6 * 3600_000;
 
