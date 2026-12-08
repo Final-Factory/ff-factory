@@ -343,10 +343,10 @@ const keptMediumTool = (name: string) => MEDIUM_TOOLS.includes(name.toLowerCase(
 export const toolsShimsDir = (root: string) => path.join(root, 'tools', 'shims');
 
 /**
- * The files the daemon writes in the shims folder on Windows (w6101): unity-slot, ff-leftovers, ff-pr and ffu-slot, each
+ * The files the daemon writes in the shims folder on Windows (w6101): unity-slot, ff-leftovers, ff-pr, ffu-slot and ff-eval (w8920), each
  * a `sh` script and a `.cmd`. installPythonShim writes none on Windows. A test writes them all and compares.
  */
-export const WINDOWS_SHIM_FILES = ['ff-leftovers', 'ff-leftovers.cmd', 'ff-pr', 'ff-pr.cmd', 'ffu-slot', 'ffu-slot.cmd', 'unity-slot', 'unity-slot.cmd'];
+export const WINDOWS_SHIM_FILES = ['ff-eval', 'ff-eval.cmd', 'ff-leftovers', 'ff-leftovers.cmd', 'ff-pr', 'ff-pr.cmd', 'ffu-slot', 'ffu-slot.cmd', 'unity-slot', 'unity-slot.cmd'];
 
 /**
  * w6101: what sits in a Windows shims folder that the daemon does not write (WINDOWS_SHIM_FILES), by name. Every agent's

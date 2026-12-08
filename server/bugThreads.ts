@@ -191,6 +191,8 @@ export function sdkJudge(
   cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>,
   model: () => string,
   envFor: (login: string) => Record<string, string | undefined> = (login) => poolRunEnv({ role: 'orchestrator', personId: login }).env,
+  /** w8920: each turn's cost and usage, for scripts/ownerAckEval.ts's spend report (scripts/evalSpend.ts). */
+  spent?: (usd: number, usage: Record<string, number> | undefined, model: string) => void | Promise<void>,
 ): AckJudge {
   return async (input, login) => {
     const env = envFor(login);
@@ -217,6 +219,7 @@ export function sdkJudge(
       });
       for await (const m of q) {
         if (m.type !== 'result') continue;
+        await spent?.(m.total_cost_usd ?? 0, m.usage as unknown as Record<string, number> | undefined, model());
         if (m.subtype !== 'success') throw new Error(`the judge's turn ended ${m.subtype}`);
         return parseVerdict(m.result);
       }
