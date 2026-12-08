@@ -12,13 +12,11 @@ const ADMIN_PASSWORD = 'e2e-password-975';
  * Wingman, e2e/server.ts) opens Final Factory's page and sees its own projects, never the app; Final Factory's people
  * never name it.
  */
-test('a login without the Final Factory grant sees its own projects, and nothing of Final Factory', async ({ page }) => {
+test('a login without the Final Factory grant goes to its one project, and sees nothing of Final Factory', async ({ page }) => {
   await signIn(page, OUTSIDER, OUTSIDER_PASSWORD);
   await page.goto('/');
-  const card = page.getByTestId('no-access');
-  await expect(card).toBeVisible();
-  await expect(card.locator('h1')).toHaveText('Out Sider', { useInnerText: true });
-  await expect(card.getByRole('link', { name: 'Wingman' })).toHaveAttribute('href', '/p/wingman/');
+  // Its one project is Wingman: the hub's root sends it there at once.
+  await expect(page).toHaveURL(/\/p\/wingman\/$/);
   await expect(page.locator('.sidebar')).toHaveCount(0);
   expect((await page.request.get('/api/state')).status()).toBe(403);
   const me = (await (await page.request.get('/api/me')).json()) as { role?: string; projects: { id: string }[] };
@@ -60,7 +58,8 @@ test('a login with two or more projects sees the tab bar, the current project li
 test('a login with one project sees no tab bar', async ({ page }) => {
   await signIn(page, OUTSIDER, OUTSIDER_PASSWORD);
   await page.goto('/');
-  await expect(page.getByTestId('no-access')).toBeVisible();
+  await expect(page).toHaveURL(/\/p\/wingman\/$/);
+  await expect(page.getByTestId('project-down')).toBeVisible();
   await expect.poll(async () => (await (await page.request.get('/api/projects')).json()).projects.length).toBe(1);
   await expect(page.getByTestId('project-tabs')).toHaveCount(0);
   await still(page, 'member-one');

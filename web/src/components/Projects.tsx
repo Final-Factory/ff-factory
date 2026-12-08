@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ApiError, api, type Account, type PeopleView } from '../api';
+import { PAGE_PATH } from '../base';
 import { logout, toast, toastError, useStore } from '../store';
 import type { UserRole } from '../../../shared/types';
 
@@ -10,6 +11,13 @@ import type { UserRole } from '../../../shared/types';
 export function NoAccess() {
   const me = useStore((s) => s.me);
   const tabs = me?.projects ?? [];
+  // A login with one project (Scott, Wingman only) goes straight to it: the hub's root is no page of his. Never to this
+  // page itself, so a project that refuses its own grant shows this card rather than a reload loop.
+  const only = tabs.length === 1 && tabs[0].path !== PAGE_PATH ? tabs[0].path : undefined;
+  useEffect(() => {
+    if (only) location.replace(only);
+  }, [only]);
+  if (only) return null;
   return (
     <div className="login" data-testid="no-access">
       <div className="login-card">
