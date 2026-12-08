@@ -229,6 +229,9 @@ export class Notifier {
 
   // ---------------------------------------------------------------- delivery
 
+  /** w8913: whether a login may hear this portal's notices (index.ts: it holds a grant to this project). Default: all. */
+  mayHear: (user: string) => boolean = () => true;
+
   /** `users`: who it is for, by user id (the login a subscription belongs to); undefined: everyone; []: nobody. */
   private fire(n: Notice, users?: string[]) {
     if (users && !users.length) return;
@@ -237,7 +240,8 @@ export class Notifier {
     const only = users ? new Set(users.map((u) => u.toLowerCase())) : undefined;
     // Open pages without push show it themselves (in-page Notification) if their own settings say so.
     emit({ type: 'notify', notice: n, ...(users ? { users } : {}) });
-    for (const s of this.subs) if (s.prefs[n.kind] && (!only || only.has(s.user.toLowerCase()))) void this.push(s, n);
+    // w8913: a phone hears only from a project its login may still enter (a grant taken away stops its pushes at once).
+    for (const s of this.subs) if (s.prefs[n.kind] && (!only || only.has(s.user.toLowerCase())) && this.mayHear(s.user)) void this.push(s, n);
   }
 
   private async push(s: PushSub, n: Notice): Promise<boolean> {

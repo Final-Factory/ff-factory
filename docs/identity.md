@@ -11,6 +11,18 @@ worker then runs on that person's Claude account when FF Factory holds one for t
 - Each person has a login in `data/users.json`: a username, a scrypt hash, a display name and a role
   (`server/auth.ts`). The username is the **user id**. It never changes, and it is what FFBox maps to an
   account. The display name is what people and prompts see ("Lothsahn").
+- **Projects and grants** (w8913, [multi-project.md](multi-project.md)). A login holds the projects it may enter, each
+  with its role there (`projects` in its record, `server/auth.ts`); the portal's **admin** (`admin: true`, Ben) holds every
+  project as owner, creates logins and sets grants on Settings > Projects & People (or `node server/user.ts <login>
+  --admin`, `--projects "final-factory=owner,wingman=member"`). A login of Final Factory sits in `data/users.json`; a login
+  of other projects only sits in `data/people.json`, which code from before projects never reads, so rolling the portal
+  back past w8913 locks those logins out instead of letting them into Final Factory (review F5). A `users.json` record
+  without `projects` (written before projects) holds Final Factory with its role, and the portal writes every record's
+  grants out once at start; `people.json` never gives Final Factory or admin, whatever it says. A login without the Final
+  Factory grant is none of Final Factory's people: every `/api` route but `/api/me`, `/api/projects` and the admin's
+  answers 403 "no access to this project", the page socket is refused, no list, notice or orchestrator names it, and its
+  page lists its own projects. The top-level `role` follows the grants (Final Factory's role, or member), and an owner
+  sees and decides only the browsers of their own project's people; the admin decides every login's.
 - Failed logins are throttled per attempted username and per client address, never globally (w5521,
   `server/loginThrottle.ts`): an address (an IPv6 /64) is refused for 15 minutes after 5 failures; a username, from
   any address, after 10, with a backoff of 1 s that doubles on each further failure and stops at 60 s, so its owner

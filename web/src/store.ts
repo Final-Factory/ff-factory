@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { AppState, ServerEvent, SessionInfo, TranscriptEvent } from '../../shared/types';
-import { api, connectSocket, setUnauthorizedHandler, UnauthorizedError, type WsStatus } from './api';
+import { api, connectSocket, setNoAccessHandler, setUnauthorizedHandler, UnauthorizedError, type Me, type WsStatus } from './api';
 import { noteServedBuild } from './freshness';
 import { initNotifications, onNotice } from './notify';
 import { noteMachineStats } from './util';
@@ -14,10 +14,13 @@ import { clearPageCache, readPageCache, writePageCache } from './pageCache';
 /** w6763: when this script began, in ms since the page began loading (the ready report says it). */
 const SCRIPT_AT = performance.now();
 
-export type AuthState = 'unknown' | 'needed' | 'ok';
+/** elsewhere (w8913): signed in, but with no grant to this page's project; the page lists the projects it may enter. */
+export type AuthState = 'unknown' | 'needed' | 'ok' | 'elsewhere';
 
 export interface StoreState {
   auth: AuthState;
+  /** w8913: who this login is, when the page is 'elsewhere' (its projects). */
+  me?: Me;
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -464,7 +467,11 @@ function startSocket() {
         // w7545: the whole state no longer holds the next attempt: over a slow path it took seconds (836 KB on
         // 2026-12-01) before the page even tried again. It is fetched beside the attempts; a 401 still signs the page
         // out (the unauthorized handler stops the socket). A state the socket delivered meanwhile is newer: it stays.
-        if (state.app && Date.now() - stateAt < SOCKET_STATE_REFRESH_MS) await api.me(SOCKET_FAILURE_CHECK_MS);
+        if (state.app && Date.now() - stateAt < SOCKET_STATE_REFRESH_MS) {
+          // w8913: signed in, but no longer in this project (its grant was taken away): the page shows its projects.
+          const me = await api.me(SOCKET_FAILURE_CHECK_MS);
+          if (me.username && !me.role) noAccess(me);
+        }
         else if (!state.app) gotState(await api.state(SOCKET_FAILURE_CHECK_MS));
         else if (!failureFetch) {
           const began = stateAt;
@@ -497,12 +504,23 @@ setUnauthorizedHandler(() => {
   set({ auth: 'needed', shell: null });
 });
 
+// w8913: a good login with no grant to this project (removed while the page was open, or never given): no socket, no state;
+// the page shows the projects it may enter. The socket's refusals carry no reason, so the first refused request decides.
+function noAccess(me?: Me) {
+  if (state.auth === 'elsewhere') return;
+  stopSocket();
+  forgetPageCache();
+  set({ auth: 'elsewhere', app: null, shell: null, transcripts: {}, loaded: {}, streaming: {}, ...(me ? { me } : {}) });
+  if (!me) void api.me().then((m) => set({ me: m }), () => {});
+}
+setNoAccessHandler(() => noAccess());
+
 /**
  * A whole state, from the socket or a fetch: the page is signed in. The first one starts its notifications. Not after a
  * logout: a state still on its way from the old socket does not sign the page back in.
  */
 function gotState(next: AppState) {
-  if (state.auth === 'needed') return;
+  if (state.auth === 'needed' || state.auth === 'elsewhere') return;
   // w6336: the parts a reconnect left out as unchanged come from the page's own copy (shared/pageParts.ts); w5907: a
   // delta lays the changed sessions on the page's own, and the older ones views fetched stay. w6763: a first connect's
   // delta lands on the saved copy (shared/pageCache.ts), drawn or not.
@@ -641,7 +659,7 @@ export async function boot() {
     if (!state.app || state.shell !== null) gotState(app);
   } catch (e) {
     // Signed out: the unauthorized handler showed the login. Unreachable: the socket loop keeps trying.
-    if (!(e instanceof UnauthorizedError)) toastError(e);
+    if (!(e instanceof UnauthorizedError) && state.auth !== 'elsewhere') toastError(e);
   }
 }
 
@@ -650,7 +668,7 @@ export async function logout() {
     await api.logout();
   } finally {
     forgetPageCache();
-    set({ auth: 'needed', shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    set({ auth: 'needed', me: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 
@@ -658,7 +676,7 @@ export async function logout() {
 export async function login(username: string, password: string): Promise<{ pending?: string }> {
   const r = await api.login(username, password);
   if (r.pending) return { pending: r.error ?? 'This device waits for an owner to approve it.' };
-  set({ auth: 'unknown', transcripts: {}, loaded: {}, streaming: {} });
+  set({ auth: 'unknown', me: undefined, transcripts: {}, loaded: {}, streaming: {} });
   await boot();
   return {};
 }

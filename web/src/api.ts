@@ -35,6 +35,7 @@ import type {
   AgySignInView,
   AgyAccountHealth,
   WorkPriority,
+  UserRole,
 } from '../../shared/types';
 import type { TranscribeRequest, TranscribeResult, VoiceStatus } from '../../shared/voice';
 import type { SpendReportReply, SpendRequestReply, SpendSummaryReply } from '../../shared/spend';
@@ -60,6 +61,14 @@ export function setUnauthorizedHandler(fn: () => void) {
 }
 /** For requests made outside request() (the attachment uploader's XMLHttpRequest). */
 export const notifyUnauthorized = () => onUnauthorized();
+
+/** w8913: the portal's answer to a login with no grant to this page's project (server/index.ts, the /api gate). */
+export const NO_ACCESS = 'no access to this project';
+/** Called when a request comes back 403 NO_ACCESS: the login is good, but not for this project. */
+let onNoAccess: () => void = () => {};
+export function setNoAccessHandler(fn: () => void) {
+  onNoAccess = fn;
+}
 
 async function request<T>(method: string, path: string, body?: unknown, opts: { keepalive?: boolean; timeoutMs?: number } = {}): Promise<T> {
   const res = await fetch(path, {
@@ -87,6 +96,7 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
     if (data && typeof data === 'object' && 'error' in data) msg = String((data as { error: unknown }).error);
+    if (res.status === 403 && msg === NO_ACCESS) onNoAccess();
     else if (typeof data === 'string' && data) msg = data.slice(0, 300);
     throw new ApiError(res.status, msg);
   }
@@ -94,6 +104,14 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
 }
 
 const enc = encodeURIComponent;
+
+/** w8913: a project as one person's tab bar shows it (server/projects.ts ProjectTab). */
+export type ProjectTab = { id: string; name: string; role: UserRole; path: string };
+/** Who this login is: role absent when it holds no grant to this page's project; projects, the ones it may enter. */
+export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
+/** A login with every grant (server/auth.ts AccountInfo). */
+export type Account = { userId: string; displayName: string; admin: boolean; projects: Record<string, UserRole> };
+export type PeopleView = { people: Account[]; projects: { id: string; name: string; builtIn?: true; archived?: true }[] };
 
 /** One of a machine's sandboxes (the portal holds none itself, w510; a machine alone, its main clone, is refused, w536). */
 export type BranchTarget = { machine: string; sandbox?: string };
@@ -160,7 +178,15 @@ export const api = {
   /** `timeoutMs`: give up after it (the socket's failure check, w5318); absent, wait as long as the browser does. */
   state: (timeoutMs?: number) => request<AppState>('GET', '/api/state', undefined, { timeoutMs }),
   /** Who this login is (w6336: the socket's failure check once the page has a state; 401 when signed out). */
-  me: (timeoutMs?: number) => request<{ username?: string }>('GET', '/api/me', undefined, { timeoutMs }),
+  me: (timeoutMs?: number) => request<Me>('GET', '/api/me', undefined, { timeoutMs }),
+  /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
+  people: () => request<PeopleView>('GET', '/api/admin/people'),
+  /** A new login with its grants; the answer carries a one-time link to set its password. */
+  addPerson: (p: { username: string; displayName?: string; admin?: boolean; projects: Record<string, UserRole> }) =>
+    request<{ person: Account; link: string; expires: number }>('POST', '/api/admin/people', p),
+  updatePerson: (username: string, p: { displayName?: string; admin?: boolean; projects?: Record<string, UserRole> }) =>
+    request<{ person: Account }>('PUT', `/api/admin/people/${enc(username)}`, p),
+  personLink: (username: string) => request<{ link: string; expires: number }>('POST', `/api/admin/people/${enc(username)}/link`),
   /** w5907: sessions the page's state left out (older finished ones), by id; unknown ids are left out of the answer. */
   sessions: (ids: string[]) => request<SessionInfo[]>('GET', `/api/sessions?ids=${ids.map(enc).join(',')}`),
   // What work costs (w859, docs/spend.md): each request's cost, one request in full, and the analysis.

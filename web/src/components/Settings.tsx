@@ -10,6 +10,7 @@ import { Modal } from './ui';
 import { versionLabel } from '../util';
 import { VaultSettings } from './Vault';
 import { DeviceSettings } from './Devices';
+import { PeopleSettings } from './Projects';
 import { useProduct } from '../brand';
 
 /** This device's settings: notifications and voice input. */
@@ -92,6 +93,7 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
         <VoiceSettings />
         <PoolSettings />
         <VaultSettings />
+        <PeopleSettings />
         <DeviceSettings />
         {app && (
           <div className="field about" data-testid="about-version">

@@ -68,6 +68,9 @@ export const SCROLLER_PASSWORD = 'e2e-password-135';
 export const REPLIER = 'replier';
 export const REPLIER_PASSWORD = 'e2e-password-579';
 export const RELOADER = 'reloader';
+/** w8913: a login of another project only (Wingman), with no Final Factory grant (e2e/projects.spec.ts). */
+export const OUTSIDER = 'outsider';
+export const OUTSIDER_PASSWORD = 'e2e-password-864';
 export const RELOADER_PASSWORD = 'e2e-password-680';
 export const ATTACHER = 'attacher';
 export const ATTACHER_PASSWORD = 'e2e-password-814';
@@ -315,6 +318,9 @@ await auth.setUser(SCROLLER, SCROLLER_PASSWORD, { displayName: 'Scroll Tester', 
 await auth.setUser(REPLIER, REPLIER_PASSWORD, { displayName: 'Reply Tester', role: 'member' });
 await auth.setUser(RELOADER, RELOADER_PASSWORD, { displayName: 'Reload Tester', role: 'member' });
 await auth.setUser(ATTACHER, ATTACHER_PASSWORD, { displayName: 'Attach Tester', role: 'member' });
+// w8913: a second project in the registry, and a login that holds it alone (data/people.json).
+fs.writeFileSync(path.join(dataDir, 'projects.json'), JSON.stringify({ projects: [{ id: 'wingman', name: 'Wingman' }] }));
+await auth.setUser(OUTSIDER, OUTSIDER_PASSWORD, { displayName: 'Out Sider' }, { projects: { wingman: 'member' } });
 fs.writeFileSync(path.join(base, 'teammate-key.txt'), auth.createApiKey('teammate-laptop', MATE));
 // FFBox's key for Max's escalations (docs/intake.md), scoped to POST /api/intake/ffbox (e2e/provider.spec.ts).
 if (withProvider) fs.writeFileSync(path.join(base, 'ffbox-key.txt'), auth.createApiKey('ffbox', undefined, 'ffbox'));

@@ -35,8 +35,15 @@ const waitSeconds = Number(process.env.FFF_USER_DELETE_WAIT_SEC) || 30;
 
 if (sub === 'list') {
   if (args.length !== 1 || Object.keys(o).length) die('list takes nothing more');
-  const all = new Auth(cfg.dataDir, { trustProxy: false }).userInfos();
-  console.log(all.length ? all.map((u) => `${u.userId.padEnd(24)} ${u.role.padEnd(7)} ${u.displayName}`).join('\n') : 'no logins');
+  // w8913: every login, with its Final Factory role ("-": none) and the projects it holds.
+  const all = new Auth(cfg.dataDir, { trustProxy: false }).accounts();
+  // A login of Final Factory only prints as it did before projects; the rest name their projects after the name.
+  const more = (u: (typeof all)[number]) => {
+    const keys = Object.keys(u.projects);
+    const plain = !u.admin && keys.length === 1 && keys[0] === 'final-factory';
+    return plain ? '' : `${u.admin ? ' [admin]' : ''} [${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'no projects'}]`;
+  };
+  console.log(all.length ? all.map((u) => `${u.userId.padEnd(24)} ${(u.projects['final-factory'] ?? '-').padEnd(7)} ${u.displayName}${more(u)}`).join('\n') : 'no logins');
 } else if (sub === 'delete') {
   if (args.length !== 2) die('delete ID --by LOGIN [--members-only]');
   const by = o.by ?? die('--by LOGIN: the login this is run as or for (the person who asked); it is never the one deleted');

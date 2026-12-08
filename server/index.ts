@@ -1,6 +1,7 @@
 // First (w5525): everything the portal prints reaches the journal redacted (server/journalRedact.ts).
 import './journalRedactStart.ts';
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,7 +51,8 @@ import { groupIntake } from '../shared/intake.ts';
 import { Notifier } from './notify.ts';
 import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
-import { Auth } from './auth.ts';
+import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
+import { Projects } from './projects.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
 import { Identity, asRequester } from './identity.ts';
 import { routeMcp } from './mcp.ts';
@@ -127,6 +129,7 @@ import { clientAddress, configureClientAddress, directAddress } from './clientAd
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
+import type { UserRole } from '../shared/types.ts';
 import type { AccountUsage, AppState, CreateSandboxRequest, HostStatus, Machine, TokenWarning, PermissionDecisionRequest, Requester, ServerEvent, SessionInfo, SessionKind, StandingAgentInput, StartSessionRequest, SystemStats, LiveKnobRequest, PoolPerson, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { slugify } from './sandboxes.ts';
 import { SpendStore, buildReport } from './spend.ts';
@@ -575,6 +578,12 @@ const auth = new Auth(cfg.dataDir, {
 });
 // w7474: a portal that starts with ownerDeviceApproval "enforce" ends the owner sessions enforce would not have let in.
 auth.endUnapprovedOwnerSessions('portal start');
+// w8913 (docs/multi-project.md §3.2, review F5): every login's grants written out once, so a missing one is never read as access.
+if (auth.writeExplicitGrants()) console.log('w8913: wrote every login\'s project grants out in users.json');
+/** w8913: the project registry (docs/multi-project.md §3.1); the hub's own project is named by config.project. */
+const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name);
+/** w8913: the /api routes a login reaches without a grant to this project: its own login and its projects (§4.1). */
+const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*)$/;
 {
   // w5533: counts only, never a key, a name or a session: what the refusal of logins that no longer exist cuts off.
   const gone = auth.goneLogins();
@@ -850,13 +859,21 @@ function mayDrive(req: http.IncomingMessage, s: SessionInfo) {
   if (identity.get(me.userId)?.role !== 'owner') throw new HttpError(403, "only the owner answers the dispatcher's permission requests or changes its mode; ask your own orchestrator, which files work with it");
 }
 const notifier = new Notifier(cfg.dataDir, store, sessions);
+// w8913: a login without a grant to this project hears nothing from it.
+notifier.mayHear = (u) => !!auth.userInfo(u);
 // The portal VM's agents as their own OS account (w5598, server/agentAccount.ts): the owner's setting ("warn" while unset;
 // the VM's fffctl agents switch wins), read at each start, and the owners told when one started as the portal's account
 // instead or warn's check failed.
 configureAgentAccount({ setting: () => cfg.agentAccount, alert: (title, body) => notifier.host(title, body) });
 notifier.orchestratorId = () => store.orchestratorId;
 // Device approval (docs/identity.md): a member's login from a new browser waits; the owners are told.
-auth.onDevicePending = (d) => notifier.device(auth.userInfo(d.username)?.displayName ?? d.username, d.label, identity.list().filter((u) => u.role === 'owner').map((u) => u.userId));
+// w8913 (review F4): a browser of one of this project's people goes to its owners; of a login of other projects only, to the admins.
+auth.onDevicePending = (d) =>
+  notifier.device(
+    auth.account(d.username)?.displayName ?? d.username,
+    d.label,
+    auth.userInfo(d.username) ? identity.list().filter((u) => u.role === 'owner').map((u) => u.userId) : auth.admins(),
+  );
 // The data folder's disk guard (w859, server/dataGuard.ts, docs/spend.md "Data guard"): idle transcripts are compressed from
 // half a disk used, those past their retention (7 days after their request closed) deleted from three quarters, and a disk the
 // guard cannot get below 90% says so, once a day at most. The cost record in spend.json is never touched.
@@ -1523,8 +1540,83 @@ route('POST', '/api/live/([\\w-]{1,80})/keep', async (req, [id]) => {
   return { ok: true, ...kept };
 });
 route('GET', '/api/me', async (req) => {
-  const u = auth.userInfo(auth.user(req));
-  return { username: auth.user(req), ...(u ?? {}) };
+  const username = auth.user(req);
+  const u = auth.userInfo(username);
+  // w8913: whether this login is the admin, and the projects it may enter (its tab bar); without a role it has no access
+  // to this project and the page shows its projects only.
+  const a = auth.account(username);
+  return { username, ...(a ? { displayName: a.displayName } : {}), ...(u ?? {}), admin: auth.isAdmin(username), projects: username ? projects.tabsFor(auth, username) : [] };
+});
+
+// ---- w8913 (docs/multi-project.md): projects and people. Open to every login: its own tabs. The rest is the admin's.
+route('GET', '/api/projects', async (req) => {
+  const username = auth.user(req)!;
+  return { projects: projects.tabsFor(auth, username), current: HUB_PROJECT };
+});
+function adminOf(req: http.IncomingMessage): string {
+  const username = auth.user(req);
+  if (!auth.isAdmin(username)) throw new HttpError(403, 'only the admin manages projects and people');
+  return username!;
+}
+/** A one-time set-password link for a login, as its person opens it. */
+function passwordLinkFor(username: string): { link: string; expires: number } {
+  const { token, expires } = auth.mintPasswordLink(username);
+  const base = (cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '');
+  return { link: `${base}/set-password#t=${token}`, expires };
+}
+/** The grants a request body sets, checked against the registry: a grant names a project that exists. */
+function grantsFrom(body: Record<string, unknown>): Grants {
+  const g: Grants = {};
+  if (body.admin !== undefined) g.admin = body.admin as boolean;
+  if (body.projects !== undefined) {
+    if (!body.projects || typeof body.projects !== 'object') throw new HttpError(400, 'projects: an object of project id to role');
+    for (const id of Object.keys(body.projects)) if (!projects.has(id)) throw new HttpError(400, `no project "${id.slice(0, 40)}"`);
+    g.projects = body.projects as Record<string, UserRole>;
+  }
+  return g;
+}
+route('GET', '/api/admin/people', async (req) => {
+  adminOf(req);
+  return { people: auth.accounts(), projects: projects.list() };
+});
+route('POST', '/api/admin/people', async (req) => {
+  const by = adminOf(req);
+  const body = (await readJson(req)) as Record<string, unknown>;
+  const username = String(body.username ?? '');
+  if (auth.account(username)) throw new HttpError(409, `the login "${username}" exists already`);
+  const grants = grantsFrom(body);
+  // A new login gets a password nobody knows; its person sets their own through the one-time link (docs/identity.md). Its
+  // grants go in the same write (review F5): it never holds Final Factory, even for a moment, unless it was given it.
+  try {
+    await auth.setUser(username, randomBytes(32).toString('base64url'), { displayName: typeof body.displayName === 'string' ? body.displayName : undefined }, { projects: {}, ...grants });
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} added the login "${username}" with ${JSON.stringify(auth.account(username)?.projects ?? {})}`);
+  return { person: auth.account(username), ...passwordLinkFor(username) };
+});
+route('PUT', '/api/admin/people/([a-zA-Z0-9._-]{2,32})', async (req, [username]) => {
+  const by = adminOf(req);
+  const body = (await readJson(req)) as Record<string, unknown>;
+  if (!auth.account(username)) throw new HttpError(404, `no login "${username}"`);
+  const grants = grantsFrom(body);
+  if (username === by && grants.admin === false) throw new HttpError(400, 'an admin does not take their own admin away');
+  try {
+    if (typeof body.displayName === 'string') auth.setProfile(username, { displayName: body.displayName });
+    auth.setGrants(username, grants);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} set ${username}'s grants to ${JSON.stringify(auth.account(username)?.projects ?? {})}${grants.admin !== undefined ? ` (admin ${grants.admin})` : ''}`);
+  // A grant taken away ends that login's pages of this project now, not at its next reconnect.
+  if (!auth.userInfo(username)) for (const [c, u] of clients) if (u === username) c.close(4403, 'no access to this project');
+  return { person: auth.account(username) };
+});
+route('POST', '/api/admin/people/([a-zA-Z0-9._-]{2,32})/link', async (req, [username]) => {
+  const by = adminOf(req);
+  if (!auth.account(username)) throw new HttpError(404, `no login "${username}"`);
+  console.log(`w8913: ${by} made a set-password link for ${username}`);
+  return passwordLinkFor(username);
 });
 
 // ---- providers (docs/ffbox-integration.md): what FFBox's connector reported, newest first
@@ -1666,19 +1758,28 @@ const requireDeviceOwner = (req: http.IncomingMessage) => {
   if (me?.role !== 'owner') throw new HttpError(403, 'only an owner approves devices');
   return me;
 };
-const deviceViews = () => auth.deviceList().map((d) => ({ ...d, displayName: auth.userInfo(d.username)?.displayName ?? d.username }));
+// w8913 (review F4): an owner sees the browsers of this project's people; the admin sees every login's.
+const deviceViews = (by: string) =>
+  auth
+    .deviceList()
+    .filter((d) => auth.decidesDevicesOf(by, d.username))
+    .map((d) => ({ ...d, displayName: auth.account(d.username)?.displayName ?? d.username }));
 // w5524: what owner device approval held or would have held, newest first, for the owners' Devices list.
-const deviceLogViews = () => auth.deviceLogList().map((e) => ({ ...e, displayName: auth.userInfo(e.username)?.displayName ?? e.username }));
+const deviceLogViews = (by: string) =>
+  auth
+    .deviceLogList()
+    .filter((e) => auth.decidesDevicesOf(by, e.username))
+    .map((e) => ({ ...e, displayName: auth.account(e.username)?.displayName ?? e.username }));
 route('GET', '/api/devices', async (req) => {
-  requireDeviceOwner(req);
-  return { deviceApproval: cfg.deviceApproval ?? 'off', ownerDeviceApproval: cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, devices: deviceViews(), current: auth.currentDevice(req), log: deviceLogViews() };
+  const me = requireDeviceOwner(req);
+  return { deviceApproval: cfg.deviceApproval ?? 'off', ownerDeviceApproval: cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, devices: deviceViews(me.userId), current: auth.currentDevice(req), log: deviceLogViews(me.userId) };
 });
 route('POST', DEVICE_DECISION_PATH, async (req, [id, action]) => {
   // w7465: under enforce, only a browser already approved (or the tailnet) decides, so a held browser never approves itself.
   // w7474: the route's checks live in auth.deviceDecisionRoute, so ownerDevices.test.ts runs them.
   const r = auth.deviceDecisionRoute(req, id, action as 'approve' | 'deny' | 'revoke');
   if (r.status !== 200) throw new HttpError(r.status, r.error);
-  return { device: r.device, devices: deviceViews() };
+  return { device: r.device, devices: deviceViews(auth.user(req)!) };
 });
 route('GET', '/api/vault', async (req) => {
   requireOwner(req);
@@ -2893,7 +2994,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {}, { 'set-cookie': auth.logout(req) });
     }
     if (url.pathname.startsWith('/api/')) {
-      if (!auth.user(req)) return send(res, 401, { error: 'login required' });
+      const signedIn = auth.user(req);
+      if (!signedIn) return send(res, 401, { error: 'login required' });
+      // w8913 (docs/multi-project.md §4.1): a login without a grant to this project reaches only the routes about its own
+      // login and its projects. The admin routes check the admin flag themselves.
+      if (!auth.userInfo(signedIn) && !OPEN_WITHOUT_PROJECT.test(url.pathname)) return send(res, 403, { error: 'no access to this project' });
       for (const [method, re, h] of routes) {
         const m = req.method === method ? re.exec(url.pathname) : null;
         if (!m) continue;
@@ -3007,7 +3112,8 @@ server.on('upgrade', (req, socket, head) => {
   const watch = /^\/live\/([\w-]{1,80})$/.exec(parseUrl(req.url)?.pathname ?? '');
   if (watch) {
     // A page watching a live view (w1398): signed in, same origin, the session's person or an owner.
-    const me = auth.user(req) ? requesterOf(req).userId : undefined;
+    // w8913: a login without a grant to this project has no userInfo here, and watches nothing.
+    const me = auth.userInfo(auth.user(req))?.userId;
     if (!sameOrigin || !me || !liveHub.canWatch(watch[1], me)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       return socket.destroy();
@@ -3023,7 +3129,8 @@ server.on('upgrade', (req, socket, head) => {
     });
     return;
   }
-  if (parseUrl(req.url)?.pathname !== '/ws' || !auth.user(req) || !sameOrigin) {
+  // w8913: the page socket only for a login that may enter this project (docs/multi-project.md §4.1).
+  if (parseUrl(req.url)?.pathname !== '/ws' || !auth.userInfo(auth.user(req)) || !sameOrigin) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     return socket.destroy();
   }
