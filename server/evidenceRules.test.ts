@@ -348,6 +348,12 @@ test("w1478: a sandbox worker's brief names its Unity instance and carries the f
   assert.match(FEWER_CALLS, /re-open or re-run what your result rests on before you act or report on it/);
   assert.match(FEWER_CALLS, /until <done>; do sleep 20; done/);
   assert.match(FEWER_CALLS, /`get_test_job` with `wait_timeout`/);
+  // w8914: the per-call figure is the measured one since early compaction (docs/spend.md), not October's 345k, and the
+  // foreground-wait limit agrees with "Coming back later" (one call of up to 10 minutes, then wake_me).
+  assert.doesNotMatch(FEWER_CALLS, /345k/);
+  assert.match(FEWER_CALLS, /about 94k tokens, measured/);
+  assert.match(FEWER_CALLS, /its reads stay out of your context, on a cheaper model/);
+  assert.match(brief, /Wait in the foreground only in one call of up to 10 minutes \(Fewer model calls below\); longer than that is a check-in/);
   // The section must stay short: it is re-read on every call of every worker (w1469's base trim).
   assert.ok(FEWER_CALLS.split(/\s+/).length < 230, `FEWER_CALLS is ${FEWER_CALLS.split(/\s+/).length} words`);
   // w1482: the rare Unity rules are read when needed.
