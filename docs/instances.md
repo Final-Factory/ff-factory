@@ -87,6 +87,11 @@ not answer; not touched" and left it so. Now:
   a rollback that does not answer, a heal that gave up, a marker for an instance no longer listed, tasks it could not
   enable, and a portal that does not answer while its tasks are Disabled with no roll of the updater's (warn only: the
   updater does not start it; a person does). `<instance>: alert over` when it answers again.
+- **A portal down with its task(s) enabled** and no roll of the updater's open (w8913) is started again: every pass checks
+  each listed portal, whatever the lead does; one silent for 10 minutes gets its task started, again every 10 minutes,
+  and an ALERT after the third start that did not bring it back (`down` in the state, cleared once it answers). A task
+  restarts its portal only after a failing exit, so a portal that exits cleanly (the plain `restart.request` of a roll
+  whose stop gave up first: left-to-solve, 2026-12-06, down 2.5 days) stayed down before this.
 - **Every exit says so** in `update-all.log`: an exception or a promise rejection nobody caught, SIGINT, SIGTERM and SIGHUP
   (and SIGBREAK on Windows), and an exit with a code other than 0 or in the middle of a roll. A power loss or a kill (Task
   Scheduler's "End", `taskkill /F`, SIGKILL) runs no handler: the roll marker is what the next pass sees. `lastPass` in
