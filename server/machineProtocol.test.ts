@@ -247,7 +247,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // field and never sends project_*, so no child starts and no project_rollout comes; an older daemon says no
 // childDaemons, so the portal sends it none of project_*, and assigning a machine to a project there
 // is refused as needing an update.
-const DECIDED = { protocol: 9, fingerprint: '42b832c72599bf39' };
+// w8913 S4 (no bump): `projects` on `stats` (daemon to portal, optional, only while children run): an older portal drops it,
+// and an older daemon sends none, which the hub reads as no other project there.
+const DECIDED = { protocol: 9, fingerprint: 'cc70f767af4da44d' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

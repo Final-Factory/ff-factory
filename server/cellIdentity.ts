@@ -284,13 +284,14 @@ export interface CellInternalDeps {
   notices?: (body: unknown) => unknown;
   /** S2c: per login with a grant here, how many things wait on them (the tab bar's count; no titles). */
   badge?: () => Record<string, number>;
+  /** S4: PUT /internal/census, the hub's machine census (server/machineCensus.ts checkCensus, CellCensusStore). */
+  census?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
  * The /internal routes a cell answers (§4.5), after CellIdentity.verify passed them (the hub's peer, signed by user
  * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's, POST
- * /internal/notices and POST /internal/badge S2c's, POST /internal/machine-credential S3's; the census comes with
- * the stage that uses it, and answers 404 until then.
+ * /internal/notices and POST /internal/badge S2c's, POST /internal/machine-credential S3's, PUT /internal/census S4's.
  */
 export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
   const log = d.log ?? ((line: string) => console.log(line));
@@ -314,6 +315,10 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   // S2c: POST, not the plan's GET: the hub's call is signed over the path alone, so its position goes in the body.
   if (pathname === '/internal/notices' && req.method === 'POST' && d.notices) return d.send(res, 200, d.notices(await d.readJson(req)));
+  if (pathname === '/internal/census' && req.method === 'PUT' && d.census) {
+    const r = d.census(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {
     await d.readJson(req);
     return d.send(res, 200, { counts: d.badge() });

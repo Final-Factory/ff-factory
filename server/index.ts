@@ -151,6 +151,9 @@ import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts
 import { PageOpenQueue } from './pageOpenQueue.ts';
 import { costMark, costSince } from './placeCost.ts';
 import { pageAllStats } from './ffuSlotsView.ts';
+import { CellCensusStore, censusFor, checkCensus, labelOthers, type HubMachineFacts } from './machineCensus.ts';
+import { noLoadTestsOf as censusNoLoadTests } from '../shared/workSettings.ts';
+import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
 import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
 import { dropKeptParts } from '../shared/pageParts.ts';
 import { holdsOwnCopy } from '../shared/pageCache.ts';
@@ -644,6 +647,62 @@ if (!cfg.cellMode) {
     notifier.host(title, text);
     machines.report?.(text);
   };
+}
+// w8913 S4 (docs/multi-project.md §6): the machine census. The hub counts the other projects' agents on each machine (their
+// parent daemons' beats) and sends every cell the census every 15 s; a cell keeps it, shows it, and counts none of it
+// against its own project's cap there (the parent daemon enforces the machine's total).
+const cellCensus = cfg.cellMode ? new CellCensusStore(cfg.cellMode.project, machines.occupancy) : undefined;
+if (cellCensus) {
+  machines.occupancyFromBeats = false;
+  machines.countOthers = false;
+  machines.elsewhere = () => cellCensus.elsewhereLines((id) => store.machines.has(id), Date.now());
+}
+/** The other projects on machine `id` as `user` may see them (MachineStats.others): a name only with a grant to it. */
+function othersFor(id: string, user: string): OtherProjectCount[] {
+  const now = Date.now();
+  if (cellCensus) return cellCensus.othersFor(id, user, now);
+  const list = machines.occupancy.listOn(id, now);
+  if (!list.length) return [];
+  const names = new Map(projects.list().map((p) => [p.id, p.name]));
+  return labelOthers(list, (p) => !!auth.roleIn(user, p), (p) => names.get(p));
+}
+/** `stats` with the others on it as `user` may see them; as it is when none runs there. */
+function statsForUser(id: string, stats: MachineStats, user: string): MachineStats {
+  const others = othersFor(id, user);
+  return others.length ? { ...stats, others } : stats;
+}
+/** The hub's facts of every machine for the census: shared machine state and agent counts, no titles or ids of work. */
+function censusFacts(): HubMachineFacts[] {
+  const all = machines.allStats();
+  const now = Date.now();
+  return machines.list().map((m) => {
+    const s = all[m.id];
+    const noLoad = censusNoLoadTests(m);
+    return {
+      id: m.id,
+      name: m.name || m.id,
+      online: machines.isOnline(m.id),
+      ...(m.platform ? { platform: m.platform } : {}),
+      ...(s ? { loadPct: s.loadPct } : {}),
+      ...(s?.memTotalBytes ? { memUsedPct: ((s.memTotalBytes - (s.memFreeBytes ?? 0)) / s.memTotalBytes) * 100 } : {}),
+      ...(s?.diskFreeBytes !== undefined ? { diskFreeGb: s.diskFreeBytes / 1024 ** 3 } : {}),
+      ...(m.pause?.paused ? { paused: m.pause.reason ?? 'paused' } : {}),
+      ...(s?.personPlay?.who ? { person: s.personPlay.who } : {}),
+      ...(noLoad ? { noLoadTests: typeof noLoad === 'string' ? noLoad : 'yes' } : {}),
+      hubWorkers: machines.midTurnTotal(m.id),
+      projects: machines.occupancy.listOn(m.id, now),
+    };
+  });
+}
+if (cellProxy) {
+  const hub = { id: HUB_PROJECT, name: projectOf(cfg).name };
+  const grantsOf = (u: string) => projects.list().filter((p) => !p.archived && auth.roleIn(u, p.id)).map((p) => p.id);
+  setInterval(() => {
+    if (!projects.cells().length) return;
+    const facts = censusFacts();
+    const names = new Map(projects.list().map((p) => [p.id, p.name]));
+    void cellProxy.pushCensus((cell, people) => censusFor(cell, hub, facts, people, grantsOf, (p) => names.get(p)));
+  }, 15_000).unref();
 }
 /** w8913 S2c: the hub's requests to root for a cell, and root's answers (§4.7); a cell makes none. */
 const cellRequests = cfg.cellMode ? undefined : new CellRequests(cfg.dataDir);
@@ -1580,7 +1639,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   lap('summaries');
   const accounts = accountsNow();
   lap('accounts');
-  const machineStats = pageAllStats(machines.allStats());
+  const machineStats = Object.fromEntries(Object.entries(pageAllStats(machines.allStats())).map(([id, s]) => [id, statsForUser(id, s, me.userId)]));
   lap('machineStats');
   const reportList = reports.all();
   lap('reports');
@@ -3146,6 +3205,13 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         machineCredential: (body) => machineCredential(cellMachineDeps(), cellIdentity!.project, body),
         notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
+        // w8913 S4: the hub's machine census (server/machineCensus.ts).
+        census: (body) => {
+          const c = checkCensus(body);
+          if (typeof c === 'string') return { status: 400, body: { error: c } };
+          cellCensus?.put(c, Date.now());
+          return { status: 200, body: { ok: true, machines: c.machines.length } };
+        },
       },
       req,
       res,
@@ -3751,6 +3817,11 @@ function broadcast(e: ServerEvent) {
     freeSent.set(machine.id, freeKey(machine));
     atWorkSent.set(machine.id, atWorkKey({ sandboxes: (machine.sandboxes ?? []).map((sb) => sb.sessionIds), machine: machine.sessionIds }));
     e = { ...e, machine };
+  }
+  // w8913 S4: a machine with other projects' agents on it shows them to each person as they may see them (othersFor).
+  if (e.type === 'machine_stats' && e.stats && machines.occupancy.listOn(e.id, Date.now()).length) {
+    for (const [c, user] of clients) if (c.readyState === c.OPEN) c.send(JSON.stringify({ ...e, stats: statsForUser(e.id, e.stats, user) } satisfies ServerEvent));
+    return;
   }
   if (e.type === 'host') {
     for (const [c, user] of clients) if (c.readyState === c.OPEN) c.send(JSON.stringify({ ...e, host: hostForUser(e.host, user) } satisfies ServerEvent));

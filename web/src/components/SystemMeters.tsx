@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { noSessionLimit, type AccountUsage, type AppState, type CleanupSummary, type HostHealth, type HostStats, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
+import { noSessionLimit, type AccountUsage, type AppState, type CleanupSummary, type HostHealth, type HostStats, type OtherProjectCount, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
 import { resetClock, resetText, resetWhen } from '../../../shared/resetText';
 import { unitySlotsLine } from '../../../shared/fleet';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
@@ -22,7 +22,7 @@ const worse = (a: Lvl, b: Lvl): Lvl => (a === 'crit' || b === 'crit' ? 'crit' : 
 /** One computer in the footer: the host (always first) or a machine, with its numbers when it has any. */
 export interface Computer {
   name: string;
-  stats?: HostStats & { unity?: UnitySlotsReport };
+  stats?: HostStats & { unity?: UnitySlotsReport; others?: OtherProjectCount[] };
   online: boolean;
   host?: boolean;
   /** Its last clean-up pass (server/cleanup.ts). */

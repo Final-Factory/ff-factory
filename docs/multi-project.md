@@ -675,6 +675,44 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
 - **Where it shows.** On the Machines tab of every project, and in the agents' `list_machines`, as a new `others`
   field per machine.
 
+### As built (S4)
+
+The code is in server/machineCensus.ts; the tests are in server/w8913MachineCensus.test.ts and machine/childDaemons.test.ts.
+
+- **The beat.** The parent daemon's `stats` carries `projects: ProjectOccupancy[]` (server/machineProtocol.ts) while any
+  child runs there: per project, its agents mid-turn (the child's loopback count plus admitted starts not yet counted,
+  `ChildDaemons.occupancy`), its cap and reserve, and whether its child runs. This is optional and needs no protocol bump
+  (the fingerprint note in machineProtocol.test.ts). A beat without it means no other project is there.
+- **The hub.**
+  - `Machines.occupancy` keeps each machine's list for 45 s (`OCCUPANCY_FRESH_MS`) and drops it when the machine goes
+    offline.
+  - Placement adds the other projects' agents to the machine's count: `capFull` says how many of them are "other
+    projects'", and so does the dispatcher's `Computer.midTurn` (server/agents.ts), which `hasRoomFor` and
+    `pickComputer` read. A guess from a beat up to 15 s old still meets the parent daemon's refusal.
+- **Labels.**
+  - Agents get one `list_machines` line per machine: "N agents of other projects mid-turn here", as counts only and
+    never with a name.
+  - People get `MachineStats.others`, added per person as each `machine_stats` event and page snapshot is sent
+    (`statsForUser` in server/index.ts). A project appears by name, with its id and cap, only to a person with a grant to
+    it. All the rest are summed into one "other projects" entry, so nobody learns how many projects they cannot see.
+  - The Machines view shows the list as "Others: …" beside the meters.
+- **The cell.**
+  - Every 15 s the hub sends each cell `PUT /internal/census` (`censusFor`), and the cell checks it with
+    `checkCensus`. The census carries:
+    - every machine's facts: online, platform, load, memory, disk, pause reason, the person playing there, and
+      noLoadTests;
+    - every project's agents there, Final Factory's included;
+    - the grants and project names of that cell's own people only.
+  - The cell (`CellCensusStore`) leaves its own project out of the others and labels the rest per person as the hub
+    does.
+  - It counts none of them against its machines' caps, because a cell's machine cap is its project's share and the
+    parent daemon enforces the machine's total.
+  - Its `list_machines` adds a section on the machines its project is not on, with machine facts and counts only.
+  - The cell trusts a census for 60 s; after that it shows nothing.
+- **Not yet.** A cell's Machines view shows only its own machines. The other machines appear for its agents in
+  `list_machines`, but there is no page view of them yet. Admission still decides everything (§5); the census decides
+  nothing.
+
 ## 7. Placement and fairness
 
 - **Each cell has its own dispatcher.** It places only on the machines whose child daemons dialled it, which are

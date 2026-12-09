@@ -620,7 +620,7 @@ export class CellProxy {
     }
   }
 
-  private async poll(kind: 'notices' | 'badge', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+  private async poll(kind: 'notices' | 'badge' | 'census', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
     await Promise.all(
       this.d.projects.cells().map(async (cell) => {
         const key = `${cell.id} ${kind}`;
@@ -668,6 +668,20 @@ export class CellProxy {
       if (typeof counts === 'string') return `POST /internal/badge: a bad answer: ${counts}`;
       this.badges.set(cell.id, { at: this.now(), counts });
       return undefined;
+    });
+  }
+
+  // ---------------------------------------------------------------- S4: the machine census (§6)
+
+  /**
+   * Send every cell the machine census (PUT /internal/census), built per cell by `bodyFor` from the logins of its own
+   * people: machine facts and every project's agent counts, with only those people's grants and project names. A cell
+   * that does not answer is logged once, as the polls are.
+   */
+  pushCensus(bodyFor: (cell: string, people: string[]) => unknown): Promise<void> {
+    return this.poll('census', async (cell) => {
+      const r = await this.call(cell, 'PUT', '/internal/census', bodyFor(cell.id, this.peopleOf(cell.id).map((p) => p.userId)));
+      return r.status >= 200 && r.status < 300 ? undefined : `PUT /internal/census failed (${r.status || 'unreachable'})`;
     });
   }
 
