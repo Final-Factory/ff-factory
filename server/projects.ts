@@ -172,6 +172,8 @@ export class Projects {
     const name = p.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
     const records = this.raw();
     if (p.id === HUB_PROJECT || records.some((r) => isObj(r) && r.id === p.id)) throw new Error(`the project "${p.id}" exists already`);
+    const idWhy = cellIdProblem(p.id);
+    if (idWhy) throw new Error(idWhy);
     const used = new Set(records.map((r) => (isObj(r) && isObj(r.cell) ? r.cell.port : undefined)).filter((x) => typeof x === 'number'));
     let port = CELL_PORTS.first;
     while (used.has(port) && port <= CELL_PORTS.last) port++;
@@ -233,6 +235,19 @@ function cellTargetOf(p: ProjectRecord): CellTarget | undefined {
 /** S2c: where a local cell's folder is on the VM (§4.7), and the loopback ports the hub gives new cells. */
 export const CELL_ROOT = '/srv/fff/projects';
 export const CELL_PORTS = { first: 7411, last: 7499 } as const;
+/** The longest id a new cell takes: its VM account fff-<id>, and a later fff-<id>-agent, must fit useradd's 32. */
+export const CELL_ID_MAX = 22;
+/** Names the VM keeps for its own accounts and units (deploy/vm/guest/fff-cell id_problem): fff-<id> must not be one. */
+const VM_RESERVED = new Set(['agent', 'ops', 'build', 'portal', 'cell', 'cells', 'vault', 'backup', 'health', 'update']);
+
+/** Why a new project cannot have this id as a cell, or undefined: the same rules as fff-cell's id_problem. */
+export function cellIdProblem(id: string): string | undefined {
+  if (!PROJECT_ID.test(id)) return 'the id is a slug: 2-22 lowercase letters, digits and -';
+  if (id === HUB_PROJECT) return `${HUB_PROJECT} is reserved for the hub`;
+  if (id.length > CELL_ID_MAX) return `the id is at most ${CELL_ID_MAX} characters`;
+  if (VM_RESERVED.has(id) || id.endsWith('-agent')) return `"${id}" is a name the server keeps for itself`;
+  return undefined;
+}
 
 /** A cell secret: 32 random bytes as 64 hex digits (§3.3). */
 export const CELL_SECRET = /^[0-9a-f]{64}$/;

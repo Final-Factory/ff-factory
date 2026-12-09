@@ -654,7 +654,8 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
 - **The routes.** `POST /api/admin/projects` `{id, name}` adds a project, and `PUT /api/admin/projects/<id>`
   `{name?, archived?}` renames, archives or brings one back. Both are the admin's alone (403 for anyone else) and
   answer 404 in a cell. `Projects.add` refuses an id in use (archived and unreadable records count), the hub's own id
-  and a bad slug. It gives the cell the lowest free port in 7411-7499 and the folder `/srv/fff/projects/<id>`.
+  a bad slug, an id over 22 characters and the names the VM keeps for itself (`cellIdProblem`, the same rules as
+  `fff-cell`'s `id_problem`: the account `fff-<id>-agent` must fit 32 characters). It gives the cell the lowest free port in 7411-7499 and the folder `/srv/fff/projects/<id>`.
   Archive keeps the record and its grants, and takes the tab and the cell away.
 - **Asking root for the cell.** The hub runs as fff and cannot add an account, a unit or a vault key, so it writes
   `<hub dataDir>/cell-requests/<id>.json` (mode 0600, written then renamed):

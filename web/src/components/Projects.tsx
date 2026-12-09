@@ -46,14 +46,14 @@ export function NoAccess() {
 
 const ROLES: (UserRole | '')[] = ['', 'member', 'owner'];
 
-/** A project id from its name: lowercase letters, digits and dashes, 2-32 (server/auth.ts PROJECT_ID). */
+/** A project id from its name: lowercase letters, digits and dashes, 2-22 (server/projects.ts cellIdProblem). */
 export const slugOf = (name: string) =>
   name
     .toLowerCase()
     .normalize('NFKD')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 32)
+    .slice(0, 22)
     .replace(/-+$/, '');
 
 /**
@@ -94,7 +94,7 @@ export function NewProjectForm({ onAdded }: { onAdded: (p: AdminProject) => void
       </label>
       <label>
         <span>Id</span>
-        <input placeholder="legal" aria-label="Project id" className="mono" value={slug} maxLength={32} onChange={(e) => setId(e.target.value.toLowerCase())} />
+        <input placeholder="legal" aria-label="Project id" className="mono" value={slug} maxLength={22} onChange={(e) => setId(e.target.value.toLowerCase())} />
       </label>
       <p className="small dim">
         Its page: <span className="mono">/p/{slug || '…'}/</span>. Only you see it until you give people a role in it (Settings, Projects &amp; People).
