@@ -133,6 +133,7 @@ import { clientAddress, configureClientAddress, directAddress, useSignedPeer } f
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
+import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
 import { NoticeLog } from './cellNotices.ts';
 import { onYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
@@ -1786,6 +1787,19 @@ route('GET', '/api/me', async (req) => {
 });
 
 // ---- w8913 (docs/multi-project.md): projects and people. Open to every login: its own tabs. The rest is the admin's.
+// w8925 (docs/master-view.md §3): which of the caller's projects a message in the "All projects" chat is for. At the hub only;
+// the projects are the caller's own grants, so it names no project they do not hold.
+const masterRouter = new MasterRouter(sdkRouteModel(cfg));
+route('POST', '/api/master/route', async (req) => {
+  if (cfg.cellMode) throw new HttpError(404, 'not found');
+  const username = auth.user(req);
+  if (!username) throw new HttpError(401, 'login required');
+  const body = await readJson<{ text?: unknown; recent?: unknown }>(req, 64 * 1024);
+  const text = typeof body?.text === 'string' ? body.text.slice(0, 8000) : '';
+  if (!text.trim()) throw new HttpError(400, 'text required');
+  const held = projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name }));
+  return masterRouter.route(username, text, held, body?.recent);
+});
 route('GET', '/api/projects', async (req) => {
   const username = auth.user(req)!;
   return { projects: tabsWithCounts(username), current: HUB_PROJECT, admin: auth.isAdmin(username) };

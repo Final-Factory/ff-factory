@@ -30,7 +30,7 @@ export const at = (path: string): string => BASE + path;
  * device approval, push (one subscription, the hub's: F8), and /api/health, whose webBuild is the build of the page the
  * hub served (web/src/freshness.ts), not a cell's.
  */
-export const HUB_PATHS = ['/api/login', '/api/logout', '/api/me', '/api/projects', '/api/admin/', '/api/devices', '/api/push', '/api/health'] as const;
+export const HUB_PATHS = ['/api/login', '/api/logout', '/api/me', '/api/projects', '/api/master/', '/api/admin/', '/api/devices', '/api/push', '/api/health'] as const;
 
 /** A URL of the hub's own (HUB_PATHS), the same from every project's page. */
 export const hub = (path: string): string => path;
