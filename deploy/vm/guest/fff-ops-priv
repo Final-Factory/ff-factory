@@ -71,6 +71,10 @@
 #                                      the per-role check (w8913): a throwaway member login (probe-<hex>) holding those
 #                                      projects signs in at the running portal, its tabs and each project's gate are
 #                                      checked, and it is deleted; prints PASS or FAIL per check, never a password
+#   fffctl project list | project add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by ben
+#                                      the hub's projects (w8913): add-remote adds a portal already running on an enrolled
+#                                      machine as a project's remote cell, as Ben's Settings form does (his words, w8913:
+#                                      "Can't you just do this?"); the hub checks it reaches the cell. Never a local cell
 #   fffctl conf [get [KEY]]            fff.conf's settings (w1537), each with its value; a credential, key, secret or another
 #                                      setting that is a person's shows as <redacted>
 #   fffctl conf set KEY VALUE          change one fff.conf setting (fffctl conf: not a credential, key or secret, not the deploy's
@@ -376,6 +380,22 @@ case "${1:-help}" in
         exec "$FFFCTL" apikey revoke "$3"
         ;;
       *) refuse "apikey list | apikey issue NAME --user ID [--create-member [--display-name TEXT]] --machine TARGET --path FILE | apikey revoke NAME (an owner's key, a scoped one or one for ben or lothsahn is a person's: node server/apikey.ts)" ;;
+    esac
+    ;;
+  project)
+    # w8913: the hub's projects. add-remote is the admin's Settings form for a portal on an enrolled machine, for Ben only.
+    case "${2:-}" in
+      list) [ $# -eq 2 ] || refuse "project list takes nothing more"; exec "$FFFCTL" project list ;;
+      add-remote)
+        [ $# -eq 11 ] && [ "$4" = --name ] && [ "$6" = --url ] && [ "$8" = --machine ] && [ "${10}" = --by ] || refuse "project add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by ben"
+        [[ $3 =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || refuse "not a project id: '${3:0:40}'"
+        [[ $5 =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,47}$ ]] || refuse "--name is letters, digits, spaces and . _ - (not '${5:0:60}')"
+        [[ $7 =~ ^https?://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?/?$ ]] || refuse "--url is http(s)://HOST[:PORT] (not '${7:0:80}')"
+        [[ $9 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || refuse "not a machine id: '${9:0:40}'"
+        [ "${11}" = ben ] || refuse "--by is ben, the portal's admin (not '${11:0:40}')"
+        exec "$FFFCTL" project add-remote "$3" --name "$5" --url "$7" --machine "$9" --by ben
+        ;;
+      *) refuse "project list | project add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by ben" ;;
     esac
     ;;
   user)

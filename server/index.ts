@@ -83,6 +83,7 @@ import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
+import { addRemoteProject, serveProjectAdds } from './projectAdd.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
@@ -4733,6 +4734,38 @@ setInterval(() => {
     console.warn('login delete:', (e as Error).message);
   }
 }, 1000);
+
+// w8913 S5a: `fffctl project add-remote` (server/projectCli.ts) hands the running hub a remote project to add, as the
+// admin's Settings form does, and the hub proves it reaches the cell: data/project-add/<id>.json in, <id>.result.json out.
+let projectAddsBusy = false;
+if (!cfg.cellMode)
+  setInterval(() => {
+    if (isDryRun || projectAddsBusy || !cellRequests || !cellProxy) return;
+    projectAddsBusy = true;
+    const proxy = cellProxy;
+    void serveProjectAdds(cfg.dataDir, (r) =>
+      addRemoteProject(
+        {
+          list: () => projects.list(),
+          add: (p) => projects.add(p),
+          isAdmin: (login) => auth.accounts().some((u) => u.userId === login && u.admin === true),
+          hasMachine: (id) => machines.hasMachine(id),
+          sendSecret: (machine, id) => machines.sendCellSecret(machine, id, cellSecret(secretsDirOf(configPath()), id)),
+          health: async (id) => {
+            const cell = projects.cellOf(id);
+            return cell ? proxy.call(cell, 'GET', '/api/health', {}) : { status: 0, body: 'it has no routable cell (archived?)' };
+          },
+          importSoon: () => void setTimeout(() => void importDue(), 5_000).unref?.(),
+          log: (line) => console.log(line),
+        },
+        r,
+      ),
+    )
+      .catch((e) => console.warn('project add:', (e as Error).message))
+      .finally(() => {
+        projectAddsBusy = false;
+      });
+  }, 1000);
 
 // Local scripts that outlive a restart (scripts/republish-public.ps1) report to the orchestrator by dropping a
 // text file in data/orchestrator-inbox; each is sent once as a system message, then renamed *.sent.

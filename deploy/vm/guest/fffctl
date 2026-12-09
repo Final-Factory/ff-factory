@@ -127,6 +127,12 @@
 #                                       --off takes it back, never from the last admin. probe (w8913) signs a throwaway member
 #                                       login holding those projects in at the running portal, checks its tabs and each
 #                                       project's gate, prints PASS or FAIL per check and deletes the login (never a password)
+#   fffctl project list | add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by LOGIN
+#                                       the hub's projects (w8913): list shows id, name and where each cell is; add-remote adds a
+#                                       portal already running on an enrolled machine as a project's remote cell, as Settings >
+#                                       Projects & People does: the running hub sends that machine the cell secret and checks it
+#                                       reaches the cell's /api/health (node server/projectCli.ts). Again with the same values,
+#                                       it adds nothing and checks again. Exit 1: not reached or no answer; 2: refused
 #   fffctl scrub-secrets [--dry-run]    mask every vault value and token shape already on disk (w1584): the data folder (transcripts,
 #                                       saved generations of state.json and work.json, logs) and the portal account's Claude Code
 #                                       transcripts. Prints paths and counts, never a value; the last line is "remaining: N", and
@@ -533,6 +539,11 @@ apikey_cli() {
 user_cli() {
   [ -e "$CURRENT/server/userCli.ts" ] || die "the current release has no server/userCli.ts (fffctl update first)"
   as_fff_in "$CURRENT" env FFSB_CONFIG="$FFF_ROOT/config/config.json" node server/userCli.ts "$@"
+}
+
+project_cli() {
+  [ -e "$CURRENT/server/projectCli.ts" ] || die "the current release has no server/projectCli.ts (fffctl update first)"
+  as_fff_in "$CURRENT" env FFSB_CONFIG="$FFF_ROOT/config/config.json" node server/projectCli.ts "$@"
 }
 
 # vault_add_claude PERSON [NAME]:one Claude token into a person's pool (docs/vault.md, section 12). The pool's entries are named
@@ -1335,6 +1346,7 @@ case "${1:-status}" in
   machine-credential) shift; vault_cli machine-credential "$@" ;;
   apikey) shift; apikey_cli "$@" ;;
   user) shift; user_cli "$@" ;;
+  project) shift; project_cli "$@" ;;
   scrub-secrets) shift; case "${1:-}" in '' | --dry-run) [ $# -le 1 ] || die "fffctl scrub-secrets [--dry-run]"; scrub_cli "$@" ;; *) die "fffctl scrub-secrets [--dry-run]" ;; esac ;;
   -h | --help | help) sed -n '2,/^set -o/{/^#/p}' "$0" ;;
   *) die "unknown command $1 (fffctl help)" ;;
