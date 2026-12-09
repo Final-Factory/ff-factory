@@ -63,8 +63,11 @@ export interface JobDeps {
   restoreSettings?: () => boolean;
   /** w7646: the daemon is alive and still starting (its log grows: codeHeal.ts daemonLogWatch); default never. */
   busy?: () => boolean;
-  /** What the portal sees of this machine now (GET /machine/whoami), or undefined when it does not answer. */
-  view: () => Promise<Pick<WhoAmI, 'online' | 'daemon' | 'outdated'> | undefined>;
+  /**
+   * What the portal sees of this machine now (GET /machine/whoami), or undefined when it does not answer. `refused`: the
+   * portal is a project's cell, which answers only the hub (w8913, worker.ts whoami `cell`): the daemon's portalUrl is wrong.
+   */
+  view: () => Promise<(Pick<WhoAmI, 'online' | 'daemon' | 'outdated'> & { refused?: string }) | undefined>;
   save: (job: UpdateJob) => void;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -118,6 +121,11 @@ async function seenOn(commit: string | undefined, d: JobDeps, restartOnce: boole
   for (;;) {
     const v = await d.view();
     if (v?.online && !v.outdated && sameCommit(v.daemon, commit)) return true;
+    if (v?.refused) {
+      // w8913: no wait or restart gets past a cell's refusal.
+      d.say(`The portal refuses this daemon: ${v.refused}.`);
+      return false;
+    }
     const waited = now() - start;
     // w7646: a daemon that writes its log is starting (on LothDesktop, 2026-12-02, its slot homes held it 30 min): waited
     // for, never restarted, up to PUT_BACK.busyMs.
@@ -222,6 +230,14 @@ export async function runJob(job: UpdateJob, d: JobDeps, resumed = false): Promi
   } else {
     d.say(`This job was cut off (a reboot?): checking that the portal sees the daemon on ${job.commit?.slice(0, 12)}.`);
     if (await seenOn(job.commit, d, true)) return { ok: true, exit: 0, before: job.before, after: d.version('app'), note: 'finished after the job was cut off' };
+  }
+  // w8913: a cell refuses the daemon whatever code it runs (light-tree on BEAST, 2026-12-09: the code before was put back,
+  // and waited for 40 min more in vain): the code stays, and the note says what to change.
+  const refused = (await d.view().catch(() => undefined))?.refused;
+  if (refused) {
+    d.say(`
+Nothing put back: ${refused}. The code that ran before would be refused the same way.`);
+    return { ok: false, exit: 1, before: job.before, after: d.version('app'), note: `nothing put back: ${refused}` };
   }
   return putBack(job, d);
 }
@@ -349,7 +365,7 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
       const cfg = readJson<{ portalUrl?: string }>(path.join(job.appDir, 'daemon.json'));
       const token = fs.readFileSync(path.join(path.dirname(job.appDir), 'secrets', 'machine-token'), 'utf8').trim();
       const r = cfg?.portalUrl ? await w.whoami(cfg.portalUrl.replace(/\/+$/, ''), token).catch(() => undefined) : undefined;
-      return r?.ok ? r.me : undefined;
+      return r?.ok ? r.me : r?.cell ? { online: false, refused: r.error } : undefined;
     },
     save: (j) => writeJson(updateFiles(j.appDir).job, j),
   };

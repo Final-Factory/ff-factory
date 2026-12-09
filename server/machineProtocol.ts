@@ -125,12 +125,28 @@ export const BATCH_CLEAR_PROTOCOL = 9;
 /** The oldest protocol that follows the portal to a new URL without a redeploy (`relocate`, w466). */
 export const RELOCATE_PROTOCOL = 8;
 
+/**
+ * w8913: a cell's refusal of a socket says why in this header (server/index.ts). A cell answers only the hub; an
+ * instance's own daemon still dialling it directly after the switch (scripts/instance/to-cell.ts) reads NOT_FROM_HUB.
+ */
+export const REFUSED_HEADER = 'x-ff-refused';
+/** The cell's reason for a caller that is not the hub (server/cellIdentity.ts), in REFUSED_HEADER and its HTTP error. */
+export const NOT_FROM_HUB = 'not from the hub';
+/** What a daemon refused with NOT_FROM_HUB must do, for its log and its update job's report. */
+export const cellRefusalNote = (portalUrl: string) =>
+  `the portal at ${portalUrl} is a project's cell now and answers only the hub (${NOT_FROM_HUB}): this daemon must dial it through the hub, <hub>/p/<project>, its daemon.json portalUrl (docs/multi-project.md §4.6); its code is not the cause`;
+
 /** How long a relocated daemon dials only its new URL before it tries the one before too, every other time. */
 export const RELOCATE_FALLBACK_MINUTES = 10;
 
-/** Why `url` cannot be a portal URL a daemon dials (a base URL: http(s), a host, no path), or undefined. */
+/**
+ * Why `url` cannot be a portal URL a daemon dials, or undefined: a base URL (http(s), a host, no path), or a project's
+ * cell behind the hub, `<hub>/p/<project id>` (w8913, docs/multi-project.md §4.6: an instance switched to a cell sends its
+ * daemons there, since the cell answers only the hub).
+ */
 export function relocateProblem(url: string): string | undefined {
-  if (!/^https?:\/\/[^/\s?#]+$/.test(url)) return `"${url}" is not a portal base URL (http:// or https://, a host and port, no path), e.g. https://<host>.<tailnet>.ts.net`;
+  if (!/^https?:\/\/[^/\s?#]+(?:\/p\/[a-z0-9][a-z0-9-]{1,31})?$/.test(url))
+    return `"${url}" is not a portal base URL (http:// or https://, a host and port, no path but a project's /p/<id>), e.g. https://<host>.<tailnet>.ts.net`;
   try {
     new URL(url);
   } catch {
