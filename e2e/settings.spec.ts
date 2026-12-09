@@ -252,7 +252,8 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   await expect(mine.locator('option', { hasText: /^tester’s pool$/i })).toHaveCount(0);
   // pick another operator's: the server keeps it under the tester's own id and the page hears it
   await mine.selectOption('teammate');
-  await expect.poll(async () => (await appState(page.request)).settings.pool).toEqual({ tester: 'teammate' });
+  // The tester's own key only: juggler's is set by e2e/server.ts (w8925).
+  await expect.poll(async () => (await appState(page.request)).settings.pool?.tester).toBe('teammate');
   await expect(mine).toHaveValue('teammate');
   // the server refuses what the menu never offers
   const bad = await page.request.post('/api/settings', { data: { pool: 'nobody' } });
@@ -262,7 +263,7 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   expect(shape.status(), "only the caller's own: no person to name").toBe(400);
   // back to self: no key left
   await mine.selectOption('self');
-  await expect.poll(async () => (await appState(page.request)).settings.pool).toEqual({});
+  await expect.poll(async () => Object.hasOwn((await appState(page.request)).settings.pool ?? {}, 'tester')).toBe(false);
 });
 
 test("settings: Default model and Default Gemini model under Claude pool (w8628) start on Auto, are the operator's own, and the server checks them", async ({ page }) => {
