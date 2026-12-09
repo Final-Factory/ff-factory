@@ -205,7 +205,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
 }
 
 /**
- * w8926 (docs/vault.md §15): on the main portal, the signed-in owner's projects with a cell, each with a switch that lends
+ * w8926 (docs/vault.md §17): on the main portal, the signed-in owner's projects with a cell, each with a switch that lends
  * their own Claude entries to it: one sign-in here serves their orchestrator and workers there, nothing pasted into the
  * project's vault. Off takes them back. Shows nothing on a project's own page or to someone who owns no such project.
  */

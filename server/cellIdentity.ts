@@ -293,7 +293,7 @@ export interface CellInternalDeps {
    */
   logins?: () => unknown[];
   /**
-   * w8926 (docs/vault.md §15): PUT /internal/claude, the Claude entries the hub lends this cell (server/claudeLending.ts
+   * w8926 (docs/vault.md §17): PUT /internal/claude, the Claude entries the hub lends this cell (server/claudeLending.ts
    * checkLentBody, Vault.syncFromHub). The answer names entries, never a value.
    */
   claude?: (body: unknown) => { status: number; body: unknown };

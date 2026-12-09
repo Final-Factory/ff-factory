@@ -4258,7 +4258,7 @@ export interface VaultEntryMeta {
   uninstallOthers?: boolean;
   disabled?: boolean;
   /**
-   * w8926 (docs/vault.md §15): a Claude entry the main portal lends this project's cell, its owner's own, kept in step
+   * w8926 (docs/vault.md §17): a Claude entry the main portal lends this project's cell, its owner's own, kept in step
    * with the main portal's vault while the owner allows it. id is the entry's id there; adopted: the cell held the same
    * value under this name before, and the main portal took it over. Changed and removed only on the main portal.
    */
@@ -4272,7 +4272,7 @@ export interface VaultEntryMeta {
 }
 
 /**
- * w8926 (docs/vault.md §15): one project with a cell that the signed-in person owns, on the main portal's vault page:
+ * w8926 (docs/vault.md §17): one project with a cell that the signed-in person owns, on the main portal's vault page:
  * whether their own Claude entries are lent to it, whether that is their choice (else the default: on for the admin's
  * own projects, off for everyone else), and the names of the entries that go.
  */

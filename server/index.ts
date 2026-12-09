@@ -628,7 +628,7 @@ auth.endUnapprovedOwnerSessions('portal start');
 if (!cfg.cellMode && auth.writeExplicitGrants()) console.log('w8913: wrote every login\'s project grants out in users.json');
 /** w8913: the project registry (docs/multi-project.md §3.1); the hub's own project is named by config.project. */
 const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name);
-/** w8926 (docs/vault.md §15): each owner's choice of the project cells their Claude entries are lent to. The hub's. */
+/** w8926 (docs/vault.md §17): each owner's choice of the project cells their Claude entries are lent to. The hub's. */
 const claudeLending = new ClaudeLending(cfg.dataDir);
 /** w8913: the hub's proxy to its project cells (§4.2); answers nothing while projects.json lists no cell. A cell has none. */
 const cellProxy = cfg.cellMode
@@ -2007,6 +2007,11 @@ route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) 
   const before = projects.list().find((p) => p.id === id);
   if (!before) throw new HttpError(404, `no project "${id}"`);
   let p: ProjectRecord;
+  // w8926: a project being archived gets no more pushes, so the Claude entries lent to it are taken back first.
+  if (body.archived === true && !before.archived && cellProxy) {
+    const back = await cellProxy.takeBackClaude(id);
+    if (back) console.log(`w8926: ${id}'s cell did not hand back its lent Claude entries before it was archived (${back}): rotate them on the main portal's Vault page`);
+  }
   try {
     p = projects.update(id, { name: typeof body.name === 'string' ? body.name : undefined, archived: typeof body.archived === 'boolean' ? body.archived : undefined });
     if (!!p.archived !== !!before.archived) askCell(p.archived ? 'archive' : 'create', p, by);
@@ -2336,7 +2341,7 @@ route('POST', '/api/vault-agy/check', async (req) => {
   return vaultView();
 });
 /**
- * w8926 (docs/vault.md §15): on a cell, an entry the main portal lends is changed there only; the next push would undo a
+ * w8926 (docs/vault.md §17): on a cell, an entry the main portal lends is changed there only; the next push would undo a
  * change made here anyway. fffctl on the cell's machine still can (a repair), and the hub's next push sets it back.
  */
 const refuseLent = (name: string) => {
@@ -2352,7 +2357,7 @@ const lendingView = (me: string) =>
     .filter((p) => !p.builtIn && !p.archived && p.cell && auth.roleIn(me, p.id) === 'owner')
     .map((p) => {
       const cell = projects.cells().find((c) => c.id === p.id);
-      const lent = cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine }, { accounts: () => [{ userId: me }], isAdmin: (u) => auth.isAdmin(u), roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : [];
+      const lent = (cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : []) ?? [];
       const choice = claudeLending.choice(me, p.id);
       return { project: p.id, name: p.name, on: claudeLending.lends(auth, me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
     });
@@ -2385,6 +2390,11 @@ route('PATCH', '/api/vault/([a-z0-9._-]{1,40})', async (req, [name]) => {
   requireOwner(req);
   refuseLent(name);
   const b = await readJson<Record<string, unknown>>(req, 16 * 1024);
+  // w8926: a Claude entry's owner decides where it is lent, so only that owner or the admin gives it to someone else.
+  const was = vault.list().find((e) => e.name === name);
+  const me = auth.user(req);
+  if (was?.kind === 'claude' && typeof b.owner === 'string' && b.owner.trim().toLowerCase() !== (was.owner ?? '').toLowerCase() && was.owner && !(me && (me.toLowerCase() === was.owner.toLowerCase() || auth.isAdmin(me))))
+    throw new HttpError(403, `${name} is ${was.owner}'s Claude sign-in: only ${was.owner} or the admin gives it to someone else`);
   vault.update(name, {
     ...(typeof b.owner === 'string' ? { owner: b.owner.trim() } : {}),
     ...(typeof b.email === 'string' ? { email: b.email.trim() } : {}),
@@ -3389,6 +3399,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         // w8926: the Claude entries the hub lends; only an owner of this project may be lent one (docs/vault.md §15).
         claude: (body) => {
           const items = checkLentBody(body);
+          // The hub asks first whether this cell takes lent entries; it sends a token only after a yes.
+          if (items === 'probe') return vault.status().key === 'loaded' ? { status: 200, body: { probe: 'ok' } } : { status: 503, body: { error: 'this project has no vault key loaded' } };
           if (typeof items === 'string') return { status: 400, body: { error: items } };
           try {
             const r = vault.syncFromHub(items, (p) => auth.roleIn(p, cellIdentity!.project) === 'owner');

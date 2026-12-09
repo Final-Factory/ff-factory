@@ -1,4 +1,4 @@
-// w8926 (docs/vault.md §15): an owner's Claude entries lent from the hub's vault to the project cells they allow.
+// w8926 (docs/vault.md §17): an owner's Claude entries lent from the hub's vault to the project cells they allow.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -33,15 +33,20 @@ test('a cell takes the hub entries: adopts its own copies, adds, rotates, regran
   const cell = make();
   // The copies pasted into the cell before (vault-ben-1 the same value as the hub's; vault-ben-2 an older one), and someone else's.
   cell.add({ name: 'vault-ben-1', kind: 'claude', value: A, owner: 'ben', share: 'owner' });
-  cell.add({ name: 'vault-ben-2', kind: 'claude', value: B, owner: 'ben', share: 'owner' });
+  cell.add({ name: 'vault-ben-2', kind: 'claude', value: B, owner: 'ben', share: 'owner', email: 'ben@example.com' });
+  cell.add({ name: 'vault-ben-4', kind: 'claude', value: G, owner: 'ben', share: 'owner' });
   cell.add({ name: 'cassidy-1', kind: 'claude', value: C, owner: 'cassidy', share: 'owner' });
   cell.add({ name: 'vault-ben-github', kind: 'github', value: ['ghp', '_', 'g'.repeat(36)].join(''), owner: 'ben', share: 'owner' });
   const owners = (p: string) => p === 'ben';
-  const r1 = cell.syncFromHub([lent('h1', 'vault-ben-1', A), lent('h2', 'vault-ben-2', D), lent('h3', 'vault-ben-3', E, { email: 'ben@example.com' })], owners);
-  assert.deepEqual(r1, { added: ['vault-ben-3'], adopted: ['vault-ben-1', 'vault-ben-2'], rotated: [], updated: [], removed: [], problems: [] });
+  const first = [lent('h1', 'vault-ben-1', A), lent('h2', 'vault-ben-2', D, { email: 'ben@example.com' }), lent('h3', 'vault-ben-3', E, { email: 'ben@example.com' }), lent('h4', 'vault-ben-4', F)];
+  const r1 = cell.syncFromHub(first, owners);
+  assert.deepEqual(r1, { added: ['vault-ben-3', 'vault-ben-4-hub'], adopted: ['vault-ben-1', 'vault-ben-2'], rotated: [], updated: [], removed: [], problems: [] });
   const by = (n: string) => cell.list().find((e) => e.name === n);
   assert.deepEqual(by('vault-ben-1')?.fromHub, { id: 'h1', adopted: true });
-  assert.equal(by('vault-ben-2')?.last4, D.slice(-4), 'the older copy now holds the hub value');
+  assert.equal(by('vault-ben-2')?.last4, D.slice(-4), 'the older copy of the same account (same email) now holds the hub value');
+  assert.equal(cell.reveal('vault-ben-4'), G, 'a same-name copy with no email to prove its account is kept as it was');
+  assert.equal(by('vault-ben-4')?.fromHub, undefined);
+  assert.equal(cell.reveal('vault-ben-4-hub'), F);
   assert.deepEqual(by('vault-ben-3')?.fromHub, { id: 'h3' });
   assert.equal(by('vault-ben-3')?.email, 'ben@example.com');
   assert.equal(cell.reveal('vault-ben-3'), E);
@@ -49,19 +54,19 @@ test('a cell takes the hub entries: adopts its own copies, adds, rotates, regran
   assert.ok(!fs.readFileSync(file, 'utf8').includes(E.slice(13, 40)), 'sealed on disk');
   // The same push again writes nothing (the hub sends it every ten minutes).
   const before = fs.statSync(file).mtimeMs;
-  const r2 = cell.syncFromHub([lent('h1', 'vault-ben-1', A), lent('h2', 'vault-ben-2', D), lent('h3', 'vault-ben-3', E, { email: 'ben@example.com' })], owners);
+  const r2 = cell.syncFromHub(first, owners);
   assert.deepEqual([...r2.added, ...r2.adopted, ...r2.rotated, ...r2.updated, ...r2.removed], []);
   assert.equal(fs.statSync(file).mtimeMs, before);
   // A rotation and a new grant on the hub; vault-ben-1 withdrawn.
-  const r3 = cell.syncFromHub([lent('h2', 'vault-ben-2', D, { machines: ['beast'] }), lent('h3', 'vault-ben-3', F, { email: 'ben@example.com' })], owners);
-  assert.deepEqual(r3, { added: [], adopted: [], rotated: ['vault-ben-3'], updated: ['vault-ben-2'], removed: ['vault-ben-1'], problems: [] });
-  assert.equal(cell.reveal('vault-ben-3'), F);
+  const r3 = cell.syncFromHub([lent('h2', 'vault-ben-2', D, { machines: ['beast'], email: 'ben@example.com' }), lent('h3', 'vault-ben-3', B, { email: 'ben@example.com' })], owners);
+  assert.deepEqual(r3, { added: [], adopted: [], rotated: ['vault-ben-3'], updated: ['vault-ben-2'], removed: ['vault-ben-1', 'vault-ben-4-hub'], problems: [] });
+  assert.equal(cell.reveal('vault-ben-3'), B);
   assert.deepEqual(by('vault-ben-2')?.machines, ['beast']);
   assert.equal(by('vault-ben-1'), undefined, 'an adopted copy goes too: the owner took it back');
   // Nothing allowed: every hub entry goes, the cell's own entries stay.
   const r4 = cell.syncFromHub([], owners);
   assert.deepEqual(r4.removed.sort(), ['vault-ben-2', 'vault-ben-3']);
-  assert.deepEqual(cell.list().map((e) => e.name).sort(), ['cassidy-1', 'vault-ben-github']);
+  assert.deepEqual(cell.list().map((e) => e.name).sort(), ['cassidy-1', 'vault-ben-4', 'vault-ben-github']);
 });
 
 test("a cell refuses what it must not take: a non-owner's entry, someone else's value or name, a bad value", (t) => {
@@ -69,6 +74,8 @@ test("a cell refuses what it must not take: a non-owner's entry, someone else's 
   const cell = make();
   cell.add({ name: 'cassidy-1', kind: 'claude', value: C, owner: 'cassidy', share: 'owner' });
   cell.add({ name: 'shared', kind: 'claude', value: G, owner: 'cassidy', share: 'owner' });
+  cell.add({ name: 'ben-off', kind: 'claude', value: F, owner: 'ben', share: 'owner' });
+  cell.update('ben-off', { disabled: true });
   const r = cell.syncFromHub(
     [
       lent('h1', 'lothsahn-1', A, { owner: 'lothsahn' }),
@@ -76,13 +83,16 @@ test("a cell refuses what it must not take: a non-owner's entry, someone else's 
       lent('h3', 'shared', D),
       lent('h4', 'ben-bad', 'not a token'),
       lent('h5', 'ben-twice', E),
-      lent('h5', 'ben-twice-2', F),
+      lent('h5', 'ben-twice-2', A),
+      lent('h7', 'ben-again', F),
       lent('h6', 'ben-m', B, { machines: ['NOT A MACHINE!'] }),
     ],
     (p) => p === 'ben',
   );
   assert.deepEqual(r.added, ['shared-hub', 'ben-twice']);
-  assert.equal(r.problems.length, 5, r.problems.join(' | '));
+  assert.equal(r.problems.length, 6, r.problems.join(' | '));
+  assert.match(r.problems.join(' | '), /ben-again: its value is already here as ben-off, switched off here/);
+  assert.equal(cell.list().find((e) => e.name === 'ben-off')?.disabled, true, 'a copy switched off here stays off');
   assert.match(r.problems.join(' | '), /lothsahn-1: its owner lothsahn is not an owner/);
   assert.match(r.problems.join(' | '), /ben-x: its value is already here as cassidy-1/);
   assert.equal(cell.list().find((e) => e.name === 'shared')?.owner, 'cassidy', "someone else's entry of that name is left alone");
@@ -98,31 +108,47 @@ test('lendable: only the owner\'s own enabled Claude entries, never one the vaul
   hub.add({ name: 'loth-1', kind: 'claude', value: C, owner: 'lothsahn', share: 'owner' });
   hub.add({ name: 'ben-github', kind: 'github', value: ['ghp', '_', 'h'.repeat(36)].join(''), owner: 'ben', share: 'owner' });
   hub.syncFromHub([lent('far', 'from-elsewhere', D)], () => true);
-  const got = hub.lendable('ben');
+  const got = hub.lendable('ben') ?? [];
   assert.deepEqual(got.map((e) => [e.name, e.email, e.value === A]), [['vault-ben-1', 'ben@example.com', true]]);
-  assert.deepEqual(hub.lendable('lothsahn').map((e) => e.name), ['loth-1']);
+  assert.deepEqual(hub.lendable('lothsahn')?.map((e) => e.name), ['loth-1']);
 });
 
+test('lendable answers nothing, not a short list, when the hub key cannot open the entries', (t) => {
+  const { dir, file, make } = vaultAt(t);
+  const hub = make();
+  hub.add({ name: 'vault-ben-1', kind: 'claude', value: A, owner: 'ben', share: 'owner' });
+  const other = path.join(dir, 'other.key');
+  fs.writeFileSync(other, newKeyText(), { mode: 0o600 });
+  fs.chmodSync(other, 0o600);
+  assert.equal(new Vault({ file, key: () => ({ file: other }) }).lendable('ben'), undefined, 'a wrong key: the cells keep what they hold');
+  assert.equal(new Vault({ file, key: () => ({ file: path.join(dir, 'gone.key') }) }).lendable('ben'), undefined, 'no key');
+});
+
+/** The hub's logins as lending sees them: the admin owns every project (auth.ts projectRole), as on the live hub. */
 function people(admin: string, roles: Record<string, Record<string, 'owner' | 'member'>>): LendingPeople {
-  return { accounts: () => Object.keys(roles).map((userId) => ({ userId })), isAdmin: (u) => u === admin, roleIn: (u, p) => (u ? roles[u]?.[p] : undefined) };
+  return { accounts: () => [admin, ...Object.keys(roles)].map((userId) => ({ userId })), roleIn: (u, p) => (u === admin ? 'owner' : u ? roles[u]?.[p] : undefined) };
 }
 
-test("lending: on by default for the admin's own projects only, each person's own choice, and a remote cell gets only entries granted to its machine", (t) => {
+test("lending: off until each owner switches it on (the admin too), and a remote cell gets only entries granted to its machine", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8926-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const l = new ClaudeLending(dir);
-  const p = people('ben', { ben: { wingman: 'owner', 'lens-scout': 'owner' }, lothsahn: { wingman: 'owner', 'lens-scout': 'owner' }, scott: { wingman: 'member' } });
+  const p = people('ben', { lothsahn: { wingman: 'owner', 'lens-scout': 'owner' }, scott: { wingman: 'member' } });
   const pools: Record<string, LentClaude[]> = {
     ben: [lent('b1', 'vault-ben-1', A), lent('b2', 'vault-ben-m5', B, { machines: ['m5'] }), lent('b3', 'vault-ben-beast', C, { machines: ['beast'] })],
     lothsahn: [lent('l1', 'loth-1', D, { owner: 'lothsahn' })],
     scott: [lent('s1', 'scott-1', E, { owner: 'scott' })],
   };
-  const names = (cell: { id: string; remote: boolean; machine?: string }) => lentFor(cell, p, l, (o) => pools[o] ?? []).map((e) => e.name);
+  const names = (cell: { id: string; remote: boolean; machine?: string }) => (lentFor(cell, p, l, (o) => pools[o] ?? []) ?? []).map((e) => e.name);
   const wingman = { id: 'wingman', remote: true, machine: 'beast' };
-  assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast'], "Ben's by default; not the m5-only entry on BEAST; not Lothsahn's pool; never a member's");
+  for (const id of ['wingman', 'lens-scout', 'legal']) assert.deepEqual(names({ id, remote: true, machine: 'beast' }), [], `${id}: nothing until an owner switches it on, the admin's pool included`);
+  l.set('ben', 'wingman', true);
+  l.set('ben', 'lens-scout', true);
+  assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast'], "Ben's, by his choice; not the m5-only entry on BEAST; not Lothsahn's pool");
   assert.deepEqual(names({ id: 'wingman', remote: true }), ['vault-ben-1'], 'a remote cell with no machine named gets only "*" entries');
   assert.deepEqual(names({ id: 'lens-scout', remote: false }), ['vault-ben-1', 'vault-ben-m5', 'vault-ben-beast'], 'a cell on the hub VM holds them where the hub does');
-  assert.deepEqual(names({ id: 'legal', remote: false }), [], 'nobody owns it: nothing');
+  assert.deepEqual(names({ id: 'legal', remote: false }), [], 'a project he never switched on: nothing, though the admin owns it');
+  assert.equal(lentFor(wingman, p, l, (o) => (o === 'ben' ? undefined : [])), undefined, "an owner's entries unreadable: nothing is sent, not a short list");
   l.set('lothsahn', 'wingman', true);
   l.set('scott', 'wingman', true);
   assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast', 'loth-1'], "Lothsahn's by his own choice; a member's choice lends nothing");
@@ -131,11 +157,12 @@ test("lending: on by default for the admin's own projects only, each person's ow
   assert.equal(new ClaudeLending(dir).choice('ben', 'wingman'), false, 'kept on disk');
   l.set('ben', 'wingman', undefined);
   assert.equal(l.choice('ben', 'wingman'), undefined, 'back to the default');
-  assert.ok(l.lends(p, 'ben', 'wingman'));
+  assert.equal(l.lends(p, 'ben', 'wingman'), false, 'the default is off');
 });
 
 test('the cell checks the body: entries, their fields and their count', () => {
   assert.equal(typeof checkLentBody({ entries: [lent('h1', 'n', A)] }), 'object');
+  assert.equal(checkLentBody({ probe: true }), 'probe');
   assert.match(String(checkLentBody([])), /not a JSON object/);
   assert.match(String(checkLentBody({ entries: 'x' })), /not a list/);
   assert.match(String(checkLentBody({ entries: Array.from({ length: 33 }, (_, i) => lent(`h${i}`, 'n', A)) })), /more than 32/);
@@ -149,21 +176,25 @@ test('the hub sends each cell what it is lent: a change goes out, the same list 
   const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'w8926-'));
   t.after(() => fs.rmSync(secrets, { recursive: true, force: true }));
   fs.mkdirSync(path.join(secrets, 'cells'));
-  const got: Record<string, string[]> = { new: [], old: [] };
+  const got: Record<string, string[]> = { new: [], old: [], keyless: [] };
   const servers: http.Server[] = [];
   const cells: { id: string; protocol: 'http:'; host: string; port: number; remote: boolean }[] = [];
-  for (const id of ['new', 'old']) {
+  for (const id of ['new', 'old', 'keyless']) {
     fs.writeFileSync(path.join(secrets, 'cells', id), `${randomBytes(32).toString('hex')}\n`);
     const s = http.createServer((req, res) => {
       let body = '';
       req.on('data', (c: Buffer) => (body += c));
       req.on('end', () => {
         if (req.url !== '/internal/claude') return void res.end('{}');
+        got[id].push(body);
         if (id === 'old') {
           res.statusCode = 404;
           return void res.end('{"error":"no such internal call"}');
         }
-        got[id].push(body);
+        if ((JSON.parse(body) as { probe?: boolean }).probe) {
+          res.statusCode = id === 'keyless' ? 503 : 200;
+          return void res.end(id === 'keyless' ? '{"error":"this project has no vault key loaded"}' : '{"probe":"ok"}');
+        }
         res.end(JSON.stringify({ added: ['vault-ben-1'], adopted: [], rotated: [], updated: [], removed: [], problems: [] }));
       });
     });
@@ -178,7 +209,7 @@ test('the hub sends each cell what it is lent: a change goes out, the same list 
     }
   });
   const logs: string[] = [];
-  let entries = [lent('h1', 'vault-ben-1', A)];
+  let entries: LentClaude[] | undefined = [lent('h1', 'vault-ben-1', A)];
   const proxy = new CellProxy({
     auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
     projects: { cells: () => cells, list: () => [] } as unknown as Projects,
@@ -187,18 +218,34 @@ test('the hub sends each cell what it is lent: a change goes out, the same list 
     publicUrl: () => undefined,
     send: () => undefined,
     log: (line) => logs.push(line),
-    claude: (cell) => (cell.id === 'new' ? entries : entries),
+    claude: () => entries,
   });
+  const tokenIn = (bodies: string[], v: string) => bodies.some((b) => b.includes(v.slice(13, 40)));
   await proxy.pushAll();
-  assert.equal(got.new.length, 1);
-  assert.equal((JSON.parse(got.new[0]) as { entries: LentClaude[] }).entries[0].value, A, 'the cell gets the token');
+  assert.deepEqual(got.new.map((b) => Object.keys(JSON.parse(b) as object)), [['probe'], ['entries']], 'asked first, then sent');
+  assert.equal((JSON.parse(got.new[1]) as { entries: LentClaude[] }).entries[0].value, A, 'the cell gets the token');
   await proxy.pushAll();
-  assert.equal(got.new.length, 1, 'the same list is not sent again');
+  assert.equal(got.new.length, 2, 'the same list is not sent again');
   entries = [lent('h1', 'vault-ben-1', B)];
   await proxy.pushAll();
-  assert.equal(got.new.length, 2, 'a rotation goes out at once');
+  assert.equal(got.new.length, 3, 'a rotation goes out at once, with no second probe');
   await proxy.pushAll(true);
   assert.equal(logs.filter((l) => l.includes('cell old: takes no lent Claude entries yet')).length, 1, 'an old cell is said once');
+  assert.ok(!tokenIn(got.old, A) && !tokenIn(got.old, B) && got.old.length >= 1, 'an old cell is asked, never sent a token');
+  assert.ok(!tokenIn(got.keyless, A) && !tokenIn(got.keyless, B) && got.keyless.length >= 1, 'a cell with no vault key is asked, never sent a token');
+  // The hub's own key cannot open them: nothing goes, so the cell keeps what it holds; said once.
+  entries = undefined;
+  const before = got.new.length;
+  await proxy.pushAll(true);
+  await proxy.pushAll(true);
+  assert.equal(got.new.length, before, 'no list sent while held');
+  assert.equal(logs.filter((l) => l.includes('cell new: lent Claude entries held back')).length, 1);
+  // Archiving takes them back first.
+  entries = [lent('h1', 'vault-ben-1', B)];
+  assert.equal(await proxy.takeBackClaude('new'), undefined);
+  assert.deepEqual(JSON.parse(got.new[got.new.length - 1]), { entries: [] });
+  assert.equal(await proxy.takeBackClaude('old'), undefined, 'an old cell never held any');
+  assert.equal(await proxy.takeBackClaude('keyless'), undefined, 'a cell with no vault key still drops what it was lent (a removal needs no key)');
   assert.ok(logs.some((l) => /cell new: lent Claude entries: 1 added/.test(l)), logs.join(' | '));
   const all = logs.join('\n');
   assert.ok(!all.includes(A.slice(13, 40)) && !all.includes(B.slice(13, 40)), 'no token in the log');

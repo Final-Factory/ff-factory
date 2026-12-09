@@ -542,7 +542,7 @@ function checkVault(v: unknown): string | undefined {
 }
 
 /**
- * w8926: one Claude entry the hub lends a cell (docs/vault.md §15). id is the hub entry's id; the value is the token
+ * w8926: one Claude entry the hub lends a cell (docs/vault.md §17). id is the hub entry's id; the value is the token
  * itself, so a LentClaude is never logged, listed or kept outside the cell's sealed vault.
  */
 export interface LentClaude {
@@ -840,26 +840,30 @@ export class Vault {
 
   /**
    * w8926: `owner`'s own enabled Claude entries with their values, for the hub to lend a cell they allowed (server/
-   * claudeLending.ts). Only entries they own, and none the hub itself was lent. Never listed or logged.
+   * claudeLending.ts). Only entries they own, and none the hub itself was lent. Never listed or logged. Undefined when the
+   * key is not loaded or one of them does not open: the hub then sends the cell nothing rather than a short list, which
+   * would take back what it holds (a key problem here must not stop every project's runs).
    */
-  lendable(owner: string): LentClaude[] {
+  lendable(owner: string): LentClaude[] | undefined {
     this.reload();
-    const { key } = this.key();
-    if (!key) return [];
+    const { key, status } = this.key();
+    if (!key || status.key !== 'loaded') return undefined;
     const out: LentClaude[] = [];
     for (const e of this.data.entries) {
       if (e.kind !== 'claude' || e.disabled || e.fromHub || !e.owner || !same(e.owner, owner)) continue;
       const value = this.open(key, e);
-      if (value) out.push({ id: e.id, name: e.name, owner: e.owner, ...(e.email ? { email: e.email } : {}), share: e.share, roles: [...e.roles], machines: [...e.machines], value });
+      if (!value) return undefined;
+      out.push({ id: e.id, name: e.name, owner: e.owner, ...(e.email ? { email: e.email } : {}), share: e.share, roles: [...e.roles], machines: [...e.machines], value });
     }
     return out;
   }
 
   /**
-   * w8926, on a cell (docs/vault.md §15): make this vault's entries from the hub exactly `items`, in one locked write.
-   * An entry from the hub is found by its hub id and rotated or regranted to match; a new one takes over a local Claude
-   * entry of the same owner with the same value (it is adopted, its name kept) or the same name, else it is added under
-   * the hub's name (`<name>-hub` when a local entry of someone else holds that name). Entries from the hub that are not
+   * w8926, on a cell (docs/vault.md §17): make this vault's entries from the hub exactly `items`, in one locked write.
+   * An entry from the hub is found by its hub id and rotated or regranted to match; a new one takes over a local, enabled
+   * Claude entry of the same owner with the same value (it is adopted, its name kept), or with the same name when both
+   * carry the same account email (a rotated copy of the same account), else it is added under the hub's name
+   * (`<name>-hub` when a local entry holds that name, which is then left as it is). Entries from the hub that are not
    * in `items` are removed, adopted ones too: the owner withdrew them. `mayOwn` says whether a person may own one here (an
    * owner of this project); the items of anyone else are refused and theirs removed.
    */
@@ -941,11 +945,12 @@ export class Vault {
           e.updatedAt = at;
           continue;
         }
-        // The same value, already here: the same owner's copy is taken over; anyone else's is left alone.
+        // The same value, already here: the same owner's enabled copy is taken over; anyone else's, a disabled one or one
+        // the hub lent under another id (a value moving between hub entries: the next push settles it) is left alone.
         e = this.data.entries.find((x) => x.fingerprint === fp);
         if (e) {
-          if (e.kind !== 'claude' || !same(e.owner, i.owner)) {
-            out.problems.push(`${i.name}: its value is already here as ${e.name}, not ${i.owner}'s Claude entry`);
+          if (e.kind !== 'claude' || !same(e.owner, i.owner) || e.fromHub || e.disabled) {
+            out.problems.push(`${i.name}: its value is already here as ${e.name}, ${e.fromHub ? 'lent under another entry' : e.disabled ? 'switched off here' : `not ${i.owner}'s Claude entry`}`);
             continue;
           }
           grant(e, i);
@@ -953,9 +958,11 @@ export class Vault {
           out.adopted.push(e.name);
           continue;
         }
-        // The same name: the same owner's own Claude entry, with an older value, is taken over and given the hub's.
+        // The same name: the same owner's own enabled Claude entry of the same account (both name the same email), with an
+        // older value, is taken over and given the hub's. Without that proof the pasted copy may be another account: it
+        // stays, and the hub's entry is added beside it as <name>-hub.
         const named = this.data.entries.find((x) => x.name === i.name);
-        if (named && !named.fromHub && named.kind === 'claude' && same(named.owner, i.owner)) {
+        if (named && !named.fromHub && !named.disabled && named.kind === 'claude' && same(named.owner, i.owner) && !!named.email && !!i.email && same(named.email, i.email)) {
           reseal(named, i);
           grant(named, i);
           Object.assign(named, { fromHub: { id: i.id, adopted: true }, updatedAt: at });

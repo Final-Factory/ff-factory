@@ -1,8 +1,9 @@
-// w8926 (docs/vault.md §15): an owner's Claude sign-in, kept once in the main portal's (the hub's) vault, lent to the
+// w8926 (docs/vault.md §17): an owner's Claude sign-in, kept once in the main portal's (the hub's) vault, lent to the
 // project cells they allow. The hub keeps each person's choice per project in data/claude-lending.json, works out what
 // each cell gets (lentFor), and CellProxy sends it as PUT /internal/claude; the cell checks the body (checkLentBody) and
 // makes its hub entries exactly that (Vault.syncFromHub). A cell that is not allowed gets an empty list, which takes
-// back whatever it was lent.
+// back whatever it was lent. Nothing is lent without its owner's own choice: the admin holds every project as owner
+// (auth.ts projectRole), so a default of "on" would reach every cell made later.
 import path from 'node:path';
 import { checkObject, readJsonCached, writeJsonDurable } from './durable.ts';
 import { VAULT_ROLES, type LentClaude } from './vault.ts';
@@ -32,7 +33,6 @@ function checkLending(v: unknown): string | undefined {
 /** What the store needs from the hub's logins (Auth). */
 export interface LendingPeople {
   accounts(): { userId: string }[];
-  isAdmin(user: string | undefined): boolean;
   roleIn(user: string | undefined, project: string): 'owner' | 'member' | undefined;
 }
 
@@ -60,16 +60,16 @@ export class ClaudeLending {
   }
 
   /**
-   * Whether `person`'s Claude entries go to `project`'s cell. Only an owner of the project lends to it. With no choice
-   * made, the admin (the hub's owner of every project, Ben) lends to the projects they own and nobody else lends: a
-   * person's pool reaches another project only by their own choice.
+   * Whether `person`'s Claude entries go to `project`'s cell: only when they own the project and switched it on
+   * themselves. Off by default for everyone, the admin too (w8926's review: the admin owns every project, so "on for his
+   * own projects" meant every cell, a new one on another machine included).
    */
   lends(people: LendingPeople, person: string, project: string): boolean {
     if (people.roleIn(person, project) !== 'owner') return false;
-    return this.choice(person, project) ?? people.isAdmin(person);
+    return this.choice(person, project) === true;
   }
 
-  /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default. */
+  /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default (off). */
   set(person: string, project: string, on: boolean | undefined): void {
     if (!ID.test(person) || !ID.test(project)) throw new Error('a malformed person or project');
     const f = this.read();
@@ -85,13 +85,16 @@ export class ClaudeLending {
 /**
  * What `cell` gets: the enabled Claude entries of each owner of its project who lends to it, and only those whose
  * machines grant covers where the cell keeps them. A cell on the hub's own VM (local) holds them where the hub does; a
- * remote cell keeps them on its machine, so an entry granted only to other machines never goes there.
+ * remote cell keeps them on its machine, so an entry granted only to other machines never goes there. Undefined when an
+ * owner's entries cannot be read now (the hub's vault key): the hub then sends nothing, so the cell keeps what it has.
  */
-export function lentFor(cell: LendingCell, people: LendingPeople, lending: ClaudeLending, lendable: (owner: string) => LentClaude[]): LentClaude[] {
+export function lentFor(cell: LendingCell, people: LendingPeople, lending: ClaudeLending, lendable: (owner: string) => LentClaude[] | undefined): LentClaude[] | undefined {
   const out: LentClaude[] = [];
   for (const a of people.accounts()) {
     if (!lending.lends(people, a.userId, cell.id)) continue;
-    for (const e of lendable(a.userId)) {
+    const theirs = lendable(a.userId);
+    if (!theirs) return undefined;
+    for (const e of theirs) {
       const fits = !cell.remote || e.machines.includes('*') || (!!cell.machine && e.machines.includes(cell.machine.toLowerCase()));
       if (fits) out.push(e);
     }
@@ -99,9 +102,13 @@ export function lentFor(cell: LendingCell, people: LendingPeople, lending: Claud
   return out;
 }
 
-/** The cell's check of PUT /internal/claude's body: `{ entries: LentClaude[] }`, at most 32 entries, each well formed. */
-export function checkLentBody(v: unknown): LentClaude[] | string {
+/**
+ * The cell's check of PUT /internal/claude's body: `{ entries: LentClaude[] }`, at most 32 entries, each well formed; or
+ * `{ probe: true }`, the hub's question whether this cell takes lent entries at all (it sends no token until it does).
+ */
+export function checkLentBody(v: unknown): LentClaude[] | 'probe' | string {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return 'not a JSON object';
+  if ((v as { probe?: unknown }).probe === true) return 'probe';
   const list = (v as { entries?: unknown }).entries;
   if (!Array.isArray(list)) return 'entries is not a list';
   if (list.length > 32) return 'more than 32 entries';

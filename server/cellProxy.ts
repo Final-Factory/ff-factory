@@ -185,10 +185,10 @@ export interface CellProxyDeps {
   /** S2c: send a cell's notice to the phones of the people who hold a grant to project `id` (Notifier.relay). */
   relay?: (id: string, n: Notice, users: string[] | undefined) => void;
   /**
-   * w8926 (docs/vault.md §15): the Claude entries the hub lends the cell (server/claudeLending.ts lentFor), sent as PUT
+   * w8926 (docs/vault.md §17): the Claude entries the hub lends the cell (server/claudeLending.ts lentFor), sent as PUT
    * /internal/claude with the people and settings; an empty list takes back what was lent. Absent: nothing is sent.
    */
-  claude?: (cell: CellTarget) => LentClaude[];
+  claude?: (cell: CellTarget) => LentClaude[] | undefined;
 }
 
 interface Piped {
@@ -212,6 +212,13 @@ export class CellProxy {
   private readonly sent = new Map<string, { at: number; body: string }>();
   /** The cells that answered PUT /internal/claude with a 404 (a cell older than w8926), logged once each. */
   private readonly noClaudeRoute = new Set<string>();
+  /**
+   * The cells that answered the hub's `{probe: true}` with a 200 since it last saw them fail: only they are sent a token.
+   * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
+   */
+  private readonly claudeReady = new Set<string>();
+  /** The cells the hub sent no list because its own vault key could not open the entries, logged once each. */
+  private readonly claudeHeld = new Set<string>();
   private readonly log: (line: string) => void;
   private readonly now: () => number;
   /** Per cell, the people named by the last /internal/people it took (peopleFirst). */
@@ -524,6 +531,18 @@ export class CellProxy {
   }
 
   /**
+   * w8926: send `id`'s cell an empty list of lent Claude entries now, taking back what it holds (before the project is
+   * archived, after which it gets no pushes). Undefined when it took them back or never took any (404), else why not.
+   */
+  async takeBackClaude(id: string): Promise<string | undefined> {
+    const cell = this.d.projects.cells().find((c) => c.id === id);
+    if (!cell || !this.d.claude) return undefined;
+    const r = await this.call(cell, 'PUT', '/internal/claude', { entries: [] });
+    this.sent.delete(`${id} /internal/claude`);
+    return (r.status >= 200 && r.status < 300) || r.status === 404 ? undefined : String(r.status || 'unreachable');
+  }
+
+  /**
    * Before a person's request goes to a cell: when the last people list the cell took does not name them, send it the
    * people now and wait for that, up to PEOPLE_FIRST_MS (w8913). A login made seconds ago outside the portal (fffctl user
    * add or user probe, which cannot call peopleChanged) otherwise reached the cell only on the next 15-second push, and
@@ -659,12 +678,38 @@ export class CellProxy {
       ['/internal/project', this.settingsOf(cell.id)],
     ];
     // w8926: the lent Claude entries carry their tokens; only their hash is kept, and the body is never logged.
-    if (this.d.claude) bodies.push(['/internal/claude', { entries: this.d.claude(cell) }]);
+    if (this.d.claude) {
+      const entries = this.d.claude(cell);
+      if (entries) {
+        this.claudeHeld.delete(cell.id);
+        bodies.push(['/internal/claude', { entries }]);
+      } else if (!this.claudeHeld.has(cell.id)) {
+        this.claudeHeld.add(cell.id);
+        this.log(`cell ${cell.id}: lent Claude entries held back: the hub's vault cannot open them now (its key); the cell keeps what it has`);
+      }
+    }
     for (const [p, body] of bodies) {
       const key = `${cell.id} ${p}`;
       const text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
       const last = this.sent.get(key);
       if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
+      if (p === '/internal/claude' && !this.claudeReady.has(cell.id)) {
+        // No token goes to a cell before it says it takes them: an older cell (404) or one with no vault key (503).
+        const q = await this.call(cell, 'PUT', p, { probe: true });
+        if (q.status === 404) {
+          this.sent.set(key, { at: now, body: text });
+          if (!this.noClaudeRoute.has(cell.id)) this.log(`cell ${cell.id}: takes no lent Claude entries yet (PUT /internal/claude answered 404; it runs code older than w8926)`);
+          this.noClaudeRoute.add(cell.id);
+          continue;
+        }
+        if (q.status < 200 || q.status >= 300) {
+          this.sent.set(key, { at: now, body: text });
+          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status || 'unreachable'}): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+          continue;
+        }
+        this.noClaudeRoute.delete(cell.id);
+        this.claudeReady.add(cell.id);
+      }
       const r = await this.call(cell, 'PUT', p, body);
       if (r.status >= 200 && r.status < 300) {
         this.sent.set(key, { at: now, body: text });
@@ -682,13 +727,10 @@ export class CellProxy {
           if (n(s.added) + n(s.adopted) + n(s.rotated) + n(s.updated) + n(s.removed) + n(s.problems))
             this.log(`cell ${cell.id}: lent Claude entries: ${n(s.added)} added, ${n(s.adopted)} taken over, ${n(s.rotated)} rotated, ${n(s.updated)} regranted, ${n(s.removed)} taken back, ${n(s.problems)} refused`);
         }
-      } else if (p === '/internal/claude' && r.status === 404) {
-        // A cell older than w8926 has no such call: it is asked again every ten minutes, and said once.
-        this.sent.set(key, { at: now, body: text });
-        if (!this.noClaudeRoute.has(cell.id)) this.log(`cell ${cell.id}: takes no lent Claude entries yet (PUT /internal/claude answered 404; it runs code older than w8926)`);
-        this.noClaudeRoute.add(cell.id);
       } else {
         this.sent.delete(key);
+        // Asked again with a probe before the next token goes (a cell that lost its key, or went back to older code).
+        if (p === '/internal/claude') this.claudeReady.delete(cell.id);
         // The cell's answer only (names, never a value): the body sent is never logged.
         this.log(`cell ${cell.id}: PUT ${p} failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
       }
