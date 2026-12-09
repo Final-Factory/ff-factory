@@ -743,10 +743,10 @@ cell_answers() { # ID: every answer fff-cell gave for ID, oldest first, one JSON
   g 'sudo journalctl -u fff-cell-apply.service --no-pager -o cat' | sed -n 's/^.* fff: cell answer: //p' | jq -c --arg id "$1" 'select(.id == $id)'
 }
 cell_answered() { [ "$(cell_answers "$1" | wc -l)" -gt "$2" ]; } # ID SEEN: an answer past the SEEN ones
-cell_result() { # ID SEEN: the newest answer, once the request is gone and the hub has read and removed its file
-  wait_for 300 "fff-cell's answer for $1" cell_answered "$1" "$2"
+cell_result() { # ID SEEN: the newest answer, once the request is gone and the hub has read and removed its file (progress lines to stderr: only the answer goes to stdout)
+  wait_for 300 "fff-cell's answer for $1" cell_answered "$1" "$2" >&2
   g "sudo test ! -e /srv/fff/data/cell-requests/$1.json" || fail "the request for $1 is still there after its answer"
-  wait_for 30 "the hub reading the answer for $1" g "sudo test ! -e /srv/fff/data/cell-results/$1.json"
+  wait_for 30 "the hub reading the answer for $1" g "sudo test ! -e /srv/fff/data/cell-results/$1.json" >&2
   cell_answers "$1" | tail -n 1
 }
 cell_log() { # the apply unit's journal, and the cell's own unit (status and journal) when it is there
