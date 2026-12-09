@@ -16,6 +16,11 @@ export interface CellPlace {
   port?: number;
   /** A remote cell: http(s)://<tailnet address>:<port>. */
   url?: string;
+  /**
+   * w8913 S5a: the enrolled machine a remote cell runs on (an instance put under the hub in place). Its daemon is sent the
+   * hub's secret of the cell (`cell_secret`, machine/cellSecrets.ts).
+   */
+  machine?: string;
 }
 
 export interface ProjectRecord {
@@ -32,6 +37,11 @@ export interface ProjectRecord {
   machines?: Record<string, { cap?: number; reserve?: number }>;
   createdBy?: string;
   createdAt?: string;
+  /**
+   * w8913 S5a (§9.1 step 3): the hub still has to bring in the logins the instance had before it became this cell (their
+   * password hashes, GET /internal/logins). Cleared once they are in.
+   */
+  importLogins?: boolean;
 }
 
 /** S3 (§7): a machine's share for a project when the admin names none. */
@@ -95,7 +105,10 @@ export function checkProject(p: unknown): string | undefined {
       if (why) return why;
     }
     if (c.port != null && c.url != null) return 'cell has a port (a local cell) or a url (a remote one), not both';
+    if (c.machine !== undefined && c.machine !== null && (typeof c.machine !== 'string' || !/^[\w-]{1,64}$/.test(c.machine))) return 'cell.machine is a machine id';
+    if (c.machine != null && c.url == null) return 'cell.machine is the machine of a remote cell (one with a url)';
   }
+  if (p.importLogins !== undefined && typeof p.importLogins !== 'boolean') return 'importLogins is true or false';
   if (p.github !== undefined && p.github !== null) {
     if (!isObj(p.github) || typeof p.github.login !== 'string' || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(p.github.login)) return 'github.login is a GitHub login';
     if (p.github.token !== undefined && (typeof p.github.token !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(p.github.token))) return 'github.token is the name of a vault entry';
@@ -174,13 +187,26 @@ export class Projects {
   /**
    * S2c: add a project the admin made (§3.1, §4.7): a local cell on the VM, in /srv/fff/projects/<id>, on the lowest free
    * port of CELL_PORTS. Refuses an id that exists (an archived one too: unarchive it instead) and a full port range.
+   * S5a (§4.6, §9.1): with `url` and `machine`, a portal already running on that machine becomes the project's remote cell,
+   * and the hub brings in its logins once it answers as one.
    */
-  add(p: { id: string; name: string; by: string; now?: Date }): ProjectRecord {
+  add(p: { id: string; name: string; by: string; now?: Date; url?: string; machine?: string }): ProjectRecord {
     const name = p.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
     const records = this.raw();
     if (p.id === HUB_PROJECT || records.some((r) => isObj(r) && r.id === p.id)) throw new Error(`the project "${p.id}" exists already`);
     const idWhy = cellIdProblem(p.id);
     if (idWhy) throw new Error(idWhy);
+    if (p.url !== undefined || p.machine !== undefined) {
+      if (!p.url || !p.machine) throw new Error('a portal on another computer needs both its address and the machine it runs on');
+      const url = p.url.trim().replace(/\/+$/, '');
+      const taken = records.find((r) => isObj(r) && isObj(r.cell) && typeof r.cell.url === 'string' && r.cell.url.replace(/\/+$/, '') === url);
+      if (taken) throw new Error(`that address is the cell of "${String((taken as Record<string, unknown>).id)}" already`);
+      const rec: ProjectRecord = { id: p.id, name, cell: { url, machine: p.machine }, importLogins: true, createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
+      const why = checkProject(rec);
+      if (why) throw new Error(why);
+      this.write([...records, rec]);
+      return rec;
+    }
     const used = new Set(records.map((r) => (isObj(r) && isObj(r.cell) ? r.cell.port : undefined)).filter((x) => typeof x === 'number'));
     let port = CELL_PORTS.first;
     while (used.has(port) && port <= CELL_PORTS.last) port++;
@@ -193,7 +219,7 @@ export class Projects {
   }
 
   /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back. */
-  update(id: string, patch: { name?: string; archived?: boolean }): ProjectRecord {
+  update(id: string, patch: { name?: string; archived?: boolean; importLogins?: boolean }): ProjectRecord {
     if (id === HUB_PROJECT) throw new Error(`${HUB_PROJECT} is the hub's own project`);
     const records = this.raw();
     const i = records.findIndex((r) => isObj(r) && r.id === id);
@@ -202,6 +228,8 @@ export class Projects {
     if (patch.name !== undefined) rec.name = patch.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
     if (patch.archived === true) rec.archived = true;
     else if (patch.archived === false) delete rec.archived;
+    if (patch.importLogins === true) rec.importLogins = true;
+    else if (patch.importLogins === false) delete rec.importLogins;
     const why = checkProject(rec);
     if (why) throw new Error(why);
     records[i] = rec;
@@ -240,6 +268,11 @@ export class Projects {
       out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE });
     }
     return out;
+  }
+
+  /** S5a: the remote cells a machine runs (cell.machine), archived ones left out. */
+  remoteOn(machine: string): ProjectRecord[] {
+    return this.list().filter((p) => !p.builtIn && !p.archived && p.cell?.url && p.cell.machine === machine);
   }
 
   /** The file's records as they are, the ones list() leaves out included: a write never drops what it cannot read. */

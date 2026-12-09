@@ -134,6 +134,7 @@ import { CellProxy, FILE_CSP } from './cellProxy.ts';
 import { NoticeLog } from './cellNotices.ts';
 import { onYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
+import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
 import type { UserRole } from '../shared/types.ts';
 import type { AccountUsage, AppState, CreateSandboxRequest, HostStatus, Machine, TokenWarning, PermissionDecisionRequest, Requester, ServerEvent, SessionInfo, SessionKind, StandingAgentInput, StartSessionRequest, SystemStats, LiveKnobRequest, PoolPerson, TranscriptEvent, WorkItem } from '../shared/types.ts';
@@ -640,6 +641,8 @@ const cellProxy = cfg.cellMode
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
   machines.projectsFor = (id) => projects.assignedTo(id);
+  // w8913 S5a (§4.6): the hub's secret of each remote cell a machine runs, sent at each welcome of its daemon.
+  machines.cellSecretsFor = (id) => projects.remoteOn(id).map((p) => ({ project: p.id, secret: cellSecret(secretsDirOf(configPath()), p.id) }));
   machines.childAlert = (machineId, project, ok, why) => {
     const title = ok ? `${machineId}: project ${project}'s child daemon is back` : `${machineId}: project ${project}'s child daemon failed`;
     const text = ok ? `Machine ${machineId}'s child daemon for the project "${project}" is linked to its cell again.` : `Machine ${machineId}'s child daemon for the project "${project}": ${why ?? 'no reason given'}. The machine's own work goes on.`;
@@ -1867,15 +1870,83 @@ route('POST', '/api/admin/projects', async (req) => {
   const by = adminOf(req);
   if (!cellRequests) throw new HttpError(404, 'not found');
   const body = (await readJson(req)) as Record<string, unknown>;
+  // w8913 S5a (§4.6, §9.1): a portal already running on an enrolled machine becomes the project's remote cell.
+  const url = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : undefined;
+  const machine = typeof body.machine === 'string' && body.machine.trim() ? body.machine.trim().toLowerCase() : undefined;
+  if ((url || machine) && !(url && machine)) throw new HttpError(400, 'a portal on another computer needs both its address and the machine it runs on');
+  if (machine && !machines.hasMachine(machine)) throw new HttpError(400, `no machine "${machine.slice(0, 40)}" is enrolled`);
   let p: ProjectRecord;
   try {
-    p = projects.add({ id: String(body.id ?? ''), name: String(body.name ?? ''), by });
+    p = projects.add({ id: String(body.id ?? ''), name: String(body.name ?? ''), by, ...(url && machine ? { url, machine } : {}) });
     askCell('create', p, by);
   } catch (e) {
     throw new HttpError(400, (e as Error).message);
   }
+  if (p.cell?.url && p.cell.machine) {
+    // Its secret goes to the machine's daemon now, and at each of its welcomes after (machines.cellSecretsFor).
+    const why = machines.sendCellSecret(p.cell.machine, p.id, cellSecret(secretsDirOf(configPath()), p.id));
+    console.log(`w8913: ${by} added the project "${p.id}" (${p.name}): the portal at ${p.cell.url} on ${p.cell.machine} is its cell; its secret ${why ? `waits: ${why}` : 'was sent to that machine'}`);
+    setTimeout(() => void importDue(), 5_000).unref?.();
+    return { project: p, ...(why ? { warning: `Its secret is not on ${p.cell.machine} yet: ${why}.` } : {}) };
+  }
   console.log(`w8913: ${by} added the project "${p.id}" (${p.name}), its cell on port ${p.cell?.port}`);
   return { project: p };
+});
+
+// w8913 S5a (§9.1 step 3): the logins an instance had before it became a remote cell come in, with their password hashes,
+// once its cell answers (every minute while the project is marked importLogins), or at once on the admin's ask.
+const loginImports = new Set<string>();
+const loginImportSaid = new Map<string, string>();
+async function importCellLoginsOf(id: string): Promise<LoginImport | string> {
+  const cell = projects.cellOf(id);
+  if (!cell || !cellProxy) return 'its cell is not reachable from here';
+  if (loginImports.has(id)) return 'its logins are being brought in now';
+  loginImports.add(id);
+  try {
+    const r = await cellProxy.call(cell, 'POST', '/internal/logins', {}, true);
+    if (r.status !== 200) return `its cell answered ${r.status || `nothing (${r.body.slice(0, 200)})`}`;
+    let body: unknown;
+    try {
+      body = JSON.parse(r.body);
+    } catch {
+      return 'its cell answered no JSON';
+    }
+    const list = checkCellLogins(body);
+    if (typeof list === 'string') return `its cell's answer was refused: ${list}`;
+    const done = importCellLogins(list, id, (l, project) => auth.importLogin(l, project));
+    projects.update(id, { importLogins: false });
+    console.log(loginImportLine(id, done));
+    if (done.added.length) cellProxy.peopleChanged();
+    return done;
+  } finally {
+    loginImports.delete(id);
+  }
+}
+async function importDue() {
+  for (const p of projects.list()) {
+    if (!p.importLogins || p.archived || !projects.cellOf(p.id)) continue;
+    const r = await importCellLoginsOf(p.id);
+    if (typeof r !== 'string') {
+      loginImportSaid.delete(p.id);
+      continue;
+    }
+    // Said once per reason, not every minute.
+    if (loginImportSaid.get(p.id) !== r) console.log(`w8913: the logins of ${p.id} are not in yet: ${r}`);
+    loginImportSaid.set(p.id, r);
+  }
+}
+if (!cfg.cellMode) setInterval(() => void importDue().catch((e) => console.warn(`w8913: login import: ${(e as Error).message}`)), 60_000).unref();
+route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/import-logins', async (req, [id]) => {
+  const by = adminOf(req);
+  if (!cellRequests) throw new HttpError(404, 'not found');
+  const p = projects.list().find((x) => x.id === id);
+  if (!p || p.builtIn) throw new HttpError(404, `no project "${id}"`);
+  if (!p.cell?.url) throw new HttpError(400, `${p.name} is no portal from another computer: it had no logins of its own`);
+  projects.update(id, { importLogins: true });
+  console.log(`w8913: ${by} asked for the logins of ${id} from before it became a cell`);
+  const r = await importCellLoginsOf(id);
+  if (typeof r === 'string') throw new HttpError(502, `Not yet: ${r}. The hub tries again every minute.`);
+  return { import: r };
 });
 route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) => {
   const by = adminOf(req);
@@ -3205,6 +3276,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         machineCredential: (body) => machineCredential(cellMachineDeps(), cellIdentity!.project, body),
         notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
+        // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
+        logins: () => auth.preCellLogins(),
         // w8913 S4: the hub's machine census (server/machineCensus.ts).
         census: (body) => {
           const c = checkCensus(body);

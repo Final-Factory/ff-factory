@@ -165,6 +165,28 @@ async function verifyPassword(password: string, stored: string) {
   return key.length === expected.length && timingSafeEqual(key, expected);
 }
 
+/**
+ * w8913 S5a: why a password hash another portal kept is not taken here, or undefined: this portal's own scrypt parameters
+ * and lengths exactly (an instance runs the same code), so a hash from a remote cell (untrusted, §4.6) cannot ask this
+ * portal for more memory or time at a sign-in than its own do.
+ */
+export function importedHashProblem(hash: unknown): string | undefined {
+  if (typeof hash !== 'string') return 'no hash';
+  const [kind, n, r, p, salt, key, ...rest] = hash.split('$');
+  if (kind !== 'scrypt' || rest.length || Number(n) !== SCRYPT.N || Number(r) !== SCRYPT.r || Number(p) !== SCRYPT.p) return 'not a hash of this portal\'s kind (scrypt, its parameters)';
+  const b64 = /^[A-Za-z0-9+/]+={0,2}$/;
+  if (!salt || !key || !b64.test(salt) || !b64.test(key) || Buffer.from(salt, 'base64').length !== 16 || Buffer.from(key, 'base64').length !== KEYLEN) return 'not a hash of this portal\'s kind (its salt and key lengths)';
+  return undefined;
+}
+
+/** w8913 S5a: a login an instance had before it became a cell, as the cell gives it to the hub (GET /internal/logins). */
+export interface PreCellLogin {
+  username: string;
+  hash: string;
+  displayName: string;
+  role: UserRole;
+}
+
 /** The profile fields to store, checked. */
 function checkProfile(p: UserProfile): Partial<UserRecord> {
   const out: Partial<UserRecord> = {};
@@ -492,6 +514,7 @@ export class Auth {
    */
   writeHubPeople(people: { userId: string; displayName: string; role: UserRole }[]): { removed: string[]; changed: boolean } {
     if (!this.signedUser || this.project === HUB_PROJECT) throw new Error('only a cell takes its people from the hub');
+    this.keepPreCellLogins();
     const before = this.users();
     const recs: UserRecord[] = people.map((p) => ({ username: p.userId, hash: '!', displayName: p.displayName, role: p.role, projects: { [this.project]: p.role } }));
     const removed = before.filter((u) => projectRole(u, this.project) && !people.some((p) => p.userId === u.username)).map((u) => u.username);
@@ -503,6 +526,73 @@ export class Auth {
       if (peopleLeft) writeJsonDurable(this.peopleFile, [], { indent: 2 });
     }
     return { removed, changed };
+  }
+
+  private get preCellFile() {
+    return path.join(path.dirname(this.usersFile), 'users.pre-cell.json');
+  }
+
+  /**
+   * w8913 S5a (§9.1): an instance put under the hub keeps its own logins, password hashes included, in users.pre-cell.json
+   * before the hub's people replace them, once: the hub brings them in from there (preCellLogins), and the undo
+   * (scripts/instance/to-cell.ts --undo) puts them back. Nothing is written when no login there has a password.
+   */
+  private keepPreCellLogins() {
+    if (fs.existsSync(this.preCellFile)) return;
+    const read = (file: string) => readJsonDurable<UserRecord[]>(file, { check: checkUsers }) ?? [];
+    const users = read(this.usersFile);
+    const people = read(this.peopleFile);
+    if (![...users, ...people].some((u) => u.hash !== '!')) return;
+    const dir = path.dirname(this.usersFile);
+    const tmp = path.join(dir, `users.pre-cell.json.${process.pid}.tmp`);
+    fs.writeFileSync(tmp, `${JSON.stringify({ users, people, at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, this.preCellFile);
+    console.log(`w8913: kept this portal's ${users.length + people.length} logins from before it became a cell in ${this.preCellFile}`);
+  }
+
+  /**
+   * w8913 S5a: the logins this portal had before it became a cell (users.pre-cell.json), each with its password hash and its
+   * role in its own project then (Final Factory's, an instance's own project; the admin an owner). A login with no grant
+   * there, no password or a name the hub keeps is left out.
+   */
+  preCellLogins(): PreCellLogin[] {
+    // Asked before the hub sent any people: the logins are still in users.json, so they are kept first.
+    if (this.signedUser && this.project !== HUB_PROJECT) this.keepPreCellLogins();
+    const raw = readJsonDurable<{ users?: unknown; people?: unknown }>(this.preCellFile, { check: checkObject });
+    const out: PreCellLogin[] = [];
+    for (const u of checkUsers(raw?.users) === undefined ? (raw!.users as UserRecord[]) : []) {
+      if (u.hash === '!' || !/^[a-zA-Z0-9._-]{2,32}$/.test(u.username) || u.username.toLowerCase() === 'hub') continue;
+      const own = isObject(u.projects) ? (u.projects as Record<string, unknown>)[HUB_PROJECT] : u.role ?? 'owner';
+      const role: UserRole | undefined = u.admin === true ? 'owner' : own === 'owner' || own === 'member' ? own : undefined;
+      if (role) out.push({ username: u.username, hash: u.hash, displayName: u.displayName || u.username, role });
+    }
+    return out;
+  }
+
+  /**
+   * w8913 S5a (§9.1 step 3): bring in a login of an instance that became the cell of `project`, with its password hash and
+   * that one project's role. A name the hub has already (in any case) is never changed by a cell: the hub treats a remote
+   * cell as untrusted (§4.6), so the admin grants such a login by hand on the People page. Returns what it did.
+   */
+  importLogin(login: PreCellLogin, project: string): { done: 'added' } | { done: 'kept' | 'refused'; why: string } {
+    if (!PROJECT_ID.test(project) || project === HUB_PROJECT) return { done: 'refused', why: 'not a cell\'s project' };
+    if (!/^[a-zA-Z0-9._-]{2,32}$/.test(login.username) || login.username.toLowerCase() === 'hub') return { done: 'refused', why: 'not a login name this portal takes' };
+    if (login.role !== 'owner' && login.role !== 'member') return { done: 'refused', why: 'its role is owner or member' };
+    const bad = importedHashProblem(login.hash);
+    if (bad) return { done: 'refused', why: bad };
+    let profile: Partial<UserRecord>;
+    try {
+      profile = checkProfile({ displayName: login.displayName });
+    } catch {
+      profile = {};
+    }
+    const all = this.users();
+    const same = all.find((u) => u.username.toLowerCase() === login.username.toLowerCase());
+    if (same) return { done: 'kept', why: `the hub has the login "${same.username}" already: grant it ${project} on the People page if it is the same person` };
+    const rec: UserRecord = { username: login.username, hash: login.hash, ...profile, projects: { [project]: login.role } };
+    syncRole(rec);
+    this.writeUsers([...all, rec]);
+    return { done: 'added' };
   }
 
   /**

@@ -286,12 +286,18 @@ export interface CellInternalDeps {
   badge?: () => Record<string, number>;
   /** S4: PUT /internal/census, the hub's machine census (server/machineCensus.ts checkCensus, CellCensusStore). */
   census?: (body: unknown) => { status: number; body: unknown };
+  /**
+   * S5a (§9.1 step 3): POST /internal/logins, the logins this portal had before it became a cell, with their password
+   * hashes (Auth.preCellLogins), for the hub to bring in. Only the hub's signed call reaches it.
+   */
+  logins?: () => unknown[];
 }
 
 /**
  * The /internal routes a cell answers (§4.5), after CellIdentity.verify passed them (the hub's peer, signed by user
  * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's, POST
- * /internal/notices and POST /internal/badge S2c's, POST /internal/machine-credential S3's, PUT /internal/census S4's.
+ * /internal/notices and POST /internal/badge S2c's, POST /internal/machine-credential S3's, PUT /internal/census S4's,
+ * POST /internal/logins S5a's.
  */
 export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
   const log = d.log ?? ((line: string) => console.log(line));
@@ -318,6 +324,12 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   if (pathname === '/internal/census' && req.method === 'PUT' && d.census) {
     const r = d.census(await d.readJson(req));
     return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/logins' && req.method === 'POST' && d.logins) {
+    await d.readJson(req);
+    const logins = d.logins();
+    log(`cell mode: gave the hub the ${logins.length} logins ${d.project} had before it became a cell`);
+    return d.send(res, 200, { logins });
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {
     await d.readJson(req);

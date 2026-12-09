@@ -1056,6 +1056,13 @@ export class MachineManager {
   linkRefusedAlert?: (machineId: string, title: string, text: string) => void;
   /** w8913 S3: the projects a machine is assigned to (server/projects.ts assignedTo), sent as project_sync at each hello that offers childDaemons. Wired by index.ts on the hub. */
   projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number }[];
+  /**
+   * w8913 S5a: the remote cells a machine runs (server/projects.ts remoteOn) with the hub's secret of each, sent as
+   * cell_secret at each hello that offers cellSecrets. Wired by index.ts on the hub.
+   */
+  cellSecretsFor?: (machineId: string) => { project: string; secret: string }[];
+  /** w8913 S5a: what each machine last said of a remote cell's secret (cell_secret_saved), by "<machine>/<project>". */
+  readonly cellSecretSaid = new Map<string, { ok: boolean; said: string }>();
   /** w8913 S3: a parent daemon's word on one of its children (project_rollout): told to the admin. Wired by index.ts. */
   childAlert?: (machineId: string, project: string, ok: boolean, why: string | undefined) => void;
   /** When linkRefusedAlert last told about each machine (once an hour per machine). */
@@ -1722,7 +1729,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; childDaemons?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; childDaemons?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -3336,12 +3343,20 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
         // unassigned while the link was down stops.
         if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
+        // w8913 S5a: the hub's secret of each remote cell this machine runs, at each link (its daemon writes it only when changed).
+        if (msg.cellSecrets && this.cellSecretsFor) {
+          try {
+            for (const c of this.cellSecretsFor(id)) this.links.get(id)?.ws.send(JSON.stringify({ type: 'cell_secret', project: c.project, secret: c.secret } satisfies ToDaemon));
+          } catch (e) {
+            console.warn(`w8913: could not send ${id} its remote cells' secrets: ${(e as Error).message}`);
+          }
+        }
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
         if (msg.timedRuns) setImmediate(() => this.timedHello?.(id, Array.isArray(msg.timedActive) ? msg.timedActive.map(String) : [], typeof msg.bootedAt === 'string' ? msg.bootedAt : undefined));
         // w3939: a computer that holds the nightly lab's fixtures: the portal copies the ones it lacks (server/labFixtures.ts).
@@ -3636,6 +3651,14 @@ export class MachineManager {
       case 'project_rollout':
         // w8913 S3: a child daemon not linked to its cell in time, or an assignment its parent could not carry out.
         if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.childAlert?.(id, msg.project, msg.ok === true, typeof msg.why === 'string' ? msg.why.slice(0, 500) : undefined);
+        return;
+      case 'cell_secret_saved':
+        // w8913 S5a: whether the machine kept a remote cell's secret.
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) {
+          const said = msg.ok === true ? `kept in ${typeof msg.file === 'string' ? msg.file.slice(0, 300) : '?'}` : `not kept: ${typeof msg.why === 'string' ? msg.why.slice(0, 300) : 'no reason given'}`;
+          this.cellSecretSaid.set(`${id}/${msg.project}`, { ok: msg.ok === true, said });
+          console.log(`w8913: ${id}: the hub's secret for the remote cell ${msg.project}: ${said}`);
+        }
         return;
       case 'machine_config': {
         // w7002: its report again, once its daemon checked who may have written the file; kept within bounds as the hello's.
@@ -4362,6 +4385,23 @@ export class MachineManager {
     if (!this.store.machines.has(machineId)) return `no machine "${machineId}"`;
     if (!this.isOnline(machineId)) return `machine ${machineId} is offline: its daemon takes an assignment over its link`;
     if (!this.hellos.get(machineId)?.childDaemons) return `machine ${machineId}'s daemon does not run child daemons (a worker root install updated to S3 does)`;
+    return undefined;
+  }
+
+  /** w8913 S5a: whether a machine is enrolled here. */
+  hasMachine(machineId: string): boolean {
+    return this.store.machines.has(machineId);
+  }
+
+  /**
+   * w8913 S5a: send a remote cell's secret to the machine that runs it now; why not, or undefined when sent. At each later
+   * hello it is sent again (cellSecretsFor), so an offline machine gets it when it comes back.
+   */
+  sendCellSecret(machineId: string, project: string, secret: string): string | undefined {
+    if (!this.store.machines.has(machineId)) return `no machine "${machineId}"`;
+    if (!this.isOnline(machineId)) return `machine ${machineId} is offline: it gets the secret when its daemon links again`;
+    if (!this.hellos.get(machineId)?.cellSecrets) return `machine ${machineId}'s daemon does not keep cell secrets (a worker root install updated to S5a does)`;
+    this.links.get(machineId)?.ws.send(JSON.stringify({ type: 'cell_secret', project, secret } satisfies ToDaemon));
     return undefined;
   }
 

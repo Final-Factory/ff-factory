@@ -411,6 +411,36 @@ put the running instances on BEAST under the hub before their data moves.
   tailnet admin, adds a grant for each remote cell's port.
 - Hub-to-cell traffic is plain HTTP inside WireGuard.
 
+**As built (S5a).** An instance goes under the hub in place: its data, vault and runtime stay where they are.
+
+- **The registry.** The admin adds the project on the Projects view as "a portal already running on another computer":
+  its address (`http://<tailnet IP>:<port>`, nothing more) and the machine it runs on (`cell.url` and `cell.machine`,
+  server/projects.ts). An address another cell has already is refused. The record carries `importLogins: true` until
+  the hub has its logins.
+- **The secret reaches the instance without a person or an agent copying it.** A daemon that runs children says
+  `cellSecrets` in its hello; the hub then sends `cell_secret` for each remote cell on that machine, and again on each
+  reconnect. The daemon writes it to `<worker root>/secrets/cells/<project>/hub-secret` (folder 0700, file 0600, through
+  a temporary file and a rename, only when it changed; machine/cellSecrets.ts) and answers `cell_secret_saved`, which the
+  hub logs without the secret. No protocol bump: an older daemon never says `cellSecrets`, so it is never sent one.
+- **The switch.** `scripts/instance/to-cell.ts` (run by the ops worker) sets `cellMode`, `trustProxy: false` and
+  `host: 0.0.0.0` in the instance's config.json, kept first as `config.json.pre-cell`, and the instance's `expect` in
+  instances.json. `0.0.0.0`, not the tailnet IP: update-all.ts checks each instance's health on `127.0.0.1`, and the
+  cell's own peer check (the hub's tailnet IP only, `/api/health` exempt) keeps everyone else out. It prints the steps
+  left: the Funnel or serve entry off, the restart, and each of the instance's daemons dialled at `<hub>/p/<project>`
+  (their daemon.json `portalUrl`; their machine tokens stay good, since the cell keeps its own machines.json).
+- **The logins.** An instance's users.json is replaced by the hub's people the first time the hub sends them. Before that
+  write the cell keeps its logins in `data/users.pre-cell.json` (0600, written once, only when some login has a
+  password). The hub asks for them with `POST /internal/logins` within a minute of the cell answering (and again from
+  the "Bring in its logins" button), checks the answer whole (server/cellLogins.ts), and adds each new name to
+  people.json with that one project, its hash unchanged, so each person signs in with the password they had. Two points
+  differ from §9.1 step 3: **a name the hub has already is kept exactly as the hub has it and gains nothing** (a remote
+  cell is untrusted, F7: it must not be able to grant a hub login anything, nor make one of its names take over a hub
+  login); the admin grants such a person the project by hand. And a hash is taken only with the hub's own scrypt
+  parameters, so a cell cannot make a sign-in at the hub cost more memory or time.
+- **Undo:** `to-cell.ts --undo` puts config.json and the logins back (users.json and people.json from
+  users.pre-cell.json; what it replaces is kept as `*.cell.json`) and prints the rest: the Funnel or serve entry back,
+  the restart, the daemons dialled at their own address again, the project archived at the hub.
+
 ### 4.7 A cell on the VM
 
 - **An OS account per cell (F1).** `fff-<id>` owns `/srv/fff/projects/<id>`, mode 0700. The cell's portal runs as that
@@ -872,6 +902,20 @@ the restart in w8913.
 
 Undo: write each password hash changed at the hub back into the instance's `users.json`; remove that project's grants
 at the hub, and delete a `people.json` login left with none; switch cell mode off; put the Funnel or serve entry back.
+
+**As built (S5a)** (the pieces are in §4.6's "As built"). Per instance:
+
+1. Ben adds the tailnet grant for the hub to reach the instance's port.
+2. Ben, as admin, adds the project at the hub: a portal on another computer, its address and its machine. That machine's
+   daemon writes the hub's secret by itself.
+3. The ops worker backs up the instance's folder, runs `node scripts/instance/to-cell.ts --list <instances.json>
+   --instance <name> --project <id> --hub-peer <hub tailnet IP> --secret-file <worker root>/secrets/cells/<id>/hub-secret`,
+   takes the Funnel or serve entry off, restarts the instance, and dials its daemons at `<hub>/p/<id>`.
+4. The hub brings the logins in by itself; its log says "the logins of <id>". A name the hub had already is listed as
+   kept: the admin grants it the project by hand.
+5. Each person signs in at the hub and approves their browser once.
+
+Undo: `to-cell.ts --undo`, then the steps it prints.
 
 **S5b, per instance (the data moves to the VM):**
 
