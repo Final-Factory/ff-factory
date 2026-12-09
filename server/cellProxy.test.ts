@@ -590,3 +590,51 @@ test("a cell's endless or silent /internal answer neither fills the hub's memory
   }
   assert.ok(reached.filter((r) => r === 'mute /internal/people').length >= 2, reached.join(' | '));
 });
+
+test('a login made seconds ago reaches the cell before its first request (w8913, peopleFirst)', { timeout: 30_000 }, async (t) => {
+  const secrets = tmp();
+  fs.mkdirSync(path.join(secrets, 'cells'));
+  fs.writeFileSync(path.join(secrets, 'cells', 'light-tree'), `${hex(32)}\n`);
+  const pushes: string[] = [];
+  const s = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c));
+    req.on('end', () => {
+      if (req.url === '/internal/people') pushes.push((JSON.parse(body) as { people: { userId: string }[] }).people.map((p) => p.userId).join(','));
+      res.end('{}');
+    });
+  });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    s.closeAllConnections();
+    s.close();
+  });
+  const cell = { id: 'light-tree', protocol: 'http:' as const, host: '127.0.0.1', port: (s.address() as { port: number }).port, remote: false };
+  const people = ['ben'];
+  const proxy = new CellProxy({
+    auth: { accounts: () => people.map((userId) => ({ userId, displayName: userId })), roleIn: () => 'member' } as unknown as Auth,
+    projects: { cells: () => [cell], list: () => [] } as unknown as Projects,
+    secretsDir: secrets,
+    machineLinkMode: () => 'tailnet' as never,
+    publicUrl: () => undefined,
+    send: () => undefined,
+    log: () => undefined,
+  });
+  await proxy.pushAll();
+  assert.deepEqual(pushes, ['ben']);
+  await proxy.peopleFirst(cell, 'ben');
+  assert.deepEqual(pushes, ['ben'], 'a person the cell knows costs no push');
+  // fffctl user add kyled, in another process: the 15-second push has not run yet.
+  people.push('kyled');
+  await proxy.peopleFirst(cell, 'kyled');
+  assert.deepEqual(pushes, ['ben', 'ben,kyled'], 'the cell heard of kyled before his request went on');
+  await proxy.peopleFirst(cell, 'kyled');
+  assert.equal(pushes.length, 2, 'once');
+  // A cell that does not answer holds a request PEOPLE_FIRST_MS at most, not CALL_DEADLINE_MS.
+  s.closeAllConnections();
+  await new Promise<void>((r) => s.close(() => r()));
+  people.push('cassidy');
+  const started = Date.now();
+  await proxy.peopleFirst(cell, 'cassidy');
+  assert.ok(Date.now() - started < 6_000, `waited ${Date.now() - started} ms`);
+});

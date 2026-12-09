@@ -114,6 +114,11 @@ const CELL_HEADERS_MS = 60_000;
 /** The most an /internal answer may hold, and the longest an /internal call may take (S2a review, H3). */
 const CALL_BODY_MAX = 64 * 1024;
 const CALL_DEADLINE_MS = 15_000;
+/**
+ * How long a person's request waits for the hub to tell the cell about them first (w8913, CellProxy.peopleFirst): a
+ * login made seconds ago from the command line (fffctl user add, user probe) is in no list the cell has had yet.
+ */
+const PEOPLE_FIRST_MS = 5_000;
 
 /** The headers of a 101 a cell sent, as the browser gets them: the WebSocket ones, never a cookie or a policy. */
 function upgradeHeadHeaders(raw: string[]): string {
@@ -200,6 +205,8 @@ export class CellProxy {
   private readonly sent = new Map<string, { at: number; body: string }>();
   private readonly log: (line: string) => void;
   private readonly now: () => number;
+  /** Per cell, the people named by the last /internal/people it took (peopleFirst). */
+  private readonly delivered = new Map<string, Set<string>>();
   /** Per cell, when it last refused a login the hub let in (notReady). */
   private readonly refusedAt = new Map<string, number>();
 
@@ -303,6 +310,7 @@ export class CellProxy {
       user = '';
     }
     const cell = this.d.projects.cellOf(m.id)!;
+    if (user) await this.peopleFirst(cell, user);
     let headers: http.OutgoingHttpHeaders;
     try {
       headers = this.headersFor(req, cell, user, cellPath, false, m.kind === 'machine', extra);
@@ -506,6 +514,27 @@ export class CellProxy {
     void this.pushAll(true);
   }
 
+  /**
+   * Before a person's request goes to a cell: when the last people list the cell took does not name them, send it the
+   * people now and wait for that, up to PEOPLE_FIRST_MS (w8913). A login made seconds ago outside the portal (fffctl user
+   * add or user probe, which cannot call peopleChanged) otherwise reached the cell only on the next 15-second push, and
+   * its first request was refused as "not one of this project's people". A cell that is down costs each request the wait
+   * at most; the push itself runs once per cell (pushOne). A push that fails never fails the request: the cell then
+   * answers as it would have, and the 15-second push tries again.
+   */
+  async peopleFirst(cell: CellTarget, user: string): Promise<void> {
+    if (this.delivered.get(cell.id)?.has(user)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.pushOne(cell, false).catch(() => undefined),
+      new Promise<void>((r) => {
+        timer = setTimeout(r, PEOPLE_FIRST_MS);
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
   /** The people with a grant to the cell `id`, with their role there and their display name (§3.3). */
   peopleOf(id: string): { userId: string; displayName: string; role: UserRole }[] {
     const out: { userId: string; displayName: string; role: UserRole }[] = [];
@@ -625,8 +654,10 @@ export class CellProxy {
       const last = this.sent.get(key);
       if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
       const r = await this.call(cell, 'PUT', p, body);
-      if (r.status >= 200 && r.status < 300) this.sent.set(key, { at: now, body: text });
-      else {
+      if (r.status >= 200 && r.status < 300) {
+        this.sent.set(key, { at: now, body: text });
+        if ('people' in body) this.delivered.set(cell.id, new Set(body.people.map((x) => x.userId)));
+      } else {
         this.sent.delete(key);
         this.log(`cell ${cell.id}: PUT ${p} failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
       }

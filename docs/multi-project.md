@@ -388,7 +388,9 @@ run different releases for a while (§4.7).
 | `POST /internal/badge` | counts for the tab bar: what waits on each person (their "Waiting on you"), per login; no titles |
 
 S2a builds the first two calls, with the channel version in an `x-ff-channel` header (now 1; 0 is also taken). The hub
-sends both at start, when a grant changes, and every ten minutes; a cell keeps the settings in
+sends both at start, when a grant changes, and every ten minutes, and the people before it passes on a person's first
+request to a cell whose last list did not name them (w8913, `CellProxy.peopleFirst`, waiting up to 5 s: a login made
+by `fffctl user add` or `user probe` was otherwise refused until the next 15-second push); a cell keeps the settings in
 `data/cell-project.json`, writes its people to its `users.json` with no password, and closes the sockets of a person
 taken off. The census comes with S4 and the machine credentials with S3; until then a cell answers them 404. The
 notices and the badge came with S2c (§8, "Built in S2c"). Both are POST, not GET: the hub signs a call over its path
