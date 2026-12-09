@@ -1520,12 +1520,19 @@ export const SENDER_RULE =
   'Each message names its sender on its first line: "[from <name>]" when a person wrote it, "[from the orchestrator, for <name>]" when an orchestrator sent it on their behalf. Attribute an approval, a hold, an override or a decision only to the person a message names (or the ledger records as asking), in PR descriptions, release notes, ledger notes and reports. When a message names nobody, write "unconfirmed" and ask; never write a name.';
 
 /**
+ * How to read a message a person dictated (w8923, ben: "sometimes the transcription can be weird"): the page marks it with
+ * shared/replies.ts VOICE_LINE. Every agent reads it, since an orchestrator quotes or relays those words to workers.
+ */
+export const VOICE_RULE =
+  'Text starting "[voice: …]" was dictated: read it for intent, map misheard names to the known requests, people and machines, keep the line when you relay it, and ask back only if the meaning is truly unclear.';
+
+/**
  * The lines agents' prompts add about who runs the portal and whose a message is. Several people use the portal, so
  * the owner is named as the one who runs it, never as the one speaking (w389).
  */
 export function ownerLine(cfg: Pick<Config, 'ownerName'>): string {
   const n = cfg.ownerName?.replace(/\s+/g, ' ').trim();
-  return n ? `\nThe person who runs this portal is ${n}; others use it too, so that does not make ${n} the sender of a message. ${SENDER_RULE}\n` : `\n${SENDER_RULE}\n`;
+  return n ? `\nThe person who runs this portal is ${n}; others use it too, so that does not make ${n} the sender of a message. ${SENDER_RULE} ${VOICE_RULE}\n` : `\n${SENDER_RULE} ${VOICE_RULE}\n`;
 }
 
 let appOrigin: string | undefined | null = null;

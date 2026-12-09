@@ -631,8 +631,9 @@ function UserMessage({ ev, sessionId, owner }: { ev: UserEv; sessionId: string; 
   const host = useActionsHost(!!chat?.interactive);
   // A reply carries the message it answers after their words (shared/replies.ts): the words are the bubble, the quote sits above it.
   // A message from Claude Code or Desktop starts with its client's label line (w1021): shown as a tag, not as text.
+  // A message dictated with the page's mic starts with the voice line (w8923): shown as a mic tag.
   // A reply sent straight to another person from the bubble over the message box carries FF Factory's note (w1831): a tag.
-  const { words, quote, via, sentTo } = useMemo(() => personMessageView(ev.text), [ev.text]);
+  const { words, quote, via, sentTo, voice } = useMemo(() => personMessageView(ev.text), [ev.text]);
   const q = quote && quoteLabel(quote.from, quote.excerpt, chat?.me?.displayName);
   const mine = !ev.requestedBy || ev.requestedBy.userId === chat?.me?.userId;
   return (
@@ -654,6 +655,11 @@ function UserMessage({ ev, sessionId, owner }: { ev: UserEv; sessionId: string; 
           <div className="bubble">
             <div className="bubble-text">{words}</div>
           </div>
+        )}
+        {voice && (
+          <span className="msg-via msg-sent" title="Dictated: your orchestrator reads it as speech, with misheard words likely" data-testid="msg-voice">
+            <Icon name="mic" size={11} /> voice
+          </span>
         )}
         {via && (
           <span className="msg-via" title="Sent from outside this page" data-testid="msg-via">

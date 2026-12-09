@@ -74,6 +74,7 @@ import { HostHealthMonitor } from './hostHealth.ts';
 import { PATH_HEALTH_FILE, PathHealthMonitor, filePathHealth } from './pathHealth.ts';
 import { withDismissed } from '../shared/dismissals.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
+import { voiceText } from '../shared/replies.ts';
 import { diskCriticalNotice } from '../shared/blockers.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
@@ -2396,7 +2397,7 @@ route('POST', '/api/sessions/([\\w-]+)/message', async (req, [id]) => {
   agents.orchestrators.refuseHumanChat(sessions.get(id).info);
   if (sessions.get(id).info.kind !== 'orchestrator' && sessions.get(id).info.kind !== 'ops') mayAct(req, sessions.get(id).info);
   // Images come base64 in the JSON (the UI shrinks them first), so this body may be large.
-  const { text, images, attachments: attachmentIds, replyTo, clientId } = await readJson<SendMessageRequest>(req, 40 * 1024 * 1024);
+  const { text, images, attachments: attachmentIds, replyTo, clientId, voice } = await readJson<SendMessageRequest>(req, 40 * 1024 * 1024);
   const sendKey = typeof clientId === 'string' && clientId && clientId.length <= 80 ? `${id}:${clientId}` : undefined;
   if (sendKey) {
     const now = Date.now();
@@ -2432,7 +2433,9 @@ route('POST', '/api/sessions/([\\w-]+)/message', async (req, [id]) => {
     agents.orchestrators.personWrote(id);
   }
   // The calls a gate refused in earlier turns ride along with the person's message (w830), marked as FF Factory's.
-  const said = words + (s.info.kind === 'orchestrator' ? agents.orchestrators.heldOffer(id, words) : '');
+  // A dictated message (w8923) starts with the voice line, so the agent reads misheard words as the transcript's, not the person's.
+  const spoken = voice === true ? voiceText(words) : words;
+  const said = spoken + (s.info.kind === 'orchestrator' ? agents.orchestrators.heldOffer(id, words) : '');
   await agents.sendWithAttachments(id, said, 'human', { images: imgs, attachments: files, requestedBy: requesterOf(req) });
   return taken({});
 });

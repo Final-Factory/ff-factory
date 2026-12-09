@@ -169,6 +169,9 @@ export const Composer = memo(function Composer({
   // The draft is saved a moment after typing stops (not on every key), and at once when the chat closes or the page goes.
   const draft = useRef(text);
   draft.current = text;
+  // Whether the page's mic put words in this message (w8923); an emptied box starts a typed one again.
+  const dictated = useRef(false);
+  if (!text.trim()) dictated.current = false;
   useEffect(() => {
     const t = setTimeout(() => lsSet(key, text), 400);
     return () => clearTimeout(t);
@@ -294,6 +297,8 @@ ${cur}` : t));
    */
   const send = (override?: string) => {
     const t = (override ?? text).trim();
+    // Dictated with the page's mic, even in part (w8923): the server starts it with the voice line.
+    const voiced = dictated.current;
     if ((!t && !images.length && !files.length) || reading || uploading) return;
     if (failed) return toast('An attachment did not upload: retry it or remove it', 'error');
     if (!images.length && !files.length && onCommand?.(t)) return setText('');
@@ -304,6 +309,7 @@ ${cur}` : t));
     const sig = JSON.stringify([t, sentImages.length, sentFiles.map((f) => f.ref?.id), sentReply?.seq]);
     const id = failedSend.current?.sig === sig ? failedSend.current.id : (crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
     setText('');
+    dictated.current = false;
     draft.current = '';
     lsSet(key, null);
     setImages([]);
@@ -320,6 +326,7 @@ ${cur}` : t));
           sentFiles.map((f) => f.ref!.id),
           sentReply?.seq,
           id,
+          voiced,
         );
         failedSend.current = null;
         if (res?.note) toast(res.note);
@@ -327,6 +334,7 @@ ${cur}` : t));
         failedSend.current = { sig, id };
         if (leaving) return;
         putBack(t, sentImages, sentFiles, sentReply);
+        if (voiced) dictated.current = true;
         if (!(e instanceof UnauthorizedError)) {
           const why = e instanceof Error ? e.message : String(e);
           // An answer from the server that refuses the message means it was not taken; no answer, or a proxy's error, may mean it was.
@@ -342,7 +350,7 @@ ${cur}` : t));
   const voiceMode = useVoiceMode(session);
   const hasContent = !!text.trim() || images.length > 0 || files.length > 0;
   const { bargeIn } = useVoicePrefs();
-  const voice = useTextareaDictation({ value: text, setValue: setText, ref: ta, onAutoSend: (t) => send(t) });
+  const voice = useTextareaDictation({ value: text, setValue: setText, ref: ta, onAutoSend: (t) => send(t), onDictated: () => (dictated.current = true) });
 
   const stop = async () => {
     setStopping(true);

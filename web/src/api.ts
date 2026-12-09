@@ -262,11 +262,11 @@ export const api = {
    * `clientId` names this send: the same id again (a retry after no answer) is the same message, which the server takes once (w893).
    * A text-only message goes with keepalive, so a page that reloads or closes right after sending does not cancel it.
    */
-  sendMessage: (sessionId: string, text: string, images?: ImageInput[], attachments?: string[], replyTo?: number, clientId?: string) =>
+  sendMessage: (sessionId: string, text: string, images?: ImageInput[], attachments?: string[], replyTo?: number, clientId?: string, voice?: boolean) =>
     request<{ note?: string }>(
       'POST',
       at(`/api/sessions/${enc(sessionId)}/message`),
-      { text, ...(images?.length ? { images } : {}), ...(attachments?.length ? { attachments } : {}), ...(replyTo !== undefined ? { replyTo } : {}), ...(clientId ? { clientId } : {}) },
+      { text, ...(images?.length ? { images } : {}), ...(attachments?.length ? { attachments } : {}), ...(replyTo !== undefined ? { replyTo } : {}), ...(clientId ? { clientId } : {}), ...(voice ? { voice: true } : {}) },
       { keepalive: !images?.length && text.length < 20_000 },
     ),
   /** Click option `choice` of a question with buttons (ask_person, w1397): sent as your own reply to it. Refused once it is answered. */

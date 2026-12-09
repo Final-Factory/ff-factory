@@ -4181,6 +4181,8 @@ export interface SendMessageRequest {
   replyTo?: number;
   /** Names this send (w893): the page sends the same id again after an answer that never came, and the server takes the message once. */
   clientId?: string;
+  /** Dictated, wholly or in part, with the page's mic (w8923): the agent reads it with shared/replies.ts VOICE_LINE first. */
+  voice?: boolean;
 }
 
 /** An emoji reaction on a message of a person's orchestrator chat (w866), or taking it back with on: false. */

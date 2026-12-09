@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { ROOT, SENDER_RULE, VOICE_DEFAULTS, checkConnectorConfig, claudeAiConnectorsFor, connectorEnv, loadConfig, ownerLine, pruneRetiredConfig, retiredBaseLine, retiredConfigKeys, retiredKeysLine, trunkBase, windowsPathsOffWindows, withoutRetiredKeys } from './config.ts';
+import { ROOT, SENDER_RULE, VOICE_DEFAULTS, VOICE_RULE, checkConnectorConfig, claudeAiConnectorsFor, connectorEnv, loadConfig, ownerLine, pruneRetiredConfig, retiredBaseLine, retiredConfigKeys, retiredKeysLine, trunkBase, windowsPathsOffWindows, withoutRetiredKeys } from './config.ts';
 import { gitRemotes } from './guard.ts';
 import { appVersion, formatVersion, readSha, readVersion } from './version.ts';
 
@@ -179,8 +179,8 @@ test('loadConfig: no file says how to make one', (t) => {
 });
 
 test('ownerLine: names who runs the portal, never as the sender; whose a message is comes from its own first line (w389)', () => {
-  assert.equal(ownerLine({}), `\n${SENDER_RULE}\n`);
-  assert.equal(ownerLine({ ownerName: '  ' }), `\n${SENDER_RULE}\n`);
+  assert.equal(ownerLine({}), `\n${SENDER_RULE} ${VOICE_RULE}\n`);
+  assert.equal(ownerLine({ ownerName: '  ' }), `\n${SENDER_RULE} ${VOICE_RULE}\n`);
   const l = ownerLine({ ownerName: ' Ben\n Ryding ' });
   assert.match(l, /^\nThe person who runs this portal is Ben Ryding; others use it too, so that does not make Ben Ryding the sender of a message\./);
   assert.match(l, /write "unconfirmed" and ask; never write a name/);

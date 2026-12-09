@@ -53,6 +53,31 @@ it was. Closing an error bar keeps the live words.
   - On BEAST's GPU, a pass is mostly the upload over the daemon link (about 0.2-0.3 s for a 6 s window, from the
     w615 numbers below: a guess until the `live:` log lines show it).
 
+### Voice-marked messages (w8923)
+
+A chat message you dictated, wholly or in part, with the page's mic (the mic button, Ctrl+M, or voice mode) reaches your
+orchestrator with one line before your words:
+
+```
+[from Ben]
+[voice: transcribed from speech; expect misheard words and names]
+deploy the portal
+```
+
+The chat shows a small **mic · voice** tag under the message instead of the line. Every agent's brief carries the rule
+for it (`VOICE_RULE`, server/config.ts): read the message for intent, map misheard names and words to the known
+requests, people, machines and code, keep the line when quoting or relaying the words to a worker, and ask back only
+when the meaning is truly unclear.
+
+- **What marks it**: the page's own dictation putting words in the box (`onDictated`, web/src/voice/useTextareaDictation.ts).
+  Words you type around them keep the mark; emptying the box, or sending, clears it. A reload keeps the draft but not the
+  mark. The server adds the line (`voice: true` on `POST /api/sessions/:id/message`, `voiceText` in shared/replies.ts).
+- **What does not**: the keyboard's own dictation (the mic key on iOS or macOS, Windows' Win+H). A page cannot tell
+  it from typing: iOS fires no composition events for it (WebKit bug 261764), only the `input` events typing
+  fires, with no inputType of its own. Use the page's mic when you want the message marked.
+- Only the chat with your orchestrator (and voice mode's messages to any agent) is marked; the question card's answer box
+  and replies to other people are not.
+
 ## Voice mode
 
 One tap on **Voice** opens a full-screen view with one big word: **Listening** (green), **Thinking**

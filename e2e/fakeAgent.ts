@@ -20,7 +20,8 @@
  *   "#bg"          starts a background task (a background command, a watcher) and ends the turn
  *   "#printenv <NAME>..."  a Bash call that prints those variables with their values, URL-encoded and base64 (w1688), also
  *                  written to Claude Code's own transcript under CLAUDE_CONFIG_DIR when it is set
- *   "#whoami"      says the sender line the message came with: "Sender: [from …]", or "Sender: none" (w389)
+ *   "#whoami"      says the sender line the message came with: "Sender: [from …]", or "Sender: none" (w389), and
+ *                  " [voice]" after it when the voice line (shared/replies.ts VOICE_LINE, w8923) came next
  *   "/compact [focus]"  Claude Code's /compact, as the CLI answers it when the message is the command itself (w518):
  *                  "compacting", a compact_boundary with the context before and the summary's size, a result of no
  *                  turns; getContextUsage() then says the smaller context. With "#fail" in the focus the compaction
@@ -168,7 +169,10 @@ export function fakeQuery(fake: FakeOptions = {}) {
         const spend = /#spend\s+([\d.]+)/.exec(said);
         if (spend) extra += Number(spend[1]);
         // The harness's "[from the orchestrator]" / "[from <person>]" line (server/sessions.ts, promptText) is not the message.
-        const words = said.replace(/^\[from [^\]\n]*\]\n/, '');
+        // So is the voice line of a dictated message (w8923): #whoami says it came, the echo leaves it out.
+        const afterFrom = said.replace(/^\[from [^\]\n]*\]\n/, '');
+        const voiced = afterFrom.startsWith('[voice: ');
+        const words = voiced ? afterFrom.slice(afterFrom.indexOf('\n') + 1) : afterFrom;
         const byPerson = /^\[from (?!the orchestrator)[^\]\n]*\]\n/.test(said);
         const calls = byPerson ? [...words.matchAll(/^#tool\s+([\w-]+)\s+(\{.*\})\s*$/gm)] : [];
         if (calls.length) {
@@ -295,7 +299,7 @@ export function fakeQuery(fake: FakeOptions = {}) {
           yield text(`It printed:\n${out}`);
           yield result(uuid, true, `It printed:\n${out}`);
         } else if (/#whoami\b/i.test(words)) {
-          const line = /^\[from [^\]\n]*\]/.exec(said)?.[0] ?? 'none';
+          const line = (/^\[from [^\]\n]*\]/.exec(said)?.[0] ?? 'none') + (voiced ? ' [voice]' : '');
           yield text(`Sender: ${line}`);
           yield result(uuid, true, `Sender: ${line}`);
         } else if (/#bg\b/i.test(words)) {
