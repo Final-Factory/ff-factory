@@ -179,9 +179,10 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
   const gizmo = (await run('probe', '--projects', 'final-factory', '--by', 'ben')).out;
   assert.match(gizmo, /PASS {2}gizmo's pages \(\/p\/gizmo\/api\/me\): want 404, got 404/);
   assert.doesNotMatch(gizmo, /gizmo's tab opens signed in/, 'a tab it does not hold is not opened');
-  // One sign-in for every tab: the granted tab opened as the probe login, after the cell's refusal became "getting ready".
+  // One sign-in for every tab: the granted tab opened as the probe login, at once (the hub sent the cell its people before
+  // the first request, CellProxy.peopleFirst) or after the cell's refusal became "getting ready".
   const opened = (await run('probe', '--projects', 'gizmo', '--by', 'ben')).out;
-  assert.match(opened, /PASS {2}gizmo's tab opens signed in, no second sign-in: want 200 as (probe-[0-9a-f]{8}), got 200 as \1 \(after "getting ready"\)/);
+  assert.match(opened, /PASS {2}gizmo's tab opens signed in, no second sign-in: want 200 as (probe-[0-9a-f]{8}), got 200 as \1( \(after "getting ready"\))?\n/);
   assert.ok(refusals >= 1, 'the stub refused a first ask');
   assert.match(log, /cell gizmo: refused a login the hub let in \(GET \/api\/me\): the page waits, no login form/);
   // A granted tab whose cell does not answer is not proven: it fails, it never counts as signed in.

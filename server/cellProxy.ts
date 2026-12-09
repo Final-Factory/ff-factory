@@ -519,13 +519,14 @@ export class CellProxy {
    * people now and wait for that, up to PEOPLE_FIRST_MS (w8913). A login made seconds ago outside the portal (fffctl user
    * add or user probe, which cannot call peopleChanged) otherwise reached the cell only on the next 15-second push, and
    * its first request was refused as "not one of this project's people". A cell that is down costs each request the wait
-   * at most; the push itself runs once per cell (pushOne).
+   * at most; the push itself runs once per cell (pushOne). A push that fails never fails the request: the cell then
+   * answers as it would have, and the 15-second push tries again.
    */
   async peopleFirst(cell: CellTarget, user: string): Promise<void> {
     if (this.delivered.get(cell.id)?.has(user)) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
-      this.pushOne(cell, false),
+      this.pushOne(cell, false).catch(() => undefined),
       new Promise<void>((r) => {
         timer = setTimeout(r, PEOPLE_FIRST_MS);
         timer.unref?.();
