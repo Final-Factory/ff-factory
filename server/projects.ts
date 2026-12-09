@@ -41,6 +41,8 @@ export interface ProjectTab {
   role: UserRole;
   /** Where its page is: "/" for the hub's project, "/p/<id>/" for a cell. */
   path: string;
+  /** w8913 S2c: how many things wait on this login there (its "Waiting on you"); absent when its cell has not said lately. */
+  waiting?: number;
 }
 
 /** Where the hub reaches a routable cell. */

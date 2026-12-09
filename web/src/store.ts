@@ -546,6 +546,19 @@ let tabsAsked = false;
 function loadTabs() {
   if (tabsAsked) return;
   tabsAsked = true;
+  refreshTabs();
+}
+
+/** w8913 S2c: ask again for the tab bar's counts (what waits on you in each project) every minute, and when the page comes back. */
+let tabsTimer: ReturnType<typeof setInterval> | undefined;
+function refreshTabsLater() {
+  if (tabsTimer) return;
+  tabsTimer = setInterval(() => document.visibilityState === 'visible' && refreshTabs(), 60_000);
+  window.addEventListener('focus', () => refreshTabs());
+}
+
+function refreshTabs() {
+  refreshTabsLater();
   void api.projects().then(
     (r) => {
       set({ tabs: r.projects, tabsAdmin: !!r.admin });

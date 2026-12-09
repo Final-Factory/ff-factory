@@ -258,12 +258,17 @@ export interface CellInternalDeps {
   readJson(req: http.IncomingMessage): Promise<unknown>;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
+  /** S2c: the answer to the hub's `{ boot, after }`, from the cell's notice log (server/cellNotices.ts NoticeLog.answer). */
+  notices?: (body: unknown) => unknown;
+  /** S2c: per login with a grant here, how many things wait on them (the tab bar's count; no titles). */
+  badge?: () => Record<string, number>;
 }
 
 /**
  * The /internal routes a cell answers (§4.5), after CellIdentity.verify passed them (the hub's peer, signed by user
- * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's; the census, the
- * machine credentials, the notices and the badge come with the stages that use them, and answer 404 until then.
+ * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's, POST
+ * /internal/notices and POST /internal/badge S2c's; the census and the machine credentials come with the stages that use
+ * them, and answer 404 until then.
  */
 export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
   const log = d.log ?? ((line: string) => console.log(line));
@@ -280,6 +285,12 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     if (typeof s === 'string') return d.send(res, 400, { error: s });
     d.applySettings(s);
     return d.send(res, 200, { ok: true });
+  }
+  // S2c: POST, not the plan's GET: the hub's call is signed over the path alone, so its position goes in the body.
+  if (pathname === '/internal/notices' && req.method === 'POST' && d.notices) return d.send(res, 200, d.notices(await d.readJson(req)));
+  if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {
+    await d.readJson(req);
+    return d.send(res, 200, { counts: d.badge() });
   }
   return d.send(res, 404, { error: 'no such internal call' });
 }
