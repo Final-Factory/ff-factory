@@ -4,6 +4,8 @@ import path from 'node:path';
 import type { FromDaemon } from '../server/machineProtocol.ts';
 import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildReport, type MachineHolds } from './childAdmission.ts';
 import type { DaemonConfig } from './daemon.ts';
+import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
+import { addSecretValues } from '../server/secrets.ts';
 
 /**
  * w8913 S3 (docs/multi-project.md §3, §4.4, §5; review F12, F13): the child daemons a worker's own daemon (the parent) runs for
@@ -72,6 +74,31 @@ export function childFiles(root: string) {
     log: path.join(root, 'logs', 'daemon.log'),
     tmp: path.join(root, 'tmp'),
   };
+}
+
+/**
+ * What a child's runs are fenced from besides its own secrets (review of S3, item 1), written by the parent into
+ * `<child appDir>/fence.json` at every start and every change of its children: the parent's secrets folders and every
+ * other child's, and the parent's daemon folder, whose code the child runs (Linux holds the read rules until its `app`
+ * is the code link, readFenceOnHeld). The child's `read-fence` mode file is the parent's, copied beside it.
+ */
+export interface ChildFence {
+  secrets: string[];
+  codeAppDir: string;
+}
+
+export const childFenceFile = (appDir: string) => path.join(appDir, 'fence.json');
+
+/** A child's fence.json, checked: absolute paths only, and only folders named `secrets` (as secretsDirs); undefined when none. */
+export function readChildFence(appDir: string): ChildFence | undefined {
+  try {
+    const v = JSON.parse(fs.readFileSync(childFenceFile(appDir), 'utf8')) as Partial<ChildFence>;
+    if (typeof v.codeAppDir !== 'string' || !path.isAbsolute(v.codeAppDir) || !Array.isArray(v.secrets)) return undefined;
+    const secrets = v.secrets.filter((s): s is string => typeof s === 'string' && path.isAbsolute(s) && path.basename(s).toLowerCase() === 'secrets');
+    return { secrets, codeAppDir: v.codeAppDir };
+  } catch {
+    return undefined;
+  }
 }
 
 /** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
@@ -285,6 +312,7 @@ export class ChildDaemons {
       }
     }
     if (!this.children.size) return;
+    this.writeFences();
     await this.ensureServer();
     for (const c of this.children.values()) {
       try {
@@ -316,8 +344,11 @@ export class ChildDaemons {
         c = { rec, root, attempts: 0 };
         this.children.set(project, c);
       }
+      // Never in the parent's log, whatever line names it (review of S3, item 7).
+      addSecretValues([token.trim()]);
       this.admission.set(project, { cap, reserve });
       this.writeConfig(c);
+      this.writeFences();
       this.save();
       await this.ensureServer();
       this.writeChannel(c);
@@ -339,6 +370,7 @@ export class ChildDaemons {
     this.children.delete(project);
     this.admission.drop(project);
     this.save();
+    this.writeFences();
     this.d.log(`child daemons: unassigned from project ${project}; its daemon stops and its folder ${c.root} stays`);
     c.stopping = true;
     clearTimeout(c.rollout);
@@ -396,6 +428,33 @@ export class ChildDaemons {
     }
     await Promise.all(all.map((c) => c.exited));
     await this.server?.close();
+  }
+
+  /** Every child's secrets folder: the parent's runs may never read one (review of S3, item 1; daemon.ts secretsDirs). */
+  secretsDirs(): string[] {
+    return [...this.children.values()].map((c) => childFiles(c.root).secrets);
+  }
+
+  /**
+   * Each child's fence (review of S3, item 1): its read-fence mode is the parent's, and its runs are fenced from the parent's
+   * secrets and every other child's (fence.json, read by the child at each run's start). Called at start, at every change of
+   * the children, and when the hub switches the parent's read fence (daemon.ts setReadFence). A child it cannot write is logged.
+   */
+  writeFences(): void {
+    const mode = readFenceMode(this.d.appDir);
+    const parent = this.d.cfg.root ? secretsDirs(this.d.cfg.root, this.d.cfg.tokenFile) : [];
+    for (const c of this.children.values()) {
+      try {
+        const f = childFiles(c.root);
+        fs.mkdirSync(f.appDir, { recursive: true });
+        const others = [...this.children.values()].filter((o) => o !== c).map((o) => childFiles(o.root).secrets);
+        const fence: ChildFence = { secrets: [...parent, ...others], codeAppDir: path.resolve(this.d.appDir) };
+        fs.writeFileSync(childFenceFile(f.appDir), JSON.stringify(fence, null, 2), { mode: 0o600 });
+        writeReadFenceMode(f.appDir, mode);
+      } catch (e) {
+        this.d.log(`child daemons: could not write project ${c.rec.project}'s fence: ${(e as Error).message}`);
+      }
+    }
   }
 
   private save() {
@@ -463,15 +522,20 @@ export class ChildDaemons {
     c.rollout = setTimeout(() => this.failRollout(c, `its child daemon said no hello on the parent's version ${this.d.version} within ${Math.round(CHILDREN.ROLLOUT_MS / 60_000)} min`), CHILDREN.ROLLOUT_MS);
     c.rollout.unref?.();
     c.exited = new Promise<void>((resolve) => {
-      proc.once('exit', (code, signal) => {
+      let over = false;
+      const ended = (how: string) => {
+        if (over) return;
+        over = true;
         clearTimeout(c.killTimer);
         if (c.proc === proc) c.proc = undefined;
-        this.d.log(`child daemons: project ${c.rec.project}'s daemon exited (${signal ?? `code ${code}`})`);
+        this.d.log(`child daemons: project ${c.rec.project}'s daemon ${how}`);
         resolve();
         this.exited(c);
-      });
+      };
+      proc.once('exit', (code, signal) => ended(`exited (${signal ?? `code ${code}`})`));
+      // A process that never started fires only 'error' (review of S3, item 6): it ends here, so it is started again.
+      proc.once('error', (e: Error) => (proc.pid === undefined ? ended(`could not start: ${e.message}`) : this.d.log(`child daemons: project ${c.rec.project}'s daemon: ${e.message}`)));
     });
-    proc.once('error', (e: Error) => this.d.log(`child daemons: project ${c.rec.project}'s daemon: ${e.message}`));
   }
 
   private exited(c: Child) {

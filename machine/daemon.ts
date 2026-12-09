@@ -216,7 +216,7 @@ import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 import { askAdmission, reportToParent, type MachineHolds } from './childAdmission.ts';
-import { ChildDaemons } from './childDaemons.ts';
+import { ChildDaemons, readChildFence } from './childDaemons.ts';
 
 /**
  * w7004 step 5: every agent's claude stays the version the installer placed. Claude Code's own updater would write a newer
@@ -6824,7 +6824,15 @@ export class Daemon {
 
   /** w5546: every secrets folder the fences close (`<root>/secrets`, and the Dev Drive host folder's: lockout review B3). */
   private get secretsDirs(): string[] {
-    return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...this.loginFiles.closed] : [];
+    // w8913 S3 (review item 1): a parent's runs are fenced from its children's credentials, and a child's from its parent's
+    // and its siblings' (fence.json, which the parent keeps).
+    const more = this.cfg.parentAdmission ? (readChildFence(appDirOfConfig(this.cfg))?.secrets ?? []) : (this.children?.secretsDirs() ?? []);
+    return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...more, ...this.loginFiles.closed] : [];
+  }
+
+  /** The daemon folder whose code runs here: a child daemon runs its parent's (readFenceOnHeld looks at its `app` link). */
+  private get fenceCodeDir(): string {
+    return (this.cfg.parentAdmission ? readChildFence(appDirOfConfig(this.cfg))?.codeAppDir : undefined) ?? appDirOfConfig(this.cfg);
   }
 
   /**
@@ -6872,7 +6880,7 @@ export class Daemon {
     // a run reaches systemd's (`systemd-run --user` starts a job outside every rule, w5463) and the Secret Service, so the
     // file rules would claim the Claude and gh logins closed while one command reads them (w6443's review, B1).
     const sockets = process.platform !== 'linux' || this.ownerSocketsOpen.length === 0;
-    return !!this.cfg.root && sockets && readRulesForNewRun(appDirOfConfig(this.cfg), !this.readProbeBlocks);
+    return !!this.cfg.root && sockets && readRulesForNewRun(appDirOfConfig(this.cfg), !this.readProbeBlocks, process.platform, this.fenceCodeDir);
   }
 
   /**
@@ -6960,7 +6968,7 @@ export class Daemon {
         return;
       }
       this.readProbeBlocks = v.wronglyRefused.length > 0 || v.unknown.length > 0 || tools.blocks;
-      if (mode === 'on' && readFenceOnHeld(appDir)) log(`read fence (on): not enforced here, warn only: ${readFenceOnHeld(appDir)}`);
+      if (mode === 'on' && readFenceOnHeld(this.fenceCodeDir)) log(`read fence (on): not enforced here, warn only: ${readFenceOnHeld(this.fenceCodeDir)}`);
       else if (mode === 'on' && process.platform === 'linux' && this.ownerSocketsOpen.length)
         log(`read fence (on): not enforced here, warn only: a fenced run still reaches ${this.ownerSocketsOpen.length} owner socket(s) (the line above says which; systemd's starts a job outside the lock), which only Landlock ABI 9 (Linux 7.1) can refuse; runs start without read rules until a probe finds every one refused (w5748, w6443)`);
       else if (mode === 'on' && this.readProbeBlocks) log('read fence (on): the probe found a path workers need refused, could not judge one, or a tool leg failed; runs start without read rules until a probe passes (warn, not a lockout)');
@@ -7196,6 +7204,8 @@ export class Daemon {
   async setReadFence(mode: ReadFenceMode): Promise<void> {
     const appDir = appDirOfConfig(this.cfg);
     writeReadFenceMode(appDir, mode);
+    // w8913 S3: a child daemon's runs follow the machine's fence.
+    this.children?.writeFences();
     this.readProbeBlocks = true;
     log(`read fence: ${mode} for runs started from now on (daemon_control)`);
     if (process.platform === 'win32' && this.cfg.workerIntegrity === 'low' && this.cfg.root) {
@@ -8059,10 +8069,10 @@ export class Daemon {
         else this.send({ type: 'project_rollout', project: msg.project, ok: false, why: 'this daemon runs no child daemons (a worker root install does)' });
         return;
       case 'project_unassign':
-        void this.children?.unassign(msg.project);
+        void this.children?.unassign(msg.project).catch((e) => log(`child daemons: could not unassign ${msg.project}: ${(e as Error).message}`));
         return;
       case 'project_sync':
-        if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects);
+        if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects).catch((e) => log(`child daemons: could not sync: ${(e as Error).message}`));
         return;
       case 'switch': {
         // An older portal may still ask for the main clone: no agent works there (w536).

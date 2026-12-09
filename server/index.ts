@@ -1813,17 +1813,31 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     token = undefined;
   }
   if (typeof token !== 'string' || !token) throw new HttpError(502, `the project's cell did not issue the machine a credential (${r.status || 'unreachable'})`);
+  // A credential the machine will not use is taken back; a revoke that fails is said, never thrown over the answer.
+  const revoke = async (): Promise<string> => {
+    try {
+      const v = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' });
+      return v.status >= 200 && v.status < 300 ? 'the credential is revoked again' : `revoking the credential failed (${v.status || 'unreachable'})`;
+    } catch (re) {
+      return `revoking the credential failed: ${(re as Error).message}`;
+    }
+  };
   try {
     machines.post(mid, { type: 'project_assign', project: id, cap, reserve, token });
   } catch (e) {
-    await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' });
-    throw new HttpError(409, `${(e as Error).message}; the credential is revoked again`);
+    throw new HttpError(409, `${(e as Error).message}; ${await revoke()}`);
   }
   let p: ProjectRecord;
   try {
     p = projects.setMachine(id, mid, { cap, reserve });
   } catch (e) {
-    throw new HttpError(400, (e as Error).message);
+    // The machine took it but the hub could not keep it (review of S3, item 3): the machine lets it go again.
+    try {
+      machines.post(mid, { type: 'project_unassign', project: id });
+    } catch {
+      // the machine left: its next welcome's project_sync drops it
+    }
+    throw new HttpError(400, `${(e as Error).message}; ${await revoke()}`);
   }
   console.log(`w8913: ${by} assigned machine ${mid} to the project "${id}" (cap ${cap}, reserve ${reserve})`);
   return { project: p };

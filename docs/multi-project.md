@@ -606,6 +606,15 @@ a project, the page deletes that project's keys.
   - While it has children, the parent's own starts are counted against the same total.
   - A refusal ends `(the machine's admission)` and matches `AGENT_CAP_REFUSAL`, so the cell requeues it with the
     reason. A parent that does not answer refuses the start.
+- **The read fence covers every root's credentials.** The parent's runs are fenced from each child's `secrets`
+  folder (`ChildDaemons.secretsDirs`). The parent writes each child's `daemon/fence.json` (its own and the other
+  children's secrets folders, and its daemon folder) and copies its `read-fence` mode beside it, at every start,
+  every assign and unassign, and when the hub switches the machine's fence. A child's runs are then fenced from the
+  parent's credential and its siblings', and Linux's hold on `on` looks at the parent's code link, whose code the child
+  runs. On Windows the No-Read-Up labels are on the folders themselves, so one daemon's labels hold for every run.
+- **Admission is cooperative.** The parent counts what each child reports. A child could report fewer starts than it
+  has; only the child's own daemon holds its admission token (the fence above keeps runs from it), and a child that
+  lied could as well ignore its own cap, so the parent does not police it further.
 - **No project assigned changes nothing.** No file, folder, process or port is made, and the parent's starts are
   decided as before. The only difference is the hello's `childDaemons: true`, and the hub's `project_sync []` is a
   no-op (machine/childDaemons.test.ts).

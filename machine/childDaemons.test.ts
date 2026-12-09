@@ -10,7 +10,8 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { SpawnOptions } from 'node:child_process';
-import { CHILDREN, ChildDaemons, childConfig, childEnv, childFiles, childRootOf, childrenFile, inside, lockSecrets, readChildren, type ChildProc } from './childDaemons.ts';
+import { CHILDREN, ChildDaemons, childConfig, childEnv, childFenceFile, childFiles, childRootOf, childrenFile, inside, lockSecrets, readChildFence, readChildren, type ChildProc } from './childDaemons.ts';
+import { readFenceMode, writeReadFenceMode } from './readFence.ts';
 import { Admission, readChannel, type MachineHolds } from './childAdmission.ts';
 import { Daemon, RECONNECT_MS, readToken, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
 import { hostFolders, hostsDir } from './agentHost.ts';
@@ -532,4 +533,54 @@ test("lockSecrets: the secrets folder is its owner's alone, and its owner can st
   fs.writeFileSync(path.join(dir, 'machine-token'), 'x\n', { mode: 0o600 });
   assert.equal(fs.readFileSync(path.join(dir, 'machine-token'), 'utf8'), 'x\n');
   if (process.platform !== 'win32') assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+});
+
+test("each child's runs are fenced from its parent's and its siblings' secrets, and its read fence is the parent's (S3 review, item 1)", async (t) => {
+  const tmp = tmpDir('w8913-fence-', t);
+  const root = path.join(tmp, 'ffw');
+  fs.mkdirSync(root);
+  const appDir = path.join(root, 'daemon');
+  fs.mkdirSync(appDir);
+  writeReadFenceMode(appDir, 'on');
+  const made: Parameters<typeof fakeSpawn>[0] = [];
+  const kids = new ChildDaemons({ cfg: parentCfg(root, 'https://hub.example'), appDir, script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn: fakeSpawn(made), lockSecrets: async (d) => void fs.mkdirSync(d, { recursive: true }) });
+  t.after(() => kids.stopAll());
+  await kids.assign('wingman', 2, 1, 'tok-1');
+  await kids.assign('gizmo', 1, 0, 'tok-2');
+  const wing = childFiles(childRootOf(root, 'wingman'));
+  const giz = childFiles(childRootOf(root, 'gizmo'));
+  assert.deepEqual(kids.secretsDirs().sort(), [giz.secrets, wing.secrets].sort(), "the parent's runs are fenced from both");
+  const fence = readChildFence(wing.appDir)!;
+  assert.ok(fence.secrets.includes(path.join(path.resolve(root), 'secrets')), "the parent's secrets");
+  assert.ok(fence.secrets.includes(giz.secrets), "a sibling's, assigned after it");
+  assert.ok(!fence.secrets.includes(wing.secrets), 'not its own (its daemon adds that itself)');
+  assert.equal(fence.codeAppDir, path.resolve(appDir), "the parent's code folder");
+  assert.equal(readFenceMode(wing.appDir), 'on', "the parent's mode");
+  // The hub switches the machine's fence: every child follows.
+  writeReadFenceMode(appDir, 'warn');
+  kids.writeFences();
+  assert.equal(readFenceMode(giz.appDir), 'warn');
+  // A sibling unassigned is no longer listed; junk in fence.json is not trusted.
+  await kids.unassign('gizmo');
+  assert.ok(!readChildFence(wing.appDir)!.secrets.includes(giz.secrets));
+  fs.writeFileSync(childFenceFile(wing.appDir), JSON.stringify({ codeAppDir: appDir, secrets: ['relative/secrets', path.join(tmp, 'Documents'), 7] }));
+  assert.deepEqual(readChildFence(wing.appDir)!.secrets, []);
+});
+
+test('a child daemon that never starts (only an error event) is started again after the backoff (S3 review, item 6)', async (t) => {
+  shorten(t, { BACKOFF_MS: 40 });
+  const tmp = tmpDir('w8913-nostart-', t);
+  const root = path.join(tmp, 'ffw');
+  fs.mkdirSync(root);
+  let spawned = 0;
+  const failing = (): ChildProc => {
+    spawned++;
+    const ev = new EventEmitter();
+    setImmediate(() => ev.emit('error', new Error('spawn ENOENT')));
+    return { pid: undefined, stdin: { end: () => undefined }, kill: () => undefined, once: (n: string, f: (...a: unknown[]) => void) => ev.once(n, f) } as unknown as ChildProc;
+  };
+  const kids = new ChildDaemons({ cfg: parentCfg(root, 'https://hub.example'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn: failing, lockSecrets: async (d) => void fs.mkdirSync(d, { recursive: true }) });
+  await kids.assign('wingman', 2, 1, 'tok-1');
+  await until('started again', () => spawned >= 2, 5_000);
+  await kids.stopAll();
 });
