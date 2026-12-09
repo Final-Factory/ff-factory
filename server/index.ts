@@ -52,7 +52,8 @@ import { Notifier } from './notify.ts';
 import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
-import { Projects } from './projects.ts';
+import { Projects, cellSecret, type ProjectRecord } from './projects.ts';
+import { CellRequests } from './cellRequests.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
 import { Identity, asRequester } from './identity.ts';
 import { routeMcp } from './mcp.ts';
@@ -616,6 +617,17 @@ const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name);
 const cellProxy = cfg.cellMode
   ? undefined
   : new CellProxy({ auth, projects, secretsDir: secretsDirOf(configPath()), machineLinkMode: () => machineLinkMode(cfg.machineLinkTailnet), publicUrl: () => cfg.publicUrl, send: (res, status, body) => send(res, status, body) });
+/** w8913 S2c: the hub's requests to root for a cell, and root's answers (§4.7); a cell makes none. */
+const cellRequests = cfg.cellMode ? undefined : new CellRequests(cfg.dataDir);
+if (cellRequests) {
+  setInterval(() => {
+    for (const r of cellRequests.collect()) {
+      console.log(`w8913: the cell "${r.id}": ${r.action} ${r.ok ? 'done' : `failed: ${r.error ?? 'no reason given'}`}`);
+      // A cell that just started is told its people and settings now, not at the next ten-minute push.
+      if (r.ok && r.action === 'create') cellProxy?.peopleChanged();
+    }
+  }, 5_000).unref();
+}
 /** w8913: the /api routes a login reaches without a grant to this project: its own login and its projects (§4.1). */
 const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*)$/;
 /** w8913: a cell's own routes under `/p/<id>`, which the hub proxies to it (§4.2); anything else there is its page. */
@@ -1627,7 +1639,7 @@ route('GET', '/api/me', async (req) => {
 // ---- w8913 (docs/multi-project.md): projects and people. Open to every login: its own tabs. The rest is the admin's.
 route('GET', '/api/projects', async (req) => {
   const username = auth.user(req)!;
-  return { projects: projects.tabsFor(auth, username), current: HUB_PROJECT };
+  return { projects: projects.tabsFor(auth, username), current: HUB_PROJECT, admin: auth.isAdmin(username) };
 });
 function adminOf(req: http.IncomingMessage): string {
   const username = auth.user(req);
@@ -1653,7 +1665,7 @@ function grantsFrom(body: Record<string, unknown>): Grants {
 }
 route('GET', '/api/admin/people', async (req) => {
   adminOf(req);
-  return { people: auth.accounts(), projects: projects.list() };
+  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {} };
 });
 route('POST', '/api/admin/people', async (req) => {
   const by = adminOf(req);
@@ -1696,6 +1708,48 @@ route('POST', '/api/admin/people/([a-zA-Z0-9._-]{2,32})/link', async (req, [user
   if (!auth.account(username)) throw new HttpError(404, `no login "${username}"`);
   console.log(`w8913: ${by} made a set-password link for ${username}`);
   return passwordLinkFor(username);
+});
+
+// w8913 S2c (§4.7, §8): the admin adds a project, renames it, archives it or brings it back. Each asks root (on the VM) to
+// create or stop its cell; the project's tab says it is not running until its cell answers.
+const cellPublicUrl = (id: string) => `${(cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '')}/p/${id}`;
+const askCell = (action: 'create' | 'archive', p: ProjectRecord, by: string) => {
+  if (!cellRequests || !p.cell?.port) return;
+  // The hub's copy of the cell secret first: root copies it into the cell's folder (§3.3).
+  if (action === 'create') cellSecret(secretsDirOf(configPath()), p.id);
+  cellRequests.request({ action, id: p.id, name: p.name, port: p.cell.port, publicUrl: cellPublicUrl(p.id), by });
+};
+route('POST', '/api/admin/projects', async (req) => {
+  const by = adminOf(req);
+  if (!cellRequests) throw new HttpError(404, 'not found');
+  const body = (await readJson(req)) as Record<string, unknown>;
+  let p: ProjectRecord;
+  try {
+    p = projects.add({ id: String(body.id ?? ''), name: String(body.name ?? ''), by });
+    askCell('create', p, by);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} added the project "${p.id}" (${p.name}), its cell on port ${p.cell?.port}`);
+  return { project: p };
+});
+route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) => {
+  const by = adminOf(req);
+  if (!cellRequests) throw new HttpError(404, 'not found');
+  const body = (await readJson(req)) as Record<string, unknown>;
+  const before = projects.list().find((p) => p.id === id);
+  if (!before) throw new HttpError(404, `no project "${id}"`);
+  let p: ProjectRecord;
+  try {
+    p = projects.update(id, { name: typeof body.name === 'string' ? body.name : undefined, archived: typeof body.archived === 'boolean' ? body.archived : undefined });
+    if (!!p.archived !== !!before.archived) askCell(p.archived ? 'archive' : 'create', p, by);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} changed the project "${id}": ${JSON.stringify({ name: p.name, archived: !!p.archived })}`);
+  // An archived project's sockets end now; its people keep their grants for when it comes back.
+  cellProxy?.peopleChanged();
+  return { project: p };
 });
 
 // ---- providers (docs/ffbox-integration.md): what FFBox's connector reported, newest first

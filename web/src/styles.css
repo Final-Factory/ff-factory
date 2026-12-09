@@ -8799,6 +8799,69 @@ a.wc-pr:hover {
   text-overflow: ellipsis;
 }
 
+/* S2c: the admin's "+" at the end of the bar, and the new-project form it opens under the bar. */
+.project-tab-add {
+  background: none;
+  cursor: pointer;
+  font-size: var(--fs-lg);
+  padding: 0 var(--s-3);
+}
+
+.with-tabs {
+  position: relative;
+}
+
+.project-add-pop {
+  position: absolute;
+  top: 40px;
+  left: var(--s-2);
+  z-index: 50;
+  padding: var(--s-3);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
+}
+
+.project-add-pop {
+  width: min(360px, calc(100vw - 2 * var(--s-2)));
+}
+
+.project-add-pop h3 {
+  margin: 0 0 var(--s-2);
+  font-size: var(--fs-md);
+}
+
+.project-new {
+  display: grid;
+  gap: var(--s-2);
+  max-width: 360px;
+}
+
+.project-new label {
+  display: grid;
+  grid-template-columns: 4em 1fr;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.project-new input {
+  min-width: 0;
+  width: 100%;
+}
+
+.project-new p {
+  margin: 0;
+}
+
+.project-new button {
+  justify-self: start;
+}
+
+.projects-admin {
+  margin-bottom: var(--s-3);
+}
+
 /* S3: a project's needs-attention count after its name. */
 .project-tab-badge {
   min-width: 18px;

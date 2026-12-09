@@ -1,26 +1,40 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { ProjectTab } from '../api';
 import { PAGE_PATH, PROJECT } from '../base';
 import { logout, useStore } from '../store';
+import { NewProjectForm } from './Projects';
 
 /**
  * w8913 (docs/multi-project.md §8, S2b): one tab per project this login can open, along the top of the page, the current
  * one lit. A tab is a plain link to its project's page (`/` or `/p/<id>/`): switching loads that page, its own state and
  * its own saved copy. A login with one project sees no bar, so Final Factory's page is as it always was.
  *
- * Each tab keeps a place after its name for what the project waits on (S3's needs-attention count). The admin's "+" (a
- * new project) comes with S2c; until then the admin adds people and grants in Settings.
+ * Each tab keeps a place after its name for what the project waits on (S3's needs-attention count). The admin always
+ * sees the bar, with a "+" at its end that adds a project (S2c); its people and grants are in Settings.
  */
 export function ProjectTabs({ children }: { children: ReactNode }) {
   const tabs = useStore((s) => s.tabs);
-  if (!tabs || tabs.length < 2) return <>{children}</>;
+  const admin = useStore((s) => !!s.tabsAdmin);
+  const [adding, setAdding] = useState(false);
+  if (!tabs || (tabs.length < 2 && !admin)) return <>{children}</>;
   return (
     <div className="with-tabs">
       <nav className="project-tabs" aria-label="Projects" data-testid="project-tabs">
         {tabs.map((t) => (
           <Tab key={t.id} tab={t} current={t.path === PAGE_PATH} />
         ))}
+        {admin && (
+          <button type="button" className="project-tab project-tab-add" title="Add a project" aria-label="Add a project" data-testid="project-tab-add" onClick={() => setAdding(!adding)}>
+            +
+          </button>
+        )}
       </nav>
+      {adding && (
+        <div className="project-add-pop" role="dialog" aria-label="Add a project">
+          <h3>New project</h3>
+          <NewProjectForm onAdded={(p) => location.assign(`/p/${p.id}/`)} />
+        </div>
+      )}
       <div className="tabs-body">{children}</div>
     </div>
   );

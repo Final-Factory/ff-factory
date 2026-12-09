@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { HUB_PROJECT, PROJECT_ID, type Auth } from './auth.ts';
-import { checkObject, readJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
 import type { UserRole } from '../shared/types.ts';
 
 /** Where a project's cell runs (§3.1): a local cell on a loopback port, or a remote one at a URL (§4.6). */
@@ -164,6 +164,53 @@ export class Projects {
     return out;
   }
 
+  /**
+   * S2c: add a project the admin made (§3.1, §4.7): a local cell on the VM, in /srv/fff/projects/<id>, on the lowest free
+   * port of CELL_PORTS. Refuses an id that exists (an archived one too: unarchive it instead) and a full port range.
+   */
+  add(p: { id: string; name: string; by: string; now?: Date }): ProjectRecord {
+    const name = p.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
+    const records = this.raw();
+    if (p.id === HUB_PROJECT || records.some((r) => isObj(r) && r.id === p.id)) throw new Error(`the project "${p.id}" exists already`);
+    const used = new Set(records.map((r) => (isObj(r) && isObj(r.cell) ? r.cell.port : undefined)).filter((x) => typeof x === 'number'));
+    let port = CELL_PORTS.first;
+    while (used.has(port) && port <= CELL_PORTS.last) port++;
+    if (port > CELL_PORTS.last) throw new Error(`no free cell port in ${CELL_PORTS.first}-${CELL_PORTS.last}`);
+    const rec: ProjectRecord = { id: p.id, name, cell: { dir: `${CELL_ROOT}/${p.id}`, port }, createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
+    const why = checkProject(rec);
+    if (why) throw new Error(why);
+    this.write([...records, rec]);
+    return rec;
+  }
+
+  /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back. */
+  update(id: string, patch: { name?: string; archived?: boolean }): ProjectRecord {
+    if (id === HUB_PROJECT) throw new Error(`${HUB_PROJECT} is the hub's own project`);
+    const records = this.raw();
+    const i = records.findIndex((r) => isObj(r) && r.id === id);
+    if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
+    const rec = { ...(records[i] as Record<string, unknown>) };
+    if (patch.name !== undefined) rec.name = patch.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
+    if (patch.archived === true) rec.archived = true;
+    else if (patch.archived === false) delete rec.archived;
+    const why = checkProject(rec);
+    if (why) throw new Error(why);
+    records[i] = rec;
+    this.write(records);
+    return rec as unknown as ProjectRecord;
+  }
+
+  /** The file's records as they are, the ones list() leaves out included: a write never drops what it cannot read. */
+  private raw(): unknown[] {
+    const raw = readJsonDurable<{ projects?: unknown[] }>(this.file, { check: checkObject });
+    return Array.isArray(raw?.projects) ? [...raw.projects] : [];
+  }
+
+  private write(projects: unknown[]) {
+    const raw = readJsonDurable<Record<string, unknown>>(this.file, { check: checkObject }) ?? {};
+    writeJsonDurable(this.file, { ...raw, projects }, { indent: 2, mode: 0o600 });
+  }
+
   /** Where the cell of `id` is, or undefined when there is no such routable cell (§4.2's "no such project"). */
   cellOf(id: string): CellTarget | undefined {
     return this.cells().find((c) => c.id === id);
@@ -182,6 +229,10 @@ function cellTargetOf(p: ProjectRecord): CellTarget | undefined {
   }
   return undefined;
 }
+
+/** S2c: where a local cell's folder is on the VM (§4.7), and the loopback ports the hub gives new cells. */
+export const CELL_ROOT = '/srv/fff/projects';
+export const CELL_PORTS = { first: 7411, last: 7499 } as const;
 
 /** A cell secret: 32 random bytes as 64 hex digits (§3.3). */
 export const CELL_SECRET = /^[0-9a-f]{64}$/;

@@ -640,10 +640,38 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
 - **The tab bar** (`web/src/components/ProjectTabs.tsx`):
   - It appears only for a login with two or more projects. Tabs are plain links, and the current one is lit.
   - Each tab has a spot for S3's badge (`.project-tab-badge`).
-  - The admin's `+` waits for S2c.
+  - The admin's `+` adds a project (S2c, below).
   - A cell's header reads "Ryding Factory" over the project's name.
 - **Left for the proxy stage.** A machine's `portalUrl` is still the bare origin (MachinePanel.tsx validates origin
   only); §5's `<hub>/p/<id>` waits for the cells.
+
+**Built in S2c, the portal side** (the VM side, `fffctl cell`, is §4.7's "As built"):
+
+- **Projects from the UI.** The admin's `+` at the end of the tab bar opens a small form: a name and an id. The id is
+  filled from the name (`slugOf`), and the form shows the page it will have, `/p/<id>/`. Settings, Projects & People
+  lists every project with Archive and Bring back, and the same form. Only the admin sees either: `/api/projects`
+  says `admin`, and the page keeps it as `tabsAdmin`.
+- **The routes.** `POST /api/admin/projects` `{id, name}` adds a project, and `PUT /api/admin/projects/<id>`
+  `{name?, archived?}` renames, archives or brings one back. Both are the admin's alone (403 for anyone else) and
+  answer 404 in a cell. `Projects.add` refuses an id in use (archived and unreadable records count), the hub's own id
+  and a bad slug. It gives the cell the lowest free port in 7411-7499 and the folder `/srv/fff/projects/<id>`.
+  Archive keeps the record and its grants, and takes the tab and the cell away.
+- **Asking root for the cell.** The hub runs as fff and cannot add an account, a unit or a vault key, so it writes
+  `<hub dataDir>/cell-requests/<id>.json` (mode 0600, written then renamed):
+  `{"v":1,"action":"create"|"archive","id","name","port","publicUrl":"<hub>/p/<id>","by","at"}`. A newer request for
+  the cell replaces an older one. Before a create it makes the cell's hub secret (`<secretsDir>/cells/<id>`). Root's
+  path unit runs `fffctl cell apply`, removes the request and answers in `<hub dataDir>/cell-results/<id>.json`:
+  `{"v":1,"action","id","ok","error"?,"at"}`. Every 5 seconds the hub reads each answer, logs it and removes it; an
+  answer naming another cell than its file, or larger than 4 KB, is logged and dropped. `GET /api/admin/people` shows
+  each cell's waiting request and root's last answer, and the projects list reads "waiting for the server to start
+  it", "started" or "failed: <reason>".
+- **Off the VM** (BEAST's dev portal, the e2e runs) nothing answers a request. It waits, and the project's tab says
+  it is not running.
+- **Unbound MCP keys: a change from the table in §4.1.** The hub still takes an unbound key at its own `/mcp`, where
+  it acts for the owner in Final Factory only. The proxy refuses an unbound key at every `/p/<id>/mcp` (S2a), so such
+  a key reaches no other project. Refusing it at the hub too would cut off the one unbound key in use (the journal
+  logs 1 at each start) and protect nothing more. Issue it again as a key bound to its person when that person next
+  needs a change.
 
 ## 9. Rollout: each stage shippable and reversible
 
