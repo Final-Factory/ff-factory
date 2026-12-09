@@ -198,6 +198,34 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
     [],
   );
   assert.doesNotMatch(fs.existsSync(path.join(data, 'devices.json')) ? fs.readFileSync(path.join(data, 'devices.json'), 'utf8') : '', /probe-/);
+  // `fffctl user add` (Ben: "a new user for my friend kyle daling (kyled for username) with access to light tree only"):
+  // a member of the projects named and nothing else, with a password nobody knows; the probe --like checks that shape.
+  const added = await run('add', 'kyle-test', '--projects', 'gizmo', '--name', 'Kyle Test', '--by', 'ben');
+  assert.equal(added.code, 0, added.out);
+  assert.match(added.out, /^kyle-test \("Kyle Test"\) added, projects gizmo=member \(asked by ben\)$/m);
+  assert.match(added.out, /one-time link the admin makes on Settings > Projects & People/);
+  assert.deepEqual(new Auth(data, { trustProxy: false }).account('kyle-test'), { userId: 'kyle-test', displayName: 'Kyle Test', admin: false, projects: { gizmo: 'member' } });
+  for (const [args, why] of [
+    [['add', 'Kyle-Test', '--projects', 'gizmo', '--by', 'ben'], /exists already/],
+    [['add', 'kyle-2', '--projects', 'gizmo,legal', '--by', 'ben'], /no project "legal"/],
+    [['add', 'kyle-2', '--projects', 'none', '--by', 'ben'], /at least one project/],
+    [['add', 'kyle-2', '--projects', 'gizmo', '--by', 'nobody'], /--by nobody: no such login/],
+    [['add', 'kyle-2', '--projects', 'gizmo', '--name', 'x"; y', '--by', 'ben'], /--name: letters/],
+    [['probe', '--like', 'ben', '--by', 'ben'], /an admin's or an owner's login/],
+    [['probe', '--like', 'kyle-test', '--projects', 'gizmo', '--by', 'ben'], /probe --like LOGIN --by LOGIN/],
+  ] as const) {
+    const r = await run(...args);
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.out}`);
+    assert.match(r.out, why, args.join(' '));
+  }
+  assert.ok(!new Auth(data, { trustProxy: false }).account('kyle-2'), 'nothing made by a refused add');
+  const like = await run('probe', '--like', 'kyle-test', '--by', 'ben');
+  assert.equal(like.code, 0, like.out);
+  assert.match(like.out, /^as kyle-test holds: gizmo$/m);
+  assert.match(like.out, /PASS {2}its tabs: want gizmo, got gizmo/);
+  assert.match(like.out, /PASS {2}gizmo's tab opens signed in, no second sign-in: want 200 as probe-[0-9a-f]{8}, got 200/);
+  assert.match(like.out, /PASS {2}dud's pages \(\/p\/dud\/api\/me\): want 404, got 404/);
+  assert.doesNotMatch(like.out, /FAIL/);
   // Refused before anything is made.
   const bad = await run('probe', '--projects', 'legal', '--by', 'ben');
   assert.equal(bad.code, 2);
