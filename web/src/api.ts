@@ -77,8 +77,10 @@ export const NO_PROJECT = 'no such project';
  * w8913: called when this page's project does not answer: its cell is not running (the hub's 502, 503 or 504), or the
  * hub holds no proxy for it yet. Only on a cell's page; Final Factory's page is the hub itself.
  */
-let onProjectDown: () => void = () => {};
-export function setProjectDownHandler(fn: () => void) {
+let onProjectDown: (opening: boolean) => void = () => {};
+/** w8913: the hub's answer while a project's cell has not heard of this login yet: the page waits, it never signs in again. */
+export const GETTING_READY = 'project getting ready';
+export function setProjectDownHandler(fn: (opening: boolean) => void) {
   onProjectDown = fn;
 }
 
@@ -114,7 +116,7 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
     if (res.status === 403 && msg === NO_ACCESS) {
       if (mine) onNoAccess();
     } else if (BASE && mine && res.status === 404 && msg === NO_PROJECT) onNoAccess();
-    else if (BASE && mine && res.status >= 502 && res.status <= 504) onProjectDown();
+    else if (BASE && mine && res.status >= 502 && res.status <= 504) onProjectDown(msg === GETTING_READY);
     else if (typeof data === 'string' && data) msg = data.slice(0, 300);
     throw new ApiError(res.status, msg);
   }

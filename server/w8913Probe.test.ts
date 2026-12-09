@@ -7,6 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { CellIdentity } from './cellIdentity.ts';
 import { Auth } from './auth.ts';
 import { describeProbe, parseProbeProjects, probeName } from './loginProbe.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
@@ -32,8 +35,51 @@ test('probe: --projects and the login name', () => {
 test('probe: against a running hub, per role, and the login is gone after', { timeout: 240_000 }, async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-probe-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-  // The remote project's cell: the hub holds no secret for it, so it answers a granted login 502 at once, which the probe
-  // counts as let in; a login without the grant never gets that far (404).
+  // The remote project's cell "gizmo": a stub that checks the hub's signature and its people as a cell does, and refuses
+  // each login's first ask (401) as a cell whose people list is behind does. The hub turns that into "getting ready" and
+  // sends the people again, and the probe's tab opens signed in (w8913: one sign-in for every tab). "dud" has no secret
+  // at the hub, so a granted login gets 502 there; a login without the grant never gets that far (404).
+  const secretFile = path.join(base, 'secrets', 'cells', 'gizmo');
+  fs.mkdirSync(path.dirname(secretFile), { recursive: true });
+  fs.writeFileSync(secretFile, `${randomBytes(32).toString('hex')}
+`);
+  const people = new Set<string>();
+  const asked = new Set<string>();
+  let refusals = 0;
+  const stubId = new CellIdentity({ project: 'gizmo', hubPeer: 'loopback', secretFile }, (u) => people.has(u));
+  const stub = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const pathname = new URL(req.url ?? '/', 'http://x').pathname;
+      const v = stubId.verify(req, pathname);
+      const json = (status: number, body: unknown) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(body));
+      };
+      if (pathname === '/internal/people' && v.ok) {
+        people.clear();
+        for (const x of (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { people: { userId: string }[] }).people) people.add(x.userId);
+        return json(200, { ok: true });
+      }
+      if (pathname === '/api/me') {
+        const user = v.ok ? v.user : undefined;
+        if (!user || !asked.has(user)) {
+          if (user) asked.add(user);
+          refusals++;
+          return json(401, { error: 'login required' });
+        }
+        return json(200, { username: user, role: 'member' });
+      }
+      json(v.ok ? 200 : v.status, v.ok ? {} : { error: v.why });
+    });
+  });
+  await new Promise<void>((r) => stub.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    stub.closeAllConnections();
+    stub.close();
+  });
+  const stubPort = (stub.address() as { port: number }).port;
   const data = path.join(base, 'data');
   fs.mkdirSync(data, { recursive: true });
   const auth = new Auth(data, { trustProxy: false });
@@ -41,7 +87,12 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
   auth.setGrants('ben', { admin: true });
   fs.writeFileSync(
     path.join(data, 'projects.json'),
-    JSON.stringify({ projects: [{ id: 'gizmo', name: 'Gizmo', cell: { url: 'http://100.64.0.9:8894', machine: 'beast' }, createdBy: 'ben', createdAt: '2026-12-09T00:00:00Z' }] }),
+    JSON.stringify({
+      projects: [
+        { id: 'gizmo', name: 'Gizmo', cell: { url: `http://127.0.0.1:${stubPort}`, machine: 'beast' }, createdBy: 'ben', createdAt: '2026-12-09T00:00:00Z' },
+        { id: 'dud', name: 'Dud', cell: { url: 'http://100.64.0.9:8894', machine: 'beast' }, createdBy: 'ben', createdAt: '2026-12-09T00:00:00Z' },
+      ],
+    }),
   );
   const repo = path.join(base, 'repo');
   fs.mkdirSync(repo, { recursive: true });
@@ -103,7 +154,7 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
   }, 200);
   t.after(() => clearInterval(deletes));
   const run = async (...args: string[]) => {
-    const p = spawn(process.execPath, [path.join(import.meta.dirname, 'userCli.ts'), ...args], { cwd: path.join(import.meta.dirname, '..'), env: { ...env, FFF_PROBE_BASE: `http://127.0.0.1:${port}` } });
+    const p = spawn(process.execPath, [path.join(import.meta.dirname, 'userCli.ts'), ...args], { cwd: path.join(import.meta.dirname, '..'), env: { ...env, FFF_PROBE_BASE: `http://127.0.0.1:${port}`, FFF_PROBE_READY_SEC: '20' } });
     let out = '';
     p.stdout.on('data', (d) => (out += d));
     p.stderr.on('data', (d) => (out += d));
@@ -127,6 +178,17 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
   assert.match((await run('probe', '--projects', 'final-factory', '--by', 'ben')).out, /final-factory's pages \(\/api\/intake\): want 200, got 200/);
   const gizmo = (await run('probe', '--projects', 'final-factory', '--by', 'ben')).out;
   assert.match(gizmo, /PASS {2}gizmo's pages \(\/p\/gizmo\/api\/me\): want 404, got 404/);
+  assert.doesNotMatch(gizmo, /gizmo's tab opens signed in/, 'a tab it does not hold is not opened');
+  // One sign-in for every tab: the granted tab opened as the probe login, after the cell's refusal became "getting ready".
+  const opened = (await run('probe', '--projects', 'gizmo', '--by', 'ben')).out;
+  assert.match(opened, /PASS {2}gizmo's tab opens signed in, no second sign-in: want 200 as (probe-[0-9a-f]{8}), got 200 as \1 \(after "getting ready"\)/);
+  assert.ok(refusals >= 1, 'the stub refused a first ask');
+  assert.match(log, /cell gizmo: refused a login the hub let in \(GET \/api\/me\): the page waits, no login form/);
+  // A granted tab whose cell does not answer is not proven: it fails, it never counts as signed in.
+  const dud = await run('probe', '--projects', 'dud', '--by', 'ben');
+  assert.equal(dud.code, 1, dud.out);
+  assert.match(dud.out, /PASS {2}dud's pages \(\/p\/dud\/api\/me\): want let in, got 502/);
+  assert.match(dud.out, /FAIL {2}dud's tab opens signed in, no second sign-in: want 200 as probe-[0-9a-f]{8}, got 502 \(the cell is not answering: not proven\)/);
   // No probe login, session or device is left.
   assert.deepEqual(
     new Auth(data, { trustProxy: false })

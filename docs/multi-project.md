@@ -596,6 +596,27 @@ the Final Factory grant its projects, as S1 does.
 into `holdsOwnCopy` (shared/pageCache.ts:62). The base-path helper (§8) builds them. When `/api/projects` stops listing
 a project, the page deletes that project's keys.
 
+### 4.10 One sign-in for every tab
+
+Ben (2026-12-09): "ok i want user's credentials to work once, so if i click a tab i should already be signed in in
+virtue of even seeing the tab."
+
+There is one login, the hub's. A cell has no login of its own in cell mode: `Auth.user()` there reads only the user
+the hub signed onto the request (§4.5, server/cellIdentity.ts), and the hub signs it only after the grant check, so
+seeing a tab already means the hub let that person in. The cell still checks the user is one of its people, the list
+the hub sends it (`PUT /internal/people`, every 15 s on a change and every 10 minutes).
+
+That list can lag: a user granted a minute ago, a cell just converted or restarted. The cell then answers 401, and
+the page used to show a login form for it, a second sign-in that could not work. Now:
+
+- The hub turns a cell's 401 on `/p/<id>/{api,ws,live,mcp}` into 503 `project getting ready` (an upgrade into a 503
+  refusal), logs `cell <id>: refused a login the hub let in (...)` at most every 5 s, and sends the cell its people
+  at once (server/cellProxy.ts). `/machine` keeps the cell's own answer: a daemon signs its own requests.
+- The page shows "Opening <name>..." with "You are signed in" for that 503, never the Login page, and opens the tab
+  by itself when the cell answers (web/src/api.ts, store.ts, ProjectTabs.tsx `ProjectDown`).
+- A tab the login lacks stays 404 `no such project` (§4.2), so it answers as if it were not there.
+- `fffctl user probe` checks each held tab opens signed in (§12).
+
 ## 5. Machines: registered once, one daemon per project
 
 - A machine enrolls once, with the hub, as today. Its daemon is the **parent**. It keeps running Final Factory's work,
@@ -1044,4 +1065,8 @@ cell until that repo has a home the VM reaches.
   failure or a login it could not delete. An owner's grants are checked as a member's: the gate is the same, and an
   owner's sign-in from loopback would meet owner device approval. The roles: `--projects final-factory` (Lothsahn),
   `--projects wingman` (Scott), `--projects lens-scout` (Cassidy), every project (Ben's tabs) and `none`.
+  For each project it holds it also checks the tab opens signed in (§4.10): `/p/<id>/api/me` answers 200 as the probe
+  login, waiting up to `FFF_PROBE_READY_SEC` (45 s) through "project getting ready"; a login form (401), a wait that
+  never ends or a cell that does not answer (502-504, not proven) fails. A tab it lacks gets no such check: it stays
+  404, as if it were not there.
   Tests: server/w8913Probe.test.ts.
