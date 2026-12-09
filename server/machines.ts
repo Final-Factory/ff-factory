@@ -19,6 +19,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { DEFAULT_USAGE_POLL_MINUTES, ROOT, type Config } from './config.ts';
 import { emit, type Store } from './store.ts';
 import { COMPACTING, isMidTurn, type AutoCompaction, type SessionHandle, type SessionManager } from './sessions.ts';
+import { Occupancy } from './machineCensus.ts';
 import { CensusWatch, censusOf, placementCountMode, placementCountOf, type PlacementCount, type PortalCounted, type PortalSeen } from './agentCensus.ts';
 import type { CatalogTool, LaunchSpec, ToolHandler } from './launch.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
@@ -723,6 +724,18 @@ export class MachineManager {
 
   /** Each online machine's load, as its daemon last reported it (protocol 4); kept in memory only. */
   private readonly stats = new Map<string, MachineStats>();
+
+  /**
+   * w8913 S4 (docs/multi-project.md §6): the other projects' agents on each machine. On the hub, from each parent daemon's
+   * beat (`projects` on `stats`); in a cell, from the hub's census (server/machineCensus.ts CellCensusStore), and then a
+   * beat says nothing of it (`occupancyFromBeats` false).
+   */
+  readonly occupancy = new Occupancy();
+  occupancyFromBeats = true;
+  /** Whether placement here counts the other projects' agents against a machine's cap: the hub's, never a cell's (its cap is its project's share). */
+  countOthers = true;
+  /** w8913 S4, a cell: list_machines' lines on the machines its project is not on (CellCensusStore.elsewhereLines). */
+  elsewhere?: () => string[];
 
   /** w8417: each machine's last report of its live agents a night runs under (machine/longRunHold.ts), and when it came. */
   private readonly longRuns = new Map<string, { holds: LongRunHold[]; at: number }>();
@@ -2248,9 +2261,15 @@ export class MachineManager {
 
   /** Why `m` is at its agent cap (agentCap), or undefined. */
   capFull(m: Machine): string | undefined {
-    const all = this.midTurnTotal(m.id);
+    const others = this.othersCounted(m.id);
+    const all = this.midTurnTotal(m.id) + others;
     const cap = agentCap(m);
-    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together (its agent cap ${cap})` : undefined;
+    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
+  }
+
+  /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */
+  othersCounted(id: string, now = Date.now()): number {
+    return this.countOthers ? this.occupancy.workersOn(id, now) : 0;
   }
 
   /** Re-attach a persisted session on boot. */
@@ -3228,6 +3247,7 @@ export class MachineManager {
       c.reject(new Error(`${id} went offline before it answered the runner adoption; ask again once it is back: a runner adopted already is answered "already"`));
     }
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
+    if (this.occupancyFromBeats) this.occupancy.clear(id);
     const m = this.store.machines.get(id);
     if (m) {
       Object.assign(m, { online: false, lastSeen: new Date().toISOString() });
@@ -3784,6 +3804,7 @@ export class MachineManager {
         if (was && !msg.personPlay) this.onPlayEnded?.(id);
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
+        if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());
         emit({ type: 'machine_stats', id, stats: pageStats(stats) });
         if (Array.isArray(msg.benchWarnings) && msg.benchWarnings.length) this.onBenchWarnings?.(id, msg.benchWarnings);
         this.noteCensus(id, msg.agents);

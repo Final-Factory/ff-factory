@@ -1,7 +1,7 @@
 import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FromDaemon } from '../server/machineProtocol.ts';
+import type { FromDaemon, ProjectOccupancy } from '../server/machineProtocol.ts';
 import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildReport, type MachineHolds } from './childAdmission.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
@@ -299,6 +299,22 @@ export class ChildDaemons {
 
   projects(): ChildRecord[] {
     return [...this.children.values()].map((c) => c.rec);
+  }
+
+  /**
+   * w8913 S4 (docs/multi-project.md §6): each child's occupancy for the census, by project: its workers mid-turn (counted,
+   * and admitted starts not yet counted), its share, and whether its child daemon runs. Counts only: nothing of what the
+   * work is. Empty with no project assigned.
+   */
+  occupancy(): ProjectOccupancy[] {
+    const now = this.now();
+    return [...this.children.values()].map((c) => ({
+      project: c.rec.project,
+      workers: this.admission.used(c.rec.project, now),
+      cap: c.rec.cap,
+      reserve: c.rec.reserve,
+      running: !!c.proc && !c.stopping,
+    }));
   }
 
   /** At the parent's start: its children again, on its own (possibly new) code. No children.json: nothing at all. */

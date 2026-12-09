@@ -1,3 +1,4 @@
+import { agentOthersLine } from './machineCensus.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
 import { standardGaps, standardLine } from '../shared/machineStandard.ts';
@@ -8640,7 +8641,8 @@ A report is for a person who asked for one, and people want very few. File one w
         ...(m.fence?.agentIntegrity ? { agentIntegrity: m.fence.agentIntegrity } : {}),
         ...(m.fence?.agentIntegrityWhy ? { agentIntegrityWhy: m.fence.agentIntegrityWhy } : {}),
         live: mine.filter((s) => s.live).length,
-        midTurn: counted?.midTurn ?? mine.filter((s) => isMidTurn(s.info)).length,
+        // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
+        midTurn: (counted?.midTurn ?? mine.filter((s) => isMidTurn(s.info)).length) + this.machines.othersCounted(m.id),
         maxAgents: agentCap(m),
         sandboxes: sbs.length,
         maxSandboxes: pool.maxSandboxes,
@@ -10193,6 +10195,11 @@ ${w.repo ?? ''}
     return ffuSlotLines(m.id, { ...r, slots }, this.ffuHolder).map((l) => `  ${l}`);
   }
 
+  /** w8913 S4: list_machines' line on the other projects' agents on a machine, or undefined when none runs there. */
+  private othersLine(id: string) {
+    return agentOthersLine(this.machines.occupancy.listOn(id, Date.now()));
+  }
+
   private describeMachine(m: Machine, detail = false) {
     const g = m.git;
     const pool = poolSettingsOf(m);
@@ -10207,6 +10214,8 @@ ${w.repo ?? ''}
     return [
       `- "${displayName(m)}" (machine ${m.id}${m.name ? ` "${m.name}"` : ''}, ${machineKind(m)}, ${m.local ? "this host itself (the portal's own computer), no ssh" : m.noSsh ? 'no ssh (joined with -NoSsh: updated over its link, w4674)' : `ssh ${m.host}`}): ${this.machines.isOnline(m.id) ? (m.pause?.paused ? PAUSED_STATE : 'online') : `offline${m.lastSeen ? ` since ${m.lastSeen}` : ''}`}${m.daemonStopped ? ' (daemon stopped on purpose; machine_daemon start brings it back)' : ''}${this.machines.isOnline(m.id) && m.pause?.paused ? ` (${pauseHold(m.pause, Date.now())}): nothing is placed, queued or planned here, and what waits here moves, as for an offline computer; only work pinned here waits, Blocked. Its updates still reach it: the deploy rollout and ops_worker machine_update run on a paused computer and leave it paused (w6873), so an update never needs an unpause` : `; ${m.status}`}${m.statusDetail ? ` (${m.statusDetail})` : ''}`,
       `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${ghMachineLine(m.gh)}${githubFromVault(this.cfg, m.id) ? ' (runs for a person with a vault GitHub token use theirs instead: machines.githubFromVault)' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
+      // w8913 S4: the other projects' agents there, counts only (docs/multi-project.md §6).
+      ...(this.othersLine(m.id) ? [this.othersLine(m.id)!] : []),
       // w6603: where it differs from the other machines of its OS (warn only).
       ...(this.baselineLine(m) ? [`  baseline (w6603, warn only): off its ${platformNoun(m.platform)} baseline: ${this.baselineLine(m)}`] : []),
       // w7745: where it is off its OS's standard (docs/machine-config.md "The standard (w7745)"), warn only.
@@ -10270,7 +10279,7 @@ ${w.repo ?? ''}
         'list_machines',
         "List the machines (the user's Macs and Windows PCs) agents can run on: platform, online state, label, repo and its branch/uncommitted files, sandboxes, agent cap and standing agents; detail adds folders and the last clean-up. Workers run in their sandboxes only (list_sandboxes).",
         { detail: z.boolean().optional().describe('Also each machine\'s folders (and protected paths) and its last clean-up (default: left out).') },
-        wrap(async ({ detail }) => [mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n') || 'No machines yet.', ...this.ops.groupLines()].join('\n')),
+        wrap(async ({ detail }) => [mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n') || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n')),
       ),
       tool(
         'ffbox_activity',

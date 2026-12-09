@@ -473,6 +473,14 @@ test('the parent keeps its children: a backoff restart after a crash, a restart 
   kids.reported('gizmo', { counted: [], linked: true, version: 'v1' });
   assert.match((sent.at(-1) as { why?: string }).why ?? '', /says hello on v1, not the parent's v2/);
 
+  // w8913 S4: the census each beat carries: per project, its agents mid-turn (the child's count), its share, and whether it runs.
+  kids.admission.report('wingman', ['s1', 's2']);
+  assert.deepEqual(kids.occupancy(), [
+    { project: 'wingman', workers: 2, cap: 2, reserve: 1, running: true },
+    { project: 'gizmo', workers: 0, cap: 1, reserve: 0, running: true },
+  ]);
+  kids.admission.report('wingman', []);
+
   // A crash: started again after the backoff.
   made[0].exit(1);
   await until('restarted', () => made.length === 3, 5_000);

@@ -737,6 +737,19 @@ export interface MachineStats extends HostStats {
   playerCache?: PlayerCacheReport;
   /** Its ffu build slots (w5912, machine/ffuSlots.ts slotsReport); absent: an older daemon, or no slot made there yet. */
   ffuSlots?: FfuSlotsReport;
+  /**
+   * w8913 S4: the other projects' agents there, as this page's person may see them (server/machineCensus.ts labelOthers):
+   * a project's name only with a grant to it, the rest summed as "other projects". Added per person as it is sent.
+   */
+  others?: OtherProjectCount[];
+}
+
+/** w8913 S4: another project's agents on a machine, for one viewer: `project` and `cap` only with a grant to it. */
+export interface OtherProjectCount {
+  name: string;
+  workers: number;
+  project?: string;
+  cap?: number;
 }
 
 /**
