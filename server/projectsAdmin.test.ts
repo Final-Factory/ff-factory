@@ -25,6 +25,10 @@ test('add: a new project gets a local cell on the lowest free port; a used, rese
   assert.throws(() => projects.add({ id: 'final-factory', name: 'FF', by: 'ben' }), /exists already/);
   assert.throws(() => projects.add({ id: 'Bad Id', name: 'Bad', by: 'ben' }), /slug/);
   assert.throws(() => projects.add({ id: 'blank', name: '   ', by: 'ben' }), /name/);
+  // The VM's own rules (deploy/vm/guest/fff-cell id_problem): fff-<id> fits useradd, and is none of the VM's names.
+  assert.throws(() => projects.add({ id: 'a'.repeat(23), name: 'Long', by: 'ben' }), /at most 22/);
+  assert.ok(projects.add({ id: 'a'.repeat(22), name: 'Long enough', by: 'ben' }));
+  for (const id of ['ops', 'portal', 'update', 'scott-agent']) assert.throws(() => projects.add({ id, name: 'X', by: 'ben' }), /keeps for itself/, id);
 });
 
 test('update: archive takes the tab and the cell away and keeps the record; bringing it back restores both', () => {

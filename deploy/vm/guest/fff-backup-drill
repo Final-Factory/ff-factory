@@ -7,7 +7,9 @@
 #   - config/config.json and every data/*.json parse;
 #   - data/state.json is there and holds a sessions list;
 #   - data/vault.json is there and every entry opens with this VM's vault key (server/vaultCli.ts verify: counts only);
-#   - no file in it is the vault key (by name and by content hash).
+#   - one project cell's folder, when the backup holds any (w8913 S2c; the first projects/<id>): its config.json and data
+#     JSON parse, and its vault.json opens with that cell's own key ($FFF_CELLS_ETC/<id>/vault.key);
+#   - no file in it is the vault key or a cell's key (by name and by content hash).
 # The scratch folder is deleted whatever happened, and the result goes to $FFF_STATE_DIR/backup-drill.json (fffctl status
 # and the portal's system_status show it next to the backup's). --name NAME names the archive the drill came from.
 set -o errexit -o nounset -o pipefail
@@ -67,17 +69,39 @@ if [ "${#problems[@]}" = 0 ]; then
   else
     bad "data/vault.json is not in the backup"
   fi
+  # One project cell (w8913): the first in the archive, checked as the hub is, with its own key.
+  cell=$(find "$scratch/projects" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort | head -n 1)
+  if [ -n "$cell" ]; then
+    cd_=$scratch/projects/$cell
+    if jq -e '.cellMode.project' "$cd_/config/config.json" >/dev/null 2>&1; then ok "cell $cell: config.json parses"; else bad "cell $cell: config/config.json is missing, does not parse or is not a cell's"; fi
+    nj=0 badj=()
+    while IFS= read -r -d '' f; do
+      nj=$((nj + 1))
+      jq -e . "$f" >/dev/null 2>&1 || badj+=("${f#"$scratch"/}")
+    done < <(find "$cd_/data" -maxdepth 1 -name '*.json' -print0 2>/dev/null)
+    if [ "${#badj[@]}" = 0 ]; then ok "cell $cell: $nj data/*.json files parse"; else bad "cell $cell: these do not parse: ${badj[*]}"; fi
+    if [ -f "$cd_/data/vault.json" ]; then
+      if [ ! -s "$FFF_CELLS_ETC/$cell/vault.key" ]; then
+        bad "cell $cell: its vault copy is there, but this VM has no key for it ($FFF_CELLS_ETC/$cell/vault.key)"
+      elif v=$(cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_CELLS_ETC/$cell/vault.key FFSB_CONFIG=$FFF_ROOT/config/config.json node server/vaultCli.ts verify --file "$cd_/data/vault.json" 2>&1); then
+        ok "cell $cell: $(tail -n 1 <<<"$v")"
+      else
+        bad "cell $cell: the vault copy: $(tail -n 1 <<<"$v" | cut -c1-200)"
+      fi
+    fi
+  fi
+  # The hub's key and every cell's: by name, and by content (a file of a key's size with its hash).
   kname=$(find "$scratch" \( -name 'vault.key*' -o -name 'vault-key*' \) -print -quit)
-  khash=""
-  [ ! -s "$FFF_VAULT_KEY" ] || khash=$(sha256sum <"$FFF_VAULT_KEY" | cut -d' ' -f1)
   kcopy=""
-  if [ -n "$khash" ]; then
-    ksize=$(stat -c %s "$FFF_VAULT_KEY")
+  for key in "$FFF_VAULT_KEY" "$FFF_CELLS_ETC"/*/vault.key; do
+    [ -s "$key" ] && [ -z "$kcopy" ] || continue
+    khash=$(sha256sum <"$key" | cut -d' ' -f1)
+    ksize=$(stat -c %s "$key")
     while IFS= read -r -d '' f; do
       [ "$(sha256sum <"$f" | cut -d' ' -f1)" != "$khash" ] || { kcopy=${f#"$scratch"/}; break; }
     done < <(find "$scratch" -type f -size "${ksize}c" -print0)
-  fi
-  if [ -z "$kname$kcopy" ]; then ok "the vault key is not in the backup"; else bad "the backup holds the vault key: ${kname#"$scratch"/}${kcopy}"; fi
+  done
+  if [ -z "$kname$kcopy" ]; then ok "no vault key (the hub's or a cell's) is in the backup"; else bad "the backup holds a vault key: ${kname#"$scratch"/}${kcopy}"; fi
 fi
 
 rm -rf "$scratch"

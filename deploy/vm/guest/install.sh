@@ -142,6 +142,14 @@ for d in /home /config /data /agents /review /sandboxes /secrets; do
 done
 run_cmd install -d -m 0755 -o root -g root "$FFF_ROOT/app"
 run_cmd install -d -m 0700 -o root -g root "$FFF_ROOT/backup"
+# The project cells (w8913 S2c, fff-cell): their folders, root's and passable only (each cell's own folder in it is 0700, its
+# account's); their registry and vault keys, root's, outside $FFF_ROOT; and the hub's request and answer folders, fff's.
+if [ -L "$FFF_ROOT/projects" ] || { [ -e "$FFF_ROOT/projects" ] && ! root_owned "$FFF_ROOT/projects"; }; then
+  die "$FFF_ROOT/projects is a link or not root's: move it aside and run this again"
+fi
+run_cmd install -d -m 0711 -o root -g root "$FFF_ROOT/projects"
+run_cmd install -d -m 0700 -o root -g root "$FFF_CELLS_ETC"
+fff_dir "$FFF_ROOT/data/cell-requests" "$FFF_ROOT/data/cell-results"
 run_cmd install -d -m 0755 /etc/fff
 [ -f "$FFF_CONF" ] || write_file "$FFF_CONF" 0644 >/dev/null <<EOF
 # Settings for the FF Factory portal in this VM. Defaults and what each means: /usr/local/lib/fff/fff.conf.example.
@@ -347,7 +355,7 @@ fi
 
 log "10/10 systemd units"
 c=""
-for u in fff-portal.service fff-health.service fff-health.timer fff-update.path fff-update.service fff-backup.service fff-base-refresh.service fff-base-refresh.timer; do
+for u in fff-portal.service fff-health.service fff-health.timer fff-update.path fff-update.service fff-backup.service fff-base-refresh.service fff-base-refresh.timer fff-cell@.service fff-cell-apply.path fff-cell-apply.service; do
   c+=$(write_file "/etc/systemd/system/$u" 0644 <"$here/units/$u")
 done
 c+=$(render_unit "$here/units/fff-backup.timer.in" BACKUP_TIME | write_file /etc/systemd/system/fff-backup.timer 0644)
@@ -359,7 +367,8 @@ fi
 # Tailscale's own unit gives up after 5 starts in 10 s; the portal is unreachable without it (w698).
 c+=$(write_file /etc/systemd/system/tailscaled.service.d/10-fff-restart.conf 0644 <"$here/units/tailscaled-restart.conf")
 [ -z "$c" ] || run_cmd systemctl daemon-reload
-run_cmd systemctl enable fff-portal.service fff-health.timer fff-update.path fff-backup.timer fff-base-refresh.timer
+# The cells themselves are enabled one by one by fff-cell create; the path unit answers the hub's requests (w8913).
+run_cmd systemctl enable fff-portal.service fff-health.timer fff-update.path fff-backup.timer fff-base-refresh.timer fff-cell-apply.path
 # Every critical unit starts at boot (w698): enable is idempotent, and a unit that stays disabled is one that does not come
 # back after a reboot (the unit list is FFF_CRITICAL_UNITS in lib.sh, which fff-watchdog and deploy/vm/test/fff-units.test.sh
 # read too). tailscaled is the package's unit: its postinst enables it, but this does not rely on that.
@@ -377,7 +386,7 @@ if [ "$DRY_RUN" != 1 ]; then
   log "enabled at boot: ${FFF_CRITICAL_UNITS[*]}"
 fi
 if [ "$START" = 1 ]; then
-  run_cmd systemctl start fff-update.path fff-health.timer fff-backup.timer fff-base-refresh.timer
+  run_cmd systemctl start fff-update.path fff-health.timer fff-backup.timer fff-base-refresh.timer fff-cell-apply.path
   if { [ -n "$c" ] || [ "$url_changed" = 1 ]; } && portal_active; then
     log "$([ -n "$c" ] && echo "units changed" || echo "publicUrl changed"): restarting the portal with a drain"
     run_cmd /usr/local/sbin/fffctl restart --drain-minutes 5

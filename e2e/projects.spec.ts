@@ -89,7 +89,8 @@ test("a project's tab opens its own page, which says when the project is not run
 // w8913 S2c: the admin's "+" adds a project. Off the VM nothing makes its cell, so its page says it is not running and its
 // request to root waits; archiving it takes its tab away. Only the admin sees the "+".
 test('the admin adds a project from the tab bar, and archives it', async ({ page }, info) => {
-  const name = `E2E ${info.project.name} ${Date.now() % 1_000_000}`;
+  // A cell id is at most 22 characters (server/projects.ts cellIdProblem): a short name per browser.
+  const name = `E2E ${info.project.name.startsWith('mobile') ? 'phone' : 'desk'} ${Date.now() % 1_000_000}`;
   const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   await signIn(page, ADMIN, ADMIN_PASSWORD);
   await page.goto('/');

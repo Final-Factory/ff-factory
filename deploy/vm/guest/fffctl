@@ -83,6 +83,12 @@
 #                                       checks the socket, on through it; default leaves it to the owner's setting agentAccount
 #                                       (unset: warn). Read at each agent's start: no restart. The ops worker's forms: status,
 #                                       off, warn (the recovery route that needs no orchestrator)
+#   fffctl cell list | status ID | create ID --port N [--name TEXT] [--public-url URL] | archive ID | apply
+#                                       the project cells (w8913 S2c; docs/multi-project.md 4.7): one portal per project, each
+#                                       as its own account (fff-ID) in /srv/fff/projects/ID, behind the hub at /p/ID. create
+#                                       makes or repairs one (never wipes) and starts fff-cell@ID; archive stops and disables
+#                                       it and keeps its folder, account and key; apply acts on the hub's request files
+#                                       (data/cell-requests) and answers each in data/cell-results (fff-cell help)
 #   fffctl state                        what is set up, as JSON (the host's install.sh reads it to do only what is missing)
 #   fffctl vault list | add | rotate | grant | remove ...
 #                                       the token vault (docs/vault.md): secrets the portal hands worker runs. A value comes
@@ -1320,6 +1326,7 @@ case "${1:-status}" in
   disk-usage) shift; cmd_disk_usage "$@" ;;
   fence-check) shift; cmd_fence_check "$@" ;;
   agents) shift; cmd_agents "$@" ;;
+  cell) shift; exec "$FFF_LIB/fff-cell" "$@" ;;
   state) cmd_state ;;
   migrate) shift; exec "$FFF_LIB/fff-migrate" "$@" ;;
   vault) shift; cmd_vault "$@" ;;

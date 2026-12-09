@@ -433,8 +433,43 @@ put the running instances on BEAST under the hub before their data moves.
   cell's own release, so the page always matches its cell.
 - **Backups (F14).** `fff-backup` archives `projects` beside `config data agents home secrets` (fff-backup:54). Each
   cell's vault key is `/etc/fff/cells/<id>/vault.key`, root's and outside `/srv/fff`, so the backup's key check passes.
-  It reaches the cell by `OpenFile=`, as the hub's key does (fff-portal.service:55). S2 adds one cell to
+  It reaches the cell by `OpenFile=`, as the hub's key does (fff-portal.service:55), in a drop-in `fff-cell create`
+  writes for each cell (`/etc/systemd/system/fff-cell@<id>.service.d/vault-key.conf`): `OpenFile=` expands no `%i`, so
+  the template cannot hold it (the first VM run failed at step FDS with the line in the template). S2 adds one cell to
   `fff-backup-drill`.
+
+**As built (S2c, the VM's half).** `deploy/vm/guest/fff-cell` (`fffctl cell`), `units/fff-cell@.service`,
+`units/fff-cell-apply.{path,service}`. Where it differs from the plan above, or is still open:
+
+- **Requests.** The hub writes the cell's secret to `secrets/cells/<id>`, then `data/cell-requests/<id>.json`;
+  `fff-cell-apply.path` starts `fff-cell apply` as root, which checks every field (the id, the action, the port in
+  7411-7499 and free, `publicUrl` exactly `http(s)://host[:port]/p/<id>`, the name cut to 64 printable characters), runs
+  `create` or `archive`, writes `data/cell-results/<id>.json` (fff's, 0600) and removes the request. A malformed request
+  gets `ok: false` with a one-line error. A request file whose name is not an id is removed unanswered.
+- **create** makes or repairs, never wipes: the account `fff-<id>` (nologin, its own group, never in `fff`'s), the folder
+  (0700, the cell's) with `config data secrets home`, `secrets/hub-secret` copied from the hub's, the vault key (root's,
+  0600), `config.json` only when missing (a repair rewrites `cellMode` and `publicUrl` alone and refuses another port).
+  It records the cell in `/etc/fff/cells/<id>/cell.json`, closes `/srv/fff/{data,secrets,config,home}` to other
+  accounts, enables and starts `fff-cell@<id>` and waits up to 2 minutes for its `/api/health`. **archive** stops and
+  disables the unit and keeps the folder, the account, the key and the port.
+- **The unit.** The hub's release, node and hardening, plus `TemporaryFileSystem=/srv/fff` with the release (read only)
+  and the cell's own folder bound in: a cell sees nothing else of `/srv/fff`. `MemoryMax=1G` is a guess, not S2's
+  measurement. `fff-cell@` does not match the hub's `fff-agent@*.service` stop.
+- **No agents yet (refused, no fallback).** A cell cannot start an agent: no `FFF_AGENT_SOCKET`, `NoExecPaths` on `/srv`,
+  `/tmp`, `/run`, `/dev/shm` and `/home` (so neither the release's Agent SDK binary nor anything the cell writes runs),
+  and the hub's agent and ops machinery hidden. What is left: the `fff-<id>-agent` account, its socket, unit and views
+  rendered from `fff-agent@.service.in` and `fff-agent-views`, `fff-agent-launch` taking the cell's paths, the server
+  refusing in cell mode instead of falling back to its own account, and lifting `NoExecPaths`. One known gap of the
+  exec fence: a process can still run code from a memfd.
+- **Deploys.** After the hub's verify, and after a hub rollback, `fff-update` starts `fff-cell restart-running` in a
+  unit of its own: each running cell restarts onto the hub's current release, one at a time, with a 2-minute health
+  wait. A cell that does not come back is reported to the dispatcher; the hub is not touched. There is no per-cell
+  rollback and no drain of a cell's turns before its restart.
+- **Backups.** `projects` is archived with the hub's folders; the backup refuses to run if `/etc/fff/cells` is under
+  `/srv/fff`, and the drill checks the first cell in the archive (its config, data JSON and its vault copy against its
+  own key) and that no hub or cell key is in it by content hash.
+- **Not done:** the "<name> is not running" tab and the admin's alert when a cell hits its start limit, a cell's own web
+  build, and an uninstall of a single cell (the host's uninstall removes the whole VM).
 
 ### 4.8 What a cell does not run (F6)
 
@@ -456,6 +491,8 @@ to turn off.
 | FFBox provider (`/provider`) and Max | index.ts:364-366 | off, and not proxied |
 | Intake (nightly, FFBox, Discord), bug threads, lab fixtures | index.ts:732, :1103-1143 | off |
 | Outside watch, host health, path health, unit watchdog | index.ts:538, :965, :1042, :1067 | off: they watch the host |
+| Batch reverts, the master batch watch, the ffu post-merge watch, CI test history, gate tuning | index.ts (`cellSkips`) | off (S2c): they act on Final Factory's repos with the machine's gh login. A cell started on BEAST with them on tried to open three ffu reverts (GitHub refused each, a merge conflict) |
+| Voice's automatic install | index.ts (`voice.autoInstall`) | off (S2c): it downloads Whisper and its CUDA wheels; the Install button still can |
 | Backup trigger | the host's | off |
 | Push keys and subscriptions | notify.ts:72-79 | off: the hub's (§4.9) |
 | Logins, passwords, API keys, device approval | auth.ts | off: the hub's |
@@ -621,7 +658,8 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
 - **The routes.** `POST /api/admin/projects` `{id, name}` adds a project, and `PUT /api/admin/projects/<id>`
   `{name?, archived?}` renames, archives or brings one back. Both are the admin's alone (403 for anyone else) and
   answer 404 in a cell. `Projects.add` refuses an id in use (archived and unreadable records count), the hub's own id
-  and a bad slug. It gives the cell the lowest free port in 7411-7499 and the folder `/srv/fff/projects/<id>`.
+  a bad slug, an id over 22 characters and the names the VM keeps for itself (`cellIdProblem`, the same rules as
+  `fff-cell`'s `id_problem`: the account `fff-<id>-agent` must fit 32 characters). It gives the cell the lowest free port in 7411-7499 and the folder `/srv/fff/projects/<id>`.
   Archive keeps the record and its grants, and takes the tab and the cell away.
 - **Asking root for the cell.** The hub runs as fff and cannot add an account, a unit or a vault key, so it writes
   `<hub dataDir>/cell-requests/<id>.json` (mode 0600, written then renamed):

@@ -24,8 +24,9 @@
 #                            for the server's restart summary, and start verifying it.
 #   fff-update verify        fff-health calls it: once the new code answers /api/health with its SHA the update is
 #                            done (data/update.verified.json is written: the portal then updates every machine's
-#                            daemon, w887); past UPDATE_VERIFY_MIN minutes without that, roll back.
-#   fff-update rollback [WHY] back to the previous release, restart.
+#                            daemon, w887); past UPDATE_VERIFY_MIN minutes without that, roll back. Then the running
+#                            project cells follow, one at a time (cells_rollout, w8913).
+#   fff-update rollback [WHY] back to the previous release, restart (the running cells follow it as well).
 #   fff-update prepare [REF [--on-branch]]  build REF (default origin/<branch>; --on-branch: refused unless REF is on
 #                            origin/<branch>) and print the release folder.
 #   fff-update init [REF]    the first release (install.sh).
@@ -390,6 +391,16 @@ portal_unit_back() {
   fi
 }
 
+# The project cells (w8913 S2c) run the hub's current release: once the hub runs a new one (verified, or rolled back), each
+# running cell is restarted onto it, one at a time, each with a bounded wait for its health (fff-cell restart-running), in a
+# unit of its own so the hub's verify (fff-health) never waits for them. A cell that does not come back is reported to the
+# dispatcher; it never fails or rolls back the hub, and a cell has no rollback of its own (it follows the hub's release).
+cells_rollout() {
+  compgen -G "$FFF_CELLS_ETC/*/cell.json" >/dev/null || return 0
+  systemd-run --no-block --collect --quiet --unit=fff-cell-rollout "$FFF_LIB/fff-cell" restart-running \
+    || warn "the project cells were not restarted onto the hub's release (is fff-cell-rollout still running?): fffctl cell list"
+}
+
 cmd_rollback() {
   local why=${1:-asked for by hand} cur prev cur_sha prev_sha
   cur=$(current_dir); prev=$(readlink -e "$PREVIOUS" 2>/dev/null || true)
@@ -409,6 +420,7 @@ cmd_rollback() {
   tell_dispatcher "[app update] Rolled back from ${cur_sha:0:9} to ${prev_sha:0:9}: $why. Data files are not rolled back (formats only move forward); the host's disk snapshots hold older states."
   log "rolled back ${cur_sha:0:12} -> ${prev_sha:0:12}: $why; restarting the portal"
   systemctl restart fff-portal.service
+  cells_rollout
 }
 
 cmd_verify() {
@@ -422,6 +434,7 @@ cmd_verify() {
     jq -n --arg sha "$sha" --arg prev "$(jq -r '.previous // empty' "$f")" --arg at "$(date -u +%FT%TZ)" '{sha: $sha, previous: $prev, at: $at}' | data_write update.verified.json
     rm -f "$f"
     log "update to ${sha:0:12} verified: the portal answers with it"
+    cells_rollout
     return 0
   fi
   if [ "$(date +%s)" -gt "$deadline" ]; then

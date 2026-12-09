@@ -1,0 +1,60 @@
+[Unit]
+Description=FF Factory project cell %i (w8913; deploy/vm/guest/fff-cell)
+Documentation=https://github.com/Final-Factory/ff-factory/blob/main/docs/multi-project.md
+After=network-online.target fff-guest-firewall.service
+Wants=network-online.target
+# Unlike the hub, a cell that keeps crashing stops: five starts in ten minutes, then it waits for a person (fffctl cell
+# create ID repairs and starts it again). One bad cell must not spin on a VM the hub shares.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# The cell's own account (fff-cell create makes it): never fff, never another cell's.
+User=fff-%i
+Group=fff-%i
+UMask=0077
+Environment=FFSB_SUPERVISOR=systemd
+Environment=FFSB_CONFIG=/srv/fff/projects/%i/config/config.json
+Environment=NODE_ENV=production
+Environment=HOME=/srv/fff/projects/%i/home
+# No FFF_AGENT_SOCKET and no Claude Code on its PATH: a cell runs no agents yet (below, "no agents").
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# The hub's current release: a deploy moves every cell with it (fff-update restarts them once the hub is verified).
+WorkingDirectory=/srv/fff/app/current
+# As root, never failing the start: the execute-only node fff-portal.service runs (w5506), made if missing.
+ExecStartPre=-+/bin/sh -c 'cmp -s /usr/bin/node /usr/local/lib/fff/node-portal || { install -o root -g root -m 0111 /usr/bin/node /usr/local/lib/fff/node-portal.new && mv -f /usr/local/lib/fff/node-portal.new /usr/local/lib/fff/node-portal; }'
+ExecStart=/usr/local/lib/fff/node-portal --disable-sigusr1 server/index.ts
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=5min
+KillMode=mixed
+TimeoutStopSec=75
+LimitNOFILE=65536
+# A guess, not a measurement: docs/multi-project.md puts a cell at 150-300 MB next to the hub's 1.1 GB peak.
+MemoryMax=1G
+# The cell's own vault key (/etc/fff/cells/<id>/vault.key, root's) is opened by systemd and handed over as a descriptor,
+# as the hub's is (server/vault.ts takeOpenedKey), by the drop-in fff-cell create writes for each cell
+# (fff-cell@<id>.service.d/vault-key.conf): OpenFile= takes no %i, so a line here would name the folder "%i" (the first
+# run on a VM failed at step FDS). Never LoadCredential=, whose copy the cell's account could read (w5506).
+# The hub's hardening...
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# ...and more: of /srv/fff the cell sees the release (read only) and its own folder, nothing of the hub's or another cell's.
+PrivateTmp=yes
+ProtectHome=yes
+TemporaryFileSystem=/srv/fff:mode=0755
+BindReadOnlyPaths=/srv/fff/app
+BindPaths=/srv/fff/projects/%i
+# No agents (docs/multi-project.md 4.7, "no fallback"): a cell's agent would run as the cell's account, which is the
+# fallback the design forbids, so it cannot start one. Nothing under /srv, /tmp, /run or /dev/shm runs (the release's
+# Agent SDK binary, anything the cell writes), and the hub's agent and ops machinery is out of sight. A cell's agents need
+# their own account and socket (docs/multi-project.md 4.7, "As built (S2c)", what is left).
+NoExecPaths=/srv /tmp /var/tmp /dev/shm /run /home
+InaccessiblePaths=-/etc/fff -/usr/local/lib/fff/ops -/srv/fff-ops -/srv/fff-agent -/run/fff-agent -/run/fff-agent-views -/run/fff-ops -/run/fff
+
+[Install]
+WantedBy=multi-user.target
