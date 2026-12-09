@@ -3396,7 +3396,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
         // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
         logins: () => auth.preCellLogins(),
-        // w8926: the Claude entries the hub lends; only an owner of this project may be lent one (docs/vault.md §15).
+        // w8926: the Claude entries the hub lends; only an owner of this project may be lent one (docs/vault.md §17).
         claude: (body) => {
           const items = checkLentBody(body);
           // The hub asks first whether this cell takes lent entries; it sends a token only after a yes.
