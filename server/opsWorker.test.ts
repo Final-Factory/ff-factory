@@ -72,6 +72,8 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'fffctl user delete w1021-test --by lothsahn',
     // w8913: Ben's login made the portal's admin (fff-ops-priv passes only this form)
     'fffctl user admin ben --by ben',
+    // w8913: the per-role check (a throwaway member login of its own, deleted after)
+    'fffctl user probe --projects final-factory --by ben',
     // w676: the portal's machine ssh tool, through fff-ops-priv (which takes only --check, --key and --pin)
     'fff-machine-ssh --check',
     'fff-machine-ssh --key',

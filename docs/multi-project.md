@@ -1029,3 +1029,15 @@ cell until that repo has a home the VM reaches.
   - a Final Factory member, like Lothsahn;
   - a Wingman-only member, like Scott;
   - the admin.
+
+  As built: `fffctl user probe --projects IDS|none --by LOGIN` (server/loginProbe.ts, the ops worker's form through
+  `fff-ops-priv user probe`). It makes a throwaway member login `probe-<8 hex>` holding the projects named, with a
+  password made in the command and never shown, signs it in at the running portal over loopback (approving its own
+  browser when device approval for members is on), and checks its tabs (`/api/me`), the hub's own pages
+  (`/api/intake`: 200 with a `final-factory` grant, else 403) and every other project through the hub
+  (`/p/<id>/api/me`: let in with the grant, a cell that is down counted as let in; 404 without). It prints a PASS or
+  FAIL line per check, then deletes the login through the running portal whatever happened, and exits 1 on any
+  failure or a login it could not delete. An owner's grants are checked as a member's: the gate is the same, and an
+  owner's sign-in from loopback would meet owner device approval. The roles: `--projects final-factory` (Lothsahn),
+  `--projects wingman` (Scott), `--projects lens-scout` (Cassidy), every project (Ben's tabs) and `none`.
+  Tests: server/w8913Probe.test.ts.

@@ -67,6 +67,10 @@
 #   fffctl user admin ben --by ben     make Ben's login the portal's admin (w8913: "this is my portal, Ben"): Settings >
 #                                      People and every project. Only ben, only --by ben; --off and any other login are a
 #                                      person's (sudo fffctl user admin)
+#   fffctl user probe --projects IDS|none --by LOGIN
+#                                      the per-role check (w8913): a throwaway member login (probe-<hex>) holding those
+#                                      projects signs in at the running portal, its tabs and each project's gate are
+#                                      checked, and it is deleted; prints PASS or FAIL per check, never a password
 #   fffctl conf [get [KEY]]            fff.conf's settings (w1537), each with its value; a credential, key, secret or another
 #                                      setting that is a person's shows as <redacted>
 #   fffctl conf set KEY VALUE          change one fff.conf setting (fffctl conf: not a credential, key or secret, not the deploy's
@@ -391,7 +395,14 @@ case "${1:-help}" in
         [ $# -eq 5 ] && [ "$3" = ben ] && [ "$4" = --by ] && [ "$5" = ben ] || refuse "user admin ben --by ben (any other login, or --off, is a person's: sudo fffctl user admin)"
         exec "$FFFCTL" user admin ben --by ben
         ;;
-      *) refuse "user list | user delete ID --by LOGIN | user admin ben --by ben (an owner login, ben's or lothsahn's is a person's: sudo fffctl user delete)" ;;
+      probe)
+        # w8913: the per-role check of the live portal; it makes and deletes a member login of its own, nothing else.
+        [ $# -eq 6 ] && [ "$3" = --projects ] && [ "$5" = --by ] || refuse "user probe --projects IDS|none --by LOGIN"
+        [[ $4 =~ ^(none|[a-z0-9][a-z0-9-]{1,31}(,[a-z0-9][a-z0-9-]{1,31}){0,15})$ ]] || refuse "--projects is project ids separated by commas, or none (not '${4:0:60}')"
+        case "$6" in ben | lothsahn) ;; *) refuse "--by is ben or lothsahn, whose job this is (not '${6:0:40}')" ;; esac
+        exec "$FFFCTL" user probe --projects "$4" --by "$6"
+        ;;
+      *) refuse "user list | user delete ID --by LOGIN | user admin ben --by ben | user probe --projects IDS|none --by LOGIN (an owner login, ben's or lothsahn's is a person's: sudo fffctl user delete)" ;;
     esac
     ;;
   conf)

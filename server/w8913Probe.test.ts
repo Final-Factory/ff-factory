@@ -1,0 +1,145 @@
+// w8913: `fffctl user probe` (server/loginProbe.ts, server/userCli.ts probe): a throwaway member login signs in at a
+// running portal, checks its tabs and each project's gate, and is deleted after. A hub on a loopback port with one remote
+// project, device approval for members on, and the command run as the ops worker runs it.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { Auth } from './auth.ts';
+import { describeProbe, parseProbeProjects, probeName } from './loginProbe.ts';
+import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
+import type { AppSettings } from '../shared/types.ts';
+
+const PW = 'probe-test-password-1';
+
+test('probe: --projects and the login name', () => {
+  const known = [{ id: 'final-factory' }, { id: 'wingman' }, { id: 'old', archived: true }];
+  assert.deepEqual(parseProbeProjects('none', known), []);
+  assert.deepEqual(parseProbeProjects('final-factory,wingman', known), ['final-factory', 'wingman']);
+  assert.match(String(parseProbeProjects(undefined, known)), /--projects/);
+  assert.match(String(parseProbeProjects('legal', known)), /no project "legal"/);
+  assert.match(String(parseProbeProjects('wingman,wingman', known)), /twice/);
+  assert.match(String(parseProbeProjects('Wing Man', known)), /not a project id/);
+  let n = 0;
+  assert.equal(probeName((x) => x === 'probe-00000000', () => String(n++).padStart(8, '0')), 'probe-00000001');
+  const lines = describeProbe('probe-1', [], [{ what: 'a', want: '1', got: '2', ok: false }]);
+  assert.match(lines[0], /no project/);
+  assert.match(lines.at(-1)!, /1 of 1 checks FAILED/);
+});
+
+test('probe: against a running hub, per role, and the login is gone after', { timeout: 240_000 }, async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-probe-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  // The remote project's cell: the hub holds no secret for it, so it answers a granted login 502 at once, which the probe
+  // counts as let in; a login without the grant never gets that far (404).
+  const data = path.join(base, 'data');
+  fs.mkdirSync(data, { recursive: true });
+  const auth = new Auth(data, { trustProxy: false });
+  await auth.setUser('ben', PW, { role: 'owner' });
+  auth.setGrants('ben', { admin: true });
+  fs.writeFileSync(
+    path.join(data, 'projects.json'),
+    JSON.stringify({ projects: [{ id: 'gizmo', name: 'Gizmo', cell: { url: 'http://100.64.0.9:8894', machine: 'beast' }, createdBy: 'ben', createdAt: '2026-12-09T00:00:00Z' }] }),
+  );
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  const config = path.join(base, 'config.json');
+  fs.writeFileSync(
+    config,
+    JSON.stringify({
+      port: 0,
+      host: '127.0.0.1',
+      trustProxy: false,
+      deviceApproval: 'members',
+      dataDir: data,
+      sandboxRoot: path.join(base, 'sandboxes'),
+      repo: { url: repo, basePath: repo },
+      unity: { editorPath: path.join(base, 'no-unity', 'Unity.exe'), watchdog: { stallMinutes: 0, runningPollSeconds: 0, autoDismiss: false } },
+      voice: { enabled: false, autoInstall: false, tts: false },
+      hostGuard: { pollSeconds: 0 },
+      orchestrator: { notifyOnWorkerEvents: false },
+    }),
+  );
+  const home = path.join(base, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', FFSB_CONFIG: config, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'), FFSB_SECRETS_DIR: path.join(base, 'secrets') };
+  for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'DISCORD_TOKEN']) delete env[k];
+  const child = spawn(process.execPath, [path.join(import.meta.dirname, 'index.ts')], { cwd: path.join(import.meta.dirname, '..'), env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise<number | null>((r) => child.once('exit', (code) => r(code)));
+  t.after(async () => {
+    if (child.exitCode === null) child.kill();
+    await exited;
+  });
+  let log = '';
+  child.stdout.on('data', (d) => (log += d));
+  child.stderr.on('data', (d) => (log += d));
+  const end = Date.now() + 90_000;
+  while (!/on http:\/\/127\.0\.0\.1:\d+ /.test(log)) {
+    if (child.exitCode !== null) assert.fail(`the portal exited (${child.exitCode}):\n${log}`);
+    if (Date.now() > end) assert.fail(`no start within 90 s:\n${log}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const port = Number(/on http:\/\/127\.0\.0\.1:(\d+) /.exec(log)![1]);
+  // A dry-run portal does not take login deletes (index.ts); this answers them as the portal does, on the same files.
+  const deletes = setInterval(() => {
+    serveLoginDeletes(data, (r) =>
+      deleteLogin(
+        {
+          auth: new Auth(data, { trustProxy: false }),
+          settings: () => ({}) as AppSettings,
+          putSettings: () => {},
+          personalOf: () => undefined,
+          removeSession: () => {},
+          pushEndpoints: () => [],
+          unsubscribe: () => {},
+          memoryRoot: path.join(base, 'memory'),
+          memoryDir: (u) => path.join(base, 'memory', u),
+        },
+        r,
+      ),
+    );
+  }, 200);
+  t.after(() => clearInterval(deletes));
+  const run = async (...args: string[]) => {
+    const p = spawn(process.execPath, [path.join(import.meta.dirname, 'userCli.ts'), ...args], { cwd: path.join(import.meta.dirname, '..'), env: { ...env, FFF_PROBE_BASE: `http://127.0.0.1:${port}` } });
+    let out = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (out += d));
+    const code = await new Promise<number | null>((r) => p.once('exit', r));
+    return { code, out };
+  };
+
+  for (const [projects, tabs] of [
+    ['final-factory', 'want final-factory, got final-factory'],
+    ['gizmo', 'want gizmo, got gizmo'],
+    ['none', 'want none, got none'],
+  ] as const) {
+    const r = await run('probe', '--projects', projects, '--by', 'ben');
+    assert.equal(r.code, 0, `${projects}:\n${r.out}\n${log.slice(-2000)}`);
+    assert.match(r.out, /PASS {2}its browser \(device approval for members is on\)/);
+    assert.match(r.out, new RegExp(`PASS {2}its tabs: ${tabs}`));
+    assert.match(r.out, /all \d+ checks passed/);
+    assert.match(r.out, /probe-[0-9a-f]{8} is deleted/);
+    assert.doesNotMatch(r.out, /FAIL/);
+  }
+  assert.match((await run('probe', '--projects', 'final-factory', '--by', 'ben')).out, /final-factory's pages \(\/api\/intake\): want 200, got 200/);
+  const gizmo = (await run('probe', '--projects', 'final-factory', '--by', 'ben')).out;
+  assert.match(gizmo, /PASS {2}gizmo's pages \(\/p\/gizmo\/api\/me\): want 404, got 404/);
+  // No probe login, session or device is left.
+  assert.deepEqual(
+    new Auth(data, { trustProxy: false })
+      .accounts()
+      .map((u) => u.userId)
+      .filter((u) => u.startsWith('probe-')),
+    [],
+  );
+  assert.doesNotMatch(fs.existsSync(path.join(data, 'devices.json')) ? fs.readFileSync(path.join(data, 'devices.json'), 'utf8') : '', /probe-/);
+  // Refused before anything is made.
+  const bad = await run('probe', '--projects', 'legal', '--by', 'ben');
+  assert.equal(bad.code, 2);
+  assert.match(bad.out, /no project "legal"/);
+  fs.writeFileSync(path.join(data, 'restart.request'), '');
+  assert.equal(await exited, 0, log.slice(-3000));
+});
