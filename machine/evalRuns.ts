@@ -26,7 +26,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { RpcRefused, type Caller, type RpcHandler } from './daemonRpc.ts';
 import { secretEnvNames } from '../shared/secretShapes.ts';
-import type { EvalSpendMessage } from '../scripts/evalSpend.ts';
+/** One model call's spend from the eval (scripts/evalSpend.ts EvalSpendMessage; the daemon's code imports nothing from scripts/, w8274). */
+interface EvalSpendMessage {
+  evalSpent: { usd: number; model?: string; in: number; out: number; cr: number; cw: number };
+}
 
 /** The FF Factory checkout this code runs from (the daemon's app folder in an install). */
 export const CODE_ROOT = path.resolve(import.meta.dirname, '..');

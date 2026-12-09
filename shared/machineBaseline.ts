@@ -80,6 +80,7 @@ export const FEATURE_KEYS = [
   'machineConfigWriters',
   'editorGitPackages',
   'longRuns',
+  'evalRuns',
   'sandboxCacheTrim',
   'freezeWatch',
   'unityMcpScopedHome',

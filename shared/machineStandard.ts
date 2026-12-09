@@ -70,6 +70,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   machineConfigWriters: '"warn"',
   editorGitPackages: '"warn"',
   longRuns: '"warn"',
+  evalRuns: '"on"', // w8920: ff-eval, on unless daemon.json says off
   sandboxCacheTrim: 'on',
   unityMcpScopedHome: 'true',
   pinnedClaude: '"on"',
