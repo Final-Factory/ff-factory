@@ -131,6 +131,8 @@ import { clientAddress, configureClientAddress, directAddress } from './clientAd
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
+import { NoticeLog } from './cellNotices.ts';
+import { onYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
 import type { UserRole } from '../shared/types.ts';
@@ -617,7 +619,17 @@ const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name);
 /** w8913: the hub's proxy to its project cells (§4.2); answers nothing while projects.json lists no cell. A cell has none. */
 const cellProxy = cfg.cellMode
   ? undefined
-  : new CellProxy({ auth, projects, secretsDir: secretsDirOf(configPath()), machineLinkMode: () => machineLinkMode(cfg.machineLinkTailnet), publicUrl: () => cfg.publicUrl, send: (res, status, body) => send(res, status, body) });
+  : new CellProxy({
+      auth,
+      projects,
+      secretsDir: secretsDirOf(configPath()),
+      machineLinkMode: () => machineLinkMode(cfg.machineLinkTailnet),
+      publicUrl: () => cfg.publicUrl,
+      send: (res, status, body) => send(res, status, body),
+      // S2c (§4.9): a cell's notice goes to the phones of the people who hold a grant to it, checked as it is sent. The
+      // polls that call this start below, once the notifier exists.
+      relay: (id, n, users) => notifier.relay(n, users, (u) => !!auth.roleIn(u, id)),
+    });
 // w8913 S3: at each welcome, a parent daemon is told the projects its machine is assigned to (one unassigned meanwhile stops),
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
@@ -952,6 +964,55 @@ function mayDrive(req: http.IncomingMessage, s: SessionInfo) {
 const notifier = new Notifier(cfg.dataDir, store, sessions);
 // w8913: a login without a grant to this project hears nothing from it.
 notifier.mayHear = (u) => !!auth.userInfo(u);
+/**
+ * w8913 S2c (docs/multi-project.md §4.9): a cell pushes to no phone itself (people subscribe at the hub): it keeps what
+ * it fires in a log the hub collects (POST /internal/notices) and sends on under the project's name.
+ */
+const noticeLog = cfg.cellMode ? new NoticeLog() : undefined;
+if (noticeLog) notifier.fired = (n, users) => noticeLog.add(n, users);
+
+/** waitingCounts' inputs, kept a few seconds: workLive reads every request, and a tab bar asks once a minute per page. */
+let waitingInputs: { at: number; v: Omit<Parameters<typeof onYou>[0], 'me' | 'orchestratorId'> & { reviewers: string[] } } | undefined;
+/**
+ * w8913 S2c: how many things wait on each login in this project, the count its own page shows (onYou, "Waiting on you"):
+ * the tab bar's badge (§4.9). A login without a grant here counts nothing.
+ */
+function waitingCounts(users: readonly string[]): Record<string, number> {
+  const now = Date.now();
+  if (!waitingInputs || now - waitingInputs.at > 5000) {
+    const all = agents.orchestrators.forPage();
+    waitingInputs = {
+      at: now,
+      v: {
+        sessions: [...store.sessions.values()],
+        delegations: [...store.delegations.values()],
+        work: all.filter(isOpen),
+        allWork: all,
+        live: agents.workLive(),
+        reviewers: agents.orchestrators.reviewers().map((r) => r.userId.toLowerCase()),
+      },
+    };
+  }
+  const { reviewers, ...input } = waitingInputs.v;
+  const out: Record<string, number> = {};
+  for (const u of users) {
+    const me = auth.userInfo(u);
+    if (!me) continue;
+    // personalOf, not personalFor: counting makes no orchestrator for anyone.
+    const orchestratorId = agents.orchestrators.personalOf(me.userId)?.info.id;
+    const viewer = { userId: me.userId, displayName: me.displayName, reviewer: reviewers.includes(me.userId.toLowerCase()), role: me.role };
+    out[me.userId] = onYou({ ...input, me: viewer, ...(orchestratorId ? { orchestratorId } : {}) }).items.length;
+  }
+  return out;
+}
+
+/** The tab bar for `user` with each project's count of what waits on them (undefined: its cell has not said lately). */
+function tabsWithCounts(user: string) {
+  return projects.tabsFor(auth, user).map((t) => {
+    const waiting = t.id === HUB_PROJECT && !cfg.cellMode ? waitingCounts([user])[user] : cellProxy?.badgeOf(t.id, user);
+    return waiting === undefined ? t : { ...t, waiting };
+  });
+}
 // The portal VM's agents as their own OS account (w5598, server/agentAccount.ts): the owner's setting ("warn" while unset;
 // the VM's fffctl agents switch wins), read at each start, and the owners told when one started as the portal's account
 // instead or warn's check failed.
@@ -1653,13 +1714,13 @@ route('GET', '/api/me', async (req) => {
   // w8913: whether this login is the admin, and the projects it may enter (its tab bar); without a role it has no access
   // to this project and the page shows its projects only.
   const a = auth.account(username);
-  return { username, ...(a ? { displayName: a.displayName } : {}), ...(u ?? {}), admin: auth.isAdmin(username), projects: username ? projects.tabsFor(auth, username) : [] };
+  return { username, ...(a ? { displayName: a.displayName } : {}), ...(u ?? {}), admin: auth.isAdmin(username), projects: username ? tabsWithCounts(username) : [] };
 });
 
 // ---- w8913 (docs/multi-project.md): projects and people. Open to every login: its own tabs. The rest is the admin's.
 route('GET', '/api/projects', async (req) => {
   const username = auth.user(req)!;
-  return { projects: projects.tabsFor(auth, username), current: HUB_PROJECT, admin: auth.isAdmin(username) };
+  return { projects: tabsWithCounts(username), current: HUB_PROJECT, admin: auth.isAdmin(username) };
 });
 function adminOf(req: http.IncomingMessage): string {
   const username = auth.user(req);
@@ -3079,6 +3140,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         send,
         // w8913 S3: the credentials of the machines the hub assigns to this project (server/cellMachines.ts).
         machineCredential: (body) => machineCredential(cellMachineDeps(), cellIdentity!.project, body),
+        notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
+        badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
       },
       req,
       res,
@@ -3407,8 +3470,11 @@ if (cellProxy) {
   setInterval(() => {
     cellProxy.sweep();
     void cellProxy.pushAll();
+    void cellProxy.pollBadges();
   }, 15_000).unref();
   setTimeout(() => void cellProxy.pushAll(true), 2000).unref();
+  // S2c (§4.9): each cell's notices reach the phones within a few seconds.
+  setInterval(() => void cellProxy.pollNotices(), 5_000).unref();
 }
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();

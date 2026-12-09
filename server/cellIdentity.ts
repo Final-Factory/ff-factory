@@ -260,13 +260,17 @@ export interface CellInternalDeps {
   log?: (line: string) => void;
   /** w8913 S3: POST /internal/machine-credential, issue or revoke a machine's credential (server/cellMachines.ts). */
   machineCredential?: (body: unknown) => { status: number; body: unknown };
+  /** S2c: the answer to the hub's `{ boot, after }`, from the cell's notice log (server/cellNotices.ts NoticeLog.answer). */
+  notices?: (body: unknown) => unknown;
+  /** S2c: per login with a grant here, how many things wait on them (the tab bar's count; no titles). */
+  badge?: () => Record<string, number>;
 }
 
 /**
  * The /internal routes a cell answers (§4.5), after CellIdentity.verify passed them (the hub's peer, signed by user
- * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's; POST
- * /internal/machine-credential is S3's; the census, the notices and the badge come with the stages that use them, and
- * answer 404 until then.
+ * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's, POST
+ * /internal/notices and POST /internal/badge S2c's, POST /internal/machine-credential S3's; the census comes with
+ * the stage that uses it, and answers 404 until then.
  */
 export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
   const log = d.log ?? ((line: string) => console.log(line));
@@ -287,6 +291,12 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   if (pathname === '/internal/machine-credential' && req.method === 'POST' && d.machineCredential) {
     const r = d.machineCredential(await d.readJson(req));
     return d.send(res, r.status, r.body);
+  }
+  // S2c: POST, not the plan's GET: the hub's call is signed over the path alone, so its position goes in the body.
+  if (pathname === '/internal/notices' && req.method === 'POST' && d.notices) return d.send(res, 200, d.notices(await d.readJson(req)));
+  if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {
+    await d.readJson(req);
+    return d.send(res, 200, { counts: d.badge() });
   }
   return d.send(res, 404, { error: 'no such internal call' });
 }

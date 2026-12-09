@@ -8862,7 +8862,7 @@ a.wc-pr:hover {
   margin-bottom: var(--s-3);
 }
 
-/* S3: a project's needs-attention count after its name. */
+/* w8913 S2c: what waits on you in a project, after its name. */
 .project-tab-badge {
   min-width: 18px;
   height: 18px;
