@@ -59,6 +59,7 @@ import { Identity, asRequester } from './identity.ts';
 import { routeMcp } from './mcp.ts';
 import { IMAGE_TYPES, SOCKET_PING_MS, WORK_PRIORITIES, asWorkPriority, priorityIndex, type WorkPriority, type ImageInput, type NotifyPrefs, type AnswerRequest, type ReactRequest, type SendMessageRequest } from '../shared/types.ts';
 import { isOpen } from './work.ts';
+import { CHAT_TAIL, cardsOf, chatLines, recentTitles, type ForMe } from '../shared/forMe.ts';
 import { listImages, MEDIA_TYPE, openVideo, parseRange, readImage, VIDEO_FILE } from './images.ts';
 import { VideoPreviews } from './videoPreview.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1045,6 +1046,16 @@ let waitingInputs: { at: number; v: Omit<Parameters<typeof onYou>[0], 'me' | 'or
  * the tab bar's badge (§4.9). A login without a grant here counts nothing.
  */
 function waitingCounts(users: readonly string[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const u of users) {
+    const me = auth.userInfo(u);
+    if (me) out[me.userId] = onYouOf(me).items.length;
+  }
+  return out;
+}
+
+/** What waits on `me` in this project: the list their own Waiting tab shows (onYou), from inputs kept a few seconds. */
+function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): ReturnType<typeof onYou> {
   const now = Date.now();
   if (!waitingInputs || now - waitingInputs.at > 5000) {
     const all = agents.orchestrators.forPage();
@@ -1061,16 +1072,10 @@ function waitingCounts(users: readonly string[]): Record<string, number> {
     };
   }
   const { reviewers, ...input } = waitingInputs.v;
-  const out: Record<string, number> = {};
-  for (const u of users) {
-    const me = auth.userInfo(u);
-    if (!me) continue;
-    // personalOf, not personalFor: counting makes no orchestrator for anyone.
-    const orchestratorId = agents.orchestrators.personalOf(me.userId)?.info.id;
-    const viewer = { userId: me.userId, displayName: me.displayName, reviewer: reviewers.includes(me.userId.toLowerCase()), role: me.role };
-    out[me.userId] = onYou({ ...input, me: viewer, ...(orchestratorId ? { orchestratorId } : {}) }).items.length;
-  }
-  return out;
+  // personalOf, not personalFor: counting makes no orchestrator for anyone.
+  const orchestratorId = agents.orchestrators.personalOf(me.userId)?.info.id;
+  const viewer = { userId: me.userId, displayName: me.displayName, reviewer: reviewers.includes(me.userId.toLowerCase()), role: me.role };
+  return onYou({ ...input, me: viewer, ...(orchestratorId ? { orchestratorId } : {}) });
 }
 
 /** The tab bar for `user` with each project's count of what waits on them (undefined: its cell has not said lately). */
@@ -1786,6 +1791,31 @@ route('GET', '/api/me', async (req) => {
 });
 
 // ---- w8913 (docs/multi-project.md): projects and people. Open to every login: its own tabs. The rest is the admin's.
+// w8925 (docs/master-view.md §4): what this project holds for the signed-in person, for the "All projects" view, which
+// reads it from every project the person holds (a cell's through the hub's proxy, under their own grant). Only their own
+// orchestrator's chat with them and their own onYou list; a read makes no orchestrator.
+route('GET', '/api/for-me', async (req, _p, url) => {
+  const me = auth.userInfo(auth.user(req));
+  if (!me) throw new HttpError(401, 'login required');
+  const after = Number(url.searchParams.get('after') ?? 0);
+  const mine = agents.orchestrators.personalOf(me.userId);
+  const chat = mine ? chatLines(store.readTranscript(mine.info.id, CHAT_TAIL), Number.isFinite(after) ? after : 0) : [];
+  const answer: ForMe = {
+    project: cfg.cellMode?.project ?? HUB_PROJECT,
+    orchestrator: mine ? { id: mine.info.id, status: mine.info.status } : null,
+    chat,
+    cards: cardsOf(onYouOf(me).items),
+    recent: recentTitles(agents.orchestrators.forPage().filter(isOpen), me.userId),
+  };
+  return answer;
+});
+// w8925: the person's own orchestrator here, made on first use as their chat page makes it, for the view's first message.
+route('POST', '/api/for-me/orchestrator', async (req) => {
+  const me = auth.userInfo(auth.user(req));
+  if (!me) throw new HttpError(401, 'login required');
+  const mine = agents.orchestrators.personalFor(me);
+  return { id: mine.info.id, status: mine.info.status };
+});
 route('GET', '/api/projects', async (req) => {
   const username = auth.user(req)!;
   return { projects: tabsWithCounts(username), current: HUB_PROJECT, admin: auth.isAdmin(username) };
