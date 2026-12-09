@@ -77,6 +77,8 @@ export interface TurnLine {
   req: [string, number][];
   models: ModelTok;
   est?: true;
+  /** w8920: not a turn of the session's own but spend it made outside them: the ff-eval script it ran (recordExtra). */
+  ev?: string;
 }
 
 export const TURN_LOG_DIR = 'spend-turns';
@@ -571,6 +573,36 @@ export class SpendStore {
       req: allocs.map((a) => [a.id, a.weight] as [string, number]),
       models: roundModels(models),
       ...(estimated ? { est: true as const } : {}),
+    });
+    this.changed();
+  }
+
+  /**
+   * w8920: spend a session made outside its own turns (an ff-eval run the daemon ran on its credential, machine/evalRuns.ts):
+   * added like one turn of the session, to the request(s) its current turn works on, and to the turn log with `ev` naming it.
+   * The turn's own texts stay for its own result.
+   */
+  recordExtra(sessionId: string, at: string, models: ModelTok, what: string) {
+    const total = sumTok(Object.values(models));
+    if (!(total.usd > 0 || total.in || total.out || total.cr || total.cw)) return;
+    const info = this.ctx.session(sessionId);
+    const s = this.sessionRec(sessionId, info, at);
+    const texts = (this.texts.get(sessionId) ?? []).map((t) => t.text);
+    const items = [...this.ctx.work()];
+    const allocs = attribute(info ?? infoOfRecord(s), items, texts, Date.parse(at) || this.now());
+    this.add({ s, at, models, total, estimated: false, allocs, items, info, account: this.accountOf(info) });
+    const top = Object.entries(models).sort((a, b) => b[1].usd - a[1].usd)[0]?.[0];
+    this.logTurn({
+      at,
+      s: s.id,
+      role: s.role,
+      ...(s.machine ? { m: s.machine } : {}),
+      ...(s.sandbox ? { sb: s.sandbox } : {}),
+      ...(top ? { model: top } : {}),
+      src: 'recorded',
+      req: allocs.map((a) => [a.id, a.weight] as [string, number]),
+      models: roundModels(models),
+      ev: what.slice(0, 80),
     });
     this.changed();
   }

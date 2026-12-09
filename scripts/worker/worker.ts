@@ -515,7 +515,7 @@ async function must(what: string, cmd: string, args: string[], o: Parameters<typ
  */
 export async function copyDaemonCode(src: string, dir: string): Promise<void> {
   const what = 'copying the daemon code';
-  await must(what, 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 package.json package-lock.json | tar -xf - -C "$2"`, 'x', src, dir], { env: await gitFenceEnv(['-C', src, 'archive'], what) });
+  await must(what, 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 'scripts/eval*.ts' 'scripts/*Eval*.ts' package.json package-lock.json | tar -xf - -C "$2"`, 'x', src, dir], { env: await gitFenceEnv(['-C', src, 'archive'], what) });
 }
 
 async function ps(what: string, script: string, timeoutMs = 5 * 60_000): Promise<string> {

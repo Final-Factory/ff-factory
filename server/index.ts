@@ -3639,6 +3639,21 @@ bus.on('event', (e: ServerEvent) => {
 machines.onUsage = (id, account, u) => usage.report(id, account, u);
 for (const s of sessions.sessions.values()) usage.recordCost(s.info.id, s.info.costUsd); // baselines
 sessions.events.on('result', (s: { info: { id: string; costUsd: number } }) => usage.recordCost(s.info.id, s.info.costUsd));
+// w8920: an ff-eval run's spend (machine/evalRuns.ts), a model eval a machine's daemon ran on a worker's own Claude login:
+// charged to the worker's request like its own turns, and to the day's total.
+machines.evalCost = (sessionId, msg) => {
+  const usd = Number.isFinite(msg.usd) && msg.usd > 0 ? Math.min(msg.usd, 1000) : 0;
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  const models: Record<string, { in: number; out: number; cr: number; cw: number; usd: number }> = {};
+  for (const [m, t] of Object.entries(msg.models ?? {}).slice(0, 8)) models[String(m).slice(0, 60)] = { in: n(t?.in), out: n(t?.out), cr: n(t?.cr), cw: n(t?.cw), usd: n(t?.usd) };
+  const summed = Object.values(models).reduce((a, t) => a + t.usd, 0);
+  // the per-model figures when they add up to the run's dollars, else the run's totals on one line
+  const charged = Object.keys(models).length && Math.abs(summed - usd) < 0.01 ? models : { [String(Object.keys(msg.models ?? {})[0] ?? 'eval').slice(0, 60)]: { in: n(msg.tokens?.in), out: n(msg.tokens?.out), cr: n(msg.tokens?.cr), cw: n(msg.tokens?.cw), usd } };
+  const at = new Date(Number.isFinite(msg.at) ? msg.at : Date.now()).toISOString();
+  spend.recordExtra(sessionId, at, charged, `ff-eval ${String(msg.script).slice(0, 40)} ${String(msg.runId).slice(0, 40)}`);
+  usage.recordExtra(usd);
+  console.log(`ff-eval: ${sessionId} ran ${String(msg.script).slice(0, 40)} (run ${String(msg.runId).slice(0, 40)}): ${msg.calls} model call(s), $${usd.toFixed(2)}, charged to its request`);
+};
 // The SDK's rate_limit_event (the API's rate-limit headers on the session's own requests) raises its token's meter between polls (w739).
 sessions.events.on('rateLimit', (s: { info: { account?: string } }, info: { rateLimitType?: string; utilization?: number; resetsAt?: number }) => usage.noteRateLimit(s.info.account, info));
 agents.usageLines = () => {

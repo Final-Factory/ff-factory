@@ -32,6 +32,7 @@ import { secretEnvNames } from '../shared/secretShapes.ts';
 import type { Config } from '../server/config.ts';
 import type { SessionInfo } from '../shared/types.ts';
 import { SCENARIOS, type Call } from './promptEval.fixtures.ts';
+import { evalBudgetLeft, evalSpent, tokensOf } from './evalSpend.ts';
 
 // The model's own login stays; every other credential (GitHub, the portal's tokens) is taken out of its environment.
 const modelEnv: Record<string, string | undefined> = { ...process.env };
@@ -117,6 +118,7 @@ async function trial(append: string, toolDefs: { name: string; description: stri
         settingSources: [],
         persistSession: false,
         maxTurns: 8,
+        maxBudgetUsd: evalBudgetLeft(), // the ff-eval run's cap (w8920); none in a person's own shell
         env: modelEnv,
         abortController: abort,
         ...agentProcessOptions(),
@@ -126,6 +128,7 @@ async function trial(append: string, toolDefs: { name: string; description: stri
       if (m.type === 'result') {
         const u = m.usage as unknown as Record<string, number>;
         usage = { input: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0), output: u.output_tokens ?? 0, cost: m.total_cost_usd ?? 0 };
+        await evalSpent(m.total_cost_usd ?? 0, tokensOf(u), model); // charged to the worker's request by ff-eval (w8920)
       }
     }
   } catch (e) {

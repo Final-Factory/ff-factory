@@ -90,7 +90,7 @@ import { ISOLATION_VALUES, ISOLATION_VAR, healWorkerHomes, isolationSetting } fr
 import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
-import { copyTree, removeTree, run } from '../server/proc.ts';
+import { copyTree, killTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, helperReadInFlight, pinnedClaude, pinnedClaudePathDir, probeBaseline } from './baseline.ts';
 import { auditLine } from './portalSshAudit.ts';
 import { readPortalSshAudit, type PortalSshConfig } from './portalSshAuditRead.ts';
@@ -138,6 +138,8 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
+import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
+import { installEvalShim } from './evalCli.ts';
 import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
@@ -645,6 +647,11 @@ export interface DaemonConfig {
    * `ops_worker machine_update long_runs`; warn or off is the way back.
    */
   longRuns?: 'off' | 'warn' | 'on';
+  /**
+   * w8920: the eval route (machine/evalRuns.ts, `ff-eval`): the daemon runs an allowed model eval for a worker on that worker's
+   * own Claude credential, charged to its request. On unless "off".
+   */
+  evalRuns?: 'off' | 'on';
   /** The sandbox pool (add_machine sandbox_root and limits; docs/machines.md "Machine sandboxes"); the portal's welcome overrides it. */
   sandboxes?: SandboxPoolSettings;
   /** Stop a sandbox editor after this long without agent activity there (default 120; 0: never). */
@@ -3396,6 +3403,8 @@ export class Daemon {
       installLeftoversShim(bin, node, undefined, undefined, cleanupFactsFile(appDirOfConfig(this.cfg)));
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
       installPrShim(bin, node);
+      // ff-eval (w8920): a model eval on the worker's own Claude login, run here (machine/evalRuns.ts).
+      installEvalShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
       // w7004 step 6: it runs the agents' pinned python once placed; whether it is wanted comes from the computer's PATH.
       // w7004 step 6d: each folder it is written in is kept, so a late hit on the agents' python rewrites it there.
@@ -3763,7 +3772,8 @@ export class Daemon {
       key: this.rpcKey,
       infoFile: rpcInfoFile(appDirOfConfig(this.cfg)),
       alsoInfoFile: legacyRpcInfoFile(appDirOfConfig(this.cfg)),
-      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers() },
+      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers(), ...this.evalRunsHandlers() },
+      bodyLimits: { 'eval/run': EVAL_BODY_LIMIT },
       ...(this.cfg.root ? { benchLock: benchLockDir(this.cfg.root) } : {}),
       log: (line) => log(line),
     });
@@ -5531,6 +5541,27 @@ export class Daemon {
    * clone, slots.json and the lock. Registered whatever the setting, so a flip needs no restart: "off" answers 409, and the
    * worker runs it itself. A take's slot gets its own CARGO_HOME, seeded from the machine's before the answer.
    */
+  /**
+   * w8920: `eval/run` (machine/evalRuns.ts): an allowed eval script from this daemon's own code, on the credential of the
+   * caller session's launch spec (sent with each turn, so held while it is the daemon's), its spend charged to that session's
+   * request through the portal (eval_cost) like the session's own turns.
+   */
+  private evalRunsHandlers(): Record<string, RpcHandler> {
+    const appDir = appDirOfConfig(this.cfg);
+    const root = this.cfg.root;
+    const bash = process.platform === 'win32' && root && fs.existsSync(agentGitBash(root)) ? agentGitBash(root) : undefined;
+    return evalRunsRpcHandlers({
+      dir: path.join(appDir, 'eval-runs'),
+      credential: (session) => credentialOf(this.entries.get(session)?.spec?.env),
+      charge: (caller, r) =>
+        this.out({ type: 'eval_cost', sessionId: caller.session, runId: r.id, script: r.script, usd: r.spend.usd, tokens: { in: r.spend.in, out: r.spend.out, cr: r.spend.cr, cw: r.spend.cw }, models: r.spend.models, calls: r.spend.calls, at: Date.now() }),
+      mode: () => (this.cfg.evalRuns === 'off' ? 'off' : 'on'),
+      env: { ...process.env, ...(bash ? { CLAUDE_CODE_GIT_BASH_PATH: bash } : {}) },
+      killTree: (child) => (child.pid ? killTree(child.pid, 5000).catch(() => undefined) : undefined),
+      log: (l) => log(l),
+    });
+  }
+
   private ffuSlotHandlers(): Record<string, RpcHandler> {
     const root = this.cfg.root;
     if (!root) return {};

@@ -240,7 +240,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w8518 (no bump): `remove_gone_now` (portal to daemon) and `remove_gone_result` (daemon to portal), both new; an older daemon
 // has no case for remove_gone_now and drops it (the worker's firewall_remove_gone ends at its 22-minute limit saying the
 // daemon is older), and an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '7b9edb39606be671' };
+// w8920 (no bump): `eval_cost` (daemon to portal, new): what an ff-eval run spent, for the session's request; an older portal has
+// no case for it and drops it (the run is not charged), and an older daemon has no eval/run route, so none comes.
+const DECIDED = { protocol: 9, fingerprint: 'ca68121875d4444b' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
