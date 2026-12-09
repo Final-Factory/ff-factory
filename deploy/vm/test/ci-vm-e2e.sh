@@ -737,16 +737,25 @@ printf '{"v":1,"action":"%s","id":"%s","name":"CI cell","port":%s,"publicUrl":"h
 mv /srv/fff/data/cell-requests/.$2.tmp /srv/fff/data/cell-requests/$2.json
 SH
 }
-cell_result() { # ID: the answer, read and removed as the hub does
-  wait_for 300 "fff-cell's answer for $1" g "sudo test -f /srv/fff/data/cell-results/$1.json"
-  [ "$(g "sudo stat -c '%a %U' /srv/fff/data/cell-results/$1.json")" = "600 fff" ] || fail "the answer for $1 is not 0600 fff"
-  g "sudo test ! -e /srv/fff/data/cell-requests/$1.json" || fail "the request for $1 is still there after its answer"
-  g "sudo -u fff cat /srv/fff/data/cell-results/$1.json && sudo -u fff rm -f /srv/fff/data/cell-results/$1.json"
+# The running hub reads each answer file and removes it within 5 s (server/cellRequests.ts), as fast as a test could look
+# (the first run of this leg lost that race), so the answer is read from fff-cell's journal, where it logs each one.
+cell_answers() { # ID: every answer fff-cell gave for ID, oldest first, one JSON object a line
+  g 'sudo journalctl -u fff-cell-apply.service --no-pager -o cat' | sed -n 's/^.* fff: cell answer: //p' | jq -c --arg id "$1" 'select(.id == $id)'
 }
+cell_answered() { [ "$(cell_answers "$1" | wc -l)" -gt "$2" ]; } # ID SEEN: an answer past the SEEN ones
+cell_result() { # ID SEEN: the newest answer, once the request is gone and the hub has read and removed its file
+  wait_for 300 "fff-cell's answer for $1" cell_answered "$1" "$2"
+  g "sudo test ! -e /srv/fff/data/cell-requests/$1.json" || fail "the request for $1 is still there after its answer"
+  wait_for 30 "the hub reading the answer for $1" g "sudo test ! -e /srv/fff/data/cell-results/$1.json"
+  cell_answers "$1" | tail -n 1
+}
+cell_log() { g 'sudo journalctl -u fff-cell-apply.service --no-pager -o cat -n 40'; }
+seen=$(cell_answers e2e-cell | wc -l)
 cell_request create e2e-cell 7411
-res=$(cell_result e2e-cell)
+res=$(cell_result e2e-cell "$seen")
 echo "MEASURE the create answer: $res"
-[ "$(jq -r '[.v, .action, .id, .ok] | map(tostring) | join(" ")' <<<"$res")" = "1 create e2e-cell true" ] || fail "the create answer is not ok: $res"
+[ "$(jq -r '[.v, .action, .id, .ok] | map(tostring) | join(" ")' <<<"$res")" = "1 create e2e-cell true" ] || fail "the create answer is not ok: $res; fff-cell-apply's journal: $(cell_log)"
+g 'sudo journalctl -u fff-portal.service -b --no-pager -o cat' | matches -F 'w8913: the cell "e2e-cell": create done' || fail "the hub did not log the create answer it read"
 [ "$(g 'systemctl is-active fff-cell@e2e-cell.service')" = active ] || fail "fff-cell@e2e-cell is not active: $(g 'sudo journalctl -u fff-cell@e2e-cell --no-pager -n 30')"
 g 'curl -fsS -m 10 http://127.0.0.1:7411/api/health' | matches . || fail "the cell does not answer its /api/health on 7411"
 [ "$(g 'sudo stat -c "%a %U" /srv/fff/projects/e2e-cell')" = "700 fff-e2e-cell" ] || fail "the cell's folder is not 0700 fff-e2e-cell: $(g 'sudo stat -c "%a %U" /srv/fff/projects/e2e-cell')"
@@ -755,13 +764,15 @@ if g 'sudo -u fff ls /srv/fff/projects/e2e-cell' >/dev/null 2>&1; then fail "the
 if g 'sudo -u fff-e2e-cell ls /srv/fff/data' >/dev/null 2>&1; then fail "the cell's account can list the hub's data folder"; fi
 g 'sudo fffctl cell list' | matches 'e2e-cell.*7411.*active' || fail "fffctl cell list does not show e2e-cell active on 7411: $(g 'sudo fffctl cell list')"
 # A request that is not one gets a refusal, and nothing is made.
+seen=$(cell_answers e2e-bad | wc -l)
 cell_request create e2e-bad 80
-res=$(cell_result e2e-bad)
+res=$(cell_result e2e-bad "$seen")
 echo "MEASURE the refused answer: $res"
 [ "$(jq -r .ok <<<"$res")" = false ] && [ -n "$(jq -r '.error // empty' <<<"$res")" ] || fail "a request for port 80 was not refused with an error: $res"
 if g 'id fff-e2e-bad' >/dev/null 2>&1 || g 'sudo test -e /srv/fff/projects/e2e-bad'; then fail "the refused request made an account or a folder"; fi
+seen=$(cell_answers e2e-cell | wc -l)
 cell_request archive e2e-cell 7411
-res=$(cell_result e2e-cell)
+res=$(cell_result e2e-cell "$seen")
 echo "MEASURE the archive answer: $res"
 [ "$(jq -r '[.action, .ok] | map(tostring) | join(" ")' <<<"$res")" = "archive true" ] || fail "the archive answer is not ok: $res"
 [ "$(g 'systemctl is-active fff-cell@e2e-cell.service' || true)" != active ] || fail "fff-cell@e2e-cell is still active after its archive"
