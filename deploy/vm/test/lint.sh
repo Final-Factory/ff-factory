@@ -91,6 +91,9 @@ if [ "$units" = 1 ]; then
   id fff-agent >/dev/null 2>&1 || useradd --system --user-group fff-agent
   # verify instantiates a template as test_instance: fff-cell@.service's User=fff-%i is then fff-test_instance (w8913).
   id fff-test_instance >/dev/null 2>&1 || useradd --system --user-group fff-test_instance
+  # The e2e cell's agents' units (fff-cell agent-units e2e-cell, w8913 S2c): its socket's owner and its agents' account.
+  id fff-e2e-cell >/dev/null 2>&1 || useradd --system --user-group fff-e2e-cell
+  id fff-e2e-cell-agent >/dev/null 2>&1 || useradd --system --user-group fff-e2e-cell-agent
   # The guest's units as install.sh writes them (the templates rendered), then the host's.
   FFF_UNITS_OUT=$tmp deploy/vm/test/fff-units.test.sh >/dev/null
   cp deploy/vm/host/units/* "$tmp/"

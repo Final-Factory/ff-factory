@@ -330,7 +330,7 @@ agent_setup() {
   run_cmd install -d -m 0700 -o "$AGENT_USER" -g "$AGENT_USER" "$AGENT_ROOT" "$AGENT_ROOT/home" || return 1
   local u=""
   u+=$(render_unit "$here/units/fff-agent-views.service.in" FFF_ROOT FFF_LIB | write_file /etc/systemd/system/fff-agent-views.service 0644) || return 1
-  u+=$(render_unit "$here/units/fff-agent@.service.in" AGENT_USER AGENT_ROOT FFF_ROOT FFF_LIB "BASE_PATH=${BASE_PATH:-$FFF_ROOT/base}" | write_file /etc/systemd/system/fff-agent@.service 0644) || return 1
+  u+=$(render_unit "$here/units/fff-agent@.service.in" AGENT_USER AGENT_ROOT FFF_ROOT FFF_LIB "BASE_PATH=${BASE_PATH:-$FFF_ROOT/base}" "PORTAL_DIR=$FFF_ROOT" AGENT_UNIT=fff-agent AGENT_VIEWS=/run/fff-agent-views | write_file /etc/systemd/system/fff-agent@.service 0644) || return 1
   u+=$(write_file /etc/systemd/system/fff-agent.socket 0644 <"$here/units/fff-agent.socket") || return 1
   [ -z "$u" ] || run_cmd systemctl daemon-reload || return 1
   run_cmd systemctl enable fff-agent-views.service || return 1

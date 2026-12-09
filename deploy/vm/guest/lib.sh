@@ -84,6 +84,8 @@ install_scripts() {
   # (w612), /usr/bin/scp and sftp as itself over fff-ops-scp-ssh; its fff-machine-ssh (w676), through fff-ops-priv.
   for f in ssh fffctl scp sftp fff-machine-ssh; do [ -z "$(write_file "$FFF_LIB/ops-bin/$f" 0755 <"$src/ops-bin/$f")" ] || c+=" ops-bin/$f"; done
   [ -z "$(write_file /usr/local/sbin/fffctl 0755 <"$src/fffctl")" ] || c+=" fffctl"
+  # The agents' unit template: fff-cell renders each project cell's fff-<id>-agent@.service from it (w8913 S2c).
+  [ -z "$(write_file "$FFF_LIB/units/fff-agent@.service.in" 0644 <"$src/units/fff-agent@.service.in")" ] || c+=" units/fff-agent@.service.in"
   echo "${c# }"
 }
 

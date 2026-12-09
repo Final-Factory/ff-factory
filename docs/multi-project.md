@@ -451,17 +451,39 @@ put the running instances on BEAST under the hub before their data moves.
   (0700, the cell's) with `config data secrets home`, `secrets/hub-secret` copied from the hub's, the vault key (root's,
   0600), `config.json` only when missing (a repair rewrites `cellMode` and `publicUrl` alone and refuses another port).
   It records the cell in `/etc/fff/cells/<id>/cell.json`, closes `/srv/fff/{data,secrets,config,home}` to other
-  accounts, enables and starts `fff-cell@<id>` and waits up to 2 minutes for its `/api/health`. **archive** stops and
-  disables the unit and keeps the folder, the account, the key and the port.
+  accounts, makes or repairs its agents (below), enables and starts `fff-cell@<id>` and waits up to 2 minutes for its
+  `/api/health`. **archive** stops and disables the unit and its agents' units and keeps the folder, the accounts, the
+  key and the port.
 - **The unit.** The hub's release, node and hardening, plus `TemporaryFileSystem=/srv/fff` with the release (read only)
   and the cell's own folder bound in: a cell sees nothing else of `/srv/fff`. `MemoryMax=1G` is a guess, not S2's
   measurement. `fff-cell@` does not match the hub's `fff-agent@*.service` stop.
-- **No agents yet (refused, no fallback).** A cell cannot start an agent: no `FFF_AGENT_SOCKET`, `NoExecPaths` on `/srv`,
-  `/tmp`, `/run`, `/dev/shm` and `/home` (so neither the release's Agent SDK binary nor anything the cell writes runs),
-  and the hub's agent and ops machinery hidden. What is left: the `fff-<id>-agent` account, its socket, unit and views
-  rendered from `fff-agent@.service.in` and `fff-agent-views`, `fff-agent-launch` taking the cell's paths, the server
-  refusing in cell mode instead of falling back to its own account, and lifting `NoExecPaths`. One known gap of the
-  exec fence: a process can still run code from a memfd.
+- **Its agents (no fallback).** `create` makes the cell's agents' account `fff-<id>-agent` (nologin, its own group,
+  never sharing a uid or group with `fff`, `fff-<id>` or `fff-agent`), its folder `/srv/fff-cell-agents/<id>` (the
+  agents' working folder and home, 0700) and three units in `/etc/systemd/system`: `fff-<id>-agent.socket`
+  (`/run/fff-<id>-agent/claude.sock`, 0600 `fff-<id>`), `fff-<id>-agent@.service`, rendered from the hub's
+  `fff-agent@.service.in` (`install_scripts` keeps a copy in `/usr/local/lib/fff/units`), and
+  `fff-<id>-agent-views.service`, which runs `fff-agent-views start <id>`. The views are idmapped binds of the release
+  and of the cell's own `base`, `config`, `data`, `home/.claude` and `data/orchestrator-memory`. Each source must be the
+  cell's account's real folder (no link, its realpath, owned by `fff-<id>`), and a missing one is made as that account.
+  Inside an agent's unit `/srv/fff` is empty except for those views: nothing of `/srv/fff/data`, the hub's secrets or
+  home, or another cell. The unit has the hub agent's hardening and its own pid namespace. `fff-agent-launch` takes the
+  cell's folder from the unit (`PORTAL_DIR`, `AGENT_UNIT`): an agent's folder must be under the cell's folder or the
+  release. Its fence probe also reports the hub's folders and `/etc/fff/cells`. None of these names matches
+  `fff-agent@*.service`. `create` is a repair: it rewrites a unit only when it differs, restarts the views and the socket
+  only when changed or down, and checks the views (`fff-agent-views check <id>`) before the cell starts. `archive`
+  disables the socket and the views and stops every `fff-<id>-agent@` instance. `fff-cell restart-running` repairs
+  each running cell's agents too, so cells made before this get them at the next deploy.
+- **The portal's side.** `fff-cell@.service` names the socket in `FFF_AGENT_SOCKET` and stops `fff-%i-agent@*.service`
+  before each start and after each stop, as the hub's unit does with its own. `NoExecPaths` is not lifted at all:
+  `/srv`, `/tmp`, `/run`, `/dev/shm` and `/home` stay no-exec for the cell's portal, which only connects to the socket;
+  exec happens in `fff-<id>-agent@.service` alone. In cell mode (`cellMode.project`, server/agentAccount.ts
+  `cellAgentOptions`) every agent goes through that socket, whatever the hub's agent-account mode, switch file or
+  breaker. On any failure before the launcher's OK (no socket, a refused connection, `ERR`, no answer), or a stall after
+  it, nothing starts. The SDK's process errors and exits, the cell's journal logs why, and `notifier.host` alerts the
+  cell's owners once per reason every 6 hours, naming `fffctl cell create <id>` as the repair. The admin hears of it
+  through the cell's notices to the hub (`/internal/notices`, §4.5 and §4.9), not through a path of its own. A cell unit under
+  systemd that names no socket (one from before this) refuses the same way. A cell run by hand outside systemd starts
+  agents as before. One known gap of the exec fence: a process can still run code from a memfd.
 - **Deploys.** After the hub's verify, and after a hub rollback, `fff-update` starts `fff-cell restart-running` in a
   unit of its own: each running cell restarts onto the hub's current release, one at a time, with a 2-minute health
   wait. A cell that does not come back is reported to the dispatcher; the hub is not touched. There is no per-cell

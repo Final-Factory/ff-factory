@@ -7,11 +7,18 @@
 # (7411-7499); the hub serves it at <publicUrl>/p/<id>. fff-cell@<id>.service runs it. Root's record of each cell is
 # $FFF_CELLS_ETC/<id>/cell.json (port, name, state): the port check and `list` read it.
 #
+# A cell's agents (S2c, section 4.7 "no fallback") run as their own account fff-<id>-agent, never as fff-<id>: its portal
+# connects to its own fff-<id>-agent.socket, and each connection starts one fff-<id>-agent@.service (rendered from the
+# hub's fff-agent@.service.in), whose namespace holds the release and the cell's views (fff-<id>-agent-views.service:
+# fff-agent-views start <id>), nothing of /srv/fff/data or another cell's. None of these names matches fff-agent@*.service.
+#
 #   fff-cell create ID --port N [--name NAME] [--public-url URL]
-#                           make or repair the cell: account, folder, the hub's secret, vault key, config; then start it and
-#                           wait for its /api/health. Run again, it repairs and never wipes: config.json is written only when
-#                           missing, and after that only its cellMode and publicUrl are set again.
-#   fff-cell archive ID     stop and disable its unit; its folder, account, key and port stay.
+#                           make or repair the cell: account, folder, the hub's secret, vault key, config, its agents'
+#                           account, units and views; then start it and wait for its /api/health. Run again, it repairs and
+#                           never wipes: config.json is written only when missing, and after that only its cellMode and
+#                           publicUrl are set again.
+#   fff-cell archive ID     stop and disable its unit and its agents' socket, agents and views; its folder, accounts, key
+#                           and port stay.
 #   fff-cell list           one line per cell: id, port, state, unit, name.
 #   fff-cell status ID      the cell's record, unit, folder and health.
 #   fff-cell apply          every request the hub left in data/cell-requests (fff-cell-apply.path): each one acted on,
@@ -19,7 +26,10 @@
 #   fff-cell restart-running
 #                           after a verified deploy or a rollback (fff-update): each running cell restarted onto the current
 #                           release, one at a time, each waited for. A cell that does not come back is logged and told to the
-#                           dispatcher; it never fails or rolls back the hub.
+#                           dispatcher; it never fails or rolls back the hub. Its agents' units are repaired first (a
+#                           release may change the template), as create does.
+#   fff-cell agent-units ID write cell ID's agents' units (socket, views, agent) into the units folder, only when they
+#                           differ, and print "changed" when it wrote; create does it (deploy/vm/test/fff-units.test.sh).
 #
 # Every field of a request is untrusted (fff writes it): the id, port, action and URL are checked, the name keeps printable
 # characters only (64 at most), and no field reaches a shell but as a quoted argument.
@@ -30,6 +40,9 @@ need_root
 load_conf
 
 PROJECTS=$FFF_ROOT/projects
+# The cells' agents' own folders (their HOME and working folder), one per cell, fff-<id>-agent's: never in $FFF_ROOT,
+# which the cell's portal could reach, and hidden from every cell (fff-cell@.service InaccessiblePaths).
+AGENT_CELLS=/srv/fff-cell-agents
 UNITS_DIR=${FFF_UNITS_DIR:-/etc/systemd/system}
 REQ_DIR=$DATA/cell-requests
 RES_DIR=$DATA/cell-results
@@ -40,6 +53,7 @@ SELF=$(readlink -f "$0")
 
 usage() { sed -n '2,/^set -o/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; }
 cell_gecos() { printf 'FF Factory cell %s (w8913)' "$1"; }
+agent_gecos() { printf "FF Factory cell %s's agents (w8913)" "$1"; }
 
 # One change at a time: apply runs create as a child of its own, which finds the lock already held.
 take_lock() {
@@ -154,6 +168,155 @@ ensure_account() {
   # The running cell does not need it: its unit puts an empty $FFF_ROOT in front of everything but the release and its folder.
   command -v setfacl >/dev/null || die "setfacl is missing (the acl package: the guest install.sh installs it)"
   setfacl -m "u:$u:--x" "$FFF_ROOT" || die "setfacl on $FFF_ROOT failed"
+}
+
+# ensure_agent_account ID: the system account fff-<ID>-agent its agents run as (S2c): no login, no password, its own group,
+# in neither fff's nor the cell's; made when missing. One of that name that is not this cell's agents' (GECOS) is refused.
+ensure_agent_account() {
+  local id=$1 u=fff-$1-agent want gecos uid other
+  want=$(agent_gecos "$id")
+  if id "$u" >/dev/null 2>&1; then
+    gecos=$(getent passwd "$u" | cut -d: -f5)
+    [ "$gecos" = "$want" ] || die "an account $u exists that is not cell $id's agents' (\"$gecos\"): refused"
+  else
+    ! getent group "$u" >/dev/null 2>&1 || die "a group $u exists without its account: refused (a leftover? remove it by hand first)"
+    useradd --system --user-group --home-dir "$AGENT_CELLS/$id/home" --no-create-home --shell /usr/sbin/nologin --comment "$want" "$u" >&2 ||
+      die "useradd $u failed"
+    log "made the account $u"
+  fi
+  uid=$(id -u "$u") || die "no account $u"
+  [ "$uid" != 0 ] || die "$u has uid 0"
+  for other in "$FFF_USER" "fff-$id" "${AGENT_USER:-fff-agent}"; do
+    if id "$other" >/dev/null 2>&1; then
+      [ "$uid" != "$(id -u "$other")" ] || die "$u has $other's uid: refused"
+      if id -nG "$u" | tr ' ' '\n' | matches -xF "$(id -gn "$other")"; then die "$u is in $other's group: refused"; fi
+    fi
+  done
+  passwd -l "$u" >/dev/null 2>&1 || true
+}
+
+# agent_root ID: $AGENT_CELLS (root's, 0711) and the cell's agents' folder in it (fff-<id>-agent's, 0700): their working
+# folder; fff-agent-launch makes their home in it.
+agent_root() {
+  local id=$1 u=fff-$1-agent d=$AGENT_CELLS/$1
+  if [ ! -e "$AGENT_CELLS" ] && [ ! -L "$AGENT_CELLS" ]; then mkdir -m 0711 -- "$AGENT_CELLS"; fi
+  { [ ! -L "$AGENT_CELLS" ] && [ -d "$AGENT_CELLS" ] && root_owned "$AGENT_CELLS"; } || die "$AGENT_CELLS is not root's folder (a link, a file, or another's): refused"
+  chmod 0711 -- "$AGENT_CELLS"
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then mkdir -m 0700 -- "$d"; fi
+  { [ ! -L "$d" ] && [ -d "$d" ]; } || die "$d is not a folder"
+  (cd -P -- "$AGENT_CELLS" && [ "$(pwd -P)" = "$AGENT_CELLS" ] && chown -h "$u:$u" -- "./$id" && chmod 0700 -- "./$id") || die "could not give $d to $u"
+}
+
+# unit_file FILE: stdin to FILE (a unit or a drop-in in $UNITS_DIR, root's, 0644) whole, only when it differs. Prints
+# "changed" when it wrote.
+unit_file() {
+  local t
+  t=$(mktemp "$UNITS_DIR/.fff-cell.XXXXXX")
+  cat >"$t" || { rm -f "$t"; die "could not write $1"; }
+  chmod 0644 "$t"
+  if cmp -s "$t" "$1"; then rm -f "$t"; return 0; fi
+  mv -f "$t" "$1" || { rm -f "$t"; die "could not write $1"; }
+  echo changed
+}
+
+# agent_socket_unit ID: cell ID's agents' socket unit.
+agent_socket_unit() {
+  local id=$1 u=fff-$1-agent
+  cat <<EOF
+# fff-cell create (w8913 S2c, docs/multi-project.md 4.7): cell $id's door to its agents' account, as fff-agent.socket is
+# the hub's. No After= or Requires= on any service, on purpose (units/fff-agent.socket): each connection's
+# $u@.service Requires= $u-views.service instead.
+[Unit]
+Description=FF Factory cell $id: its portal's door to its agents' account $u (w8913)
+Documentation=https://github.com/Final-Factory/ff-factory/blob/main/docs/multi-project.md
+
+[Socket]
+# Only the cell's portal account connects (0600, fff-$id). One connection per agent process; one over the cap is dropped,
+# and the cell's portal then starts nothing and alerts (no fallback). 32 a guess: half the hub's, for one project.
+ListenStream=/run/$u/claude.sock
+SocketUser=fff-$id
+SocketGroup=fff-$id
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=32
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+EOF
+}
+# agent_views_unit ID: cell ID's agents' views unit.
+agent_views_unit() {
+  local id=$1 u=fff-$1-agent
+  cat <<EOF
+# fff-cell create (w8913 S2c, docs/multi-project.md 4.7): cell $id's agents' idmapped views of its folder, as
+# fff-agent-views.service is the hub's agents'.
+[Unit]
+Description=FF Factory cell $id: its agents' idmapped views of its folder (w8913)
+Documentation=https://github.com/Final-Factory/ff-factory/blob/main/docs/multi-project.md
+RequiresMountsFor=$FFF_ROOT
+# A failed mount is tried again, 5 times in 10 minutes; meanwhile the cell's agents do not start (no fallback).
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$FFF_LIB/fff-agent-views start $id
+ExecStop=-$FFF_LIB/fff-agent-views stop $id
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# agent_units ID: the cell's agents' three units, written when they differ, systemd reloaded then; prints "changed" when it
+# wrote. fff-<id>-agent@.service is the hub's template (fff-agent@.service.in, install_scripts copies it to $FFF_LIB/units)
+# with the cell's account, folders and views; the socket (only the cell's account connects) and the views are written here.
+agent_units() {
+  local id=$1 u=fff-$1-agent tpl=$FFF_LIB/units/fff-agent@.service.in c=""
+  [ -f "$tpl" ] || die "no $tpl (fffctl update or install.sh installs it with the scripts)"
+  c+=$(render_unit "$tpl" "AGENT_USER=$u" "AGENT_ROOT=$AGENT_CELLS/$id" FFF_ROOT FFF_LIB "BASE_PATH=$PROJECTS/$id/base" \
+    "PORTAL_DIR=$PROJECTS/$id" "AGENT_UNIT=$u" "AGENT_VIEWS=/run/$u-views" | unit_file "$UNITS_DIR/$u@.service") || exit 1
+  c+=$(agent_socket_unit "$id" | unit_file "$UNITS_DIR/$u.socket") || exit 1
+  c+=$(agent_views_unit "$id" | unit_file "$UNITS_DIR/$u-views.service") || exit 1
+  [ -z "$c" ] || { sc daemon-reload || die "systemctl daemon-reload failed after writing $id's agents' units"; echo changed; }
+}
+
+# agents_up ID: the cell's agents' account, folder and units, then their views mounted and checked and their socket
+# listening (each enabled; restarted when its unit changed or it is not running). Fails when any is not right: the cell's
+# portal then starts no agent, and says so.
+agents_up() {
+  local id=$1 u=fff-$1-agent out changed
+  ensure_agent_account "$id"
+  agent_root "$id"
+  changed=$(agent_units "$id") || exit 1
+  [ -z "$changed" ] || log "cell $id: its agents' units changed"
+  out=$(sc enable "$u-views.service" "$u.socket" 2>&1) || die "could not enable $u-views.service and $u.socket: ${out##*$'\n'}"
+  if [ -n "$changed" ] || ! sc is-active --quiet "$u-views.service"; then
+    sc reset-failed "$u-views.service" >/dev/null 2>&1 || true
+    out=$(sc restart "$u-views.service" 2>&1) || die "$u-views.service did not start: ${out##*$'\n'} (journalctl -u $u-views)"
+  fi
+  "$FFF_LIB/fff-agent-views" check "$id" || die "cell $id's agents' views are not right (above; journalctl -u $u-views)"
+  if [ -n "$changed" ] || ! sc is-active --quiet "$u.socket"; then
+    out=$(sc restart "$u.socket" 2>&1) || die "$u.socket did not start: ${out##*$'\n'} (journalctl -u $u.socket)"
+  fi
+}
+
+# agents_down ID: the cell's agents stopped: their socket and views disabled and stopped, every instance ended. A cell made
+# before its agents had units (S2c) has none to stop.
+agents_down() {
+  local id=$1 u=fff-$1-agent out
+  if [ -f "$UNITS_DIR/$u.socket" ]; then
+    out=$(sc disable --now "$u.socket" 2>&1) || die "could not stop $u.socket: ${out##*$'\n'}"
+  fi
+  sc stop "$u@*.service" >/dev/null 2>&1 || true
+  if [ -f "$UNITS_DIR/$u-views.service" ]; then
+    out=$(sc disable --now "$u-views.service" 2>&1) || die "could not stop $u-views.service: ${out##*$'\n'}"
+  fi
 }
 
 # hub_closed: the hub's own folders are closed to every other account before a cell's account can pass through $FFF_ROOT
@@ -318,6 +481,8 @@ cmd_create() {
   # Recorded (and its port taken) once its folder, secret and config are there.
   record "$id" "$port" "$name" active
   hub_closed
+  # Its agents' socket listens before its portal (re)starts, so its first agent finds it.
+  agents_up "$id"
   sc reset-failed "fff-cell@$id.service" >/dev/null 2>&1 || true
   if [ -n "$changed" ] && sc is-active --quiet "fff-cell@$id.service"; then
     log "cell $id:$changed changed; restarting it"
@@ -327,7 +492,7 @@ cmd_create() {
     out=$(sc enable --now "fff-cell@$id.service" 2>&1) || die "fff-cell@$id.service did not start: ${out##*$'\n'} (journalctl -u fff-cell@$id)"
   fi
   wait_health "$id" "$port" || die "$(health_problem "$id" "$port") (journalctl -u fff-cell@$id)"
-  log "cell $id runs on 127.0.0.1:$port as fff-$id"
+  log "cell $id runs on 127.0.0.1:$port as fff-$id; its agents as fff-$id-agent"
 }
 
 cmd_archive() {
@@ -338,8 +503,9 @@ cmd_archive() {
   [ -f "$FFF_CELLS_ETC/$id/cell.json" ] || die "there is no cell $id"
   take_lock
   out=$(sc disable --now "fff-cell@$id.service" 2>&1) || die "could not stop fff-cell@$id.service: ${out##*$'\n'}"
+  agents_down "$id"
   record "$id" "$(rec_get "$id" port)" "$(rec_get "$id" name)" archived
-  log "cell $id archived: its unit is stopped and disabled; $PROJECTS/$id, the account fff-$id and its key stay"
+  log "cell $id archived: its unit and its agents' socket, agents and views are stopped and disabled; $PROJECTS/$id, the accounts fff-$id and fff-$id-agent and its key stay"
 }
 
 cmd_list() {
@@ -364,6 +530,7 @@ cmd_status() {
   echo "  unit:    fff-cell@$id.service $(sc is-active "fff-cell@$id.service" 2>/dev/null || true), $(sc is-enabled "fff-cell@$id.service" 2>/dev/null || true)"
   echo "  folder:  $(stat -c '%U %a' "$PROJECTS/$id" 2>/dev/null || echo missing) $PROJECTS/$id"
   echo "  key:     $(stat -c '%U %a' "$FFF_CELLS_ETC/$id/vault.key" 2>/dev/null || echo missing) $FFF_CELLS_ETC/$id/vault.key"
+  echo "  agents:  fff-$id-agent.socket $(sc is-active "fff-$id-agent.socket" 2>/dev/null || true), $(sc is-enabled "fff-$id-agent.socket" 2>/dev/null || true); views $(sc is-active "fff-$id-agent-views.service" 2>/dev/null || true); account fff-$id-agent $(id -u "fff-$id-agent" 2>/dev/null || echo missing)"
   if h=$(curl -fsS -m 5 "http://127.0.0.1:$port/api/health" 2>/dev/null); then
     echo "  health:  answers ($(printf '%s' "$h" | jq -r '"sha \(.sha // "?")"' 2>/dev/null || echo '?'))"
   else
@@ -468,6 +635,8 @@ cmd_restart_running() {
     id=${u#fff-cell@}
     id=${id%.service}
     port=$(rec_get "$id" port)
+    # Its agents' units from this release's template (and their account, views and socket, for a cell made before S2c).
+    if ! (agents_up "$id"); then failed+=("$id (its agents' units: fffctl cell create $id repairs them)"); fi
     log "cell $id: restarting it onto the current release"
     if ! sc try-restart "$u"; then failed+=("$id (the restart failed)"); continue; fi
     if [ -z "$port" ] || ! wait_health "$id" "$port"; then failed+=("$id (no /api/health within $CELL_HEALTH_WAIT_SEC s)"); continue; fi
@@ -487,6 +656,12 @@ case "${1:-help}" in
   status) shift; cmd_status "$@" ;;
   apply) cmd_apply ;;
   restart-running) cmd_restart_running ;;
+  agent-units)
+    [ $# -eq 2 ] || die "fff-cell agent-units ID"
+    [ -z "$(id_problem "$2")" ] || die "$(id_problem "$2")"
+    take_lock
+    agent_units "$2"
+    ;;
   -h | --help | help) usage ;;
   *) die "unknown command $1 (fff-cell help)" ;;
 esac
