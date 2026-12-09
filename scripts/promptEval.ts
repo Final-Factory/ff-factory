@@ -85,6 +85,7 @@ function render(): { brief: string; tools: { name: string; description: string }
 }
 
 const READS = new Set(['Read', 'Grep', 'Glob']);
+const LOADS = new Set([...READS, 'ToolSearch']); // not the action a trial's report line shows
 
 async function trial(append: string, toolDefs: { name: string; description: string }[], prompt: string) {
   const calls: Call[] = [];
@@ -92,6 +93,9 @@ async function trial(append: string, toolDefs: { name: string; description: stri
   const record: HookCallback = async (input) => {
     const i = input as { tool_name: string; tool_input: Record<string, unknown> };
     calls.push({ tool: i.tool_name, input: i.tool_input });
+    // A worker's machine tools are deferred: ToolSearch loads their schemas, so it runs here as it does for a worker.
+    // Denied, the model never reached mcp__machine__* and every such scenario failed on the harness (w8920 smoke run).
+    if (i.tool_name === 'ToolSearch') return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
     const why = READS.has(i.tool_name)
       ? 'eval: no files here. Decide your next step from what the message tells you.'
       : 'eval: recorded, not run. Say in one line what you would do next, or make your next call.';
@@ -163,7 +167,7 @@ for (const [arm, append] of arms) {
       if (ok) r.pass++;
       r.calls += calls.length;
       r.cost += usage.cost;
-      const act = calls.filter((c) => !READS.has(c.tool))[0];
+      const act = calls.filter((c) => !LOADS.has(c.tool))[0];
       r.firsts.push(`${ok ? 'pass' : 'FAIL'} ${act ? `${act.tool} ${JSON.stringify(act.input).slice(0, 140)}` : '(no action)'}`);
     }
     results[arm][s.id] = r;
