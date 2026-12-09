@@ -725,6 +725,52 @@ g 'sudo rm -f /srv/fff/home/.ssh/fff-pins.ssh; sudo -u fff ssh-keygen -R localho
 echo "ok: the worker's fff-machine-ssh: --check and --key give the portal's public key line, --pin pins a new machine's key only with its own fingerprint, --fix and --data are refused"
 echo "ok: the orchestration worker: its own account, a 2 GiB noexec scratch that fills up alone, a socket only the portal opens, two sudo rights, and Claude Code through the launcher"
 
+step "a project cell (w8913 S2c): made from the hub's request file, answered, archived"
+# As the hub does it (as fff): the cell's secret first, then the request, each written whole and renamed into place.
+cell_request() { # ACTION ID PORT
+  g 'sudo -u fff sh -s' <<SH || fail "could not write the $1 request for $2 as fff"
+set -e
+umask 077
+mkdir -p /srv/fff/secrets/cells
+[ -s /srv/fff/secrets/cells/$2 ] || { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >/srv/fff/secrets/cells/.$2.tmp && mv /srv/fff/secrets/cells/.$2.tmp /srv/fff/secrets/cells/$2; }
+printf '{"v":1,"action":"%s","id":"%s","name":"CI cell","port":%s,"publicUrl":"http://$IP:8790/p/%s","by":"ci","at":"%s"}\n' $1 $2 $3 $2 "\$(date -u +%FT%TZ)" >/srv/fff/data/cell-requests/.$2.tmp
+mv /srv/fff/data/cell-requests/.$2.tmp /srv/fff/data/cell-requests/$2.json
+SH
+}
+cell_result() { # ID: the answer, read and removed as the hub does
+  wait_for 300 "fff-cell's answer for $1" g "sudo test -f /srv/fff/data/cell-results/$1.json"
+  [ "$(g "sudo stat -c '%a %U' /srv/fff/data/cell-results/$1.json")" = "600 fff" ] || fail "the answer for $1 is not 0600 fff"
+  g "sudo test ! -e /srv/fff/data/cell-requests/$1.json" || fail "the request for $1 is still there after its answer"
+  g "sudo -u fff cat /srv/fff/data/cell-results/$1.json && sudo -u fff rm -f /srv/fff/data/cell-results/$1.json"
+}
+cell_request create e2e-cell 7411
+res=$(cell_result e2e-cell)
+echo "MEASURE the create answer: $res"
+[ "$(jq -r '[.v, .action, .id, .ok] | map(tostring) | join(" ")' <<<"$res")" = "1 create e2e-cell true" ] || fail "the create answer is not ok: $res"
+[ "$(g 'systemctl is-active fff-cell@e2e-cell.service')" = active ] || fail "fff-cell@e2e-cell is not active: $(g 'sudo journalctl -u fff-cell@e2e-cell --no-pager -n 30')"
+g 'curl -fsS -m 10 http://127.0.0.1:7411/api/health' | matches . || fail "the cell does not answer its /api/health on 7411"
+[ "$(g 'sudo stat -c "%a %U" /srv/fff/projects/e2e-cell')" = "700 fff-e2e-cell" ] || fail "the cell's folder is not 0700 fff-e2e-cell: $(g 'sudo stat -c "%a %U" /srv/fff/projects/e2e-cell')"
+[ "$(g 'sudo stat -c "%a %U" /etc/fff/cells/e2e-cell/vault.key')" = "600 root" ] || fail "the cell's vault key is not 0600 root"
+if g 'sudo -u fff ls /srv/fff/projects/e2e-cell' >/dev/null 2>&1; then fail "the hub's account can list the cell's folder"; fi
+if g 'sudo -u fff-e2e-cell ls /srv/fff/data' >/dev/null 2>&1; then fail "the cell's account can list the hub's data folder"; fi
+g 'sudo fffctl cell list' | matches 'e2e-cell.*7411.*active' || fail "fffctl cell list does not show e2e-cell active on 7411: $(g 'sudo fffctl cell list')"
+# A request that is not one gets a refusal, and nothing is made.
+cell_request create e2e-bad 80
+res=$(cell_result e2e-bad)
+echo "MEASURE the refused answer: $res"
+[ "$(jq -r .ok <<<"$res")" = false ] && [ -n "$(jq -r '.error // empty' <<<"$res")" ] || fail "a request for port 80 was not refused with an error: $res"
+if g 'id fff-e2e-bad' >/dev/null 2>&1 || g 'sudo test -e /srv/fff/projects/e2e-bad'; then fail "the refused request made an account or a folder"; fi
+cell_request archive e2e-cell 7411
+res=$(cell_result e2e-cell)
+echo "MEASURE the archive answer: $res"
+[ "$(jq -r '[.action, .ok] | map(tostring) | join(" ")' <<<"$res")" = "archive true" ] || fail "the archive answer is not ok: $res"
+[ "$(g 'systemctl is-active fff-cell@e2e-cell.service' || true)" != active ] || fail "fff-cell@e2e-cell is still active after its archive"
+[ "$(g 'systemctl is-enabled fff-cell@e2e-cell.service' || true)" != enabled ] || fail "fff-cell@e2e-cell is still enabled after its archive"
+[ "$(g 'sudo stat -c "%a %U" /srv/fff/projects/e2e-cell/config/config.json')" = "600 fff-e2e-cell" ] || fail "the archived cell's folder or config is gone"
+g 'id fff-e2e-cell' >/dev/null || fail "the archived cell's account is gone"
+health >/dev/null || fail "the hub does not answer after the cell's create and archive"
+echo "ok: a project cell: the hub's request made e2e-cell (its own account, a 0700 folder, its key, active, answering), a bad request was refused, and its archive stopped it and kept its folder and account"
+
 step "update: build beside the running portal, drain, switch, verify"
 before=$(sha_of)
 git -C "$ROOT" -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q --allow-empty -m "ci: an update to install"
