@@ -1359,11 +1359,11 @@ test("w5896: FF Factory's own notices joining a person's turn leave it theirs; t
 test('w8923: the orchestrator brief, the dispatcher brief and every worker brief say how to read a [voice] message', async (t) => {
   const { agents } = await setupOnMachine(t, { people: OWNERS });
   const brief = (agents as unknown as { personalBrief(r: Requester): string }).personalBrief(BEN);
-  assert.ok(brief.includes(`- Voice messages (w8923): ${VOICE_RULE}`), 'the personal brief carries the rule');
-  assert.match(brief, /When you brief a worker on such a message, say its words came by voice/);
+  assert.ok(brief.includes("- Voice messages (w8923): when you brief a worker on a [voice] message"), "the personal brief says to tell the worker");
+  assert.ok(!brief.includes(VOICE_RULE), "the rule itself comes once, from ownerLine");
   // Workers, the dispatcher and standing agents read it through ownerLine, beside the sender rule.
   assert.ok(ownerLine({ ownerName: 'Ben' }).includes(`${SENDER_RULE} ${VOICE_RULE}`));
   assert.ok(ownerLine({}).includes(VOICE_RULE));
-  assert.match(VOICE_RULE, /^A message, or quoted or relayed text, that starts "\[voice: transcribed from speech; …\]"/);
+  assert.match(VOICE_RULE, /^Text starting "\[voice: …\]" was dictated: read it for intent, map misheard names/);
   assert.ok(VOICE_LINE.startsWith('[voice: transcribed from speech; '), 'the rule quotes the line the page sends');
 });

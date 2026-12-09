@@ -178,7 +178,10 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
   // name and a built-in never prefixed: 69 of the orchestrators' failed calls in a week (2026-11-22..29) were a bare
   // list_work or a mcp__sandboxes__Read (trimmed from 300 characters to 162): the dispatcher's measured 29,823, so the cap
   // moved to 29,850.
-  const PROMPT_MAX = 29_850;
+  // w8923 (ben: "indicate at the top of the message that it is voice, so that Claude knows I'm using my voice") gave every
+  // agent's owner line one rule on reading a [voice] message for intent (trimmed from 338 characters to 207; the rest is in
+  // docs/voice.md): the dispatcher's measured 30,057, so the cap moved to 30,075.
+  const PROMPT_MAX = 30_075;
   // w1163: the always-loaded sets now follow measured use (docs/tool-manifest.md); the dispatcher's is 23,436 characters
   // since w1159 gave list_work, list_sandboxes, list_machines and agent_transcript their output options. w1597 gave decide_work
   // its questions (one plain question per decision with its answers, as the person's card asks them; Ben, 2026-10-19: "just ask

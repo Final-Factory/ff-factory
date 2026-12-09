@@ -1524,7 +1524,7 @@ export const SENDER_RULE =
  * shared/replies.ts VOICE_LINE. Every agent reads it, since an orchestrator quotes or relays those words to workers.
  */
 export const VOICE_RULE =
-  'A message, or quoted or relayed text, that starts "[voice: transcribed from speech; …]" was dictated and may hold transcription errors: read it for intent, map misheard names and words to the known requests, people, machines and code, keep the line when you quote or relay those words, and ask back only when the meaning is truly unclear.';
+  'Text starting "[voice: …]" was dictated: read it for intent, map misheard names to the known requests, people and machines, keep the line when you relay it, and ask back only if the meaning is truly unclear.';
 
 /**
  * The lines agents' prompts add about who runs the portal and whose a message is. Several people use the portal, so
