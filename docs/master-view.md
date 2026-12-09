@@ -142,8 +142,20 @@ it.
 5. **The check on the live portal**, desktop and phone: a message that becomes work in a chosen project, its reply
    back, cards from two projects answered; a one-project login sees no master view.
 
-## 9. Open questions
+## 9. Decided
 
-- Is a relay of the person's own words, with a router choosing the project, what Ben wants, or does he want a master
-  agent that converses itself and rewrites messages for each project? Recommended: the relay (§2), with a master
-  agent later on the same parts if he finds it lacking.
+- Relay or master agent: the relay (§2). Ben, 2026-12-09, through his orchestrator: "keep going with master view", with
+  the relay as recommended. A master agent that converses itself can come later on the same parts if he finds it lacking.
+
+## 10. What is built
+
+- `GET /api/for-me` and `POST /api/for-me/orchestrator` in every project (server/index.ts, shared/forMe.ts), #2097.
+- `POST /api/master/route` at the hub (server/masterRouter.ts, shared/masterRoute.ts), #2098. A login without the Final
+  Factory grant reaches it too (`OPEN_WITHOUT_PROJECT`): it names only the projects the caller holds.
+- The view (web/src/master.ts, web/src/components/MasterView.tsx): "All projects" first in the tab bar for a login of two
+  or more projects. The project's own page stays mounted, hidden, under it, so leaving the view is instant. It polls each
+  project's `/for-me` every 4 s while the page is seen (every minute while it is not), and every write is the project's
+  own route through the hub's proxy: the message to the person's own orchestrator, an ask card's button (`/answer`), a
+  wait card's answer (`/message`, as the Waiting tab sends it), an intake approve or decline. Permission, delegation and
+  hand-up cards open in their project. On a phone (under 900 px) a Chat / Waiting switch; on a desktop both side by side.
+- e2e/master.spec.ts, with the login `juggler` (Final Factory and Wingman, with a token) in e2e/server.ts.

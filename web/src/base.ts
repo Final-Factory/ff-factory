@@ -62,6 +62,13 @@ export function isHubPath(path: string): boolean {
   return HUB_PATHS.some((h) => (h.endsWith('/') ? p.startsWith(h) : p === h || p.startsWith(`${h}/`)));
 }
 
+/**
+ * w8925: a URL of another project's API, for the master view (docs/master-view.md), which reads and answers every project
+ * the person holds from one page: `projectBase` is '' for the hub's own project or `/p/<id>` for a cell, `path` the part
+ * after `/api` (`/for-me`).
+ */
+export const projectApi = (projectBase: string, path: string): string => `${projectBase}/api${path}`;
+
 /** A URL of the hub's own (HUB_PATHS), the same from every project's page. */
 export const hub = (path: string): string => path;
 

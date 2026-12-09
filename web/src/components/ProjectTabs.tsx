@@ -3,6 +3,8 @@ import type { ProjectTab } from '../api';
 import { PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { NewProjectForm } from './Projects';
+import { MasterView } from './MasterView';
+import { setMasterOpen, useMasterOpen } from '../master';
 
 /**
  * w8913 (docs/multi-project.md §8, S2b): one tab per project this login can open, along the top of the page, the current
@@ -18,13 +20,27 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const tabs = useStore((s) => s.tabs);
   const admin = useStore((s) => !!s.tabsAdmin);
   const [adding, setAdding] = useState(false);
+  const masterOpen = useMasterOpen();
   useProject();
   if (!tabs || (tabs.length < 2 && !admin)) return <>{children}</>;
+  // w8925 (docs/master-view.md): "All projects", one chat and one Waiting list across them, for a login of two or more.
+  const master = tabs.length >= 2 && masterOpen;
+  const waitingAll = tabs.reduce((n, t) => n + (t.waiting ?? 0), 0);
   return (
     <div className="with-tabs">
       <nav className="project-tabs" aria-label="Projects" data-testid="project-tabs">
+        {tabs.length >= 2 && (
+          <button type="button" className={`project-tab project-tab-all${master ? ' current' : ''}`} onClick={() => setMasterOpen(true)} aria-current={master ? 'page' : undefined} title="Every project: one chat and one Waiting list" data-testid="project-tab-all">
+            <span className="project-tab-name">All projects</span>
+            {waitingAll ? (
+              <span className="project-tab-badge" title={`${waitingAll} waiting on you`}>
+                {waitingAll > 99 ? '99+' : waitingAll}
+              </span>
+            ) : null}
+          </button>
+        )}
         {tabs.map((t) => (
-          <Tab key={t.id} tab={t} current={t.path === PAGE_PATH} />
+          <Tab key={t.id} tab={t} current={!master && t.path === PAGE_PATH} />
         ))}
         {admin && (
           <button type="button" className="project-tab project-tab-add" title="Add a project" aria-label="Add a project" data-testid="project-tab-add" onClick={() => setAdding(!adding)}>
@@ -44,7 +60,13 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
           />
         </div>
       )}
-      <div className="tabs-body">{children}</div>
+      <div className="tabs-body">
+        {master && <MasterView />}
+        {/* The project's own page stays as it was under the view, so going back to it is instant. */}
+        <div className="tabs-project" style={master ? { display: 'none' } : undefined}>
+          {children}
+        </div>
+      </div>
     </div>
   );
 }
@@ -66,6 +88,7 @@ function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
 export function inPage(e: MouseEvent<HTMLAnchorElement>, path: string) {
   if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.defaultPrevented) return;
   e.preventDefault();
+  setMasterOpen(false);
   switchProject(path);
 }
 
