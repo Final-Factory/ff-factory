@@ -5,7 +5,9 @@
 # secrets (the subscription token), optionally review media, as one tar.gz encrypted with age to BACKUP_RECIPIENTS_FILE's
 # public keys, whose private keys are kept off the FFBox host: neither the host nor this VM can open a backup. The vault
 # key ($FFF_VAULT_KEY, /etc/fff/vault.key) is never in it: it lives outside /srv/fff, and the backup refuses to run if a
-# file named like it is inside what it archives. A backup holds the vault's sealed values; the key that opens them is kept
+# file named like it is inside what it archives. The project cells' folders (projects/<id>, w8913 S2c: each cell's config,
+# data with its own vault.json, secrets and home) ride along; their vault keys ($FFF_CELLS_ETC/<id>/vault.key) stay out
+# the same way. A backup holds the vault's sealed values; the key that opens them is kept
 # apart (docs/vault.md, section 8).
 #
 # Sent with sftp to BACKUP_SSH_TARGET (e.g. an account on BEAST over the tailnet) with its own key. The target's host key is
@@ -15,8 +17,12 @@
 # are kept there. What happened is written to $FFF_STATE_DIR/backup.json (fffctl status, the portal's system_status).
 #
 # Restore, with the portal stopped (fffctl prepare-shutdown), on a computer that holds one of the age private keys:
-#   age -d -i key.agekey fff-<host>-<time>.tar.gz.age | tar -xz -C /srv/fff && chown -R fff:fff /srv/fff
+#   age -d -i key.agekey fff-<host>-<time>.tar.gz.age | tar -xz -C /srv/fff --exclude=projects &&
+#     chown -R fff:fff /srv/fff/{config,data,agents,home,secrets}
 # The vault then needs its key back in /etc/fff/vault.key (from the FFBox host's spare copy, docs/vault.md section 8).
+# A cell's folder is its own account's, never fff's: run fffctl cell create ID --port N first (the account, the folder and
+# a new vault key, or the old key put back in $FFF_CELLS_ETC/ID/vault.key), stop it (systemctl stop fff-cell@ID), then
+#   tar -xz -C /srv/fff projects/ID && chown -R fff-ID:fff-ID /srv/fff/projects/ID
 set -o errexit -o nounset -o pipefail
 # shellcheck source=lib.sh
 . "${FFF_LIB:-/usr/local/lib/fff}/lib.sh"
@@ -51,13 +57,17 @@ grep -q '^age1' "$BACKUP_RECIPIENTS_FILE" 2>/dev/null || fail "no age public key
 pin=$(backup_pin_problem)
 [ -z "$pin" ] || fail "$pin"
 
-parts=(config data agents home secrets)
+parts=(config data agents home secrets projects)
 [ "$BACKUP_INCLUDE_REVIEW" != yes ] || parts+=(review)
 existing=()
 for p in "${parts[@]}"; do [ ! -e "$FFF_ROOT/$p" ] || existing+=("$p"); done
 # The vault key never rides along with the vault (w5529): not as the configured file, not as a copy of it.
 case "$(readlink -f "$FFF_VAULT_KEY" 2>/dev/null || echo "$FFF_VAULT_KEY")" in
   "$(readlink -f "$FFF_ROOT")"/*) fail "the vault key $FFF_VAULT_KEY is inside $FFF_ROOT, which the backup archives; move it out first" ;;
+esac
+# Nor do the cells' keys (w8913): their folder is outside, and no file in the archive has a cell key's bytes.
+case "$(readlink -f "$FFF_CELLS_ETC" 2>/dev/null || echo "$FFF_CELLS_ETC")/" in
+  "$(readlink -f "$FFF_ROOT")"/*) fail "the cells' keys ($FFF_CELLS_ETC) are inside $FFF_ROOT, which the backup archives; move them out first" ;;
 esac
 leak=$( (cd "$FFF_ROOT" && find "${existing[@]}" \( -name 'vault.key*' -o -name 'vault-key*' \) -print -quit 2>/dev/null) || true)
 [ -z "$leak" ] || fail "$FFF_ROOT/$leak looks like a copy of the vault key; the backup never holds the key with the vault"
@@ -70,6 +80,7 @@ out=$work/$name
 log "archiving ${existing[*]} to $out"
 set +o pipefail
 tar -C "$FFF_ROOT" --warning=no-file-changed --exclude='data/vault.json.*' --exclude=home/.cache --exclude=home/.npm --exclude=home/.local/share/claude/versions \
+  --exclude='projects/*/data/vault.json.*' --exclude='projects/*/home/.cache' --exclude='projects/*/home/.npm' \
   -czf - "${existing[@]}" | age -R "$BACKUP_RECIPIENTS_FILE" -o "$out"
 codes=("${PIPESTATUS[@]}")
 set -o pipefail
