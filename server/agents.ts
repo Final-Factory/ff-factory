@@ -866,7 +866,7 @@ export class Agents {
   /** w8685: the vault pool a usage gate's ref names, its person and whether it serves now (usageGate.ts poolForRef); wired by index.ts. */
   usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
   /** w8737: the token-out marks (w1745) that hold now, and a person's clear of one ("all", a label, a vault name, the last four); wired by index.ts. */
-  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string }[] };
+  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[] };
   /** One load line per machine (wired by index.ts). */
   machineStatusLines?: () => string[];
   /** The host guard (server/hostHealth.ts); wired by index.ts. */

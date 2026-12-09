@@ -2372,6 +2372,12 @@ export interface PlanUsage {
    * passed counts as 0% either way. Never stored; computed when the numbers are read.
    */
   reading?: { kind: 'persisted' | 'stale'; asOf: string; ageMs: number; why: string };
+  /**
+   * w8924: Claude refused the token itself (an auth or entitlement refusal: organization disabled, subscription revoked, an
+   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a person clears the mark
+   * (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
+   */
+  refused?: { at: string; why: string };
 }
 
 /**
@@ -4440,4 +4446,18 @@ export interface VaultView {
   antigravity?: AgyAccountHealth[];
   /** The Antigravity CLI sign-in in progress on the vault page, if any (w8013). */
   agySignIn?: AgySignInView;
+  /**
+   * w8924: each pooled Claude token's state as the pool reads it, by fingerprint: `pool:ok priority`, `pool:refused` ... and
+   * the line behind it (the meters, or why it is out). `refused`: Claude refuses the token itself, with when and why.
+   */
+  claude?: VaultClaudeState[];
+}
+
+/** w8924: a Claude token's pool state on the vault page. */
+export interface VaultClaudeState {
+  fingerprint: string;
+  /** `pool:ok priority`, `pool:refused`, ... (poolLabel). */
+  label: string;
+  text: string;
+  refused?: { at: string; why: string };
 }

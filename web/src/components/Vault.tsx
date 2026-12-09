@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultView } from '../../../shared/types';
+import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
 import { ApiError, api } from '../api';
 import { toast, toastError } from '../store';
 
@@ -45,7 +45,7 @@ export function VaultSettings() {
       {view.entries.length ? (
         <ul className="vault-list">
           {view.entries.map((e) => (
-            <VaultRow key={e.id} e={e} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)} agy={view.antigravity?.find((g) => g.name === e.name)} onChange={act} />
+            <VaultRow key={e.id} e={e} claude={view.claude?.find((c) => c.fingerprint === e.fingerprint)} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)} agy={view.antigravity?.find((g) => g.name === e.name)} onChange={act} />
           ))}
         </ul>
       ) : (
@@ -91,7 +91,7 @@ export function VaultSettings() {
 type Act = (p: Promise<VaultView>, done: string) => Promise<boolean>;
 const list = (v: string) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
-function VaultRow({ e, people, github, app, gemini, agy, onChange }: { e: VaultEntryMeta; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; agy?: AgyAccountHealth; onChange: Act }) {
+function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e: VaultEntryMeta; claude?: VaultClaudeState; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; agy?: AgyAccountHealth; onChange: Act }) {
   const [rotating, setRotating] = useState(false);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
@@ -129,6 +129,11 @@ function VaultRow({ e, people, github, app, gemini, agy, onChange }: { e: VaultE
         {e.share === 'owner' ? `${owner}'s own work only` : `any run${owner ? ` (${owner}'s)` : ''}`}; {e.roles.join(', ')} on {e.machines.join(', ')}
         {e.disabled ? '; disabled' : ''}; {e.rotatedAt ? `rotated ${e.rotatedAt.slice(0, 10)}` : `added ${e.createdAt.slice(0, 10)}`}
       </div>
+      {e.kind === 'claude' && claude && (
+        <div className={`small ${claude.refused ? 'tone-red' : 'dim'}`} data-testid={`vault-state-${e.name}`}>
+          <span className="mono">{claude.label}</span> {claude.refused ? `Claude refuses this token (since ${claude.refused.at.slice(0, 16).replace('T', ' ')}Z): ${claude.refused.why}. No job starts on it until an owner clears the mark (Refresh usage) or the token is rotated.` : claude.text}
+        </div>
+      )}
       {e.kind === 'github' && <GithubHealth h={github} name={e.name} />}
       {e.kind === 'gemini' && <GeminiHealth h={gemini} />}
       {e.kind === 'antigravity' && <AgyHealth h={agy} />}
