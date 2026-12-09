@@ -537,21 +537,19 @@ export class CellProxy {
 
   private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
-    {
-      for (const [p, body] of [
-        ['/internal/people', { people: this.peopleOf(cell.id) }],
-        ['/internal/project', this.settingsOf(cell.id)],
-      ] as const) {
-        const key = `${cell.id} ${p}`;
-        const text = JSON.stringify(body);
-        const last = this.sent.get(key);
-        if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
-        const r = await this.call(cell, 'PUT', p, body);
-        if (r.status >= 200 && r.status < 300) this.sent.set(key, { at: now, body: text });
-        else {
-          this.sent.delete(key);
-          this.log(`cell ${cell.id}: PUT ${p} failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
-        }
+    for (const [p, body] of [
+      ['/internal/people', { people: this.peopleOf(cell.id) }],
+      ['/internal/project', this.settingsOf(cell.id)],
+    ] as const) {
+      const key = `${cell.id} ${p}`;
+      const text = JSON.stringify(body);
+      const last = this.sent.get(key);
+      if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
+      const r = await this.call(cell, 'PUT', p, body);
+      if (r.status >= 200 && r.status < 300) this.sent.set(key, { at: now, body: text });
+      else {
+        this.sent.delete(key);
+        this.log(`cell ${cell.id}: PUT ${p} failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
       }
     }
   }
