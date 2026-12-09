@@ -130,7 +130,7 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     ['fffctl apikey', /a person's/],
     ['fffctl apikey export w1021-m3', /a person's/],
     ['fffctl user', /a person's/],
-    ['fffctl user add w1021-test', /a person's/],
+    ['fffctl user passwd w1021-test', /a person's/],
     ['fffctl migrate --cut-over', /a person's/],
     ['fffctl migrate --key', /a person's/],
     // w1537: a secret's key or a token as a value never reaches sudo's log.

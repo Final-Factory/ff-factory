@@ -417,12 +417,41 @@ case "${1:-help}" in
         ;;
       probe)
         # w8913: the per-role check of the live portal; it makes and deletes a member login of its own, nothing else.
-        [ $# -eq 6 ] && [ "$3" = --projects ] && [ "$5" = --by ] || refuse "user probe --projects IDS|none --by LOGIN"
+        # --like LOGIN: that probe login holds the projects LOGIN holds (a person's own login is never signed in).
+        if [ $# -eq 6 ] && [ "$3" = --like ] && [ "$5" = --by ]; then
+          [[ $4 =~ ^[A-Za-z0-9._-]{2,32}$ ]] || refuse "not a login id: '${4:0:40}'"
+          case "$6" in ben | lothsahn) ;; *) refuse "--by is ben or lothsahn, whose job this is (not '${6:0:40}')" ;; esac
+          exec "$FFFCTL" user probe --like "$4" --by "$6"
+        fi
+        [ $# -eq 6 ] && [ "$3" = --projects ] && [ "$5" = --by ] || refuse "user probe --projects IDS|none --by LOGIN, or user probe --like LOGIN --by LOGIN"
         [[ $4 =~ ^(none|[a-z0-9][a-z0-9-]{1,31}(,[a-z0-9][a-z0-9-]{1,31}){0,15})$ ]] || refuse "--projects is project ids separated by commas, or none (not '${4:0:60}')"
         case "$6" in ben | lothsahn) ;; *) refuse "--by is ben or lothsahn, whose job this is (not '${6:0:40}')" ;; esac
         exec "$FFFCTL" user probe --projects "$4" --by "$6"
         ;;
-      *) refuse "user list | user delete ID --by LOGIN | user admin ben --by ben | user probe --projects IDS|none --by LOGIN (an owner login, ben's or lothsahn's is a person's: sudo fffctl user delete)" ;;
+      add)
+        # w8913: a new member login of some projects, for Ben, the portal's admin, as Settings > Projects & People adds one
+        # (Ben, 2026-12-09: "we also need a new user for my friend kyle daling (kyled for username) with access to light tree
+        # only"). Its password is random and kept by nobody; never Final Factory (that grant stays Ben's, on that page).
+        if [ $# -eq 9 ] && [ "$6" = --name ] && [ "$8" = --by ]; then
+          add_name=$7 add_by=$9
+        elif [ $# -eq 7 ] && [ "$6" = --by ]; then
+          add_name='' add_by=$7
+        else
+          refuse "user add ID --projects IDS [--name NAME] --by ben"
+        fi
+        [ "$4" = --projects ] || refuse "user add ID --projects IDS [--name NAME] --by ben"
+        [[ $3 =~ ^[A-Za-z0-9._-]{2,32}$ ]] || refuse "not a login id: '${3:0:40}'"
+        case "${3,,}" in ben | lothsahn | hub) refuse "'$3' is a person's own login or a reserved name" ;; esac
+        [[ $5 =~ ^[a-z0-9][a-z0-9-]{1,31}(,[a-z0-9][a-z0-9-]{1,31}){0,15}$ ]] || refuse "--projects is project ids separated by commas (not '${5:0:60}')"
+        if [[ ,$5, == *,final-factory,* ]]; then refuse "a Final Factory login is Ben's to add, on Settings > Projects & People"; fi
+        [ "$add_by" = ben ] || refuse "--by is ben, the portal's admin (not '${add_by:0:40}')"
+        if [ -n "$add_name" ]; then
+          [[ $add_name =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,47}$ ]] || refuse "--name is letters, digits, spaces and . _ - (not '${add_name:0:60}')"
+          exec "$FFFCTL" user add "$3" --projects "$5" --name "$add_name" --by ben
+        fi
+        exec "$FFFCTL" user add "$3" --projects "$5" --by ben
+        ;;
+      *) refuse "user list | user delete ID --by LOGIN | user admin ben --by ben | user probe --projects IDS|none|--like LOGIN --by LOGIN | user add ID --projects IDS [--name NAME] --by ben (an owner login, ben's or lothsahn's is a person's: sudo fffctl user delete)" ;;
     esac
     ;;
   conf)

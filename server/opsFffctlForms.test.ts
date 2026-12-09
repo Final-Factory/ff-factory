@@ -99,5 +99,8 @@ test('fff-ops-priv has a case for exactly the commands the guard lets through, a
   assert.deepEqual([...new Set(real)].sort(), [...new Set(OPS_FFFCTL)].sort(), 'the guard (OPS_FFFCTL) and fff-ops-priv disagree');
   for (const [cmd, f] of Object.entries(FFFCTL_FORMS)) if (!OPS_FFFCTL.includes(cmd)) assert.ok(!real.includes(cmd), `fff-ops-priv has a case for ${cmd}, which is a person's`);
   // The wrapper pins the vault's forms in its source: list, list --names, help, and nothing that changes it.
-  for (const w of FFFCTL_FORMS.vault.changes) assert.ok(!new RegExp(`^\\s+${w}\\)`, 'm').test(main), `fff-ops-priv has a ${w} case`);
+  // (Within its vault case: `user add` is the ops worker's, w8913, `vault add` a person's.)
+  const vault = main.slice(main.indexOf('\n  vault)'), main.indexOf('\n  machine-credential)'));
+  assert.ok(vault.length > 100 && vault.includes('vault list --names'), 'found the vault case');
+  for (const w of FFFCTL_FORMS.vault.changes) assert.ok(!new RegExp(`^\\s+${w}\\)`, 'm').test(vault), `fff-ops-priv has a vault ${w} case`);
 });

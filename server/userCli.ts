@@ -6,6 +6,11 @@
 //   node server/userCli.ts admin ID --by LOGIN [--off]            make a login the portal's admin, or no longer (w8913)
 //   node server/userCli.ts probe --projects IDS|none --by LOGIN    sign a throwaway member login in at the running portal and
 //                                                                 check what it reaches, then delete it (w8913, server/loginProbe.ts)
+//   node server/userCli.ts probe --like LOGIN --by LOGIN           the same, holding the projects that login holds (w8913)
+//   node server/userCli.ts add ID --projects IDS --by LOGIN [--name "Display Name"]
+//                                                                 a new member login of those projects, with a password nobody
+//                                                                 knows: its person sets their own from the one-time link the
+//                                                                 admin makes on Settings > Projects & People (w8913)
 //
 // delete hands the running portal a request (data/login-delete/<id>.json) and prints its answer: the portal holds the
 // login's sessions, settings and orchestrator in memory, so it does the delete itself (server/loginDelete.ts). --by is the
@@ -22,7 +27,7 @@ import { Devices } from './devices.ts';
 import { Projects } from './projects.ts';
 import { describeProbe, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
 
-const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none --by LOGIN';
+const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN | add ID --projects IDS --by LOGIN [--name NAME]';
 const die = (msg: string, code = 2): never => {
   console.error(`user: ${msg}`);
   process.exit(code);
@@ -30,7 +35,7 @@ const die = (msg: string, code = 2): never => {
 
 let parsed;
 try {
-  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' } } });
+  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' } } });
 } catch (e) {
   die(`${(e as Error).message} (${USAGE})`);
 }
@@ -57,6 +62,31 @@ if (sub === 'list') {
   // The portal's own refusal exits 2; no answer from it, 1.
   if (!answer.ok) die(answer.error, answer.noAnswer ? 1 : 2);
   else console.log(answer.lines.join('\n'));
+} else if (sub === 'add') {
+  // w8913: a new login for a person of some projects (Ben, 2026-12-09: "a new user for my friend kyle daling (kyled for
+  // username) with access to light tree only"), as Settings > Projects & People adds one: a member of each project named,
+  // never the admin, with a random password nobody sees or keeps. Its person sets their own from the one-time link the
+  // admin makes on that page (POST /api/admin/people/<id>/link), so no password or link passes through a chat or a log.
+  // The running portal reads the logins on every request; each cell learns of the login when the hub next sends it its
+  // people (at once on the cell's first refusal of it, docs/multi-project.md §4.10).
+  if (args.length !== 2 || o['members-only'] || o.off || o.like) die('add ID --projects IDS --by LOGIN [--name "Display Name"]');
+  const id = args[1];
+  const by = o.by ?? die('--by LOGIN: the person who asked for this login');
+  const auth = new Auth(cfg.dataDir, { trustProxy: false });
+  if (!auth.accounts().some((u) => u.userId === by)) die(`--by ${by}: no such login`);
+  if (auth.accounts().some((u) => u.userId.toLowerCase() === id.toLowerCase())) die(`the login "${id}" exists already (fffctl user list): nothing changed`);
+  const granted = parseProbeProjects(o.projects, new Projects(cfg.dataDir, () => 'hub').list());
+  if (typeof granted === 'string') die(granted);
+  if (!(granted as string[]).length) die('--projects: a login holds at least one project (not none)');
+  if (o.name !== undefined && !/^[\p{L}\p{N}][\p{L}\p{N} .'_-]{0,47}$/u.test(o.name)) die('--name: letters, digits, spaces and . \' _ -, at most 48');
+  try {
+    await auth.setUser(id, randomBytes(32).toString('base64url'), { displayName: o.name }, { admin: false, projects: Object.fromEntries((granted as string[]).map((p) => [p, 'member' as const])) });
+  } catch (e) {
+    die((e as Error).message);
+  }
+  const u = auth.account(id)!;
+  console.log(`${u.userId} ("${u.displayName}") added, projects ${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',')} (asked by ${by})`);
+  console.log(`its password is random and kept by nobody: its person signs in first from the one-time link the admin makes on Settings > Projects & People (${u.userId}: "Link")`);
 } else if (sub === 'admin') {
   // w8913: the portal's admin (docs/multi-project.md §3.2) sees Settings > People and grants projects. The running portal
   // reads users.json on every request (Auth.users()), so this takes effect at once, with no restart. Auth.setGrants
@@ -74,12 +104,20 @@ if (sub === 'list') {
   console.log(`${u.userId} ("${u.displayName}")${u.admin ? ', admin' : ', not admin'}, projects ${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'none'} (asked by ${by})`);
 } else if (sub === 'probe') {
   // w8913: the per-role check (server/loginProbe.ts). The password is made here, used once over loopback, never shown.
-  if (args.length !== 1 || o['members-only'] || o.off) die('probe --projects IDS|none --by LOGIN');
+  if (args.length !== 1 || o['members-only'] || o.off || o.name || (o.like === undefined) === (o.projects === undefined)) die('probe --projects IDS|none --by LOGIN, or probe --like LOGIN --by LOGIN');
   const by = o.by ?? die('--by LOGIN: the person this check is for');
   const auth = new Auth(cfg.dataDir, { trustProxy: false });
   if (!auth.accounts().some((u) => u.userId === by)) die(`--by ${by}: no such login`);
   const all = new Projects(cfg.dataDir, () => 'hub').list();
-  const granted = parseProbeProjects(o.projects, all);
+  // --like: a person's own login is never signed in here (its password is theirs), so the probe holds the same projects.
+  let like: string | undefined;
+  if (o.like !== undefined) {
+    const them = auth.account(o.like) ?? die(`--like ${o.like}: no such login`);
+    if (them.admin || Object.values(them.projects).some((r) => r !== 'member')) die(`--like ${o.like}: an admin's or an owner's login; the probe is a member of each project`);
+    like = Object.keys(them.projects).join(',') || 'none';
+    console.log(`as ${them.userId} holds: ${like}`);
+  }
+  const granted = parseProbeProjects(like ?? o.projects, all);
   if (typeof granted === 'string') die(granted);
   const ids = granted as string[];
   const name = probeName((n) => auth.accounts().some((u) => u.userId.toLowerCase() === n), () => randomBytes(4).toString('hex'));
