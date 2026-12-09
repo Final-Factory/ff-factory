@@ -528,6 +528,8 @@ export interface VaultOptions {
   now?: () => Date;
 }
 
+const HUB_ID = /^[A-Za-z0-9_-]{1,40}$/;
+
 /** Shape-check of a vault file: entries with the fields the code reads. */
 function checkVault(v: unknown): string | undefined {
   const c = checkObject(v);
@@ -535,7 +537,33 @@ function checkVault(v: unknown): string | undefined {
   const f = v as Partial<VaultFile>;
   if (f.version !== 1 || !Array.isArray(f.entries)) return 'not a version 1 vault';
   for (const e of f.entries) if (!e || typeof e.id !== 'string' || typeof e.name !== 'string' || !VAULT_KINDS.includes(e.kind) || !e.sealed || typeof e.keyId !== 'string') return 'an entry is malformed';
+  for (const e of f.entries) if (e.fromHub !== undefined && (!e.fromHub || typeof e.fromHub.id !== 'string')) return 'an entry from the hub is malformed';
   return undefined;
+}
+
+/**
+ * w8926: one Claude entry the hub lends a cell (docs/vault.md §15). id is the hub entry's id; the value is the token
+ * itself, so a LentClaude is never logged, listed or kept outside the cell's sealed vault.
+ */
+export interface LentClaude {
+  id: string;
+  name: string;
+  owner: string;
+  email?: string;
+  share: VaultShare;
+  roles: VaultRole[];
+  machines: string[];
+  value: string;
+}
+
+/** What syncFromHub did, by entry name (never a value). problems: what it could not take, and why. */
+export interface HubSync {
+  added: string[];
+  adopted: string[];
+  rotated: string[];
+  updated: string[];
+  removed: string[];
+  problems: string[];
 }
 
 export class Vault {
@@ -597,7 +625,7 @@ export class Vault {
 
   private meta(e: VaultEntry): VaultEntryMeta {
     const { sealed: _s, keyId: _k, ...meta } = e;
-    return { ...meta, roles: [...meta.roles], machines: [...meta.machines] };
+    return { ...meta, roles: [...meta.roles], machines: [...meta.machines], ...(meta.fromHub ? { fromHub: { ...meta.fromHub } } : {}) };
   }
 
   private find(name: string): VaultEntry {
@@ -808,6 +836,143 @@ export class Vault {
     const { key } = this.key();
     const token = e && key ? this.open(key, e) : undefined;
     return e && token ? { entry: this.meta(e), token } : undefined;
+  }
+
+  /**
+   * w8926: `owner`'s own enabled Claude entries with their values, for the hub to lend a cell they allowed (server/
+   * claudeLending.ts). Only entries they own, and none the hub itself was lent. Never listed or logged.
+   */
+  lendable(owner: string): LentClaude[] {
+    this.reload();
+    const { key } = this.key();
+    if (!key) return [];
+    const out: LentClaude[] = [];
+    for (const e of this.data.entries) {
+      if (e.kind !== 'claude' || e.disabled || e.fromHub || !e.owner || !same(e.owner, owner)) continue;
+      const value = this.open(key, e);
+      if (value) out.push({ id: e.id, name: e.name, owner: e.owner, ...(e.email ? { email: e.email } : {}), share: e.share, roles: [...e.roles], machines: [...e.machines], value });
+    }
+    return out;
+  }
+
+  /**
+   * w8926, on a cell (docs/vault.md §15): make this vault's entries from the hub exactly `items`, in one locked write.
+   * An entry from the hub is found by its hub id and rotated or regranted to match; a new one takes over a local Claude
+   * entry of the same owner with the same value (it is adopted, its name kept) or the same name, else it is added under
+   * the hub's name (`<name>-hub` when a local entry of someone else holds that name). Entries from the hub that are not
+   * in `items` are removed, adopted ones too: the owner withdrew them. `mayOwn` says whether a person may own one here (an
+   * owner of this project); the items of anyone else are refused and theirs removed.
+   */
+  syncFromHub(items: LentClaude[], mayOwn: (person: string) => boolean): HubSync {
+    const out: HubSync = { added: [], adopted: [], rotated: [], updated: [], removed: [], problems: [] };
+    const take: LentClaude[] = [];
+    const ids = new Set<string>();
+    const fps = new Set<string>();
+    for (const i of items) {
+      const why = !HUB_ID.test(i.id)
+        ? 'a malformed hub id'
+        : !NAME.test(i.name)
+          ? 'a malformed name'
+          : ids.has(i.id)
+            ? 'listed twice'
+            : !mayOwn(i.owner)
+              ? `its owner ${i.owner} is not an owner of this project`
+              : valueProblem('claude', i.value);
+      let grantWhy: string | undefined;
+      if (!why) {
+        try {
+          this.checkGrant({ kind: 'claude', owner: i.owner, share: i.share, roles: i.roles, machines: i.machines, ...(i.email ? { email: i.email } : {}) });
+        } catch (e) {
+          grantWhy = (e as Error).message;
+        }
+      }
+      const fp = fingerprintOf(i.value);
+      if (why || grantWhy || fps.has(fp)) {
+        out.problems.push(`${NAME.test(i.name) ? i.name : 'an entry'}: ${why ?? grantWhy ?? 'the same value twice'}`);
+        continue;
+      }
+      ids.add(i.id);
+      fps.add(fp);
+      take.push(i);
+    }
+    const unchanged = (e: VaultEntry, i: LentClaude) =>
+      e.fingerprint === fingerprintOf(i.value) && same(e.owner, i.owner) && (e.email ?? '') === (i.email ?? '') && e.share === i.share && e.roles.join() === i.roles.join() && e.machines.join() === i.machines.map((m) => m.toLowerCase()).join() && !e.disabled;
+    // Nothing to write when every entry is as the hub has it (the hub sends again every ten minutes).
+    this.reload();
+    const now = this.data.entries.filter((e) => e.fromHub);
+    if (now.length === take.length && take.every((i) => now.some((e) => e.fromHub!.id === i.id && unchanged(e, i)))) return out;
+    return this.change((key) => {
+      const at = this.now();
+      const grant = (e: VaultEntry, i: LentClaude) => {
+        e.owner = i.owner;
+        e.share = i.share;
+        e.roles = [...i.roles];
+        e.machines = i.machines.map((m) => m.toLowerCase());
+        if (i.email) e.email = i.email;
+        else delete e.email;
+        delete e.disabled;
+      };
+      const reseal = (e: VaultEntry, i: LentClaude) => {
+        Object.assign(e, { fingerprint: fingerprintOf(i.value), last4: lastFourOf('claude', i.value), rotatedAt: at, sealed: seal(key!, e, i.value), keyId: keyIdOf(key!) });
+      };
+      const wanted = new Set(take.map((i) => i.id));
+      for (const e of [...this.data.entries]) {
+        if (!e.fromHub || wanted.has(e.fromHub.id)) continue;
+        this.data.entries = this.data.entries.filter((x) => x.id !== e.id);
+        for (const [s, id] of this.lastPick) if (id === e.id) this.lastPick.delete(s);
+        out.removed.push(e.name);
+      }
+      for (const i of take) {
+        const fp = fingerprintOf(i.value);
+        const clash = (e: VaultEntry) => this.data.entries.find((x) => x.fingerprint === fp && x.id !== e.id);
+        let e = this.data.entries.find((x) => x.fromHub?.id === i.id);
+        if (e) {
+          if (unchanged(e, i)) continue;
+          if (e.fingerprint !== fp) {
+            const dup = clash(e);
+            if (dup) {
+              out.problems.push(`${e.name}: its new value is already here as ${dup.name}`);
+              continue;
+            }
+            reseal(e, i);
+            out.rotated.push(e.name);
+          } else out.updated.push(e.name);
+          grant(e, i);
+          e.updatedAt = at;
+          continue;
+        }
+        // The same value, already here: the same owner's copy is taken over; anyone else's is left alone.
+        e = this.data.entries.find((x) => x.fingerprint === fp);
+        if (e) {
+          if (e.kind !== 'claude' || !same(e.owner, i.owner)) {
+            out.problems.push(`${i.name}: its value is already here as ${e.name}, not ${i.owner}'s Claude entry`);
+            continue;
+          }
+          grant(e, i);
+          Object.assign(e, { fromHub: { id: i.id, adopted: true }, updatedAt: at });
+          out.adopted.push(e.name);
+          continue;
+        }
+        // The same name: the same owner's own Claude entry, with an older value, is taken over and given the hub's.
+        const named = this.data.entries.find((x) => x.name === i.name);
+        if (named && !named.fromHub && named.kind === 'claude' && same(named.owner, i.owner)) {
+          reseal(named, i);
+          grant(named, i);
+          Object.assign(named, { fromHub: { id: i.id, adopted: true }, updatedAt: at });
+          out.adopted.push(named.name);
+          continue;
+        }
+        const name = !named ? i.name : `${i.name.slice(0, 36)}-hub`;
+        if (this.data.entries.some((x) => x.name === name)) {
+          out.problems.push(`${i.name}: the names ${i.name} and ${name} are both taken here`);
+          continue;
+        }
+        const meta: VaultEntryMeta = { id: randomBytes(4).toString('hex'), name, kind: 'claude', owner: i.owner, ...(i.email ? { email: i.email } : {}), share: i.share, roles: [...i.roles], machines: i.machines.map((m) => m.toLowerCase()), fromHub: { id: i.id }, fingerprint: fp, last4: lastFourOf('claude', i.value), createdAt: at, updatedAt: at };
+        this.data.entries.push({ ...meta, sealed: seal(key!, meta, i.value), keyId: keyIdOf(key!) });
+        out.added.push(name);
+      }
+      return out;
+    }, take.length > 0);
   }
 
   /**
