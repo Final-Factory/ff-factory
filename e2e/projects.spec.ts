@@ -72,6 +72,11 @@ test('a login with one project sees no tab bar', async ({ page }) => {
 test("a project's tab opens its own page, which says when the project is not running", async ({ page }) => {
   await signIn(page, ADMIN, ADMIN_PASSWORD);
   await page.goto('/');
+  await expect(page.locator('.sidebar')).toBeAttached();
+  // w8913 (ben: "when i click a tab the whole app seems to reload"): a tab switches in the page, never loads it again.
+  await page.evaluate(() => ((window as unknown as { stayed: number }).stayed = 1));
+  const loads: string[] = [];
+  page.on('load', () => loads.push(page.url()));
   await page.getByTestId('project-tab-wingman').click();
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
   const down = page.getByTestId('project-down');
@@ -84,6 +89,15 @@ test("a project's tab opens its own page, which says when the project is not run
   await page.getByTestId('project-tab-final-factory').click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator('.sidebar')).toBeAttached();
+  await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
+  // And the browser's back and forward move between them the same way.
+  await page.goBack();
+  await expect(page).toHaveURL(/\/p\/wingman\/$/);
+  await expect(page.getByTestId('project-down')).toBeVisible();
+  await page.goForward();
+  await expect(page.locator('.sidebar')).toBeAttached();
+  expect(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed)).toBe(1);
+  expect(loads, 'no page load on a tab switch').toEqual([]);
 });
 
 // w8913 S2c: the admin's "+" adds a project. Off the VM nothing makes its cell, so its page says it is not running and its

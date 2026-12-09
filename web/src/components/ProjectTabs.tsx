@@ -1,13 +1,15 @@
-import { useState, type ReactNode } from 'react';
+import { useState, type MouseEvent, type ReactNode } from 'react';
 import type { ProjectTab } from '../api';
 import { PAGE_PATH, PROJECT } from '../base';
-import { logout, useStore } from '../store';
+import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { NewProjectForm } from './Projects';
 
 /**
  * w8913 (docs/multi-project.md §8, S2b): one tab per project this login can open, along the top of the page, the current
- * one lit. A tab is a plain link to its project's page (`/` or `/p/<id>/`): switching loads that page, its own state and
- * its own saved copy. A login with one project sees no bar, so Final Factory's page is as it always was.
+ * one lit. A tab is a link to its project's page (`/` or `/p/<id>/`); a click switches to it in the page itself
+ * (switchProject: no load, the bar stays, the project's saved copy is drawn at once), while a middle click or Ctrl+click
+ * still opens it in a browser tab of its own. A login with one project sees no bar, so Final Factory's page is as it
+ * always was.
  *
  * Each tab keeps a place after its name for what the project waits on (S3's needs-attention count). The admin always
  * sees the bar, with a "+" at its end that adds a project (S2c); its people and grants are in Settings.
@@ -16,6 +18,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const tabs = useStore((s) => s.tabs);
   const admin = useStore((s) => !!s.tabsAdmin);
   const [adding, setAdding] = useState(false);
+  useProject();
   if (!tabs || (tabs.length < 2 && !admin)) return <>{children}</>;
   return (
     <div className="with-tabs">
@@ -32,7 +35,13 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
       {adding && (
         <div className="project-add-pop" role="dialog" aria-label="Add a project">
           <h3>New project</h3>
-          <NewProjectForm onAdded={(p) => location.assign(`/p/${p.id}/`)} />
+          <NewProjectForm
+            onAdded={(p) => {
+              setAdding(false);
+              refreshTabs();
+              switchProject(`/p/${p.id}/`);
+            }}
+          />
         </div>
       )}
       <div className="tabs-body">{children}</div>
@@ -42,7 +51,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
 
 function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
   return (
-    <a className={`project-tab${current ? ' current' : ''}`} href={tab.path} aria-current={current ? 'page' : undefined} title={tab.name} data-testid={`project-tab-${tab.id}`}>
+    <a className={`project-tab${current ? ' current' : ''}`} href={tab.path} onClick={(e) => inPage(e, tab.path)} aria-current={current ? 'page' : undefined} title={tab.name} data-testid={`project-tab-${tab.id}`}>
       <span className="project-tab-name">{tab.name}</span>
       {tab.waiting ? (
         <span className="project-tab-badge" title={`${tab.waiting} waiting on you`} data-testid={`project-tab-waiting-${tab.id}`}>
@@ -51,6 +60,13 @@ function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
       ) : null}
     </a>
   );
+}
+
+/** w8913: a plain click on a link to a project's page switches in the page; any other (a new tab, a download) is the browser's. */
+export function inPage(e: MouseEvent<HTMLAnchorElement>, path: string) {
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.defaultPrevented) return;
+  e.preventDefault();
+  switchProject(path);
 }
 
 /** w8913: a cell's page whose project does not answer. The socket keeps trying; the project's first state opens the page. */

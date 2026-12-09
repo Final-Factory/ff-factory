@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { dismissedUserKey, undismissed, unitEventKey } from '../../shared/dismissals';
 import type { AppState, HostStatus } from '../../shared/types';
 import { OnYouProvider, useAttention } from './attention';
@@ -26,7 +26,7 @@ import { Toasts } from './components/Toasts';
 import { Lightbox } from './components/Images';
 import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
-import { setDrawer, toast, toastError, useStore, wantSession } from './store';
+import { getState, setDrawer, toast, toastError, useProject, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
 import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRoute, type Route } from './util';
 import { brandOf, productOf, useProduct } from './brand';
@@ -35,9 +35,23 @@ export function App() {
   // w8913: the project tab bar, over whatever the page shows (none for a login with one project).
   return (
     <ProjectTabs>
-      <Page />
+      <ProjectPage />
     </ProjectTabs>
   );
+}
+
+/**
+ * w8913: the page of the project the tab bar has open. A tab switch (store.ts switchProject) keeps the bar and starts
+ * this afresh, so nothing a view held for one project (a scroll place, an open card, a draft's box) shows in the next.
+ */
+function ProjectPage() {
+  const project = useProject();
+  // The browser tab's title until the project's state names it (BrowserTitle): the server set it for the page it served.
+  const first = useRef(project);
+  useEffect(() => {
+    if (project !== first.current && !getState().app) document.title = brandOf(undefined);
+  }, [project]);
+  return <Page key={project} />;
 }
 
 function Page() {

@@ -5,6 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { AppState } from '../../../shared/types';
 import { CATEGORY_LABEL, COORDINATION_NOTE, isCoordinatorRole, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
 import { api } from '../api';
+import { onBaseChange } from '../base';
 import { sessionRoute } from '../attention';
 import { fmtCost, fmtTokens, href, navigate } from '../util';
 
@@ -14,6 +15,11 @@ type Summary = SpendSummaryReply['requests'];
 let summary: Summary = {};
 let timer: ReturnType<typeof setInterval> | undefined;
 const listeners = new Set<() => void>();
+// w8913: a tab switch drops the last project's costs (its request ids are not this one's) and reads this one's.
+onBaseChange(() => {
+  summary = {};
+  if (timer) loadSummary();
+});
 const loadSummary = () => void api.spendSummary().then((r) => { summary = r.requests; listeners.forEach((l) => l()); }).catch(() => {});
 function subscribe(l: () => void) {
   listeners.add(l);

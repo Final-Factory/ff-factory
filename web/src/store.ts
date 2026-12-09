@@ -10,10 +10,12 @@ import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
 import { clearPageCache, forgetPageCaches, readPageCache, writePageCache } from './pageCache';
-import { BASE, keyProject, PROJECT, SCOPED_NAMES } from './base';
+import { BASE, baseOf, keyProject, onBaseChange, PAGE_PATH, PROJECT, SCOPED_NAMES, setBase } from './base';
 
 /** w6763: when this script began, in ms since the page began loading (the ready report says it). */
 const SCRIPT_AT = performance.now();
+/** When this project's page began: the script's start, or the tab switch that opened it (w8913), for the ready report. */
+let scriptAt = SCRIPT_AT;
 
 /**
  * elsewhere (w8913): signed in, but with no grant to this page's project; the page lists the projects it may enter.
@@ -467,7 +469,7 @@ function startSocket() {
     have: (gapMs) => sessionsHave(state.app ?? undefined, gapMs),
     parts: () => partsHave(state.app),
     boot: () => (pageBoot ? bootQuery(pageBoot, PROJECT) : undefined),
-    timing: () => ({ script: SCRIPT_AT, ...(shellDrawnAt !== undefined ? { shell: shellDrawnAt } : {}) }),
+    timing: () => ({ script: scriptAt, ...(shellDrawnAt !== undefined ? { shell: shellDrawnAt } : {}) }),
     onFailure: async () => {
       try {
         // Bounded: a path that hangs (w5318) must not hold the next attempt. w6336: a page whose state is fresh only asks
@@ -560,7 +562,7 @@ function refreshTabsLater() {
   window.addEventListener('focus', () => refreshTabs());
 }
 
-function refreshTabs() {
+export function refreshTabs() {
   refreshTabsLater();
   void api.projects().then(
     (r) => {
@@ -712,6 +714,7 @@ export function wantSession(id: string | undefined) {
 export const BOOT_FETCH_AFTER_MS = 2500;
 
 export async function boot() {
+  const my = epoch;
   // w5861: the socket's first message is the whole state (megabytes at thousands of sessions), and the page used to
   // fetch /api/state first as well: two copies before the page was connected, 5-10 s over Funnel. Now the socket's is
   // the one. A failed attempt fetches the state (onFailure: signed out shows the login), and so does an attempt that
@@ -719,7 +722,10 @@ export async function boot() {
   // w6763: the saved copy first (tens of ms): drawn at once when it is this build's, and either way the first socket
   // sends its rev and hashes, so the first state is only what changed since it was saved.
   if (!state.app && state.auth === 'unknown') {
-    pageBoot = bootFrom(await readPageCache(PAGE_CACHE_READ_WAIT_MS), pageBuild, Date.now());
+    const saved = await readPageCache(PAGE_CACHE_READ_WAIT_MS);
+    // w8913: the page moved to another project meanwhile; that project's boot() reads its own copy.
+    if (my !== epoch) return;
+    pageBoot = bootFrom(saved, pageBuild, Date.now());
     if (pageBoot?.show && !state.app && state.auth === 'unknown') {
       set({ app: pageBoot.base, auth: 'ok', shell: pageBoot.savedAt });
       requestAnimationFrame(() => setTimeout(() => (shellDrawnAt ??= performance.now()), 0));
@@ -728,6 +734,7 @@ export async function boot() {
   stopSocket();
   startSocket();
   await new Promise((r) => setTimeout(r, BOOT_FETCH_AFTER_MS));
+  if (my !== epoch) return;
   if ((state.app && state.shell === null) || (state.auth !== 'unknown' && state.shell === null) || state.ws === 'open') return;
   try {
     const app = await api.state(SOCKET_FAILURE_CHECK_MS);
@@ -736,6 +743,92 @@ export async function boot() {
     // Signed out: the unauthorized handler showed the login. Unreachable: the socket loop keeps trying.
     if (!(e instanceof UnauthorizedError) && state.auth !== 'elsewhere') toastError(e);
   }
+}
+
+// ---------- switching projects (w8913) ----------
+
+/** Bumped on each tab switch: a boot() of the project the page left stops at its next step. */
+let epoch = 0;
+/** Where each project's page was (its `#/...` route, by PAGE_PATH): a tab opens again where it was left. */
+const lastRoute = new Map<string, string>();
+lastRoute.set(PAGE_PATH, location.hash);
+addEventListener('hashchange', () => lastRoute.set(PAGE_PATH, location.hash));
+
+/**
+ * w8913 (ben, 2026-12-09: "when i click a tab the whole app seems to reload. it should be more like claude app and feel
+ * seamless switching between things"): move the page to the project at `path` (`/` or `/p/<id>/`, a tab's path) with no
+ * page load. The tab bar stays; the project's page draws its saved copy at once when it has one (w6763), and its socket's
+ * first state lays only what changed on it, as on a load. `replace`: no new history entry (a redirect, not a click).
+ *
+ * Any place a person moves between projects goes through here, so a later page that is no project's own (a view across
+ * projects) is one more path for the tab bar and this switch, not a second way to move.
+ */
+export function switchProject(path: string, replace = false) {
+  if (baseOf(path) === BASE) return;
+  const url = path + (lastRoute.get(path) ?? '');
+  if (replace) history.replaceState(null, '', url);
+  else history.pushState(null, '', url);
+  enterProject();
+}
+
+// The browser's back and forward between projects (a hash move within one is the page's own route).
+addEventListener('popstate', () => {
+  if (baseOf(location.pathname) !== BASE) enterProject();
+});
+
+/** The page's URL now names another project: leave this one (its copy saved) and open that one. */
+function enterProject() {
+  // Saved under the project being left: the key is read before the base moves.
+  savePageNow();
+  stopSocket();
+  if (!setBase(location.pathname)) return;
+  epoch++;
+  scriptAt = performance.now();
+  shellDrawnAt = undefined;
+  // What the last project's socket sent and the page has not applied yet is that project's.
+  cancelAnimationFrame(frame);
+  clearTimeout(timer);
+  timer = undefined;
+  queue.length = 0;
+  pageBoot = undefined;
+  unsaved = false;
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  savedAt = 0;
+  stateAt = 0;
+  failureFetch = undefined;
+  fetchedSessions.clear();
+  closedSessions.length = 0;
+  set({
+    auth: state.auth === 'needed' ? 'needed' : 'unknown',
+    opening: undefined,
+    app: null,
+    shell: null,
+    ws: 'closed',
+    transcripts: {},
+    streaming: {},
+    loaded: {},
+    focusRequestId: null,
+    focusWaitId: null,
+    focusEvent: null,
+    focusDetails: null,
+    lightbox: null,
+    drawer: false,
+    replying: {},
+    showLatest: {},
+    clearing: {},
+    sessionLookups: {},
+    answered: {},
+    waitOpen: null,
+  });
+  // The route hooks read the hash again (the new project's, or none).
+  dispatchEvent(new HashChangeEvent('hashchange'));
+  if (state.auth !== 'needed') void boot();
+}
+
+/** The project the page shows ('' for Final Factory): a component keyed on it starts afresh in each project. */
+export function useProject(): string {
+  return useSyncExternalStore(onBaseChange, () => PROJECT);
 }
 
 export async function logout() {

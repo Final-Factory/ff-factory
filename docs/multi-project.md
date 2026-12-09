@@ -817,7 +817,27 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
 - **Notifications.** A click opens the path in the notification's payload (`/` by default) and focuses a window only if
   it shows that project.
 - **The tab bar** (`web/src/components/ProjectTabs.tsx`):
-  - It appears only for a login with two or more projects. Tabs are plain links, and the current one is lit.
+  - It appears only for a login with two or more projects. The current tab is lit.
+  - **A tab switches in the page, with no page load** (w8913, Ben 2026-12-09: "when i click a tab the whole app seems
+    to reload. it should be more like claude app and feel seamless switching between things"). A tab is still a link
+    (`/` or `/p/<id>/`, so a middle click or Ctrl+click opens a browser tab of its own), but a plain click calls
+    `switchProject` (`web/src/store.ts`):
+    - It saves the project being left (its saved copy, w6763) and closes its socket.
+    - It moves the URL with `history.pushState`, and `setBase` (`web/src/base.ts`) moves `BASE`, `PROJECT` and
+      `PAGE_PATH`. These are live bindings read at each call, so nothing in `web/src` may copy them into a
+      module-level constant (`server/webBase.test.ts` names any that does).
+    - It empties the project state (sessions, transcripts, open cards) and runs `boot()`: the target's saved copy is
+      drawn at once, and its socket's first state is only what changed since.
+    - The tab bar stays mounted. The project's page (`App.tsx` `ProjectPage`) is keyed on the project, so no view
+      keeps one project's scroll place, open card or draft box in the next.
+    - A read of the old project still on its way never settles and is aborted (`web/src/api.ts` `request`), so its
+      answer cannot land on the new page. A write already sent still goes.
+    - The browser's back and forward move between projects the same way (`popstate`). Each project reopens at its
+      last route (`#/...`).
+    - Anything else that moves between projects (the no-access page's list, the `+` form, a one-project login's
+      redirect) goes through `switchProject`.
+    - A later page that is no one project's (a view across projects) is one more path for the tab bar and this
+      switch, not a second way to move.
   - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), asked again every minute.
   - The admin's `+` adds a project (S2c, below).
   - A cell's header reads "Ryding Factory" over the project's name.
