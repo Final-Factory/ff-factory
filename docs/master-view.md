@@ -1,0 +1,149 @@
+# The master view: one chat and one Waiting list across a person's projects (w8925)
+
+Status: design, built in stages (below). It sits on the multi-project portal of w8913 ([multi-project.md](multi-project.md)):
+the hub, project cells behind `/p/<id>/`, per-project grants and the tab bar.
+
+Ben's ask (w8925, 2026-12-09, dictated): "I just want a new view where I'm just talking to one orchestrator and it can
+delegate tasks across all of my active projects", with one "Waiting on you" and intake list for every project. Each
+project's own orchestrator chat and Waiting tab stay as they are.
+
+## 1. What it is
+
+A view called **All projects**, first in the tab bar, for a login that holds two or more projects. It has two halves:
+
+- **One chat.** The person writes once. The message goes, in their own words, to their own orchestrator in one project.
+  Every project's replies to them come back into the same thread, each labelled with its project.
+- **One list.** Everything that waits on them in every project ("Waiting on you": their orchestrators' questions,
+  workers' cards, intake approvals for a reviewer, permission prompts), each labelled with its project. A button answers
+  it in its project, through the same route the project's own page uses.
+
+Nothing in a project changes. The master view reads and writes each project only through that project's own routes.
+
+## 2. Where the master orchestrator runs: nowhere new
+
+There is no new long-lived agent. The "master orchestrator" is the person's own orchestrator **in each project**, and
+the view in the browser that talks to all of them. Choosing the project is one short model call at the hub (the
+router, §3).
+
+Why not a master agent of its own, at the hub, that converses and relays (sourced from multi-project.md §2, which chose
+cells over one process to keep content apart):
+
+- **It would hold every project's content in one transcript.** The hub's agents are Final Factory's. A master session
+  stored there would show Wingman's or Lens Scout's words to Final Factory's owners and to transcript search. Keeping it
+  apart needs a new private store, a new MCP tool set that calls cells as the person, and new rules for whose words a
+  relayed message is.
+- **It would put its own words in place of the person's.** A project's orchestrator weighs "the person said" heavily
+  (approvals, holds, whose turn). A relay that rewrites Ben's message makes every approval second-hand. Sending his
+  text as it is keeps each project's rules exactly as they are.
+- **Cost and delay.** A master turn per message, then the project's turn: two Opus turns where one does.
+
+What a project orchestrator already does covers the rest: it files work, starts workers and reports back in its chat.
+A message that is about two projects is sent to each (the router names both, §3), word for word.
+
+A master agent of its own stays possible later on the same parts (the feeds of §4 and the sends of §5); it is the open
+question at the end.
+
+## 3. Choosing the project (the router)
+
+In order, the first that applies:
+
+1. **A reply.** Replying to a labelled message sends to that message's project, with `replyTo` its seq there, as the
+   project's own chat does.
+2. **A chosen project.** The composer has a project chip. It starts empty ("Auto"). Clicking a project pins it for
+   the next messages until it is cleared. Writing `@<name>` at the start ("@lens …", any unambiguous prefix of a
+   project's id or name) picks that project for this message; the `@word` is taken off the text.
+3. **The router.** `POST /api/master/route` at the hub, `{text, projects: [{id, recent: [titles]}], last?}`. The hub
+   drops every project id the login holds no grant to (`projects.tabsFor`), then asks a small model (`haiku` by default,
+   `master.routerModel` in config) once, with no tools, on the person's own vault pool (the `sdkJudge` pattern of
+   server/bugThreads.ts): the project names, the titles of the person's recent requests in each (which the page already
+   read under its grants, §4), the project of the last message, and the message. It answers `{projects: [ids],
+   sure: boolean, why}`. Its prompt asks it to pick from what the text says, to keep the last project for a follow-up,
+   and to answer `sure: false` only when two or more projects fit equally.
+4. **Not sure.** The view asks in the thread: "Which project is this for?" with one button per project (and "Both" when
+   the router named two). The message waits in the composer until one is pressed. The router never asks in words.
+
+If the router fails (no token, a timeout of 20 s), the view asks as in 4. A router call costs about $0.001 (a guess:
+a few hundred input tokens on Haiku).
+
+## 4. Reading every project: `GET /api/for-me`
+
+A new route in every project (the hub's Final Factory and each cell, the same code): what the master view needs of
+the signed-in person, and nothing of anyone else's.
+
+```
+GET /api/for-me?after=<seq>
+{ project, orchestrator: {id, status, busy} | null,
+  chat:  [{seq, at, from: 'person'|'orchestrator', text, forYou?, ask?: {seq, options}}],   // after `after`, at most 50
+  cards: [ ...the person's onYou items, as compact cards (§6) ],
+  recent: [titles of the person's 5 newest open requests],
+  waiting: n }
+```
+
+- **Who.** The signed-in login (`auth.user`), checked as every route is. In a cell that is the hub's signed identity
+  (`server/cellIdentity.ts`), so the cell's own grant check applies. It reads only that person's own orchestrator
+  (`personalOf`, which makes none) and that person's `onYou`, the list their own Waiting tab shows.
+- **The chat** is the person-visible part of their orchestrator's transcript, by the rule the project's orchestrator
+  page uses for its quiet chat (shared/quietTurns.ts `shows`): the person's own messages (`from: 'human'`), the
+  orchestrator's non-trivial text to them, notices that ask for attention, and its questions with buttons (`openAsks`).
+  Tool calls, tool results and routine turns are left out.
+- **Polling.** The page asks each project every 4 s while the view is open and visible, and every 60 s otherwise (as the
+  tab badges do). With 6 projects that is 1.5 small requests a second. A project that does not answer is shown as
+  "not answering" in the list; one that answers 404 runs an older release ("needs an update").
+
+How cell projects behind the hub are reached: the page calls `/p/<id>/api/for-me` (Final Factory's is `/api/for-me`),
+through the hub's existing proxy (multi-project.md §4.2). The proxy checks the hub session and the grant, signs the
+person's identity, and the cell answers for that person. Remote cells on BEAST are reached the same way; the hub adds
+nothing.
+
+## 5. Sending to a project, and answering its cards
+
+Every write is the project's own route, called by the page under the person's own session, so each project applies its
+own rules (`mayDrive`, `requireReviewer`, `answerWords`, whose turn it is) exactly as when the person clicks there:
+
+| What | Route (under the project's base) |
+|---|---|
+| A message | `POST /api/sessions/<their orchestrator>/message` `{text, clientId, replyTo?}`; the orchestrator is made on first use by `POST /api/for-me/orchestrator` (personalFor) |
+| A button of their orchestrator's question | `POST /api/sessions/<id>/answer` `{seq, choice, clientId}` |
+| A worker's card (waiting_on_person) | as the project's Waiting tab does (WaitingTab.tsx `onAnswer`): `answerMessage(w, words, part)` (shared/questionCard.ts) sent to their own orchestrator in that project with `/message` |
+| Intake approve / decline | `POST /api/work/<id>/approve`, `/decline` |
+| A permission prompt, a delegation | "Open in <project>" (the project's own page, the card in focus) |
+
+The text sent is the person's text, unchanged (`from: 'human'`, `requestedBy` the person, set by the project from the
+signed identity, never by the page).
+
+## 6. The cards
+
+`/api/for-me` turns each `onYou` item into a card the master view can draw without the project's whole state: its key,
+kind, the request id and title, the question (`cardParts`), its options, its age, whether it holds a worker, and the
+route that answers it. The view shows the project's name on each card and sorts all projects' cards by the one order
+`onYou` uses (holds first, then oldest). A card whose answer was sent shows "Sent" until the project's next answer drops
+it.
+
+## 7. Permissions
+
+- **Who sees the view.** The tab bar's list (`/api/projects`, `tabsFor`) is the only list of projects the view uses. A
+  login with one project gets no tab bar and so no master view. The view shows only the tabs it was given.
+- **What crosses projects.** Nothing at the server. Each project's data reaches the page only through that project's
+  own route, under the person's own grant, as their project tab gets it today. The browser puts the pieces side by side.
+- **The router** sees the message, the names of the person's projects and the titles the page already read. The hub
+  drops any project not in the login's grants before the call and refuses an answer naming one.
+- **A grant removed** stops the project's answers at once (the proxy's 404), and the next `/api/projects` takes its
+  tab and its cards off the view.
+- **Saved state.** The master view's draft is stored under `storeKey('ffsb.draft', 'master')`, cleared at sign-out like
+  every other key.
+
+## 8. Stages
+
+1. **This design.**
+2. **`/api/for-me`** in every project, with its tests (only the person's own items; no orchestrator made by a read).
+3. **The router** at the hub (`/api/master/route`), with its tests (grants filter; fallback to asking).
+4. **The view**: the All projects tab, the merged chat and the merged list, on the tab shell of w8913 (after its
+   client-side tab switch, so switching to it is not a reload).
+5. **The check on the live portal**, desktop and phone: a message that becomes work in a chosen project, its reply
+   back, cards from two projects answered; a one-project login sees no master view.
+
+## 9. Open questions
+
+- Is a relay of the person's own words, with a router choosing the project, what Ben wants, or does he want a master
+  agent that converses itself and rewrites messages for each project? Recommended: the relay (§2), with a master
+  agent later on the same parts if he finds it lacking.
