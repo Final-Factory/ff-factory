@@ -11,6 +11,9 @@
 //                                                                 a new member login of those projects, with a password nobody
 //                                                                 knows: its person sets their own from the one-time link the
 //                                                                 admin makes on Settings > Projects & People (w8913)
+//   node server/userCli.ts link ID [--hours N] --by LOGIN          a one-time set-password link for member login ID, printed
+//                                                                 for the admin who asked (w8913): it goes to them, in their
+//                                                                 chat, and they send it on to its person
 //
 // delete hands the running portal a request (data/login-delete/<id>.json) and prints its answer: the portal holds the
 // login's sessions, settings and orchestrator in memory, so it does the delete itself (server/loginDelete.ts). --by is the
@@ -27,7 +30,7 @@ import { Devices } from './devices.ts';
 import { Projects } from './projects.ts';
 import { describeProbe, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
 
-const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN | add ID --projects IDS --by LOGIN [--name NAME]';
+const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
 const die = (msg: string, code = 2): never => {
   console.error(`user: ${msg}`);
   process.exit(code);
@@ -35,7 +38,7 @@ const die = (msg: string, code = 2): never => {
 
 let parsed;
 try {
-  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' } } });
+  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' }, hours: { type: 'string' } } });
 } catch (e) {
   die(`${(e as Error).message} (${USAGE})`);
 }
@@ -66,7 +69,7 @@ if (sub === 'list') {
   // w8913: a new login for a person of some projects (Ben, 2026-12-09: "a new user for my friend kyle daling (kyled for
   // username) with access to light tree only"), as Settings > Projects & People adds one: a member of each project named,
   // never the admin, with a random password nobody sees or keeps. Its person sets their own from the one-time link the
-  // admin makes on that page (POST /api/admin/people/<id>/link), so no password or link passes through a chat or a log.
+  // admin gets (`user link` below, or that page's POST /api/admin/people/<id>/link) and sends on; no password is ever shown.
   // The running portal reads the logins on every request; each cell learns of the login when the hub next sends it its
   // people (at once on the cell's first refusal of it, docs/multi-project.md §4.10).
   if (args.length !== 2 || o['members-only'] || o.off || o.like) die('add ID --projects IDS --by LOGIN [--name "Display Name"]');
@@ -86,7 +89,28 @@ if (sub === 'list') {
   }
   const u = auth.account(id)!;
   console.log(`${u.userId} ("${u.displayName}") added, projects ${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',')} (asked by ${by})`);
-  console.log(`its password is random and kept by nobody: its person signs in first from the one-time link the admin makes on Settings > Projects & People (${u.userId}: "Link")`);
+  console.log(`its password is random and kept by nobody: its person signs in first from a one-time link for the admin to send on (fffctl user link ${u.userId} --by ${by}, or Settings > Projects & People, ${u.userId}: "Link")`);
+} else if (sub === 'link') {
+  // w8913: the one-time set-password link Settings > Projects & People makes ("Link", POST /api/admin/people/<id>/link),
+  // for the admin who asked for it. Ben, 2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to
+  // click in the UI for this stuff": so the link is printed, for the ops worker to hand to the admin who asked, in their
+  // chat; the admin sends it on. Only a member login's (an owner's or the admin's password is theirs), only for the
+  // admin. It replaces any earlier link of that login, opens once, and its token is kept on the portal only as a SHA-256
+  // (Auth.mintPasswordLink). The line before the link names who made it for whom, never the token.
+  if (args.length !== 2 || o['members-only'] || o.off || o.like || o.projects || o.name) die('link ID [--hours N] --by LOGIN');
+  const id = args[1];
+  const by = o.by ?? die('--by LOGIN: the admin who asked for the link; it goes to them');
+  const auth = new Auth(cfg.dataDir, { trustProxy: false });
+  const asker = auth.account(by) ?? die(`--by ${by}: no such login`);
+  if (!asker.admin) die(`--by ${by}: not the portal's admin; a set-password link goes only to the admin`);
+  const them = auth.account(id) ?? die(`no login "${id}" (fffctl user list)`);
+  if (them.admin || Object.values(them.projects).some((r) => r !== 'member')) die(`"${id}" is an admin's or an owner's login: its password is its person's own`);
+  const hours = o.hours === undefined ? 24 : Number(o.hours);
+  if (!(hours > 0 && hours <= 168)) die('--hours: more than 0, at most 168');
+  const base = cfg.publicUrl?.replace(/\/+$/, '') ?? die('config.json has no publicUrl: a link to this portal would not open from outside');
+  const { token, expires } = auth.mintPasswordLink(them.userId, hours * 3600 * 1000);
+  console.log(`${by} made a set-password link for ${them.userId} ("${them.displayName}"), open once, until ${new Date(expires).toISOString()}; it replaces any earlier one`);
+  console.log(`${base}/set-password#t=${token}`);
 } else if (sub === 'admin') {
   // w8913: the portal's admin (docs/multi-project.md §3.2) sees Settings > People and grants projects. The running portal
   // reads users.json on every request (Auth.users()), so this takes effect at once, with no restart. Auth.setGrants

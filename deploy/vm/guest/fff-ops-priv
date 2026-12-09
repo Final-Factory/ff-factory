@@ -71,6 +71,9 @@
 #                                      the per-role check (w8913): a throwaway member login (probe-<hex>) holding those
 #                                      projects signs in at the running portal, its tabs and each project's gate are
 #                                      checked, and it is deleted; prints PASS or FAIL per check, never a password
+#   fffctl user link ID [--hours N] --by ben
+#                                      a member login's one-time set-password link (w8913), printed for Ben, who asked
+#                                      for it: it goes to him in his chat and he sends it on. Never an owner's login
 #   fffctl project list | project add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by ben
 #                                      the hub's projects (w8913): add-remote adds a portal already running on an enrolled
 #                                      machine as a project's remote cell, as Ben's Settings form does (his words, w8913:
@@ -451,7 +454,31 @@ case "${1:-help}" in
         fi
         exec "$FFFCTL" user add "$3" --projects "$5" --by ben
         ;;
-      *) refuse "user list | user delete ID --by LOGIN | user admin ben --by ben | user probe --projects IDS|none|--like LOGIN --by LOGIN | user add ID --projects IDS [--name NAME] --by ben (an owner login, ben's or lothsahn's is a person's: sudo fffctl user delete)" ;;
+      link)
+        # w8913: the one-time set-password link of a member login, printed for Ben, the portal's admin, who asked for it in
+        # his own words (2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI
+        # for this stuff"): it goes to him, in his chat, and he sends it on. Never an owner's or the admin's login
+        # (server/userCli.ts refuses them too); the journal names who made it for whom, never the link.
+        if [ $# -eq 7 ] && [ "$4" = --hours ] && [ "$6" = --by ]; then
+          link_hours=$5 link_by=$7
+        elif [ $# -eq 5 ] && [ "$4" = --by ]; then
+          link_hours='' link_by=$5
+        else
+          refuse "user link ID [--hours N] --by ben"
+        fi
+        [[ $3 =~ ^[A-Za-z0-9._-]{2,32}$ ]] || refuse "not a login id: '${3:0:40}'"
+        case "${3,,}" in ben | lothsahn | hub) refuse "'$3' is a person's own login or a reserved name: its password is theirs" ;; esac
+        [ "$link_by" = ben ] || refuse "--by is ben, the portal's admin, who gets the link (not '${link_by:0:40}')"
+        if [ -n "$link_hours" ]; then
+          [[ $link_hours =~ ^[0-9]{1,3}$ ]] || refuse "--hours is a whole number of hours, at most 168 (not '${link_hours:0:20}')"
+        fi
+        logger -t fff-ops-priv -- "ben made a set-password link for $3 (the link is not logged)" 2>/dev/null || true
+        if [ -n "$link_hours" ]; then
+          exec "$FFFCTL" user link "$3" --hours "$link_hours" --by ben
+        fi
+        exec "$FFFCTL" user link "$3" --by ben
+        ;;
+      *) refuse "user list | user delete ID --by LOGIN | user admin ben --by ben | user probe --projects IDS|none|--like LOGIN --by LOGIN | user add ID --projects IDS [--name NAME] --by ben | user link ID [--hours N] --by ben (an owner login, ben's or lothsahn's is a person's: sudo fffctl user delete)" ;;
     esac
     ;;
   conf)

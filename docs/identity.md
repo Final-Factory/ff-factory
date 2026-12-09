@@ -14,7 +14,8 @@ worker then runs on that person's Claude account when FF Factory holds one for t
 - **Projects and grants** (w8913, [multi-project.md](multi-project.md)). A login holds the projects it may enter, each
   with its role there (`projects` in its record, `server/auth.ts`); the portal's **admin** (`admin: true`, Ben) holds every
   project as owner, creates logins and sets grants on Settings > Projects & People (the ops worker: `fffctl user add ID --projects IDS
-  --name NAME --by ben`, a member of projects other than Final Factory; or `node server/user.ts <login>
+  --name NAME --by ben`, a member of projects other than Final Factory, and `fffctl user link ID --by ben`, its one-time
+  set-password link, printed for the admin who asked and sent on by them from their chat; or `node server/user.ts <login>
   --admin` or `fffctl user admin <login> --by <login>` in the VM, `--projects "final-factory=owner,wingman=member"`). A login of Final Factory sits in `data/users.json`; a login
   of other projects only sits in `data/people.json`, which code from before projects never reads, so rolling the portal
   back past w8913 locks those logins out instead of letting them into Final Factory (review F5). A `users.json` record
@@ -70,7 +71,11 @@ worker then runs on that person's Claude account when FF Factory holds one for t
   `<publicUrl>/set-password#t=<token>` to `data/password-link-<name>.txt` (0600, never printed). The page sets the
   password once, before its hours run out, logs that browser in and signs the login out everywhere else. Only the
   token's SHA-256 is kept (`data/password-links.json`), a newer link replaces the older one, and a wrong token counts as a
-  failed login (server/auth.ts `usePasswordLink`).
+  failed login (server/auth.ts `usePasswordLink`). A member login's link may pass through one chat since w8913: `fffctl
+  user link ID --by ben` (server/userCli.ts) prints it for the admin who asked, in their chat, and they send it on to its
+  person (Ben, 2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for
+  this stuff"). It refuses an owner's and the admin's login, whose passwords stay their own, and its log line names the
+  login, never the token.
   The file keeps the `publicUrl` of when the link was made, while the token works at any address that reaches the
   portal: when the address changes (Lens Scout's w7 moved `:8443` to the no-port Funnel address), hand on the link with
   the new address in front of `/set-password`, or set `publicUrl` before minting. A portal behind Tailscale Funnel also
