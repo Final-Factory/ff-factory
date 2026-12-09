@@ -27,6 +27,8 @@ export interface StoreState {
   me?: Me;
   /** w8913: the projects this login can open (the tab bar, two or more), from the hub's /api/projects. */
   tabs?: ProjectTab[];
+  /** w8913 S2c: this login is the portal's admin (the tab bar's "+"). */
+  tabsAdmin?: boolean;
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -546,7 +548,7 @@ function loadTabs() {
   tabsAsked = true;
   void api.projects().then(
     (r) => {
-      set({ tabs: r.projects });
+      set({ tabs: r.projects, tabsAdmin: !!r.admin });
       forgetProjects(new Set(r.projects.map((p) => p.id)));
     },
     () => (tabsAsked = false),
@@ -726,7 +728,7 @@ export async function logout() {
   } finally {
     forgetPageCache(true);
     tabsAsked = false;
-    set({ auth: 'needed', me: undefined, tabs: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 

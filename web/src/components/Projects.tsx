@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ApiError, api, type Account, type PeopleView } from '../api';
+import { ApiError, api, type Account, type AdminProject, type CellState, type PeopleView } from '../api';
 import { PAGE_PATH } from '../base';
 import { logout, toast, toastError, useStore } from '../store';
 import type { UserRole } from '../../../shared/types';
@@ -45,6 +45,111 @@ export function NoAccess() {
 }
 
 const ROLES: (UserRole | '')[] = ['', 'member', 'owner'];
+
+/** A project id from its name: lowercase letters, digits and dashes, 2-32 (server/auth.ts PROJECT_ID). */
+export const slugOf = (name: string) =>
+  name
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+    .replace(/-+$/, '');
+
+/**
+ * w8913 S2c: the admin's new project: a name, and the id its address and folder take (made from the name until edited).
+ * The project's cell is made on the server; its tab says it is not running until the cell answers.
+ */
+export function NewProjectForm({ onAdded }: { onAdded: (p: AdminProject) => void }) {
+  const [name, setName] = useState('');
+  const [id, setId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const slug = id ?? slugOf(name);
+  const add = async () => {
+    setBusy(true);
+    try {
+      const r = await api.addProject({ id: slug, name: name.trim() });
+      toast(`Added ${r.project.name}: its server is being made`);
+      setName('');
+      setId(null);
+      onAdded(r.project);
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="project-new"
+      data-testid="project-new"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void add();
+      }}
+    >
+      <label>
+        <span>Name</span>
+        <input placeholder="Legal" aria-label="Project name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+      </label>
+      <label>
+        <span>Id</span>
+        <input placeholder="legal" aria-label="Project id" className="mono" value={slug} maxLength={32} onChange={(e) => setId(e.target.value.toLowerCase())} />
+      </label>
+      <p className="small dim">
+        Its page: <span className="mono">/p/{slug || '…'}/</span>. Only you see it until you give people a role in it (Settings, Projects &amp; People).
+      </p>
+      <button type="submit" disabled={busy || !name.trim() || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(slug)}>
+        Add project
+      </button>
+    </form>
+  );
+}
+
+/** What the admin's page says of a project's cell. */
+function cellLabel(p: AdminProject, c: CellState | undefined): string {
+  if (p.builtIn) return 'this portal';
+  if (c?.pending === 'archive') return 'stopping';
+  if (p.archived) return 'archived';
+  if (c?.pending === 'create') return 'waiting for the server to start it';
+  if (c?.last && !c.last.ok) return `failed: ${c.last.error ?? 'no reason given'}`;
+  if (c?.last?.ok) return 'started';
+  return p.cell?.url ? 'on another computer' : '';
+}
+
+/** w8913 S2c: every project, its state, archive and bring back, and a new one. */
+function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promise<void> }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const setArchived = async (p: AdminProject, archived: boolean) => {
+    if (archived && !confirm(`Archive ${p.name}? Its tab goes away and its server stops. Its data and people stay, and you can bring it back.`)) return;
+    setBusy(p.id);
+    try {
+      await api.updateProject(p.id, { archived });
+      await reload();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div className="projects-admin" data-testid="projects-admin">
+      <ul className="project-list">
+        {view.projects.map((p) => (
+          <li key={p.id} data-testid={`admin-project-${p.id}`}>
+            <strong>{p.name}</strong> <small className="dim mono">{p.id}</small> <small className="dim">{cellLabel(p, view.cells?.[p.id])}</small>{' '}
+            {!p.builtIn && (
+              <button type="button" className="small" disabled={busy !== null} onClick={() => void setArchived(p, !p.archived)}>
+                {p.archived ? 'Bring back' : 'Archive'}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      <NewProjectForm onAdded={() => void reload()} />
+    </div>
+  );
+}
 
 /**
  * w8913: the admin's Projects & People (docs/multi-project.md §8): every login with its projects, a new login with a
@@ -115,6 +220,7 @@ export function PeopleSettings() {
   return (
     <div className="field people-admin" data-testid="people-admin">
       <span>Projects &amp; People</span>
+      <ProjectsAdmin view={view} reload={load} />
       <p className="small dim">Who may enter each project, and as what. The admin holds every project. A change takes effect on the person's next request.</p>
       <table className="people-grid">
         <thead>
