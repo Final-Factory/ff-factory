@@ -13,7 +13,7 @@ import { installScript, taskName, taskXml, uninstallScript } from '../server/mac
 import { adoptLayout, leaveRoot, poolSettingsOf } from '../server/machines.ts';
 import type { Machine } from '../shared/types.ts';
 import { carryExclude, claudeSlug, plan, rehome, sameVolume, stopOldScript, type OldLayout } from './worker/migrate.ts';
-import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
+import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, portalSha, CELL_URL, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
@@ -36,6 +36,19 @@ const GOOD: Facts = {
   credentialId: 'lothdesktop',
   loggedOn: true,
 };
+
+test('w8913: an update of a project behind the hub reads the commit of the hub, not the /api of the project (a login)', async () => {
+  const asked: string[] = [];
+  const fetcher = (async (u: string) => {
+    asked.push(u);
+    return new Response(JSON.stringify({ sha: 'df274a4', commit: 'df274a4121a24a42b0e9f554b2430284977d4971' }), { status: 200 });
+  }) as unknown as typeof fetch;
+  assert.equal(await portalSha('https://fff.tailedfcad.ts.net/p/left-to-solve', fetcher), 'df274a4121a24a42b0e9f554b2430284977d4971');
+  assert.equal(await portalSha('http://127.0.0.1:8893', fetcher), 'df274a4121a24a42b0e9f554b2430284977d4971');
+  assert.deepEqual(asked, ['https://fff.tailedfcad.ts.net/api/health', 'http://127.0.0.1:8893/api/health']);
+  assert.equal(CELL_URL.exec('https://fff.tailedfcad.ts.net/p/lens-scout')?.[1], 'https://fff.tailedfcad.ts.net');
+  assert.equal(CELL_URL.test('https://fff.tailedfcad.ts.net/p/lens-scout/api'), false);
+});
 
 test('worker install: the command line, the credential and git versions', () => {
   assert.deepEqual(parseArgs(['install', '--root', 'D:\\ffw', '--no-firewall', '--slots', '4']), { cmd: 'install', opts: { root: 'D:\\ffw', slots: '4' }, flags: new Set(['no-firewall']) });
@@ -79,6 +92,10 @@ test('worker install: every missing prerequisite is named before anything change
   assert.deepEqual(preflightWarnings({ ...GOOD, cloneThere: true, daemonFreeGB: 50 }, { update: true }), [], 'room enough: no warning');
   assert.deepEqual(preflightWarnings({ ...GOOD, freeGB: 12 }, {}), [], 'an install is refused instead (above), not warned');
   assert.match(bad({}, { portalUrl: 'https://p/x' }), /no path/);
+  // w8913: an instance's daemons dial its project through the hub once it is a cell; an update there must not be refused.
+  assert.deepEqual(preflightProblems(GOOD, { ...OPTS, portalUrl: 'https://fff.tailedfcad.ts.net/p/left-to-solve', update: true }), [], 'a project behind the hub');
+  assert.match(bad({}, { portalUrl: 'https://hub/p/left-to-solve/machine' }), /no path, or https:\/\/<hub>\/p\/<project>/);
+  assert.match(bad({}, { portalUrl: 'https://hub/p/Left' }), /no path/);
   assert.match(bad({ portal: { ok: false, error: 'the portal does not accept this credential' } }), /does not accept/);
   assert.match(bad({ portal: { ok: true, me: { id: 'm5', online: false, agents: [], sandboxes: [] } } }), /machine m5, not lothdesktop/);
   assert.match(bad({ credentialId: undefined }), /not a machine credential/);

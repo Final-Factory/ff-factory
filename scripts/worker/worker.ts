@@ -650,7 +650,7 @@ export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'po
   // nothing into it and only replaces the daemon's code (w6936: LothDesktop refused with 17 GB free, twice), so there
   // it is a warning (preflightWarnings), never a refusal.
   if (f.freeGB !== undefined && f.freeGB < 20 && !keepsClone(f, o)) p.push(`only ${f.freeGB} GB free where the root goes; the clone alone needs about 11 GB and each sandbox 15-125 GB`);
-  if (!/^https?:\/\/[^/\s]+$/.test(o.portalUrl)) p.push(`the portal URL must look like https://<host> with no path (got "${o.portalUrl}")`);
+  if (!/^https?:\/\/[^/\s]+$/.test(o.portalUrl) && !CELL_URL.test(o.portalUrl)) p.push(`the portal URL must look like https://<host> with no path, or https://<hub>/p/<project> for a project behind the hub (got "${o.portalUrl}")`);
   else if (!f.portal.ok) p.push(f.portal.error);
   else if (f.credentialId && f.portal.me.id !== f.credentialId) p.push(`the portal says this credential is machine ${f.portal.me.id}, not ${f.credentialId}`);
   if (!f.credentialId) p.push('the credential is not a machine credential (it starts ffm_<machine id>_)');
@@ -3479,10 +3479,17 @@ const FF_FACTORY = 'https://github.com/Final-Factory/ff-factory.git';
 const anonymousGit = ['-c', 'credential.helper=', '-c', 'core.askPass=', '-c', 'credential.interactive=never'];
 const anonymousEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' });
 
-/** The commit the portal runs (GET /api/health), or undefined. */
-async function portalSha(portalUrl: string, fetcher: typeof fetch = fetch): Promise<string | undefined> {
+/**
+ * A project's portal behind the hub (w8913): `<hub>/p/<project>`, the address its daemons dial once its instance is a
+ * cell. `/p/<project>/machine/*` reaches the cell; `/p/<project>/api/*` needs a person's login at the hub, so a daemon's
+ * update reads the commit from the hub's own `/api/health`: the cells run the hub's release (docs/multi-project.md §10).
+ */
+export const CELL_URL = /^(https?:\/\/[^/\s]+)\/p\/[a-z0-9][a-z0-9-]{1,31}$/;
+
+/** The commit the portal runs (GET /api/health), or undefined. A project behind the hub answers with the hub's. Exported for tests. */
+export async function portalSha(portalUrl: string, fetcher: typeof fetch = fetch): Promise<string | undefined> {
   try {
-    const r = await fetcher(`${portalUrl}/api/health`, { signal: AbortSignal.timeout(15_000) });
+    const r = await fetcher(`${CELL_URL.exec(portalUrl)?.[1] ?? portalUrl}/api/health`, { signal: AbortSignal.timeout(15_000) });
     const j = r.ok ? ((await r.json()) as { sha?: string; commit?: string }) : undefined;
     // w5516: the full commit when the portal says it (a portal from w5516 on), else its short sha.
     if (j?.commit && /^[0-9a-f]{40}$/i.test(j.commit)) return j.commit;
