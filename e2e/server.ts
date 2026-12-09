@@ -33,6 +33,8 @@
  *   eighth login       attacher / e2e-password-814, "Attach Tester", a member whose own orchestrator only
  *                      e2e/waitingAttach.spec.ts asks: other files' cards on the owner's Waiting on input tab come and go above
  *                      its card, moved the paperclip under a click, and no file chooser opened (w3945)
+ *   ninth login        juggler / e2e-password-357, "Many Projects", a member of Final Factory and Wingman whose own
+ *                      orchestrator only e2e/master.spec.ts writes to: the All projects view (w8925) sends to it there
  *   dispatcher turns   POST <port + 200> (e2e/fixtures.ts, sendToChat): the only way a test makes the dispatcher take a turn
  *   Max                a mock Discord on <port + 100> (e2e/mockDiscord.ts) with a bot token in a scratch ffbox config, and
  *                      five seeded events from the gallery worker (e2e/max.spec.ts)
@@ -78,6 +80,9 @@ export const OUTSIDER_PASSWORD = 'e2e-password-864';
 export const ADMIN = 'boss';
 export const ADMIN_PASSWORD = 'e2e-password-975';
 export const RELOADER_PASSWORD = 'e2e-password-680';
+/** w8925: a login of two projects with a token, for the All projects view (e2e/master.spec.ts). */
+export const JUGGLER = 'juggler';
+export const JUGGLER_PASSWORD = 'e2e-password-357';
 export const ATTACHER = 'attacher';
 export const ATTACHER_PASSWORD = 'e2e-password-814';
 const withProvider = process.env.E2E_PROVIDER === '1';
@@ -312,7 +317,7 @@ fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
 // dispatcher and the machine's workers start. The portal's vault reads this file and key at its start.
 const { Vault, VAULT_FILE } = await import('../server/vault.ts');
 const vault = new Vault({ file: path.join(dataDir, VAULT_FILE), key: () => ({ file: path.join(base, 'vault.key') }) });
-for (const login of [USER, MATE, COMPACTOR, ASKER, SCROLLER, REPLIER, RELOADER, ATTACHER]) vault.add({ name: `vault-${login}-1`, kind: 'claude', value: fakeToken(login), owner: login, share: 'owner' });
+for (const login of [USER, MATE, COMPACTOR, ASKER, SCROLLER, REPLIER, RELOADER, ATTACHER, JUGGLER]) vault.add({ name: `vault-${login}-1`, kind: 'claude', value: fakeToken(login), owner: login, share: 'owner' });
 
 const { Auth } = await import('../server/auth.ts');
 const auth = new Auth(dataDir, { trustProxy: false });
@@ -327,6 +332,7 @@ await auth.setUser(ATTACHER, ATTACHER_PASSWORD, { displayName: 'Attach Tester', 
 // w8913: a second project in the registry, and a login that holds it alone (data/people.json).
 fs.writeFileSync(path.join(dataDir, 'projects.json'), JSON.stringify({ projects: [{ id: 'wingman', name: 'Wingman' }] }));
 await auth.setUser(OUTSIDER, OUTSIDER_PASSWORD, { displayName: 'Out Sider' }, { projects: { wingman: 'member' } });
+await auth.setUser(JUGGLER, JUGGLER_PASSWORD, { displayName: 'Many Projects', role: 'member' }, { projects: { 'final-factory': 'member', wingman: 'member' } });
 await auth.setUser(ADMIN, ADMIN_PASSWORD, { displayName: 'Project Admin' }, { admin: true });
 fs.writeFileSync(path.join(base, 'teammate-key.txt'), auth.createApiKey('teammate-laptop', MATE));
 // FFBox's key for Max's escalations (docs/intake.md), scoped to POST /api/intake/ffbox (e2e/provider.spec.ts).

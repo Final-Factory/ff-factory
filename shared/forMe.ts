@@ -8,6 +8,7 @@ import { isTrivialReply, quietSeqs } from './quietTurns.ts';
 import type { OpenAsk, Requester, TranscriptEvent, WorkItem } from './types.ts';
 import type { CardPart } from './questionCard.ts';
 import type { OnYouItem, WaitingAsk } from './waiting.ts';
+import { handUpCardOf } from './workState.ts';
 
 /** One line of the person's chat with their orchestrator, as the master view shows it. */
 export interface ForMeLine {
@@ -28,7 +29,7 @@ export type ForMeWork = Pick<WorkItem, 'id' | 'title' | 'status' | 'priority' | 
 export type ForMeCard =
   | { kind: 'permission'; key: string; at: string; holds: true; sessionId: string; requestId: string }
   | { kind: 'delegation'; key: string; at: string; holds: true; delegationId: string }
-  | { kind: 'wait'; key: string; at: string; holds: boolean; ask: WaitingAsk; mine: boolean; on: string[]; text: string; recommendation?: string; w: ForMeWork; part?: CardPart }
+  | { kind: 'wait'; key: string; at: string; holds: boolean; ask: WaitingAsk; mine: boolean; on: string[]; text: string; recommendation?: string; w: ForMeWork; part?: CardPart; handUp?: true }
   | { kind: 'ask'; key: string; at: string; holds: boolean; sessionId: string; a: OpenAsk; w?: ForMeWork; closedRequest?: boolean };
 
 /** What `GET /api/for-me` answers. */
@@ -114,6 +115,7 @@ export function cardsOf(items: readonly OnYouItem[]): ForMeCard[] {
           ...(i.recommendation ? { recommendation: i.recommendation } : {}),
           w: slimWork(i.w),
           ...(it.part ? { part: it.part } : {}),
+          ...(handUpCardOf(i.w) ? { handUp: true as const } : {}),
         };
       }
       case 'ask': {

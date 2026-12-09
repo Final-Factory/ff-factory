@@ -722,8 +722,9 @@ if (cellRequests) {
     }
   }, 5_000).unref();
 }
-/** w8913: the /api routes a login reaches without a grant to this project: its own login and its projects (§4.1). */
-const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*)$/;
+/** w8913: the /api routes a login reaches without a grant to this project: its own login and its projects (§4.1), and
+ * (w8925) the All projects router, which names only the projects the caller holds. */
+const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*|master\/route)$/;
 /** w8913: a cell's own routes under `/p/<id>`, which the hub proxies to it (§4.2); anything else there is its page. */
 const CELL_ROUTE = /^\/(api|ws|live|mcp|machine)(\/|$)/;
 
