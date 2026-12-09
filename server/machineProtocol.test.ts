@@ -242,7 +242,12 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // daemon is older), and an older portal never sends it.
 // w8920 (no bump): `eval_cost` (daemon to portal, new): what an ff-eval run spent, for the session's request; an older portal has
 // no case for it and drops it (the run is not charged), and an older daemon has no eval/run route, so none comes.
-const DECIDED = { protocol: 9, fingerprint: 'ca68121875d4444b' };
+// w8913 S3 (no bump): `childDaemons` on hello (daemon to portal, optional), `project_assign`, `project_unassign` and
+// `project_sync` (portal to daemon, new) and `project_rollout` (daemon to portal, new). An older portal drops the hello
+// field and never sends project_*, so no child starts and no project_rollout comes; an older daemon says no
+// childDaemons, so the portal sends it none of project_*, and assigning a machine to a project there
+// is refused as needing an update.
+const DECIDED = { protocol: 9, fingerprint: '42b832c72599bf39' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

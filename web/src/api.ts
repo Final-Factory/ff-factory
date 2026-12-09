@@ -129,7 +129,7 @@ export type ProjectTab = { id: string; name: string; role: UserRole; path: strin
 export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
 /** A login with every grant (server/auth.ts AccountInfo). */
 export type Account = { userId: string; displayName: string; admin: boolean; projects: Record<string, UserRole> };
-export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string } };
+export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string }; machines?: Record<string, { cap?: number; reserve?: number }> };
 /** w8913 S2c: a cell's request root has not taken yet, and root's last answer. */
 export type CellState = { pending?: 'create' | 'archive'; last?: { action: 'create' | 'archive'; ok: boolean; error?: string; at: string } };
 export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState> };
@@ -214,6 +214,9 @@ export const api = {
   /** w8913 S2c: the admin adds a project (its cell is made on the VM), renames, archives or brings one back. */
   addProject: (p: { id: string; name: string }) => request<{ project: AdminProject }>('POST', hub('/api/admin/projects'), p),
   updateProject: (id: string, p: { name?: string; archived?: boolean }) => request<{ project: AdminProject }>('PUT', hub(`/api/admin/projects/${enc(id)}`), p),
+  // w8913 S3: a machine assigned to a project (its child daemon starts there) with its cap and reserve, or unassigned.
+  assignMachine: (id: string, machine: string, share: { cap?: number; reserve?: number }) => request<{ project: AdminProject; warning?: string }>('PUT', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`), share),
+  unassignMachine: (id: string, machine: string) => request<{ project: AdminProject; warning?: string }>('DELETE', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`)),
   personLink: (username: string) => request<{ link: string; expires: number }>('POST', hub(`/api/admin/people/${enc(username)}/link`)),
   /** w5907: sessions the page's state left out (older finished ones), by id; unknown ids are left out of the answer. */
   sessions: (ids: string[]) => request<SessionInfo[]>('GET', at(`/api/sessions?ids=${ids.map(enc).join(',')}`)),

@@ -485,7 +485,21 @@ export type ToDaemon =
    * over ssh: its supervisor stopped and unregistered, its agents ended, its files kept. Answered by daemon_control_result
    * before it goes (w1596). Sent only to a daemon whose hello offered `selfUpdate`.
    */
-  | { type: 'daemon_control'; id: string; action: 'restart' | 'uninstall' | 'read-fence-off' | 'read-fence-warn' | 'read-fence-on' };
+  | { type: 'daemon_control'; id: string; action: 'restart' | 'uninstall' | 'read-fence-off' | 'read-fence-warn' | 'read-fence-on' }
+  /**
+   * w8913 S3 (docs/multi-project.md §5): this machine is assigned to `project`. The parent daemon writes its child daemon's
+   * config in a sibling of its root and starts it (machine/childDaemons.ts), `cap` agent slots and `reserve` of the machine's,
+   * dialling `<portal>/p/<project>` with `token`, the project cell's credential for this machine, kept only in the child's
+   * secrets folder. Sent only to a daemon whose hello offered `childDaemons`; never for Final Factory.
+   */
+  | { type: 'project_assign'; project: string; cap: number; reserve: number; token: string }
+  /** w8913 S3: the assignment is over: the child daemon stops; its folder stays. Sent only to a daemon that offered `childDaemons`. */
+  | { type: 'project_unassign'; project: string }
+  /**
+   * w8913 S3: every project this machine is assigned to, at each welcome: a child of a project not listed stops (unassigned
+   * while the link was down); a listed one takes its cap and reserve. Sent only to a daemon that offered `childDaemons`.
+   */
+  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number }[] };
 
 /** A live view a daemon runs (w1509), as its hello reports it. */
 export interface DaemonLiveView {
@@ -561,6 +575,8 @@ export type FromDaemon =
       labFixtures?: boolean;
       /** It makes, reports and deletes light agent folders (w5924, machine/lightFolders.ts; ids agent1, agent2, ...). An older portal ignores it, and the portal places agent-only work in a light folder only where it is set. */
       lightFolders?: boolean;
+      /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
+      childDaemons?: boolean;
       /** Its owner's pause (w1532, machine/pause.ts): from its tray, its schedule or a person's input. An older portal ignores it. */
       pause?: MachinePause;
       /** It updates, restarts and unloads itself on the portal's word over this link (w1596, `self_update`, `daemon_control`): the version. An older portal ignores it. */
@@ -588,6 +604,11 @@ export type FromDaemon =
   | { type: 'runner_hold'; report: RunnerHoldReport | null }
   /** Its worker write fence's state, at welcome and when it changes (w5555): a failed one holds its sandbox workers. */
   | { type: 'worker_fence'; fence: WorkerFenceReport }
+  /**
+   * w8913 S3: a child daemon's state, as its parent saw it: not linked to its cell within 10 minutes of a start (a failed
+   * rollout of that project on this machine, which fails nothing of the parent's), or an assignment it could not carry out.
+   */
+  | { type: 'project_rollout'; project: string; ok: boolean; why?: string }
   /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */
   | { type: 'machine_config'; machineConfig: MachineConfigReport }
   /** w7093: its baseline again (as the hello's info.baseline), when a late helper read finished and every hour. */

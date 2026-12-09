@@ -117,6 +117,80 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
   return p.cell?.url ? 'on another computer' : '';
 }
 
+/**
+ * w8913 S3 (docs/multi-project.md §5, §7): the machines a project's work runs on, each with its cap (its most agents at once
+ * there) and reserve (the agents it is owed there when it has work waiting). Assigning one starts the project's own daemon
+ * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder.
+ */
+function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [machine, setMachine] = useState('');
+  const [cap, setCap] = useState(2);
+  const [reserve, setReserve] = useState(1);
+  const act = async (what: () => Promise<{ warning?: string }>, said: string) => {
+    setBusy(true);
+    try {
+      const r = await what();
+      toast(r.warning ? `${said}. ${r.warning}` : said);
+      await reload();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const assigned = Object.entries(p.machines ?? {});
+  const id = machine.trim().toLowerCase();
+  return (
+    <div className="project-machines" data-testid={`project-machines-${p.id}`}>
+      {assigned.length ? (
+        <ul>
+          {assigned.map(([m, s]) => (
+            <li key={m}>
+              <span className="mono">{m}</span>{' '}
+              <small className="dim">
+                cap {s.cap ?? 2}, reserve {s.reserve ?? 1}
+              </small>{' '}
+              <button
+                type="button"
+                className="small"
+                disabled={busy}
+                onClick={() => {
+                  if (confirm(`Unassign ${m} from ${p.name}? Its daemon for ${p.name} stops there; its folder stays.`)) void act(() => api.unassignMachine(p.id, m), `Unassigned ${m} from ${p.name}`);
+                }}
+              >
+                Unassign
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <small className="dim">No machine runs its work yet.</small>
+      )}
+      <form
+        className="project-machine-new"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void act(() => api.assignMachine(p.id, id, { cap, reserve }), `Assigned ${id} to ${p.name}: its daemon there starts`);
+        }}
+      >
+        <input placeholder="machine id" aria-label={`Machine to assign to ${p.name}`} className="mono" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+        <label>
+          <span>Cap</span>
+          <input type="number" min={1} max={64} aria-label="Cap" value={cap} onChange={(e) => setCap(Math.max(1, Math.trunc(Number(e.target.value)) || 1))} />
+        </label>
+        <label>
+          <span>Reserve</span>
+          <input type="number" min={0} max={cap} aria-label="Reserve" value={reserve} onChange={(e) => setReserve(Math.max(0, Math.trunc(Number(e.target.value)) || 0))} />
+        </label>
+        <button type="submit" className="small" disabled={busy || !/^[a-z0-9][a-z0-9-]{0,23}$/.test(id) || reserve > cap}>
+          Assign
+        </button>
+      </form>
+    </div>
+  );
+}
+
 /** w8913 S2c: every project, its state, archive and bring back, and a new one. */
 function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promise<void> }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -143,6 +217,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
                 {p.archived ? 'Bring back' : 'Archive'}
               </button>
             )}
+            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} />}
           </li>
         ))}
       </ul>

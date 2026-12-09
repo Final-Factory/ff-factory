@@ -34,6 +34,10 @@ export interface ProjectRecord {
   createdAt?: string;
 }
 
+/** S3 (§7): a machine's share for a project when the admin names none. */
+export const PROJECT_CAP = 2;
+export const PROJECT_RESERVE = 1;
+
 /** A project as one person's tab bar shows it. */
 export interface ProjectTab {
   id: string;
@@ -203,6 +207,39 @@ export class Projects {
     records[i] = rec;
     this.write(records);
     return rec as unknown as ProjectRecord;
+  }
+
+  /**
+   * S3 (§5, §7): assign a machine to a project with its cap and reserve, or unassign it (`null`). Never Final Factory's: its
+   * machines are every enrolled one, and its daemons are the parents.
+   */
+  setMachine(id: string, machine: string, share: { cap: number; reserve: number } | null): ProjectRecord {
+    if (id === HUB_PROJECT) throw new Error(`${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
+    const records = this.raw();
+    const i = records.findIndex((r) => isObj(r) && r.id === id);
+    if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
+    const rec = { ...(records[i] as Record<string, unknown>) };
+    const machines = { ...(isObj(rec.machines) ? (rec.machines as Record<string, unknown>) : {}) };
+    if (share) machines[machine] = { cap: share.cap, reserve: share.reserve };
+    else delete machines[machine];
+    if (Object.keys(machines).length) rec.machines = machines;
+    else delete rec.machines;
+    const why = checkProject(rec);
+    if (why) throw new Error(why);
+    records[i] = rec;
+    this.write(records);
+    return rec as unknown as ProjectRecord;
+  }
+
+  /** S3: the projects a machine is assigned to, each with its cap and reserve (archived ones left out: their cells are stopped). */
+  assignedTo(machine: string): { project: string; cap: number; reserve: number }[] {
+    const out: { project: string; cap: number; reserve: number }[] = [];
+    for (const p of this.list()) {
+      const m = p.machines?.[machine];
+      if (p.builtIn || p.archived || !m) continue;
+      out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE });
+    }
+    return out;
   }
 
   /** The file's records as they are, the ones list() leaves out included: a write never drops what it cannot read. */
