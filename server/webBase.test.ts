@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { HUB_PATHS, SCOPED_NAMES, baseOf, keyProject, storeKey } from '../web/src/base.ts';
+import * as base from '../web/src/base.ts';
+import { HUB_PATHS, SCOPED_NAMES, baseOf, isHubPath, keyProject, onBaseChange, setBase, storeKey } from '../web/src/base.ts';
 
 const SRC = path.join(import.meta.dirname, '..', 'web', 'src');
 
@@ -71,4 +72,50 @@ test('w8913 (F9): Final Factory\'s stored keys are as they were; a cell\'s carry
   // Final Factory's own keys and others' never read as a project's: nothing removes them.
   for (const k of ['ffsb.kept.composer', 'ffsb.draft.orch-1', 'ffsb.meters', 'last', 'ffsb.notify.prefs', 'ffsb.kept@', 'ffsb.kept@Wingman.x', 'ffsb.keptx@wingman'])
     assert.equal(keyProject(k, [...SCOPED_NAMES, 'last']), undefined, k);
+});
+
+test('w8913: a tab switch moves the page to another project: BASE, PROJECT, PAGE_PATH and stored keys follow, listeners hear it once', () => {
+  const heard: string[] = [];
+  const off = onBaseChange(() => heard.push(base.PROJECT));
+  try {
+    assert.equal(base.BASE, '');
+    assert.equal(setBase('/'), false, 'already there');
+    assert.equal(setBase('/p/wingman/'), true);
+    assert.equal(base.BASE, '/p/wingman');
+    assert.equal(base.PROJECT, 'wingman');
+    assert.equal(base.PAGE_PATH, '/p/wingman/');
+    assert.equal(base.at('/api/state'), '/p/wingman/api/state');
+    assert.equal(storeKey('last'), 'last@wingman');
+    assert.equal(setBase('/p/wingman/#/requests'), false, 'a route inside the project is no switch');
+    assert.equal(setBase('/'), true);
+    assert.equal(base.PAGE_PATH, '/');
+    assert.equal(storeKey('last'), 'last');
+    assert.deepEqual(heard, ['wingman', '']);
+  } finally {
+    off();
+    setBase('/');
+  }
+});
+
+test("w8913: the hub's own paths are told from a project's, query and all", () => {
+  for (const p of ['/api/me', '/api/projects', '/api/admin/people', '/api/devices/abc', '/api/push/subscribe', '/api/health?x=1']) assert.ok(isHubPath(p), p);
+  for (const p of ['/api/state', '/api/meters', '/api/mean', '/api/projectsx', '/p/wingman/api/me', '/ws']) assert.ok(!isHubPath(p), p);
+});
+
+// A switch changes the base at run time: a module-level constant made from it keeps the first project's (a key, a URL).
+test('w8913: nothing in web/src copies the base into a module-level constant (a tab switch would leave it behind)', () => {
+  const bad: string[] = [];
+  for (const file of sources(SRC)) {
+    const rel = path.relative(SRC, file).replaceAll('\\', '/');
+    if (rel === 'base.ts') continue;
+    fs.readFileSync(file, 'utf8')
+      .split(/\r?\n/)
+      .forEach((line, i) => {
+        const m = /^(?:export )?(?:const|let) \w+(?:: [^=]+)? = (.*)$/.exec(line);
+        // A function reads the base when it is called: that is the way.
+        if (!m || (/^(async )?(\(|\w+ =>)/.test(m[1]) && m[1].includes('=>'))) return;
+        if (/\b(storeKey|at|socketUrl)\(|\b(BASE|PROJECT|PAGE_PATH)\b/.test(m[1])) bad.push(`${rel}:${i + 1}: ${line.trim()}`);
+      });
+  }
+  assert.deepEqual(bad, [], 'read the base at each call (a function), as pageCache.ts key() and keep.ts prefix() do');
 });

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ApiError, api, type Account, type AdminProject, type CellState, type PeopleView } from '../api';
 import { PAGE_PATH } from '../base';
-import { logout, toast, toastError, useStore } from '../store';
+import { logout, switchProject, toast, toastError, useStore } from '../store';
+import { inPage } from './ProjectTabs';
 import type { UserRole } from '../../../shared/types';
 
 /**
@@ -15,7 +16,7 @@ export function NoAccess() {
   // page itself, so a project that refuses its own grant shows this card rather than a reload loop.
   const only = tabs.length === 1 && tabs[0].path !== PAGE_PATH ? tabs[0].path : undefined;
   useEffect(() => {
-    if (only) location.replace(only);
+    if (only) switchProject(only, true);
   }, [only]);
   if (only) return null;
   return (
@@ -28,7 +29,9 @@ export function NoAccess() {
             <ul className="project-list">
               {tabs.map((t) => (
                 <li key={t.id}>
-                  <a href={t.path}>{t.name}</a> <small className="dim">{t.role}</small>
+                  <a href={t.path} onClick={(e) => inPage(e, t.path)}>
+                    {t.name}
+                  </a> <small className="dim">{t.role}</small>
                 </li>
               ))}
             </ul>

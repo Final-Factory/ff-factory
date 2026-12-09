@@ -7,7 +7,8 @@ const DB = 'ff-page';
 const STORE = 'cache';
 // w8913 (F9): each project's page keeps its own copy (`last@wingman`); Final Factory's key is unchanged.
 const NAME = 'last';
-const KEY = storeKey(NAME);
+/** This page's key, read at each call: a tab switch moves the page to another project's copy. */
+const key = () => storeKey(NAME);
 
 let db: Promise<IDBDatabase> | undefined;
 
@@ -29,7 +30,7 @@ export async function readPageCache(waitMs: number): Promise<unknown> {
     const read = open().then(
       (d) =>
         new Promise<unknown>((resolve, reject) => {
-          const req = d.transaction(STORE, 'readonly').objectStore(STORE).get(KEY);
+          const req = d.transaction(STORE, 'readonly').objectStore(STORE).get(key());
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => reject(req.error);
         }),
@@ -42,7 +43,7 @@ export async function readPageCache(waitMs: number): Promise<unknown> {
 
 export function writePageCache(rec: PageCacheRecord) {
   void open()
-    .then((d) => d.transaction(STORE, 'readwrite').objectStore(STORE).put(rec, KEY))
+    .then((d) => d.transaction(STORE, 'readwrite').objectStore(STORE).put(rec, key()))
     .catch(() => {});
 }
 
@@ -55,7 +56,7 @@ export function clearPageCache(all = false) {
     .then((d) => {
       const store = d.transaction(STORE, 'readwrite').objectStore(STORE);
       if (all) store.clear();
-      else store.delete(KEY);
+      else store.delete(key());
     })
     .catch(() => {});
 }

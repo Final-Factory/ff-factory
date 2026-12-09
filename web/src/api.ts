@@ -1,4 +1,4 @@
-import { at, BASE, hub, socketUrl } from './base';
+import { at, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
 import { SOCKET_PING_MS } from '../../shared/types';
 import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
 import type {
@@ -84,24 +84,58 @@ export function setProjectDownHandler(fn: (opening: boolean) => void) {
   onProjectDown = fn;
 }
 
+/** A promise that never settles: the answer to a read the page no longer wants (it moved to another project). */
+const never = <T>(): Promise<T> => new Promise<T>(() => {});
+
+/** w8913: aborted when the page moves to another project, so a megabyte state of the last one stops downloading. */
+let switchCtl = new AbortController();
+const switchSignal = () => switchCtl.signal;
+onBaseChange(() => {
+  switchCtl.abort();
+  switchCtl = new AbortController();
+});
+
+/** Either signal aborts; the timeout alone on a browser without AbortSignal.any (Safari before 17.4). */
+function oneSignal(a: AbortSignal | undefined, b: AbortSignal | undefined): AbortSignal | undefined {
+  if (!a || !b) return a ?? b;
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([a, b]) : a;
+}
+
 /** `path`: built with at() (this page's project) or hub() (the hub's own routes), web/src/base.ts. */
 async function request<T>(method: string, path: string, body?: unknown, opts: { keepalive?: boolean; timeoutMs?: number } = {}): Promise<T> {
   // A call to the hub's own routes from a cell's page says nothing about the cell: a refusal there does not close the page.
   const mine = !BASE || path.startsWith(`${BASE}/`);
-  const res = await fetch(path, {
-    method,
-    keepalive: opts.keepalive,
-    signal: opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined,
-    credentials: 'same-origin',
-    // Every write is JSON, even an empty one: the server refuses other content types (CSRF).
-    headers: method === 'GET' ? undefined : { 'Content-Type': 'application/json' },
-    body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
-  });
+  // w8913: a read of this project's that is still on its way when the page switches to another project is dropped: it
+  // never settles, so no caller lays one project's answer on the next one's page (a write still goes: it was sent).
+  const from = BASE;
+  const scoped = BASE ? mine : !isHubPath(path);
+  const switched = () => scoped && BASE !== from;
+  const signal = oneSignal(opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined, scoped && method === 'GET' ? switchSignal() : undefined);
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      keepalive: opts.keepalive,
+      signal,
+      credentials: 'same-origin',
+      // Every write is JSON, even an empty one: the server refuses other content types (CSRF).
+      headers: method === 'GET' ? undefined : { 'Content-Type': 'application/json' },
+      body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+    });
+  } catch (e) {
+    if (switched()) return never();
+    throw e;
+  }
+  if (switched()) return never();
   if (res.status === 401) {
     if (path !== hub('/api/login')) onUnauthorized();
     throw new UnauthorizedError();
   }
-  const text = await res.text();
+  const text = await res.text().catch((e: unknown) => {
+    if (switched()) return '';
+    throw e;
+  });
+  if (switched()) return never();
   let data: unknown = undefined;
   if (text) {
     try {
