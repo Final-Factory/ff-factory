@@ -1,0 +1,135 @@
+// The master view (w8925, docs/master-view.md §4): what one project holds for the signed-in person, read by the page's
+// "All projects" view from every project it holds (`GET /api/for-me`, under each project's own base, through the hub's
+// proxy for a cell). Only that person's own things: their orchestrator's chat with them and what waits on them (onYou, the
+// list their own Waiting tab shows). Pure functions over the transcript and the onYou list, so `node --test` loads them.
+import { splitForYou } from './forYou.ts';
+import { parseNotice } from './notices.ts';
+import { isTrivialReply, quietSeqs } from './quietTurns.ts';
+import type { OpenAsk, Requester, TranscriptEvent, WorkItem } from './types.ts';
+import type { CardPart } from './questionCard.ts';
+import type { OnYouItem, WaitingAsk } from './waiting.ts';
+
+/** One line of the person's chat with their orchestrator, as the master view shows it. */
+export interface ForMeLine {
+  /** Its seq in the orchestrator's transcript: a reply to it there names it (`replyTo`). */
+  seq: number;
+  at: string;
+  /** The person's own message, the orchestrator's message to them, or a harness line that needs them. */
+  from: 'person' | 'orchestrator' | 'notice';
+  text: string;
+  /** The orchestrator marked it [for you]. */
+  forYou?: true;
+}
+
+/** The fields of a request a card needs (the title, the question, its answers' records), and nothing of its log. */
+export type ForMeWork = Pick<WorkItem, 'id' | 'title' | 'status' | 'priority' | 'question' | 'flag' | 'needsYou' | 'requestedBy'> & { brief: string };
+
+/** One thing that waits on the person in this project (an OnYouItem the page can draw without the project's state). */
+export type ForMeCard =
+  | { kind: 'permission'; key: string; at: string; holds: true; sessionId: string; requestId: string }
+  | { kind: 'delegation'; key: string; at: string; holds: true; delegationId: string }
+  | { kind: 'wait'; key: string; at: string; holds: boolean; ask: WaitingAsk; mine: boolean; on: string[]; text: string; recommendation?: string; w: ForMeWork; part?: CardPart }
+  | { kind: 'ask'; key: string; at: string; holds: boolean; sessionId: string; a: OpenAsk; w?: ForMeWork; closedRequest?: boolean };
+
+/** What `GET /api/for-me` answers. */
+export interface ForMe {
+  /** This project's id (the hub's for Final Factory). */
+  project: string;
+  /** The person's own orchestrator here, if they have one yet (a read makes none). */
+  orchestrator: { id: string; status: string } | null;
+  /** Their chat lines after `after`, oldest first, at most CHAT_MAX. */
+  chat: ForMeLine[];
+  /** What waits on them here, in onYou's order. */
+  cards: ForMeCard[];
+  /** The titles of their newest open requests here, for the router (docs/master-view.md §3). */
+  recent: string[];
+}
+
+/** At most this many chat lines per answer; the page asks again from the last one's seq. */
+export const CHAT_MAX = 50;
+/** A line's text is cut here: the project's own chat has the rest. */
+export const LINE_MAX = 8000;
+/** The transcript's tail the chat lines are read from (a poll reads no more than this). */
+export const CHAT_TAIL = 600;
+/** How many request titles the router gets per project. */
+export const RECENT_MAX = 5;
+
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+/**
+ * The person-visible chat in `events` (a tail of their orchestrator's transcript) after seq `after`: their own messages,
+ * the orchestrator's messages that say something (quiet chat's rule, shared/quietTurns.ts, whatever their own setting),
+ * and the harness lines that need them. Tool calls, results and routine turns are left out; questions with buttons come as
+ * cards (openAsks), not lines.
+ */
+export function chatLines(events: readonly TranscriptEvent[], after: number, max = CHAT_MAX): ForMeLine[] {
+  const hidden = quietSeqs(events);
+  const out: ForMeLine[] = [];
+  for (const e of events) {
+    if (e.seq <= after || hidden.has(e.seq)) continue;
+    if (e.kind === 'user') {
+      if (e.from === 'human') out.push({ seq: e.seq, at: e.t, from: 'person', text: clip(e.text, LINE_MAX) });
+      else if (parseNotice(e.text).attention) out.push({ seq: e.seq, at: e.t, from: 'notice', text: clip(e.text, LINE_MAX) });
+    } else if (e.kind === 'assistant' && !isTrivialReply(e.text)) {
+      const fy = splitForYou(e.text);
+      out.push({ seq: e.seq, at: e.t, from: 'orchestrator', text: clip(fy.text, LINE_MAX), ...(fy.forYou ? { forYou: true as const } : {}) });
+    }
+  }
+  return out.slice(-max);
+}
+
+/** A request as a card carries it. */
+export function slimWork(w: WorkItem): ForMeWork {
+  return {
+    id: w.id,
+    title: w.title,
+    status: w.status,
+    priority: w.priority,
+    brief: clip(w.brief ?? '', 1200),
+    requestedBy: w.requestedBy as Requester,
+    ...(w.question ? { question: w.question } : {}),
+    ...(w.flag ? { flag: w.flag } : {}),
+    ...(w.needsYou ? { needsYou: w.needsYou } : {}),
+  };
+}
+
+/** The onYou list as cards. */
+export function cardsOf(items: readonly OnYouItem[]): ForMeCard[] {
+  return items.map((it): ForMeCard => {
+    switch (it.kind) {
+      case 'permission':
+      case 'delegation':
+        return it;
+      case 'wait': {
+        const i = it.item;
+        return {
+          kind: 'wait',
+          key: it.key,
+          at: it.at,
+          holds: it.holds,
+          ask: i.ask,
+          mine: i.mine,
+          on: i.on,
+          text: i.text,
+          ...(i.recommendation ? { recommendation: i.recommendation } : {}),
+          w: slimWork(i.w),
+          ...(it.part ? { part: it.part } : {}),
+        };
+      }
+      case 'ask': {
+        const i = it.item;
+        return { kind: 'ask', key: it.key, at: it.at, holds: it.holds, sessionId: i.sessionId, a: i.a, ...(i.w ? { w: slimWork(i.w) } : {}), ...(i.closedRequest ? { closedRequest: true } : {}) };
+      }
+    }
+  });
+}
+
+/** The titles of the person's newest open requests (`open`: the project's open requests). */
+export function recentTitles(open: readonly WorkItem[], userId: string, max = RECENT_MAX): string[] {
+  const me = userId.toLowerCase();
+  return open
+    .filter((w) => w.requestedBy?.userId?.toLowerCase() === me || (w.requesters ?? []).some((r) => r.userId?.toLowerCase() === me))
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0))
+    .slice(0, max)
+    .map((w) => clip(w.title, 140));
+}
