@@ -36,8 +36,10 @@ export const CHILDREN = {
   LOG_ROTATE_BYTES: 50 * 1024 * 1024,
 };
 
+/** The platform's own path rules: a Windows path is resolved as one on any host (the tests check Windows cases on Linux). */
+const pathOf = (platform: NodeJS.Platform) => (platform === 'win32' ? path.win32 : path.posix);
 const key = (p: string, platform: NodeJS.Platform) => {
-  const x = path.resolve(p).replace(/[\\/]+$/, '');
+  const x = pathOf(platform).resolve(p).replace(/[\\/]+$/, '');
   return platform === 'win32' ? x.toLowerCase() : x;
 };
 
@@ -45,7 +47,7 @@ const key = (p: string, platform: NodeJS.Platform) => {
 export function inside(p: string, root: string, platform: NodeJS.Platform = process.platform): boolean {
   const a = key(p, platform);
   const r = key(root, platform);
-  return a === r || a.startsWith(r + path.sep) || (platform === 'win32' && a.startsWith(r + '/'));
+  return a === r || a.startsWith(r + pathOf(platform).sep) || (platform === 'win32' && a.startsWith(r + '/'));
 }
 
 /**
