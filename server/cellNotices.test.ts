@@ -144,7 +144,7 @@ test('the hub collects a cell\'s notices and counts, relays only fresh ones, and
 
   log.add(notice('before the hub started'));
   await proxy.pollNotices();
-  assert.deepEqual(relayed, [], 'a hub that just started sends no backlog');
+  assert.equal(relayed.length, 0, 'a hub that just started sends no backlog');
 
   log.add(notice('for ben'), ['ben']);
   await proxy.pollNotices();
