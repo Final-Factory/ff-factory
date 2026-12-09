@@ -249,7 +249,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // is refused as needing an update.
 // w8913 S4 (no bump): `projects` on `stats` (daemon to portal, optional, only while children run): an older portal drops it,
 // and an older daemon sends none, which the hub reads as no other project there.
-const DECIDED = { protocol: 9, fingerprint: 'cc70f767af4da44d' };
+// w8913 S5a (no bump): `cellSecrets` on hello (daemon to portal, optional), `cell_secret` (portal to daemon, new) and
+// `cell_secret_saved` (daemon to portal, new). An older daemon says no cellSecrets, so the portal sends it no secret and the
+// admin is told its daemon needs an update; an older portal drops the hello field and cell_secret_saved, and never sends one.
+const DECIDED = { protocol: 9, fingerprint: 'b2bfe9bb491483ae' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

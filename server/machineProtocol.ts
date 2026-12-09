@@ -512,7 +512,14 @@ export type ToDaemon =
    * w8913 S3: every project this machine is assigned to, at each welcome: a child of a project not listed stops (unassigned
    * while the link was down); a listed one takes its cap and reserve. Sent only to a daemon that offered `childDaemons`.
    */
-  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number }[] };
+  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number }[] }
+  /**
+   * w8913 S5a (docs/multi-project.md §4.6): the hub's secret for a remote cell this machine runs (an instance put under the
+   * hub in place). The daemon keeps it in `<root>/secrets/cells/<project>/hub-secret` (machine/cellSecrets.ts), the file the
+   * instance's config cellMode.secretFile names. Sent at each welcome while the project lists this machine as its cell's,
+   * only to a daemon whose hello offered `cellSecrets`.
+   */
+  | { type: 'cell_secret'; project: string; secret: string };
 
 /** A live view a daemon runs (w1509), as its hello reports it. */
 export interface DaemonLiveView {
@@ -590,6 +597,8 @@ export type FromDaemon =
       lightFolders?: boolean;
       /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
       childDaemons?: boolean;
+      /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */
+      cellSecrets?: boolean;
       /** Its owner's pause (w1532, machine/pause.ts): from its tray, its schedule or a person's input. An older portal ignores it. */
       pause?: MachinePause;
       /** It updates, restarts and unloads itself on the portal's word over this link (w1596, `self_update`, `daemon_control`): the version. An older portal ignores it. */
@@ -622,6 +631,8 @@ export type FromDaemon =
    * rollout of that project on this machine, which fails nothing of the parent's), or an assignment it could not carry out.
    */
   | { type: 'project_rollout'; project: string; ok: boolean; why?: string }
+  /** w8913 S5a: whether it kept a remote cell's secret (`cell_secret`): the file it wrote, or why not. */
+  | { type: 'cell_secret_saved'; project: string; ok: boolean; file?: string; why?: string }
   /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */
   | { type: 'machine_config'; machineConfig: MachineConfigReport }
   /** w7093: its baseline again (as the hello's info.baseline), when a late helper read finished and every hour. */

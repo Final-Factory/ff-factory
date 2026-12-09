@@ -64,14 +64,22 @@ export function NewProjectForm({ onAdded }: { onAdded: (p: AdminProject) => void
   const [name, setName] = useState('');
   const [id, setId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // w8913 S5a (docs/multi-project.md §4.6, §9.1): a portal already running on an enrolled computer, put under this one.
+  const [remote, setRemote] = useState(false);
+  const [url, setUrl] = useState('');
+  const [machine, setMachine] = useState('');
   const slug = id ?? slugOf(name);
+  const remoteOk = !remote || (/^https?:\/\/[^/\s]+\/?$/.test(url.trim()) && /^[a-z0-9][a-z0-9-]{0,23}$/.test(machine.trim().toLowerCase()));
   const add = async () => {
     setBusy(true);
     try {
-      const r = await api.addProject({ id: slug, name: name.trim() });
-      toast(`Added ${r.project.name}: its server is being made`);
+      const r = await api.addProject({ id: slug, name: name.trim(), ...(remote ? { url: url.trim(), machine: machine.trim().toLowerCase() } : {}) });
+      toast(remote ? `Added ${r.project.name}: its logins come in once it answers as this portal's${r.warning ? `. ${r.warning}` : ''}` : `Added ${r.project.name}: its server is being made`);
       setName('');
       setId(null);
+      setUrl('');
+      setMachine('');
+      setRemote(false);
       onAdded(r.project);
     } catch (e) {
       toastError(e);
@@ -96,10 +104,26 @@ export function NewProjectForm({ onAdded }: { onAdded: (p: AdminProject) => void
         <span>Id</span>
         <input placeholder="legal" aria-label="Project id" className="mono" value={slug} maxLength={22} onChange={(e) => setId(e.target.value.toLowerCase())} />
       </label>
+      <label className="check">
+        <input type="checkbox" checked={remote} onChange={(e) => setRemote(e.target.checked)} /> It is a portal already running on another computer
+      </label>
+      {remote && (
+        <>
+          <label>
+            <span>Its address</span>
+            <input placeholder="http://100.x.y.z:8894" aria-label="Portal address" className="mono" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
+          </label>
+          <label>
+            <span>On machine</span>
+            <input placeholder="beast" aria-label="Machine it runs on" className="mono" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+          </label>
+          <p className="small dim">Its people and their passwords come in once it runs as this project's server (the ops worker switches it over).</p>
+        </>
+      )}
       <p className="small dim">
         Its page: <span className="mono">/p/{slug || '…'}/</span>. Only you see it until you give people a role in it (Settings, Projects &amp; People).
       </p>
-      <button type="submit" disabled={busy || !name.trim() || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(slug)}>
+      <button type="submit" disabled={busy || !name.trim() || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(slug) || !remoteOk}>
         Add project
       </button>
     </form>
@@ -114,7 +138,8 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
   if (c?.pending === 'create') return 'waiting for the server to start it';
   if (c?.last && !c.last.ok) return `failed: ${c.last.error ?? 'no reason given'}`;
   if (c?.last?.ok) return 'started';
-  return p.cell?.url ? 'on another computer' : '';
+  if (p.cell?.url) return `on ${p.cell.machine ?? 'another computer'}${p.importLogins ? ', its logins not in yet' : ''}`;
+  return '';
 }
 
 /**
@@ -206,6 +231,22 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
       setBusy(null);
     }
   };
+  // w8913 S5a: the logins of a portal from another computer, now rather than at the hub's next minute.
+  const importLogins = async (p: AdminProject) => {
+    setBusy(p.id);
+    try {
+      const r = (await api.importLogins(p.id)).import;
+      const said = [`${r.added.length} added${r.added.length ? ` (${r.added.join(', ')})` : ''}`];
+      if (r.kept.length) said.push(`kept as they are here: ${r.kept.map((k) => k.username).join(', ')} (give them ${p.name} below if they are the same people)`);
+      if (r.refused.length) said.push(`refused: ${r.refused.map((k) => `${k.username} (${k.why})`).join(', ')}`);
+      toast(`${p.name}'s logins: ${said.join('; ')}`);
+      await reload();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(null);
+    }
+  };
   return (
     <div className="projects-admin" data-testid="projects-admin">
       <ul className="project-list">
@@ -215,6 +256,11 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
             {!p.builtIn && (
               <button type="button" className="small" disabled={busy !== null} onClick={() => void setArchived(p, !p.archived)}>
                 {p.archived ? 'Bring back' : 'Archive'}
+              </button>
+            )}{' '}
+            {!p.builtIn && !p.archived && p.cell?.url && (
+              <button type="button" className="small" disabled={busy !== null} onClick={() => void importLogins(p)}>
+                {p.importLogins ? 'Bring in its logins' : 'Bring in its logins again'}
               </button>
             )}
             {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} />}

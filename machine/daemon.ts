@@ -217,6 +217,7 @@ import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type Attachm
 import { isMainModule } from './isMain.ts';
 import { askAdmission, reportToParent, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
+import { saveCellSecret } from './cellSecrets.ts';
 
 /**
  * w7004 step 5: every agent's claude stays the version the installer placed. Claude Code's own updater would write a newer
@@ -4481,6 +4482,8 @@ export class Daemon {
       lightFolders: true,
       // w8913 S3: it runs child daemons for the other projects the hub assigns this machine to (machine/childDaemons.ts).
       ...(this.children ? { childDaemons: true } : {}),
+      // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
+      ...(this.children ? { cellSecrets: true } : {}),
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
       // w6727: it starts the installed Steam client in its desktop session on a person's ask (Windows).
       ...(this.steamStarter() ? { steamStart: true } : {}),
@@ -8074,6 +8077,20 @@ export class Daemon {
       case 'project_sync':
         if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects).catch((e) => log(`child daemons: could not sync: ${(e as Error).message}`));
         return;
+      // w8913 S5a: the hub's secret of a remote cell on this machine (an instance under the hub); never logged.
+      case 'cell_secret': {
+        const project = typeof msg.project === 'string' ? msg.project.slice(0, 40) : '?';
+        try {
+          if (!this.children || !this.cfg.root) throw new Error('only a worker root install keeps cell secrets');
+          const r = saveCellSecret(this.cfg.root, msg.project, msg.secret);
+          if (r.changed) log(`cell secrets: kept the hub's secret for ${project} in ${r.file}`);
+          this.send({ type: 'cell_secret_saved', project, ok: true, file: r.file });
+        } catch (e) {
+          log(`cell secrets: could not keep the hub's secret for ${project}: ${(e as Error).message}`);
+          this.send({ type: 'cell_secret_saved', project, ok: false, why: (e as Error).message.slice(0, 300) });
+        }
+        return;
+      }
       case 'switch': {
         // An older portal may still ask for the main clone: no agent works there (w536).
         if (!msg.sandbox) {
