@@ -158,6 +158,11 @@ const NOT_REACHABLE = { error: 'the project is not reachable' } as const;
  * "<name> is not running" (S2b). Only a login with the grant gets it; everyone else gets NO_PROJECT (F15).
  */
 export const NOT_RUNNING = { status: 503, body: { error: 'project not running' } } as const;
+/**
+ * A project this login holds whose cell refused it (401) although the hub let it in: the cell has not heard of the login
+ * yet (CellProxy.notReady). The page waits as for NOT_RUNNING and says it is opening, never a login form (w8913).
+ */
+export const GETTING_READY = { status: 503, body: { error: 'project getting ready' } } as const;
 
 export interface CellProxyDeps {
   auth: Auth;
@@ -195,11 +200,28 @@ export class CellProxy {
   private readonly sent = new Map<string, { at: number; body: string }>();
   private readonly log: (line: string) => void;
   private readonly now: () => number;
+  /** Per cell, when it last refused a login the hub let in (notReady). */
+  private readonly refusedAt = new Map<string, number>();
 
   constructor(d: CellProxyDeps) {
     this.d = d;
     this.log = d.log ?? ((line) => console.log(line));
     this.now = d.now ?? Date.now;
+  }
+
+  /**
+   * One sign-in for every tab (w8913, Ben: "if i click a tab i should already be signed in in virtue of even seeing the
+   * tab"). The hub signed this request for a login it let in, and the cell answered 401: its people list is behind (a
+   * grant or a login newer than the hub's last send), or the portal there is not a cell yet. A 401 makes the page show
+   * the login form, which a project tab never needs: the hub answers GETTING_READY instead (the page waits and opens by
+   * itself) and sends that cell its people again now, at most every 5 s per cell.
+   */
+  private notReady(cell: CellTarget, what: string): void {
+    const now = this.now();
+    if (now - (this.refusedAt.get(cell.id) ?? -Infinity) < 5_000) return;
+    this.refusedAt.set(cell.id, now);
+    this.log(`cell ${cell.id}: refused a login the hub let in (${what}): the page waits, no login form; the hub sends the cell its people again`);
+    void this.pushOne(cell, true);
   }
 
   /** The role `user` holds in the cell `id` now, with the cell; undefined when either is missing (one answer, F15). */
@@ -302,6 +324,13 @@ export class CellProxy {
       slow.unref?.();
       out.on('response', (cr) => {
         clearTimeout(slow);
+        if (cr.statusCode === 401 && m.kind !== 'machine') {
+          cr.resume();
+          this.notReady(cell, `${req.method} ${m.cellPath.slice(0, 80)}`);
+          say(GETTING_READY);
+          resolve();
+          return;
+        }
         const status = keptStatus(cr.statusCode);
         if (status !== cr.statusCode) {
           this.log(`cell ${cell.id}: ${req.method} ${m.cellPath.slice(0, 80)} answered ${cr.statusCode}; the hub sent 502`);
@@ -406,6 +435,12 @@ export class CellProxy {
       // The cell refused the upgrade: its status and body, under the hub's header rules, then the socket closes.
       clearTimeout(slow);
       drop();
+      if (cr.statusCode === 401 && m.kind !== 'machine') {
+        cr.resume();
+        this.notReady(cell, `upgrade ${m.cellPath.slice(0, 80)}`);
+        refuse('503 Service Unavailable');
+        return;
+      }
       const status = keptStatus(cr.statusCode);
       if (status !== cr.statusCode) {
         cr.resume();

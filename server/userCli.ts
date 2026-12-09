@@ -97,7 +97,9 @@ if (sub === 'list') {
     // The portal where it listens (FFF_PROBE_BASE: a test's portal on a port of its own).
     const host = !cfg.host || cfg.host === '0.0.0.0' || cfg.host === '::' ? '127.0.0.1' : cfg.host.includes(':') ? `[${cfg.host}]` : cfg.host;
     const base = process.env.FFF_PROBE_BASE || `http://${host}:${cfg.port}`;
-    checks = await probe({ base, fetch, approveWaiting }, name, password, ids, all);
+    // How long a granted tab may say "getting ready" (FFF_PROBE_READY_SEC; 45 s).
+    const readyMs = (Number(process.env.FFF_PROBE_READY_SEC) || 45) * 1000;
+    checks = await probe({ base, fetch, approveWaiting, readyMs }, name, password, ids, all);
   } catch (e) {
     failed = (e as Error).message;
   } finally {

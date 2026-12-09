@@ -5,6 +5,12 @@
 // lets it in (the cell answering, or a cell that is down: the gate let it through), any other project answers 404 as if
 // it were not there. The login is deleted at the end by the running portal (server/loginDelete.ts), whatever happened.
 //
+// One sign-in for every tab (w8913, Ben: "ok i want user's credentials to work once, so if i click a tab i should already
+// be signed in in virtue of even seeing the tab"): each granted project's tab must also open signed in, as this login,
+// with no second sign-in: its /p/<id>/api/me answers 200 for it. While the cell is still taking the new login in (the
+// hub's 503 "project getting ready", CellProxy.notReady) it waits, up to readyMs; a 401 (the page's login form) or a cell
+// that does not answer fails it.
+//
 // It is a member login: an owner's grants are checked by the same gate, and an owner login from the portal's own loopback
 // would meet owner device approval instead (w7474). With device approval for members on, the probe's own browser is
 // approved by the command itself (it waits like any member's first sign-in), and goes with the login.
@@ -28,7 +34,13 @@ export interface ProbeDeps {
   fetch: typeof fetch;
   /** Device approval for members is on and the sign-in waits: approve the probe login's waiting browser. */
   approveWaiting: () => boolean;
+  /** How long a granted tab may say "getting ready" before it counts as not opening (default 45 s). */
+  readyMs?: number;
+  sleep?: (ms: number) => Promise<void>;
 }
+
+/** The hub's answer while a cell takes a login in (cellProxy.ts GETTING_READY). */
+const GETTING_READY = 'project getting ready';
 
 const PROJECT = /^[a-z0-9][a-z0-9-]{1,31}$/;
 
@@ -97,10 +109,39 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
       const letIn = r.status !== 401 && r.status !== 403 && r.status !== 404;
       const note = r.status === 502 || r.status === 503 ? ' (let in; the cell is not answering)' : '';
       out.push({ what: `${p.id}'s pages (/p/${p.id}/api/me)`, want: has ? 'let in' : '404', got: `${r.status}${note}`, ok: has ? letIn : r.status === 404 });
+      if (has) out.push(await opensSignedIn(p.id));
     }
   }
   await call('/api/logout', { method: 'POST', body: '{}' }, cookie);
   return out;
+
+  /** The tab of `id` opens signed in as this login: /p/<id>/api/me answers 200 for it, waiting out "getting ready". */
+  async function opensSignedIn(id: string): Promise<ProbeCheck> {
+    const what = `${id}'s tab opens signed in, no second sign-in`;
+    const want = `200 as ${username}`;
+    const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const until = Date.now() + (d.readyMs ?? 45_000);
+    let waited = false;
+    for (;;) {
+      const r = await call(`/p/${id}/api/me`, {}, cookie);
+      const text = await r.text();
+      let body: { username?: unknown; error?: unknown } = {};
+      try {
+        body = JSON.parse(text);
+      } catch {
+        // not JSON: said below by its status
+      }
+      if (r.status === 503 && body.error === GETTING_READY && Date.now() < until) {
+        waited = true;
+        await sleep(1000);
+        continue;
+      }
+      const after = waited ? ' (after "getting ready")' : '';
+      if (r.status === 200) return { what, want, got: `200 as ${String(body.username)}${after}`, ok: body.username === username };
+      const why = r.status === 401 ? ' (a login form)' : r.status === 503 && body.error === GETTING_READY ? ' (still getting ready)' : r.status >= 502 && r.status <= 504 ? ' (the cell is not answering: not proven)' : '';
+      return { what, want, got: `${r.status}${why}${after}`, ok: false };
+    }
+  }
 }
 
 export function describeProbe(username: string, granted: string[], checks: ProbeCheck[]): string[] {

@@ -23,6 +23,8 @@ export type AuthState = 'unknown' | 'needed' | 'ok' | 'elsewhere' | 'down';
 
 export interface StoreState {
   auth: AuthState;
+  /** w8913: 'down' because the project's cell is still taking this login in (the hub's GETTING_READY), not because it is off. */
+  opening?: boolean;
   /** w8913: who this login is, when the page is 'elsewhere' (its projects). */
   me?: Me;
   /** w8913: the projects this login can open (the tab bar, two or more), from the hub's /api/projects. */
@@ -528,9 +530,10 @@ setNoAccessHandler(() => noAccess());
 // w8913: a cell's page whose project does not answer (not running, or no way to it yet). A page already showing its
 // project keeps it, as on any lost connection; one with nothing to show says so. The socket keeps trying either way, and
 // the project's first state opens the page.
-setProjectDownHandler(() => {
+setProjectDownHandler((opening) => {
+  if (state.auth === 'down' && state.opening !== opening && !state.app) set({ opening });
   if (state.auth === 'needed' || state.auth === 'elsewhere' || state.auth === 'down' || (state.app && state.shell === null)) return;
-  set({ auth: 'down', app: null, shell: null });
+  set({ auth: 'down', opening, app: null, shell: null });
   loadTabs();
 });
 

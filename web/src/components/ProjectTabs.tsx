@@ -56,11 +56,15 @@ function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
 /** w8913: a cell's page whose project does not answer. The socket keeps trying; the project's first state opens the page. */
 export function ProjectDown() {
   const name = useStore((s) => s.tabs?.find((t) => t.id === PROJECT)?.name) ?? PROJECT;
+  // w8913: one sign-in covers every tab; a cell still taking this login in opens by itself in a few seconds.
+  const opening = useStore((s) => s.opening);
   return (
     <div className="login" data-testid="project-down">
       <div className="login-card">
-        <h1>{name} is not running</h1>
-        <p className="dim project-down-text">Its page opens by itself as soon as it starts. Nothing here needs you meanwhile.</p>
+        <h1>{opening ? `Opening ${name}…` : `${name} is not running`}</h1>
+        <p className="dim project-down-text">
+          {opening ? 'You are signed in. This takes a few seconds and opens by itself.' : 'Its page opens by itself as soon as it starts. Nothing here needs you meanwhile.'}
+        </p>
         <button type="button" onClick={() => void logout()}>
           Sign out
         </button>
