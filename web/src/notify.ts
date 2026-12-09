@@ -6,6 +6,7 @@ import type { NotifyKind, NotifyPrefs } from '../../shared/types';
 import { notifyMode, pageShows, type NotifyMode } from '../../shared/notifyDevice';
 import { api } from './api';
 import { lsGet, lsSet, navigate, parseRoute } from './util';
+import { PAGE_PATH } from './base';
 import { currentProduct } from './brand';
 
 export const DEFAULT_PREFS: NotifyPrefs = { permission: true, person: true, turnEnd: true, error: true, standing: true, delegation: true, unity: true, host: true };
@@ -190,7 +191,8 @@ export async function testNotification(): Promise<string> {
 }
 
 async function show(n: { title: string; body: string; url: string; tag: string }) {
-  const opts = { body: n.body, tag: n.tag, icon: '/icon-192.png', data: { url: n.url } };
+  // w8913: the page's own path, so a click from the service worker opens this project's page (web/public/sw.js).
+  const opts = { body: n.body, tag: n.tag, icon: '/icon-192.png', data: { url: n.url, path: PAGE_PATH } };
   if (registration) return registration.showNotification(n.title, opts);
   const note = new Notification(n.title, opts);
   note.onclick = () => {

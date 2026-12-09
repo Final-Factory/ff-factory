@@ -1,10 +1,13 @@
 // IndexedDB for the page's saved copy of its last state (w6763, shared/pageCache.ts). Every call fails soft: a browser
 // without IndexedDB (or a private window that refuses it) loads as before, from the socket's whole first state.
 import type { PageCacheRecord } from '../../shared/pageCache';
+import { keyProject, storeKey } from './base';
 
 const DB = 'ff-page';
 const STORE = 'cache';
-const KEY = 'last';
+// w8913 (F9): each project's page keeps its own copy (`last@wingman`); Final Factory's key is unchanged.
+const NAME = 'last';
+const KEY = storeKey(NAME);
 
 let db: Promise<IDBDatabase> | undefined;
 
@@ -43,9 +46,32 @@ export function writePageCache(rec: PageCacheRecord) {
     .catch(() => {});
 }
 
-/** Signed out (or refused): the copy goes, so the next person on this browser never sees it. */
-export function clearPageCache() {
+/**
+ * Signed out (or refused): the copy goes, so the next person on this browser never sees it. `all` (w8913): signed out
+ * of the hub, every project's copy goes too, since one sign-in covers them all.
+ */
+export function clearPageCache(all = false) {
   void open()
-    .then((d) => d.transaction(STORE, 'readwrite').objectStore(STORE).delete(KEY))
+    .then((d) => {
+      const store = d.transaction(STORE, 'readwrite').objectStore(STORE);
+      if (all) store.clear();
+      else store.delete(KEY);
+    })
+    .catch(() => {});
+}
+
+/** w8913 (F9): drop the saved copies of projects this login no longer lists (Final Factory's own copy is never one). */
+export function forgetPageCaches(listed: ReadonlySet<string>) {
+  void open()
+    .then((d) => {
+      const store = d.transaction(STORE, 'readwrite').objectStore(STORE);
+      const req = store.getAllKeys();
+      req.onsuccess = () => {
+        for (const k of req.result) {
+          const p = typeof k === 'string' ? keyProject(k, [NAME]) : undefined;
+          if (p && !listed.has(p)) store.delete(k);
+        }
+      };
+    })
     .catch(() => {});
 }

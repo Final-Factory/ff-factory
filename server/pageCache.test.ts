@@ -115,6 +115,22 @@ test('w6763: a copy of another person’s is never the base: the server sends th
   assert.equal(holdsOwnCopy('ben', 'lothsahn'), false);
 });
 
+test('w8913 (F9): a copy saved in one project’s tab is never another project’s, and Final Factory’s is as before', () => {
+  const p = portal();
+  p.put(session('s0', 1000));
+  const boot = bootFrom(wire(cacheRecord(freshLoad(p, 'ben'), BUILD, NOW)), BUILD, NOW);
+  assert.ok(boot);
+  assert.equal(bootQuery(boot).u, 'ben', 'Final Factory’s page sends the person alone');
+  assert.equal(bootQuery(boot, 'wingman').u, 'wingman:ben');
+  assert.equal(holdsOwnCopy('ben', 'ben'), true, 'the hub (no project) takes its own copy');
+  assert.equal(holdsOwnCopy('wingman:ben', 'ben'), false, 'the hub never takes a cell tab’s copy');
+  assert.equal(holdsOwnCopy('wingman:ben', 'ben', 'wingman'), true, 'Wingman’s cell takes its own');
+  assert.equal(holdsOwnCopy('ben', 'ben', 'wingman'), false, 'a cell never takes Final Factory’s copy');
+  assert.equal(holdsOwnCopy('other:ben', 'ben', 'wingman'), false);
+  assert.equal(holdsOwnCopy(undefined, 'ben', 'wingman'), true, 'a page’s own state (no u) is its own');
+  assert.equal(holdsOwnCopy('wingman:', undefined, 'wingman'), false);
+});
+
 test('w6763: a saved copy is used only when it is whole and this page’s', () => {
   const p = portal();
   p.put(session('s0', 0));

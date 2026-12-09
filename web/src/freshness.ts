@@ -10,6 +10,7 @@
 import { useSyncExternalStore } from 'react';
 import { BUILD_META, busyLevel, freshnessAction, healthRetryMs, healthyFor, reloadJitterMs, type Busy, type FieldLook } from '../../shared/freshness';
 import { savePage } from './keep';
+import { hub } from './base';
 import { hasPendingFiles } from './upload';
 
 const loaded = document.querySelector<HTMLMetaElement>(`meta[name="${BUILD_META}"]`)?.content || undefined;
@@ -100,7 +101,7 @@ async function confirm(build: string) {
   await new Promise((r) => setTimeout(r, reloadJitterMs(Math.random())));
   for (let n = 1; served === build; n++) {
     try {
-      const h = await fetch('/api/health', { cache: 'no-store' });
+      const h = await fetch(hub('/api/health'), { cache: 'no-store' });
       const health = h.ok ? ((await h.json()) as { ok?: unknown; web?: unknown }) : undefined;
       const page = health ? await (await fetch('/', { cache: 'no-store' })).text() : '';
       const pageBuild = new RegExp(`<meta[^>]*name="${BUILD_META}"[^>]*content="([^"]*)"`).exec(page)?.[1];
@@ -134,7 +135,7 @@ export function reloadNow() {
 
 async function askServer() {
   try {
-    const r = await fetch('/api/health', { cache: 'no-store' });
+    const r = await fetch(hub('/api/health'), { cache: 'no-store' });
     if (r.ok) noteServedBuild(((await r.json()) as { web?: string }).web);
   } catch {
     /* offline: the socket's reconnect brings the state */

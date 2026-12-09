@@ -8,7 +8,7 @@ import path from 'node:path';
 import { gitExecFileSync } from './safeGit.ts';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, FINAL_FACTORY_PRODUCT_NAME, brandName, configPath, loadConfig, productName, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
+import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, FINAL_FACTORY_PRODUCT_NAME, PRODUCT_NAME, brandName, configPath, loadConfig, productName, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
@@ -105,7 +105,7 @@ import { ghLoginBanner, ghLoginStatusLines } from '../shared/ghLogin.ts';
 import { GITHUB_REQUIRED_REPOS } from '../shared/githubRequirements.ts';
 import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideWatchState, watchedPortalUrl, watcherOf } from './outsideWatch.ts';
 import { endMaybeGzip } from './compress.ts';
-import { serveStatic, webBuild, type WebBrand } from './webStatic.ts';
+import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
 import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
@@ -618,6 +618,35 @@ const cellProxy = cfg.cellMode
   : new CellProxy({ auth, projects, secretsDir: secretsDirOf(configPath()), machineLinkMode: () => machineLinkMode(cfg.machineLinkTailnet), publicUrl: () => cfg.publicUrl, send: (res, status, body) => send(res, status, body) });
 /** w8913: the /api routes a login reaches without a grant to this project: its own login and its projects (§4.1). */
 const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*)$/;
+/** w8913: a cell's own routes under `/p/<id>`, which the hub proxies to it (§4.2); anything else there is its page. */
+const CELL_ROUTE = /^\/(api|ws|live|mcp|machine)(\/|$)/;
+
+/**
+ * w8913 (S2b, docs/multi-project.md §8): `/p/<id>/...`. A page path is the hub's own index.html, named for the project
+ * when this login may enter it (a stranger learns no project's name). A cell route (`/p/<id>/api/...`) is the proxy's;
+ * without it, the answer the proxy gives a project that does not answer: 401 signed out, 404 for a project this login
+ * cannot see (F15: the same as none), else 503.
+ */
+function cellPath(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, rest: string | undefined) {
+  if (id === HUB_PROJECT) {
+    res.writeHead(308, { location: `${rest || '/'}${url.search}`, 'cache-control': 'no-store' });
+    return res.end();
+  }
+  if (!rest) {
+    res.writeHead(308, { location: `/p/${encodeURIComponent(id)}/${url.search}`, 'cache-control': 'no-store' });
+    return res.end();
+  }
+  const username = auth.user(req);
+  const project = username && auth.roleIn(username, id) ? projects.list().find((p) => p.id === id && !p.archived) : undefined;
+  if (CELL_ROUTE.test(rest)) {
+    if (!username) return send(res, 401, { error: 'login required' });
+    if (!project) return send(res, 404, { error: 'no such project' });
+    return send(res, 503, { error: 'project not running' });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 404, { error: 'no such endpoint' });
+  const brand: WebBrand = project ? { title: `${PRODUCT_NAME} for ${project.name}`, short: project.name } : { title: PRODUCT_NAME, short: PRODUCT_NAME };
+  servePage(WEB, req, res, brand, brand.title);
+}
 {
   // w5533: counts only, never a key, a name or a session: what the refusal of logins that no longer exist cuts off.
   const gone = auth.goneLogins();
@@ -3135,6 +3164,9 @@ const server = http.createServer(async (req, res) => {
       }
       return send(res, 404, { error: 'no such endpoint' });
     }
+    // w8913 (S2b): a project's page, or one of its routes while the hub holds no way to it.
+    const cell = /^\/p\/([a-z0-9][a-z0-9-]{1,31})(\/.*)?$/.exec(url.pathname);
+    if (cell) return cellPath(req, res, url, cell[1], cell[2]);
     await serveStatic(WEB, req, url, res, webBrand);
   } catch (e) {
     const status = e instanceof HttpError || e instanceof AttachmentError || e instanceof DispatcherChatRefused ? e.status : /^no (sandbox|session|standing agent|delegation|machine)/.test((e as Error).message) ? 404 : 400;

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { AppState, ServerEvent, SessionInfo, TranscriptEvent } from '../../shared/types';
-import { api, connectSocket, setNoAccessHandler, setUnauthorizedHandler, UnauthorizedError, type Me, type WsStatus } from './api';
+import { api, connectSocket, setNoAccessHandler, setProjectDownHandler, setUnauthorizedHandler, UnauthorizedError, type Me, type ProjectTab, type WsStatus } from './api';
 import { noteServedBuild } from './freshness';
 import { initNotifications, onNotice } from './notify';
 import { noteMachineStats } from './util';
@@ -9,18 +9,24 @@ import { sessionsHave } from '../../shared/pageSessions';
 import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
-import { clearPageCache, readPageCache, writePageCache } from './pageCache';
+import { clearPageCache, forgetPageCaches, readPageCache, writePageCache } from './pageCache';
+import { BASE, keyProject, PROJECT, SCOPED_NAMES } from './base';
 
 /** w6763: when this script began, in ms since the page began loading (the ready report says it). */
 const SCRIPT_AT = performance.now();
 
-/** elsewhere (w8913): signed in, but with no grant to this page's project; the page lists the projects it may enter. */
-export type AuthState = 'unknown' | 'needed' | 'ok' | 'elsewhere';
+/**
+ * elsewhere (w8913): signed in, but with no grant to this page's project; the page lists the projects it may enter.
+ * down (w8913): a cell's page whose project does not answer (not running); the page says so and keeps trying.
+ */
+export type AuthState = 'unknown' | 'needed' | 'ok' | 'elsewhere' | 'down';
 
 export interface StoreState {
   auth: AuthState;
   /** w8913: who this login is, when the page is 'elsewhere' (its projects). */
   me?: Me;
+  /** w8913: the projects this login can open (the tab bar, two or more), from the hub's /api/projects. */
+  tabs?: ProjectTab[];
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -456,7 +462,7 @@ function startSocket() {
     },
     have: (gapMs) => sessionsHave(state.app ?? undefined, gapMs),
     parts: () => partsHave(state.app),
-    boot: () => (pageBoot ? bootQuery(pageBoot) : undefined),
+    boot: () => (pageBoot ? bootQuery(pageBoot, PROJECT) : undefined),
     timing: () => ({ script: SCRIPT_AT, ...(shellDrawnAt !== undefined ? { shell: shellDrawnAt } : {}) }),
     onFailure: async () => {
       try {
@@ -500,7 +506,7 @@ function stopSocket() {
 
 setUnauthorizedHandler(() => {
   stopSocket();
-  forgetPageCache();
+  forgetPageCache(true);
   set({ auth: 'needed', shell: null });
 });
 
@@ -511,9 +517,58 @@ function noAccess(me?: Me) {
   stopSocket();
   forgetPageCache();
   set({ auth: 'elsewhere', app: null, shell: null, transcripts: {}, loaded: {}, streaming: {}, ...(me ? { me } : {}) });
-  if (!me) void api.me().then((m) => set({ me: m }), () => {});
+  // On a cell's page the hub says who this is: the cell refused, or has no such project (w8913).
+  if (!me) void (BASE ? api.hubMe() : api.me()).then((m) => set({ me: m }), () => {});
+  loadTabs();
 }
 setNoAccessHandler(() => noAccess());
+
+// w8913: a cell's page whose project does not answer (not running, or no way to it yet). A page already showing its
+// project keeps it, as on any lost connection; one with nothing to show says so. The socket keeps trying either way, and
+// the project's first state opens the page.
+setProjectDownHandler(() => {
+  if (state.auth === 'needed' || state.auth === 'elsewhere' || state.auth === 'down' || (state.app && state.shell === null)) return;
+  set({ auth: 'down', app: null, shell: null });
+  loadTabs();
+});
+
+// ---------- the tab bar (w8913) ----------
+
+let tabsAsked = false;
+
+/**
+ * The projects this login can open, asked of the hub once the page knows who is signed in. The keys a page stores for
+ * a project no longer listed go (F9): its saved copy, kept boxes, drafts and meters choice. Final Factory's keys carry no
+ * project and never go.
+ */
+function loadTabs() {
+  if (tabsAsked) return;
+  tabsAsked = true;
+  void api.projects().then(
+    (r) => {
+      set({ tabs: r.projects });
+      forgetProjects(new Set(r.projects.map((p) => p.id)));
+    },
+    () => (tabsAsked = false),
+  );
+}
+
+function forgetProjects(listed: ReadonlySet<string>) {
+  forgetPageCaches(listed);
+  for (const store of [localStorage, sessionStorage]) {
+    try {
+      const gone: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        const p = k ? keyProject(k, SCOPED_NAMES) : undefined;
+        if (k && p && !listed.has(p)) gone.push(k);
+      }
+      for (const k of gone) store.removeItem(k);
+    } catch {
+      // Storage refused (a private window): nothing was kept.
+    }
+  }
+}
 
 /**
  * A whole state, from the socket or a fetch: the page is signed in. The first one starts its notifications. Not after a
@@ -521,6 +576,7 @@ setNoAccessHandler(() => noAccess());
  */
 function gotState(next: AppState) {
   if (state.auth === 'needed' || state.auth === 'elsewhere') return;
+  if (!tabsAsked) loadTabs();
   // w6336: the parts a reconnect left out as unchanged come from the page's own copy (shared/pageParts.ts); w5907: a
   // delta lays the changed sessions on the page's own, and the older ones views fetched stay. w6763: a first connect's
   // delta lands on the saved copy (shared/pageCache.ts), drawn or not.
@@ -574,12 +630,13 @@ function savePageNow() {
   writePageCache(rec);
 }
 
-function forgetPageCache() {
+/** `signedOut`: the login is gone, so every project's copy goes (w8913), not only this page's. */
+function forgetPageCache(signedOut = false) {
   pageBoot = undefined;
   unsaved = false;
   clearTimeout(saveTimer);
   saveTimer = undefined;
-  clearPageCache();
+  clearPageCache(signedOut);
 }
 
 // A tab being hidden or closed saves what it shows now (the next load then lays the least on it); one coming back saves as it changes.
@@ -667,8 +724,9 @@ export async function logout() {
   try {
     await api.logout();
   } finally {
-    forgetPageCache();
-    set({ auth: 'needed', me: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    forgetPageCache(true);
+    tabsAsked = false;
+    set({ auth: 'needed', me: undefined, tabs: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 

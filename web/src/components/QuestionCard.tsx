@@ -1,3 +1,4 @@
+import { at } from '../base';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { splitMedia, type Ask } from '../../../shared/ask';
 import { cardMedia } from '../../../shared/questionCard';
@@ -21,7 +22,7 @@ export interface CardMedia {
 }
 
 /** /api/image for a path: the review folder needs no session; a worker's own file is read through its session. */
-const mediaSrc = (path: string, session?: string) => `/api/image?${new URLSearchParams({ ...(session ? { session } : {}), path })}`;
+const mediaSrc = (path: string, session?: string) => at(`/api/image?${new URLSearchParams({ ...(session ? { session } : {}), path })}`);
 
 /**
  * The stills as thumbnails (a click opens them full size) and the clips as players that play in the card (w1868, Ben on a

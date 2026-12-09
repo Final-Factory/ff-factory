@@ -1,3 +1,4 @@
+import { at } from '../base';
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { Ask } from '../../../shared/ask';
 import { answerMessage, answersText, cardMedia, cardParts, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, partCardId, partTestId, plainQuestion, type CardPart } from '../../../shared/questionCard';
@@ -165,7 +166,7 @@ function PrLink({ pr }: { pr: string }) {
  * Stills in Details text: a review still needs no session; any other path is read through the worker that waits (w2576:
  * without it every such still was refused with 400 and showed only its alt text).
  */
-export const detailsImage = (worker?: string) => (p: string) => `/api/image?${new URLSearchParams({ ...(worker ? { session: worker } : {}), path: p })}`;
+export const detailsImage = (worker?: string) => (p: string) => at(`/api/image?${new URLSearchParams({ ...(worker ? { session: worker } : {}), path: p })}`);
 
 /**
  * Everything a card does not ask (w1597, behind its Details link): who asked and when, the request, the worker's own words

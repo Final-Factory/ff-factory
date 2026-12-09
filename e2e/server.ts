@@ -71,6 +71,12 @@ export const RELOADER = 'reloader';
 /** w8913: a login of another project only (Wingman), with no Final Factory grant (e2e/projects.spec.ts). */
 export const OUTSIDER = 'outsider';
 export const OUTSIDER_PASSWORD = 'e2e-password-864';
+/**
+ * w8913 (S2b): the portal's admin, who holds every project (the tab bar, e2e/projects.spec.ts). No vault token, so the
+ * accounts list the meters and provider screenshots count on stays as it was; nothing else signs in as it.
+ */
+export const ADMIN = 'boss';
+export const ADMIN_PASSWORD = 'e2e-password-975';
 export const RELOADER_PASSWORD = 'e2e-password-680';
 export const ATTACHER = 'attacher';
 export const ATTACHER_PASSWORD = 'e2e-password-814';
@@ -321,6 +327,7 @@ await auth.setUser(ATTACHER, ATTACHER_PASSWORD, { displayName: 'Attach Tester', 
 // w8913: a second project in the registry, and a login that holds it alone (data/people.json).
 fs.writeFileSync(path.join(dataDir, 'projects.json'), JSON.stringify({ projects: [{ id: 'wingman', name: 'Wingman' }] }));
 await auth.setUser(OUTSIDER, OUTSIDER_PASSWORD, { displayName: 'Out Sider' }, { projects: { wingman: 'member' } });
+await auth.setUser(ADMIN, ADMIN_PASSWORD, { displayName: 'Project Admin' }, { admin: true });
 fs.writeFileSync(path.join(base, 'teammate-key.txt'), auth.createApiKey('teammate-laptop', MATE));
 // FFBox's key for Max's escalations (docs/intake.md), scoped to POST /api/intake/ffbox (e2e/provider.spec.ts).
 if (withProvider) fs.writeFileSync(path.join(base, 'ffbox-key.txt'), auth.createApiKey('ffbox', undefined, 'ffbox'));

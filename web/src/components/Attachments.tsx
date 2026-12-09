@@ -1,9 +1,10 @@
+import { at } from '../base';
 import type { DeliveredAttachment } from '../../../shared/types';
 import { fmtBytes } from '../util';
 import { Icon } from './ui';
 
 /** Where an attachment downloads from (always as a file, never shown in the page: docs/attachments.md). */
-export const attachmentUrl = (id: string) => `/api/attachments/${encodeURIComponent(id)}/download`;
+export const attachmentUrl = (id: string) => at(`/api/attachments/${encodeURIComponent(id)}/download`);
 
 /**
  * The files that came with a message (docs/attachments.md), each a download link with its size; the tooltip has its

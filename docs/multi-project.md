@@ -308,6 +308,9 @@ hub trusts nothing it answers:
   runs runs again after it.
 - **Unknown projects.** `/machine` for an unknown project answers as for a cell that is down (502), so it tells nobody
   which projects exist.
+- **A project that is not running.** A login that holds a listed project whose cell the hub cannot reach (none yet, or
+  not started) gets 503 `project not running`, and its page says "<name> is not running". Everyone else still gets the
+  one 404 (F15).
 - **The name `hub`.** A new login may not take the name `hub`, which the hub signs its own calls with.
 
 Left for S2c, before the first cell runs: a cell's machine join sees the hub's address, not the machine's, so its
@@ -579,6 +582,36 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
 - **Branding.** In a cell the header reads "Ryding Factory" and the project's name; Final Factory keeps "FF Factory",
   as `config.project` does today.
 
+**Built in S2b** (the page side; the `/p/<id>` proxy is S2's other half):
+
+- **The base-path helper** is `web/src/base.ts`. `at()` builds this page's project URLs (101 sites), `socketUrl()` its
+  sockets (`/ws`, `/live`), and `hub()` the hub's own routes (18 sites). Only the `HUB_PATHS` routes may go through
+  `hub()`: login, logout, `/api/me` (as `hubMe`), `/api/projects`, `/api/admin/*`, `/api/devices*`, `/api/push*` and
+  `/api/health`, whose build is the hub's page. `server/webBase.test.ts` fails on a new absolute `/api`, `/ws`, `/live`
+  or `/mcp` string outside these. The plan counted 112 sites; the code had 118 literals and 2 socket URLs.
+- **Saved state (F9).** `storeKey()` adds `@<id>` on a cell's page. Final Factory's keys are unchanged. A cell's
+  keys are `last@wingman` (IndexedDB `ff-page`), `ffsb.kept@wingman.*`, `ffsb.draft@wingman.*` and `ffsb.meters@wingman`.
+  The composer's `ffsb.draft.<session>` key was missing from F9's list. `holdsOwnCopy` and `bootQuery` take the
+  project, so a copy reads as `wingman:ben`. When `/api/projects` stops listing a project, the page deletes its keys.
+  Signing out clears every project's saved copy. The service worker keeps no page cache, only the notifications-off
+  flag, which stays per device.
+- **The hub serves the page** at `/p/<id>/...` (`server/index.ts` `cellPath`, `server/webStatic.ts` `servePage`):
+  - It is the same `index.html`, named for the project, with its own ETag. Assets stay at `/assets/`.
+  - `/p/<hub id>/` and a missing trailing slash redirect.
+  - Until the proxy lands, `/p/<id>/{api,ws,live,mcp,machine}` answers 401 when signed out and 404 without a grant.
+    With a grant it answers 503 `project not running`, and the page then shows "<name> is not running".
+- **The CSP** names `/assets/`, `/voice-tap.js` and `/sw.js` on the request's Host in `script-src`, and `/sw.js` in
+  `worker-src` (§4.9).
+- **Notifications.** A click opens the path in the notification's payload (`/` by default) and focuses a window only if
+  it shows that project.
+- **The tab bar** (`web/src/components/ProjectTabs.tsx`):
+  - It appears only for a login with two or more projects. Tabs are plain links, and the current one is lit.
+  - Each tab has a spot for S3's badge (`.project-tab-badge`).
+  - The admin's `+` waits for S2c.
+  - A cell's header reads "Ryding Factory" over the project's name.
+- **Left for the proxy stage.** A machine's `portalUrl` is still the bare origin (MachinePanel.tsx validates origin
+  only); §5's `<hub>/p/<id>` waits for the cells.
+
 ## 9. Rollout: each stage shippable and reversible
 
 | Stage | What ships | Gated by | Seen by people | How to undo it |
@@ -592,6 +625,17 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
 | **S5a. Instances under the hub** | Each instance on BEAST becomes a remote cell, in place (§9.1). | F7 (remote cells), F11 point 5, and S2 to S4 | Each person opens their projects in the one portal, and approves their browser there once. | §9.1, per instance. |
 | **S5b. Instances move** | One instance at a time, to a local cell on the VM (§9.1). | F11, F14 | Same as S5a; the instance no longer runs on BEAST. | §9.1, per instance, before its retirement step. |
 | **S6. Legal** | A Legal project, where Ben decides (§11), with the repo `~/projects/save-aether`. | Ben's answer in §11 | Ben sees the Legal tab. | Archive the project. |
+
+**S2 in parts.** S2b (built) is the page side of S2:
+- the base path and its test;
+- per-project page storage and the deletion of a dropped project's keys;
+- the hub serving `/p/<id>/` pages;
+- the CSP by path;
+- the notification path;
+- the tab bar.
+
+It is safe alone: a login with only Final Factory sees no bar, and its keys and page are unchanged. Every cell answers
+"not running" until the proxy. S2c adds projects from the UI and the admin's `+`.
 
 **Rollback rules.**
 

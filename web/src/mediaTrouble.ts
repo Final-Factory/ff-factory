@@ -1,3 +1,4 @@
+import { at } from './base';
 import { BLANK_AFTER_MS, type MediaTrouble } from '../../shared/mediaTrouble';
 
 /**
@@ -29,7 +30,7 @@ export function reportStill(img: HTMLImageElement, surface: string, kind: MediaT
     complete: img.complete,
     naturalWidth: img.naturalWidth,
   };
-  void fetch('/api/client/media-trouble', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), keepalive: true }).catch(() => undefined);
+  void fetch(at('/api/client/media-trouble'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), keepalive: true }).catch(() => undefined);
 }
 
 const timers = new WeakMap<HTMLImageElement, number>();
