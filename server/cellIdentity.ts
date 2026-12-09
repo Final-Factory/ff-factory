@@ -258,12 +258,15 @@ export interface CellInternalDeps {
   readJson(req: http.IncomingMessage): Promise<unknown>;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
+  /** w8913 S3: POST /internal/machine-credential, issue or revoke a machine's credential (server/cellMachines.ts). */
+  machineCredential?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
  * The /internal routes a cell answers (§4.5), after CellIdentity.verify passed them (the hub's peer, signed by user
- * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's; the census, the
- * machine credentials, the notices and the badge come with the stages that use them, and answer 404 until then.
+ * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's; POST
+ * /internal/machine-credential is S3's; the census, the notices and the badge come with the stages that use them, and
+ * answer 404 until then.
  */
 export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
   const log = d.log ?? ((line: string) => console.log(line));
@@ -280,6 +283,10 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     if (typeof s === 'string') return d.send(res, 400, { error: s });
     d.applySettings(s);
     return d.send(res, 200, { ok: true });
+  }
+  if (pathname === '/internal/machine-credential' && req.method === 'POST' && d.machineCredential) {
+    const r = d.machineCredential(await d.readJson(req));
+    return d.send(res, r.status, r.body);
   }
   return d.send(res, 404, { error: 'no such internal call' });
 }

@@ -571,6 +571,55 @@ a project, the page deletes that project's keys.
 - **Every OS.** The child is the same daemon, started the same way on Windows, macOS and Linux (CLAUDE.md, w6996).
   macOS's Seatbelt profile takes the child's root as its write root.
 
+**As built (S3).** The pieces:
+
+- **The cell:** `server/cellMachines.ts` answers `POST /internal/machine-credential`. The body is `{machine, action:
+  "issue" | "revoke", cap?}`. It is routed by `cellInternal` after `CellIdentity.verify`, so only the hub's signed channel
+  reaches it. Issue makes the machine's record (no ssh, its cap as `maxSandboxAgents`) or replaces its credential. Revoke
+  drops a live link. The record stays.
+- **The hub:** `PUT` and `DELETE /api/admin/projects/<id>/machines/<machine>` (server/index.ts, admin only), with a
+  machine picker on the Projects tab (web/src/components/Projects.tsx).
+  - Assign refuses Final Factory, an archived project, and a machine whose daemon did not offer `childDaemons` in its
+    hello.
+  - It then gets the credential from the cell, sends `project_assign {project, cap, reserve, token}`, and records
+    `machines` in projects.json.
+  - Unassign sends `project_unassign` and asks the cell to revoke. If the cell does not answer, the unassign is still
+    recorded, and the answer carries a warning.
+  - Archiving a project unassigns its machines' children. Bringing it back needs a new assign.
+  - At each hello that offers `childDaemons`, the hub sends `project_sync` with the machine's projects. A child whose
+    project is not listed stops.
+- **The parent:** `machine/childDaemons.ts`. It writes `<parent of root>/ff-<id>/daemon/daemon.json` (`childConfig`) and
+  the credential, in a secrets folder locked to the owner (icacls on Windows, 0700 elsewhere). It keeps
+  `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
+  output goes to `<child root>/logs/daemon.log`. Past 50 MB, the log is moved aside at the child's next start. Its stdin is a pipe, and the child quits when
+  the pipe closes, so it cannot outlive its parent.
+  - A child that exits is restarted with backoff. A new credential restarts it at once.
+  - The parent's own start (after an update, say) starts its children again on the new code.
+  - No hello on the parent's version within 10 minutes sends `project_rollout {ok:false}`. The hub tells the admin
+    (machine report and host notice). The parent's own rollout is not failed by it.
+- **Admission:** `machine/childAdmission.ts`, on 127.0.0.1 with a per-child token in `<child root>/secrets/
+  parent-admission.json`. The token is new at each start of the parent.
+  - The child asks `/admit` before each worker start and reports its census every 15 s.
+  - The parent decides against its pause, an exclusive bench ticket granted, its agent cap as the machine's total,
+    each project's cap, and the reserves of projects with a start refused in the last 5 minutes.
+  - An admitted start holds its slot until the child counts it, or for 1 minute.
+  - While it has children, the parent's own starts are counted against the same total.
+  - A refusal ends `(the machine's admission)` and matches `AGENT_CAP_REFUSAL`, so the cell requeues it with the
+    reason. A parent that does not answer refuses the start.
+- **No project assigned changes nothing.** No file, folder, process or port is made, and the parent's starts are
+  decided as before. The only difference is the hello's `childDaemons: true`, and the hub's `project_sync []` is a
+  no-op (machine/childDaemons.test.ts).
+
+Departures from the plan above:
+
+- **No project clone yet.** The child's `repoPath` is `<child root>/repo`, and nothing clones it. Its agents work in
+  light folders (`maxUnity` 0), and Final Factory's game sandboxes stay the parent's.
+- **Machine-wide jobs are the parent's alone.** The child's leftover reaper, clean-up, tray, runner and bench-quiet are
+  off, so a child's orphaned processes are not reaped yet. Its plugins and Claude login are what a fresh daemon gets;
+  nothing of the parent's is copied.
+- **A parent without a root install refuses children.** It says so to the hub in `project_rollout`.
+- **A failed rollout is told to the hub's admin only.** The cell is not told. It sees the machine offline.
+
 ## 6. The machine census: shared machine state, private content
 
 Every project's agents see what every machine is doing, without seeing whose work it is. The census is information

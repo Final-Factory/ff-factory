@@ -182,9 +182,11 @@ export const RESUME_DELAY_MS = { value: 3000 };
 /**
  * The daemon's refusals of a start at an agent cap (machine/daemon.ts startRefusal, machine/sandboxes.ts totalAgentsRefusal):
  * the machine's sandboxes at max_sandbox_agents, a sandbox at max_agents_per_sandbox, the machine at its agent cap. A
- * capacity wait, queued again by the portal (w3597), never a failure.
+ * capacity wait, queued again by the portal (w3597), never a failure. w8913 S3: and any refusal of the machine's admission
+ * (machine/childAdmission.ts: its parent daemon's total, a project's cap or reserve, its pause or bench hold), a child's or
+ * its parent's, goes back to its dispatcher's queue with the reason.
  */
-export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(max_sandbox_agents \d+\)|agents mid-turn in sandbox \S+ \(max_agents_per_sandbox\)|agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap \d+\)/;
+export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(max_sandbox_agents \d+\)|agents mid-turn in sandbox \S+ \(max_agents_per_sandbox\)|agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap \d+\)|\(the machine's admission\)/;
 
 /**
  * w7656: the daemon's refusal of a start while its host guard grows the Dev Drive (machine/hostGuard.ts blockReason): a wait
@@ -1039,6 +1041,10 @@ export class MachineManager {
    * orchestrator and a push). Without it a refused machine looks like any offline one, whose alert says to ask nobody.
    */
   linkRefusedAlert?: (machineId: string, title: string, text: string) => void;
+  /** w8913 S3: the projects a machine is assigned to (server/projects.ts assignedTo), sent as project_sync at each hello that offers childDaemons. Wired by index.ts on the hub. */
+  projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number }[];
+  /** w8913 S3: a parent daemon's word on one of its children (project_rollout): told to the admin. Wired by index.ts. */
+  childAlert?: (machineId: string, project: string, ok: boolean, why: string | undefined) => void;
   /** When linkRefusedAlert last told about each machine (once an hour per machine). */
   private linkRefusedAt = new Map<string, number>();
 
@@ -1703,7 +1709,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; childDaemons?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -3310,9 +3316,12 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
+        // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
+        // unassigned while the link was down stops.
+        if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
         if (msg.timedRuns) setImmediate(() => this.timedHello?.(id, Array.isArray(msg.timedActive) ? msg.timedActive.map(String) : [], typeof msg.bootedAt === 'string' ? msg.bootedAt : undefined));
         // w3939: a computer that holds the nightly lab's fixtures: the portal copies the ones it lacks (server/labFixtures.ts).
@@ -3603,6 +3612,10 @@ export class MachineManager {
         return;
       case 'worker_fence':
         this.takeFence(id, msg.fence);
+        return;
+      case 'project_rollout':
+        // w8913 S3: a child daemon not linked to its cell in time, or an assignment its parent could not carry out.
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.childAlert?.(id, msg.project, msg.ok === true, typeof msg.why === 'string' ? msg.why.slice(0, 500) : undefined);
         return;
       case 'machine_config': {
         // w7002: its report again, once its daemon checked who may have written the file; kept within bounds as the hello's.
@@ -4318,6 +4331,17 @@ export class MachineManager {
     if (!this.canCompact(s.info.machineId!)) throw new Error(`${s.info.machineId}'s daemon cannot compact a conversation yet`);
     this.post(s.info.machineId!, { type: 'compact', sessionId: s.info.id, focus, auto }, false);
     return 'Compacting the conversation on its machine.';
+  }
+
+  /**
+   * w8913 S3: why the hub cannot assign this machine to a project now, or undefined: its daemon is online and its hello
+   * offered `childDaemons` (a worker root install from S3 on).
+   */
+  childDaemonsRefusal(machineId: string): string | undefined {
+    if (!this.store.machines.has(machineId)) return `no machine "${machineId}"`;
+    if (!this.isOnline(machineId)) return `machine ${machineId} is offline: its daemon takes an assignment over its link`;
+    if (!this.hellos.get(machineId)?.childDaemons) return `machine ${machineId}'s daemon does not run child daemons (a worker root install updated to S3 does)`;
+    return undefined;
   }
 
   /** Whether a machine's daemon is online and saves a sandbox's uncommitted work (w656: its hello offered `saveWork`). */

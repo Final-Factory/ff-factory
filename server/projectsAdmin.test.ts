@@ -47,6 +47,26 @@ test('update: archive takes the tab and the cell away and keeps the record; brin
   assert.throws(() => projects.update('nope', { archived: true }), /no project/);
 });
 
+test("w8913 S3: setMachine assigns a machine with its cap and reserve and unassigns it; assignedTo lists a machine's projects, an archived one left out; never Final Factory's", () => {
+  const dir = tmp();
+  const projects = new Projects(dir, () => 'Final Factory');
+  projects.add({ id: 'legal', name: 'Legal', by: 'ben' });
+  projects.add({ id: 'wingman', name: 'Wingman', by: 'ben' });
+  assert.deepEqual(projects.assignedTo('beast'), [], 'no assignment: nothing');
+  assert.deepEqual(projects.setMachine('legal', 'beast', { cap: 3, reserve: 1 }).machines, { beast: { cap: 3, reserve: 1 } });
+  projects.setMachine('wingman', 'beast', { cap: 2, reserve: 0 });
+  projects.setMachine('wingman', 'm5', { cap: 1, reserve: 1 });
+  assert.deepEqual(projects.assignedTo('beast'), [{ project: 'legal', cap: 3, reserve: 1 }, { project: 'wingman', cap: 2, reserve: 0 }]);
+  assert.deepEqual(projects.assignedTo('m5'), [{ project: 'wingman', cap: 1, reserve: 1 }]);
+  projects.update('legal', { archived: true });
+  assert.deepEqual(projects.assignedTo('beast'), [{ project: 'wingman', cap: 2, reserve: 0 }], 'an archived project has no running cell');
+  assert.equal(projects.setMachine('wingman', 'beast', null).machines?.beast, undefined);
+  assert.equal(projects.setMachine('wingman', 'm5', null).machines, undefined, 'the last one out takes the field with it');
+  assert.deepEqual(projects.assignedTo('m5'), []);
+  assert.throws(() => projects.setMachine('final-factory', 'beast', { cap: 2, reserve: 1 }), /every enrolled machine/);
+  assert.throws(() => projects.setMachine('nope', 'beast', { cap: 2, reserve: 1 }), /no project/);
+});
+
 test('add: the port range ends', () => {
   const dir = tmp();
   const all = [];

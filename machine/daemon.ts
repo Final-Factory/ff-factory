@@ -215,6 +215,8 @@ import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
+import { askAdmission, reportToParent, type MachineHolds } from './childAdmission.ts';
+import { ChildDaemons } from './childDaemons.ts';
 
 /**
  * w7004 step 5: every agent's claude stays the version the installer placed. Claude Code's own updater would write a newer
@@ -728,6 +730,14 @@ export interface DaemonConfig {
    * GPU"). Off unless `enabled`; the worker install sets it (`--voice-whisper`), and an update carries it.
    */
   voice?: DaemonVoiceSettings;
+  /**
+   * w8913 S3 (machine/childDaemons.ts): set only in a child daemon's config, written by its parent: the file with its parent's
+   * admission channel (`<root>/secrets/parent-admission.json`). The child asks there before each worker start, reports its
+   * census, and stops when its parent ends its stdin. Unset (every daemon but a child): the daemon runs as before.
+   */
+  parentAdmission?: string;
+  /** w8913 S3: a child daemon's project (for its log); set with parentAdmission. */
+  project?: string;
 }
 
 /** How long a relocated daemon dials only its new URL (tests shorten it). */
@@ -1009,6 +1019,12 @@ export class Daemon {
   readonly pool: SandboxPool;
   /** Light agent folders (w5924, machine/lightFolders.ts): agent-only workers' plain folders under the sandbox root, reported with the sandboxes. */
   readonly light: LightFolders;
+  /**
+   * w8913 S3: the child daemons of a worker root install's own daemon (machine/childDaemons.ts), one per other project this
+   * machine is assigned to, and the machine's admission over them. Undefined in a child, or a daemon with no root; with no
+   * project assigned it has nothing and does nothing.
+   */
+  readonly children?: ChildDaemons;
   /** Each sandbox's local test runs, sent to the portal's per-test history (w4922, machine/testHistorySpool.ts). */
   private readonly testHistory: TestHistorySpool;
   /** Every Unity editor on the machine against max_unity, and the queue for launches (machine/unitySlots.ts, w469). */
@@ -1373,6 +1389,18 @@ export class Daemon {
       published: () => publishedOrigin(this.cfg.configFile) ?? this.cfg.updateOrigin,
       readFence: (mode) => this.setReadFence(mode),
     });
+    if (cfg.root && !cfg.parentAdmission) {
+      this.children = new ChildDaemons({
+        cfg,
+        appDir: appDirOfConfig(cfg),
+        script: import.meta.filename,
+        nodeArgs: hostNodeArgs(),
+        version: readVersion(),
+        holds: () => this.machineHolds(),
+        send: (msg) => this.send(msg),
+        log: (line) => log(line),
+      });
+    }
     this.pause = new PauseKeeper({
       file: pauseFile(appDirOfConfig(cfg)),
       log: (line) => log(line),
@@ -3304,6 +3332,10 @@ export class Daemon {
       initBootAnchor(bootAnchorFile(this.cfg.root));
       if (bootAnchorWarning) log(bootAnchorWarning);
     }
+    // w8913 S3: the child daemons of the projects this machine is assigned to, again (none assigned: nothing at all), and a
+    // child's census to its parent every 15 s.
+    void this.children?.start().catch((e) => log(`child daemons: could not start them: ${(e as Error).message}`));
+    if (this.cfg.parentAdmission) this.timers.push(setInterval(loopLabel('timer parentReport', () => this.reportToParent(this.welcomed && this.ws?.readyState === WebSocket.OPEN)), 15_000));
     this.startGuard();
     this.startSlotFence();
     this.startWorkerIsolation();
@@ -3796,6 +3828,8 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    // w8913 S3: the children stop with their parent (their agents run on in their hosts, as the parent's do).
+    void this.children?.stopAll();
     // w8095 finding 2: the build tools an exclusive bench turn paused run again (exitWhenWritten waits for it)
     this.quietReleased = this.benchQuiet.release();
     this.slotHomesStop.abort();
@@ -4445,6 +4479,8 @@ export class Daemon {
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
       lightFolders: true,
+      // w8913 S3: it runs child daemons for the other projects the hub assigns this machine to (machine/childDaemons.ts).
+      ...(this.children ? { childDaemons: true } : {}),
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
       // w6727: it starts the installed Steam client in its desktop session on a person's ask (Windows).
       ...(this.steamStarter() ? { steamStart: true } : {}),
@@ -7576,11 +7612,47 @@ export class Daemon {
   }
 
   /**
+   * w8913 S3 (review F13): what the machine's admission weighs a child's start against, in the parent: its pause, an exclusive
+   * bench ticket granted (a timed run its children's load would spoil), its agent cap as the machine's total, and its own
+   * agents mid-turn.
+   */
+  private machineHolds(): MachineHolds {
+    let bench: string | undefined;
+    if (this.cfg.root) {
+      try {
+        const t = queueTickets(benchLockDir(this.cfg.root), pidAlive).find((q) => q.mode === 'exclusive' && q.granted && !q.revoked);
+        if (t) bench = `${t.what}${t.session ? `, ${t.session}` : ''}`;
+      } catch {
+        // no queue: no hold
+      }
+    }
+    const p = this.pause.current();
+    return { ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.maxSessions, parentUsed: this.census().midTurn.length };
+  }
+
+  /** w8913 S3: a child's census to its parent (and, once its cell welcomed it, that it is linked, on which version). */
+  private reportToParent(linked: boolean): void {
+    const file = this.cfg.parentAdmission;
+    if (!file) return;
+    const counted = this.census().midTurn.map((a) => a.id);
+    void reportToParent(file, { counted, ...(linked ? { linked: true, version: readVersion() } : {}) }).then((ok) => {
+      if (!ok && linked) log("admission: the parent daemon did not take this child's report; it says so again in 15 s");
+    });
+  }
+
+  /**
    * Why a new agent process for `spec` may not start here, or undefined: the main clone takes no agent (w536), the
    * machine maxSessions (its agent cap) mid-turn in its sandboxes and standing agents together, each sandbox
    * maxAgentsPerSandbox, and a sandbox agent needs its sandbox ready at the folder the spec names.
    */
   private startRefusal(spec: LaunchSpec, sessionId: string): string | undefined {
+    const why = this.localStartRefusal(spec, sessionId);
+    if (why || !this.children?.active()) return why;
+    // w8913 S3 (review F13): while this machine runs children, its own starts count theirs against the machine's total too.
+    return this.children.admission.parentRefusal(this.census().midTurn.length, this.maxSessions, Date.now());
+  }
+
+  private localStartRefusal(spec: LaunchSpec, sessionId: string): string | undefined {
     // The worker fence failed its setup or probe (w5555): no sandbox agent starts unfenced on this machine.
     const fenced = spec.sandbox ? this.fence.startGate(true) : undefined;
     if (fenced && 'refuse' in fenced) return fenced.refuse;
@@ -7867,6 +7939,8 @@ export class Daemon {
         this.welcomed = true;
         this.welcomedLink = this.ws;
         this.portalUnreachable = undefined;
+        // w8913 S3: a child tells its parent it is linked to its cell, on this version (its rollout came through).
+        this.reportToParent(true);
         void this.reportBenchHours();
         // The worker fence's state (w5555): the portal alerts on a failed one and places no worker here.
         this.send({ type: 'worker_fence', fence: this.fence.state });
@@ -7897,7 +7971,10 @@ export class Daemon {
       }
       case 'send': {
         const id = msg.info.id;
-        const refusal = () => (this.entries.get(id)?.s.live ? undefined : this.startRefusal(msg.spec, id));
+        // w8913 S3: a child's start also needs its parent's admission (asked below, before delivery); its refusal goes back to
+        // the queue like a cap's (server/machines.ts AGENT_CAP_REFUSAL).
+        let parentWhy: string | undefined;
+        const refusal = () => (this.entries.get(id)?.s.live ? undefined : (this.startRefusal(msg.spec, id) ?? parentWhy));
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           try {
             const why = refusal();
@@ -7932,7 +8009,14 @@ export class Daemon {
         // fenced, or is refused if the fence failed) instead of starting unfenced or failing.
         const fenceGate = this.fence.startGate(!!msg.spec.sandbox);
         const queued = this.sending.get(id);
-        const before = 'wait' in fenceGate ? (queued ?? Promise.resolve()).then(() => fenceGate.wait) : queued;
+        let before = 'wait' in fenceGate ? (queued ?? Promise.resolve()).then(() => fenceGate.wait) : queued;
+        const parentFile = this.cfg.parentAdmission;
+        if (parentFile && !this.entries.get(id)?.s.live) {
+          before = (before ?? Promise.resolve()).then(async () => {
+            if (this.entries.get(id)?.s.live || this.startRefusal(msg.spec, id)) return;
+            parentWhy = await askAdmission(parentFile, id, this.census().midTurn.map((a) => a.id));
+          });
+        }
         if (!files.length && !before) return deliver();
         // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
         // message sent meanwhile waits its turn behind this one.
@@ -7968,6 +8052,17 @@ export class Daemon {
         return;
       case 'daemon_control':
         void this.selfUpdate.onControl(msg);
+        return;
+      // w8913 S3: the hub assigns this machine to another project, unassigns it, or says at a welcome which ones it has.
+      case 'project_assign':
+        if (this.children) void this.children.assign(msg.project, msg.cap, msg.reserve, msg.token);
+        else this.send({ type: 'project_rollout', project: msg.project, ok: false, why: 'this daemon runs no child daemons (a worker root install does)' });
+        return;
+      case 'project_unassign':
+        void this.children?.unassign(msg.project);
+        return;
+      case 'project_sync':
+        if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects);
         return;
       case 'switch': {
         // An older portal may still ask for the main clone: no agent works there (w536).
@@ -8301,6 +8396,18 @@ if (isMainModule(import.meta.filename)) {
   };
   process.on('SIGTERM', quit);
   process.on('SIGINT', quit);
+  // w8913 S3: a child daemon stops when its parent ends its stdin, or ends itself (machine/childDaemons.ts).
+  if (cfg.parentAdmission) {
+    let parentGone = false;
+    const once = () => {
+      if (parentGone) return;
+      parentGone = true;
+      quit();
+    };
+    process.stdin.on('end', once);
+    process.stdin.on('close', once);
+    process.stdin.resume();
+  }
   process.on('uncaughtException', (e) => log('UNCAUGHT (kept running):', e));
   process.on('unhandledRejection', (e) => log('UNHANDLED REJECTION (kept running):', e));
 }

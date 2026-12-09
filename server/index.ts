@@ -52,7 +52,7 @@ import { Notifier } from './notify.ts';
 import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
-import { Projects, cellSecret, type ProjectRecord } from './projects.ts';
+import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type ProjectRecord } from './projects.ts';
 import { CellRequests } from './cellRequests.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
 import { Identity, asRequester } from './identity.ts';
@@ -123,7 +123,8 @@ import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
 import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
 import { bundleServedLine, updateBundleFor } from './machineLink.ts';
-import { issueMachineToken } from './machineTokens.ts';
+import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
+import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
 import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
 import { clientAddress, configureClientAddress, directAddress } from './clientAddress.ts';
@@ -617,6 +618,18 @@ const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name);
 const cellProxy = cfg.cellMode
   ? undefined
   : new CellProxy({ auth, projects, secretsDir: secretsDirOf(configPath()), machineLinkMode: () => machineLinkMode(cfg.machineLinkTailnet), publicUrl: () => cfg.publicUrl, send: (res, status, body) => send(res, status, body) });
+// w8913 S3: at each welcome, a parent daemon is told the projects its machine is assigned to (one unassigned meanwhile stops),
+// and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
+if (!cfg.cellMode) {
+  machines.projectsFor = (id) => projects.assignedTo(id);
+  machines.childAlert = (machineId, project, ok, why) => {
+    const title = ok ? `${machineId}: project ${project}'s child daemon is back` : `${machineId}: project ${project}'s child daemon failed`;
+    const text = ok ? `Machine ${machineId}'s child daemon for the project "${project}" is linked to its cell again.` : `Machine ${machineId}'s child daemon for the project "${project}": ${why ?? 'no reason given'}. The machine's own work goes on.`;
+    console.log(`w8913: ${text}`);
+    notifier.host(title, text);
+    machines.report?.(text);
+  };
+}
 /** w8913 S2c: the hub's requests to root for a cell, and root's answers (§4.7); a cell makes none. */
 const cellRequests = cfg.cellMode ? undefined : new CellRequests(cfg.dataDir);
 if (cellRequests) {
@@ -1756,7 +1769,84 @@ route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) 
   console.log(`w8913: ${by} changed the project "${id}": ${JSON.stringify({ name: p.name, archived: !!p.archived })}`);
   // An archived project's sockets end now; its people keep their grants for when it comes back.
   cellProxy?.peopleChanged();
+  // S3: an archived project's child daemons stop (their folders stay); brought back, the admin assigns its machines again.
+  if (p.archived && !before.archived) for (const mid of Object.keys(p.machines ?? {})) machines.post(mid, { type: 'project_unassign', project: id }, false);
   return { project: p };
+});
+
+// w8913 S3 (docs/multi-project.md §5, §7): the admin assigns a machine to a project, with its cap and reserve, or unassigns it.
+// Assign: the project's cell issues the machine a credential (POST /internal/machine-credential, over the hub's signed
+// channel), the machine's daemon gets it in project_assign and starts the project's child daemon, and the assignment is
+// recorded. Unassign: the child stops (its folder stays) and the cell revokes the credential. Never Final Factory's.
+const PROJECT_PATH = '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/machines/([a-z0-9][a-z0-9-]{0,23})';
+function assignableProject(id: string): { p: ProjectRecord; cell: NonNullable<ReturnType<typeof projects.cellOf>> } {
+  if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
+  if (id === HUB_PROJECT) throw new HttpError(400, `${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
+  const p = projects.list().find((x) => x.id === id);
+  if (!p) throw new HttpError(404, `no project "${id}"`);
+  if (p.builtIn) throw new HttpError(400, `${p.name}'s machines are every enrolled machine; none is assigned to it`);
+  if (p.archived) throw new HttpError(400, `the project "${id}" is archived`);
+  const cell = projects.cellOf(id);
+  if (!cell) throw new HttpError(409, `the project "${id}" has no cell to issue the machine's credential`);
+  return { p, cell };
+}
+const shareOf = (v: unknown, dflt: number, min: number, name: string): number => {
+  if (v === undefined) return dflt;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > 64) throw new HttpError(400, `${name} is a whole number from ${min} to 64`);
+  return v;
+};
+route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
+  const by = adminOf(req);
+  const { cell } = assignableProject(id);
+  if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
+  const body = ((await readJson(req)) ?? {}) as Record<string, unknown>;
+  const cap = shareOf(body.cap, PROJECT_CAP, 1, 'cap');
+  const reserve = shareOf(body.reserve, Math.min(PROJECT_RESERVE, cap), 0, 'reserve');
+  if (reserve > cap) throw new HttpError(400, `the reserve (${reserve}) is at most the cap (${cap})`);
+  const why = machines.childDaemonsRefusal(mid);
+  if (why) throw new HttpError(409, why);
+  const r = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap });
+  let token: string | undefined;
+  try {
+    token = r.status === 200 ? (JSON.parse(r.body) as { token?: string }).token : undefined;
+  } catch {
+    token = undefined;
+  }
+  if (typeof token !== 'string' || !token) throw new HttpError(502, `the project's cell did not issue the machine a credential (${r.status || 'unreachable'})`);
+  try {
+    machines.post(mid, { type: 'project_assign', project: id, cap, reserve, token });
+  } catch (e) {
+    await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' });
+    throw new HttpError(409, `${(e as Error).message}; the credential is revoked again`);
+  }
+  let p: ProjectRecord;
+  try {
+    p = projects.setMachine(id, mid, { cap, reserve });
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} assigned machine ${mid} to the project "${id}" (cap ${cap}, reserve ${reserve})`);
+  return { project: p };
+});
+route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
+  const by = adminOf(req);
+  if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
+  if (id === HUB_PROJECT) throw new HttpError(400, `${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
+  const before = projects.list().find((x) => x.id === id);
+  if (!before || before.builtIn) throw new HttpError(404, `no project "${id}"`);
+  if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
+  // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
+  machines.post(mid, { type: 'project_unassign', project: id }, false);
+  const cell = projects.cellOf(id);
+  const r = cell ? await cellProxy.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' }) : undefined;
+  let p: ProjectRecord;
+  try {
+    p = projects.setMachine(id, mid, null);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} unassigned machine ${mid} from the project "${id}"${r?.status === 200 ? '' : `; its cell did not revoke the credential (${r?.status || 'unreachable'})`}`);
+  return { project: p, ...(r?.status === 200 ? {} : { warning: "the project's cell did not answer: revoke the machine's credential there when it is back" }) };
 });
 
 // ---- providers (docs/ffbox-integration.md): what FFBox's connector reported, newest first
@@ -2973,6 +3063,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         applySettings: applyCellSettings,
         readJson: (r) => readJson(r, 256 * 1024),
         send,
+        // w8913 S3: the credentials of the machines the hub assigns to this project (server/cellMachines.ts).
+        machineCredential: (body) => machineCredential(cellMachineDeps(), cellIdentity!.project, body),
       },
       req,
       res,
@@ -2988,6 +3080,20 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
 }
 
 /** A cell: close the page and live-view sockets of a person the hub took off this project (§4.2 item 6, §4.5). */
+/**
+ * w8913 S3: a cell's machine credentials (server/cellMachines.ts): a machine the hub assigns gets a record here (its child
+ * daemon's hello fills in its folders and pool) and a credential; unassign revokes it, and the link drops at the next beat.
+ */
+function cellMachineDeps(): CellMachineDeps {
+  return {
+    has: (id) => store.machines.has(id),
+    register: (id, cap) => machines.register({ id, host: id, purpose: `assigned to ${cellIdentity?.project ?? 'this project'} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: cfg.publicUrl ?? '', noSsh: true, maxSandboxAgents: cap }).token,
+    issue: (id) => issueMachineToken(cfg.dataDir, id),
+    revoke: (id) => revokeMachineToken(cfg.dataDir, id),
+    log: (line) => console.log(`w8913: ${line}`),
+  };
+}
+
 function closeCellUser(user: string) {
   for (const [c, u] of clients) if (u === user) c.close(4403, 'no access to this project');
   for (const [ws, u] of liveUsers) if (u === user) {
