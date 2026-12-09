@@ -136,7 +136,7 @@ import { onYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
-import type { UserRole } from '../shared/types.ts';
+import type { UserRole, VaultClaudeState } from '../shared/types.ts';
 import type { AccountUsage, AppState, CreateSandboxRequest, HostStatus, Machine, TokenWarning, PermissionDecisionRequest, Requester, ServerEvent, SessionInfo, SessionKind, StandingAgentInput, StartSessionRequest, SystemStats, LiveKnobRequest, PoolPerson, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { slugify } from './sandboxes.ts';
 import { SpendStore, buildReport } from './spend.ts';
@@ -2171,7 +2171,18 @@ const vaultView = () => ({
   gemini: gemini.list(),
   antigravity: agyAccounts.list(),
   agySignIn: agySignIn.view(),
+  claude: vaultClaudeStates(),
 });
+/** w8924: every pooled Claude token's state for the vault page (poolLabel and its line; a refusal's when and why). */
+function vaultClaudeStates(): VaultClaudeState[] {
+  const out: VaultClaudeState[] = [];
+  for (const list of gatePoolsRaw().values())
+    for (const t of list) {
+      const r = usage.refusedOf(`token:${t.entry.fingerprint}`);
+      out.push({ fingerprint: t.entry.fingerprint, label: poolLabel(t.view, t.priority), text: t.view.shown, ...(r ? { refused: { at: new Date(r.at).toISOString(), why: r.why } } : {}) });
+    }
+  return out;
+}
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean) : undefined);
 const vaultChanged = () => {
   usage.poke();
@@ -4491,6 +4502,15 @@ const tokenSwitch = new TokenSwitch({
   dispatcherId: () => agents.orchestrators.dispatcherId,
   outUntil: (account) => usage.outOf(account)?.until,
   dispatcherWait: dispatcherWaitWhy,
+  // w8924: a token Claude refuses itself (organization disabled, subscription or token revoked) is unusable until a person
+  // clears it; its owner's orchestrator is told once (only one that exists: telling starts none).
+  markRefused: (account, r, label) => usage.markRefused(account, r, label),
+  tellOwner: (account, line) => {
+    const owner = agents.tokenOwner?.(account);
+    const to = owner ? identity.list().filter((u) => u.userId.toLowerCase() === owner.toLowerCase()) : [];
+    if (!to.length) return console.warn(`token refused (w8924): ${tokenLabel(account) ?? 'a vault token'} has no owner to tell`);
+    agents.orchestrators.toPeople(to, line, true);
+  },
 });
 agents.accountMoving = (info, why) => tokenSwitch.moving(info, why);
 // w5921: the ledger says why a request sits undecided when the dispatcher is rate-limited, and does not offer it again then.
@@ -4515,7 +4535,12 @@ if (!isDryRun) {
   setInterval(() => tokenSwitch.tick(store.sessions.values()), 60_000).unref();
 }
 const tokenSwitchLines = () =>
-  tokenSwitch.statusLines(usage.outsNow(), (key) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => `${s.kind} ${s.id}`));
+  tokenSwitch.statusLines(
+    usage.outsNow(),
+    (key) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => `${s.kind} ${s.id}`),
+    // w8924: only tokens still in the vault: a removed one's mark is kept for a rotation's sake but names nothing live.
+    usage.refusedNow().filter(([k]) => !!tokenLabel(k)),
+  );
 if (!isDryRun) setInterval(() => tokenStop.tick(), 30_000).unref();
 const outsideWatchLines = () => {
   const w = watcher();

@@ -515,6 +515,33 @@ code and covered by `server/tokenSwitch.test.ts`:
   request's live state gives that as its reason (Working, then Stalled past the 15-minute bound), and the w2217 re-offer waits
   until the dispatcher runs again instead of going to the same stuck process (`Orchestrators.undecidedBound`). Moving the
   dispatcher itself off the token is the next change (w5921, w5891).
+**When Claude refuses a token (w8924).** On 2026-12-09 at 20:10Z worker 0ced0cfc (w8923) started on Ben's vault token ben-pw
+(…EQAA) and its whole first turn was "Your organization has disabled Claude subscription access for Claude Code · Use an
+Anthropic API key instead, or ask your admin to enable access", while system_status still showed the token `pool:ok priority`,
+so every new job of Ben's would have gone to it and failed the same way. Such a refusal is not a limit and has no reset. Now
+(`server/tokenSwitch.ts` `authEnded`, `server/usage.ts` `markRefused`; tests in `server/tokenSwitch.test.ts`, "w8924"):
+- **What counts.** A turn whose whole result (short, at its start) is Claude refusing the credential itself
+  (`authRefused` in `server/ledgerRules.ts`): an organization that disabled Claude subscription access, "Invalid API key", an
+  OAuth token revoked or expired, an account or organization disabled, a subscription revoked or ended, the API's own 401
+  `authentication_error` or 403 `permission_error`. Never a rate or usage limit (`LIMIT_END`, a 429, "rate limit"): those mark a
+  window used up until its reset, as above. A report that quotes the line is not one.
+- **The token is marked unusable, with the reason** (`UsageTracker.markRefused`, kept in `usage.json` as `refused`, so a
+  restart keeps it). Its pool state is `exhausted` with `refused` set, so every role's pick skips it (workers, the
+  orchestrators' use-it-up, the ops worker, the dispatcher) and every agent on it moves at its next turn, whatever its meters
+  read. It has no reset: it stays until an owner clears it (`clear_token_mark`, which lists it, or the **Refresh usage**
+  button) or the token is rotated (a new value is a new key) or removed. A token Claude still refuses is marked again at its
+  next refusal.
+- **The turn runs again on the next token of the pool.** The agent is resumed like one a limit stopped: its process stops on
+  the refused token, and a `[token refused]` message asks it to do what the message before asked, on the pool's pick, in the
+  same conversation, sandbox and requests. With no other token that can serve it, a worker's requests are held on the usage
+  gate, as after a limit. The ops worker is not resumed (a fresh process per job).
+- **Where it shows.** The pool label reads `pool:refused` with "refused by Claude since <time> (<the refusal>)" in the accounts
+  list, `fffctl vault list` and system_status's pool lines, and system_status has a `Token refused (w8924): <name> …<last4>:
+  Claude refuses it since ...` line with who is still on it. The vault page (Settings → Token vault) shows each Claude
+  token's pool label and line under it, the refusal in red.
+- **Its owner is told once.** The token's owner's orchestrator (the vault entry's `owner`; only one that exists) gets one
+  `[token refused]` message per mark, naming the token by vault name and last four only, what refused it and what clears it.
+
 **Near a weekly reset (w1539; the w1659 offset retired by w2722).** lothsahn, 2026-10-21: "Instead of having it go first like that, can we just adjust the
 weighting so it gets used sooner? Like subtract 12 or 18 hours from the time remaining so that it starts getting consumed
 first?", then "Let's make the new setting 24 hours, not 12", with his earlier limit (2026-10-19): "We don't want it to always use the token about to expire first, though, as we

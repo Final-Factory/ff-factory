@@ -514,7 +514,7 @@ export interface OrchestratorsDeps {
   /** w8685: the vault pool a usage gate's ref names, with its person and whether it can serve a worker now (usageGate.ts poolForRef). */
   usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
   /** w8737: the token-out marks (w1745) that hold now, and a clear of one or all (UsageTracker.outsList, clearOuts). */
-  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string }[] };
+  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[] };
   /** w8685: whose Claude pool a person's work runs on now (their pool setting, w1717; Agents.poolOf). */
   poolOf?: (person: string) => string;
   /** w8685: keep a worker's parked messages parked after its usage gate is released quietly (SessionManager.keepParked). */
@@ -4183,7 +4183,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!owner || !this.isOwnerRole(owner.userId)) throw new Error("only an owner's own orchestrator clears a token-out mark (w8737)");
     const marks = this.d.tokenMarks;
     if (!marks) throw new Error('no usage tracker is wired here');
-    const line = (m: { label: string; field: 'session' | 'weekly'; until: number; why: string }) => `- ${m.label}: its ${m.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${new Date(m.until).toISOString()} (${m.why})`;
+    const line = (m: { label: string; field: 'session' | 'weekly'; until: number; why: string; refused?: true; at?: number }) =>
+      m.refused
+        ? `- ${m.label}: refused by Claude since ${new Date(m.at ?? m.until).toISOString()}, unusable for every job until cleared (w8924: ${m.why})`
+        : `- ${m.label}: its ${m.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${new Date(m.until).toISOString()} (${m.why})`;
     const now = marks.list();
     const listed = now.length ? `Token-out marks now (w1745):\n${now.map(line).join('\n')}` : 'No token is marked out now.';
     const which = input.account?.trim();
