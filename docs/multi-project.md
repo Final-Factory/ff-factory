@@ -308,6 +308,9 @@ hub trusts nothing it answers:
   runs runs again after it.
 - **Unknown projects.** `/machine` for an unknown project answers as for a cell that is down (502), so it tells nobody
   which projects exist.
+- **A project that is not running.** A login that holds a listed project whose cell the hub cannot reach (none yet, or
+  not started) gets 503 `project not running`, and its page says "<name> is not running". Everyone else still gets the
+  one 404 (F15).
 - **The name `hub`.** A new login may not take the name `hub`, which the hub signs its own calls with.
 
 Left for S2c, before the first cell runs: a cell's machine join sees the hub's address, not the machine's, so its

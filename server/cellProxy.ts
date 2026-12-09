@@ -150,6 +150,11 @@ export const NO_PROJECT = { status: 404, body: { error: 'no such project' } } as
 export const NO_MACHINE = { status: 401, body: { error: 'a valid machine token is required' } } as const;
 /** A cell that does not answer, or answers what the hub will not pass on; it names no project (S2a review, L2). */
 const NOT_REACHABLE = { error: 'the project is not reachable' } as const;
+/**
+ * A project this login holds whose cell the hub cannot reach (none in projects.json yet, or not started): the page says
+ * "<name> is not running" (S2b). Only a login with the grant gets it; everyone else gets NO_PROJECT (F15).
+ */
+export const NOT_RUNNING = { status: 503, body: { error: 'project not running' } } as const;
 
 export interface CellProxyDeps {
   auth: Auth;
@@ -197,6 +202,12 @@ export class CellProxy {
     return cell && role ? { cell, role } : undefined;
   }
 
+  /** The refusal for a login with no way into `id` now: not running when it holds the project, else none (F15). */
+  private refusal(user: string, id: string): { status: number; body: unknown } {
+    const held = this.d.auth.roleIn(user, id) && this.d.projects.list().some((p) => p.id === id && !p.archived);
+    return held ? NOT_RUNNING : NO_PROJECT;
+  }
+
   private secret(id: string): string {
     return cellSecret(this.d.secretsDir, id);
   }
@@ -229,8 +240,9 @@ export class CellProxy {
     const say = (a: { status: number; body: unknown }) => answer(a.status, a.body);
     if (m.kind === 'ws' || m.kind === 'live') {
       // Only sockets: an HTTP request to them is what the hub's own /ws gives one, a 404 after the login check.
-      if (!this.d.auth.user(req)) return say(NO_LOGIN);
-      return say(NO_PROJECT);
+      const who = this.d.auth.user(req);
+      if (!who) return say(NO_LOGIN);
+      return say(this.granted(who, m.id) ? NO_PROJECT : this.refusal(who, m.id));
     }
     let user: string;
     let extra: Record<string, string> = {};
@@ -239,7 +251,7 @@ export class CellProxy {
       if (csrf) return answer(csrf.status, { error: csrf.error });
       const who = this.d.auth.user(req);
       if (!who) return say(NO_LOGIN);
-      if (!this.granted(who, m.id)) return say(NO_PROJECT);
+      if (!this.granted(who, m.id)) return say(this.refusal(who, m.id));
       user = who;
       // The cell runs the CSRF rule again (§4.2): the chunk's own header goes on, after the hub checked it.
       if (req.headers['x-ff-upload'] === '1') extra = { 'x-ff-upload': '1' };
@@ -251,7 +263,7 @@ export class CellProxy {
       if (who.scope) return answer(403, { error: `this key is for ${who.scope} reports only` });
       if (who.user === undefined) return answer(403, { error: 'this key is bound to no login; a project takes a key bound to its person' });
       if (!this.d.auth.account(who.user)) return answer(401, { error: 'API key refused: its login no longer exists' });
-      if (!this.granted(who.user, m.id)) return say(NO_PROJECT);
+      if (!this.granted(who.user, m.id)) return say(this.refusal(who.user, m.id));
       user = who.user;
     } else {
       const v = checkMachineLink(req, this.d.machineLinkMode(), `HTTP /p/${m.id.slice(0, 40)}/machine`);
@@ -329,7 +341,7 @@ export class CellProxy {
       if (!origin || (origin !== `https://${host}` && origin !== `http://${host}`)) return refuse('401 Unauthorized');
       const who = this.d.auth.user(req);
       if (!who) return refuse('401 Unauthorized');
-      if (!this.granted(who, m.id)) return refuse('404 Not Found');
+      if (!this.granted(who, m.id)) return refuse(this.refusal(who, m.id) === NOT_RUNNING ? '503 Service Unavailable' : '404 Not Found');
       user = who;
       session = this.d.auth.sessionKey(req);
     } else if (m.kind === 'machine') {
