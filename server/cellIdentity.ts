@@ -27,26 +27,37 @@ export type Reach = 'tailnet' | 'funnel' | 'outside';
 const REACHES: readonly string[] = ['tailnet', 'funnel', 'outside'];
 
 /** The signed headers; the proxy strips any the client sent. */
-export const SIGNED_HEADERS = ['x-ff-user', 'x-ff-ts', 'x-ff-nonce', 'x-ff-reach', 'x-ff-sig'] as const;
+export const SIGNED_HEADERS = ['x-ff-user', 'x-ff-ts', 'x-ff-nonce', 'x-ff-reach', 'x-ff-sig', 'x-ff-peer'] as const;
+
+/** The client's address as the hub saw it (x-ff-peer, S2a review L3): an IPv4 or IPv6 address, nothing else. */
+const PEER = /^[0-9A-Fa-f.:]{2,45}$/;
 
 /** A user the hub may sign: a login name, the hub itself, or nobody (a machine link: the cell checks its credential). */
 const SIGNABLE_USER = /^[A-Za-z0-9._-]{0,32}$/;
 
-/** The string the HMAC covers (§4.2): one field per line, the path and query exactly as the cell's request line has them. */
-export function signedString(cell: string, user: string, ts: number, nonce: string, reach: Reach, method: string, pathAndQuery: string): string {
-  return ['v1', cell, user, String(ts), nonce, reach, method.toUpperCase(), pathAndQuery].join('\n');
+/**
+ * The string the HMAC covers (§4.2): one field per line, the path and query exactly as the cell's request line has them,
+ * then the client's address when the hub sent one (x-ff-peer, S2a review L3).
+ */
+export function signedString(cell: string, user: string, ts: number, nonce: string, reach: Reach, method: string, pathAndQuery: string, peer?: string): string {
+  return ['v1', cell, user, String(ts), nonce, reach, method.toUpperCase(), pathAndQuery, ...(peer !== undefined ? [peer] : [])].join('\n');
 }
 
 function hmac(secretHex: string, s: string): Buffer {
   return createHmac('sha256', Buffer.from(secretHex, 'hex')).update(s, 'utf8').digest();
 }
 
-/** The headers the hub adds to a request for the cell `cell` (§4.2 "Added"). */
-export function signHeaders(secretHex: string, cell: string, user: string, reach: Reach, method: string, pathAndQuery: string, now = Date.now()): Record<string, string> {
+/**
+ * The headers the hub adds to a request for the cell `cell` (§4.2 "Added"). `peer`: the client's address as the hub
+ * judged it (clientAddress), signed, so a cell's machine join throttles and asks whois about the machine, not the hub
+ * (S2a review L3); left out when it is not an address.
+ */
+export function signHeaders(secretHex: string, cell: string, user: string, reach: Reach, method: string, pathAndQuery: string, now = Date.now(), peer?: string): Record<string, string> {
   if (!SIGNABLE_USER.test(user)) throw new Error('not a signable user');
   const nonce = randomBytes(16).toString('hex');
-  const sig = hmac(secretHex, signedString(cell, user, now, nonce, reach, method, pathAndQuery)).toString('hex');
-  return { 'x-ff-user': user, 'x-ff-ts': String(now), 'x-ff-nonce': nonce, 'x-ff-reach': reach, 'x-ff-sig': sig, [CHANNEL_HEADER]: String(CELL_CHANNEL) };
+  const p = peer !== undefined && PEER.test(peer) ? peer : undefined;
+  const sig = hmac(secretHex, signedString(cell, user, now, nonce, reach, method, pathAndQuery, p)).toString('hex');
+  return { 'x-ff-user': user, 'x-ff-ts': String(now), 'x-ff-nonce': nonce, 'x-ff-reach': reach, 'x-ff-sig': sig, ...(p ? { 'x-ff-peer': p } : {}), [CHANNEL_HEADER]: String(CELL_CHANNEL) };
 }
 
 /** Whether a channel version header is one this side speaks (the current or the previous one). */
@@ -95,7 +106,7 @@ export class CellIdentity {
   private readonly nonces = new Map<string, number>();
   private lastSweep = 0;
   private secret?: { key: string; mtimeMs: number; size: number };
-  private readonly verified = new WeakMap<http.IncomingMessage, { user: string; reach: Reach; kind: 'internal' | 'machine' | 'person' }>();
+  private readonly verified = new WeakMap<http.IncomingMessage, { user: string; reach: Reach; kind: 'internal' | 'machine' | 'person'; peer?: string }>();
 
   /** isPerson: whether a login is in the people list the hub wrote for this cell. */
   constructor(cfg: CellModeConfig, isPerson: (user: string) => boolean, now: () => number = Date.now) {
@@ -154,14 +165,15 @@ export class CellIdentity {
     const nonce = one('x-ff-nonce');
     const reach = one('x-ff-reach');
     const sig = one('x-ff-sig');
+    const peer = one('x-ff-peer');
     if (user === undefined || !tsRaw || !nonce || !reach || !sig) return { ok: false, status: 401, why: 'not signed by the hub' };
-    if (!SIGNABLE_USER.test(user) || !/^\d{1,16}$/.test(tsRaw) || !/^[0-9a-f]{32}$/.test(nonce) || !REACHES.includes(reach) || !/^[0-9a-f]{64}$/.test(sig)) {
+    if (!SIGNABLE_USER.test(user) || !/^\d{1,16}$/.test(tsRaw) || !/^[0-9a-f]{32}$/.test(nonce) || !REACHES.includes(reach) || !/^[0-9a-f]{64}$/.test(sig) || (peer !== undefined && !PEER.test(peer))) {
       return { ok: false, status: 401, why: 'a malformed signature' };
     }
     const key = this.key();
     if (!key) return { ok: false, status: 503, why: 'this cell has no hub secret' };
     const ts = Number(tsRaw);
-    const want = hmac(key, signedString(this.project, user, ts, nonce, reach as Reach, req.method ?? 'GET', req.url ?? '/'));
+    const want = hmac(key, signedString(this.project, user, ts, nonce, reach as Reach, req.method ?? 'GET', req.url ?? '/', peer));
     const got = Buffer.from(sig, 'hex');
     if (got.length !== want.length || !timingSafeEqual(got, want)) return { ok: false, status: 401, why: 'a bad signature' };
     const now = this.now();
@@ -178,7 +190,7 @@ export class CellIdentity {
     } else if (!user || !this.isPerson(user)) {
       return { ok: false, status: 401, why: 'not one of this project\'s people' };
     }
-    this.verified.set(req, { user, reach: reach as Reach, kind });
+    this.verified.set(req, { user, reach: reach as Reach, kind, ...(peer !== undefined ? { peer } : {}) });
     return { ok: true, user, reach: reach as Reach };
   }
 
@@ -186,6 +198,14 @@ export class CellIdentity {
   signed(req: http.IncomingMessage): string | undefined {
     const v = this.verified.get(req);
     return v?.kind === 'person' ? v.user : undefined;
+  }
+
+  /**
+   * The client's address the hub signed for a verified request (S2a review L3): the cell's clientAddress, since the
+   * socket's own peer is the hub. Undefined for an unverified request or one the hub sent no address for.
+   */
+  peer(req: Pick<http.IncomingMessage, 'headers' | 'socket'>): string | undefined {
+    return this.verified.get(req as http.IncomingMessage)?.peer;
   }
 
   /** Where the hub judged a verified request came from; undefined for an unverified one. */

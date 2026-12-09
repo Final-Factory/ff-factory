@@ -3,7 +3,7 @@ import path from 'node:path';
 import type http from 'node:http';
 import { createHash, randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto';
 import type { UserInfo, UserRole } from '../shared/types.ts';
-import { checkArray, checkObject, isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { checkArray, checkObject, isObject, readJsonCached, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
 import { clientAddress } from './clientAddress.ts';
 import { FailureTable, LoginTimer, SWEEP_MS, addressKey, addressRefused, quoteForLog, userWaitMs } from './loginThrottle.ts';
 import { DeviceLog, Devices, deviceCookie, deviceId, newDeviceId, type DeviceApproval, type DeviceLogEntry, type DeviceRecord, type DeviceView, type OwnerDeviceApproval } from './devices.ts';
@@ -296,11 +296,12 @@ export class Auth {
    * files is users.json's.
    */
   users(): UserRecord[] {
-    const hub = (readJsonDurable<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? []).map((u) =>
+    // Read for every request the hub proxies, and by a cell for every request: parsed again only when a file changed (L7).
+    const hub = (readJsonCached<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? []).map((u) =>
       u.projects && isObject(u.projects) ? u : { ...u, projects: u.admin === true ? {} : { [HUB_PROJECT]: u.role ?? 'owner' } },
     );
     const names = new Set(hub.map((u) => u.username));
-    const rest = (readJsonDurable<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? [])
+    const rest = (readJsonCached<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? [])
       .filter((u) => !names.has(u.username))
       .map(({ admin: _admin, ...u }) => {
         const projects = Object.fromEntries(Object.entries(isObject(u.projects) ? u.projects : {}).filter(([k]) => k !== HUB_PROJECT));
@@ -939,6 +940,15 @@ export class Auth {
     const id = this.sessionId(req);
     if (id && this.dropSession(sha(id))) this.persistSessions();
     return `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+  }
+
+  /**
+   * w8913 (S2a review L4): whether the session kept by `key` (sessionKey) still lets its login in: it is there, it has
+   * not expired, and its login still exists. The hub's sweep closes a cell socket whose session fails this.
+   */
+  sessionLive(key: string): boolean {
+    const s = this.sessions.get(key);
+    return !!s && s.expires >= Date.now() && this.users().some((u) => u.username === s.username);
   }
 
   /** The key a request's session is kept by (sessions' SHA-256 of the cookie), for onSessionEnded; never log it. */

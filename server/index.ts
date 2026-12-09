@@ -126,7 +126,7 @@ import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken } from './machineTokens.ts';
 import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
-import { clientAddress, configureClientAddress, directAddress } from './clientAddress.ts';
+import { clientAddress, configureClientAddress, directAddress, useSignedPeer } from './clientAddress.ts';
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
@@ -609,6 +609,9 @@ const auth = new Auth(cfg.dataDir, {
 });
 // A cell's tailnet-only routes read the reach the hub signed (§4.2 item 5), not the hub's own address.
 if (cellIdentity) useSignedReach((req) => cellIdentity.reach(req));
+// ...and its client address is the one the hub signed (S2a review L3): a machine join throttles and asks whois about
+// the machine, not the hub, whose address every proxied request comes from.
+if (cellIdentity) useSignedPeer((req) => cellIdentity.peer(req));
 // w7474: a portal that starts with ownerDeviceApproval "enforce" ends the owner sessions enforce would not have let in.
 auth.endUnapprovedOwnerSessions('portal start');
 // w8913 (docs/multi-project.md §3.2, review F5): every login's grants written out once, so a missing one is never read as access.
@@ -3246,7 +3249,7 @@ const server = http.createServer(async (req, res) => {
     }
     // Liveness and version, for scripts, monitors and the E2E harness. No login needed: the
     // version of an open-source app is public anyway. loopLagMs: the event loop's worst lag of the last minute (w1377).
-    if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, ...appNow(), ...(portalCommit() ? { commit: portalCommit() } : {}), loopLagMs: loopWatch.lagMs(), pageSockets: pageSockets.health(fromThisMachine(req)), ...(isDryRun ? { dryRun: true } : {}) });
+    if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, ...appNow(), ...(portalCommit() ? { commit: portalCommit() } : {}), loopLagMs: loopWatch.lagMs(), pageSockets: pageSockets.health(fromThisMachine(req) && !cellIdentity), ...(isDryRun ? { dryRun: true } : {}) });
     if (url.pathname === '/api/login' && req.method === 'POST') {
       const { username, password } = await readJson<{ username?: string; password?: string }>(req);
       if (typeof username !== 'string' || typeof password !== 'string') return send(res, 400, { error: 'username and password required' });
