@@ -4,6 +4,8 @@ import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
+import type { CellModeConfig } from './cellIdentity.ts';
+import net from 'node:net';
 import { gitExecFileSync } from './safeGit.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -334,6 +336,14 @@ export interface Config {
    * "warn" logs what would be refused and lets it in, "off" skips the check (the recovery switch, docs/machines.md).
    */
   machineLinkTailnet?: 'off' | 'warn' | 'enforce';
+  /**
+   * w8913 (docs/multi-project.md §4.2, §4.8): this portal is a project's cell behind the hub. Every request must come
+   * from the hub, signed with the secret in secretFile; its own logins, passwords, API keys and device approval are off,
+   * and so is every service that belongs to the host (the ops worker, deploys, FFBox, Max, the intake, the watchdogs).
+   * hubPeer: "loopback" for a cell on the hub's machine, else the hub's tailnet address (loopback is then refused).
+   * Unset (every portal today): nothing changes.
+   */
+  cellMode?: CellModeConfig;
   /**
    * The portal VM's agents (orchestrators, the dispatcher, the bug-thread judge) as their own OS account (w5598,
    * server/agentAccount.ts, docs/vault.md "In the VM"): "on" starts them through fff-agent.socket as fff-agent, "warn"
@@ -1303,6 +1313,21 @@ export function hostDefaultWarning(file: string, raw: { host?: unknown }): strin
   return `[config] ${file} has no "host": the portal listens on 127.0.0.1 only (the default since w5538). Set "host": "0.0.0.0" where something reaches it on its own address, as the portal VM's host check does (docs/portal-bind-address.md).`;
 }
 
+/** w8913: config cellMode checked (docs/multi-project.md §4.2, §4.6); throws on a bad one. */
+export function checkCellMode(c: unknown): CellModeConfig | undefined {
+  if (c === undefined) return undefined;
+  if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error('config cellMode is { "project": "<id>", "hubPeer": "loopback" | "<tailnet address of the hub>", "secretFile": "<absolute path>" }');
+  const m = c as Record<string, unknown>;
+  if (typeof m.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(m.project) || m.project === 'final-factory') throw new Error('config cellMode.project is the id of a project other than final-factory');
+  if (typeof m.hubPeer !== 'string' || (m.hubPeer !== 'loopback' && !net.isIP(m.hubPeer))) throw new Error('config cellMode.hubPeer is "loopback" or the tailnet IP address of the hub');
+  if (m.hubPeer !== 'loopback' && /^(127\.|::1$|::ffff:127\.)/i.test(m.hubPeer)) throw new Error('config cellMode.hubPeer: write "loopback" for a hub on this machine');
+  if (typeof m.secretFile !== 'string' || !path.isAbsolute(m.secretFile)) throw new Error('config cellMode.secretFile is the absolute path of the hub secret');
+  return { project: m.project, hubPeer: m.hubPeer, secretFile: path.resolve(m.secretFile) };
+}
+
+/** w8913: whether this portal runs as a project's cell (config cellMode); every §4.8 service checks it where it is built. */
+export const isCell = (cfg: Pick<Config, 'cellMode'>): boolean => !!cfg.cellMode;
+
 export function loadConfig(): Config {
   const file = configPath();
   // Damaged by a crash: the newest good version (config.json.1.., or the .prev setAppConfig keeps) takes its place.
@@ -1323,6 +1348,7 @@ export function loadConfig(): Config {
   checkConnectorConfig(cfg);
   checkProviderConfig(cfg);
   checkProjectConfig(cfg);
+  cfg.cellMode = checkCellMode(raw.cellMode);
   cfg.dataDir = path.resolve(ROOT, cfg.dataDir);
   cfg.sandboxRoot = path.resolve(cfg.sandboxRoot || path.join(cfg.dataDir, 'sandboxes'));
   cfg.standingRoot = path.resolve(raw.standingRoot ?? path.join(cfg.sandboxRoot, '_agents'));

@@ -1,0 +1,285 @@
+// The signed identity between the hub and a cell (w8913, docs/multi-project.md §4.2, §4.5, §4.6; review F7).
+//
+// The hub signs every request it passes to a cell: who it is for, when, a one-time nonce, how the hub judged its reach,
+// and the method and path the cell sees, under the cell's own secret (§3.3). The cell believes only that: the socket's
+// peer must be the hub (loopback for a local cell, exactly the hub's tailnet address for a remote one), the signature
+// must hold, be under 30 seconds old and its nonce unseen, and the user must be in the people list the hub wrote.
+//
+// The signing half is used by the hub (server/cellProxy.ts); the checking half only by a portal started with config
+// cellMode. Nothing here runs on the hub unless it has a cell.
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import type http from 'node:http';
+
+/** The hub-cell channel's version (§4.5): both sides accept this one and the one before. */
+export const CELL_CHANNEL = 1;
+/** The header that carries it. */
+export const CHANNEL_HEADER = 'x-ff-channel';
+/** The user the hub signs its own /internal calls as. */
+export const HUB_USER = 'hub';
+/** How old a signature may be. */
+export const SIG_MAX_AGE_MS = 30_000;
+/** How long a nonce is remembered (twice the age a signature may have, so a replay is always caught). */
+export const NONCE_KEEP_MS = 60_000;
+
+/** How the hub judged where a request came from (its own tailnetOnly): the cell's tailnet-only routes read this. */
+export type Reach = 'tailnet' | 'funnel' | 'outside';
+const REACHES: readonly string[] = ['tailnet', 'funnel', 'outside'];
+
+/** The signed headers; the proxy strips any the client sent. */
+export const SIGNED_HEADERS = ['x-ff-user', 'x-ff-ts', 'x-ff-nonce', 'x-ff-reach', 'x-ff-sig'] as const;
+
+/** A user the hub may sign: a login name, the hub itself, or nobody (a machine link: the cell checks its credential). */
+const SIGNABLE_USER = /^[A-Za-z0-9._-]{0,32}$/;
+
+/** The string the HMAC covers (§4.2): one field per line, the path and query exactly as the cell's request line has them. */
+export function signedString(cell: string, user: string, ts: number, nonce: string, reach: Reach, method: string, pathAndQuery: string): string {
+  return ['v1', cell, user, String(ts), nonce, reach, method.toUpperCase(), pathAndQuery].join('\n');
+}
+
+function hmac(secretHex: string, s: string): Buffer {
+  return createHmac('sha256', Buffer.from(secretHex, 'hex')).update(s, 'utf8').digest();
+}
+
+/** The headers the hub adds to a request for the cell `cell` (§4.2 "Added"). */
+export function signHeaders(secretHex: string, cell: string, user: string, reach: Reach, method: string, pathAndQuery: string, now = Date.now()): Record<string, string> {
+  if (!SIGNABLE_USER.test(user)) throw new Error('not a signable user');
+  const nonce = randomBytes(16).toString('hex');
+  const sig = hmac(secretHex, signedString(cell, user, now, nonce, reach, method, pathAndQuery)).toString('hex');
+  return { 'x-ff-user': user, 'x-ff-ts': String(now), 'x-ff-nonce': nonce, 'x-ff-reach': reach, 'x-ff-sig': sig, [CHANNEL_HEADER]: String(CELL_CHANNEL) };
+}
+
+/** Whether a channel version header is one this side speaks (the current or the previous one). */
+export function channelAccepted(v: string | string[] | undefined): boolean {
+  const n = typeof v === 'string' && /^\d{1,6}$/.test(v) ? Number(v) : NaN;
+  return n === CELL_CHANNEL || n === CELL_CHANNEL - 1;
+}
+
+/** A socket address without the IPv4-mapped prefix. */
+export function plainAddress(a: string | undefined): string {
+  return String(a ?? '')
+    .replace(/^::ffff:/i, '')
+    .toLowerCase();
+}
+
+export const isLoopback = (a: string) => a === '::1' || /^127\./.test(a);
+
+export interface CellModeConfig {
+  /** The project this cell is (its id in the hub's registry). */
+  project: string;
+  /** "loopback" for a cell on the hub's machine; else the hub's tailnet address, and loopback is refused (§4.6). */
+  hubPeer: string;
+  /** The cell's copy of its secret (§3.3), 64 hex digits. */
+  secretFile: string;
+}
+
+export type Verdict = { ok: true; user: string; reach: Reach } | { ok: false; status: number; why: string };
+
+/** What kind of path a signed request is for: who may be signed for it. */
+function kindOf(pathname: string): 'internal' | 'machine' | 'person' {
+  if (pathname === '/internal' || pathname.startsWith('/internal/')) return 'internal';
+  if (pathname === '/machine' || pathname.startsWith('/machine/')) return 'machine';
+  return 'person';
+}
+
+/**
+ * The cell's half (§4.2 "Checked by the cell"). verify() runs the checks in order and remembers the answer for the
+ * request, so the rest of the portal asks signed(req) who it is and reach(req) where it came from.
+ */
+export class CellIdentity {
+  readonly project: string;
+  private readonly hubPeer: string;
+  private readonly secretFile: string;
+  private readonly isPerson: (user: string) => boolean;
+  private readonly now: () => number;
+  private readonly nonces = new Map<string, number>();
+  private lastSweep = 0;
+  private secret?: { key: string; mtimeMs: number; size: number };
+  private readonly verified = new WeakMap<http.IncomingMessage, { user: string; reach: Reach; kind: 'internal' | 'machine' | 'person' }>();
+
+  /** isPerson: whether a login is in the people list the hub wrote for this cell. */
+  constructor(cfg: CellModeConfig, isPerson: (user: string) => boolean, now: () => number = Date.now) {
+    this.project = cfg.project;
+    this.hubPeer = cfg.hubPeer === 'loopback' ? 'loopback' : plainAddress(cfg.hubPeer);
+    this.secretFile = cfg.secretFile;
+    this.isPerson = isPerson;
+    this.now = now;
+  }
+
+  /** The secret, read again only when the file changes; undefined when it is missing or malformed. */
+  private key(): string | undefined {
+    try {
+      const st = fs.statSync(this.secretFile);
+      if (this.secret && this.secret.mtimeMs === st.mtimeMs && this.secret.size === st.size) return this.secret.key;
+      const key = fs.readFileSync(this.secretFile, 'utf8').trim();
+      if (!/^[0-9a-f]{64}$/.test(key)) {
+        console.warn(`cell mode: ${this.secretFile} is not a cell secret (64 hex digits); every request is refused`);
+        this.secret = undefined;
+        return undefined;
+      }
+      this.secret = { key, mtimeMs: st.mtimeMs, size: st.size };
+      return key;
+    } catch {
+      this.secret = undefined;
+      return undefined;
+    }
+  }
+
+  /** Whether the socket's own peer is the hub (§4.6): never a forwarded header, never clientAddress(). */
+  peerIsHub(req: Pick<http.IncomingMessage, 'socket'>): boolean {
+    const peer = plainAddress(req.socket.remoteAddress);
+    if (this.hubPeer === 'loopback') return isLoopback(peer);
+    return !isLoopback(peer) && peer === this.hubPeer;
+  }
+
+  private seen(nonce: string, now: number): boolean {
+    if (now - this.lastSweep > 5_000) {
+      this.lastSweep = now;
+      for (const [n, at] of this.nonces) if (now - at > NONCE_KEEP_MS) this.nonces.delete(n);
+    }
+    const at = this.nonces.get(nonce);
+    return at !== undefined && now - at <= NONCE_KEEP_MS;
+  }
+
+  /**
+   * Check a request in §4.2's order: the peer, the signature, its age, its nonce, its user. `pathname` is the request's
+   * parsed path (which user may be signed for it); the signature covers req.url as it arrived.
+   */
+  verify(req: http.IncomingMessage, pathname: string): Verdict {
+    if (!this.peerIsHub(req)) return { ok: false, status: 403, why: 'not from the hub' };
+    const h = req.headers;
+    const one = (k: string) => (typeof h[k] === 'string' ? (h[k] as string) : undefined);
+    const user = one('x-ff-user');
+    const tsRaw = one('x-ff-ts');
+    const nonce = one('x-ff-nonce');
+    const reach = one('x-ff-reach');
+    const sig = one('x-ff-sig');
+    if (user === undefined || !tsRaw || !nonce || !reach || !sig) return { ok: false, status: 401, why: 'not signed by the hub' };
+    if (!SIGNABLE_USER.test(user) || !/^\d{1,16}$/.test(tsRaw) || !/^[0-9a-f]{32}$/.test(nonce) || !REACHES.includes(reach) || !/^[0-9a-f]{64}$/.test(sig)) {
+      return { ok: false, status: 401, why: 'a malformed signature' };
+    }
+    const key = this.key();
+    if (!key) return { ok: false, status: 503, why: 'this cell has no hub secret' };
+    const ts = Number(tsRaw);
+    const want = hmac(key, signedString(this.project, user, ts, nonce, reach as Reach, req.method ?? 'GET', req.url ?? '/'));
+    const got = Buffer.from(sig, 'hex');
+    if (got.length !== want.length || !timingSafeEqual(got, want)) return { ok: false, status: 401, why: 'a bad signature' };
+    const now = this.now();
+    if (Math.abs(now - ts) >= SIG_MAX_AGE_MS) return { ok: false, status: 401, why: 'a stale signature' };
+    if (this.seen(nonce, now)) return { ok: false, status: 401, why: 'a replayed nonce' };
+    this.nonces.set(nonce, now);
+    const kind = kindOf(pathname);
+    if (kind === 'internal') {
+      if (user !== HUB_USER) return { ok: false, status: 403, why: '/internal is the hub\'s' };
+      if (!channelAccepted(h[CHANNEL_HEADER])) return { ok: false, status: 400, why: `channel version ${String(h[CHANNEL_HEADER] ?? 'none').slice(0, 12)} is not ${CELL_CHANNEL} or ${CELL_CHANNEL - 1}` };
+    } else if (kind === 'machine') {
+      // A machine link: the hub vouches for no person; the cell checks the machine's credential itself.
+      if (user !== '') return { ok: false, status: 401, why: 'a machine link carries no user' };
+    } else if (!user || !this.isPerson(user)) {
+      return { ok: false, status: 401, why: 'not one of this project\'s people' };
+    }
+    this.verified.set(req, { user, reach: reach as Reach, kind });
+    return { ok: true, user, reach: reach as Reach };
+  }
+
+  /** The person a verified request is for (undefined: not verified, or a machine link or the hub's own call). */
+  signed(req: http.IncomingMessage): string | undefined {
+    const v = this.verified.get(req);
+    return v?.kind === 'person' ? v.user : undefined;
+  }
+
+  /** Where the hub judged a verified request came from; undefined for an unverified one. */
+  reach(req: Pick<http.IncomingMessage, 'headers' | 'socket'>): Reach | undefined {
+    return this.verified.get(req as http.IncomingMessage)?.reach;
+  }
+}
+
+// ---------------------------------------------------------------- the cell's /internal routes (§4.5)
+
+/** The settings the hub owns for a cell (§3.3), kept in <dataDir>/cell-project.json. */
+export interface CellSettings {
+  basePath: string;
+  publicUrl?: string;
+  github: { login: string; token?: string } | null;
+}
+
+export const CELL_SETTINGS_FILE = 'cell-project.json';
+
+/** Why a PUT /internal/project body is refused, or the settings in it. */
+export function checkCellSettings(project: string, b: unknown): CellSettings | string {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return 'an object';
+  const o = b as Record<string, unknown>;
+  if (o.basePath !== `/p/${project}`) return `basePath is /p/${project}`;
+  if (o.publicUrl !== undefined) {
+    if (typeof o.publicUrl !== 'string') return 'publicUrl is a URL';
+    try {
+      const u = new URL(o.publicUrl);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return 'publicUrl is http(s)';
+    } catch {
+      return 'publicUrl is a URL';
+    }
+  }
+  let github: CellSettings['github'] = null;
+  if (o.github !== undefined && o.github !== null) {
+    const g = o.github as Record<string, unknown>;
+    if (typeof g !== 'object' || typeof g.login !== 'string' || !/^[A-Za-z0-9-]{1,39}$/.test(g.login)) return 'github.login is a GitHub login';
+    if (g.token !== undefined && (typeof g.token !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(g.token))) return 'github.token names a vault entry';
+    github = { login: g.login, ...(g.token ? { token: g.token as string } : {}) };
+  }
+  return { basePath: o.basePath, ...(o.publicUrl ? { publicUrl: o.publicUrl as string } : {}), github };
+}
+
+/** Why a PUT /internal/people body is refused, or the people in it. */
+export function checkCellPeople(b: unknown): { userId: string; displayName: string; role: 'owner' | 'member' }[] | string {
+  const list = b && typeof b === 'object' ? (b as { people?: unknown }).people : undefined;
+  if (!Array.isArray(list) || list.length > 10_000) return 'people is a list';
+  const out: { userId: string; displayName: string; role: 'owner' | 'member' }[] = [];
+  const seen = new Set<string>();
+  for (const p of list) {
+    const o = p as Record<string, unknown>;
+    if (!o || typeof o !== 'object' || typeof o.userId !== 'string' || !/^[a-zA-Z0-9._-]{2,32}$/.test(o.userId)) return 'each person has a userId (a login name)';
+    if (o.role !== 'owner' && o.role !== 'member') return `${o.userId}: role is owner or member`;
+    if (seen.has(o.userId)) return `${o.userId} is listed twice`;
+    seen.add(o.userId);
+    const name = typeof o.displayName === 'string' && o.displayName.trim() ? o.displayName.replace(/\s+/g, ' ').trim().slice(0, 80) : o.userId;
+    out.push({ userId: o.userId, displayName: name, role: o.role });
+  }
+  return out;
+}
+
+export interface CellInternalDeps {
+  project: string;
+  /** Write the people as this cell's logins (Auth.writeHubPeople); the names that are people no more. */
+  writePeople(people: { userId: string; displayName: string; role: 'owner' | 'member' }[]): { removed: string[]; changed: boolean };
+  /** Close every page and live-view socket of a person the hub took away. */
+  closeUser(user: string): void;
+  /** Keep and apply the hub's settings (publicUrl at once; basePath and github are read by S2b and S3). */
+  applySettings(s: CellSettings): void;
+  readJson(req: http.IncomingMessage): Promise<unknown>;
+  send(res: http.ServerResponse, status: number, body: unknown): void;
+  log?: (line: string) => void;
+}
+
+/**
+ * The /internal routes a cell answers (§4.5), after CellIdentity.verify passed them (the hub's peer, signed by user
+ * "hub", a channel version this side speaks). PUT /internal/people and PUT /internal/project are S2a's; the census, the
+ * machine credentials, the notices and the badge come with the stages that use them, and answer 404 until then.
+ */
+export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
+  const log = d.log ?? ((line: string) => console.log(line));
+  if (pathname === '/internal/people' && req.method === 'PUT') {
+    const people = checkCellPeople(await d.readJson(req));
+    if (typeof people === 'string') return d.send(res, 400, { error: people });
+    const r = d.writePeople(people);
+    for (const u of r.removed) d.closeUser(u);
+    if (r.changed) log(`cell mode: the hub set ${people.length} people for ${d.project}${r.removed.length ? `; ${r.removed.length} removed, their sockets closed` : ''}`);
+    return d.send(res, 200, { ok: true, people: people.length, removed: r.removed.length });
+  }
+  if (pathname === '/internal/project' && req.method === 'PUT') {
+    const s = checkCellSettings(d.project, await d.readJson(req));
+    if (typeof s === 'string') return d.send(res, 400, { error: s });
+    d.applySettings(s);
+    return d.send(res, 200, { ok: true });
+  }
+  return d.send(res, 404, { error: 'no such internal call' });
+}
