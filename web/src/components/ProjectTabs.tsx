@@ -44,7 +44,11 @@ function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
   return (
     <a className={`project-tab${current ? ' current' : ''}`} href={tab.path} aria-current={current ? 'page' : undefined} title={tab.name} data-testid={`project-tab-${tab.id}`}>
       <span className="project-tab-name">{tab.name}</span>
-      {/* S3: the project's needs-attention count goes here (.project-tab-badge). */}
+      {tab.waiting ? (
+        <span className="project-tab-badge" title={`${tab.waiting} waiting on you`} data-testid={`project-tab-waiting-${tab.id}`}>
+          {tab.waiting > 99 ? '99+' : tab.waiting}
+        </span>
+      ) : null}
     </a>
   );
 }

@@ -10,6 +10,8 @@ import type net from 'node:net';
 import type stream from 'node:stream';
 import type { Auth } from './auth.ts';
 import { HUB_USER, signHeaders, type Reach } from './cellIdentity.ts';
+import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
+import type { Notice } from './notify.ts';
 import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
 import { cellSecret, type CellTarget, type Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
@@ -167,6 +169,8 @@ export interface CellProxyDeps {
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
   now?: () => number;
+  /** S2c: send a cell's notice to the phones of the people who hold a grant to project `id` (Notifier.relay). */
+  relay?: (id: string, n: Notice, users: string[] | undefined) => void;
 }
 
 interface Piped {
@@ -462,8 +466,11 @@ export class CellProxy {
     return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null };
   }
 
-  /** One /internal call to a cell, signed as the hub. Resolves to the status (0: unreachable). */
-  call(cell: CellTarget, method: string, p: string, body: unknown): Promise<{ status: number; body: string }> {
+  /**
+   * One /internal call to a cell, signed as the hub. Resolves to the status (0: unreachable) and the answer's first 500
+   * characters, or all of it (at most CALL_BODY_MAX bytes) when `whole`.
+   */
+  call(cell: CellTarget, method: string, p: string, body: unknown, whole = false): Promise<{ status: number; body: string }> {
     return new Promise((resolve) => {
       const json = JSON.stringify(body);
       let headers: http.OutgoingHttpHeaders;
@@ -501,7 +508,10 @@ export class CellProxy {
           }
           chunks.push(c);
         });
-        r.on('end', () => finish({ status: r.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8').slice(0, 500) }));
+        r.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          finish({ status: r.statusCode ?? 0, body: whole ? text : text.slice(0, 500) });
+        });
         r.on('error', () => finish({ status: 0, body: 'cut off' }));
       });
       out.on('error', (e) => finish({ status: 0, body: e.message }));
@@ -564,5 +574,93 @@ export class CellProxy {
         this.log(`cell ${cell.id}: PUT ${p} failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
       }
     }
+  }
+  // ---------------------------------------------------------------- S2c: a cell's notices and badge counts (§4.5, §4.9)
+
+  /** Per cell, where the hub stands in its notice log. */
+  private readonly noticeAt = new Map<string, { boot: string; seq: number }>();
+  /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
+  private readonly badges = new Map<string, { at: number; counts: Record<string, number> }>();
+  /** The polls in flight, one per cell and kind: a slow cell never has two. */
+  private readonly polling = new Set<string>();
+  /** The last failure logged per cell and kind: a cell that is down is logged once, not every few seconds. */
+  private readonly failing = new Map<string, string>();
+
+  private pollFailed(key: string, why: string | undefined) {
+    const was = this.failing.get(key);
+    if (why === was) return;
+    if (why === undefined) {
+      this.failing.delete(key);
+      this.log(`cell ${key}: answers again`);
+    } else {
+      this.failing.set(key, why);
+      this.log(`cell ${key}: ${why.replace(/\s+/g, ' ').slice(0, 200)}`);
+    }
+  }
+
+  private async poll(kind: 'notices' | 'badge', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+    await Promise.all(
+      this.d.projects.cells().map(async (cell) => {
+        const key = `${cell.id} ${kind}`;
+        if (this.polling.has(key)) return;
+        this.polling.add(key);
+        try {
+          this.pollFailed(key, await each(cell));
+        } finally {
+          this.polling.delete(key);
+        }
+      }),
+    );
+  }
+
+  /**
+   * Ask every cell for the notices it fired since the last ask, and send them on (Notifier.relay through `relay`): with
+   * the project's name, its page, and only to people with a grant to it, checked as they are sent. A hub that just
+   * started learns where each log stands and sends none of what came before; a notice older than NOTICE_MAX_AGE_MS is
+   * not sent.
+   */
+  pollNotices(): Promise<void> {
+    return this.poll('notices', async (cell) => {
+      const at = this.noticeAt.get(cell.id);
+      const r = await this.call(cell, 'POST', '/internal/notices', at ? { boot: at.boot, after: at.seq } : {}, true);
+      if (r.status !== 200) return `POST /internal/notices failed (${r.status || 'unreachable'})`;
+      const a = checkNoticesAnswer(parsed(r.body));
+      if (typeof a === 'string') return `POST /internal/notices: a bad answer: ${a}`;
+      const name = this.d.projects.list().find((p) => p.id === cell.id)?.name ?? cell.id;
+      const now = this.now();
+      for (const n of a.notices) if (now - n.at < NOTICE_MAX_AGE_MS) this.d.relay?.(cell.id, relayedNotice(cell.id, name, n.notice), n.users);
+      this.noticeAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      return undefined;
+    });
+  }
+
+  /** Ask every cell for its people's "waiting on you" counts (the tab bar's badges). */
+  pollBadges(): Promise<void> {
+    return this.poll('badge', async (cell) => {
+      const r = await this.call(cell, 'POST', '/internal/badge', {}, true);
+      if (r.status !== 200) {
+        this.badges.delete(cell.id);
+        return `POST /internal/badge failed (${r.status || 'unreachable'})`;
+      }
+      const counts = checkBadgeAnswer(parsed(r.body));
+      if (typeof counts === 'string') return `POST /internal/badge: a bad answer: ${counts}`;
+      this.badges.set(cell.id, { at: this.now(), counts });
+      return undefined;
+    });
+  }
+
+  /** How many things wait on `user` in the cell `id`, as it last said; undefined when it has not said lately. */
+  badgeOf(id: string, user: string): number | undefined {
+    const b = this.badges.get(id);
+    if (!b || this.now() - b.at > BADGE_MAX_AGE_MS) return undefined;
+    return b.counts[user.toLowerCase()] ?? 0;
+  }
+}
+
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
   }
 }

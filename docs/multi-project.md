@@ -379,14 +379,15 @@ run different releases for a while (§4.7).
 | `PUT /internal/project` | the settings the hub owns: GitHub identity, `basePath`, `publicUrl`, `cellMode` |
 | `PUT /internal/census` | the machine census (§6), every 15 s |
 | `POST /internal/machine-credential` | issue or revoke a credential for a machine |
-| `GET /internal/notices` | a long-lived stream of the cell's notices for the hub to send (§4.9) |
-| `GET /internal/badge` | counts for the tab bar: needs-attention and waiting on you, per person; no titles |
+| `POST /internal/notices` `{boot?, after?}` | the cell's notices since the hub last asked, for the hub to send (§4.9); polled every 5 s, not a stream |
+| `POST /internal/badge` | counts for the tab bar: what waits on each person (their "Waiting on you"), per login; no titles |
 
 S2a builds the first two calls, with the channel version in an `x-ff-channel` header (now 1; 0 is also taken). The hub
 sends both at start, when a grant changes, and every ten minutes; a cell keeps the settings in
 `data/cell-project.json`, writes its people to its `users.json` with no password, and closes the sockets of a person
-taken off. The census comes with S4, the machine credentials with S3, and the notices and the badge with S2c; until
-then a cell answers them 404.
+taken off. The census comes with S4 and the machine credentials with S3; until then a cell answers them 404. The
+notices and the badge came with S2c (§8, "Built in S2c"). Both are POST, not GET: the hub signs a call over its path
+alone, so the hub's place in the cell's log goes in the body.
 
 ### 4.6 Remote cells
 
@@ -530,7 +531,7 @@ host-only and a signed one-time hand-off; the rules above stay *[unverified: Fun
 **Push (F8).** One VAPID key pair and one subscription store, the hub's (`data/vapid.json`, notify.ts:72-79). The hub
 reads each cell's notices (§4.5) and sends them with the project's id and path, after checking the grant at send time
 (S1's `mayHear` does this for the hub's own notices). The service worker's click opens the path in the payload
-(web/public/sw.js opens `/` today). The manifest keeps `start_url` and `scope` `/`. The hub's `/` shows a login without
+(web/public/sw.js, S2b). The manifest keeps `start_url` and `scope` `/`. The hub's `/` shows a login without
 the Final Factory grant its projects, as S1 does.
 
 **Saved state (F9).** The project id goes into every key the page stores: the IndexedDB `ff-page` key `last`
@@ -643,7 +644,7 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
   it shows that project.
 - **The tab bar** (`web/src/components/ProjectTabs.tsx`):
   - It appears only for a login with two or more projects. Tabs are plain links, and the current one is lit.
-  - Each tab has a spot for S3's badge (`.project-tab-badge`).
+  - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), asked again every minute.
   - The admin's `+` adds a project (S2c, below).
   - A cell's header reads "Ryding Factory" over the project's name.
 - **Left for the proxy stage.** A machine's `portalUrl` is still the bare origin (MachinePanel.tsx validates origin
@@ -677,6 +678,21 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
   a key reaches no other project. Refusing it at the hub too would cut off the one unbound key in use (the journal
   logs 1 at each start) and protect nothing more. Issue it again as a key bound to its person when that person next
   needs a change.
+- **A cell's notices reach the phones** (`server/cellNotices.ts`). People subscribe at the hub, so a cell pushes to no
+  phone: in cell mode `Notifier.fired` keeps each notice and who it is for in a log of 200 (`NoticeLog`). Every 5
+  seconds the hub asks each cell `POST /internal/notices` `{boot, after}` and gets at most 50 newer ones. A hub that
+  names no boot (it just started) learns where the log stands and sends none of it; a cell that restarted (another
+  boot) gives its log from the start; a notice older than 10 minutes when the hub first sees it is not sent. The hub
+  checks every field (`checkNoticesAnswer`: a known kind, titles and bodies clipped, the url only an in-app `#/...`
+  route, the tag and the logins cleaned) and sends it with `Notifier.relay` as "<project>: <title>", with the path
+  `/p/<id>/` and the tag `<id>:<tag>`, to each subscription whose login holds a grant to that project at send time
+  and whose kind is on. A cell that stops answering is logged once, and again when it answers.
+- **The tab bar's counts.** Every 15 seconds the hub asks each cell `POST /internal/badge` and keeps
+  `{counts: {<login>: n}}` (`checkBadgeAnswer`: at most 500 logins, each count at most 999). A count is the cell's
+  own "Waiting on you" for that person (`shared/waiting.ts` `onYou`, the same list its page shows), with no titles.
+  `/api/projects` and `/api/me` add `waiting` to each tab: the hub's own project counted at once, a cell's from its
+  last answer, and none when that is over 2 minutes old. The page asks again every minute while it is visible and
+  when its window comes back.
 
 ## 9. Rollout: each stage shippable and reversible
 
