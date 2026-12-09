@@ -233,7 +233,11 @@ ok "the agents end with their portal (ExecStartPre and ExecStopPost, TimeoutStop
 # and runs no agent: nothing under /srv or /tmp executes, and the hub's agent and ops machinery is out of sight.
 c=$out/fff-cell@.service
 [ "$(value "$c" Service User)" = 'fff-%i' ] && [ "$(value "$c" Service Group)" = 'fff-%i' ] || fail "fff-cell@.service does not run as the cell's own account fff-%i"
-[ "$(value "$c" Service OpenFile)" = '/etc/fff/cells/%i/vault.key:fff-vault-key:read-only' ] || fail "fff-cell@.service does not open the cell's own vault key as a descriptor"
+# OpenFile= expands no specifier: the key is in each cell's drop-in, which fff-cell create writes (key_dropin).
+[ -z "$(value "$c" Service OpenFile)" ] || fail "fff-cell@.service has an OpenFile= line: systemd does not expand %i there, so the cell would fail at step FDS"
+! grep -qE '^LoadCredential(Encrypted)?=' "$c" || fail "fff-cell@.service hands the vault key over as a credential file the cell's account may read"
+# shellcheck disable=SC2016 # the literal line in fff-cell
+grep -qF 'OpenFile=$FFF_CELLS_ETC/$1/vault.key:fff-vault-key:read-only' deploy/vm/guest/fff-cell || fail "fff-cell does not write the cell's vault-key drop-in (OpenFile= with the cell's own path)"
 [ "$(value "$c" Service Restart)" = on-failure ] && [ "$(value "$c" Unit StartLimitBurst)" = 5 ] && [ "$(value "$c" Unit StartLimitIntervalSec)" = 600 ] || fail "fff-cell@.service: want Restart=on-failure, StartLimitBurst=5, StartLimitIntervalSec=600"
 [ -n "$(value "$c" Service MemoryMax)" ] || fail "fff-cell@.service has no MemoryMax"
 [ "$(value "$c" Service ExecStart)" = "$(value "$p" Service ExecStart)" ] && [ "$(value "$c" Service WorkingDirectory)" = "$(value "$p" Service WorkingDirectory)" ] || fail "fff-cell@.service does not run the hub's release the hub's way"

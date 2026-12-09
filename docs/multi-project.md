@@ -433,7 +433,9 @@ put the running instances on BEAST under the hub before their data moves.
   cell's own release, so the page always matches its cell.
 - **Backups (F14).** `fff-backup` archives `projects` beside `config data agents home secrets` (fff-backup:54). Each
   cell's vault key is `/etc/fff/cells/<id>/vault.key`, root's and outside `/srv/fff`, so the backup's key check passes.
-  It reaches the cell by `OpenFile=`, as the hub's key does (fff-portal.service:55). S2 adds one cell to
+  It reaches the cell by `OpenFile=`, as the hub's key does (fff-portal.service:55), in a drop-in `fff-cell create`
+  writes for each cell (`/etc/systemd/system/fff-cell@<id>.service.d/vault-key.conf`): `OpenFile=` expands no `%i`, so
+  the template cannot hold it (the first VM run failed at step FDS with the line in the template). S2 adds one cell to
   `fff-backup-drill`.
 
 **As built (S2c, the VM's half).** `deploy/vm/guest/fff-cell` (`fffctl cell`), `units/fff-cell@.service`,

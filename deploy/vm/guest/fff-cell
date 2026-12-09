@@ -30,6 +30,7 @@ need_root
 load_conf
 
 PROJECTS=$FFF_ROOT/projects
+UNITS_DIR=${FFF_UNITS_DIR:-/etc/systemd/system}
 REQ_DIR=$DATA/cell-requests
 RES_DIR=$DATA/cell-results
 PORT_MIN=7411 PORT_MAX=7499
@@ -106,6 +107,21 @@ git_trust() {
     as_cell "$1" git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$w" ||
       as_cell "$1" git config --global --add safe.directory "$w" || die "could not add $w to $1's safe.directory"
   done
+}
+# key_dropin ID: the drop-in that hands the cell its vault key as a descriptor (OpenFile= expands no %i, so it cannot be
+# in fff-cell@.service), root's, 0644; systemd reloaded when it changed. Prints "changed" when it wrote.
+key_dropin() {
+  local d=$UNITS_DIR/fff-cell@$1.service.d f t
+  f=$d/vault-key.conf
+  install -d -m 0755 -o root -g root "$d"
+  t=$(mktemp "$d/.vault-key.XXXXXX")
+  printf '%s\n' '# fff-cell create (w8913): the cell'"'"'s own vault key, opened by systemd and handed over as a descriptor.' \
+    '[Service]' "OpenFile=$FFF_CELLS_ETC/$1/vault.key:fff-vault-key:read-only" >"$t"
+  chmod 0644 "$t"
+  if cmp -s "$t" "$f"; then rm -f "$t"; return 0; fi
+  mv -f "$t" "$f" || { rm -f "$t"; die "could not write $f"; }
+  sc daemon-reload || die "systemctl daemon-reload failed after writing $f"
+  echo changed
 }
 # cell_write ID FILE: stdin to FILE whole (a temp file and a rename), 0600, written by the cell's account; only when it
 # differs. Prints "changed" when it wrote.
@@ -293,6 +309,8 @@ cmd_create() {
   make_folder "$id"
   git_trust "$id"
   vault_key "$id"
+  out=$(key_dropin "$id") || exit 1
+  [ -z "$out" ] || changed+=" vault-key drop-in"
   out=$(copy_secret "$id") || exit 1
   [ -z "$out" ] || changed+=" hub-secret"
   out=$(write_config "$id" "$port" "$name" "$url") || exit 1

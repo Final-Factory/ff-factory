@@ -33,9 +33,10 @@ TimeoutStopSec=75
 LimitNOFILE=65536
 # A guess, not a measurement: docs/multi-project.md puts a cell at 150-300 MB next to the hub's 1.1 GB peak.
 MemoryMax=1G
-# The cell's own vault key (fff-cell create makes it, root's), opened by systemd outside this unit's namespace and handed
-# over as a descriptor, as the hub's is (server/vault.ts takeOpenedKey).
-OpenFile=/etc/fff/cells/%i/vault.key:fff-vault-key:read-only
+# The cell's own vault key (/etc/fff/cells/<id>/vault.key, root's) is opened by systemd and handed over as a descriptor,
+# as the hub's is (server/vault.ts takeOpenedKey), by the drop-in fff-cell create writes for each cell
+# (fff-cell@<id>.service.d/vault-key.conf): OpenFile= takes no %i, so a line here would name the folder "%i" (the first
+# run on a VM failed at step FDS). Never LoadCredential=, whose copy the cell's account could read (w5506).
 # The hub's hardening...
 NoNewPrivileges=yes
 ProtectSystem=full

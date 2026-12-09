@@ -763,6 +763,8 @@ g 'sudo journalctl -u fff-portal.service -b --no-pager -o cat' | matches -F 'w89
 g 'curl -fsS -m 10 http://127.0.0.1:7411/api/health' | matches . || fail "the cell does not answer its /api/health on 7411"
 [ "$(g 'sudo stat -c "%a %U" /srv/fff/projects/e2e-cell')" = "700 fff-e2e-cell" ] || fail "the cell's folder is not 0700 fff-e2e-cell: $(g 'sudo stat -c "%a %U" /srv/fff/projects/e2e-cell')"
 [ "$(g 'sudo stat -c "%a %U" /etc/fff/cells/e2e-cell/vault.key')" = "600 root" ] || fail "the cell's vault key is not 0600 root"
+g 'sudo journalctl -u fff-cell@e2e-cell.service -b --no-pager -o cat' | matches -F 'vault key: from the descriptor systemd opened (fff-vault-key)' || fail "the cell did not load its vault key from the descriptor its drop-in opens"
+if g 'sudo -u fff-e2e-cell cat /etc/fff/cells/e2e-cell/vault.key' >/dev/null 2>&1; then fail "the cell's account can read its vault key file"; fi
 if g 'sudo -u fff ls /srv/fff/projects/e2e-cell' >/dev/null 2>&1; then fail "the hub's account can list the cell's folder"; fi
 if g 'sudo -u fff-e2e-cell ls /srv/fff/data' >/dev/null 2>&1; then fail "the cell's account can list the hub's data folder"; fi
 g 'sudo fffctl cell list' | matches 'e2e-cell.*7411.*active' || fail "fffctl cell list does not show e2e-cell active on 7411: $(g 'sudo fffctl cell list')"

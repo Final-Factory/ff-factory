@@ -12,3 +12,6 @@
   post-merge watch, CI test history and gate tuning start on the hub only, and a cell does not install voice by itself.
   A failed cell's answer names the line in its journal that says why, and its account trusts the release in git as fff's
   does.
+- **A cell's vault key comes from a drop-in** (w8913, S2c). systemd expands no `%i` in `OpenFile=`, so the template's line
+  named a folder called `%i` and every cell failed to start (status 202/FDS). `fff-cell create` now writes
+  `fff-cell@<id>.service.d/vault-key.conf` with the cell's own path.
