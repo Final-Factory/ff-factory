@@ -12,7 +12,8 @@ import { cellInternal } from './cellIdentity.ts';
 import { CELL_LOGINS_MAX, checkCellLogins, importCellLogins, loginImportLine } from './cellLogins.ts';
 import { Projects, checkProject } from './projects.ts';
 import { cellSecretFile, saveCellSecret } from '../machine/cellSecrets.ts';
-import { cellExpect, switchProblem, toCellConfig } from '../scripts/instance/to-cell.ts';
+import { cellExpect, main as toCell, relocateTarget, switchProblem, toCellConfig } from '../scripts/instance/to-cell.ts';
+import { parseRestartRequest } from './restart.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-s5a-'));
 const PW = 'correct horse battery staple';
@@ -202,4 +203,47 @@ test('to-cell.ts: the config a remote cell runs with, and what instances.json ex
   assert.equal(toCellConfig({ host: '0.0.0.0' }, s).host, '0.0.0.0');
   assert.deepEqual(cellExpect({ deviceApproval: 'members', trustProxy: true }, 'wingman'), { deviceApproval: 'members', trustProxy: false, 'cellMode.project': 'wingman' });
   assert.deepEqual(cellExpect({ deviceApproval: 'members', trustProxy: false, 'cellMode.project': 'wingman' }, undefined), { deviceApproval: 'members' });
+});
+
+test("w8913: to-cell --hub-url files the restart request that sends the instance's daemons to <hub>/p/<project>; --undo --portal-url sends them back", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tocell-'));
+  try {
+    const data = path.join(dir, 'data');
+    fs.mkdirSync(data);
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ port: 8891, host: '127.0.0.1', dataDir: data }));
+    const secret = path.join(dir, 'hub-secret');
+    fs.writeFileSync(secret, 'x');
+    const list = path.join(dir, 'instances.json');
+    fs.writeFileSync(list, JSON.stringify({ version: 1, leader: { url: 'https://fff.example' }, instances: [{ name: 'light-tree', dir, portalTask: 'FFFactoryPortal-light-tree', machines: ['beast'] }] }));
+    const req = path.join(data, 'restart.request');
+    const base = ['--list', list, '--instance', 'light-tree', '--project', 'light-tree', '--hub-peer', '100.64.0.9', '--secret-file', secret];
+    const lines: string[] = [];
+    // A hub URL with a path is refused before anything is written.
+    assert.equal(toCell([...base, '--hub-url', 'https://fff.example/x'], (l) => void lines.push(l)), 2);
+    assert.match(lines.join('\n'), /--hub-url: .*not a portal base URL/);
+    assert.ok(!fs.existsSync(`${path.join(dir, 'config.json')}.pre-cell`) && !fs.existsSync(req), 'nothing written');
+    lines.length = 0;
+    assert.equal(toCell([...base, '--hub-url', 'https://fff.example/'], (l) => void lines.push(l)), 0);
+    const filed = parseRestartRequest(fs.readFileSync(req, 'utf8'));
+    assert.ok(filed !== 'now');
+    assert.equal(filed.relocate, 'https://fff.example/p/light-tree');
+    assert.deepEqual([filed.drain, filed.hold, filed.update], ['auto', false, false]);
+    assert.match(lines.join('\n'), /relocate\.result\.json is written and the portal has exited, start its portal task FFFactoryPortal-light-tree/);
+    assert.doesNotMatch(lines.join('\n'), /--hub-url <the hub's base URL> does it/);
+    fs.rmSync(req);
+    lines.length = 0;
+    assert.equal(toCell(['--list', list, '--instance', 'light-tree', '--undo', '--portal-url', 'http://127.0.0.1:8891'], (l) => void lines.push(l)), 0);
+    const back = parseRestartRequest(fs.readFileSync(req, 'utf8'));
+    assert.ok(back !== 'now' && back.relocate === 'http://127.0.0.1:8891');
+    // Without the URLs nothing is filed, and the steps say what the flag would do.
+    fs.rmSync(req);
+    lines.length = 0;
+    assert.equal(toCell(base, (l) => void lines.push(l)), 0);
+    assert.ok(!fs.existsSync(req));
+    assert.match(lines.join('\n'), /--hub-url <the hub's base URL> does it for each connected one/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.deepEqual(relocateTarget('https://fff.example//', '/p/wingman'), { url: 'https://fff.example/p/wingman' });
+  assert.ok('error' in relocateTarget('fff.example', '/p/wingman'));
 });

@@ -28,7 +28,7 @@ import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newSt
 import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
-import { MAIN_CLONE_NO_AGENTS, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
+import { MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { StallProfiler } from '../server/stallProfile.ts';
@@ -3970,7 +3970,8 @@ export class Daemon {
     ws.on('unexpected-response', (req, res) => {
       // With this listener, ws leaves the aborting to us: without it each refused attempt (a 502 while the
       // portal restarts) hung until the handshake timeout, and a restart took 40 s to get over.
-      log(`portal refused the connection: HTTP ${res.statusCode}`);
+      const why = res.headers[REFUSED_HEADER];
+      log(`portal refused the connection: HTTP ${res.statusCode}${why ? ` (${String(why).slice(0, 120)})` : ''}${why === NOT_FROM_HUB ? `: ${cellRefusalNote(base)}` : ''}`);
       answered = true;
       failed({ status: res.statusCode });
       // ws follows no redirect (followRedirects is off): it is refused here as before, and reported (w5576).

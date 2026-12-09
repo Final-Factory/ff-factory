@@ -49,6 +49,7 @@ import { ensureAgentSccache, sccacheCacheDir } from '../../server/agentSccache.t
 import { ensureAgentAgy, ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
+import { NOT_FROM_HUB, cellRefusalNote } from '../../server/machineProtocol.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
 import { HEAL, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
 import { mainCloneWorktrees } from '../../machine/storeLock.ts';
@@ -558,11 +559,15 @@ export async function holdRedeploys(portalUrl: string, token: string, fetcher: t
   }
 }
 
-/** GET /machine/whoami (server/index.ts, w513). Exported for tests. */
-export async function whoami(portalUrl: string, token: string, fetcher: typeof fetch = fetch): Promise<{ ok: true; me: WhoAmI } | { ok: false; error: string }> {
+/**
+ * GET /machine/whoami (server/index.ts, w513). `cell`: the portal at portalUrl is a project's cell, which answers only the
+ * hub (w8913): this daemon's portalUrl is wrong, and no wait or other code changes that. Exported for tests.
+ */
+export async function whoami(portalUrl: string, token: string, fetcher: typeof fetch = fetch): Promise<{ ok: true; me: WhoAmI } | { ok: false; error: string; cell?: true }> {
   try {
     const r = await fetcher(`${portalUrl}/machine/whoami`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
     if (r.status === 401) return { ok: false, error: 'the portal does not accept this credential (no machine record has it: ask for a new one)' };
+    if (r.status === 403 && (await r.text().catch(() => '')).includes(NOT_FROM_HUB)) return { ok: false, error: cellRefusalNote(portalUrl), cell: true };
     if (r.status === 404) return { ok: false, error: 'the portal at that URL is too old to enroll a worker install (no /machine/whoami)' };
     if (!r.ok) return { ok: false, error: `the portal answered ${r.status}` };
     return { ok: true, me: (await r.json()) as WhoAmI };
@@ -3568,8 +3573,13 @@ async function taskUser(service: string): Promise<{ owner: string; sid?: string 
 
 /** The portal's view of the daemon now: online, and the code it runs (a portal from before w613 does not say). */
 async function portalView(portalUrl: string, token: string) {
+  return (await portalLook(portalUrl, token)).view;
+}
+
+/** portalView, and why a cell refuses this daemon outright (w8913: whoami's `cell`), which no wait gets past. */
+async function portalLook(portalUrl: string, token: string): Promise<{ view?: WhoAmI; refused?: string }> {
   const w = await whoami(portalUrl, token);
-  return w.ok ? w.me : undefined;
+  return w.ok ? { view: w.me } : w.cell ? { refused: w.error } : {};
 }
 
 /**
@@ -3607,9 +3617,10 @@ export const sameCommit = (a: string | undefined, b: string | undefined) => !!a 
  * Whether an update succeeded (w629): only when the portal sees the daemon online, running the commit the update
  * installed, and not outdated. Anything else is a failure that says what the daemon runs. Exported for tests.
  */
-export function updateVerdict(target: string, installed: string | undefined, view: Pick<WhoAmI, 'online' | 'daemon' | 'outdated'> | undefined, machine: string): { ok: boolean; line: string } {
+export function updateVerdict(target: string, installed: string | undefined, view: Pick<WhoAmI, 'online' | 'daemon' | 'outdated'> | undefined, machine: string, refused?: string): { ok: boolean; line: string } {
   const t = target.slice(0, 12);
   if (!sameCommit(installed, target)) return { ok: false, line: `FAILED: the daemon's code on disk is ${installed ?? 'unknown'}, not ${t}: the new code was not installed` };
+  if (!view && refused) return { ok: false, line: `FAILED: nothing confirms ${machine} runs ${t}: ${refused}` };
   if (!view) return { ok: false, line: `FAILED: the portal did not answer, so nothing confirms ${machine} runs ${t}` };
   if (!view.online) return { ok: false, line: `FAILED: the portal does not see ${machine} online` };
   if (!view.daemon) return { ok: false, line: `FAILED: the portal does not say which commit ${machine}'s daemon runs (a portal from w613 on does), so nothing confirms it runs ${t}` };
@@ -3915,7 +3926,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     process.exitCode = 1;
     return false;
   }
-  const verdict = (v: Awaited<ReturnType<typeof portalView>>) => updateVerdict(code.commit, onDisk, v, m.machineId);
+  const verdict = (v: Awaited<ReturnType<typeof portalLook>>) => updateVerdict(code.commit, onDisk, v.view, m.machineId, v.refused);
   const restart = async () => {
     if (isWin) await ps('restarting the daemon', win.controlScript('restart', l.daemon, { task: o.service, only: true }));
     else if (isLinux) await bash('restarting the daemon', linuxControlScript('restart', o.service));
@@ -3934,11 +3945,14 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     restartedAt = Date.now();
   }
   const p = new Progress();
-  let view = await portalView(portalUrl, token);
+  let view = await portalLook(portalUrl, token);
   let saidBusy = false;
   while (!verdict(view).ok) {
     const waited = Date.now() - t0;
     if (waited >= wait.maxMs) break;
+    // w8913: a cell refuses this daemon whatever it runs (light-tree on BEAST, 2026-12-09: 40 min waited, then the code
+    // before put back, which the cell refused the same way): its portalUrl is wrong, so the wait ends here.
+    if (view.refused) break;
     if (busy()) {
       if (!saidBusy && waited >= wait.quietMs) {
         saidBusy = true;
@@ -3955,7 +3969,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     }
     p.update(`waiting for the portal to see daemon ${code.commit.slice(0, 12)} online (${Math.round(waited / 1000)}s)`);
     await new Promise((r) => setTimeout(r, 2000));
-    view = await portalView(portalUrl, token);
+    view = await portalLook(portalUrl, token);
   }
   p.done();
   const v = verdict(view);
@@ -3974,7 +3988,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
-  say(`${v.line}${view?.agents.length ? `; ${view.agents.length} live agent(s)` : ''}.`);
+  say(`${v.line}${view.view?.agents.length ? `; ${view.view.agents.length} live agent(s)` : ''}.`);
   if (!ok) say(`Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = ok ? 0 : 1;
   return ok;

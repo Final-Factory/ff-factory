@@ -10,6 +10,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import type http from 'node:http';
+import { NOT_FROM_HUB } from './machineProtocol.ts';
 
 /** The hub-cell channel's version (§4.5): both sides accept this one and the one before. */
 export const CELL_CHANNEL = 1;
@@ -157,7 +158,7 @@ export class CellIdentity {
    * parsed path (which user may be signed for it); the signature covers req.url as it arrived.
    */
   verify(req: http.IncomingMessage, pathname: string): Verdict {
-    if (!this.peerIsHub(req)) return { ok: false, status: 403, why: 'not from the hub' };
+    if (!this.peerIsHub(req)) return { ok: false, status: 403, why: NOT_FROM_HUB };
     const h = req.headers;
     const one = (k: string) => (typeof h[k] === 'string' ? (h[k] as string) : undefined);
     const user = one('x-ff-user');

@@ -13,7 +13,7 @@ import { installScript, taskName, taskXml, uninstallScript } from '../server/mac
 import { adoptLayout, leaveRoot, poolSettingsOf } from '../server/machines.ts';
 import type { Machine } from '../shared/types.ts';
 import { carryExclude, claudeSlug, plan, rehome, sameVolume, stopOldScript, type OldLayout } from './worker/migrate.ts';
-import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, portalSha, CELL_URL, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
+import { cloneRepo, credentialId, daemonJson, mergePath, planUpdate, plistPathOf, settingsDiff, update, updateVerdict, withPlistPath, withStandardPaths, gitVersion, holdRedeploys, layoutOf, writeMacSlotConfig, nightlyTaskProblem, playerFolders, supervisorProblems, parseWinSupervisorFacts, supervisorSeen, winSupervisorScript, syncPlayerFolders, noteOutside, parseArgs, preflightProblems, preflightWarnings, portalSha, CELL_URL, removeSlotsPointer, writeSlotsPointer, installOnlyGroups, whoami, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
 import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
@@ -1111,6 +1111,8 @@ test('worker update (w629): success only when the portal sees the daemon running
   assert.match(updateVerdict(target, '22b5f8b', { online: false }, 'm5').line, /does not see m5 online/);
   assert.match(updateVerdict(target, '22b5f8b', { online: true }, 'm5').line, /does not say which commit/, 'a portal that does not report it confirms nothing');
   assert.match(updateVerdict(target, '22b5f8b', undefined, 'm5').line, /did not answer/);
+  // w8913: a cell refuses a daemon that dials it straight; that is its portalUrl, never the new code.
+  assert.match(updateVerdict(target, '22b5f8b', undefined, 'm5', "the portal at x is a project's cell now").line, /^FAILED: nothing confirms m5 runs 22b5f8b1c0ff: the portal at x is a project's cell now/);
   const outdated = updateVerdict(target, '22b5f8b', { online: true, daemon: '22b5f8b', outdated: 'it speaks protocol 6, this portal 8' }, 'm5');
   assert.equal(outdated.ok, false);
   assert.match(outdated.line, /OUTDATED: it speaks protocol 6/);
@@ -1659,4 +1661,14 @@ test('w7957: withStrictKey keeps one strict line for the portal key: replaced in
   assert.deepEqual(kept, { text: `${strict}\n`, changed: true, existed: true, duplicates: 1, keptFrom: true });
   // No line yet: added at the end.
   assert.deepEqual(withStrictKey(`${OTHER}\n`, strict), { text: `${OTHER}\n${strict}\n`, changed: true, existed: false, duplicates: 0 });
+});
+
+test(`w8913: whoami reads a cell's 403 "not from the hub" as a wrong portalUrl, and any other 403 as before`, async () => {
+  const answer = (status: number, body: string) => (async () => new Response(body, { status })) as unknown as typeof fetch;
+  const cell = await whoami('http://127.0.0.1:8891', 't', answer(403, '{"error":"refused: not from the hub"}'));
+  assert.equal(cell.ok, false);
+  assert.ok(!cell.ok && cell.cell === true);
+  assert.match(!cell.ok ? cell.error : '', /^the portal at http:\/\/127\.0\.0\.1:8891 is a project's cell now .* <hub>\/p\/<project>/);
+  const other = await whoami('http://127.0.0.1:8891', 't', answer(403, '{"error":"forbidden"}'));
+  assert.deepEqual(other, { ok: false, error: 'the portal answered 403' });
 });

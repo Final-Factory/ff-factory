@@ -428,6 +428,14 @@ put the running instances on BEAST under the hub before their data moves.
   cell's own peer check (the hub's tailnet IP only, `/api/health` exempt) keeps everyone else out. It prints the steps
   left: the Funnel or serve entry off, the restart, and each of the instance's daemons dialled at `<hub>/p/<project>`
   (their daemon.json `portalUrl`; their machine tokens stay good, since the cell keeps its own machines.json).
+  `--hub-url <hub>` does that last step itself: it files `data/restart.request` with `relocate: <hub>/p/<project>`, so
+  the instance's portal drains, sends each connected daemon there (`relocate`, docs/restart.md), writes
+  `relocate.result.json` and exits; then its task is started again as a cell. A daemon takes a `/p/<id>` URL only from
+  this change on, and only when the hub's host is pinned for it: relocate.result.json names any that refused, and the
+  ops worker sets their `portalUrl` by hand. Without the step a daemon dials the cell straight and is refused (403
+  "not from the hub", named in the refusal and in the daemon's log); the updater reads that refusal as a wrong
+  `portalUrl`, stops waiting at once and puts no old code back (w8913, Light Tree's update of 2026-12-09, which waited
+  40 minutes and then put the old code back to no end).
 - **The logins.** An instance's users.json is replaced by the hub's people the first time the hub sends them. Before that
   write the cell keeps its logins in `data/users.pre-cell.json` (0600, written once, only when some login has a
   password). The hub asks for them with `POST /internal/logins` within a minute of the cell answering (and again from
@@ -439,7 +447,8 @@ put the running instances on BEAST under the hub before their data moves.
   parameters, so a cell cannot make a sign-in at the hub cost more memory or time.
 - **Undo:** `to-cell.ts --undo` puts config.json and the logins back (users.json and people.json from
   users.pre-cell.json; what it replaces is kept as `*.cell.json`) and prints the rest: the Funnel or serve entry back,
-  the restart, the daemons dialled at their own address again, the project archived at the hub.
+  the restart, the daemons dialled at their own address again (`--portal-url <its own base URL>` files that relocate),
+the project archived at the hub.
 
 ### 4.7 A cell on the VM
 
@@ -954,13 +963,15 @@ at the hub, and delete a `people.json` login left with none; switch cell mode of
    same values it adds nothing and checks again). Ben, 2026-12-09: "Can't you just do this? I don't want to have to open
    the fucking settings and add the stuff." That machine's daemon writes the hub's secret by itself.
 3. The ops worker backs up the instance's folder, runs `node scripts/instance/to-cell.ts --list <instances.json>
-   --instance <name> --project <id> --hub-peer <hub tailnet IP> --secret-file <worker root>/secrets/cells/<id>/hub-secret`,
-   takes the Funnel or serve entry off, restarts the instance, and dials its daemons at `<hub>/p/<id>`.
+   --instance <name> --project <id> --hub-peer <hub tailnet IP> --secret-file <worker root>/secrets/cells/<id>/hub-secret
+   --hub-url <hub base URL>`, takes the Funnel or serve entry off, and starts the instance again once its
+   `relocate.result.json` is written (the relocate sent its connected daemons to `<hub>/p/<id>`); a daemon it names as
+   not moved gets that `portalUrl` by hand.
 4. The hub brings the logins in by itself; its log says "the logins of <id>". A name the hub had already is listed as
    kept: the admin grants it the project by hand.
 5. Each person signs in at the hub and approves their browser once.
 
-Undo: `to-cell.ts --undo`, then the steps it prints.
+Undo: `to-cell.ts --undo --portal-url <its own base URL>`, then the steps it prints.
 
 **S5b, per instance (the data moves to the VM):**
 

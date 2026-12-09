@@ -68,7 +68,6 @@ import { AttachmentError, AttachmentStore, downloadDisposition, machineAttachmen
 import { TimedRuns } from './timedRuns.ts';
 import { LabFixtures } from './labFixtures.ts';
 import { BenchHoursStore } from './benchHoursStore.ts';
-import type { ToDaemon } from './machineProtocol.ts';
 import { REVIEW_DEFAULTS, ReviewStore, reviewHttp } from './review.ts';
 import { ReportError, ReportStore, backfillAudienceOf, isReportKind } from './reports.ts';
 import { HostHealthMonitor } from './hostHealth.ts';
@@ -138,6 +137,7 @@ import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
 import { NoticeLog } from './cellNotices.ts';
 import { onYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
+import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
 import type { UserRole, VaultClaudeState } from '../shared/types.ts';
@@ -3703,7 +3703,9 @@ server.on('upgrade', (req, socket, head) => {
     const p = parseUrl(req.url)?.pathname ?? '';
     const v = p === '/provider' || p === '/internal' || p.startsWith('/internal/') ? ({ ok: false, status: 404, why: 'not a cell socket' } as const) : cellIdentity.verify(req, p);
     if (!v.ok) {
-      socket.write(`HTTP/1.1 ${v.status} ${http.STATUS_CODES[v.status] ?? 'Refused'}\r\nConnection: close\r\n\r\n`);
+      // w8913: why, for the daemon's log (machine/daemon.ts): an instance's own daemon that still dials it directly once
+      // it is a cell reads "not from the hub", the cue that its portalUrl must be <hub>/p/<project>.
+      socket.write(`HTTP/1.1 ${v.status} ${http.STATUS_CODES[v.status] ?? 'Refused'}\r\n${REFUSED_HEADER}: ${v.why}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
       return;
     }

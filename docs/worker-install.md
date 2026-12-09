@@ -522,7 +522,9 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
    commit, the job moves the new code to `app.failed` and `app.old` back to `app`, restarts the daemon (its agents run on)
    and waits up to 3 minutes, restarting once after one, for the portal to see the old commit online. A job a reboot cut off
    starts again at logon and only checks and puts back. The job is the watcher outside the daemon's process that the
-   request asked for.
+   request asked for. A portal that refuses the daemon as a project's cell (403 "not from the hub": its daemon.json
+   `portalUrl` names the cell, not `<hub>/p/<project>`) ends the wait at once and nothing is put back: the old code would
+   be refused the same way, and the report says which `portalUrl` to set (w8913, docs/multi-project.md §4.6).
 6. **The report**: `<daemon>/update/result.json`, sent by the daemon that runs afterwards (`self_update_report`, the new one
    or the old one put back); then the job's task or LaunchAgent is removed. The report carries the installer's lines
    (`Before:`, `After:`, any `~ key: before -> after`), never a credential (any `ffm_` token is cut to its machine id).

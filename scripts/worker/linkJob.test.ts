@@ -557,3 +557,23 @@ test('w7646: daemonLogWatch: busy while the daemon writes its own stamped lines;
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('w8913: a cell that refuses the daemon (its portalUrl is wrong, not its code) ends the wait at once, and nothing is put back', async () => {
+  const m = machine({ updateOk: false, comesBack: 'new' });
+  const refused = "the portal at http://127.0.0.1:8891 is a project's cell now and answers only the hub (not from the hub)";
+  m.deps.view = async () => ({ online: false, refused });
+  const said: string[] = [];
+  m.deps.say = (l) => void said.push(l);
+  const r = await runJob(job(), m.deps);
+  assert.deepEqual([r.ok, r.exit, r.rollback, r.after], [false, 1, undefined, NEW.slice(0, 12)], 'the new code stays in app');
+  assert.match(r.note ?? '', /^nothing put back: the portal at http:\/\/127\.0\.0\.1:8891 is a project's cell/);
+  assert.deepEqual(m.steps, [`save ${OLD}`, 'update'], 'no swapBack, no restart');
+  // A job a reboot cut off stops at the refusal too, without waiting out PUT_BACK.
+  const again = machine({ comesBack: 'new' });
+  again.deps.view = async () => ({ online: false, refused });
+  const t0 = Date.now();
+  const r2 = await runJob(job({ before: OLD }), again.deps, true);
+  assert.equal(r2.rollback, undefined);
+  assert.deepEqual(again.steps, [], 'nothing restarted or swapped');
+  assert.ok(Date.now() - t0 < 5_000);
+});
