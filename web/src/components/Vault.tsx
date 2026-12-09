@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
+import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultLending, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
 import { ApiError, api } from '../api';
 import { toast, toastError } from '../store';
 
@@ -52,6 +52,7 @@ export function VaultSettings() {
         <p className="small dim">No entries yet.</p>
       )}
       <AddEntry view={view} onChange={act} />
+      <ClaudeLendingPanel />
       <AgySignInPanel view={view} setView={setView} />
       <p className="small dim">
         Every Claude process runs on a token from the vault: the portal's orchestrators, the dispatcher and the orchestration worker, and every machine's runs{view.machines.length ? ` (${view.machines.map((m) => m.id).join(', ')})` : ''}.{' '}
@@ -179,6 +180,11 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
           </button>
         </div>
       )}
+      {e.fromHub ? (
+        <div className="small dim" data-testid={`vault-lent-${e.name}`}>
+          Lent by the main portal{e.fromHub.adopted ? ' (it took over the copy this project had)' : ''}: rotate, change or remove it on the main portal's Vault page, where its owner also chooses the projects it goes to.
+        </div>
+      ) : (
       <div className="vault-actions">
         <button className="btn btn-ghost btn-sm" onClick={() => setRotating((r) => !r)}>
           Rotate
@@ -193,7 +199,59 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
           {sure ? 'Really remove?' : 'Remove'}
         </button>
       </div>
+      )}
     </li>
+  );
+}
+
+/**
+ * w8926 (docs/vault.md §17): on the main portal, the signed-in owner's projects with a cell, each with a switch that lends
+ * their own Claude entries to it: one sign-in here serves their orchestrator and workers there, nothing pasted into the
+ * project's vault. Off takes them back. Shows nothing on a project's own page or to someone who owns no such project.
+ */
+function ClaudeLendingPanel() {
+  const [list, setList] = useState<VaultLending[] | undefined>(undefined);
+  useEffect(() => {
+    api
+      .vaultLending()
+      .then((r) => setList(r.projects))
+      .catch(() => setList([]));
+  }, []);
+  if (!list?.length) return null;
+  const set = async (p: VaultLending, on: boolean | null) => {
+    try {
+      setList((await api.vaultLend(p.project, on)).projects);
+      toast(on === null ? `${p.name}: back to the default` : on ? `Your Claude sign-in now goes to ${p.name}` : `Your Claude sign-in no longer goes to ${p.name}`);
+    } catch (e) {
+      toastError(e);
+    }
+  };
+  return (
+    <div className="vault-add" data-testid="vault-lending">
+      <span className="small">Your Claude sign-in in your projects</span>
+      <p className="small dim">Your own Claude entries here also run your orchestrator and workers in the projects you switch on, kept in step from here (a rotation, a grant or a removal reaches them within seconds). Off takes them back.</p>
+      <ul className="vault-list">
+        {list.map((p) => (
+          <li key={p.project} className="vault-row" data-testid={`vault-lending-${p.project}`}>
+            <label className="small">
+              <input type="checkbox" checked={p.on} onChange={(ev) => void set(p, ev.target.checked)} /> {p.name}
+            </label>{' '}
+            <span className="small dim">
+              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your Claude entries is granted to the machine it runs on') : 'not lent'}
+              {p.chosen ? '' : ' (the default)'}
+            </span>
+            {p.chosen && (
+              <>
+                {' '}
+                <button className="btn btn-ghost btn-sm" onClick={() => void set(p, null)}>
+                  Default
+                </button>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

@@ -4,6 +4,7 @@
 // grant, its API key, or the machine-link rule), strips every header a client could forge an identity with, signs who the
 // request is for (server/cellIdentity.ts), and owns every header of the answer. `/internal` and `/provider` are never
 // passed on. With no cells in projects.json nothing here ever answers a request: every route the hub had answers as before.
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import type net from 'node:net';
@@ -16,6 +17,7 @@ import type { Notice } from './notify.ts';
 import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
 import { cellSecret, type CellTarget, type Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
+import type { LentClaude } from './vault.ts';
 import type { UserRole } from '../shared/types.ts';
 
 /** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
@@ -182,6 +184,11 @@ export interface CellProxyDeps {
   now?: () => number;
   /** S2c: send a cell's notice to the phones of the people who hold a grant to project `id` (Notifier.relay). */
   relay?: (id: string, n: Notice, users: string[] | undefined) => void;
+  /**
+   * w8926 (docs/vault.md §17): the Claude entries the hub lends the cell (server/claudeLending.ts lentFor), sent as PUT
+   * /internal/claude with the people and settings; an empty list takes back what was lent. Absent: nothing is sent.
+   */
+  claude?: (cell: CellTarget) => LentClaude[] | undefined;
 }
 
 interface Piped {
@@ -201,8 +208,17 @@ export class CellProxy {
   private readonly piped = new Set<Piped>();
   /** The MCP calls proxied now, so the sweep can end one whose login or grant went (S2a review L4). */
   private readonly calls = new Set<{ user: string; project: string; stop: () => void }>();
-  /** Per cell, what the hub last sent it over /internal, and when. */
+  /** Per cell, what the hub last sent it over /internal (a SHA-256 of the body: a lent token is never kept here), and when. */
   private readonly sent = new Map<string, { at: number; body: string }>();
+  /** The cells that answered PUT /internal/claude with a 404 (a cell older than w8926), logged once each. */
+  private readonly noClaudeRoute = new Set<string>();
+  /**
+   * The cells that answered the hub's `{probe: true}` with a 200 since it last saw them fail: only they are sent a token.
+   * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
+   */
+  private readonly claudeReady = new Set<string>();
+  /** The cells the hub sent no list because its own vault key could not open the entries, logged once each. */
+  private readonly claudeHeld = new Set<string>();
   private readonly log: (line: string) => void;
   private readonly now: () => number;
   /** Per cell, the people named by the last /internal/people it took (peopleFirst). */
@@ -515,6 +531,18 @@ export class CellProxy {
   }
 
   /**
+   * w8926: send `id`'s cell an empty list of lent Claude entries now, taking back what it holds (before the project is
+   * archived, after which it gets no pushes). Undefined when it took them back or never took any (404), else why not.
+   */
+  async takeBackClaude(id: string): Promise<string | undefined> {
+    const cell = this.d.projects.cells().find((c) => c.id === id);
+    if (!cell || !this.d.claude) return undefined;
+    const r = await this.call(cell, 'PUT', '/internal/claude', { entries: [] });
+    this.sent.delete(`${id} /internal/claude`);
+    return (r.status >= 200 && r.status < 300) || r.status === 404 ? undefined : String(r.status || 'unreachable');
+  }
+
+  /**
    * Before a person's request goes to a cell: when the last people list the cell took does not name them, send it the
    * people now and wait for that, up to PEOPLE_FIRST_MS (w8913). A login made seconds ago outside the portal (fffctl user
    * add or user probe, which cannot call peopleChanged) otherwise reached the cell only on the next 15-second push, and
@@ -645,20 +673,65 @@ export class CellProxy {
 
   private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
-    for (const [p, body] of [
+    const bodies: [string, object][] = [
       ['/internal/people', { people: this.peopleOf(cell.id) }],
       ['/internal/project', this.settingsOf(cell.id)],
-    ] as const) {
+    ];
+    // w8926: the lent Claude entries carry their tokens; only their hash is kept, and the body is never logged.
+    if (this.d.claude) {
+      const entries = this.d.claude(cell);
+      if (entries) {
+        this.claudeHeld.delete(cell.id);
+        bodies.push(['/internal/claude', { entries }]);
+      } else if (!this.claudeHeld.has(cell.id)) {
+        this.claudeHeld.add(cell.id);
+        this.log(`cell ${cell.id}: lent Claude entries held back: the hub's vault cannot open them now (its key); the cell keeps what it has`);
+      }
+    }
+    for (const [p, body] of bodies) {
       const key = `${cell.id} ${p}`;
-      const text = JSON.stringify(body);
+      const text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
       const last = this.sent.get(key);
       if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
+      if (p === '/internal/claude' && !this.claudeReady.has(cell.id)) {
+        // No token goes to a cell before it says it takes them: an older cell (404) or one with no vault key (503).
+        const q = await this.call(cell, 'PUT', p, { probe: true });
+        if (q.status === 404) {
+          this.sent.set(key, { at: now, body: text });
+          if (!this.noClaudeRoute.has(cell.id)) this.log(`cell ${cell.id}: takes no lent Claude entries yet (PUT /internal/claude answered 404; it runs code older than w8926)`);
+          this.noClaudeRoute.add(cell.id);
+          continue;
+        }
+        if (q.status < 200 || q.status >= 300) {
+          this.sent.set(key, { at: now, body: text });
+          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status || 'unreachable'}): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+          continue;
+        }
+        this.noClaudeRoute.delete(cell.id);
+        this.claudeReady.add(cell.id);
+      }
       const r = await this.call(cell, 'PUT', p, body);
       if (r.status >= 200 && r.status < 300) {
         this.sent.set(key, { at: now, body: text });
-        if ('people' in body) this.delivered.set(cell.id, new Set(body.people.map((x) => x.userId)));
+        if ('people' in body) this.delivered.set(cell.id, new Set((body as { people: { userId: string }[] }).people.map((x) => x.userId)));
+        if (p === '/internal/claude') {
+          this.noClaudeRoute.delete(cell.id);
+          const s = (() => {
+            try {
+              return JSON.parse(r.body) as { added?: unknown[]; adopted?: unknown[]; rotated?: unknown[]; updated?: unknown[]; removed?: unknown[]; problems?: unknown[] };
+            } catch {
+              return {};
+            }
+          })();
+          const n = (a: unknown) => (Array.isArray(a) ? a.length : 0);
+          if (n(s.added) + n(s.adopted) + n(s.rotated) + n(s.updated) + n(s.removed) + n(s.problems))
+            this.log(`cell ${cell.id}: lent Claude entries: ${n(s.added)} added, ${n(s.adopted)} taken over, ${n(s.rotated)} rotated, ${n(s.updated)} regranted, ${n(s.removed)} taken back, ${n(s.problems)} refused`);
+        }
       } else {
         this.sent.delete(key);
+        // Asked again with a probe before the next token goes (a cell that lost its key, or went back to older code).
+        if (p === '/internal/claude') this.claudeReady.delete(cell.id);
+        // The cell's answer only (names, never a value): the body sent is never logged.
         this.log(`cell ${cell.id}: PUT ${p} failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
       }
     }

@@ -292,6 +292,11 @@ export interface CellInternalDeps {
    * hashes (Auth.preCellLogins), for the hub to bring in. Only the hub's signed call reaches it.
    */
   logins?: () => unknown[];
+  /**
+   * w8926 (docs/vault.md §17): PUT /internal/claude, the Claude entries the hub lends this cell (server/claudeLending.ts
+   * checkLentBody, Vault.syncFromHub). The answer names entries, never a value.
+   */
+  claude?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
@@ -331,6 +336,10 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     const logins = d.logins();
     log(`cell mode: gave the hub the ${logins.length} logins ${d.project} had before it became a cell`);
     return d.send(res, 200, { logins });
+  }
+  if (pathname === '/internal/claude' && req.method === 'PUT' && d.claude) {
+    const r = d.claude(await d.readJson(req));
+    return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {
     await d.readJson(req);
