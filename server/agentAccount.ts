@@ -67,6 +67,8 @@ const state: {
   tripped?: string;
   lastProbe: number;
   probe?: typeof agentProbe;
+  /** A project cell's id (cellMode, w8913): its agents start only through its own socket, never as its portal's account. */
+  cell?: string;
 } = {
   setting: () => undefined,
   alert: () => {},
@@ -75,8 +77,12 @@ const state: {
   lastProbe: -Infinity,
 };
 
-/** The server's start: where the setting is read (live) and how the owners are alerted (notifier.host); probe is for tests. */
-export function configureAgentAccount(o: { setting: () => AgentAccountMode | undefined; alert: Alert; probe?: typeof agentProbe }): void {
+/**
+ * The server's start: where the setting is read (live) and how the owners are alerted (notifier.host); probe is for tests.
+ * cell is a project cell's id (w8913): its agents start through its own fff-<id>-agent.socket or not at all.
+ */
+export function configureAgentAccount(o: { setting: () => AgentAccountMode | undefined; alert: Alert; probe?: typeof agentProbe; cell?: string }): void {
+  state.cell = o.cell || undefined;
   state.setting = o.setting;
   state.alert = o.alert;
   state.failures = [];
@@ -183,6 +189,88 @@ export function agentAccountFellBack(why: string, now = Date.now()): void {
   );
 }
 
+/** A project cell's agents' account and units (fff-cell, w8913 S2c): never fff-agent@*.service's names. */
+export const cellAgentUnit = (cell: string): string => `fff-${cell}-agent`;
+
+/**
+ * A project cell's agent did not start (w8913, docs/multi-project.md 4.7): a cell has no fallback, since its portal's
+ * account may not exec what it writes. Logged every time, sent to the cell's owners (its notifier.host) and through them
+ * the admin once per AGENT_ALERT_EVERY_MS for each reason.
+ */
+export function cellAgentRefused(cell: string, why: string, now = Date.now()): void {
+  const unit = cellAgentUnit(cell);
+  console.error(`agent account: cell ${cell}: an agent did not start (a cell starts none as its portal's account): ${why}`);
+  alertOnce(
+    why,
+    'An agent did not start',
+    // notifier.host clips the body: what to run first, the reason after.
+    `No agent of this project runs until the admin repairs ${unit} (fffctl cell status ${cell}; fffctl cell create ${cell} --port <its port> repairs it, wiping nothing). Why: ${why}. A cell never starts one as its portal's account (w8913); journalctl -u '${unit}@*' -u ${unit}.socket -u ${unit}-views says more (docs/multi-project.md 4.7).`,
+    now,
+  );
+}
+
+/** A project cell's agent through its socket ended (the breaker is the hub's: a cell has nothing to switch back to). */
+function cellAgentRan(cell: string): (ok: boolean, why: string) => void {
+  return (ok, why) => {
+    if (!ok) console.warn(`agent account: cell ${cell}: an agent started as ${cellAgentUnit(cell)} failed: ${why}`);
+  };
+}
+
+/**
+ * A spawner that starts nothing: the process the SDK gets errors and exits at once (after spawn returns, as the SDK
+ * attaches its handlers then), and refused(why) tells the owners. A cell whose unit names no socket (w8913).
+ */
+export function refusingSpawner(why: string, refused: (why: string) => void) {
+  return (o: SpawnOptions): SpawnedProcess => {
+    const ev = new EventEmitter();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let killed = false;
+    let done = false;
+    let signalCode: NodeJS.Signals | null = null;
+    const end = (signal: NodeJS.Signals | null) => {
+      if (done) return;
+      done = true;
+      signalCode = signal;
+      stdout.end();
+      if (signal) return void ev.emit('exit', null, signal);
+      ev.emit('error', new Error(`the agent did not start: ${why}`));
+      ev.emit('exit', null, null);
+    };
+    const stop = (signal: NodeJS.Signals) => {
+      if (killed) return;
+      killed = true;
+      setImmediate(() => end(signal));
+    };
+    o.signal?.addEventListener('abort', () => stop('SIGTERM'));
+    setImmediate(() => {
+      if (done || killed) return;
+      refused(why);
+      end(null);
+    });
+    return {
+      stdin,
+      stdout,
+      get killed() {
+        return killed;
+      },
+      get exitCode() {
+        return done && !signalCode ? 1 : null;
+      },
+      kill(signal: NodeJS.Signals = 'SIGTERM') {
+        stop(signal);
+        return true;
+      },
+      on: (e: string, l: (...a: unknown[]) => void) => void ev.on(e, l),
+      once: (e: string, l: (...a: unknown[]) => void) => void ev.once(e, l),
+      off: (e: string, l: (...a: unknown[]) => void) => void ev.off(e, l),
+      get signalCode() {
+        return signalCode;
+      },
+    } as unknown as SpawnedProcess;
+  };
+}
+
 /**
  * The warn mode's check: one connection to the socket asking for `claude --version` on a dummy credential, as an agent's
  * start would (the header, the launcher, fff-agent@.service, its views, Claude Code as fff-agent). Resolves, never rejects.
@@ -255,11 +343,26 @@ const INTERRUPT = (id: string) => `${JSON.stringify({ type: 'control_request', r
 /**
  * Options.spawnClaudeCodeProcess through fff-agent.socket, falling back to `fallback` (the portal's own account) on any
  * failure before the launcher's OK. What the SDK writes meanwhile waits and goes to whichever process runs.
+ * With noFallback (a project cell, w8913) such a failure starts nothing: noFallback(why) tells the owners and the
+ * process errors and exits; unit names the socket's units in the messages (fff-<id>-agent; fff-agent by default).
  */
 export function agentSpawner(
   socketPath: string,
-  o2: { version?: string; configDir?: string; connect?: (p: string) => net.Socket; fallback?: (o: SpawnOptions) => SpawnedProcess; fellBack?: (why: string) => void; ran?: (ok: boolean, why: string) => void; answerMs?: number; firstOutputMs?: number } = {},
+  o2: {
+    version?: string;
+    configDir?: string;
+    connect?: (p: string) => net.Socket;
+    fallback?: (o: SpawnOptions) => SpawnedProcess;
+    fellBack?: (why: string) => void;
+    ran?: (ok: boolean, why: string) => void;
+    answerMs?: number;
+    firstOutputMs?: number;
+    noFallback?: (why: string) => void;
+    unit?: string;
+  } = {},
 ) {
+  const unit = o2.unit ?? 'fff-agent';
+  const noSocket = o2.unit ? 'fffctl cell create repairs it' : "install.sh's agent account step failed or has not run, fffctl logs";
   const version = o2.version ?? sdkVersion();
   const configDir = o2.configDir ?? agentConfigDir();
   const connect = o2.connect ?? ((p: string) => net.createConnection({ path: p, allowHalfOpen: true }));
@@ -298,6 +401,10 @@ export function agentSpawner(
       clearTimeout(timer);
       if (sock && !sock.destroyed) sock.destroy();
       if (killed) return;
+      if (o2.noFallback) {
+        o2.noFallback(why);
+        return finish(1, null, new Error(`the agent did not start: ${why}`));
+      }
       fellBack(why);
       let c: SpawnedProcess;
       try {
@@ -383,18 +490,18 @@ export function agentSpawner(
     s.on('error', (e: NodeJS.ErrnoException) => {
       failed =
         e.code === 'ENOENT' || e.code === 'ECONNREFUSED'
-          ? `no ${socketPath} (fff-agent.socket is not running: install.sh's agent account step failed or has not run, fffctl logs)`
+          ? `no ${socketPath} (${unit}.socket is not running: ${noSocket})`
           : e.code === 'EACCES'
-            ? `${socketPath}: the portal's account may not connect (fff-agent.socket's owner)`
+            ? `${socketPath}: the portal's account may not connect (${unit}.socket's owner)`
             : `${socketPath}: ${e.message}`;
     });
     s.on('end', () => s.destroy());
     s.on('close', () => {
       clearTimeout(stall);
       if (stalled) return;
-      if (!acked) return startHere(failed ?? 'fff-agent.socket closed the connection without an answer (journalctl -u \'fff-agent@*\')');
+      if (!acked) return startHere(failed ?? `${unit}.socket closed the connection without an answer (journalctl -u '${unit}@*')`);
       // Ended with no result and not by a stop: a failure the launcher's OK could not catch (the breaker counts it).
-      if (!killed && !results) ran(false, 'its Claude Code ended before any result (journalctl -u \'fff-agent@*\')');
+      if (!killed && !results) ran(false, `its Claude Code ended before any result (journalctl -u '${unit}@*')`);
       // An end with no result is a failure to the SDK as well (it hears no exit code through the socket).
       finish(killed ? null : results ? 0 : 1, killed ? 'SIGTERM' : null);
     });
@@ -446,13 +553,31 @@ export function agentSpawner(
  * Options for the claude of an agent the portal starts on its own computer (orchestrators, the dispatcher, the bug-thread
  * judge): through fff-agent.socket where the VM's unit names it and the mode is "on" (the breaker not tripped), else as
  * before w5598 (the token on a pipe, tokenPipeSpawner; nothing on Windows), with the socket probed in "warn". Read at each
- * start, so a switch takes effect at the next one.
+ * start, so a switch takes effect at the next one. A project cell (w8913) has neither mode nor breaker: cellAgentOptions.
  */
 export function agentProcessOptions(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): { spawnClaudeCodeProcess?: (o: SpawnOptions) => SpawnedProcess } {
   if (platform === 'win32') return {};
+  if (state.cell) return cellAgentOptions(state.cell, env);
   const socket = env[AGENT_SOCKET_VAR];
   const mode = socket ? agentAccountMode(env) : 'off';
   if (socket && mode === 'warn') warnProbe(socket, env);
   if (!socket || mode !== 'on' || state.tripped) return { spawnClaudeCodeProcess: tokenPipeSpawner() };
   return { spawnClaudeCodeProcess: agentSpawner(socket, { configDir: agentConfigDir(env) }) };
+}
+
+/**
+ * A project cell's agents (w8913 S2c, docs/multi-project.md 4.7): always through fff-<id>-agent.socket, whatever the mode
+ * or the hub's switch says, and on any failure before the launcher's OK (or a stall after it) nothing starts and the
+ * owners and the admin are told: a cell's portal may not exec what it writes (NoExecPaths), so tokenPipeSpawner is never
+ * its fallback. A cell's unit under systemd that names no socket is refused too; outside systemd (a developer's cell run
+ * by hand) agents start as before.
+ */
+function cellAgentOptions(cell: string, env: NodeJS.ProcessEnv): { spawnClaudeCodeProcess: (o: SpawnOptions) => SpawnedProcess } {
+  const refused = (why: string) => cellAgentRefused(cell, why);
+  const socket = env[AGENT_SOCKET_VAR];
+  if (socket)
+    return { spawnClaudeCodeProcess: agentSpawner(socket, { configDir: agentConfigDir(env), noFallback: refused, unit: cellAgentUnit(cell), ran: cellAgentRan(cell) }) };
+  if (env.FFSB_SUPERVISOR === 'systemd' && env.INVOCATION_ID)
+    return { spawnClaudeCodeProcess: refusingSpawner(`fff-cell@${cell}.service names no ${AGENT_SOCKET_VAR} (an older unit: fffctl cell create ${cell} renders it again)`, refused) };
+  return { spawnClaudeCodeProcess: tokenPipeSpawner() };
 }

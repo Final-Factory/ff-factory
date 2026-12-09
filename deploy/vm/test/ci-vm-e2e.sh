@@ -768,6 +768,66 @@ if g 'sudo -u fff-e2e-cell cat /etc/fff/cells/e2e-cell/vault.key' >/dev/null 2>&
 if g 'sudo -u fff ls /srv/fff/projects/e2e-cell' >/dev/null 2>&1; then fail "the hub's account can list the cell's folder"; fi
 if g 'sudo -u fff-e2e-cell ls /srv/fff/data' >/dev/null 2>&1; then fail "the cell's account can list the hub's data folder"; fi
 g 'sudo fffctl cell list' | matches 'e2e-cell.*7411.*active' || fail "fffctl cell list does not show e2e-cell active on 7411: $(g 'sudo fffctl cell list')"
+# The cell's own agents (w8913 S2c, docs/multi-project.md 4.7): their account, socket, unit and views, made by create; an
+# agent through the cell's socket runs as fff-e2e-cell-agent and sees the cell's folders, nothing of the hub's.
+cell_agent_log() { g "sudo journalctl -u fff-e2e-cell-agent.socket -u fff-e2e-cell-agent-views.service -u 'fff-e2e-cell-agent@*' -t fff-e2e-cell-agent -b --no-pager -o cat -n 40" || true; }
+g 'id fff-e2e-cell-agent' >/dev/null || fail "create made no fff-e2e-cell-agent account"
+[ "$(g 'systemctl is-active fff-e2e-cell-agent.socket' || true)" = active ] || fail "fff-e2e-cell-agent.socket is not active: $(cell_agent_log)"
+[ "$(g 'systemctl is-enabled fff-e2e-cell-agent.socket' || true)" = enabled ] || fail "fff-e2e-cell-agent.socket is not enabled"
+g 'test -f /etc/systemd/system/fff-e2e-cell-agent@.service' || fail "create wrote no fff-e2e-cell-agent@.service"
+[ "$(g 'sudo stat -c "%a %U %G" /run/fff-e2e-cell-agent/claude.sock')" = "600 fff-e2e-cell fff-e2e-cell" ] || fail "the cell's agent socket is not 0600 fff-e2e-cell"
+g 'sudo /usr/local/lib/fff/fff-agent-views check e2e-cell' || fail "the cell's agents' views are not mounted, or not shown as fff-e2e-cell-agent's: $(cell_agent_log)"
+g 'systemctl show -p Environment fff-cell@e2e-cell.service' | matches -F 'FFF_AGENT_SOCKET=/run/fff-e2e-cell-agent/claude.sock' || fail "the cell's portal does not name its agents' socket"
+# The fence probe from inside an fff-e2e-cell-agent@ instance (fff-agent-launch's {"v":1,"fence":true}), as root.
+cat >/tmp/fff-cell-fence.py <<'EOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(50)
+s.connect(sys.argv[1])
+s.sendall(b'{"v":1,"fence":true}\n')
+s.shutdown(socket.SHUT_WR)
+while True:
+    d = s.recv(65536)
+    if not d:
+        break
+    sys.stdout.buffer.write(d)
+EOF
+b64=$(base64 -w0 /tmp/fff-cell-fence.py)
+out=$(g "echo $b64 | base64 -d >/tmp/fff-cell-fence.py && sudo timeout 60 python3 /tmp/fff-cell-fence.py /run/fff-e2e-cell-agent/claude.sock" 2>&1 || true)
+echo "$out"
+printf '%s\n' "$out" | matches -x '== inside fff-e2e-cell-agent@ as fff-e2e-cell-agent (w5841)' || fail "the cell's fence probe did not run inside fff-e2e-cell-agent@: $out; $(cell_agent_log)"
+printf '%s\n' "$out" | matches -F "absent: the hub's data folder (/srv/fff/data)" || fail "the hub's data folder shows to the cell's agents: $out"
+printf '%s\n' "$out" | matches -F "absent: the hub's secrets folder (/srv/fff/secrets)" || fail "the hub's secrets folder shows to the cell's agents: $out"
+printf '%s\n' "$out" | matches -x "sees its portal's data folder (/srv/fff/projects/e2e-cell/data): yes" || fail "the cell's agents do not see the cell's data folder: $out"
+printf '%s\n' "$out" | matches -x 'its own pid namespace: yes' || fail "fff-e2e-cell-agent@ does not run in its own pid namespace: $out"
+if printf '%s\n' "$out" | matches '^OPENED'; then fail "something is open to the cell's agents: $out"; fi
+# A launch through the cell's socket as the cell's portal account: OK, then Claude Code, as fff-e2e-cell-agent.
+cat >/tmp/fff-cell-agent-sock.js <<'EOF'
+const net = require('node:net');
+const [sock, cwd, configDir, v] = process.argv.slice(2);
+const s = net.createConnection({ path: sock, allowHalfOpen: true });
+s.write(JSON.stringify({ v: 1, sdkVersion: v, args: ['--version'], env: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-ci-dummy-not-a-token' }, cwd, configDir }) + '\n');
+s.end();
+let out = '';
+s.on('data', (d) => (out += d));
+s.on('close', () => process.stdout.write(out, () => process.exit(0)));
+s.on('error', (e) => process.stdout.write('ERROR ' + e.message, () => process.exit(0)));
+setTimeout(() => process.stdout.write(out + ' TIMEOUT', () => process.exit(0)), 30000).unref();
+EOF
+b64=$(base64 -w0 /tmp/fff-cell-agent-sock.js)
+g "echo $b64 | base64 -d >/tmp/fff-cell-agent-sock.js && chmod 0644 /tmp/fff-cell-agent-sock.js" || fail "could not copy the cell's socket client into the guest"
+cv=$(g 'sudo cat /usr/local/lib/fff/ops/claude.version')
+cell_launch() { g "sudo -u $1 node /tmp/fff-cell-agent-sock.js /run/fff-e2e-cell-agent/claude.sock $2 /srv/fff/projects/e2e-cell/home/.claude $cv" || true; } # AS CWD
+out=$(cell_launch fff-e2e-cell /srv/fff/projects/e2e-cell/base)
+echo "$out"
+printf '%s\n' "$out" | head -n 1 | matches -x OK || fail "the cell's agents' launcher did not answer OK: $out; $(cell_agent_log)"
+printf '%s' "$out" | matches 'Claude Code' || fail "Claude Code did not run as the cell's agents' account: $out"
+g 'sudo journalctl -t fff-e2e-cell-agent --no-pager -n 20 -o cat' | matches -E 'starting Claude Code .* as fff-e2e-cell-agent in /srv/fff/projects/e2e-cell/base' || fail "the journal does not show Claude Code started as fff-e2e-cell-agent: $(cell_agent_log)"
+out=$(cell_launch fff-e2e-cell /srv/fff/data)
+printf '%s' "$out" | matches '^ERR .*not under /srv/fff/projects/e2e-cell' || fail "the cell's agents' launcher ran in the hub's data folder: $out"
+out=$(cell_launch fff /srv/fff/projects/e2e-cell/base)
+printf '%s' "$out" | matches '^ERROR .*EACCES' || fail "the hub's account reached the cell's agents' socket: $out"
+echo "ok: a project cell's agents: create made fff-e2e-cell-agent, its socket (0600 fff-e2e-cell), unit and views; an agent through it runs as fff-e2e-cell-agent, sees the cell's data and nothing of the hub's, and the hub's account cannot connect"
 # A request that is not one gets a refusal, and nothing is made.
 seen=$(cell_answers e2e-bad | wc -l)
 cell_request create e2e-bad 80
@@ -784,8 +844,13 @@ echo "MEASURE the archive answer: $res"
 [ "$(g 'systemctl is-enabled fff-cell@e2e-cell.service' || true)" != enabled ] || fail "fff-cell@e2e-cell is still enabled after its archive"
 [ "$(g 'sudo stat -c "%a %U" /srv/fff/projects/e2e-cell/config/config.json')" = "600 fff-e2e-cell" ] || fail "the archived cell's folder or config is gone"
 g 'id fff-e2e-cell' >/dev/null || fail "the archived cell's account is gone"
+[ "$(g 'systemctl is-active fff-e2e-cell-agent.socket' || true)" != active ] || fail "fff-e2e-cell-agent.socket is still active after the cell's archive"
+[ "$(g 'systemctl is-enabled fff-e2e-cell-agent.socket' || true)" != enabled ] || fail "fff-e2e-cell-agent.socket is still enabled after the cell's archive"
+[ "$(g 'systemctl is-active fff-e2e-cell-agent-views.service' || true)" != active ] || fail "the cell's agents' views are still mounted after its archive"
+[ "$(g "systemctl list-units 'fff-e2e-cell-agent@*' --state=active --no-legend --plain" | grep -c . || true)" = 0 ] || fail "an fff-e2e-cell-agent@ instance still runs after the cell's archive"
+g 'id fff-e2e-cell-agent' >/dev/null || fail "the archived cell's agents' account is gone"
 health >/dev/null || fail "the hub does not answer after the cell's create and archive"
-echo "ok: a project cell: the hub's request made e2e-cell (its own account, a 0700 folder, its key, active, answering), a bad request was refused, and its archive stopped it and kept its folder and account"
+echo "ok: a project cell: the hub's request made e2e-cell (its own account, a 0700 folder, its key, active, answering), a bad request was refused, and its archive stopped it and its agents and kept its folder and accounts"
 
 step "update: build beside the running portal, drain, switch, verify"
 before=$(sha_of)

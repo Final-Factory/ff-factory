@@ -941,8 +941,9 @@ const notifier = new Notifier(cfg.dataDir, store, sessions);
 notifier.mayHear = (u) => !!auth.userInfo(u);
 // The portal VM's agents as their own OS account (w5598, server/agentAccount.ts): the owner's setting ("warn" while unset;
 // the VM's fffctl agents switch wins), read at each start, and the owners told when one started as the portal's account
-// instead or warn's check failed.
-configureAgentAccount({ setting: () => cfg.agentAccount, alert: (title, body) => notifier.host(title, body) });
+// instead or warn's check failed. A project cell's agents start through its own fff-<id>-agent.socket or not at all, its
+// owners and the admin told (w8913 S2c, docs/multi-project.md 4.7).
+configureAgentAccount({ setting: () => cfg.agentAccount, alert: (title, body) => notifier.host(title, body), cell: cfg.cellMode?.project });
 notifier.orchestratorId = () => store.orchestratorId;
 // Device approval (docs/identity.md): a member's login from a new browser waits; the owners are told.
 // w8913 (review F4): a browser of one of this project's people goes to its owners; of a login of other projects only, to the admins.

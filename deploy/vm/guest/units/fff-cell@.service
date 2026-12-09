@@ -18,10 +18,17 @@ Environment=FFSB_SUPERVISOR=systemd
 Environment=FFSB_CONFIG=/srv/fff/projects/%i/config/config.json
 Environment=NODE_ENV=production
 Environment=HOME=/srv/fff/projects/%i/home
-# No FFF_AGENT_SOCKET and no Claude Code on its PATH: a cell runs no agents yet (below, "no agents").
+# Its agents start as its own agents' account fff-%i-agent through its own socket (w8913 S2c; fff-cell create makes both),
+# or not at all: never as fff-%i, never through the hub's (server/agentAccount.ts, "no fallback"). No FFF_AGENT_SWITCH:
+# no mode applies to a cell. No Claude Code on its PATH.
+Environment=FFF_AGENT_SOCKET=/run/fff-%i-agent/claude.sock
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # The hub's current release: a deploy moves every cell with it (fff-update restarts them once the hub is verified).
 WorkingDirectory=/srv/fff/app/current
+# As root, never failing the start: the agents of the cell's previous run (fff-%i-agent@, w8913) end before this one
+# starts, as fff-portal.service does with the hub's (w5651); ExecStopPost asks it at the stop as well. The pattern never
+# matches the hub's fff-agent@*.service nor another cell's.
+ExecStartPre=-+/usr/bin/systemctl stop 'fff-%i-agent@*.service'
 # As root, never failing the start: the execute-only node fff-portal.service runs (w5506), made if missing.
 ExecStartPre=-+/bin/sh -c 'cmp -s /usr/bin/node /usr/local/lib/fff/node-portal || { install -o root -g root -m 0111 /usr/bin/node /usr/local/lib/fff/node-portal.new && mv -f /usr/local/lib/fff/node-portal.new /usr/local/lib/fff/node-portal; }'
 ExecStart=/usr/local/lib/fff/node-portal --disable-sigusr1 server/index.ts
@@ -30,6 +37,7 @@ RestartSec=5
 TimeoutStartSec=5min
 KillMode=mixed
 TimeoutStopSec=75
+ExecStopPost=-+/usr/bin/systemctl stop --no-block 'fff-%i-agent@*.service'
 LimitNOFILE=65536
 # A guess, not a measurement: docs/multi-project.md puts a cell at 150-300 MB next to the hub's 1.1 GB peak.
 MemoryMax=1G
@@ -49,12 +57,12 @@ ProtectHome=yes
 TemporaryFileSystem=/srv/fff:mode=0755
 BindReadOnlyPaths=/srv/fff/app
 BindPaths=/srv/fff/projects/%i
-# No agents (docs/multi-project.md 4.7, "no fallback"): a cell's agent would run as the cell's account, which is the
-# fallback the design forbids, so it cannot start one. Nothing under /srv, /tmp, /run or /dev/shm runs (the release's
-# Agent SDK binary, anything the cell writes), and the hub's agent and ops machinery is out of sight. A cell's agents need
-# their own account and socket (docs/multi-project.md 4.7, "As built (S2c)", what is left).
+# No agent runs as the cell's account (docs/multi-project.md 4.7, "no fallback"): its agents run in their own unit
+# (fff-%i-agent@.service, as fff-%i-agent), which execs Claude Code; this one only connects to their socket, and that
+# needs no exec. So nothing under /srv, /tmp, /run or /dev/shm runs here (the release's Agent SDK binary, anything the
+# cell writes), and the hub's agent and ops machinery and every cell's agents' homes are out of sight.
 NoExecPaths=/srv /tmp /var/tmp /dev/shm /run /home
-InaccessiblePaths=-/etc/fff -/usr/local/lib/fff/ops -/srv/fff-ops -/srv/fff-agent -/run/fff-agent -/run/fff-agent-views -/run/fff-ops -/run/fff
+InaccessiblePaths=-/etc/fff -/usr/local/lib/fff/ops -/srv/fff-ops -/srv/fff-agent -/srv/fff-cell-agents -/run/fff-agent -/run/fff-agent-views -/run/fff-ops -/run/fff
 
 [Install]
 WantedBy=multi-user.target
