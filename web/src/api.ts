@@ -129,7 +129,10 @@ export type ProjectTab = { id: string; name: string; role: UserRole; path: strin
 export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
 /** A login with every grant (server/auth.ts AccountInfo). */
 export type Account = { userId: string; displayName: string; admin: boolean; projects: Record<string, UserRole> };
-export type PeopleView = { people: Account[]; projects: { id: string; name: string; builtIn?: true; archived?: true }[] };
+export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string } };
+/** w8913 S2c: a cell's request root has not taken yet, and root's last answer. */
+export type CellState = { pending?: 'create' | 'archive'; last?: { action: 'create' | 'archive'; ok: boolean; error?: string; at: string } };
+export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState> };
 
 /** One of a machine's sandboxes (the portal holds none itself, w510; a machine alone, its main clone, is refused, w536). */
 export type BranchTarget = { machine: string; sandbox?: string };
@@ -200,7 +203,7 @@ export const api = {
   /** The hub's own view of this login (w8913): the same from every tab, for a cell's page its cell cannot answer. */
   hubMe: () => request<Me>('GET', hub('/api/me')),
   /** The projects this login can open, for the tab bar (w8913, server/projects.ts tabsFor). */
-  projects: () => request<{ projects: ProjectTab[]; current: string }>('GET', hub('/api/projects')),
+  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean }>('GET', hub('/api/projects')),
   /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
   people: () => request<PeopleView>('GET', hub('/api/admin/people')),
   /** A new login with its grants; the answer carries a one-time link to set its password. */
@@ -208,6 +211,9 @@ export const api = {
     request<{ person: Account; link: string; expires: number }>('POST', hub('/api/admin/people'), p),
   updatePerson: (username: string, p: { displayName?: string; admin?: boolean; projects?: Record<string, UserRole> }) =>
     request<{ person: Account }>('PUT', hub(`/api/admin/people/${enc(username)}`), p),
+  /** w8913 S2c: the admin adds a project (its cell is made on the VM), renames, archives or brings one back. */
+  addProject: (p: { id: string; name: string }) => request<{ project: AdminProject }>('POST', hub('/api/admin/projects'), p),
+  updateProject: (id: string, p: { name?: string; archived?: boolean }) => request<{ project: AdminProject }>('PUT', hub(`/api/admin/projects/${enc(id)}`), p),
   personLink: (username: string) => request<{ link: string; expires: number }>('POST', hub(`/api/admin/people/${enc(username)}/link`)),
   /** w5907: sessions the page's state left out (older finished ones), by id; unknown ids are left out of the answer. */
   sessions: (ids: string[]) => request<SessionInfo[]>('GET', at(`/api/sessions?ids=${ids.map(enc).join(',')}`)),
