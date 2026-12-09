@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from './auth.ts';
 import { CellIdentity, CHANNEL_HEADER, checkCellSettings, signHeaders } from './cellIdentity.ts';
-import { csrfRefusal, FILE_CSP, matchCellPath, responseHeaders } from './cellProxy.ts';
+import { CellProxy, csrfRefusal, FILE_CSP, keptStatus, keptType, matchCellPath, responseHeaders } from './cellProxy.ts';
 import { checkCellMode } from './config.ts';
 import { cellSecret, checkProject, Projects } from './projects.ts';
 
@@ -112,6 +112,29 @@ test("the hub's header rules: cell paths, CSRF and a cell's response headers (§
   assert.equal(responseHeaders({ 'content-type': 'application/json' })['content-security-policy'], undefined, 'JSON keeps no policy');
   assert.equal(responseHeaders({ 'content-type': 'text/event-stream' })['content-security-policy'], undefined);
   assert.equal(responseHeaders({ 'content-type': 'text/html' })['content-security-policy'], FILE_CSP, 'a page from a cell runs nothing');
+  // The S2a review: an allow-list, not a deny-list (H2, M1, M2).
+  const kept = responseHeaders({
+    'content-type': 'image/png',
+    location: '/api/admin/people',
+    'www-authenticate': 'Basic realm="x"',
+    nel: '{}',
+    'report-to': '{}',
+    'strict-transport-security': 'max-age=0',
+    'alt-svc': 'h3=":443"',
+    'permissions-policy': 'camera=*',
+    'cross-origin-opener-policy': 'unsafe-none',
+    'x-stub': '1',
+    etag: '"a"',
+    'content-length': '3',
+  });
+  assert.deepEqual(Object.keys(kept).sort(), ['content-length', 'content-security-policy', 'content-type', 'etag', 'x-content-type-options']);
+  for (const t of ['text/livescript', 'text/jscript', 'application/x-javascript', 'text/vbscript', 'application/xhtml+xml', 'application/x-shockwave-flash', 'text/xml']) {
+    assert.equal(keptType(t), 'application/octet-stream', t);
+  }
+  for (const t of ['application/json; charset=utf-8', 'text/plain', 'image/png', 'video/mp4', 'audio/ogg', 'application/pdf']) assert.equal(keptType(t), t, t);
+  // A cell's redirect or a status writeHead refuses becomes 502 (H1, L1); 304 and the rest go through.
+  for (const s of [301, 302, 303, 307, 308, 0, 100, 600, 999, undefined]) assert.equal(keptStatus(s), 502, String(s));
+  for (const s of [200, 204, 304, 400, 401, 404, 500, 503]) assert.equal(keptStatus(s), s);
 });
 
 test('the registry checks its cell fields, and the hub makes each cell secret once (§3.1, §3.3)', () => {
@@ -270,6 +293,14 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
       const verdict = verdictOf(req);
       seen.push({ method: req.method ?? '', url: req.url ?? '', headers: req.headers, verdict, body });
       const evil = { 'set-cookie': 'ffsb_session=evil; Path=/', 'content-security-policy': 'default-src *', 'access-control-allow-origin': '*', link: '</x>; rel=preload', refresh: '0', 'x-stub': '1' };
+      if (req.url === '/api/redirect') {
+        res.writeHead(308, { ...evil, location: '/api/admin/people' });
+        return res.end();
+      }
+      if (req.url === '/machine/basic') {
+        res.writeHead(401, { ...evil, 'www-authenticate': 'Basic realm="hub"', 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ authorization: req.headers.authorization ?? null }));
+      }
       if (req.url === '/api/script') {
         res.writeHead(200, { ...evil, 'content-type': 'text/javascript' });
         return res.end('alert(1)');
@@ -383,10 +414,23 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   assert.equal(r1.headers.get('refresh'), null);
   assert.equal(r1.headers.get('content-security-policy'), null, "JSON: the cell's policy dropped, none added");
   assert.equal(r1.headers.get('x-content-type-options'), 'nosniff');
-  assert.equal(r1.headers.get('x-stub'), '1');
+  assert.equal(r1.headers.get('x-stub'), null, 'a header of its own stays with the cell');
   const r2 = await get(scott, '/p/wingman/api/script');
   assert.equal(r2.headers.get('content-type'), 'application/octet-stream');
   assert.equal(r2.headers.get('content-security-policy'), FILE_CSP);
+  // The S2a review: a cell's redirect never reaches the browser (H1); /machine passes on a machine token only, and a
+  // cell's sign-in prompt is dropped (H2).
+  const r3 = await fetch(`${at}/p/wingman/api/redirect`, { headers: { cookie: scott }, redirect: 'manual' });
+  assert.equal(r3.status, 502);
+  assert.equal(r3.headers.get('location'), null);
+  const token = `ffm_m1_${'A'.repeat(43)}`;
+  const machineCall = (authorization: string) => fetch(`${at}/p/wingman/machine/basic`, { headers: { authorization } });
+  const m1 = await machineCall('Basic YmVuOnB3');
+  assert.equal(m1.status, 401);
+  assert.equal(m1.headers.get('www-authenticate'), null, 'no browser prompt on the hub');
+  assert.deepEqual(await m1.json(), { authorization: null }, 'a password never reaches the cell');
+  assert.deepEqual(await (await machineCall(`Bearer ${token}`)).json(), { authorization: `Bearer ${token}` }, 'a machine token does');
+  assert.equal((await fetch(`${at}/p/nowhere/machine/basic`)).status, 502, 'an unknown project answers as a cell that is down');
   // A dot-segment cannot climb out of /p/<id>/api: the hub signs and sends the normalised path (a raw request line, as
   // fetch would normalise it first).
   const raw = (p: string) =>
@@ -468,4 +512,81 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
 
   await hub.stop();
   await cell.stop();
+});
+
+/**
+ * The S2a review, H3 and L8: a cell that answers /internal with an endless body fills no hub memory and holds up no other
+ * cell's push; pushes run for every cell at once, one at a time per cell.
+ */
+test("a cell's endless or silent /internal answer neither fills the hub's memory nor holds the other cells' pushes", { timeout: 60_000 }, async (t) => {
+  const secrets = tmp();
+  fs.mkdirSync(path.join(secrets, 'cells'));
+  const reached: string[] = [];
+  const mute: http.ServerResponse[] = [];
+  const answer: Record<string, (res: http.ServerResponse) => void> = {
+    flood: (res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const chunk = Buffer.alloc(16 * 1024, 0x61);
+      const pump = () => {
+        while (!res.destroyed && res.write(chunk));
+        if (!res.destroyed) res.once('drain', pump);
+      };
+      pump();
+    },
+    mute: (res) => void mute.push(res),
+    good: (res) => res.end('{}'),
+  };
+  const servers: http.Server[] = [];
+  const cells: { id: string; protocol: 'http:'; host: string; port: number; remote: boolean }[] = [];
+  for (const id of Object.keys(answer)) {
+    fs.writeFileSync(path.join(secrets, 'cells', id), `${hex(32)}
+`);
+    const s = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        reached.push(`${id} ${req.url}`);
+        answer[id](res);
+      });
+    });
+    servers.push(s);
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    cells.push({ id, protocol: 'http:', host: '127.0.0.1', port: (s.address() as { port: number }).port, remote: false });
+  }
+  t.after(() => {
+    for (const r of mute) r.destroy();
+    for (const s of servers) {
+      s.closeAllConnections();
+      s.close();
+    }
+  });
+  const proxy = new CellProxy({
+    auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
+    projects: { cells: () => cells, list: () => [] } as unknown as Projects,
+    secretsDir: secrets,
+    machineLinkMode: () => 'tailnet' as never,
+    publicUrl: () => undefined,
+    send: () => undefined,
+    log: () => undefined,
+  });
+  const flood = await proxy.call(cells[0], 'PUT', '/internal/people', { people: [] });
+  assert.equal(flood.status, 0);
+  assert.match(flood.body, /over 65536 bytes/, 'the flood was cut off, not kept');
+  // The good cell gets both its pushes while the mute one has not answered its first.
+  const push = proxy.pushAll(true);
+  const started = Date.now();
+  while (!reached.includes('good /internal/project')) {
+    if (Date.now() - started > 10_000) assert.fail(`not in time: ${reached.join(' | ')}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(reached.includes('mute /internal/people'), 'the mute cell was asked too');
+  assert.ok(!reached.includes('mute /internal/project'), 'one call at a time per cell');
+  // A push asked for while one runs waits for it and runs once more after it.
+  const again = proxy.pushAll(true);
+  for (const r of mute.splice(0)) r.end('{}');
+  while (mute.length < 1) await new Promise((r) => setTimeout(r, 20));
+  for (;;) {
+    for (const r of mute.splice(0)) r.end('{}');
+    if (await Promise.race([Promise.all([push, again]).then(() => true), new Promise((r) => setTimeout(() => r(false), 50))])) break;
+  }
+  assert.ok(reached.filter((r) => r === 'mute /internal/people').length >= 2, reached.join(' | '));
 });

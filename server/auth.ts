@@ -422,7 +422,9 @@ export class Auth {
     if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username)) throw new Error('username: 2-32 letters, digits, . _ -');
     if (password.length < 12) throw new Error('password must be at least 12 characters');
     const all = this.users();
+    // w8913: "hub" is the name the hub signs its own calls to a cell with (cellIdentity.ts HUB_USER); no new login takes it.
     const old = all.find((u) => u.username === username);
+    if (username.toLowerCase() === 'hub' && !old) throw new Error('username: "hub" is reserved');
     const p = checkProfile(profile);
     const rec: UserRecord = { ...old, username, hash: await hashPassword(password), ...p };
     rec.role ??= old ? 'owner' : all.length ? 'member' : 'owner';

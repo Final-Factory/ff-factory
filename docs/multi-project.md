@@ -277,8 +277,9 @@ The route sweep (§12) walks the `routes` table and, by hand, every branch the r
 **As built (S2a).** `server/cellProxy.ts` (the hub) and `server/cellIdentity.ts` (the cell). Three points differ from the
 list above:
 
-- `authorization` is stripped on every path but `machine`: a daemon's link carries its machine token in it, and the
-  cell checks that token as today (item 1). A `machine` request is signed with the empty user.
+- `authorization` is stripped on every path but `machine`, and there it goes on only in the machine-token form
+  (`Bearer ffm_...`): a daemon's link carries its machine token in it, and the cell checks that token as today (item 1).
+  A `machine` request is signed with the empty user.
 - The hub checks an attachment chunk's `x-ff-upload: 1` and then adds it again (an `x-ff-*` header), so the cell's own
   CSRF rule passes.
 - `x-forwarded-proto` is stripped like every `x-forwarded-*` header, so a cell sees plain HTTP: its `Secure` cookie flag
@@ -286,6 +287,31 @@ list above:
 
 A signed `GET /api/health` is not needed: the cell answers it unsigned, for its unit's health check. Everything else,
 static files included, is refused without the hub's signature.
+
+**The answer's side (an adversarial review of the S2a code, 2026-12-08).** A cell runs another project's agents, so the
+hub trusts nothing it answers:
+
+- **Headers.** A cell's answer keeps only the headers that describe its body and its caching (`content-*`,
+  `accept-ranges`, `cache-control`, `etag`, `last-modified`, `expires`, `vary`, `date`, `retry-after`); every other
+  header is dropped, `location`, `www-authenticate`, `nel`, `report-to`, `strict-transport-security`, `alt-svc` and
+  `permissions-policy` among them.
+- **Content types.** Only an allowed content type goes out: JSON, event streams, plain text, csv, markdown, html (under
+  the sandbox policy), pdf, archives, and images, audio, video and fonts. Any other type, every script type among them,
+  goes out as `application/octet-stream`.
+- **Statuses.** A redirect (3xx but 304), or a status outside 200 to 599, goes out as 502: the browser would follow it
+  onto the hub with its method and body.
+- **Time and size.** The hub waits 60 seconds for a cell's status line and for a 101. An `/internal` answer is capped at
+  64 KB and 15 seconds. Pushes go to every cell at once, one call in flight per cell, and a push asked for while one
+  runs runs again after it.
+- **Unknown projects.** `/machine` for an unknown project answers as for a cell that is down (502), so it tells nobody
+  which projects exist.
+- **The name `hub`.** A new login may not take the name `hub`, which the hub signs its own calls with.
+
+Left for S2c, before the first cell runs: a cell's machine join sees the hub's address, not the machine's, so its
+`whois` and its wrong-code throttle need the hub to pass the peer on, signed. A session that expires unused, or an MCP
+call already running, is not cut off by the 15-second sweep. A cell's unsigned `/api/health` names its people's
+sockets to any local process. Each proxied request reads projects.json, users.json and the cell secret from disk
+(about six small reads).
 
 The signed string has no body digest, which the review asked for. The nonce makes a captured header single-use, the
 channel is loopback or WireGuard, and a digest would make the hub hold every upload before sending it.

@@ -30,48 +30,87 @@ export function matchCellPath(pathname: string): { id: string; kind: CellKind; c
 }
 
 /** Request headers never passed to a cell (§4.2 "Stripped", plus hop-by-hop): identity a client could forge, or the hub's own. */
-function strippedRequestHeader(name: string, upgrade: boolean, machine: boolean): boolean {
+function strippedRequestHeader(name: string, upgrade: boolean, machine: boolean, value?: string | string[]): boolean {
   if (name === 'cookie' || name === 'forwarded' || name === 'x-real-ip' || name === 'proxy-authorization' || name === 'proxy-connection' || name === 'keep-alive' || name === 'te' || name === 'trailer') return true;
   // A machine's credential is the cell's to check (§4.2 "machine": "the cell checks the machine credential as today").
-  if (name === 'authorization') return !machine;
+  // Only the machine-token form: a cell answering 401 with a Basic prompt must never be sent a person's password (S2a review, H2).
+  if (name === 'authorization') return !machine || !MACHINE_AUTH.test(String(value ?? ''));
   if (name.startsWith('x-ff-') || name.startsWith('x-forwarded-') || name.startsWith('tailscale-')) return true;
   if (name === 'connection' || name === 'upgrade') return !upgrade;
   return false;
 }
 
-/** Response headers the hub drops from a cell's answer (§4.2 "Responses", F2), plus hop-by-hop ones Node sets itself. */
-function droppedResponseHeader(name: string): boolean {
-  return (
-    name === 'set-cookie' ||
-    name === 'service-worker-allowed' ||
-    name === 'clear-site-data' ||
-    name.startsWith('content-security-policy') ||
-    name.startsWith('access-control-') ||
-    name === 'refresh' ||
-    name === 'link' ||
-    name === 'x-content-type-options' ||
-    name === 'connection' ||
-    name === 'keep-alive' ||
-    name === 'transfer-encoding' ||
-    name === 'proxy-authenticate' ||
-    name === 'trailer' ||
-    name === 'upgrade'
-  );
+/**
+ * The only response headers a cell's answer keeps (§4.2 "Responses", F2; the S2a review, H2 and M2): the body's own
+ * description and caching. Everything else is the hub's: a cookie, a policy, a redirect (`location`, `refresh`), a
+ * sign-in prompt (`www-authenticate`), reporting (`nel`, `report-to`), `strict-transport-security`, `alt-svc`,
+ * `permissions-policy`, `cross-origin-*`, `link`, `service-worker-allowed`, `clear-site-data`, and any header of its own.
+ * The web page reads no response header (web/src has no `headers.get`), so nothing it needs is lost.
+ */
+const KEPT_RESPONSE_HEADERS = new Set([
+  'content-type',
+  'content-length',
+  'content-encoding',
+  'content-disposition',
+  'content-range',
+  'content-language',
+  'accept-ranges',
+  'cache-control',
+  'etag',
+  'last-modified',
+  'expires',
+  'vary',
+  'date',
+  'retry-after',
+]);
+
+/**
+ * The content types a cell's answer may carry (the S2a review, M1): JSON and event streams for the app, plain text, and
+ * the media and documents its files are. Any other type, every script type among them (`text/livescript`, `text/jscript`,
+ * `application/wasm` ...), goes out as `application/octet-stream`, which no browser runs.
+ */
+const KEPT_TYPE = /^(?:application\/(?:json|pdf|zip|gzip|x-gzip|x-tar|octet-stream)|text\/(?:event-stream|plain|csv|markdown|html)|(?:image|audio|video|font)\/[a-z0-9][a-z0-9.+-]*)$/;
+
+/** The content type a cell's answer goes out with: its own when it is one the hub lets through, else octet-stream. */
+export function keptType(type: string): string {
+  const base = type.split(';')[0].trim().toLowerCase();
+  if (!base) return '';
+  if (!KEPT_TYPE.test(base) || /script|wasm/.test(base)) return 'application/octet-stream';
+  return type;
 }
 
-const SCRIPT_TYPE = /(java|ecma|j)script|wasm/i;
-
-/** A cell's response headers as the browser gets them (§4.2): dropped, forced and retyped. */
+/** A cell's response headers as the browser gets them (§4.2): kept by name, retyped, and the hub's policy forced. */
 export function responseHeaders(h: http.IncomingHttpHeaders): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
-  for (const [k, v] of Object.entries(h)) if (v !== undefined && !droppedResponseHeader(k)) out[k] = v;
-  const type = typeof out['content-type'] === 'string' ? (out['content-type'] as string) : '';
-  if (SCRIPT_TYPE.test(type)) out['content-type'] = 'application/octet-stream';
+  for (const [k, v] of Object.entries(h)) if (v !== undefined && KEPT_RESPONSE_HEADERS.has(k)) out[k] = v;
+  const type = keptType(typeof out['content-type'] === 'string' ? (out['content-type'] as string) : '');
+  if (type) out['content-type'] = type;
+  else delete out['content-type'];
   const base = type.split(';')[0].trim().toLowerCase();
   if (base !== 'application/json' && base !== 'text/event-stream') out['content-security-policy'] = FILE_CSP;
   out['x-content-type-options'] = 'nosniff';
   return out;
 }
+
+/**
+ * The status a cell's answer goes out with (the S2a review, H1 and L1): a redirect would send the browser, its method and
+ * body included, anywhere on the hub (the portal never redirects; webStatic's 304 is the one 3xx it sends), and a status
+ * outside 200..599 makes writeHead throw. Both become 502.
+ */
+export function keptStatus(status: number | undefined): number {
+  if (status === undefined || !Number.isInteger(status) || status < 200 || status > 599) return 502;
+  if (status >= 300 && status < 400 && status !== 304) return 502;
+  return status;
+}
+
+/** A machine's credential on /machine (§4.2 "machine"): only the machine-token form goes on (machines.ts), never a password. */
+const MACHINE_AUTH = /^Bearer\s+ffm_[a-z0-9-]+_[A-Za-z0-9_-]{40,}$/;
+
+/** How long the hub waits for a cell to connect and answer (its status and headers), and for a 101 (S2a review, M3). */
+const CELL_HEADERS_MS = 60_000;
+/** The most an /internal answer may hold, and the longest an /internal call may take (S2a review, H3). */
+const CALL_BODY_MAX = 64 * 1024;
+const CALL_DEADLINE_MS = 15_000;
 
 /** The headers of a 101 a cell sent, as the browser gets them: the WebSocket ones, never a cookie or a policy. */
 function upgradeHeadHeaders(raw: string[]): string {
@@ -109,6 +148,8 @@ export const NO_KEY = { status: 401, body: { error: 'API key required' } } as co
 export const NO_PROJECT = { status: 404, body: { error: 'no such project' } } as const;
 /** What a cell answers a bad machine credential with (index.ts's /machine HTTP routes, machines.ts's upgrade). */
 export const NO_MACHINE = { status: 401, body: { error: 'a valid machine token is required' } } as const;
+/** A cell that does not answer, or answers what the hub will not pass on; it names no project (S2a review, L2). */
+const NOT_REACHABLE = { error: 'the project is not reachable' } as const;
 
 export interface CellProxyDeps {
   auth: Auth;
@@ -163,7 +204,7 @@ export class CellProxy {
   /** The headers for the cell: the client's, stripped, then the signed ones. */
   private headersFor(req: http.IncomingMessage, cell: CellTarget, user: string, cellPath: string, upgrade: boolean, machine: boolean, extra: Record<string, string> = {}): http.OutgoingHttpHeaders {
     const out: http.OutgoingHttpHeaders = {};
-    for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !strippedRequestHeader(k, upgrade, machine)) out[k] = v;
+    for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !strippedRequestHeader(k, upgrade, machine, v)) out[k] = v;
     Object.assign(out, extra, signHeaders(this.secret(cell.id), cell.id, user, reachOf(req), req.method ?? 'GET', cellPath, this.now()));
     return out;
   }
@@ -215,7 +256,8 @@ export class CellProxy {
     } else {
       const v = checkMachineLink(req, this.d.machineLinkMode(), `HTTP /p/${m.id.slice(0, 40)}/machine`);
       if (v.refuse) return answer(403, { error: 'the daemon link is tailnet-only' });
-      if (!this.d.projects.cellOf(m.id)) return say(NO_MACHINE);
+      // No login guards /machine, so an unknown project answers as a cell that is down does (S2a review, L2): one answer.
+      if (!this.d.projects.cellOf(m.id)) return answer(502, NOT_REACHABLE);
       user = '';
     }
     const cell = this.d.projects.cellOf(m.id)!;
@@ -224,12 +266,24 @@ export class CellProxy {
       headers = this.headersFor(req, cell, user, cellPath, false, m.kind === 'machine', extra);
     } catch (e) {
       this.log(`cell ${cell.id}: no hub secret: ${(e as Error).message}`);
-      return answer(502, { error: `${cell.id} is not reachable` });
+      return answer(502, NOT_REACHABLE);
     }
     await new Promise<void>((resolve) => {
       const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
+      // A cell that connects slowly or never answers holds no hub socket for ever (S2a review, M3); a body may stream on.
+      const slow = setTimeout(() => out.destroy(new Error('no answer in time')), CELL_HEADERS_MS);
+      slow.unref?.();
       out.on('response', (cr) => {
-        res.writeHead(cr.statusCode ?? 502, responseHeaders(cr.headers));
+        clearTimeout(slow);
+        const status = keptStatus(cr.statusCode);
+        if (status !== cr.statusCode) {
+          this.log(`cell ${cell.id}: ${req.method} ${m.cellPath.slice(0, 80)} answered ${cr.statusCode}; the hub sent 502`);
+          cr.resume();
+          this.d.send(res, 502, NOT_REACHABLE);
+          resolve();
+          return;
+        }
+        res.writeHead(status, responseHeaders(cr.headers));
         cr.pipe(res);
         cr.on('end', resolve);
         cr.on('error', () => {
@@ -242,7 +296,8 @@ export class CellProxy {
         });
       });
       out.on('error', (e) => {
-        if (!res.headersSent) this.d.send(res, 502, { error: `${cell.id} is not reachable` });
+        clearTimeout(slow);
+        if (!res.headersSent) this.d.send(res, 502, NOT_REACHABLE);
         else res.destroy();
         this.log(`cell ${cell.id}: ${req.method} ${m.cellPath.slice(0, 80)} failed: ${e.message}`);
         resolve();
@@ -280,7 +335,7 @@ export class CellProxy {
     } else if (m.kind === 'machine') {
       const v = checkMachineLink(req, this.d.machineLinkMode(), `link /p/${m.id.slice(0, 40)}/machine`);
       if (v.refuse) return refuse('403 Forbidden');
-      if (!this.d.projects.cellOf(m.id)) return refuse('401 Unauthorized');
+      if (!this.d.projects.cellOf(m.id)) return refuse('502 Bad Gateway');
     } else return refuse('404 Not Found');
     const cell = this.d.projects.cellOf(m.id)!;
     let headers: http.OutgoingHttpHeaders;
@@ -296,7 +351,15 @@ export class CellProxy {
     socket.on('error', () => undefined);
     socket.on('close', drop);
     const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
+    // No 101 in time, or the client gone before it: the request toward the cell ends too (S2a review, M3).
+    const slow = setTimeout(() => out.destroy(new Error('no answer in time')), CELL_HEADERS_MS);
+    slow.unref?.();
+    const early = () => {
+      if (!entry.cell) out.destroy();
+    };
+    socket.once('close', early);
     out.on('upgrade', (cr, cellSocket, cellHead) => {
+      clearTimeout(slow);
       if (socket.destroyed || (user && !this.piped.has(entry))) {
         cellSocket.destroy();
         return;
@@ -314,15 +377,23 @@ export class CellProxy {
     });
     out.on('response', (cr) => {
       // The cell refused the upgrade: its status and body, under the hub's header rules, then the socket closes.
+      clearTimeout(slow);
       drop();
+      const status = keptStatus(cr.statusCode);
+      if (status !== cr.statusCode) {
+        cr.resume();
+        refuse('502 Bad Gateway');
+        return;
+      }
       const h = responseHeaders(cr.headers);
-      let text = `HTTP/1.1 ${cr.statusCode ?? 502} ${http.STATUS_CODES[cr.statusCode ?? 502] ?? ''}\r\n`;
+      let text = `HTTP/1.1 ${status} ${http.STATUS_CODES[status] ?? ''}\r\n`;
       for (const [k, v] of Object.entries(h)) for (const one of Array.isArray(v) ? v : [v]) text += `${k}: ${one}\r\n`;
       socket.write(`${text}connection: close\r\n\r\n`);
       cr.pipe(socket);
       cr.on('error', () => socket.destroy());
     });
     out.on('error', (e) => {
+      clearTimeout(slow);
       drop();
       this.log(`cell ${cell.id}: upgrade ${m.cellPath.slice(0, 80)} failed: ${e.message}`);
       if (!socket.destroyed) refuse('502 Bad Gateway');
@@ -391,14 +462,37 @@ export class CellProxy {
         return;
       }
       const out = this.request(cell, method, p, headers);
-      out.setTimeout(10_000, () => out.destroy(new Error('timed out')));
+      // A cell answers in time and in little, or the call fails (S2a review, H3): an endless or trickled answer must
+      // neither fill the hub's memory nor hold its pushes.
+      let done = false;
+      const finish = (r: { status: number; body: string }) => {
+        if (done) return;
+        done = true;
+        clearTimeout(deadline);
+        resolve(r);
+      };
+      const deadline = setTimeout(() => {
+        out.destroy(new Error('timed out'));
+        finish({ status: 0, body: 'timed out' });
+      }, CALL_DEADLINE_MS);
+      deadline.unref?.();
       out.on('response', (r) => {
         const chunks: Buffer[] = [];
-        r.on('data', (c: Buffer) => chunks.push(c));
-        r.on('end', () => resolve({ status: r.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8').slice(0, 500) }));
-        r.on('error', () => resolve({ status: 0, body: 'cut off' }));
+        let size = 0;
+        r.on('data', (c: Buffer) => {
+          size += c.length;
+          if (size > CALL_BODY_MAX) {
+            r.destroy();
+            out.destroy();
+            finish({ status: 0, body: `an answer over ${CALL_BODY_MAX} bytes` });
+            return;
+          }
+          chunks.push(c);
+        });
+        r.on('end', () => finish({ status: r.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8').slice(0, 500) }));
+        r.on('error', () => finish({ status: 0, body: 'cut off' }));
       });
-      out.on('error', (e) => resolve({ status: 0, body: e.message }));
+      out.on('error', (e) => finish({ status: 0, body: e.message }));
       out.end(json);
     });
   }
@@ -408,8 +502,42 @@ export class CellProxy {
    * minutes regardless. `force` sends now whatever was sent before.
    */
   async pushAll(force = false): Promise<void> {
+    // Every cell at once, so a slow one holds up none of the others; one push per cell in flight, and a push asked for
+    // while one runs runs again after it, so a cell never keeps the older list (S2a review, H3 and L8).
+    await Promise.all(this.d.projects.cells().map((cell) => this.pushOne(cell, force)));
+  }
+
+  private readonly pushing = new Map<string, { again: boolean; force: boolean; done: Promise<void> }>();
+
+  private pushOne(cell: CellTarget, force: boolean): Promise<void> {
+    const running = this.pushing.get(cell.id);
+    if (running) {
+      running.again = true;
+      running.force ||= force;
+      return running.done;
+    }
+    const entry = { again: false, force: false, done: Promise.resolve() };
+    entry.done = (async () => {
+      try {
+        let f = force;
+        for (;;) {
+          await this.pushCell(cell, f);
+          if (!entry.again) break;
+          f = entry.force;
+          entry.again = false;
+          entry.force = false;
+        }
+      } finally {
+        this.pushing.delete(cell.id);
+      }
+    })();
+    this.pushing.set(cell.id, entry);
+    return entry.done;
+  }
+
+  private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
-    for (const cell of this.d.projects.cells()) {
+    {
       for (const [p, body] of [
         ['/internal/people', { people: this.peopleOf(cell.id) }],
         ['/internal/project', this.settingsOf(cell.id)],
