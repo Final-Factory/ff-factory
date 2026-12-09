@@ -1212,6 +1212,8 @@ export function setMachineAppConfigFields(file: string, cfg: Config, id: string,
 
 export function setAppConfig(file: string, cfg: Config, key: SettableKey, value: unknown, opts: { machine?: string; users?: readonly string[] } = {}): { before: unknown; after: unknown } {
   if (!SETTABLE_KEYS.includes(key)) throw new Error(`${key} cannot be changed by an agent; allowed: ${SETTABLE_KEYS.join(', ')}`);
+  // w8913 (docs/multi-project.md §3.1): a cell's publicUrl is the hub's to set, over /internal/project.
+  if (cfg.cellMode && key === 'publicUrl') throw new Error('publicUrl of a project cell is set by the hub (docs/multi-project.md §3.1)');
   const perMachine = key === 'machines.githubFromVault' || key.startsWith('machines.activityPause.') || key.startsWith('machines.personPlay.') || (key.startsWith('machines.cleanup.') && key !== 'machines.cleanup.staleOutput');
   if (opts.machine !== undefined && (!perMachine || !MACHINE_KEY.test(opts.machine))) throw new Error(`machine is only for machines.githubFromVault, machines.activityPause.*, machines.personPlay.* and machines.cleanup.*, and is a machine id such as "m5"`);
   const v = normalizeSetting(key, value, cfg, opts.users);

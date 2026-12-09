@@ -175,9 +175,9 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   // Logins (w1864): list shows ids, roles and names; delete removes a member login and everything of its own, in the portal.
   user: {
     allowed: ['list'],
-    changes: ['delete'],
-    ops: ['delete'],
-    grant: "member logins only, for the person whose job it is (--by ben or lothsahn): never an owner's, never ben's or lothsahn's (server/loginDelete.ts)",
+    changes: ['delete', 'admin'],
+    ops: ['delete', 'admin'],
+    grant: "delete: member logins only, for the person whose job it is (--by ben or lothsahn): never an owner's, never ben's or lothsahn's (server/loginDelete.ts); admin: only `user admin ben --by ben` (w8913)",
   },
   // Secrets already on disk (w1584): the dry run counts them, paths and counts only; the scrub rewrites files (a person's).
   'scrub-secrets': { allowed: ['--dry-run'], changes: [''] },

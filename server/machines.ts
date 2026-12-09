@@ -3831,6 +3831,13 @@ export class MachineManager {
       case 'bench_hours':
         this.benchHours?.(id, msg.rows);
         return;
+      case 'eval_cost': {
+        // w8920: an ff-eval run's spend, charged to the session's request; only a session of this machine.
+        const s = this.handle(String(msg.sessionId ?? ''));
+        if (!s || s.info.machineId !== id) return;
+        this.evalCost?.(s.info.id, msg);
+        return;
+      }
       case 'test_history': {
         // w4922: a sandbox's local test run for the per-test history; answered so the daemon deletes the file.
         const file = String(msg.file ?? '').slice(0, 80);
@@ -4079,6 +4086,8 @@ export class MachineManager {
   timedHello?: (machineId: string, active: string[], bootedAt?: string) => void;
   /** w1996: a daemon's exclusive-bench hours (server/benchHoursStore.ts validates them). */
   benchHours?: (machineId: string, rows: unknown) => void;
+  /** w8920: what an ff-eval run spent (machine/evalRuns.ts), for a session on that machine: charged to its request. */
+  evalCost?: (sessionId: string, msg: Extract<FromDaemon, { type: 'eval_cost' }>) => void;
   /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more). */
   testHistory?: (machineId: string, sandbox: string, file: string, record: string) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
   testHistoryStarted?: (machineId: string, sandbox: string, file: string) => void;

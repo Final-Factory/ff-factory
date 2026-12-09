@@ -667,6 +667,12 @@ export type FromDaemon =
    */
   | { type: 'bench_hours'; rows: BenchHourRow[] }
   /**
+   * w8920: what one `ff-eval` run spent (machine/evalRuns.ts), a model eval the daemon ran on the session's own Claude
+   * credential: charged to the session's request in the spend ledger (server/spend.ts recordExtra) like its own turns.
+   * An older portal drops it.
+   */
+  | { type: 'eval_cost'; sessionId: string; runId: string; script: string; usd: number; tokens: { in: number; out: number; cr: number; cw: number }; models?: Record<string, { usd: number; in: number; out: number; cr: number; cw: number }>; calls: number; at: number }
+  /**
    * One local test run a sandbox's editor recorded (w4922, machine/testHistorySpool.ts, the game repo's
    * Assets/Editor/TestHistoryRecorder.cs): the file's name and its JSON as written. The portal keeps it in the per-test
    * history (server/testHistory.ts) and answers `test_history_ack`; the daemon then deletes the file.

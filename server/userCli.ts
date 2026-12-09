@@ -3,6 +3,7 @@
 //
 //   node server/userCli.ts list                                   every login: id, display name, role (never a hash)
 //   node server/userCli.ts delete ID --by LOGIN [--members-only]  delete a login and everything of its own
+//   node server/userCli.ts admin ID --by LOGIN [--off]            make a login the portal's admin, or no longer (w8913)
 //
 // delete hands the running portal a request (data/login-delete/<id>.json) and prints its answer: the portal holds the
 // login's sessions, settings and orchestrator in memory, so it does the delete itself (server/loginDelete.ts). --by is the
@@ -16,7 +17,7 @@ import { loadConfig } from './config.ts';
 import { Auth } from './auth.ts';
 import { LOGIN_DELETE_DIR, type LoginDeleteAnswer } from './loginDelete.ts';
 
-const USAGE = 'user list | delete ID --by LOGIN [--members-only]';
+const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off]';
 const die = (msg: string, code = 2): never => {
   console.error(`user: ${msg}`);
   process.exit(code);
@@ -24,7 +25,7 @@ const die = (msg: string, code = 2): never => {
 
 let parsed;
 try {
-  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' } } });
+  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' } } });
 } catch (e) {
   die(`${(e as Error).message} (${USAGE})`);
 }
@@ -66,4 +67,19 @@ if (sub === 'list') {
   fs.rmSync(result, { force: true });
   if (!answer.ok) die(answer.error);
   else console.log(answer.lines.join('\n'));
+} else if (sub === 'admin') {
+  // w8913: the portal's admin (docs/multi-project.md §3.2) sees Settings > People and grants projects. The running portal
+  // reads users.json on every request (Auth.users()), so this takes effect at once, with no restart. Auth.setGrants
+  // refuses taking the flag from the last admin.
+  if (args.length !== 2 || o['members-only']) die('admin ID --by LOGIN [--off]');
+  const by = o.by ?? die('--by LOGIN: the login this is run as or for (the person who asked)');
+  const auth = new Auth(cfg.dataDir, { trustProxy: false });
+  if (!auth.accounts().some((u) => u.userId === by)) die(`--by ${by}: no such login`);
+  try {
+    auth.setGrants(args[1], { admin: !o.off });
+  } catch (e) {
+    die((e as Error).message, 1);
+  }
+  const u = auth.accounts().find((a) => a.userId === args[1])!;
+  console.log(`${u.userId} ("${u.displayName}")${u.admin ? ', admin' : ', not admin'}, projects ${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'none'} (asked by ${by})`);
 } else die(USAGE);

@@ -114,6 +114,8 @@ export interface DaemonRpcOptions {
   log?: (line: string) => void;
   /** Tests: a fixed port. */
   port?: number;
+  /** w8920: a larger body limit for named ops (eval/run carries an eval's arm texts); every other op keeps MAX_BODY. */
+  bodyLimits?: Record<string, number>;
 }
 
 const MAX_BODY = 16 * 1024;
@@ -170,7 +172,7 @@ export class DaemonRpc {
     try {
       for await (const chunk of req) {
         raw += chunk;
-        if (raw.length > MAX_BODY) return answer(413, { ok: false, error: 'body too large' });
+        if (raw.length > (this.o.bodyLimits?.[m![1]] ?? MAX_BODY)) return answer(413, { ok: false, error: 'body too large' });
       }
       const body = raw ? (JSON.parse(raw) as unknown) : {};
       if (!body || typeof body !== 'object' || Array.isArray(body)) return answer(400, { ok: false, error: 'the body is a JSON object' });

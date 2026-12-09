@@ -18,6 +18,10 @@ a box and make it faster and easier to install new workers."
   login to fall back to: lothsahn, 2026-10-12, "Delete claudeTokenFile and its associated config. Also delete claudeEnv, get
   rid of the fallback mode, everything runs off the vault". The other secrets are given only where an entry is granted.
   How the cut-over went (before w1078 it was a switch per machine): [Cut-over](#cut-over).
+- **A model eval a worker runs goes through its daemon on the worker's own token (w8920).** The token stays out of the
+  worker's shell, so `ff-eval` asks the daemon, which runs an allowed eval script from its deployed code with the token on
+  the eval's stdin, never in its environment, argv or a file, and charges what it spent to the worker's request:
+  [evals.md](evals.md).
 
 ## 1. Inventory: every secret a worker or its daemon uses
 

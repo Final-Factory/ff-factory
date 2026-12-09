@@ -201,6 +201,12 @@ const THROTTLED = { ok: false, status: 429, error: 'Too many failed attempts. Tr
 export class Auth {
   /** w8913: the project this portal serves; userInfos() holds only the logins with a grant to it. */
   readonly project: string;
+  /**
+   * w8913 cell mode (docs/multi-project.md §4.2): who the hub signed a request for (server/cellIdentity.ts). Set, the
+   * portal is a cell: user() reads only this, never a cookie, and API keys and logins are the hub's, so none open here.
+   * Unset (the hub, the CLIs), nothing changes.
+   */
+  private readonly signedUser?: (req: http.IncomingMessage) => string | undefined;
   private readonly usersFile: string;
   /**
    * w8913 (docs/multi-project.md §3.2, review F5): the logins with no grant to Final Factory. Code from before projects
@@ -240,8 +246,9 @@ export class Auth {
    * whether a request came over the tailnet rather than through Funnel (index.ts: remoteChat.ts tailnetOnly). Without them
    * (the CLIs) both approvals are off and no request is on the tailnet.
    */
-  constructor(dataDir: string, opts: { trustProxy: boolean | (() => boolean); deviceApproval?: () => DeviceApproval; ownerDeviceApproval?: () => OwnerDeviceApproval; onTailnet?: (req: http.IncomingMessage) => boolean; now?: () => number; project?: string }) {
+  constructor(dataDir: string, opts: { trustProxy: boolean | (() => boolean); deviceApproval?: () => DeviceApproval; ownerDeviceApproval?: () => OwnerDeviceApproval; onTailnet?: (req: http.IncomingMessage) => boolean; now?: () => number; project?: string; signedUser?: (req: http.IncomingMessage) => string | undefined }) {
     this.project = opts.project ?? HUB_PROJECT;
+    this.signedUser = opts.signedUser;
     this.usersFile = path.join(dataDir, 'users.json');
     this.peopleFile = path.join(dataDir, 'people.json');
     this.sessionsFile = path.join(dataDir, 'auth-sessions.json');
@@ -415,7 +422,9 @@ export class Auth {
     if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username)) throw new Error('username: 2-32 letters, digits, . _ -');
     if (password.length < 12) throw new Error('password must be at least 12 characters');
     const all = this.users();
+    // w8913: "hub" is the name the hub signs its own calls to a cell with (cellIdentity.ts HUB_USER); no new login takes it.
     const old = all.find((u) => u.username === username);
+    if (username.toLowerCase() === 'hub' && !old) throw new Error('username: "hub" is reserved');
     const p = checkProfile(profile);
     const rec: UserRecord = { ...old, username, hash: await hashPassword(password), ...p };
     rec.role ??= old ? 'owner' : all.length ? 'member' : 'owner';
@@ -473,6 +482,26 @@ export class Auth {
     const devices = this.devices.removeUser(username);
     this.deviceLog.removeUser(username);
     return { keys: theirs, sessions, devices };
+  }
+
+  /**
+   * w8913 cell mode (docs/multi-project.md §3.3, §4.5 PUT /internal/people): this cell's people become the list the hub
+   * sent, each with its role here and no password (the hash "!" never verifies). users.json is the copy the hub writes, so
+   * people.json is emptied. Returns the logins that were people here and are no longer; writes nothing when unchanged.
+   */
+  writeHubPeople(people: { userId: string; displayName: string; role: UserRole }[]): { removed: string[]; changed: boolean } {
+    if (!this.signedUser || this.project === HUB_PROJECT) throw new Error('only a cell takes its people from the hub');
+    const before = this.users();
+    const recs: UserRecord[] = people.map((p) => ({ username: p.userId, hash: '!', displayName: p.displayName, role: p.role, projects: { [this.project]: p.role } }));
+    const removed = before.filter((u) => projectRole(u, this.project) && !people.some((p) => p.userId === u.username)).map((u) => u.username);
+    const raw = readJsonDurable<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? [];
+    const peopleLeft = (readJsonDurable<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? []).length > 0;
+    const changed = JSON.stringify(raw) !== JSON.stringify(recs) || peopleLeft;
+    if (changed) {
+      writeJsonDurable(this.usersFile, recs, { indent: 2 });
+      if (peopleLeft) writeJsonDurable(this.peopleFile, [], { indent: 2 });
+    }
+    return { removed, changed };
   }
 
   /**
@@ -552,6 +581,8 @@ export class Auth {
    * are 256 random bits checked with one SHA-256, so the throttle is not what stops guessing.
    */
   bearer(req: http.IncomingMessage): { ok: true; name: string; user?: string; scope?: ApiKeyScope } | { ok: false; status: number } {
+    // A cell holds no API keys (§4.2): the hub checks its own and signs the request.
+    if (this.signedUser) return { ok: false, status: 401 };
     const ip = this.clientIp(req);
     const now = Date.now();
     const recent = (this.keyFailures.get(ip) ?? []).filter((t) => now - t < 15 * 60_000);
@@ -600,6 +631,8 @@ export class Auth {
    * wrong or right, or the attempt throttled: an outsider cannot tell a valid name or password by how long it took.
    */
   async login(req: http.IncomingMessage, username: string, password: string): Promise<LoginResult> {
+    // A cell's logins are the hub's (§3.3); index.ts refuses the route too.
+    if (this.signedUser) return { ok: false, status: 404, error: 'sign in on the hub' };
     const started = performance.now();
     try {
       const { result, hashed } = await this.loginUnpadded(req, username, password);
@@ -931,6 +964,11 @@ export class Auth {
 
   /** The logged-in username, or undefined; a session whose login no longer exists ends here (w5533). */
   user(req: http.IncomingMessage): string | undefined {
+    // w8913 cell mode: the person the hub signed for, while they are in the people list the hub wrote; no cookie counts.
+    if (this.signedUser) {
+      const signed = this.signedUser(req);
+      return signed && this.users().some((u) => u.username === signed) ? signed : undefined;
+    }
     const id = this.sessionId(req);
     if (!id) return undefined;
     const key = sha(id);

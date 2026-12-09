@@ -48,6 +48,7 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'machine/evalRuns.ts|d.node ?? process.execPath': 'node (the daemon itself, or a test stand-in) running an allow-listed eval script from the deployed code (ff-eval, w8920)',
   'machine/hostLoad.ts|cmd.bin': "python or python3 running the project's scripts/host_load.py (the host-load sampler), only beside an editor that itself started unfenced; beside a fenced editor it goes through that fence's launcher (startHostLoadSampler, w8716)",
   'machine/procView.ts|whoami': "whoami.exe by full path (System32 under SystemRoot), `whoami /groups` for the process view's integrity level (windowsIntegrity, w8544; moved from ffuSlotTakeSweep.ts in w8597)",
   'machine/ffuSlotTakeSweep.ts|cmd': "/usr/bin/pgrep and /usr/sbin/lsof by full path, the macOS process list where ps is refused inside the worker fence (macProcsWithoutPs, w8651)",

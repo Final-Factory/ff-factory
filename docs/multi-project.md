@@ -1,7 +1,8 @@
 # One portal, many projects (w8913)
 
 Status: plan, second revision. It answers the adversarial review [multi-project-review.md](multi-project-review.md)
-(Fable 5.2, of commit f7eb59d1, findings F1 to F16). Stage S1 is built: PR #2070 (open on 2026-12-08). Each stage below is
+(Fable 5.2, of commit f7eb59d1, findings F1 to F16). Stage S1 is built: PR #2070 (open on 2026-12-08). Stage S2a (the proxy and the cell's identity) is built on the
+branch `w8913-s2a-proxy`. Each stage below is
 its own pull request. Line numbers in `server/` are S1's tree. A statement marked *[unverified]* was not checked
 against the code or the machines.
 
@@ -15,12 +16,12 @@ they may see: Scott gets Wingman, Cassidy gets Lens Scout, Lothsahn gets Final F
 | Finding (review) | Severity | Answered in | Status |
 |---|---|---|---|
 | F1. A cell's agents on the VM can read the hub's data | Blocker | §4.7 | designed; gates S2 |
-| F2. One origin lets a cell act as its visitors on the hub | Blocker | §4.2, §4.9 | designed: one origin, the hub owns headers and script. An origin per project waits on a probe (§4.9) |
+| F2. One origin lets a cell act as its visitors on the hub | Blocker | §4.2, §4.9 | the response rules built in S2a (server/cellProxy.ts); the hub serving the page and script under `/p/<id>/` is S2b. An origin per project waits on a probe (§4.9) |
 | F3. `/mcp` described wrongly, and ungated | Major | §4.1, §4.2 | partly settled in S1 (a key of a login without the Final Factory grant is refused); the rest designed, S2 |
 | F4. The hub's logic treats every login as a Final Factory person | Major | §3.2 | settled in S1 |
 | F5. Grant defaults fail open; "revert" is not an undo | Major | §3.2, §9 | settled in S1; rollback rule in §9 |
-| F6. Cell mode must turn off the host's singletons | Major | §4.8 | designed, S2 |
-| F7. The identity header, and remote cells | Major | §4.2, §4.6 | designed, S2 and S5a |
+| F6. Cell mode must turn off the host's singletons | Major | §4.8 | built in S2a, except the rows §4.8 marks as later |
+| F7. The identity header, and remote cells | Major | §4.2, §4.6 | built in S2a (server/cellIdentity.ts; a remote cell's `hubPeer` too); remote cells in use are S5a |
 | F8. Notifications across one origin | Major | §4.9 | designed, S2 |
 | F9. The page cache is keyed by user only | Major | §4.9, §8 | designed, S2 |
 | F10. A cell can block hub deploys | Major | §4.7 | designed, S2 |
@@ -28,8 +29,8 @@ they may see: Scott gets Wingman, Cassidy gets Lens Scout, Lothsahn gets Final F
 | F12. The child daemon's config | Major | §5 | designed, S3 |
 | F13. Nothing enforces a machine's total | Major | §5, §7 | designed, S3 |
 | F14. Backups and vault keys of cells | Minor | §4.7 | designed, S2 |
-| F15. The 404 rule leaks through `mcp` and `machine` | Minor | §4.2 | designed, S2 |
-| F16. The proxy must keep Origin, Host, CSRF and the base path | Minor | §4.2, §8 | designed, S2 |
+| F15. The 404 rule leaks through `mcp` and `machine` | Minor | §4.2 | built in S2a |
+| F16. The proxy must keep Origin, Host, CSRF and the base path | Minor | §4.2, §8 | Origin, Host and CSRF built in S2a; the base path is S2b |
 
 S2 and S5a do not start while a finding they are gated by (§9) is open.
 
@@ -164,7 +165,10 @@ S1 (PR #2070; server/auth.ts, [identity.md](identity.md) "Projects and grants") 
 - **The top-level `role`** is kept equal to the Final Factory grant (`syncRole`): the admin is an owner, and a login of
   other projects only is a member. Code from before S1 reads the same role, so a rollback changes nobody's access.
 - **`admin`** (Ben) creates projects and logins, sets grants and assigns machines, and holds every project as owner.
-  Nothing sets it automatically: Ben is made admin by hand once S1 is deployed (`node server/user.ts ben --admin`).
+  Nothing sets it automatically: Ben is made admin once S1 is deployed, by the ops worker's `fffctl user admin ben --by ben`
+  (`server/userCli.ts`, as the portal's account; the ops worker cannot act as that account, so `node server/user.ts ben
+  --admin` was out of its reach). Owners are not admins: Lothsahn is an owner of Final Factory, and an admin could grant
+  himself Wingman, which Ben ruled out.
   `setGrants` refuses to leave no admin, or Final Factory without an owner.
 - **Grants are read on every request** from the files, so a change takes effect at once.
 
@@ -273,6 +277,45 @@ The route sweep (§12) walks the `routes` table and, by hand, every branch the r
    sockets to the cell, and the cell's next message about people does the same. The cell already closes a page whose
    login has gone (index.ts `openPages`, w5533).
 
+**As built (S2a).** `server/cellProxy.ts` (the hub) and `server/cellIdentity.ts` (the cell). Three points differ from the
+list above:
+
+- `authorization` is stripped on every path but `machine`, and there it goes on only in the machine-token form
+  (`Bearer ffm_...`): a daemon's link carries its machine token in it, and the cell checks that token as today (item 1).
+  A `machine` request is signed with the empty user.
+- The hub checks an attachment chunk's `x-ff-upload: 1` and then adds it again (an `x-ff-*` header), so the cell's own
+  CSRF rule passes.
+- `x-forwarded-proto` is stripped like every `x-forwarded-*` header, so a cell sees plain HTTP: its `Secure` cookie flag
+  and `originOf` are not used in cell mode (the cell sets no cookie).
+
+A signed `GET /api/health` is not needed: the cell answers it unsigned, for its unit's health check. Everything else,
+static files included, is refused without the hub's signature.
+
+**The answer's side (an adversarial review of the S2a code, 2026-12-08).** A cell runs another project's agents, so the
+hub trusts nothing it answers:
+
+- **Headers.** A cell's answer keeps only the headers that describe its body and its caching (`content-*`,
+  `accept-ranges`, `cache-control`, `etag`, `last-modified`, `expires`, `vary`, `date`, `retry-after`); every other
+  header is dropped, `location`, `www-authenticate`, `nel`, `report-to`, `strict-transport-security`, `alt-svc` and
+  `permissions-policy` among them.
+- **Content types.** Only an allowed content type goes out: JSON, event streams, plain text, csv, markdown, html (under
+  the sandbox policy), pdf, archives, and images, audio, video and fonts. Any other type, every script type among them,
+  goes out as `application/octet-stream`.
+- **Statuses.** A redirect (3xx but 304), or a status outside 200 to 599, goes out as 502: the browser would follow it
+  onto the hub with its method and body.
+- **Time and size.** The hub waits 60 seconds for a cell's status line and for a 101. An `/internal` answer is capped at
+  64 KB and 15 seconds. Pushes go to every cell at once, one call in flight per cell, and a push asked for while one
+  runs runs again after it.
+- **Unknown projects.** `/machine` for an unknown project answers as for a cell that is down (502), so it tells nobody
+  which projects exist.
+- **The name `hub`.** A new login may not take the name `hub`, which the hub signs its own calls with.
+
+Left for S2c, before the first cell runs: a cell's machine join sees the hub's address, not the machine's, so its
+`whois` and its wrong-code throttle need the hub to pass the peer on, signed. A session that expires unused, or an MCP
+call already running, is not cut off by the 15-second sweep. A cell's unsigned `/api/health` names its people's
+sockets to any local process. Each proxied request reads projects.json, users.json and the cell secret from disk
+(about six small reads).
+
 The signed string has no body digest, which the review asked for. The nonce makes a captured header single-use, the
 channel is loopback or WireGuard, and a digest would make the hub hold every upload before sending it.
 
@@ -336,6 +379,12 @@ run different releases for a while (§4.7).
 | `GET /internal/notices` | a long-lived stream of the cell's notices for the hub to send (§4.9) |
 | `GET /internal/badge` | counts for the tab bar: needs-attention and waiting on you, per person; no titles |
 
+S2a builds the first two calls, with the channel version in an `x-ff-channel` header (now 1; 0 is also taken). The hub
+sends both at start, when a grant changes, and every ten minutes; a cell keeps the settings in
+`data/cell-project.json`, writes its people to its `users.json` with no password, and closes the sockets of a person
+taken off. The census comes with S4, the machine credentials with S3, and the notices and the badge with S2c; until
+then a cell answers them 404.
+
 ### 4.6 Remote cells
 
 A cell may run on another host (`cell.url`), reached over the tailnet with the signed headers of §4.2. S5a uses this to
@@ -388,6 +437,13 @@ put the running instances on BEAST under the hub before their data moves.
 
 One switch, `cellMode`, set by the hub (§4.5) and read where each service is built. A test starts a cell and checks
 that none of the "off" rows runs.
+
+As built (S2a): config `cellMode` is `{ "project", "hubPeer", "secretFile" }` (server/config.ts `checkCellMode`), set in
+the cell's own config.json, since S2c makes the units that write it. A cell logs one line at start naming every service
+it left off, and `server/cellProxy.test.ts` checks it. Two rows stay on in S2a: push keys and subscriptions (§4.9; the
+browser's notices come with S2b and S2c), and bench holds, timed runs and Unity slots (machine-wide; they move to the
+parent daemon in S3). The backup trigger is the host's `fff-backup` unit, not the portal, so there is nothing in a cell
+to turn off.
 
 | Service | Built at | In a cell |
 |---|---|---|
@@ -558,7 +614,9 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
 | Stage | What ships | Gated by | Seen by people | How to undo it |
 |---|---|---|---|---|
 | **S1. Grants** (built, PR #2070) | `people.json`; `admin` and `projects` on logins, written out at start; Final Factory's Identity, notices and device decisions for its own people only; the grant at `/api`, `/ws`, `/live` and on `/mcp` keys; `projects.json` with Final Factory only; `/api/projects`; the People page. Ben is made admin by hand after it deploys. | F4, F5 (settled here) | Ben sees a new page. Nobody loses access. | Revert. Before S5a, `users.json` reads as before and `people.json` is ignored. |
-| **S2. Cells** | Cells as `fff-cell@<id>` units with an OS account, agent unit, vault key and backup each; the `/p/<id>` proxy with signed identity and owned response headers; `cellMode`; the hub's push for every project; per-project page storage; the base path and the tab bar; projects from the UI; unbound `/mcp` keys refused. | F1, F2, F3, F6, F7 (local cells), F8, F9, F10, F14, F15, F16 | Ben can create a project. It runs as a local cell on the VM. | Archive the project. The cell stops and its folder stays. |
+| **S2a. Proxy and identity** (built) | The registry's cell fields (§3.1) and the hub's cell secrets (§3.3); the `/p/<id>/{api,ws,live,mcp,machine}` proxy with signed identity and owned response headers (§4.2); `cellMode` and the cell's check of the signature; `PUT /internal/people` and `PUT /internal/project`; the §4.8 services off in a cell. | F6, F7 (local cells), F15, F16 (Origin, Host, CSRF) | Nobody: no `projects.json` lists a cell yet. The hub's paths under `/p/` that were static before now answer 401 or 404. | Revert. No cell exists until S2c. |
+| **S2b. Base path and tabs** | The web page under `/p/<id>/` (served by the hub), its base path, per-project page storage and the tab bar. | F2 (the page and script), F8, F9, F16 (the base path) | People with a grant to a second project see its tab. | Revert the web change. |
+| **S2c. Cells on the VM** | Cells as `fff-cell@<id>` units with an OS account, agent unit, vault key and backup each; projects from the UI; the push of notices; unbound `/mcp` keys refused. | F1, F3, F10, F14 | Ben can create a project. It runs as a local cell on the VM. | Archive the project. The cell stops and its folder stays. |
 | **S3. Child daemons** | `project-assign` and `project-unassign`; children as siblings of the parent; the parent's admission and machine-wide state; per-project credentials; children in the rollout. Built for Windows, macOS and Linux. | F12, F13 | A project's work runs on its machines. | Unassign. The child stops; Final Factory's work on that machine was never touched. |
 | **S4. Census** | `others` in the beat, `list_machines` and the Machines tab; the counts in `hasRoomFor`. | S3's admission | Agents see the other projects' load. | Revert. The field is additive. |
 | **S5a. Instances under the hub** | Each instance on BEAST becomes a remote cell, in place (§9.1). | F7 (remote cells), F11 point 5, and S2 to S4 | Each person opens their projects in the one portal, and approves their browser there once. | §9.1, per instance. |
@@ -582,7 +640,7 @@ It is safe alone: a login with only Final Factory sees no bar, and its keys and 
   out; past S2, every cell is unreachable. `fff-update` enforces it: it refuses to activate a release without
   `server/projects.ts` while `data/projects.json` lists a cell. AutoDeploy's own rollback only goes to the previous
   release.
-- **Before reverting S2,** archive every cell.
+- **Before reverting any of S2a to S2c,** archive every cell.
 - **A cell is never rolled back with the hub, nor the hub with a cell** (§4.7).
 
 Deploys are automatic on merge. A restart of the VM portal after S2 and S5b goes through the ops worker; Ben asked for

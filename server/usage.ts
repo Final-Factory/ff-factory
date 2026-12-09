@@ -1101,6 +1101,13 @@ export class UsageTracker {
     this.spendSnap.changed();
   }
 
+  /** w8920: spend a session made outside its own turns (an ff-eval run on its credential): added to today's total. */
+  recordExtra(usd: number) {
+    if (!(usd > 0)) return;
+    this.ledger = addSpend(this.ledger, localDay(), usd);
+    this.spendSnap.changed();
+  }
+
   /** Save the day totals now (shutdown, tests). */
   flush() {
     if (this.spendSnap.pending) this.spendSnap.flushSync();
