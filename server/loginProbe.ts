@@ -1,0 +1,112 @@
+// w8913 (docs/multi-project.md §10): `fffctl user probe`, the per-role check of the live portal. A throwaway member login
+// (probe-<hex>) holds the projects given, signs in at the running portal over HTTP with a password made here and never
+// shown, and asks what a person with those grants would: its tabs (/api/me), the hub's own pages (/api/intake) and each
+// project's pages through the hub (/p/<id>/api/me). Each answer is set against what the grants allow: a granted project
+// lets it in (the cell answering, or a cell that is down: the gate let it through), any other project answers 404 as if
+// it were not there. The login is deleted at the end by the running portal (server/loginDelete.ts), whatever happened.
+//
+// It is a member login: an owner's grants are checked by the same gate, and an owner login from the portal's own loopback
+// would meet owner device approval instead (w7474). With device approval for members on, the probe's own browser is
+// approved by the command itself (it waits like any member's first sign-in), and goes with the login.
+import { HUB_PROJECT } from './auth.ts';
+
+export interface ProbeProject {
+  id: string;
+  archived?: boolean;
+}
+
+export interface ProbeCheck {
+  what: string;
+  want: string;
+  got: string;
+  ok: boolean;
+}
+
+export interface ProbeDeps {
+  /** The running portal, e.g. http://127.0.0.1:8787. */
+  base: string;
+  fetch: typeof fetch;
+  /** Device approval for members is on and the sign-in waits: approve the probe login's waiting browser. */
+  approveWaiting: () => boolean;
+}
+
+const PROJECT = /^[a-z0-9][a-z0-9-]{1,31}$/;
+
+/** The project ids `--projects` names ("none", or ids separated by commas), or why they are refused. */
+export function parseProbeProjects(spec: string | undefined, known: ProbeProject[]): string[] | string {
+  if (!spec) return '--projects: the ids it holds, separated by commas, or none';
+  if (spec === 'none') return [];
+  const ids = spec.split(',').map((s) => s.trim());
+  for (const id of ids) {
+    if (!PROJECT.test(id)) return `--projects: not a project id: "${id.slice(0, 40)}"`;
+    if (!known.some((p) => p.id === id)) return `--projects: no project "${id}" here (fffctl user list shows the grants; the Projects view the projects)`;
+  }
+  if (new Set(ids).size !== ids.length) return '--projects: an id is listed twice';
+  return ids;
+}
+
+/** A name nobody has: probe- and 8 hex digits. */
+export function probeName(taken: (name: string) => boolean, hex: () => string): string {
+  for (let i = 0; i < 20; i++) {
+    const n = `probe-${hex()}`;
+    if (!taken(n)) return n;
+  }
+  throw new Error('no free probe login name');
+}
+
+function cookieOf(res: Response): string {
+  return res.headers
+    .getSetCookie()
+    .map((c) => c.split(';')[0])
+    .join('; ');
+}
+
+/** Signs `username` in and runs every check; the caller deletes the login after. */
+export async function probe(d: ProbeDeps, username: string, password: string, granted: string[], projects: ProbeProject[]): Promise<ProbeCheck[]> {
+  const out: ProbeCheck[] = [];
+  const call = (p: string, init: RequestInit = {}, cookie = '') =>
+    d.fetch(`${d.base}${p}`, { ...init, redirect: 'manual', headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...(init.headers as Record<string, string> | undefined) } });
+  const body = JSON.stringify({ username, password });
+  let res = await call('/api/login', { method: 'POST', body });
+  if (res.status === 202) {
+    const device = cookieOf(res);
+    const approved = d.approveWaiting();
+    out.push({ what: 'its browser (device approval for members is on)', want: 'approved by this command', got: approved ? 'approved' : 'no waiting browser found', ok: approved });
+    if (!approved) return out;
+    res = await call('/api/login', { method: 'POST', body }, device);
+  }
+  const cookie = cookieOf(res);
+  out.push({ what: 'sign in with its password', want: '200 and a session', got: `${res.status}${cookie ? ' and a session' : ''}`, ok: res.status === 200 && !!cookie });
+  if (res.status !== 200 || !cookie) return out;
+
+  const active = projects.filter((p) => !p.archived);
+  const wantTabs = active.filter((p) => granted.includes(p.id)).map((p) => p.id);
+  const me = await call('/api/me', {}, cookie);
+  const tabs = me.status === 200 ? ((await me.json()) as { projects?: { id: string }[] }).projects?.map((t) => t.id) ?? [] : [];
+  const same = tabs.length === wantTabs.length && wantTabs.every((t) => tabs.includes(t));
+  out.push({ what: 'its tabs', want: wantTabs.join(', ') || 'none', got: me.status === 200 ? tabs.join(', ') || 'none' : String(me.status), ok: me.status === 200 && same });
+
+  for (const p of active) {
+    const has = granted.includes(p.id);
+    if (p.id === HUB_PROJECT) {
+      const r = await call('/api/intake', {}, cookie);
+      out.push({ what: `${p.id}'s pages (/api/intake)`, want: has ? '200' : '403', got: String(r.status), ok: r.status === (has ? 200 : 403) });
+    } else {
+      const r = await call(`/p/${p.id}/api/me`, {}, cookie);
+      // Let in: the cell answered, or the hub could not reach it (502, 503): the gate let it through either way.
+      const letIn = r.status !== 401 && r.status !== 403 && r.status !== 404;
+      const note = r.status === 502 || r.status === 503 ? ' (let in; the cell is not answering)' : '';
+      out.push({ what: `${p.id}'s pages (/p/${p.id}/api/me)`, want: has ? 'let in' : '404', got: `${r.status}${note}`, ok: has ? letIn : r.status === 404 });
+    }
+  }
+  await call('/api/logout', { method: 'POST', body: '{}' }, cookie);
+  return out;
+}
+
+export function describeProbe(username: string, granted: string[], checks: ProbeCheck[]): string[] {
+  const lines = [`${username}, a member of ${granted.join(', ') || 'no project'}:`];
+  for (const c of checks) lines.push(`  ${c.ok ? 'PASS' : 'FAIL'}  ${c.what}: want ${c.want}, got ${c.got}`);
+  const bad = checks.filter((c) => !c.ok).length;
+  lines.push(bad ? `${bad} of ${checks.length} checks FAILED` : `all ${checks.length} checks passed`);
+  return lines;
+}
