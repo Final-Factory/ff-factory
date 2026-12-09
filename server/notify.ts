@@ -238,7 +238,7 @@ export class Notifier {
   fired?: (n: Notice, users?: string[]) => void;
 
   /**
-   * w8913 S2c (ง4.9, F8): a cell's notice, which the hub sends to the phones of the people `may` lets hear that project
+   * w8913 S2c (ยง4.9, F8): a cell's notice, which the hub sends to the phones of the people `may` lets hear that project
    * (a grant to it, checked now). `users`: who it is for; undefined: everyone `may` lets. The hub's own pages get no
    * in-page copy: the project's own page shows its own.
    */

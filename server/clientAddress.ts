@@ -56,8 +56,20 @@ export function lastForwarded(req: Req): string {
   return plainAddress(all[all.length - 1] ?? '');
 }
 
-/** The client's address: the last X-Forwarded-For entry from a trusted proxy, else the connection's own. */
+/** w8913 (S2a review L3): in a project cell, the client address the hub signed for a request it proxied. */
+let signedPeer: ((req: Req) => string | undefined) | undefined;
+/** A cell's start (index.ts): its clientAddress is the hub's signed x-ff-peer for every request the hub vouched for. */
+export function useSignedPeer(f: ((req: Req) => string | undefined) | undefined): void {
+  signedPeer = f;
+}
+
+/**
+ * The client's address: in a project cell, the one the hub signed (its socket's peer is the hub); else the last
+ * X-Forwarded-For entry from a trusted proxy, else the connection's own.
+ */
 export function clientAddress(req: Req, opts: { trustProxy?: boolean } = {}): string {
+  const signed = signedPeer?.(req);
+  if (signed) return plainAddress(signed);
   const direct = directAddress(req);
   if (!fromTrustedProxy(req, opts)) return direct;
   return lastForwarded(req) || direct;

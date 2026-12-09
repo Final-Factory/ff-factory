@@ -313,11 +313,16 @@ hub trusts nothing it answers:
   one 404 (F15).
 - **The name `hub`.** A new login may not take the name `hub`, which the hub signs its own calls with.
 
-Left for S2c, before the first cell runs: a cell's machine join sees the hub's address, not the machine's, so its
-`whois` and its wrong-code throttle need the hub to pass the peer on, signed. A session that expires unused, or an MCP
-call already running, is not cut off by the 15-second sweep. A cell's unsigned `/api/health` names its people's
-sockets to any local process. Each proxied request reads projects.json, users.json and the cell secret from disk
-(about six small reads).
+Closed before the first cell runs (the review's leftovers):
+
+- The hub signs the client's address as it judged it (`x-ff-peer`, the last field of the signed string when present).
+  A cell's `clientAddress` is that address, so a machine join's `whois` and its wrong-code throttle see the machine,
+  not the hub. A request with no `x-ff-peer` (an older hub) still verifies and keeps its socket's address.
+- The 15-second sweep also closes a proxied socket whose hub session expired, and ends an MCP call in flight whose
+  login or grant went.
+- A cell's unsigned `/api/health` names nobody's sockets.
+- projects.json, users.json, people.json and the cell secrets are read again only when the file's stat changes
+  (`readJsonCached`; each caller gets its own copy).
 
 The signed string has no body digest, which the review asked for. The nonce makes a captured header single-use, the
 channel is loopback or WireGuard, and a digest would make the hub hold every upload before sending it.

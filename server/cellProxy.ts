@@ -10,6 +10,7 @@ import type net from 'node:net';
 import type stream from 'node:stream';
 import type { Auth } from './auth.ts';
 import { HUB_USER, signHeaders, type Reach } from './cellIdentity.ts';
+import { clientAddress } from './clientAddress.ts';
 import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
 import type { Notice } from './notify.ts';
 import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
@@ -188,6 +189,8 @@ const RESEND_MS = 10 * 60_000;
 export class CellProxy {
   private readonly d: CellProxyDeps;
   private readonly piped = new Set<Piped>();
+  /** The MCP calls proxied now, so the sweep can end one whose login or grant went (S2a review L4). */
+  private readonly calls = new Set<{ user: string; project: string; stop: () => void }>();
   /** Per cell, what the hub last sent it over /internal, and when. */
   private readonly sent = new Map<string, { at: number; body: string }>();
   private readonly log: (line: string) => void;
@@ -220,7 +223,8 @@ export class CellProxy {
   private headersFor(req: http.IncomingMessage, cell: CellTarget, user: string, cellPath: string, upgrade: boolean, machine: boolean, extra: Record<string, string> = {}): http.OutgoingHttpHeaders {
     const out: http.OutgoingHttpHeaders = {};
     for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !strippedRequestHeader(k, upgrade, machine, v)) out[k] = v;
-    Object.assign(out, extra, signHeaders(this.secret(cell.id), cell.id, user, reachOf(req), req.method ?? 'GET', cellPath, this.now()));
+    // The client's address as the hub judges it goes along, signed (S2a review L3): the cell's own peer is the hub.
+    Object.assign(out, extra, signHeaders(this.secret(cell.id), cell.id, user, reachOf(req), req.method ?? 'GET', cellPath, this.now(), clientAddress(req)));
     return out;
   }
 
@@ -284,8 +288,15 @@ export class CellProxy {
       this.log(`cell ${cell.id}: no hub secret: ${(e as Error).message}`);
       return answer(502, NOT_REACHABLE);
     }
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve0) => {
       const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
+      // An MCP call can run for minutes: the sweep ends it when its login or its grant goes (S2a review L4).
+      const call = m.kind === 'mcp' ? { user, project: m.id, stop: () => (out.destroy(), res.destroy()) } : undefined;
+      if (call) this.calls.add(call);
+      const resolve = () => {
+        if (call) this.calls.delete(call);
+        resolve0();
+      };
       // A cell that connects slowly or never answers holds no hub socket for ever (S2a review, M3); a body may stream on.
       const slow = setTimeout(() => out.destroy(new Error('no answer in time')), CELL_HEADERS_MS);
       slow.unref?.();
@@ -430,11 +441,22 @@ export class CellProxy {
     this.log(`cell ${p.project}: closed a proxied socket of ${p.user}: ${why}`);
   }
 
-  /** Close every proxied socket whose person no longer holds a grant to its cell, or whose cell is gone (§4.2 item 6). */
+  /**
+   * Close every proxied socket whose person no longer holds a grant to its cell, whose cell is gone, or whose hub session
+   * expired (§4.2 item 6; S2a review L4), and end every MCP call in flight whose login or grant went.
+   */
   sweep() {
     for (const p of [...this.piped]) {
       if (!this.d.auth.account(p.user)) this.close(p, 'the login is gone');
       else if (!this.granted(p.user, p.project)) this.close(p, 'no grant to the project');
+      else if (p.session && this.d.auth.sessionLive && !this.d.auth.sessionLive(p.session)) this.close(p, 'its session expired');
+    }
+    for (const c of [...this.calls]) {
+      const why = !this.d.auth.account(c.user) ? 'the login is gone' : !this.granted(c.user, c.project) ? 'no grant to the project' : undefined;
+      if (!why) continue;
+      this.calls.delete(c);
+      c.stop();
+      this.log(`cell ${c.project}: ended an MCP call of ${c.user}: ${why}`);
     }
   }
 
@@ -575,7 +597,7 @@ export class CellProxy {
       }
     }
   }
-  // ---------------------------------------------------------------- S2c: a cell's notices and badge counts (�4.5, �4.9)
+  // ---------------------------------------------------------------- S2c: a cell's notices and badge counts (§4.5, §4.9)
 
   /** Per cell, where the hub stands in its notice log. */
   private readonly noticeAt = new Map<string, { boot: string; seq: number }>();

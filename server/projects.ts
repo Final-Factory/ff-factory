@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { HUB_PROJECT, PROJECT_ID, type Auth } from './auth.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonCached, readJsonDurable, statKey, writeJsonDurable } from './durable.ts';
 import type { UserRole } from '../shared/types.ts';
 
 /** Where a project's cell runs (§3.1): a local cell on a loopback port, or a remote one at a URL (§4.6). */
@@ -119,7 +119,8 @@ export class Projects {
 
   /** Every project, the hub's first; the hub's name is always its config.project's. A record that fails checkProject is left out. */
   list(): ProjectRecord[] {
-    const raw = readJsonDurable<{ projects?: unknown[] }>(this.file, { check: checkObject });
+    // Read for every request the hub proxies: parsed again only when the file changed (S2a review L7).
+    const raw = readJsonCached<{ projects?: unknown[] }>(this.file, { check: checkObject });
     const rest: ProjectRecord[] = [];
     const seen = new Set<string>();
     for (const p of Array.isArray(raw?.projects) ? raw.projects : []) {
@@ -251,6 +252,9 @@ export function cellIdProblem(id: string): string | undefined {
   return undefined;
 }
 
+/** The cell secrets read, by file, with the file's statKey when read. */
+const secretReads = new Map<string, { key: string; value: string }>();
+
 /** A cell secret: 32 random bytes as 64 hex digits (§3.3). */
 export const CELL_SECRET = /^[0-9a-f]{64}$/;
 
@@ -263,8 +267,13 @@ export function cellSecret(secretsDir: string, id: string): string {
   const dir = path.join(secretsDir, 'cells');
   const file = path.join(dir, id);
   const read = () => {
+    // Read for every request the hub proxies: read again only when the file changed (S2a review L7).
+    const key = statKey(file);
+    const hit = secretReads.get(file);
+    if (hit && hit.key === key) return hit.value;
     const s = fs.readFileSync(file, 'utf8').trim();
     if (!CELL_SECRET.test(s)) throw new Error(`${file} is not a cell secret (64 hex digits)`);
+    if (statKey(file) === key) secretReads.set(file, { key, value: s });
     return s;
   };
   try {
