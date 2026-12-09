@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# fff-cell: the portal VM's project cells (w8913 stage S2c, docs/multi-project.md section 4.7). Root; `fffctl cell` runs it.
+#
+# A cell is one project's own portal: the release fff-portal.service runs, as the project's own account fff-<id>, in its own
+# folder $FFF_ROOT/projects/<id> (config, data, secrets, home; 0700, the cell's), with its own vault key
+# ($FFF_CELLS_ETC/<id>/vault.key, root's, opened by systemd and handed over as a descriptor) and its own port on 127.0.0.1
+# (7411-7499); the hub serves it at <publicUrl>/p/<id>. fff-cell@<id>.service runs it. Root's record of each cell is
+# $FFF_CELLS_ETC/<id>/cell.json (port, name, state): the port check and `list` read it.
+#
+#   fff-cell create ID --port N [--name NAME] [--public-url URL]
+#                           make or repair the cell: account, folder, the hub's secret, vault key, config; then start it and
+#                           wait for its /api/health. Run again, it repairs and never wipes: config.json is written only when
+#                           missing, and after that only its cellMode and publicUrl are set again.
+#   fff-cell archive ID     stop and disable its unit; its folder, account, key and port stay.
+#   fff-cell list           one line per cell: id, port, state, unit, name.
+#   fff-cell status ID      the cell's record, unit, folder and health.
+#   fff-cell apply          every request the hub left in data/cell-requests (fff-cell-apply.path): each one acted on,
+#                           answered in data/cell-results/<id>.json, then removed. Never fails: a bad request gets ok:false.
+#   fff-cell restart-running
+#                           after a verified deploy or a rollback (fff-update): each running cell restarted onto the current
+#                           release, one at a time, each waited for. A cell that does not come back is logged and told to the
+#                           dispatcher; it never fails or rolls back the hub.
+#
+# Every field of a request is untrusted (fff writes it): the id, port, action and URL are checked, the name keeps printable
+# characters only (64 at most), and no field reaches a shell but as a quoted argument.
+set -o errexit -o nounset -o pipefail
+# shellcheck source=lib.sh
+. "${FFF_LIB:-/usr/local/lib/fff}/lib.sh"
+need_root
+load_conf
+
+PROJECTS=$FFF_ROOT/projects
+REQ_DIR=$DATA/cell-requests
+RES_DIR=$DATA/cell-results
+PORT_MIN=7411 PORT_MAX=7499
+# How long a started cell has to answer /api/health. A guess: the hub's own start takes about 20-40 s on this VM.
+CELL_HEALTH_WAIT_SEC=${CELL_HEALTH_WAIT_SEC:-120}
+SELF=$(readlink -f "$0")
+
+usage() { sed -n '2,/^set -o/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; }
+cell_gecos() { printf 'FF Factory cell %s (w8913)' "$1"; }
+
+# One change at a time: apply runs create as a child of its own, which finds the lock already held.
+take_lock() {
+  [ "${FFF_CELL_LOCKED:-}" != 1 ] || return 0
+  exec 9>/run/fff-cell.lock
+  flock -w 900 9 || die "another fff-cell has held /run/fff-cell.lock for 15 minutes"
+  export FFF_CELL_LOCKED=1
+}
+
+# id_problem ID: why ID cannot be a cell here, or nothing.
+id_problem() {
+  local id=$1
+  if ! [[ $id =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]]; then echo "the id is 2-32 of a-z, 0-9 and -, starting with a letter or digit"; return; fi
+  [ "$id" != final-factory ] || { echo "final-factory is the hub, never a cell"; return; }
+  # Its account is fff-<id>, and useradd takes 32 characters; 22 leaves room for a later fff-<id>-agent (a guess, w8913 S2c).
+  [ "${#id}" -le 22 ] || { echo "the id is at most 22 characters on the VM (its account fff-<id>, and a later fff-<id>-agent, must fit 32)"; return; }
+  case $id in
+    *-agent | agent | ops | build | portal | cell | cells | vault | backup | health | update)
+      echo "fff-$id is a name the VM keeps for its own accounts and units"
+      return
+      ;;
+  esac
+}
+
+# port_problem ID PORT: why ID cannot have PORT, or nothing: out of range, the hub's, another cell's (archived ones keep
+# theirs), or something listening on it that is not this cell.
+port_problem() {
+  local id=$1 port=$2 rec other
+  if ! [[ $port =~ ^[0-9]{4}$ ]] || [ "$port" -lt "$PORT_MIN" ] || [ "$port" -gt "$PORT_MAX" ]; then echo "port $port is not in $PORT_MIN-$PORT_MAX"; return; fi
+  [ "$port" != "$FFF_PORT" ] || { echo "port $port is the hub's"; return; }
+  for rec in "$FFF_CELLS_ETC"/*/cell.json; do
+    [ -f "$rec" ] || continue
+    other=$(basename "$(dirname "$rec")")
+    [ "$other" != "$id" ] || continue
+    [ "$(jq -r '.port // empty' "$rec" 2>/dev/null)" != "$port" ] || { echo "port $port is cell $other's"; return; }
+  done
+  if ss -Hltn "sport = :$port" 2>/dev/null | grep -q .; then
+    if sc is-active --quiet "fff-cell@$id.service" && [ "$(jq -r '.port // empty' "$FFF_CELLS_ETC/$id/cell.json" 2>/dev/null)" = "$port" ]; then return; fi
+    echo "port $port is in use by another service ($(ss -Hltnp "sport = :$port" 2>/dev/null | grep -o 'users:(("[^"]*"' | head -n 1 | cut -d'"' -f2))"
+  fi
+}
+
+# url_ok URL ID: URL is exactly http(s)://host[:port]/p/<ID>.
+url_ok() { [[ $1 =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/p/([a-z0-9-]+)$ ]] && [ "${BASH_REMATCH[2]}" = "$2" ]; }
+
+# clean_name TEXT: printable characters only (no control, format, separator-line or private-use ones), at most 64.
+# (A jq without Unicode classes: ASCII's printable characters only.)
+clean_name() {
+  jq -rn --arg s "$1" '$s | gsub("[\\p{C}\\p{Zl}\\p{Zp}]"; "") | gsub("^\\s+|\\s+$"; "") | .[0:64]' 2>/dev/null ||
+    printf '%s' "$1" | LC_ALL=C tr -cd '[:print:]' | cut -c1-64
+}
+
+# as_cell ID CMD...: CMD as the cell's account, in /, with nothing of root's environment but PATH.
+as_cell() {
+  local id=$1
+  shift
+  (cd / && runuser -u "fff-$id" -- env -i PATH="$PATH" HOME="$PROJECTS/$id/home" LANG=C.UTF-8 "$@")
+}
+# cell_write ID FILE: stdin to FILE whole (a temp file and a rename), 0600, written by the cell's account; only when it
+# differs. Prints "changed" when it wrote.
+cell_write() {
+  # shellcheck disable=SC2016 # expands in the inner sh, as the cell
+  as_cell "$1" sh -c 'umask 077 && t=$(mktemp "${1%/*}/.${1##*/}.XXXXXX") && cat >"$t" || { rm -f "$t"; exit 1; }
+    if cmp -s "$t" "$1"; then rm -f "$t"; else mv -f "$t" "$1" && echo changed || { rm -f "$t"; exit 1; }; fi' _ "$2"
+}
+
+# ensure_account ID: the system account fff-<ID> (no login, no password, its own group, not in fff's), made when missing.
+# An account of that name that is not a cell's (its GECOS says whose it is) is refused: fff-ops, fff-agent, anything else.
+ensure_account() {
+  local id=$1 u=fff-$1 want gecos uid
+  want=$(cell_gecos "$id")
+  if id "$u" >/dev/null 2>&1; then
+    gecos=$(getent passwd "$u" | cut -d: -f5)
+    [ "$gecos" = "$want" ] || die "an account $u exists that is not this cell's (\"$gecos\"): refused"
+  else
+    ! getent group "$u" >/dev/null 2>&1 || die "a group $u exists without its account: refused (a leftover? remove it by hand first)"
+    useradd --system --user-group --home-dir "$PROJECTS/$id/home" --no-create-home --shell /usr/sbin/nologin --comment "$want" "$u" >&2 ||
+      die "useradd $u failed"
+    log "made the account $u"
+  fi
+  uid=$(id -u "$u") || die "no account $u"
+  [ "$uid" != 0 ] || die "$u has uid 0"
+  [ "$uid" != "$(id -u "$FFF_USER")" ] || die "$u has $FFF_USER's uid"
+  if id -nG "$u" | tr ' ' '\n' | matches -xF "$FFF_USER"; then die "$u is in $FFF_USER's group: refused"; fi
+  passwd -l "$u" >/dev/null 2>&1 || true
+  # Through $FFF_ROOT (root:fff 1770) to its own folder, reading nothing there (the build account's way, ensure_build_user).
+  # The running cell does not need it: its unit puts an empty $FFF_ROOT in front of everything but the release and its folder.
+  command -v setfacl >/dev/null || die "setfacl is missing (the acl package: the guest install.sh installs it)"
+  setfacl -m "u:$u:--x" "$FFF_ROOT" || die "setfacl on $FFF_ROOT failed"
+}
+
+# hub_closed: the hub's own folders are closed to every other account before a cell's account can pass through $FFF_ROOT
+# (they are made 0700, fff_dir, but one opened by hand would be readable by every cell). Closed as fff, or refused.
+hub_closed() {
+  local d p m
+  for d in data secrets config home; do
+    p=$FFF_ROOT/$d
+    [ -e "$p" ] || continue
+    [ ! -L "$p" ] || die "$p is a symbolic link: no cell starts until it is the hub's folder again"
+    m=$(stat -c %a "$p")
+    [ $((8#$m & 7)) -ne 0 ] || continue
+    as_fff chmod o-rwx -- "$p" || die "$p is open to other accounts ($m) and could not be closed: no cell starts"
+    log "closed $p to other accounts (it was $m)"
+  done
+}
+
+# make_folder ID: $PROJECTS (root's, 0711) and the cell's folder (its account's, 0700) with config, data, secrets, home.
+make_folder() {
+  local id=$1 u=fff-$1 d=$PROJECTS/$1
+  if [ ! -e "$PROJECTS" ] && [ ! -L "$PROJECTS" ]; then mkdir -m 0711 -- "$PROJECTS"; fi
+  # fff may make entries in $FFF_ROOT: a projects folder that is not root's alone is not taken over, it is refused.
+  { [ ! -L "$PROJECTS" ] && [ -d "$PROJECTS" ] && root_owned "$PROJECTS"; } || die "$PROJECTS is not root's folder (a link, a file, or another's): refused"
+  chmod 0711 -- "$PROJECTS"
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then mkdir -m 0700 -- "$d"; fi
+  { [ ! -L "$d" ] && [ -d "$d" ]; } || die "$d is not a folder"
+  # Only root writes in $PROJECTS, so nothing can swap the folder for a link between the check and the chown.
+  (cd -P -- "$PROJECTS" && [ "$(pwd -P)" = "$PROJECTS" ] && chown -h "$u:$u" -- "./$id" && chmod 0700 -- "./$id") || die "could not give $d to $u"
+  # shellcheck disable=SC2016 # expands in the inner sh, as the cell
+  as_cell "$id" sh -c 'umask 077 && cd "$1" && mkdir -p config data secrets home && chmod 0700 config data secrets home' _ "$d" ||
+    die "could not make $d's folders as $u"
+}
+
+# copy_secret ID: the hub's secret for the cell ($FFF_ROOT/secrets/cells/<id>, written by the hub before its request) to
+# the cell's secrets/hub-secret. Read as fff, written as the cell through stdin, never printed or put in an argument.
+copy_secret() {
+  local id=$1 src=$FFF_ROOT/secrets/cells/$1 secret
+  no_link "$src" "reading the hub's secret for $id" || die "the hub's secret for $id is behind a symbolic link: refused"
+  secret=$(as_fff head -c 200 -- "$src" 2>/dev/null) || die "the hub has made no secret for $id ($src): it makes one before it asks"
+  [[ $secret =~ ^[0-9a-f]{64}$ ]] || die "the hub's secret for $id is not 64 hex digits: refused"
+  printf '%s\n' "$secret" | cell_write "$id" "$PROJECTS/$id/secrets/hub-secret" || die "could not write $id's hub-secret"
+}
+
+# vault_key ID: the cell's own vault key, root's alone, made once and never printed.
+vault_key() {
+  local k=$FFF_CELLS_ETC/$1/vault.key
+  install -d -m 0700 -o root -g root "$FFF_CELLS_ETC" "$FFF_CELLS_ETC/$1"
+  if [ ! -s "$k" ]; then
+    (umask 077 && head -c 32 /dev/urandom | base64 >"$k")
+    log "made $1's vault key"
+  fi
+  chown root:root "$k"
+  chmod 0600 "$k"
+}
+
+# write_config ID PORT NAME URL: config.json only when missing; else its cellMode and publicUrl again (a port that differs
+# from the request's is refused: a cell's port does not move here). Prints "changed" when it wrote.
+write_config() {
+  local id=$1 port=$2 name=$3 url=$4 d=$PROJECTS/$1 cfg cm have
+  cfg=$d/config/config.json
+  cm=$(jq -cn --arg id "$id" --arg s "$d/secrets/hub-secret" '{project: $id, hubPeer: "loopback", secretFile: $s}')
+  if ! as_cell "$id" test -e "$cfg"; then
+    jq -n --argjson port "$port" --arg d "$d" --arg name "$name" --arg url "$url" --argjson cm "$cm" '{
+      port: $port, host: "127.0.0.1", trustProxy: false, publicUrl: $url,
+      dataDir: ($d + "/data"), sandboxRoot: ($d + "/sandboxes"), standingRoot: ($d + "/agents"),
+      repo: {url: "", basePath: ($d + "/base"), refreshMinutes: 0},
+      project: {name: $name},
+      cellMode: $cm,
+      limits: {minFreeRamGB: 0}, hostDiskPaths: [], review: {root: ($d + "/review")},
+      providers: {ffbox: {enabled: false}}
+    }' | cell_write "$id" "$cfg" || die "could not write $cfg"
+    return 0
+  fi
+  have=$(as_cell "$id" jq -r '.port // empty' "$cfg" 2>/dev/null) || die "$cfg does not parse: repair it by hand (it is never overwritten)"
+  [ "$have" = "$port" ] || die "$id's config.json has port $have, not $port: refused (a cell's port does not change here)"
+  # shellcheck disable=SC2016 # expands in the inner sh, as the cell
+  as_cell "$id" sh -c 'umask 077 && t=$(mktemp "${1%/*}/.config.XXXXXX") &&
+    jq --argjson cm "$2" --arg url "$3" ".cellMode = \$cm | if \$url != \"\" then .publicUrl = \$url else . end" "$1" >"$t" || { rm -f "$t"; exit 1; }
+    if cmp -s "$t" "$1"; then rm -f "$t"; else cp -p --remove-destination "$1" "$1.prev" && mv -f "$t" "$1" && echo changed || { rm -f "$t"; exit 1; }; fi' _ "$cfg" "$cm" "$url" ||
+    die "could not repair $cfg"
+}
+
+# record ID PORT NAME STATE: root's record of the cell.
+record() {
+  [[ $2 =~ ^[0-9]+$ ]] || die "cell $1: no port to record ($2)"
+  jq -n --arg id "$1" --argjson port "$2" --arg name "$3" --arg state "$4" --arg at "$(date -u +%FT%TZ)" \
+    '{id: $id, port: $port, name: $name, state: $state, at: $at}' | write_file "$FFF_CELLS_ETC/$1/cell.json" 0600 >/dev/null
+}
+rec_get() { jq -r ".$2 // empty" "$FFF_CELLS_ETC/$1/cell.json" 2>/dev/null || true; }
+
+cell_health() { curl -fsS -m 5 "http://127.0.0.1:$1/api/health" >/dev/null 2>&1; }
+# wait_health ID PORT: the cell's unit runs and answers /api/health within CELL_HEALTH_WAIT_SEC; else fails at once when the
+# unit failed, or at the end.
+wait_health() {
+  local id=$1 port=$2 t0
+  t0=$(date +%s)
+  while [ $(($(date +%s) - t0)) -lt "$CELL_HEALTH_WAIT_SEC" ]; do
+    if sc is-active --quiet "fff-cell@$id.service" && cell_health "$port"; then return 0; fi
+    if sc is-failed --quiet "fff-cell@$id.service"; then return 1; fi
+    sleep 2
+  done
+  return 1
+}
+
+cmd_create() {
+  local id=${1:-} port="" name="" url="" p changed="" out
+  [ -n "$id" ] || die "fff-cell create ID --port N [--name NAME] [--public-url URL]"
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) port=${2:-}; shift ;;
+      --name) name=${2:-}; shift ;;
+      --public-url) url=${2:-}; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  p=$(id_problem "$id")
+  [ -z "$p" ] || die "$p"
+  [ -n "$port" ] || die "--port N is required ($PORT_MIN-$PORT_MAX)"
+  p=$(port_problem "$id" "$port")
+  [ -z "$p" ] || die "$p"
+  [ -z "$url" ] || url_ok "$url" "$id" || die "--public-url is exactly http(s)://host[:port]/p/$id"
+  name=$(clean_name "$name")
+  [ -n "$name" ] || name=$id
+  take_lock
+  # Again under the lock: another create may have taken the port meanwhile.
+  p=$(port_problem "$id" "$port")
+  [ -z "$p" ] || die "$p"
+  [ ! -d "$PROJECTS/$id" ] || log "cell $id exists: repairing it (nothing is wiped)"
+  ensure_account "$id"
+  make_folder "$id"
+  vault_key "$id"
+  out=$(copy_secret "$id") || exit 1
+  [ -z "$out" ] || changed+=" hub-secret"
+  out=$(write_config "$id" "$port" "$name" "$url") || exit 1
+  [ -z "$out" ] || changed+=" config.json"
+  # Recorded (and its port taken) once its folder, secret and config are there.
+  record "$id" "$port" "$name" active
+  hub_closed
+  sc reset-failed "fff-cell@$id.service" >/dev/null 2>&1 || true
+  if [ -n "$changed" ] && sc is-active --quiet "fff-cell@$id.service"; then
+    log "cell $id:$changed changed; restarting it"
+    out=$(sc enable "fff-cell@$id.service" 2>&1) || die "could not enable fff-cell@$id.service: ${out##*$'\n'}"
+    out=$(sc restart "fff-cell@$id.service" 2>&1) || die "fff-cell@$id.service did not restart: ${out##*$'\n'} (journalctl -u fff-cell@$id)"
+  else
+    out=$(sc enable --now "fff-cell@$id.service" 2>&1) || die "fff-cell@$id.service did not start: ${out##*$'\n'} (journalctl -u fff-cell@$id)"
+  fi
+  wait_health "$id" "$port" || die "fff-cell@$id.service did not answer /api/health on 127.0.0.1:$port within $CELL_HEALTH_WAIT_SEC s (journalctl -u fff-cell@$id)"
+  log "cell $id runs on 127.0.0.1:$port as fff-$id"
+}
+
+cmd_archive() {
+  local id=${1:-} p out
+  [ $# -eq 1 ] || die "fff-cell archive ID"
+  p=$(id_problem "$id")
+  [ -z "$p" ] || die "$p"
+  [ -f "$FFF_CELLS_ETC/$id/cell.json" ] || die "there is no cell $id"
+  take_lock
+  out=$(sc disable --now "fff-cell@$id.service" 2>&1) || die "could not stop fff-cell@$id.service: ${out##*$'\n'}"
+  record "$id" "$(rec_get "$id" port)" "$(rec_get "$id" name)" archived
+  log "cell $id archived: its unit is stopped and disabled; $PROJECTS/$id, the account fff-$id and its key stay"
+}
+
+cmd_list() {
+  local rec id
+  printf '%-22s %-5s %-9s %-10s %s\n' ID PORT STATE UNIT NAME
+  for rec in "$FFF_CELLS_ETC"/*/cell.json; do
+    [ -f "$rec" ] || continue
+    id=$(basename "$(dirname "$rec")")
+    printf '%-22s %-5s %-9s %-10s %s\n' "$id" "$(rec_get "$id" port)" "$(rec_get "$id" state)" \
+      "$(sc is-active "fff-cell@$id.service" 2>/dev/null || true)" "$(rec_get "$id" name)"
+  done
+}
+
+cmd_status() {
+  local id=${1:-} port h
+  [ $# -eq 1 ] || die "fff-cell status ID"
+  [ -z "$(id_problem "$id")" ] || die "$(id_problem "$id")"
+  [ -f "$FFF_CELLS_ETC/$id/cell.json" ] || die "there is no cell $id"
+  port=$(rec_get "$id" port)
+  echo "cell $id: $(rec_get "$id" name)"
+  echo "  record:  port $port, $(rec_get "$id" state) since $(rec_get "$id" at)"
+  echo "  unit:    fff-cell@$id.service $(sc is-active "fff-cell@$id.service" 2>/dev/null || true), $(sc is-enabled "fff-cell@$id.service" 2>/dev/null || true)"
+  echo "  folder:  $(stat -c '%U %a' "$PROJECTS/$id" 2>/dev/null || echo missing) $PROJECTS/$id"
+  echo "  key:     $(stat -c '%U %a' "$FFF_CELLS_ETC/$id/vault.key" 2>/dev/null || echo missing) $FFF_CELLS_ETC/$id/vault.key"
+  if h=$(curl -fsS -m 5 "http://127.0.0.1:$port/api/health" 2>/dev/null); then
+    echo "  health:  answers ($(printf '%s' "$h" | jq -r '"sha \(.sha // "?")"' 2>/dev/null || echo '?'))"
+  else
+    echo "  health:  no answer on 127.0.0.1:$port"
+  fi
+}
+
+# answer ID ACTION OK ERROR: the result the hub reads (data/cell-results/<id>.json, fff's, 0600, whole).
+answer() {
+  local ok=false
+  [ "$3" != ok ] || ok=true
+  jq -n --arg action "$2" --arg id "$1" --argjson ok "$ok" --arg error "$4" --arg at "$(date -u +%FT%TZ)" \
+    '{v: 1, action: $action, id: $id, ok: $ok} + (if $ok then {} else {error: $error} end) + {at: $at}' | fff_write "$RES_DIR/$1.json" ||
+    warn "could not write the result for $1"
+}
+
+# request_problem ID: why the request on stdin (its id is ID, from the file name) is malformed, or nothing.
+request_problem() {
+  jq -r --arg id "$1" '
+    if type != "object" then "not a JSON object"
+    elif .v != 1 then "v is not 1"
+    elif (.action == "create" or .action == "archive") | not then "action is neither create nor archive"
+    elif .id != $id then "its id is not its file name"
+    elif .action == "create" and ((.port | type) != "number" or .port != (.port | floor) or .port < 7411 or .port > 7499) then "port is not a whole number in 7411-7499"
+    elif .action == "create" and (.publicUrl | type) != "string" then "publicUrl is not a string"
+    elif (.name // "" | type) != "string" then "name is not a string"
+    else "" end' 2>/dev/null || echo "not JSON"
+}
+
+# apply_one FILE: one request, answered, then removed (unless the hub replaced it meanwhile: the next run takes that one).
+apply_one() {
+  local f=$1 base id raw now p action="" port name url errf rc err
+  base=${f##*/}
+  id=${base%.json}
+  if ! [[ $id =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]]; then
+    warn "cell request $base: its name is not a cell id; removed without an answer"
+    as_fff rm -f -- "$f" || true
+    return 0
+  fi
+  raw=$(as_fff head -c 8193 -- "$f" 2>/dev/null) || raw=""
+  if [ "${#raw}" -gt 8192 ]; then
+    p="the request is over 8 KiB"
+  else
+    p=$(printf '%s' "$raw" | request_problem "$id")
+  fi
+  if [ -z "$p" ]; then
+    action=$(printf '%s' "$raw" | jq -r .action)
+    p=$(id_problem "$id")
+  fi
+  if [ -z "$p" ] && [ "$action" = create ]; then
+    port=$(printf '%s' "$raw" | jq -r .port)
+    url=$(printf '%s' "$raw" | jq -r .publicUrl)
+    name=$(printf '%s' "$raw" | jq -r '.name // ""')
+    url_ok "$url" "$id" || p="publicUrl is not exactly http(s)://host[:port]/p/$id"
+  fi
+  if [ -n "$p" ]; then
+    log "cell request $base: refused: $p"
+    answer "$id" "$action" no "malformed request: $p"
+  else
+    log "cell request $base: $action $id"
+    errf=$(mktemp)
+    rc=0
+    if [ "$action" = create ]; then
+      "$SELF" create "$id" --port "$port" --name "$name" --public-url "$url" 2>"$errf" || rc=$?
+    else
+      "$SELF" archive "$id" 2>"$errf" || rc=$?
+    fi
+    cat "$errf" >&2
+    if [ "$rc" = 0 ]; then
+      answer "$id" "$action" ok ""
+    else
+      err=$(sed -n 's/.* fff: ERROR: //p' "$errf" | tail -n 1 | tr -cd '[:print:]' | cut -c1-300)
+      answer "$id" "$action" no "${err:-fff-cell $action exited $rc}"
+    fi
+    rm -f "$errf"
+  fi
+  now=$(as_fff head -c 8193 -- "$f" 2>/dev/null) || now=""
+  if [ "$now" = "$raw" ]; then as_fff rm -f -- "$f" || warn "could not remove $f"; else log "cell request $base was replaced meanwhile: left for the next run"; fi
+}
+
+cmd_apply() {
+  local f n=0
+  [ -d "$REQ_DIR" ] || { log "no cell requests ($REQ_DIR does not exist)"; return 0; }
+  no_link "$REQ_DIR/x" "reading the cell requests" || return 0
+  fff_dir "$RES_DIR" || { warn "no folder for the results: the requests stay"; return 0; }
+  take_lock
+  while IFS= read -r -d '' f; do
+    n=$((n + 1))
+    apply_one "$f" || warn "cell request ${f##*/}: $?"
+  done < <(find "$REQ_DIR" -mindepth 1 -maxdepth 1 -type f -name '*.json' ! -name '.*' -print0 | sort -z)
+  log "cell requests: $n answered"
+}
+
+cmd_restart_running() {
+  local u id port failed=()
+  take_lock
+  while read -r u; do
+    [ -n "$u" ] || continue
+    id=${u#fff-cell@}
+    id=${id%.service}
+    port=$(rec_get "$id" port)
+    log "cell $id: restarting it onto the current release"
+    if ! sc try-restart "$u"; then failed+=("$id (the restart failed)"); continue; fi
+    if [ -z "$port" ] || ! wait_health "$id" "$port"; then failed+=("$id (no /api/health within $CELL_HEALTH_WAIT_SEC s)"); continue; fi
+    log "cell $id answers again"
+  done < <(sc list-units 'fff-cell@*.service' --state=active --no-legend --plain 2>/dev/null | awk '{print $1}')
+  if [ "${#failed[@]}" -gt 0 ]; then
+    warn "cells that did not come back after the deploy: ${failed[*]}"
+    tell_dispatcher "[cells] After the deploy these project cells did not come back: ${failed[*]}. The hub is not affected. (fffctl cell status ID; journalctl -u fff-cell@ID)" || true
+  fi
+  return 0
+}
+
+case "${1:-help}" in
+  create) shift; cmd_create "$@" ;;
+  archive) shift; cmd_archive "$@" ;;
+  list) cmd_list ;;
+  status) shift; cmd_status "$@" ;;
+  apply) cmd_apply ;;
+  restart-running) cmd_restart_running ;;
+  -h | --help | help) usage ;;
+  *) die "unknown command $1 (fff-cell help)" ;;
+esac

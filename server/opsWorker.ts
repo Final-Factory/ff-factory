@@ -160,6 +160,9 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     ops: ['off', 'warn'],
     grant: "off or warn only: agents start as the portal's account again, as before w5598; turning it on stays a person's",
   },
+  // The project cells (w8913 S2c, deploy/vm/guest/fff-cell): list and status read; making, archiving and applying the hub's
+  // requests are root's through the portal's request files or a person's.
+  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running'] },
   help: { allowed: [''], changes: [] },
   units: { allowed: ['', '--check'], changes: [] },
   logs: { allowed: ['', 'N'], changes: ['-f'] },
@@ -221,7 +224,7 @@ function confSetProblem(key: string | undefined, value: string | undefined): str
 }
 
 /** The commands whose first word after them is a form: the guard checks that word (fff-ops-priv checks every word). */
-const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'apikey', 'scrub-secrets', 'user'];
+const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'apikey', 'scrub-secrets', 'user', 'cell'];
 
 /** scp's and sftp's options that take a value (OpenSSH's getopt strings). */
 const COPY_VALUE_OPTS = { scp: 'cDFiJloPSX', sftp: 'BbcDFiJloPRSX' };

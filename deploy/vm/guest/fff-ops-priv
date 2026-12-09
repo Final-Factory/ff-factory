@@ -270,6 +270,18 @@ case "${1:-help}" in
       *) refuse "agents [status] | off | warn (turning the agents' account on is a person's: fffctl agents on)" ;;
     esac
     ;;
+  cell)
+    # Read only (w8913 S2c): the project cells' table, one cell's state, the usage. Making or archiving a cell is the hub's
+    # (its request files) or a person's (sudo fffctl cell create).
+    case "${2:-}" in
+      list | help) [ $# -eq 2 ] || refuse "cell $2 takes nothing more"; exec "$FFFCTL" cell "$2" ;;
+      status)
+        [ $# -eq 3 ] && [[ $3 =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || refuse "cell status ID (an id: lower-case letters, digits and -)"
+        exec "$FFFCTL" cell status "$3"
+        ;;
+      *) refuse "cell list | cell status ID | cell help (create, archive and apply are a person's or the hub's)" ;;
+    esac
+    ;;
   fence-check)
     # Read only (w5506): opens as the portal's account and counts credential names; never prints a value. No option.
     [ $# -eq 1 ] || refuse "fence-check takes nothing more"
