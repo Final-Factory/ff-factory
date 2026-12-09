@@ -13,7 +13,7 @@ import { Identity } from './identity.ts';
 import { PERSONAL_TOOLS, beltFor } from './belts.ts';
 import { OPS_ID } from './opsWorker.ts';
 import { crossOwnerLine, delegationConstraints, DispatcherChatRefused, DISPATCHER_CHAT_REFUSED, FILINGS_PER_MESSAGE, loopGuards, FOLLOW_UPS_PER_MESSAGE, MESSAGES_PER_PERSON, OFFLINE_NOTICE_MS, offlineNoticeMs, OWNER_LOOP_MESSAGES_PER_HOUR, PERSON_MESSAGE_CHARS, personMessage, toldOf, unpushedText, type Orchestrators } from './orchestrators.ts';
-import { configPath, type Config } from './config.ts';
+import { configPath, ownerLine, SENDER_RULE, VOICE_RULE, type Config } from './config.ts';
 import { memoryDirFor } from './orchestratorMemory.ts';
 import { handoverNote, isOpen, requestAsFiled, requestNotice } from './work.ts';
 import { BlockerWatch, compileErrorsIn, COMPILE_READ_MS, ghCompileVerdict, ghMerge, MERGE_TRIES, notMergeableRefusal, remergeJob, REPORTED_WAIT_MS } from './blockerWatch.ts';
@@ -26,7 +26,7 @@ import { diskWaitIn, handUpLive, handUpsPending, holdsOf, portalWaitIn, requestW
 import { latestLine } from '../shared/latestLine.ts';
 import { CARDS_MARK, HELD_MARK, JOINED_MARK, RELAYED_MARK, inPersonWords } from '../shared/conditional.ts';
 import { personMessageView } from '../shared/personMessage.ts';
-import { ANSWER_EXCERPT_CHARS, answeredText, answerExcerpt, splitReply, splitSent } from '../shared/replies.ts';
+import { ANSWER_EXCERPT_CHARS, answeredText, answerExcerpt, splitReply, splitSent, VOICE_LINE } from '../shared/replies.ts';
 import { forYouId, splitForYou } from '../shared/forYou.ts';
 import { blockerName, gatesOf, type PrHealth } from '../shared/blockers.ts';
 import { answersText } from '../shared/questionCard.ts';
@@ -1354,4 +1354,16 @@ test("w5896: FF Factory's own notices joining a person's turn leave it theirs; t
   assert.equal(inTurn.isError, true);
   assert.match(inTurn.text, /another person's or a relayed text[^]*is not in any message of Lothsahn's own/);
   assert.ok(heard(loth.info.id, '[via FFBox').at(-1)!.text.endsWith(RELAYED_MARK));
+});
+
+test('w8923: the orchestrator brief, the dispatcher brief and every worker brief say how to read a [voice] message', async (t) => {
+  const { agents } = await setupOnMachine(t, { people: OWNERS });
+  const brief = (agents as unknown as { personalBrief(r: Requester): string }).personalBrief(BEN);
+  assert.ok(brief.includes(`- Voice messages (w8923): ${VOICE_RULE}`), 'the personal brief carries the rule');
+  assert.match(brief, /When you brief a worker on such a message, say its words came by voice/);
+  // Workers, the dispatcher and standing agents read it through ownerLine, beside the sender rule.
+  assert.ok(ownerLine({ ownerName: 'Ben' }).includes(`${SENDER_RULE} ${VOICE_RULE}`));
+  assert.ok(ownerLine({}).includes(VOICE_RULE));
+  assert.match(VOICE_RULE, /^A message, or quoted or relayed text, that starts "\[voice: transcribed from speech; …\]"/);
+  assert.ok(VOICE_LINE.startsWith('[voice: transcribed from speech; '), 'the rule quotes the line the page sends');
 });

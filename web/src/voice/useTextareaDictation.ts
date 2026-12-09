@@ -18,6 +18,8 @@ export function useTextareaDictation(opts: {
   setValue: (v: string) => void;
   ref: RefObject<Box | null>;
   onAutoSend?: (text: string) => void;
+  /** Called when a transcript goes into the box (or is auto-sent): the message is dictated, at least in part (w8923). */
+  onDictated?: () => void;
 }): {
   d: Dictation;
   /** Spread onto the box. */
@@ -68,7 +70,8 @@ export function useTextareaDictation(opts: {
   };
 
   const d = useDictation((t, { autoSend }) => {
-    const { setValue, ref, onAutoSend } = latest.current;
+    const { setValue, ref, onAutoSend, onDictated } = latest.current;
+    if (t.trim()) onDictated?.();
     const L = live.current;
     live.current = null;
     const value = L ? L.base : latest.current.value;

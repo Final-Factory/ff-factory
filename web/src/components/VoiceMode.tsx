@@ -15,7 +15,8 @@ export function useVoiceMode(session: SessionInfo) {
     const c = new VoiceModeController({
       sessionId: session.id,
       send: async (text) => {
-        const r = await api.sendMessage(session.id, text);
+        // Voice mode's every message is speech (w8923): the orchestrator reads it with the voice line.
+        const r = await api.sendMessage(session.id, text, undefined, undefined, undefined, undefined, true);
         if (r?.note) toast(r.note);
         return true;
       },
