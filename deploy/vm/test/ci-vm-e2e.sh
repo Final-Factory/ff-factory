@@ -749,7 +749,10 @@ cell_result() { # ID SEEN: the newest answer, once the request is gone and the h
   wait_for 30 "the hub reading the answer for $1" g "sudo test ! -e /srv/fff/data/cell-results/$1.json"
   cell_answers "$1" | tail -n 1
 }
-cell_log() { g 'sudo journalctl -u fff-cell-apply.service --no-pager -o cat -n 40'; }
+cell_log() { # the apply unit's journal, and the cell's own unit (status and journal) when it is there
+  g 'sudo journalctl -u fff-cell-apply.service --no-pager -o cat -n 40'
+  g 'sudo systemctl status --no-pager -l fff-cell@e2e-cell.service; sudo journalctl -u fff-cell@e2e-cell.service -b --no-pager -o short-precise -n 120' || true
+}
 seen=$(cell_answers e2e-cell | wc -l)
 cell_request create e2e-cell 7411
 res=$(cell_result e2e-cell "$seen")

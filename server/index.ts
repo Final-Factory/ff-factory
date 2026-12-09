@@ -1387,10 +1387,14 @@ const batchReverts = new BatchReverts({
   },
   // The culprit's request hears a revert FF Factory cannot merge and reverts by hand (w7779's review).
   toRequest: (id, a) => agents.orchestrators.revertFailed(id, a),
-}).start();
+});
+// w8913: the game repo's and ffu's CI watches are the hub's (Final Factory's): a cell would act on those repos with the
+// machine's gh login (a BEAST trial cell tried to open three ffu reverts), so none of them starts there.
+if (!cellSkips('batch reverts')) batchReverts.start();
 // A red master batch of the game repo goes back to the culprit PR's request as an urgent request to land the fix again,
 // after FF Factory opened the revert (w1180, w7754, docs/intake.md).
-const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
+const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts });
+if (!cellSkips('master batch watch')) masterBatch.start();
 // w5914: a worker's "no other route" for a shell command files a request to build that route, and the waiting cards are
 // denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
 const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
@@ -1399,9 +1403,12 @@ const ffuPostMerge = new FfuPostMergeWatch({
   cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts,
   // w7904: the culprit job's verdict labels the red main run's failures in the per-test history.
   onVerdict: (repo, v) => void testHistory.idle().then(() => testHistory.noteMainVerdict(repo, v)).catch((e: Error) => console.warn(`test history: ffu verdict: ${e.message}`)),
-}).start();
-const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) }).start();
-const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) }).start();
+});
+if (!cellSkips('ffu post-merge watch')) ffuPostMerge.start();
+const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) });
+if (!cellSkips('CI test history')) testHistoryCi.start();
+const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) });
+if (!cellSkips('gate tuning')) gateTuning.start();
 
 let lastSystem: SystemStats | undefined;
 
@@ -2851,7 +2858,8 @@ const voice = new VoiceService(cfg, () => buildVoicePrompt(vocabulary()), {
   transcribe: (machine, req, timeoutMs) => machines.transcribeOn(machine, req, timeoutMs),
   warm: (machine) => machines.warmVoice(machine),
 });
-voice.autoInstall();
+// w8913: not in a cell, which would download and install its own Whisper (GBs of CUDA wheels on BEAST) at its first start.
+if (!cellSkips('voice auto-install')) voice.autoInstall();
 
 let specCache: { at: number; names: string[] } | undefined;
 /** Names Whisper should know, from the current state: sandboxes, machines, agents, recent specs. */

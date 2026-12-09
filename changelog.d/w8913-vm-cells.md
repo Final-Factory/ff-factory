@@ -8,3 +8,7 @@
   `projects`, and the restore drill checks one cell. Docs: docs/multi-project.md 4.7 "As built (S2c)", deploy/vm/RUNBOOK.md
   section 11. Tests: deploy/vm/test/fff-units.test.sh (the cell units), ci-vm-e2e.sh (a cell made, refused and archived
   through request files), server/opsFffctlForms.test.ts (`cell list` and `cell status` are the ops worker's).
+- **A cell runs none of Final Factory's CI watches** (w8913, S2c). Batch reverts, the master batch watch, the ffu
+  post-merge watch, CI test history and gate tuning start on the hub only, and a cell does not install voice by itself.
+  A failed cell's answer names the line in its journal that says why, and its account trusts the release in git as fff's
+  does.

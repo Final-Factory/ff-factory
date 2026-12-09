@@ -489,6 +489,8 @@ to turn off.
 | FFBox provider (`/provider`) and Max | index.ts:364-366 | off, and not proxied |
 | Intake (nightly, FFBox, Discord), bug threads, lab fixtures | index.ts:732, :1103-1143 | off |
 | Outside watch, host health, path health, unit watchdog | index.ts:538, :965, :1042, :1067 | off: they watch the host |
+| Batch reverts, the master batch watch, the ffu post-merge watch, CI test history, gate tuning | index.ts (`cellSkips`) | off (S2c): they act on Final Factory's repos with the machine's gh login. A cell started on BEAST with them on tried to open three ffu reverts (GitHub refused each, a merge conflict) |
+| Voice's automatic install | index.ts (`voice.autoInstall`) | off (S2c): it downloads Whisper and its CUDA wheels; the Install button still can |
 | Backup trigger | the host's | off |
 | Push keys and subscriptions | notify.ts:72-79 | off: the hub's (§4.9) |
 | Logins, passwords, API keys, device approval | auth.ts | off: the hub's |

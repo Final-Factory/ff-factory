@@ -97,6 +97,16 @@ as_cell() {
   shift
   (cd / && runuser -u "fff-$id" -- env -i PATH="$PATH" HOME="$PROJECTS/$id/home" LANG=C.UTF-8 "$@")
 }
+# git_trust ID: the cell's git reads root's clone and releases (the server's version and bundles) as fff's does
+# (fff-update ensure_repo): the same safe.directory entries, in the cell's own ~/.gitconfig. Without them git refuses
+# the root-owned release ("dubious ownership").
+git_trust() {
+  local w
+  for w in "$REPO" "$RELEASES/*"; do
+    as_cell "$1" git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$w" ||
+      as_cell "$1" git config --global --add safe.directory "$w" || die "could not add $w to $1's safe.directory"
+  done
+}
 # cell_write ID FILE: stdin to FILE whole (a temp file and a rename), 0600, written by the cell's account; only when it
 # differs. Prints "changed" when it wrote.
 cell_write() {
@@ -219,6 +229,27 @@ record() {
 rec_get() { jq -r ".$2 // empty" "$FFF_CELLS_ETC/$1/cell.json" 2>/dev/null || true; }
 
 cell_health() { curl -fsS -m 5 "http://127.0.0.1:$1/api/health" >/dev/null 2>&1; }
+# cell_why ID: why the cell's unit stopped, for its answer and the admin's page: the last line its journal holds this boot
+# that is not systemd's routine (starting, stopping, restart counts), cut to 200 characters; empty when there is none.
+cell_why() {
+  local lines line
+  lines=$(journalctl -u "fff-cell@$1.service" -b --no-pager -o cat -n 80 2>/dev/null |
+    grep -Ev '^(Started|Starting|Stopped|Stopping|Consumed) |Scheduled restart job|Start request repeated too quickly|^fff-cell@.*: (Deactivated successfully|Failed with result|Main process exited)|Failed to start fff-cell@|^Node\.js v|^[[:space:]]+at |^[[:space:]]*[{}^]?[[:space:]]*$' || true)
+  # An error's own line (Node's "Error: EACCES ...", systemd's "Failed at step CHDIR ...") before the last line of all.
+  line=$(printf '%s\n' "$lines" | grep -E 'Error|error|ERR_|EACCES|EPERM|ENOENT|denied|Failed at step|status=' | tail -n 1)
+  [ -n "$line" ] || line=$(printf '%s\n' "$lines" | tail -n 1)
+  printf '%s' "$line" | tr -d '\000-\037' | cut -c 1-200
+}
+# health_problem ID PORT: what wait_health found wrong, for die.
+health_problem() {
+  local why
+  why=$(cell_why "$1")
+  if sc is-failed --quiet "fff-cell@$1.service"; then
+    echo "fff-cell@$1.service failed before it answered /api/health on 127.0.0.1:$2${why:+: $why}"
+  else
+    echo "fff-cell@$1.service did not answer /api/health on 127.0.0.1:$2 within $CELL_HEALTH_WAIT_SEC s${why:+ (its journal: $why)}"
+  fi
+}
 # wait_health ID PORT: the cell's unit runs and answers /api/health within CELL_HEALTH_WAIT_SEC; else fails at once when the
 # unit failed, or at the end.
 wait_health() {
@@ -260,6 +291,7 @@ cmd_create() {
   [ ! -d "$PROJECTS/$id" ] || log "cell $id exists: repairing it (nothing is wiped)"
   ensure_account "$id"
   make_folder "$id"
+  git_trust "$id"
   vault_key "$id"
   out=$(copy_secret "$id") || exit 1
   [ -z "$out" ] || changed+=" hub-secret"
@@ -276,7 +308,7 @@ cmd_create() {
   else
     out=$(sc enable --now "fff-cell@$id.service" 2>&1) || die "fff-cell@$id.service did not start: ${out##*$'\n'} (journalctl -u fff-cell@$id)"
   fi
-  wait_health "$id" "$port" || die "fff-cell@$id.service did not answer /api/health on 127.0.0.1:$port within $CELL_HEALTH_WAIT_SEC s (journalctl -u fff-cell@$id)"
+  wait_health "$id" "$port" || die "$(health_problem "$id" "$port") (journalctl -u fff-cell@$id)"
   log "cell $id runs on 127.0.0.1:$port as fff-$id"
 }
 

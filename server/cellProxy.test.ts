@@ -333,7 +333,7 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   // The real cell "gizmo": a portal in cell mode. It holds no people until the hub sends them.
   const cell = await startPortal(t, cellBase, { cellMode: { project: 'gizmo', hubPeer: 'loopback', secretFile: path.join(secrets, 'gizmo') } });
   const off = /cell mode \(gizmo\): off: (.*)/.exec(cell.log())?.[1] ?? '';
-  for (const name of ['Max', 'FFBox provider', 'outside watch', 'lab fixtures', 'path health', 'unit watchdog', 'intake', 'bug threads', 'host health', 'ops worker', 'machine rollout', 'AutoDeploy', 'logins, passwords, API keys and device approval']) {
+  for (const name of ['Max', 'FFBox provider', 'outside watch', 'lab fixtures', 'path health', 'unit watchdog', 'intake', 'bug threads', 'host health', 'ops worker', 'machine rollout', 'AutoDeploy', 'batch reverts', 'master batch watch', 'ffu post-merge watch', 'CI test history', 'gate tuning', 'voice auto-install', 'logins, passwords, API keys and device approval']) {
     assert.ok(off.split('; ').includes(name), `§4.8: ${name} is off in a cell (${off})`);
   }
   for (const line of ['Max: ', 'intake: started', 'ops worker started']) assert.ok(!cell.log().includes(line), `no "${line}" in a cell's log`);
