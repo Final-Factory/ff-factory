@@ -906,8 +906,12 @@ at the hub, and delete a `people.json` login left with none; switch cell mode of
 **As built (S5a)** (the pieces are in §4.6's "As built"). Per instance:
 
 1. Ben adds the tailnet grant for the hub to reach the instance's port.
-2. Ben, as admin, adds the project at the hub: a portal on another computer, its address and its machine. That machine's
-   daemon writes the hub's secret by itself.
+2. The project is added at the hub: a portal on another computer, its address and its machine. Ben may do it in
+   Settings > Projects & People; the ops worker does it with `fffctl project add-remote ID --name NAME --url
+   http://HOST:PORT --machine MACHINE --by ben` (server/projectCli.ts, server/projectAdd.ts: the running hub adds it,
+   sends the machine the secret and checks it reaches the cell's `/api/health`; exit 1 when it does not; again with the
+   same values it adds nothing and checks again). Ben, 2026-12-09: "Can't you just do this? I don't want to have to open
+   the fucking settings and add the stuff." That machine's daemon writes the hub's secret by itself.
 3. The ops worker backs up the instance's folder, runs `node scripts/instance/to-cell.ts --list <instances.json>
    --instance <name> --project <id> --hub-peer <hub tailnet IP> --secret-file <worker root>/secrets/cells/<id>/hub-secret`,
    takes the Funnel or serve entry off, restarts the instance, and dials its daemons at `<hub>/p/<id>`.

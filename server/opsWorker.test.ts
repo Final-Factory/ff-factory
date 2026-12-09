@@ -74,6 +74,9 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'fffctl user admin ben --by ben',
     // w8913: the per-role check (a throwaway member login of its own, deleted after)
     'fffctl user probe --projects final-factory --by ben',
+    // w8913: the hub's projects, and a portal on an enrolled machine added as a remote cell (Ben's Settings form)
+    'fffctl project list',
+    'fffctl project add-remote audiology-demo --name "Audiology demo" --url http://100.86.157.116:8890 --machine beast --by ben',
     // w676: the portal's machine ssh tool, through fff-ops-priv (which takes only --check, --key and --pin)
     'fff-machine-ssh --check',
     'fff-machine-ssh --key',

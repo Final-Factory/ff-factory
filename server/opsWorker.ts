@@ -182,6 +182,13 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     ops: ['delete', 'admin', 'probe'],
     grant: "delete: member logins only, for the person whose job it is (--by ben or lothsahn): never an owner's, never ben's or lothsahn's (server/loginDelete.ts); admin: only `user admin ben --by ben` (w8913); probe: `user probe --projects IDS|none --by ben|lothsahn`, the per-role check, which makes and deletes a member login of its own (w8913)",
   },
+  // w8913: the hub's projects; add-remote is Ben's Settings form for a portal on an enrolled machine ("Can't you just do this?").
+  project: {
+    allowed: ['list'],
+    changes: ['add-remote'],
+    ops: ['add-remote'],
+    grant: 'add-remote: `project add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by ben`, a portal already running on an enrolled machine as a remote cell, for Ben (w8913)',
+  },
   // Secrets already on disk (w1584): the dry run counts them, paths and counts only; the scrub rewrites files (a person's).
   'scrub-secrets': { allowed: ['--dry-run'], changes: [''] },
   migrate: { allowed: ['--help'], changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over'] },
