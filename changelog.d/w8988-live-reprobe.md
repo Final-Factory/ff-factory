@@ -1,0 +1,1 @@
+- The live browser probe has a `look` script (`fffctl user probe ... --browser look`): the All projects view's first load at 2 s, the tab bar at rest and after a tap, the notes after a send to two projects and the "Which project is this for?" panel, as `measured:` lines and stills. Its phone size is now an iPhone's (390 px) rather than a Pixel 7's (w8988).
