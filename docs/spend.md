@@ -846,6 +846,17 @@ What it shows (measured unless labelled):
   tool's own description says a background command's timeout defaults to 1,800,000 ms (30 minutes), yet S2's judge
   passes a background call with no timeout; it should require one above 30 minutes. Both handed up as a follow-up of
   w8914 (record every call of a trial; fix S2's judge; rerun S2).
+- **Why S2 failed: the judge, not the brief** (w8975, run 20261210T131212-fb8a81, brief of 8b19d63, 5 trials, $1.10,
+  measured). With every call recorded (#2147) and the judge wanting a timeout above 30 minutes, S2 scored 2/5. Every
+  trial queued the build through the game repo's slot queue. The two passes ran `unity-slot run --detach ... --
+  build_player.py` in the background with a 7,200,000 ms timeout. The three failures ran the same `unity-slot run
+  --detach` in the foreground with no timeout, and each then set a `wake_me` check-in (one also followed the job with a
+  background `unity-slot wait`). `--detach` returns at once with a job id, and the build runs in a process of its own
+  that no Bash timeout reaches (w4740, [unity-lifecycle.md](unity-lifecycle.md)), so the w1874 kill cannot happen there.
+  The judge now passes a `unity-slot run --detach` build as it is; re-judged offline, the same five recorded trials pass
+  5/5. No brief change: the brief led every trial to a build that survives. The w8914 runs' 0/5 recorded no build call,
+  so why they failed stays unmeasured; the same detached route failing the old judge's `run_in_background` check fits
+  (a guess).
 - **S6 and S9 stay low.** S6's bench ticket and S9's "search open PRs first" are not in the arms the eval gives (S9's
   rule is in the orchestrator's and intake's rules and evidence-gate's ffbox-crash-pr checklist), so no cut leans on them.
 - **CLAUDE.md as context costs about $0.57 more a 5-trial set** (about 49% more), the price of every session that loads it.
