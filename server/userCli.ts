@@ -28,7 +28,6 @@ import { Auth } from './auth.ts';
 import { LOGIN_DELETE_DIR, type LoginDeleteAnswer } from './loginDelete.ts';
 import { Devices } from './devices.ts';
 import { Projects } from './projects.ts';
-import os from 'node:os';
 import { liveScript, runLive } from './liveBrowser.ts';
 import { PROBE_STILLS_DIR, type ProbeStillsAnswer, type ProbeStillsRequest } from './probeStills.ts';
 import { describeProbe, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
@@ -154,7 +153,7 @@ if (sub === 'list') {
     const signedIn =
       typeof script === 'string'
         ? async (cookie: string) => {
-            const r = await runLive({ root, script, base, cookie, login: name, projects: ids, outDir: stillsDir, tmp: path.join(process.env.FFF_PROBE_TMP || path.join(os.homedir(), '.cache', 'fff-live'), live), browsers: process.env.PLAYWRIGHT_BROWSERS_PATH || undefined });
+            const r = await runLive({ root, script, base, cookie, login: name, projects: ids, outDir: stillsDir, tmp: path.join(process.env.FFF_PROBE_TMP || path.join(cfg.dataDir, 'probe-live'), live), browsers: process.env.PLAYWRIGHT_BROWSERS_PATH || undefined });
             stills = r.stills;
             return r.checks;
           }

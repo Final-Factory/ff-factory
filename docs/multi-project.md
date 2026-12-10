@@ -1115,7 +1115,7 @@ cell until that repo has a home the VM reaches.
   the command prints their attachment ids, which a worker reads with `fetch_attachment`. The login is deleted after,
   whatever happened.
   - The browser: the ops worker that runs the probe reaches no internet, so fff-update fetches the headless Chromium
-    of the release's own Playwright at each build, as the build account, into `$FFF_ROOT/app/browsers`
+    of the release's own Playwright at each build, as the build account, into `$FFF_ROOT/app/browsers`; the browser's HOME and TMPDIR are a scratch folder in the portal's data folder (`probe-live/<id>`), removed after
     (`PLAYWRIGHT_BROWSERS_PATH`, passed by `fffctl user`); install.sh adds its libraries and fonts. A failed fetch
     is a warning, never a failed release: the browser probe then says the browser is missing.
   - No spend: a probe login (`probe-` and 8 hex digits, a name `auth.setUser` keeps for the probe) has no orchestrator.

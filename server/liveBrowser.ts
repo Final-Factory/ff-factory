@@ -121,7 +121,7 @@ export async function runLive(r: LiveRun): Promise<{ checks: ProbeCheck[]; still
     fs.writeFileSync(state, JSON.stringify(storageState(r.base, r.cookie)), { mode: 0o600 });
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
-      HOME: process.env.HOME,
+      HOME: r.tmp, // Chromium's own files (fontconfig cache, crash pad, .pki) land in the scratch and go with it
       LANG: 'C.UTF-8',
       TMPDIR: r.tmp,
       FFF_LIVE_BASE: r.base,
