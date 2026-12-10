@@ -9359,7 +9359,7 @@ a.wc-pr:hover {
   pointer-events: none;
 }
 
-/* A harness line: one quiet centred row, opened for its text. */
+/* A harness line: one quiet centred row saying what needed the person (w8938), opened for the rest of it. */
 .master-notice {
   font-size: var(--fs-sm);
   color: var(--text-3);
@@ -9392,6 +9392,11 @@ a.wc-pr:hover {
   font-size: var(--fs-xs);
 }
 
+/* Only what needs the person reaches this chat (shared/forMe.ts): its icon is a notice's amber, the row stays quiet. */
+.master-notice > summary > .icon {
+  color: var(--amber);
+}
+
 .master-notice .master-project {
   flex: none;
 }
@@ -9407,9 +9412,30 @@ a.wc-pr:hover {
   white-space: normal;
 }
 
+/* Another person's message: "Sam: its first words" while shut, "Sam wrote to you" over the words when open. */
+.master-notice-open,
+.master-notice[open] .master-notice-shut {
+  display: none;
+}
+
+.master-notice[open] .master-notice-open {
+  display: inline;
+}
+
+/* The rest of it: a ruled block of chat-sized text under its row, as wide as its words (a short one stays centred
+   under the row, a long one fills the column) and scrolling when long. */
 .master-notice-body {
-  padding: var(--s-1) var(--s-3) var(--s-2);
+  width: fit-content;
+  max-width: calc(100% - 2 * var(--s-3));
+  box-sizing: border-box;
+  margin: var(--s-1) auto var(--s-2);
+  padding: 2px 0 2px var(--s-3);
+  border-left: 2px solid var(--border-2);
+  font-size: var(--fs-md);
   color: var(--text-2);
+  max-height: 24em;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 
 /* The question when the router is not sure, and the line after a send: over the box, as wide as it. */

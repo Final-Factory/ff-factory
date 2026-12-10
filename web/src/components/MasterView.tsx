@@ -1,20 +1,22 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
 import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
 import { atWork, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
+import { needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { aimSend, answerAsk, beginSend, decideIntake, dropSend, readAll, routeMessage, sendTo, setMasterOpen, setProjects, startPolling, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { startReply, switchProject, toast, useStore } from '../store';
 import { fmtClock, fmtDivider } from '../util';
+import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
-import { ForYouTag, JumpPill } from './Transcript';
+import { ForYouTag, JumpPill, NOTICE_ICON } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 
@@ -452,17 +454,9 @@ const MasterLine = memo(function MasterLine({ l, pid, pname, head, onReply }: { 
   }
   if (l.from === 'notice') {
     return (
-      <details className="master-notice" data-testid={testId} data-line={where}>
-        <summary>
-          <Icon name="info" size={13} />
-          <span className="master-project">{pname}</span>
-          <span className="master-notice-text">{glance(l.text)}</span>
-          {time}
-        </summary>
-        <div className="master-notice-body">
-          <Markdown text={l.text} />
-        </div>
-      </details>
+      <MasterNotice text={l.text} pname={pname} testId={testId} where={where}>
+        {time}
+      </MasterNotice>
     );
   }
   // The server sends the mark as a flag (shared/forMe.ts); a line from an older hub may still carry it in its text.
@@ -499,6 +493,62 @@ const MasterLine = memo(function MasterLine({ l, pid, pname, head, onReply }: { 
     </div>
   );
 });
+
+/**
+ * What a harness notice says to its person (w8938), in the words the project chat uses for it. The names come from the
+ * notice itself: the titles and labels a project's chat swaps in are that project's state, and this page holds one
+ * project's at a time while its lines are every project's.
+ */
+function noticeWords(n: Notice): { text: string; body?: string; markdown?: boolean } {
+  const place = n.sandboxId ?? n.machineId;
+  switch (n.kind) {
+    case 'worker-permission':
+      return { text: `${n.agentTitle ?? 'A worker'} wants to use ${n.tool}${n.detail ? `: ${n.detail}` : ''}${place ? ` · ${place}` : ''}` };
+    case 'unity-blocked':
+      return { text: `${n.summary}${place ? ` in ${place}` : ''}`, body: n.body };
+    case 'needs-you':
+      // The question and what is the person's to read; how to relay it is its orchestrator's (shared/notices.ts).
+      return { text: n.summary, body: n.body ? needsYouForPerson(n.body) : undefined, markdown: true };
+    default:
+      return { text: n.summary, body: n.body };
+  }
+}
+
+/**
+ * A harness notice as a quiet row (w8938): its sentence, never the harness's own text, which is written for the
+ * orchestrator ("[needs you] w12 … do not ask it again with ask_person …"). Only notices that need the person reach this
+ * chat (shared/forMe.ts), so its icon is amber. Opened, it shows what there is to read: the question, the dialog, the
+ * words. Another person's message has no card of its own on this page, so it starts open, under who wrote it.
+ */
+function MasterNotice({ text, pname, testId, where, children }: { text: string; pname: string; testId: string; where: string; children: ReactNode }) {
+  const n = useMemo(() => parseNotice(text), [text]);
+  const w = useMemo(() => noticeWords(n), [n]);
+  const person = n.kind === 'person-message' && !!n.fromName && !!n.body;
+  return (
+    <details className={`master-notice${w.body ? '' : ' master-notice-plain'}`} data-testid={testId} data-line={where} data-notice={n.kind} open={person || undefined}>
+      <summary title={w.body ? 'Show or hide the rest' : undefined}>
+        <Icon name={NOTICE_ICON[n.kind]} size={13} />
+        <span className="master-project">{pname}</span>
+        {person ? (
+          <span className="master-notice-text">
+            {n.fromName}
+            <span className="master-notice-shut">: {glance(n.body!)}</span>
+            <span className="master-notice-open"> wrote to you</span>
+          </span>
+        ) : (
+          <span className="master-notice-text">{w.text}</span>
+        )}
+        {children}
+      </summary>
+      {w.body && (
+        <div className="master-notice-body">
+          {n.answers && <AnsweredQuotes answers={n.answers} whose="your" />}
+          {w.markdown ? <Markdown text={w.body} /> : <div className="pre-wrap">{w.body}</div>}
+        </div>
+      )}
+    </details>
+  );
+}
 
 const APPROVE_ASK: Ask = {
   question: 'Should this be worked on?',

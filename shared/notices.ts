@@ -116,7 +116,8 @@ export function parseNotice(text: string): Notice {
   }
 
   if (tag === 'standing agent') {
-    const d = /^"(.+?)" asks for a sandbox worker \(delegation request ([\w-]+)\): "(.+?)"\./.exec(rest);
+    // "asks for work" since w527 (server/standing.ts); "asks for a sandbox worker" in the transcripts from before it.
+    const d = /^"(.+?)" asks for (?:work|a sandbox worker) \(delegation request ([\w-]+)\): "(.+?)"\./.exec(rest);
     if (d) return { kind: 'delegation-request', summary: `${d[1]} asks for a worker: ${d[3]}`, attention: true, standingName: d[1], requestId: d[2] };
     return { kind: 'other', summary: clip(oneLine(rest), 160), attention: false, body: rest };
   }
@@ -216,4 +217,63 @@ export function parseNotice(text: string): Notice {
   if (/^The app restarted \(/.test(text)) return { kind: 'resumed', summary: 'The app restarted; this session was resumed', attention: false, body: text.trim() };
 
   return { kind: 'other', summary: clip(oneLine(rest), 160) || 'Note from the harness', attention: false, body: rest.length > 160 || rest.includes('\n') ? rest : undefined };
+}
+
+/**
+ * The parts of a `[needs you]` message that speak to its orchestrator, not to the person (server/needsYou.ts, block()):
+ * each starts a paragraph and runs until the next part.
+ */
+const NEEDS_YOU_FOR_THE_AGENT: readonly RegExp[] = [
+  /^POSSIBLY DECIDED \(w\d+\): /,
+  /^[^\n]{1,200}'s earlier notes on w\d+ and its related requests \(\d+\), oldest first/,
+  /^No plain line on what w\d+ is came with this question/,
+  /^The same question, from the same worker, waits on /,
+  /^(?:Its card asks it|It asks these \d+, one card each) on the Waiting tab/,
+  /^(?:More of the|The) review stills and clips of w\d+, newest first: /,
+];
+/** The parts that are the person's: what the request is, what follows the answer, the files, the pull requests, the report. */
+const NEEDS_YOU_FOR_THE_PERSON: readonly RegExp[] = [/^What it is: /, /^After the answer: /, /^Look at:(?:\n|$)/, /^Pull requests: /, /^The end of its last report:(?:\n|$)/];
+/** The question's own heading ("Question (its worker 14fac04c stopped and waits on Ben):"): the row over it says it already. */
+const NEEDS_YOU_QUESTION = /^Question \([^\n]*\):(?:\n|$)/;
+
+/** One question's block of a `[needs you]` message, without what was written for the orchestrator. */
+function needsYouBlock(block: string): string | undefined {
+  const out: string[] = [];
+  let keep = false;
+  let asked = false;
+  for (const para of block.split(/\n{2,}/)) {
+    if (NEEDS_YOU_QUESTION.test(para)) {
+      keep = asked = true;
+      const rest = para.replace(NEEDS_YOU_QUESTION, '').trim();
+      if (rest) out.push(rest);
+    } else if (NEEDS_YOU_FOR_THE_AGENT.some((re) => re.test(para))) keep = false;
+    else if (NEEDS_YOU_FOR_THE_PERSON.some((re) => re.test(para))) {
+      keep = true;
+      out.push(para);
+    } else if (keep) out.push(para);
+  }
+  return asked && out.length ? out.join('\n\n') : undefined;
+}
+
+/**
+ * What a person reads of a `[needs you]` notice's body (w8938), as Markdown. The message is written for their
+ * orchestrator: around the question it says how to ask it, what to show and what never to do. A page that shows it to
+ * the person keeps what is theirs: what the request is, the question, what follows the answer, the files to look at,
+ * the pull requests and the end of the worker's report. A text with no question in that shape comes back whole.
+ */
+export function needsYouForPerson(body: string): string {
+  const text = body.trim();
+  // The digest (needsYouDigestText): a paragraph for the orchestrator, then one block per request between rules, each
+  // under its id and title, and last how to answer them all (which has no such heading, so it falls out).
+  if (/^digest: \d+/.test(text)) {
+    const out: string[] = [];
+    for (const item of text.replace(/^[^\n]*\n\n/, '').split(/\n\n---\n\n/)) {
+      const head = /^(w\d+) "(.+)"\n/.exec(item);
+      const block = head && needsYouBlock(item.slice(head[0].length).replace(/\n\(worker \S+ resumes with the answer\)\s*$/, ''));
+      if (head && block) out.push(`**${head[1]} “${head[2]}”**\n\n${block}`);
+    }
+    return out.length ? out.join('\n\n---\n\n') : text;
+  }
+  // How to answer it is the message's last paragraph, and only there: a question may itself say "To answer: …".
+  return needsYouBlock(text.replace(/\n\nTo answer: [^\n]*$/, '')) ?? text;
 }
