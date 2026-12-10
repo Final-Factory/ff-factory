@@ -3376,8 +3376,13 @@ have the tool.
 - **A delete, remove, revoke, unassign or interrupt** (unassigning a machine, removing a vault entry, revoking a
   machine's credential, deciding a device, stopping or deleting a session, deleting a standing agent, removing a
   machine): only in a turn the person started with a message of their own. A check-in, a timer or a relay is not one.
-- **Stays the person's click:** a secret they type (adding a vault entry, rotating one), Google's sign-in for
-  Antigravity, their browser's push subscription, microphone and speaker, their own files to attach, signing in or out
+- **A Google sign-in to Antigravity CLI** (w8013): `POST /api/vault-agy/start` with `{name, owner}` (e.g. `agy-ben`)
+  starts it and answers `page`, a link to the portal's own sign-in page. Hand the person that one link (it holds no
+  secret): they sign in to Google there and paste the code Google shows, or that page's whole address, on the same page.
+  The code never goes through a chat, a ledger or a log. `GET /api/vault-agy/<id>` shows where it got to, and the
+  account's plan and quota once it is done (docs/vault.md section 16).
+- **Stays the person's click:** a secret they type (adding a vault entry, rotating one), the code of Google's sign-in
+  for Antigravity, their browser's push subscription, microphone and speaker, their own files to attach, signing in or out
   and choosing their password, and speaking as them in a chat (a message, a reaction, a card's answer, marking messages
   read). An agent speaks as itself (`message_agent`, `message_person`, `ask_person`). Resetting an orchestrator is
   refused because it would end the conversation the call runs in.
