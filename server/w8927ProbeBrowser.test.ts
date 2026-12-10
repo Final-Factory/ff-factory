@@ -145,6 +145,24 @@ test("the browser gets the probe's session as a storage state, and each test of 
     { what: 'browser, desktop: All projects', want: 'passed', got: 'passed', ok: true },
     { what: 'browser, phone: All projects', want: 'passed', got: 'failed: Error: final-factory: its card is on the Waiting list', ok: false },
   ]);
+  // w8913: what the script printed as `measured: ...` is shown with its test's check; other output is not.
+  const timed = reportChecks({
+    suites: [
+      {
+        specs: [
+          {
+            title: 'tabs',
+            tests: [{ projectName: 'phone', results: [{ status: 'passed', stdout: [{ text: 'measured: wingman: its page up 412 ms\nnoise\n' }, { text: '\u001b[2mmeasured: legal: 380 ms\u001b[22m\n' }] }] }],
+          },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(timed, [
+    { what: 'browser, phone: tabs', want: 'passed', got: 'passed', ok: true },
+    { what: 'browser, phone: measured', want: 'a number', got: 'wingman: its page up 412 ms', ok: true },
+    { what: 'browser, phone: measured', want: 'a number', got: 'legal: 380 ms', ok: true },
+  ]);
 });
 
 test('a browser run that writes no report, or runs over its limit, fails with the reason; its scratch goes either way', async (t) => {

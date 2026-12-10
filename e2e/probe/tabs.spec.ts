@@ -6,8 +6,10 @@ import { expect, test } from '@playwright/test';
 // and feel seamless switching between things", and "if i click a tab i should already be signed in in virtue of even seeing
 // the tab". So, at a desktop and a phone size: open the first project, then click each other project's tab and back, then
 // the browser's back and forward. Each tab opens signed in (no login card, not "not running"), and nothing loads the page
-// again: a mark set on the window at the start is still there at the end, and no load event fired. Stills go to
-// FFF_LIVE_OUT, named by size and step.
+// again: a mark set on the window at the start is still there at the end, and no load event fired. Back on the first tab,
+// its chat is drawn at once from what the page kept, with no "Loading the conversation…" (stills of 0e5c88a showed it on
+// every return). Each switch prints a `measured:` line (its time), which the probe shows. Stills go to FFF_LIVE_OUT,
+// named by size and step.
 const projects = (process.env.FFF_LIVE_PROJECTS ?? '').split(',').filter(Boolean);
 const out = process.env.FFF_LIVE_OUT;
 const pathOf = (p: string) => (p === 'final-factory' ? '/' : `/p/${p}/`);
@@ -25,21 +27,47 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
     await expect(page.getByTestId('project-down'), `${p}: the project answers (not "not running")`).toHaveCount(0);
     await expect(page.locator('.sidebar'), `${p}: the project's own page is up`).toBeAttached({ timeout: 20_000 });
   };
+  // The chat on screen has its conversation (the spinner gone); a project with no chat open passes at once.
+  const chatShown = async (p: string) =>
+    await expect(page.locator('.transcript-loading'), `${p}: its chat shows its conversation`).toHaveCount(0, { timeout: 20_000 });
+  const watchLoading = async () =>
+    await page.evaluate(() => {
+      const w = window as unknown as { sawLoading?: boolean; loadingWatch?: MutationObserver };
+      w.sawLoading = false;
+      w.loadingWatch?.disconnect();
+      w.loadingWatch = new MutationObserver(() => {
+        if (document.querySelector('.transcript-loading')) w.sawLoading = true;
+      });
+      w.loadingWatch.observe(document.body, { childList: true, subtree: true });
+    });
+  const sawLoading = async () =>
+    await page.evaluate(() => {
+      const w = window as unknown as { sawLoading?: boolean; loadingWatch?: MutationObserver };
+      w.loadingWatch?.disconnect();
+      return !!w.sawLoading || !!document.querySelector('.transcript-loading');
+    });
   try {
     await page.goto(pathOf(projects[0]));
     await expect(page.getByTestId('project-tabs')).toBeVisible();
     await signedIn(projects[0]);
+    await chatShown(projects[0]);
     await still(`open-${projects[0]}`);
     await page.evaluate(() => ((window as unknown as { stayed: number }).stayed = 1));
     const loads: string[] = [];
     page.on('load', () => loads.push(page.url()));
 
-    for (const p of [...projects.slice(1), projects[0]]) {
+    for (const [i, p] of [...projects.slice(1), projects[0]].entries()) {
+      const again = i === projects.length - 1;
+      // Back on a tab it had open: its chat is drawn from what the page kept, never "Loading the conversation…" again.
+      if (again) await watchLoading();
       const t0 = Date.now();
       await page.getByTestId(`project-tab-${p}`).click();
       await expect(page).toHaveURL(urlOf(p));
       await signedIn(p);
-      console.log(`${info.project.name}: ${p} shown ${Date.now() - t0} ms after its tab was clicked`);
+      const shown = Date.now() - t0;
+      await chatShown(p);
+      console.log(`measured: ${p}${again ? ' again' : ''}: its page up ${shown} ms and its chat ${Date.now() - t0} ms after its tab was clicked`);
+      if (again) expect(await sawLoading(), `${p}: its chat drawn at once, no "Loading the conversation…"`).toBe(false);
       await still(`tab-${p}`);
     }
     // The browser's back and forward switch the same way.

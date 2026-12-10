@@ -843,6 +843,11 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
       module-level constant (`server/webBase.test.ts` names any that does).
     - It empties the project state (sessions, transcripts, open cards) and runs `boot()`: the target's saved copy is
       drawn at once, and its socket's first state is only what changed since.
+    - The chats the project being left had loaded (those on screen and the last few closed, as `openSession` caches
+      them) are kept in the page's memory by project (`keptChats`). Back on that tab they are drawn at once, with no
+      "Loading the conversation…" (the live tabs probe's stills on 0e5c88a showed it on every return), and each one that
+      opens fetches its newest events again, as a reconnect does, since its socket was closed meanwhile. Signing out or
+      in forgets them all.
     - The tab bar stays mounted. The project's page (`App.tsx` `ProjectPage`) is keyed on the project, so no view
       keeps one project's scroll place, open card or draft box in the next.
     - A read of the old project still on its way never settles and is aborted (`web/src/api.ts` `request`), so its
@@ -1210,6 +1215,8 @@ cell until that repo has a home the VM reaches.
     tab i should already be signed in in virtue of even seeing the tab"): with two or more projects it opens the first,
     clicks each other project's tab and back, then the browser's back and forward. Each tab must open signed in (no
     sign-in card, not "not running", the project's own page up) and the page must never load again (a mark set on the
-    window at the start survives, no load event). It prints how long each tab took to show and saves a still per step.
-    CI checks the same no-reload switch against its own portal (e2e/projects.spec.ts).
+    window at the start survives, no load event). Back on the first tab its chat must be drawn at once, never "Loading
+    the conversation…". Each switch prints a `measured:` line (the ms until the project's page and its chat were up),
+    which the probe shows with its checks (`server/liveBrowser.ts` `reportChecks`), and it saves a still per step. CI
+    checks the same no-reload switch and the kept chat against its own portal (e2e/projects.spec.ts).
   Tests: server/w8927ProbeBrowser.test.ts, e2e/masterProbe.spec.ts, deploy/vm/test/fff-ops.test.sh.

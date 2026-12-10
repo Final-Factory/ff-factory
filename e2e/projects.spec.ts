@@ -73,6 +73,8 @@ test("a project's tab opens its own page, which says when the project is not run
   await signIn(page, ADMIN, ADMIN_PASSWORD);
   await page.goto('/');
   await expect(page.locator('.sidebar')).toBeAttached();
+  await expect(page.locator('.transcript')).toBeAttached();
+  await expect(page.locator('.transcript-loading')).toHaveCount(0);
   // w8913 (ben: "when i click a tab the whole app seems to reload"): a tab switches in the page, never loads it again.
   await page.evaluate(() => ((window as unknown as { stayed: number }).stayed = 1));
   const loads: string[] = [];
@@ -85,11 +87,23 @@ test("a project's tab opens its own page, which says when the project is not run
   await expect(page.getByTestId('project-tab-wingman')).toHaveAttribute('aria-current', 'page');
   await expect(page).toHaveTitle('Ryding Factory for Wingman');
   await still(page, 'admin-wingman');
-  // Back to Final Factory by its tab.
+  // Back to Final Factory by its tab: its chat is drawn at once from what the page kept, never "Loading the conversation…"
+  // again (stills of the live tabs probe on 0e5c88a showed it on every return), and its newest events are fetched behind it.
+  await page.evaluate(() => {
+    const w = window as unknown as { sawLoading?: boolean };
+    w.sawLoading = false;
+    new MutationObserver(() => {
+      if (document.querySelector('.transcript-loading')) w.sawLoading = true;
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  const refetched = page.waitForRequest((r) => /\/api\/sessions\/[^/]+\/events\?limit=/.test(r.url()));
   await page.getByTestId('project-tab-final-factory').click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator('.sidebar')).toBeAttached();
   await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('.transcript')).toBeAttached();
+  await refetched;
+  expect(await page.evaluate(() => (window as unknown as { sawLoading?: boolean }).sawLoading), 'no "Loading the conversation…" on the way back').toBe(false);
   // And the browser's back and forward move between them the same way.
   await page.goBack();
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
