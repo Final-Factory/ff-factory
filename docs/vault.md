@@ -1914,3 +1914,66 @@ It touches `eligible`/`forRun` (an `antigravity` entry for that runtime's runs o
 `machine/agentHost.ts` (start agy, not claude), `server/sessions.ts` and the transcript store (agy's event format), the MCP
 config (agy's own), `server/guard.ts`'s hooks, and `server/spend.ts` (plan quota, not dollars). Two runs sharing one sign-in
 may race on a refresh; that needs a lock or one sign-in per machine.
+
+## 17. Claude sign-ins lent from the main portal to project cells (w8926)
+
+ben, 2026-12-09 (w8926): an owner signs in to Claude once, on the main portal (the hub), and each project cell they own runs
+their orchestrator and workers on that account, with no token pasted into the cell's vault.
+
+**What goes where** (`server/claudeLending.ts`, `Vault.lendable`, `Vault.syncFromHub`):
+
+- The hub keeps each person's choice per project in `data/claude-lending.json` (`{version: 1, choices: {person: {project:
+  boolean}}}`). Settings → Vault on the main portal shows "Your Claude sign-in in your projects": one switch per project with
+  a cell that the signed-in person owns, the entries that go, and "(the default)" until they choose; Default forgets the
+  choice.
+- Only an owner of a project lends to it, and **only by their own switch: the default is off for everyone, the admin
+  too**. The request allowed "on by default for Ben's own projects" if that was safe; it is not: the admin holds every
+  project as owner (`auth.ts` `projectRole`), so that default meant every cell, a project added later on another machine
+  (Legal on m5) included, would get his tokens with no click (w8926's adversarial review, finding 1). A member's choice
+  lends nothing; Lothsahn's pool, or any other owner's, moves only by that owner's switch.
+- What a cell gets (`lentFor`): each lending owner's enabled `claude` entries, never one the hub was itself lent. A remote
+  cell (one on another machine) gets only entries whose machines grant is `*` or names that cell's `cell.machine`; a cell on
+  the hub's VM holds them where the hub does. When the hub's own key is not loaded or one of the entries does not open,
+  the hub sends that cell nothing (said once in its log), never a short list: a key problem on the hub must not take the
+  tokens from every project's runs.
+- The hub sends the list as `PUT /internal/claude` (`{entries: [{id, name, owner, email?, share, roles, machines, value}]}`)
+  with the people and settings pushes (`CellProxy.pushCell`): at start, every 15 s when it changed, every ten minutes
+  anyway, at once on a vault change or a switch. It keeps only a SHA-256 of what it sent and never logs the body. A cell
+  that is not allowed gets an empty list, which takes back what it was lent.
+- **No token before the cell says yes.** The hub first sends `{probe: true}`; only a 200 (the cell runs this code and its
+  vault key is loaded) lets the list follow. A cell older than w8926 answers 404 (said once, asked again every ten minutes),
+  one with no vault key 503: neither is ever sent a token. A failed push asks again with a probe.
+- **Archiving takes them back.** An archived project gets no pushes, so the admin's archive sends its cell an empty list
+  first (`CellProxy.takeBackClaude`); if the cell does not answer, the hub logs it, and the entries are rotated on the hub.
+- **Only an entry's owner (or the admin) gives a Claude entry to someone else** (`PATCH /api/vault/<name>` with `owner`):
+  the owner now decides where it is lent, so a relabel by another Final Factory owner would move the token to their cells.
+- The cell checks the body (`checkLentBody`: at most 32 entries, each field typed and bounded) and makes its hub entries
+  exactly that list (`syncFromHub`), under its file lock in one write, and writes nothing when nothing changed. Each entry
+  is checked as a typed add is (`valueProblem`, `checkGrant`, a value already held under another name), and its owner must
+  be an owner of the cell's project (the cell's own people, from `/internal/people`): an entry failing a check is refused
+  and named in the answer and the cell's log, never its value.
+- On the cell such an entry carries `fromHub: {id, adopted?}` and shows "Lent by the main portal…" in place of Rotate,
+  Change and Remove; the API refuses those with 409 (the next push would undo them anyway). `fffctl` on the cell's machine
+  still can, as a repair; the next push sets the entry back.
+
+**The copies pasted into cells before** (BEAST, measured 2026-12-09: `ben-factory` held vault-ben-1 and vault-ben-github,
+`lens-factory` vault-ben-1 to 3 and vault-ben-github, `math-factory` ben-main-ultra; Wingman's vault was empty). Nothing changes
+in a cell until its owner switches lending on there. The first push after that **takes them over**, with nothing lost: an
+enabled local `claude` entry of the same owner with the same value, or with the same name when both carry the same account
+email, becomes the hub's entry (`adopted`), keeps its name, so a run, a cap or a pin naming it still works, and takes the
+hub's grant (and, for a name match, its value). Any other same-name entry (another owner's, one with no email to prove its
+account, one switched off) is left exactly as it is and the hub's entry is added beside it as `<name>-hub`; an owner who
+wants one name removes the pasted copy. A copy switched off in the cell is never taken over. GitHub and other kinds are
+never touched. When the owner stops lending (or removes the entry on the
+hub), an adopted entry goes with the rest: the owner took it back.
+
+**Review.** A fresh adversarial reviewer (an `ff-agents:deep-thinker` agent, given the code and this threat model, not the
+author's conclusions) reviewed the first version: the default, name matching, a hub key problem, archiving, owner relabels,
+disabled copies and tokens sent to cells that cannot take them were fixed as above. Left as they were: the hub's signature
+covers the method, path, time and nonce but not the body (true of every `/internal` call; the channel to a remote cell runs
+inside the tailnet's WireGuard), and `cell.machine` is a label the admin types.
+
+**Threat model.** A remote cell runs on another machine and is treated as untrusted: it is sent only what its owners chose to
+lend it and what their machines grants allow on its machine, and the hub takes nothing from it (the push is one way; the
+cell's answer is names and counts, logged by the hub as counts). A cell compromised on its machine holds the tokens it was
+lent, as it held the pasted copies before: switching the project off, or rotating the entry on the hub, is the way back.

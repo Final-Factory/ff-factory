@@ -382,6 +382,7 @@ run different releases for a while (§4.7).
 |---|---|
 | `PUT /internal/people` | the people with a grant here, with their roles |
 | `PUT /internal/project` | the settings the hub owns: GitHub identity, `basePath`, `publicUrl`, `cellMode` |
+| `PUT /internal/claude` | the Claude entries its owners lend it from the hub's vault, by their choice (w8926, [vault.md §17](vault.md#17-claude-sign-ins-lent-from-the-main-portal-to-project-cells-w8926)) |
 | `PUT /internal/census` | the machine census (§6), every 15 s |
 | `POST /internal/machine-credential` | issue or revoke a credential for a machine |
 | `POST /internal/notices` `{boot?, after?}` | the cell's notices since the hub last asked, for the hub to send (§4.9); polled every 5 s, not a stream |
@@ -798,7 +799,10 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   server's link builders (49 `publicUrl` or `originOf` uses) read the cell's `basePath`. Switching tabs is a
   navigation, so a long Final Factory state never sits in memory while you look at Wingman.
 - **Admin: Projects & People** (Settings, admin only). S1 built the People part: add a login with its grants in one
-  write and a one-time set-password link, change grants, delete a login. S2 adds:
+  write and a one-time set-password link, change grants, delete a login. The same link comes from the ops worker:
+  `fffctl user link ID [--hours N] --by ben` prints it, and it goes to the admin who asked, in their chat, who sends
+  it on (Ben, 2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for
+  this stuff"); it refuses an owner's or the admin's login. S2 adds:
   - **Projects:** a name, a repo URL, the runtime (Claude, or agy and Gemini 4 Neon), the GitHub identity (§3.4), the
     machines with their caps and reserves, and who gets it. Archive a project.
   - **Machines** per project: tick or untick, and set the cap and reserve.

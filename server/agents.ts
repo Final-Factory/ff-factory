@@ -72,6 +72,7 @@ import { dryRun, refuseInDryRun } from './dryRun.ts';
 import { MachineRollout, ROLLOUT_LIMITS, timedRunText } from './machineRollout.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, readBackSetting, setAppConfig } from './appConfig.ts';
 import { ownerDeviceApprovalAnswer } from './devices.ts';
+import { catalogue, clipAnswer, matchAction } from './portalAct.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
@@ -819,6 +820,10 @@ export class Agents {
   usagePollChanged?: () => void;
   /** w7474: ownerDeviceApproval was set to "enforce": end the owner sessions it would not have let in; answers how many. */
   ownerDeviceEnforced?: () => number;
+  /** w8928: runs one of the page's routes in-process as `username` (portal_action); wired by index.ts. */
+  portalAct?: (username: string, method: string, path: string, body: unknown) => Promise<{ status: number; body: unknown }>;
+  /** w8928: the route patterns index.ts names by a const (PROJECT_PATH, DEVICE_DECISION_PATH), for matchAction. */
+  portalActConsts: Record<string, string> = {};
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
   extraStatusLines?: () => string[];
   /**
@@ -11199,6 +11204,34 @@ ${w.repo ?? ''}
           if (!a.machine) throw new Error('machine: the machine id that holds the ticket (list_machines)');
           if ((c.turnFrom ?? c.lastFrom) !== 'human') throw new Error(`only ${owner.displayName}, in a turn of theirs, stops a bench ticket: a check-in or a timer is not their turn`);
           return this.benchStops.stop(a.machine, a.ticket, owner.displayName, 'through their orchestrator');
+        }),
+      ),
+      tool(
+        'portal_action',
+        "Do for your person anything their portal page does (w8928, Ben: \"everything this webapp can do, like new users or whatever, should be able to be done agentically\"): runs one of the page's own routes in the portal, signed in as your person, with the same checks as their click (an admin's route checks the admin flag, an owner's the owner role), so you reach what their page reaches and no more. No method: the list of what it runs and what stays their click (a secret they type, their browser's own sign-in, devices, push or microphone, speaking as them in a chat), each with why. GET reads with no words. A change needs a turn of theirs, or their words for it verbatim (words) after a relayed message joined; a delete, remove, revoke, unassign or interrupt needs a turn they started. A set-password link it answers (POST /api/admin/people, …/link) goes to your person only, as they asked: never into a brief, a ledger note or a log. Use it instead of telling them where to click.",
+        {
+          method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).optional().describe('The HTTP method; leave out for the list.'),
+          path: z.string().max(400).optional().describe('The route, e.g. "/api/vault/lending" or "/api/admin/people/kyled/link"; a GET may carry a query.'),
+          body: z.record(z.string(), z.unknown()).optional().describe('The JSON body the page sends, e.g. {"project":"wingman","on":true}.'),
+          words: OWN_WORDS,
+        },
+        wrap(async (a) => {
+          const c = chat();
+          const owner = c && o.ownerOf(c.info);
+          if (!c || !owner) throw new Error("only a person's own orchestrator acts in the portal for them, as them");
+          if (!a.method) return catalogue();
+          if (!a.path) throw new Error('path: the route, e.g. "/api/vault/lending" (portal_action with no method lists them)');
+          if (!this.portalAct) throw new Error('portal_action is not wired in this process');
+          const pathname = a.path.split('?')[0];
+          const hit = matchAction(a.method, pathname, this.portalActConsts);
+          if (hit.refused) throw new Error(hit.refused);
+          if (hit.rule) {
+            if (hit.rule.cls === 'own-turn' && (c.turnFrom ?? c.lastFrom) !== 'human') throw new Error(`${hit.rule.what}: only in a turn ${owner.displayName} started with a message of their own; a check-in, a timer or a relayed message is not one`);
+            if (!this.personTurn(c.info.id, a.words)) throw new Error(`${hit.rule.what} is done only on ${owner.displayName}'s own words: ${this.personTurnNeed(c.info.id, a.words)}`);
+          }
+          const r = await this.portalAct(owner.userId, a.method, a.path, a.body);
+          if (hit.rule) console.log(`portal_action: ${a.method} ${pathname} for ${owner.userId} by their orchestrator ${c.info.id} -> ${r.status}${a.words ? ` (their words: ${JSON.stringify(a.words.slice(0, 200))})` : ''}`);
+          return `${r.status === 200 ? 'done' : `refused (${r.status})`}: ${clipAnswer(r.body)}`;
         }),
       ),
       tool(

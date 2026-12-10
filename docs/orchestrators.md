@@ -3359,6 +3359,49 @@ timer), the two answers after it had, between them, all 23 eight-character ids (
 and 61 of the 62 request ids: w478 was missing,
 but the question it labelled ("brighten the lamps after w478?") was kept.
 
+## Doing what the page does: `portal_action` (w8928)
+
+Ben, 2026-12-09: "in general everything this webapp can do, like new users or whatever, should be able to be done
+agentically. very rarely should i have to use the UI as a human". A person's own orchestrator has `portal_action` (group
+`admin`): it runs one of the page's own HTTP routes in the portal's process, signed in as its person. The route is the
+same handler their click calls, with the same checks: an admin's route checks the admin flag, an owner's the owner role.
+The orchestrator reaches exactly what its person's page reaches. The dispatcher, workers and standing agents do not
+have the tool.
+
+- **No method:** it answers the list of what it runs and what stays the person's click, each with why.
+- **GET:** any route the page reads, with no words (`/api/admin/people`, `/api/devices`, `/api/vault`, `/api/standing`).
+- **A change** (adding a login, a set-password link, project grants, renaming or archiving a project, assigning a
+  machine, lending vault entries, approving a delegation, a timer, a permission answer): a turn of the person's own,
+  or their words for it verbatim in `words` after a relayed message joined, the same gate as `set_app_config`.
+- **A delete, remove, revoke, unassign or interrupt** (unassigning a machine, removing a vault entry, revoking a
+  machine's credential, deciding a device, stopping or deleting a session, deleting a standing agent, removing a
+  machine): only in a turn the person started with a message of their own. A check-in, a timer or a relay is not one.
+- **Stays the person's click:** a secret they type (adding a vault entry, rotating one), Google's sign-in for
+  Antigravity, their browser's push subscription, microphone and speaker, their own files to attach, signing in or out
+  and choosing their password, and speaking as them in a chat (a message, a reaction, a card's answer, marking messages
+  read). An agent speaks as itself (`message_agent`, `message_person`, `ask_person`). Resetting an orchestrator is
+  refused because it would end the conversation the call runs in.
+- **A set-password link** (`POST /api/admin/people`, `POST /api/admin/people/<login>/link`) comes back to the person's
+  own orchestrator only, as they asked. It goes to them in their chat, never into a brief, a ledger note or a log.
+- **Logged:** every change is logged with the person, the route, the answer's status and their words (never the body).
+- **Device decisions:** under `ownerDeviceApproval` "enforce", an owner reaches their own orchestrator only from an
+  approved browser or the tailnet, so a decision in a turn they started counts as theirs from an approved channel.
+
+`server/portalAct.ts` lists every route of `server/index.ts` that changes something, with its class. `portalAct.test.ts`
+fails when a new route is not in the list, so a button added to the page is never left without a route for agents. The
+synthetic request carries no cookie and is never from this machine's own address. Only a request object the portal
+made itself is signed in (`Auth.actAs`).
+
+Examples, as Ben's orchestrator calls them on his words:
+
+- Lend his Claude sign-in to Wingman (Vault, "Your Claude sign-in in your projects"):
+  `portal_action {method: "PUT", path: "/api/vault/lending", body: {project: "wingman", on: true}}`.
+- Kyle's set-password link (Projects & People, "Link"): `portal_action {method: "POST", path: "/api/admin/people/kyled/link"}`.
+- A new login on Wingman: `portal_action {method: "POST", path: "/api/admin/people", body: {username: "...", displayName: "...", projects: {wingman: "member"}}}`.
+
+Never give a person click-steps for something `portal_action` or another tool does. When neither does, hand up a
+request to add a route (evidence-gate lesson `research-the-route-before-you-say-cant.md`, "No click-steps for what an agent route does").
+
 ## Where messages go
 
 | message | to |

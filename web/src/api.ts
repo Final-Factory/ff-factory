@@ -32,6 +32,7 @@ import type {
   StartSessionRequest,
   TranscriptEvent,
   VaultEntryMeta,
+  VaultLending,
   VaultView,
   AgySignInView,
   AgyAccountHealth,
@@ -289,6 +290,9 @@ export const api = {
   vaultRotate: (name: string, value: string) => request<VaultView>('POST', at(`/api/vault/${encodeURIComponent(name)}/rotate`), { value }),
   vaultUpdate: (name: string, patch: Partial<Pick<VaultEntryMeta, 'owner' | 'share' | 'roles' | 'machines' | 'disabled' | 'email' | 'appId' | 'appOwners' | 'uninstallOthers'>>) => request<VaultView>('PATCH', at(`/api/vault/${encodeURIComponent(name)}`), patch),
   vaultRemove: (name: string) => request<VaultView>('DELETE', at(`/api/vault/${encodeURIComponent(name)}`)),
+  // w8926: lend the signed-in owner's Claude entries to their projects' cells (main portal only).
+  vaultLending: () => request<{ projects: VaultLending[] }>('GET', at('/api/vault/lending')),
+  vaultLend: (project: string, on: boolean | null) => request<{ projects: VaultLending[] }>('PUT', at('/api/vault/lending'), { project, on }),
   revokeMachineCredential: (id: string) => request<VaultView>('POST', at(`/api/machines/${encodeURIComponent(id)}/revoke-credential`)),
   maxRefresh: () => request<{ ok: boolean; note?: string }>('POST', at('/api/max/refresh')),
   events: (sessionId: string, limit = 500) =>

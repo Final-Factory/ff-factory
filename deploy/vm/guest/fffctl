@@ -117,7 +117,7 @@
 #                                       a random password nobody sees). Never an owner's login, never ben's or lothsahn's, never a
 #                                       key that acts for the owner or has a scope (node server/apikey.ts; docs/ops-worker.md)
 #   fffctl user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none --by LOGIN
-#               | probe --like LOGIN --by LOGIN | add ID --projects IDS [--name NAME] --by LOGIN
+#               | probe --like LOGIN --by LOGIN | add ID --projects IDS [--name NAME] --by LOGIN | link ID [--hours N] --by LOGIN
 #                                       the portal's logins (w1864): list shows id, role and display name (never a hash); delete
 #                                       removes a login with its API keys, sessions, pool entry and other settings, push
 #                                       subscriptions and its own orchestrator (session and memory, the memory to its trash),
@@ -130,7 +130,8 @@
 #                                       project's gate, prints PASS or FAIL per check and deletes the login (never a password);
 #                                       --like LOGIN holds the projects that login holds. add makes a member login of those
 #                                       projects with a random password nobody keeps: its person sets theirs from the one-time
-#                                       link the admin makes on Settings > Projects & People
+#                                       link the admin makes on Settings > Projects & People, or from link: that link, printed
+#                                       for the admin who asked (--by), who gets it in their chat and sends it on (w8913)
 #   fffctl project list | add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by LOGIN
 #                                       the hub's projects (w8913): list shows id, name and where each cell is; add-remote adds a
 #                                       portal already running on an enrolled machine as a project's remote cell, as Settings >
