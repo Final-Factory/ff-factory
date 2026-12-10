@@ -6893,9 +6893,29 @@ body {
 }
 
 .overview-sum {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* w8984: on a phone the summary takes its own line under the title, so the title keeps its room and the Machines and
+   Workers switch keeps the page's edge inset. */
+@media (max-width: 860px) {
+  .overview > .page-head {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 56px;
+    row-gap: 0;
+    padding-block: var(--s-2);
+    padding-right: var(--s-3);
+  }
+
+  .overview-sum {
+    order: 10;
+    flex: 1 0 100%;
+    padding-left: 48px;
+  }
 }
 
 .board {
@@ -9986,4 +10006,27 @@ a.wc-pr:hover {
 .portal-settings > .field > span {
   font-size: var(--fs-lg);
   color: var(--text);
+}
+
+/* w8984: notifications the browser blocks: a warning with the way to allow them, and the choices it makes moot dimmed. */
+.notify-blocked {
+  display: flex;
+  gap: var(--s-2);
+  align-items: flex-start;
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  color: var(--text);
+}
+
+.notify-blocked .icon,
+.notify-blocked svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--amber);
+}
+
+.notify-off .check {
+  opacity: 0.5;
 }

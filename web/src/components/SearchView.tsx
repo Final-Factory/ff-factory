@@ -101,7 +101,7 @@ export function SearchView({ app, initial }: { app: AppState; initial?: string }
       >
         <div className="search-input">
           <Icon name="search" size={16} />
-          <input ref={input} {...PLAIN_TEXT} type="search" className="input" value={q} onChange={(e) => setQ(e.target.value)} placeholder='Search every transcript… ("quoted phrase" works)' enterKeyHint="search" />
+          <input ref={input} {...PLAIN_TEXT} type="search" className="input" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search every transcript" enterKeyHint="search" />
           <button className="btn btn-primary" disabled={!q.trim() || busy}>
             {busy ? <span className="spinner spinner-dark" /> : 'Search'}
           </button>
@@ -147,6 +147,12 @@ export function SearchView({ app, initial }: { app: AppState; initial?: string }
         </div>}
       </form>
       <div className="search-results">
+        {/* w8984: the hint was in the placeholder, cut on a phone; it reads in full here until the first search. */}
+        {!result && (
+          <p className="dim small" data-testid="search-hint">
+            A conversation matches when it has every word; put a phrase in "quotes" to keep its words together.
+          </p>
+        )}
         {result && (
           <p className="dim small">
             {result.hits.length ? `${result.hits.length}${result.hits.length >= 100 ? '+' : ''} ${result.hits.length === 1 ? 'match' : 'matches'}` : 'No matches'} in {result.scanned} {result.scanned === 1 ? 'conversation' : 'conversations'}.

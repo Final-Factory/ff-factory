@@ -183,12 +183,14 @@ test('the Spend tab says so in one line where a section has nothing to show, and
   // The shared server's spend varies with the tests run before this one: the report is the server's own with these lists
   // emptied, then (for another period) with one row in each.
   let rows = false;
+  let single = false;
   const tok = { in: 10, out: 20, cr: 30, cw: 40, usd: 1.5 };
   await page.route('**/api/spend/report*', async (route) => {
     const res = await route.fetch();
     const reply = await res.json();
     Object.assign(reply.report, {
-      models: rows ? { 'claude-opus-5-5': tok } : {},
+      models: single ? { 'claude-opus-5-5': tok } : rows ? { 'claude-opus-5-5': tok, 'claude-sonnet-5-5': { ...tok, usd: 0.5 } } : {},
+      ...(single ? { total: tok } : {}),
       top: rows ? [{ id: 'w1', title: 'A request that spent', kind: 'fix', usd: 1.5, tokens: tok, coordination: { usd: 0, tokens: tok, by: [] }, estimatedUsd: 0, sessions: 1, closed: false, cats: [] }] : [],
       kinds: rows ? [{ kind: 'fix', usd: 1.5, requests: 1, avg: 1.5, coordination: 0 }] : [],
       where: [],
@@ -219,8 +221,15 @@ test('the Spend tab says so in one line where a section has nothing to show, and
   await expect(under('By kind of work')).toContainText('fix');
   await expect(tab.locator('.spend-none')).toHaveCount(1); // the context readings' line: still none
   // A bar keeps its width beside a long note: in the pane beside the chat it had shrunk to nothing.
-  const bar = await under('By model').locator('.spend-bar').boundingBox();
+  const bar = await under('By model').locator('.spend-bar').first().boundingBox();
   expect(bar!.width).toBeGreaterThanOrEqual(59);
+
+  // w8984: one model that is all of the spend is one line that says so, not a full bar that reads like the next one.
+  single = true;
+  await period.selectOption('7');
+  await expect(under('By model')).toHaveClass(/spend-all/);
+  await expect(under('By model')).toContainText('All of it: opus-5-5');
+  await expect(under('By model').locator('.spend-bar')).toHaveCount(0);
 });
 
 test.describe('with nothing waiting on anyone', () => {
