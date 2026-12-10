@@ -2839,10 +2839,13 @@ export const FFU_RUN_LIMIT_MARGIN_MS = 60_000;
  * (PR #1883's Linux CI), and bash's kill refuses `-s KILL -<pgid>`. This form kills the group in dash, bash, zsh and
  * macOS's sh; the lease test runs it under each shell present. Review w7801 1: the `sleep` is the shell's own child, so a
  * TERM (a run that ends sends one) ends it too through the trap, and no `sleep` outlives its run for the whole limit. The
- * kill fires only when the sleep ran its course (`wait` answers 0). Left: a TERM between the trap and `s=$!` (the shell's
- * first microseconds, while a run takes milliseconds) leaves that one sleep to its limit, with nothing to kill after it.
+ * kill fires only when the sleep ran its course (`wait` answers 0). w8999: the trap ends the sleep with KILL, not TERM.
+ * dash's forked child keeps dash's own TERM handler from the fork until it resets its traps (forkchild, then FORKRESET,
+ * dash 0.5.12 jobs.c and trap.c); a TERM landing in that gap is only noted, then lost at the exec, and `sleep` ran its
+ * whole limit. A run that ends within milliseconds sends its TERM right as dash forks the sleep: about 1 in 130 left one
+ * on biscuit (12 of 1,600), and the w5616 end-to-end test failed now and then on CI and on m5. KILL cannot be caught.
  */
-export const RUN_WATCHDOG_SCRIPT = `trap 'kill "$!" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
+export const RUN_WATCHDOG_SCRIPT = `trap 'kill -KILL "$!" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
 
 /**
  * Review w7796 2: under FFU_SLOT_LEASE_VAR "run" on a Mac or Linux, a watchdog in the run's own process group: past
