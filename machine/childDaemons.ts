@@ -144,6 +144,7 @@ export function childConfig(parent: DaemonConfig, project: string, cap: number, 
     root,
     repoPath: path.join(root, 'repo'),
     parentAdmission: f.channel,
+    rpcKeyFile: path.join(f.secrets, 'daemon-rpc.key'),
     project,
     tray: false,
     foregroundLockGuard: false,
@@ -451,6 +452,11 @@ export class ChildDaemons {
   /** Every child's secrets folder: the parent's runs may never read one (review of S3, item 1; daemon.ts secretsDirs). */
   secretsDirs(): string[] {
     return [...this.children.values()].map((c) => childFiles(c.root).secrets);
+  }
+
+  /** w8946: every child's appDir, so the parent's Windows read-fence labeller covers child daemon folders and read-backs. */
+  appDirs(): string[] {
+    return [...this.children.values()].map((c) => childFiles(c.root).appDir);
   }
 
   /**
