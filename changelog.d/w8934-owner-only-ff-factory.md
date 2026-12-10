@@ -8,5 +8,5 @@
   labels and comments, GraphQL mutations and REST writes by hand (GETs pass). A member's message to an owner's worker is
   counted before it is delivered: the worker restarts without the right first, mid-turn, idle, with background tasks
   running or under a night hold. The guard is a seatbelt here. The credential a member's run holds and a
-  GitHub ruleset on `main` are the remaining boundary, and they wait on Ben's decision. Docs: github-authority.md. Tests:
+  GitHub ruleset on `main` would be the remaining boundary; Ben chose to keep the machines' login and no ruleset for now (2026-12-10). Docs: github-authority.md. Tests:
   `githubAuthority.test.ts`.
