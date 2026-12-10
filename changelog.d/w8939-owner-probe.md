@@ -1,0 +1,1 @@
+- `fffctl user probe --projects final-factory,... --owner --browser picker` (w8939): a throwaway probe login that owns the hub, its browser approved before it signs in and deleted with it, drives the "Which project is this for?" panel on the live portal at desktop and phone sizes. A probe login's master-view router never calls the model, so it never takes a vault token.

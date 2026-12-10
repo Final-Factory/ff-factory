@@ -7,6 +7,8 @@
 //   node server/userCli.ts probe --projects IDS|none --by LOGIN    sign a throwaway member login in at the running portal and
 //                                                                 check what it reaches, then delete it (w8913, server/loginProbe.ts)
 //   node server/userCli.ts probe --like LOGIN --by LOGIN           the same, holding the projects that login holds (w8913)
+//   node server/userCli.ts probe --projects IDS --owner ...      the same as the owner of final-factory (a member of the rest),
+//                                                                 its browser approved before it signs in (w8939)
 //   node server/userCli.ts probe ... --browser NAME                and, while signed in, drive the portal in a real browser
 //                                                                 with e2e/probe/NAME.spec.ts at a desktop and a phone size;
 //                                                                 its stills become attachments (w8927, server/liveBrowser.ts)
@@ -27,15 +29,17 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.ts';
-import { Auth } from './auth.ts';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import { Auth, HUB_PROJECT } from './auth.ts';
 import { LOGIN_DELETE_DIR, type LoginDeleteAnswer } from './loginDelete.ts';
-import { Devices } from './devices.ts';
+import { DEVICE_COOKIE, Devices, newDeviceId } from './devices.ts';
 import { Projects } from './projects.ts';
 import { liveScript, runLive } from './liveBrowser.ts';
 import { PROBE_STILLS_DIR, type ProbeStillsAnswer, type ProbeStillsRequest } from './probeStills.ts';
 import { describeProbe, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
 
-const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN [--browser NAME] | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
+const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN [--owner] [--browser NAME] | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
 const die = (msg: string, code = 2): never => {
   console.error(`user: ${msg}`);
   process.exit(code);
@@ -43,7 +47,7 @@ const die = (msg: string, code = 2): never => {
 
 let parsed;
 try {
-  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' }, hours: { type: 'string' }, browser: { type: 'string' } } });
+  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' }, hours: { type: 'string' }, browser: { type: 'string' }, owner: { type: 'boolean' } } });
 } catch (e) {
   die(`${(e as Error).message} (${USAGE})`);
 }
@@ -52,6 +56,7 @@ const sub = args[0];
 const cfg = loadConfig();
 const waitSeconds = Number(process.env.FFF_USER_DELETE_WAIT_SEC) || 30;
 if (o.browser !== undefined && sub !== 'probe') die('--browser is for probe only');
+if (o.owner && sub !== 'probe') die('--owner is for probe only');
 
 if (sub === 'list') {
   if (args.length !== 1 || Object.keys(o).length) die('list takes nothing more');
@@ -150,6 +155,10 @@ if (sub === 'list') {
   const granted = parseProbeProjects(like ?? o.projects, all);
   if (typeof granted === 'string') die(granted);
   const ids = granted as string[];
+  // w8939: --owner, the hub's owner (its owner-only pages, the master view's portal choice), a member of the rest.
+  const owner = o.owner ? HUB_PROJECT : undefined;
+  if (owner && o.like !== undefined) die('--owner goes with --projects, not --like');
+  if (owner && !ids.includes(owner)) die(`--owner: --projects must name ${owner}, the project it owns`);
   // w8927: --browser NAME, an allow-listed script of this release (e2e/probe/NAME.spec.ts).
   const root = path.resolve(import.meta.dirname, '..');
   const script = o.browser === undefined ? undefined : liveScript(root, o.browser);
@@ -162,8 +171,16 @@ if (sub === 'list') {
   let failed: string | undefined;
   try {
     const password = randomBytes(24).toString('base64url');
-    await auth.setUser(name, password, { displayName: 'w8913 probe', probe: true }, { projects: Object.fromEntries(ids.map((id) => [id, 'member' as const])) });
+    await auth.setUser(name, password, { displayName: 'w8913 probe', probe: true }, { projects: Object.fromEntries(ids.map((id) => [id, id === owner ? ('owner' as const) : ('member' as const)])) });
     const devices = new Devices(cfg.dataDir);
+    // w8939: an owner probe's browser is approved here before it signs in, so owner device approval neither holds it
+    // nor tells the owners; the record goes with the login.
+    let device: string | undefined;
+    if (owner) {
+      const dev = newDeviceId();
+      devices.upsert(name, createHash('sha256').update(dev).digest('hex'), { headers: { 'user-agent': 'fffctl user probe' } } as unknown as http.IncomingMessage, '127.0.0.1', 'approved', `fffctl user probe --by ${by}`);
+      device = `${DEVICE_COOKIE}=${dev}`;
+    }
     const approveWaiting = () => {
       const waiting = devices.all().filter((d) => d.username === name && d.status === 'pending');
       for (const d of waiting) devices.decide(d.id, 'approve', by);
@@ -182,13 +199,14 @@ if (sub === 'list') {
             return r.checks;
           }
         : undefined;
-    checks = await probe({ base, fetch, approveWaiting, readyMs, signedIn }, name, password, ids, all);
+    checks = await probe({ base, fetch, approveWaiting, readyMs, signedIn, device }, name, password, ids, all);
   } catch (e) {
     failed = (e as Error).message;
   } finally {
-    const gone = await askDelete(name, by, true);
+    // An owner probe is not a member login, so the members-only guard would refuse it; it is still only this probe- login.
+    const gone = await askDelete(name, by, !owner);
     const shown = script === undefined ? [] : await handStills(live, stills, by);
-    console.log([...describeProbe(name, ids, checks), ...shown, ...(failed ? [`the probe stopped: ${failed}`] : []), gone.ok ? `${name} is deleted` : `${name} is NOT deleted: ${gone.error} (fffctl user delete ${name} --by ${by})`].join('\n'));
+    console.log([...describeProbe(name, ids, checks, owner), ...shown, ...(failed ? [`the probe stopped: ${failed}`] : []), gone.ok ? `${name} is deleted` : `${name} is NOT deleted: ${gone.error} (fffctl user delete ${name} --by ${by})`].join('\n'));
     if (failed || !gone.ok || !checks.length || checks.some((c) => !c.ok)) process.exitCode = 1;
   }
 } else die(USAGE);

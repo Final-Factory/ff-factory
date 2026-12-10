@@ -11,8 +11,9 @@
 // hub's 503 "project getting ready", CellProxy.notReady) it waits, up to readyMs; a 401 (the page's login form) or a cell
 // that does not answer fails it.
 //
-// It is a member login: an owner's grants are checked by the same gate, and an owner login from the portal's own loopback
-// would meet owner device approval instead (w7474). With device approval for members on, the probe's own browser is
+// It is a member login unless `--owner` (w8939): then it owns the hub (final-factory) so the hub's owner-only pages show
+// (the master view's "All projects (the portal)" choice), and its device is approved by the command before the sign-in, so
+// owner device approval (w7474) neither holds it nor notifies the owners. It is deleted the same way, devices and all. With device approval for members on, the probe's own browser is
 // approved by the command itself (it waits like any member's first sign-in), and goes with the login.
 import { HUB_PROJECT } from './auth.ts';
 
@@ -39,6 +40,11 @@ export interface ProbeDeps {
   sleep?: (ms: number) => Promise<void>;
   /** w8927: run while still signed in, after the checks and before the sign-out (the browser check, server/liveBrowser.ts). */
   signedIn?: (cookie: string) => Promise<ProbeCheck[]>;
+  /**
+   * w8939: an owner probe's device cookie (`ffsb_device=<id>`), approved by the command before the sign-in, so an owner
+   * probe from the portal's own loopback meets no owner device approval and notifies nobody. Sent with every call.
+   */
+  device?: string;
 }
 
 /** The hub's answer while a cell takes a login in (cellProxy.ts GETTING_READY). */
@@ -81,7 +87,7 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
   const call = (p: string, init: RequestInit = {}, cookie = '') =>
     d.fetch(`${d.base}${p}`, { ...init, redirect: 'manual', headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...(init.headers as Record<string, string> | undefined) } });
   const body = JSON.stringify({ username, password });
-  let res = await call('/api/login', { method: 'POST', body });
+  let res = await call('/api/login', { method: 'POST', body }, d.device ?? '');
   if (res.status === 202) {
     const device = cookieOf(res);
     const approved = d.approveWaiting();
@@ -89,9 +95,10 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
     if (!approved) return out;
     res = await call('/api/login', { method: 'POST', body }, device);
   }
-  const cookie = cookieOf(res);
-  out.push({ what: 'sign in with its password', want: '200 and a session', got: `${res.status}${cookie ? ' and a session' : ''}`, ok: res.status === 200 && !!cookie });
-  if (res.status !== 200 || !cookie) return out;
+  const session = cookieOf(res);
+  out.push({ what: 'sign in with its password', want: '200 and a session', got: `${res.status}${session ? ' and a session' : ''}`, ok: res.status === 200 && !!session });
+  if (res.status !== 200 || !session) return out;
+  const cookie = [d.device, session].filter(Boolean).join('; ');
 
   const active = projects.filter((p) => !p.archived);
   const wantTabs = active.filter((p) => granted.includes(p.id)).map((p) => p.id);
@@ -152,8 +159,9 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
   }
 }
 
-export function describeProbe(username: string, granted: string[], checks: ProbeCheck[]): string[] {
-  const lines = [`${username}, a member of ${granted.join(', ') || 'no project'}:`];
+export function describeProbe(username: string, granted: string[], checks: ProbeCheck[], owner?: string): string[] {
+  const members = granted.filter((g) => g !== owner);
+  const lines = [owner ? `${username}, the owner of ${owner}${members.length ? ` and a member of ${members.join(', ')}` : ''}:` : `${username}, a member of ${granted.join(', ') || 'no project'}:`];
   for (const c of checks) lines.push(`  ${c.ok ? 'PASS' : 'FAIL'}  ${c.what}: want ${c.want}, got ${c.got}`);
   const bad = checks.filter((c) => !c.ok).length;
   lines.push(bad ? `${bad} of ${checks.length} checks FAILED` : `all ${checks.length} checks passed`);

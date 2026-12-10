@@ -110,6 +110,8 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
       host: '127.0.0.1',
       trustProxy: false,
       deviceApproval: 'members',
+      // w8939: an owner probe meets owner device approval at its strictest, and is never held.
+      ownerDeviceApproval: 'enforce',
       dataDir: data,
       sandboxRoot: path.join(base, 'sandboxes'),
       repo: { url: repo, basePath: repo },
@@ -197,6 +199,17 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
   assert.equal(dud.code, 1, dud.out);
   assert.match(dud.out, /PASS {2}dud's pages \(\/p\/dud\/api\/me\): want let in, got 502/);
   assert.match(dud.out, /FAIL {2}dud's tab opens signed in, no second sign-in: want 200 as probe-[0-9a-f]{8}, got 502 \(the cell is not answering: not proven\)/);
+  // w8939: --owner owns the hub and is a member of the rest; its browser is approved before it signs in, so owner device
+  // approval (enforce) does not hold it, and it is deleted like the member probes (its owner role needs no members-only).
+  const owned = await run('probe', '--projects', 'final-factory,gizmo', '--owner', '--by', 'ben');
+  assert.equal(owned.code, 0, `${owned.out}
+${log.slice(-2000)}`);
+  assert.match(owned.out, /^probe-[0-9a-f]{8}, the owner of final-factory and a member of gizmo:$/m);
+  assert.match(owned.out, /PASS {2}sign in with its password: want 200 and a session, got 200 and a session/);
+  assert.match(owned.out, /PASS {2}gizmo's tab opens signed in, no second sign-in/);
+  assert.doesNotMatch(owned.out, /its browser \(device approval/, 'not held as a member device');
+  assert.match(owned.out, /probe-[0-9a-f]{8} is deleted/);
+  assert.doesNotMatch(log, /owner device .*probe-|probe-.*would-need-approval/i);
   // No probe login, session or device is left.
   assert.deepEqual(
     new Auth(data, { trustProxy: false })
@@ -221,6 +234,9 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
     [['add', 'kyle-2', '--projects', 'gizmo', '--name', 'x"; y', '--by', 'ben'], /--name: letters/],
     [['probe', '--like', 'ben', '--by', 'ben'], /an admin's or an owner's login/],
     [['probe', '--like', 'kyle-test', '--projects', 'gizmo', '--by', 'ben'], /probe --like LOGIN --by LOGIN/],
+    [['probe', '--projects', 'gizmo', '--owner', '--by', 'ben'], /--owner: --projects must name final-factory/],
+    [['probe', '--like', 'kyle-test', '--owner', '--by', 'ben'], /--owner goes with --projects/],
+    [['add', 'kyle-2', '--projects', 'gizmo', '--owner', '--by', 'ben'], /--owner is for probe only/],
   ] as const) {
     const r = await run(...args);
     assert.equal(r.code, 2, `${args.join(' ')}: ${r.out}`);
