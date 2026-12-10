@@ -75,7 +75,8 @@ const takeOldDraft = () => {
   }
 };
 
-type Line = ForMeLine & { p: MasterProject };
+/** A line and the project it is of. The line object is the one the store holds, so a line drawn once is not drawn again (w8938). */
+type Line = { l: ForMeLine; p: MasterProject };
 /** A message the router was not sure of: it waits here, out of the box, until a project is picked. */
 type Held = { m: ComposerMessage; r: RouteAnswer };
 
@@ -88,7 +89,7 @@ const NEAR_END = 80;
  * mic. Which project a message goes to is the "To" chip in the box; a reply goes to its line's project.
  */
 function MasterChat({ projects }: { projects: MasterProject[] }) {
-  const lines = useMemo(() => projects.flatMap((p) => p.chat.map((l): Line => ({ ...l, p }))).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)), [projects]);
+  const lines = useMemo(() => projects.flatMap((p) => p.chat.map((l): Line => ({ l, p }))).sort((a, b) => (a.l.at < b.l.at ? -1 : a.l.at > b.l.at ? 1 : 0)), [projects]);
   const [to, setTo] = useState<string>('');
   const [held, setHeld] = useState<Held | undefined>();
   const [busy, setBusy] = useState(false);
@@ -100,7 +101,6 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
   const atEnd = useRef(true);
   const [jump, setJump] = useState<'none' | 'far' | 'new'>('none');
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
-  // Each project speaks in its own colour, kept by its place in the tab bar.
   const now = Date.now();
   const live = projects.filter((p) => !p.error);
 
@@ -170,7 +170,7 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
       setBusy(false);
     }
   };
-  const reply = (l: Line) => startReply(CHAT_ID, { seq: l.seq, from: `${l.p.name}'s orchestrator`, excerpt: glance(splitForYou(l.text).text), key: l.p.id });
+  const reply = useCallback((l: ForMeLine, pid: string, pname: string) => startReply(CHAT_ID, { seq: l.seq, from: `${pname}'s orchestrator`, excerpt: glance(splitForYou(l.text).text), key: pid }), []);
 
   // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled.
   const replyKey = useStore((s) => s.replying[CHAT_ID]?.key);
@@ -223,21 +223,21 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
                 )}
               </div>
             ) : null}
-            {lines.map((l, i) => {
+            {lines.map(({ l, p }, i) => {
               // Like the project chat (w8929 round 2): a time line after a quiet spell, and the project's name only
               // where the speaker changes (or the line is marked for the person), not a tag on every line.
               const prev = lines[i - 1];
-              const gap = !prev || Date.parse(l.at) - Date.parse(prev.at) > GAP_MS;
-              const head = gap || prev.from !== 'orchestrator' || prev.p.id !== l.p.id;
-              const k = `${l.p.id}:${l.seq}`;
+              const gap = !prev || Date.parse(l.at) - Date.parse(prev.l.at) > GAP_MS;
+              const head = gap || prev.l.from !== 'orchestrator' || prev.p.id !== p.id;
+              const k = `${p.id}:${l.seq}`;
               return (
                 <Fragment key={k}>
                   {gap && (
                     <div className="tr-divider" role="separator">
-                      <span>{!prev || new Date(l.at).toDateString() !== new Date(prev.at).toDateString() ? fmtDivider(l.at, now) : fmtClock(l.at)}</span>
+                      <span>{!prev || new Date(l.at).toDateString() !== new Date(prev.l.at).toDateString() ? fmtDivider(l.at, now) : fmtClock(l.at)}</span>
                     </div>
                   )}
-                  <MasterLine l={l} head={head} onReply={reply} />
+                  <MasterLine l={l} pid={p.id} pname={p.name} head={head} onReply={reply} />
                 </Fragment>
               );
             })}
@@ -293,7 +293,6 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
   );
 }
 
-/** A project's colour in the chat: its name, its initials and the line under your message to it. */
 /** A quiet spell that starts a new time line, as in the project chat (Transcript's GAP_MS). */
 const GAP_MS = 15 * 60_000;
 
@@ -310,16 +309,19 @@ const initials = (name: string) =>
  * One line of the chat, drawn like the project chat (w8929 round 2): the person's own as a bubble with the project it
  * went to under it, an orchestrator's as prose under its project's name where the speaker changes, a notice as a quiet
  * row. Reply floats at the corner on hover, or once the line is tapped on a touch screen, as in the project chat.
+ *
+ * Its props are the store's own line and plain words (w8938), so the memo holds: a poll that brings one new line draws
+ * that line, not the whole chat again.
  */
-const MasterLine = memo(function MasterLine({ l, head, onReply }: { l: Line; head: boolean; onReply: (l: Line) => void }) {
+const MasterLine = memo(function MasterLine({ l, pid, pname, head, onReply }: { l: ForMeLine; pid: string; pname: string; head: boolean; onReply: (l: ForMeLine, pid: string, pname: string) => void }) {
   const host = useActionsHost(l.from === 'orchestrator');
   const time = (
     <time dateTime={l.at} title={new Date(l.at).toLocaleString()}>
       {fmtClock(l.at)}
     </time>
   );
-  const testId = `master-line-${l.p.id}-${l.seq}`;
-  const where = `${l.p.id}:${l.seq}`;
+  const testId = `master-line-${pid}-${l.seq}`;
+  const where = `${pid}:${l.seq}`;
   if (l.from === 'person') {
     const v = personMessageView(l.text);
     return (
@@ -342,7 +344,7 @@ const MasterLine = memo(function MasterLine({ l, head, onReply }: { l: Line; hea
                 <Icon name="mic" size={11} />
               </span>
             )}
-            to <span className="master-project">{l.p.name}</span> · {time}
+            to <span className="master-project">{pname}</span> · {time}
           </span>
         </div>
       </div>
@@ -353,7 +355,7 @@ const MasterLine = memo(function MasterLine({ l, head, onReply }: { l: Line; hea
       <details className="master-notice" data-testid={testId} data-line={where}>
         <summary>
           <Icon name="info" size={13} />
-          <span className="master-project">{l.p.name}</span>
+          <span className="master-project">{pname}</span>
           <span className="master-notice-text">{glance(l.text)}</span>
           {time}
         </summary>
@@ -372,11 +374,11 @@ const MasterLine = memo(function MasterLine({ l, head, onReply }: { l: Line; hea
         <button
           type="button"
           className="msg-action master-reply"
-          title={`Reply to ${l.p.name}`}
-          aria-label={`Reply in ${l.p.name}`}
+          title={`Reply to ${pname}`}
+          aria-label={`Reply in ${pname}`}
           onClick={() => {
             host.close();
-            onReply(l);
+            onReply(l, pid, pname);
           }}
         >
           <Icon name="reply" size={16} />
@@ -386,9 +388,9 @@ const MasterLine = memo(function MasterLine({ l, head, onReply }: { l: Line; hea
       {(head || forYou) && (
         <div className="master-speaker">
           <span className="master-avatar" aria-hidden>
-            {initials(l.p.name)}
+            {initials(pname)}
           </span>
-          <span className="master-project">{l.p.name}</span>
+          <span className="master-project">{pname}</span>
           {time}
           {forYou && <ForYouTag />}
         </div>
