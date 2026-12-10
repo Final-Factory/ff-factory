@@ -6,7 +6,7 @@ import type { AppState, HostHealth, Provider, SessionInfo, UserInfo } from '../.
 import { benchGlance } from '../../../shared/benchGlance';
 import { BenchStopButtons } from './BenchStop';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
-import { capacityHint, capacityLine, fleetOf, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
+import { capacityHint, capacityLine, fleetOf, placesLine, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
 import { liveReady } from '../../../shared/liveReady';
 import { useAttention } from '../attention';
 import { sessionIndex } from '../store';
@@ -466,7 +466,7 @@ export function ComputerPlaces({ app, machineId, empty }: { app: AppState; machi
       <h3 className="section-head machine-places-head">
         <span>Sandboxes</span>
         <span className="machine-places-cap" title={capacityHint(c)} data-testid="machine-capacity">
-          {capacityLine(c)}
+          {placesLine(c)}
         </span>
       </h3>
       <Places c={c} viewer={viewerOf(app)} now={now} sel={{}} variant="board" go={navigate} rows />

@@ -6946,6 +6946,11 @@ button.board-head-link:hover {
 
 .machine-places-head {
   margin: 0;
+  /* A long line of facts wraps under the heading on a narrow phone. */
+  height: auto;
+  min-height: 28px;
+  flex-wrap: wrap;
+  row-gap: 0;
 }
 
 /* On a wide page a row's state stays near its name. */

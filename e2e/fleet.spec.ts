@@ -426,7 +426,8 @@ test("fleet: a computer's page is titled with its name, and lists its sandboxes 
   await expect(panel.getByTestId('machine-purpose')).toContainText('Spec 075 nightly e2e');
   await expect(panel.getByTestId('machine-purpose')).toBeVisible();
   const places = panel.getByTestId('machine-places');
-  await expect(places.getByTestId('machine-capacity')).toHaveText(/^1\/3 sandboxes/);
+  // Over two rows "1/3 sandboxes" read as a wrong count: the page says what the rows show, and the room left.
+  await expect(places.getByTestId('machine-capacity')).toHaveText('1 in use, 1 free · room for 1 more · 1 of 2 Unity editors');
   // Every sandbox is a row, the free one too, with the agents at work in it.
   await expect(places.getByTestId('fl-sandbox-row')).toHaveCount(2);
   await expect(places.getByTestId('fl-sandbox-lothdesktop/sb1')).toContainText('Nightly e2e: Windows leg');
