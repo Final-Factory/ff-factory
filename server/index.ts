@@ -138,6 +138,7 @@ import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineL
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
+import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import { NoticeLog } from './cellNotices.ts';
 import { onYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
@@ -1849,9 +1850,21 @@ route('POST', '/api/master/route', async (req) => {
   const body = await readJson<{ text?: unknown; recent?: unknown }>(req, 64 * 1024);
   const text = typeof body?.text === 'string' ? body.text.slice(0, 8000) : '';
   if (!text.trim()) throw new HttpError(400, 'text required');
-  // w8931: the hub's project is where portal-wide work is filed, for an owner there (an admin is one) only.
-  const held = projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name, ...(t.id === HUB_PROJECT && t.role === 'owner' ? { portal: true } : {}) }));
-  return masterRouter.route(username, text, held, body?.recent);
+  return masterRouter.route(username, text, routeHeld(username), body?.recent);
+});
+// w8931: the hub's project is where portal-wide work is filed, for an owner there (an admin is one) only.
+function routeHeld(username: string): RouteProject[] {
+  return projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name, recent: [], ...(t.id === HUB_PROJECT && t.role === 'owner' ? { portal: true } : {}) }));
+}
+// w8936: where the All projects chat would send `text` for the caller by its rules alone (no model, nothing sent): a read,
+// so an orchestrator checks the live routing as its person with portal_action GET. `quick: null` means the model decides.
+route('GET', '/api/master/route', async (req, _p, url) => {
+  if (cfg.cellMode) throw new HttpError(404, 'not found');
+  const username = auth.user(req);
+  if (!username) throw new HttpError(401, 'login required');
+  const text = (url.searchParams.get('text') ?? '').slice(0, 8000);
+  if (!text.trim()) throw new HttpError(400, 'text required');
+  return { quick: quickRoute(text, routeHeld(username)) ?? null };
 });
 route('GET', '/api/projects', async (req) => {
   const username = auth.user(req)!;

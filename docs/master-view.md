@@ -263,4 +263,8 @@ so it asked a worker.
 - **Brief**: one line in the personal brief tells the orchestrator to answer these questions itself and never to file work
   or message a worker for them. The owner's brief cap moved to its measured 30,325 characters.
 
+- **A routing check: `GET /api/master/route?text=<message>`** answers where the All projects chat would send that message
+  for the caller by its rules alone (`{quick: RouteAnswer | null}`; `null` means the model decides). It sends nothing and
+  calls no model, so an orchestrator checks the live routing as its person with `portal_action` GET.
+
 Logs: `w8936: ask_project <id>: ...` at the hub and `w8936: question <id> from ...` in the cell.
