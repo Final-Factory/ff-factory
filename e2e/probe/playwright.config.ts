@@ -32,7 +32,8 @@ export default defineConfig({
     { name: 'desktop', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 }, launchOptions } },
     // w8988: an iPhone's shape (390 px wide, touch, Safari's user agent) in Chromium: the VM has no WebKit, so this is the
     // iPhone's layout and not its engine (CI's e2e runs the engine, mobile-safari). Was a Pixel 7, 412 px wide.
-    // w8993: a test tagged @desktop-only is left out of the phone's run, not skipped in it (server/liveBrowser.ts fails a skip).
-    { name: 'phone', grepInvert: /@desktop-only/, use: { ...devices['iPhone 13'], viewport: { width: 390, height: 664 }, defaultBrowserType: 'chromium', launchOptions } },
+    // w8993: every check runs at both sizes; none is left out of the phone's run (a left-out check hid that phone dictation was
+    // never tested), and server/liveBrowser.ts fails a skipped one.
+    { name: 'phone', use: { ...devices['iPhone 13'], viewport: { width: 390, height: 664 }, defaultBrowserType: 'chromium', launchOptions } },
   ],
 });

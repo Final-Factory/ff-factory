@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 // w8993: `fffctl user probe --projects IDS --browser voice --by LOGIN` (server/liveBrowser.ts). PR #2184 sent every voice call
 // of the page to the hub's /api/voice instead of a project cell's /p/<id>/api/voice: a cell has voice turned off, and a
 // project tab's Settings said "Local Whisper: unavailable (turned off in config.json (voice.enabled))". So, at a desktop and
 // a phone size: the voice line of Settings (data-testid voice-engines) on each project tab says Whisper is there, and
-// (desktop) a recorded clip played through the chat box's mic on a tab that is not Final Factory comes back as words in the
+// at both sizes a recorded clip played through the chat box's mic on a tab that is not Final Factory comes back as words in the
 // box. Nothing is sent: the box is emptied at the end, so the probe login's chat is as it was. Each place prints a
 // `voice:` line; stills go to FFF_LIVE_OUT, named by size and step.
 const projects = (process.env.FFF_LIVE_PROJECTS ?? '').split(',').filter(Boolean);
@@ -129,12 +129,15 @@ function clipAsMic(wav: string) {
   else Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
 }
 
-// @desktop-only: the phone's run leaves it out (playwright.config.ts): one size is enough, the phone differs in layout only.
-test(`a recorded clip dictated into the chat box of ${projects[1] ?? 'the second project'} comes back as words`, { tag: '@desktop-only' }, async ({ page }, info) => {
+// At both sizes (w8993, Ben: local Whisper "wherever he speaks", desktop and phone): the phone presses the mic with a touch tap,
+// which the page takes by another path than a mouse press (web/src/components/Mic.tsx: pointerdown for a mouse, click for a tap).
+test(`a recorded clip dictated into the chat box of ${projects[1] ?? 'the second project'} comes back as words`, async ({ page }, info) => {
   test.skip(projects.length < 2, 'needs a project that is not Final Factory (--projects final-factory,B)');
   test.setTimeout(150_000);
   const p = projects[1];
   const still = stillOf(page, info.project.name);
+  const touch = Boolean(info.project.use.hasTouch);
+  const press = (l: Locator) => (touch ? l.tap() : l.click());
   // e2e/probe/voice-clip.wav: 16 kHz mono 16-bit, about 11 s of John F. Kennedy's inaugural line from openai/whisper's own
   // tests ("...ask not what your country can do for you, ask what you can do for your country").
   const wav = fs.readFileSync(path.join(import.meta.dirname, 'voice-clip.wav')).toString('base64');
@@ -154,7 +157,7 @@ test(`a recorded clip dictated into the chat box of ${projects[1] ?? 'the second
     await expect(box).toBeVisible();
     expect(await text(), 'the chat box starts empty').toBe('');
 
-    await composer.getByRole('button', { name: 'Dictate' }).click();
+    await press(composer.getByRole('button', { name: 'Dictate' }));
     const bar = composer.locator('.dictation-bar');
     await expect(bar).toBeVisible();
     await expect(bar.locator('.engine-short')).toHaveText('Whisper');
@@ -167,11 +170,11 @@ test(`a recorded clip dictated into the chat box of ${projects[1] ?? 'the second
         return m ? Number(m[1]) * 60 + Number(m[2]) : -1;
       }, { message: 'the recording time passes 0:12', timeout: 40_000, intervals: [250] })
       .toBeGreaterThanOrEqual(12);
-    await bar.getByRole('button', { name: 'Done' }).click();
+    await press(bar.getByRole('button', { name: 'Done' }));
     await expect.poll(text, { message: `${p}: the words of the clip land in the box`, timeout: 30_000 }).toMatch(/country/i);
     await expect(bar).toBeHidden({ timeout: 30_000 });
     const heard = await text();
-    console.log(`voice: clip on ${p}: "${heard}"`);
+    console.log(`voice: clip on ${p} ${info.project.name}${touch ? ' (touch taps)' : ''}: "${heard}"`);
     await still('clip');
     expect(heard.toLowerCase(), `${p}: the box holds what the clip says`).toContain('country');
   } catch (e) {
