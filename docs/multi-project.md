@@ -848,6 +848,11 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
       "Loading the conversation…" (the live tabs probe's stills on 0e5c88a showed it on every return), and each one that
       opens fetches its newest events again, as a reconnect does, since its socket was closed meanwhile. Signing out or
       in forgets them all.
+    - The project's whole state is kept in memory the same way (`keptPages`): the tab left puts its live state there,
+      and once the tab bar is known the page reads every other tab's saved copy from IndexedDB ahead. `boot()` draws a
+      kept state in the same task as the click. Before this it waited for IndexedDB: the live tabs probe on 3c0d870 had a
+      tab opened again up 330-400 ms after its click, the boot's `PAGE_CACHE_READ_WAIT_MS` (400 ms) for its saved copy.
+      Only a project this browser never opened waits for its first state.
     - The tab bar stays mounted. The project's page (`App.tsx` `ProjectPage`) is keyed on the project, so no view
       keeps one project's scroll place, open card or draft box in the next.
     - A read of the old project still on its way never settles and is aborted (`web/src/api.ts` `request`), so its
