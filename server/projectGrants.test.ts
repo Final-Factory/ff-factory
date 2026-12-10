@@ -3,14 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { Auth, HUB_PROJECT, projectRole } from './auth.ts';
 import { Projects } from './projects.ts';
+import { tmpDir } from './testTmp.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-'));
+const tmp = () => tmpDir('w8913-');
 const PW = 'correct horse battery staple';
 
 test('projectRole: a record holds the projects its map names, the admin every one, and a record without a map none', () => {

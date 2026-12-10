@@ -178,13 +178,17 @@ jobs:
     # The listed files in four shards too (w7156): on one runner they took 3.0 min on 2026-11-25 with 20 files and 7.4-8.4
     # min on 2026-11-29 with 57 (about 20 min of tests, three files at a time on a 4-core runner), and a pull request that
     # added a 3.5 min file outran the 9 min watchdog with no test failing (run 46326410639).
-    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/4)
+    # w8971: the whole suite in six shards, and a 20 min watchdog. In four shards each shard's test step took 538-902 s of
+    # its 900 s (runs 48270546835, 48514262061, 48520748743, 48524147438, 2026-12-09/10) and the watchdog ended shard 2
+    # with no test failing on three of the four; server/ffuSlots.test.ts alone took 706-764 s on the runner (real git, 99
+    # tests one after another), so no shard count gets the shard that holds it under 15 min with room.
+    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/${{ (github.event_name == 'schedule' || inputs.all) && 6 || 4 }})
     runs-on: windows-latest
-    timeout-minutes: 22
+    timeout-minutes: 27
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON((github.event_name == 'schedule' || inputs.all) && '[1, 2, 3, 4, 5, 6]' || '[1, 2, 3, 4]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -209,13 +213,13 @@ jobs:
         # whole suite about 4 of its 15 (w5810). node --test-shard deals the files
         # out in turn, in path order. scripts/testEnv.ts first, as
         # `npm test` loads it on a worker's machine (w6273): with it no test's git asks the runner's credential manager.
-        timeout-minutes: 17
+        timeout-minutes: 22
         shell: bash
         env:
           ALL: ${{ github.event_name == 'schedule' || inputs.all }}
           FF_TEST_FILE_TIMES: ${{ runner.temp }}/file-times.json
         run: |
-          shard=(--test-shard=${{ matrix.shard }}/4)
+          shard=(--test-shard=${{ matrix.shard }}/$([ "$ALL" = true ] && echo 6 || echo 4))
           if [ "$ALL" = true ]; then
             files=(server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
           else
@@ -230,7 +234,7 @@ jobs:
           echo "FF_TESTS_TMP=$d" >> "$GITHUB_ENV"
           t="$(cygpath -w "$d")"
           export TEMP="$t" TMP="$t" TMPDIR="$t"
-          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 15 || echo 8) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
+          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 20 || echo 8) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
       - name: Nothing left in the tests' temp folder
         # w6835: a full Windows run with a fresh TEMP leaves 0 entries (w6476 made it so, PR #1498; freezeWatch and the
         # ffbox tests slipped back). Each entry is a test's folder or file that no teardown removed: use server/testTmp.ts.
@@ -264,5 +268,5 @@ jobs:
           [ "$ALL" = true ] || wall=(--max-wall 180)
           node scripts/test-file-times.ts --check "$RUNNER_TEMP/file-times.json" "${wall[@]}" > file-times.txt || rc=$?
           cat file-times.txt
-          { echo '### Test files, shard ${{ matrix.shard }}/4'; echo '```'; cat file-times.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '### Test files, shard ${{ matrix.shard }}'; echo '```'; cat file-times.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
