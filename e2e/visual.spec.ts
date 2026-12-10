@@ -75,7 +75,8 @@ test('visual: the portal settings (w8937)', async ({ page }) => {
   // The portal's token vault section (docs/vault.md) loads after the sheet opens.
   await expect(sheet.getByTestId('vault-key')).toBeVisible();
   await expect(sheet.getByTestId('devices')).toBeVisible();
-  await expect(page.locator('.modal')).toHaveScreenshot('portal-settings.png');
+  // Each entry carries the day it was added and per-run ids: masked, as the sheet's version is.
+  await expect(page.locator('.modal')).toHaveScreenshot('portal-settings.png', { mask: [sheet.locator('.vault-list')] });
 });
 
 test('visual: the new standing agent modal', async ({ page }) => {
