@@ -44,8 +44,12 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   useEffect(() => {
     nav.current?.querySelector('.project-tab.current')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [master, settingsOpen, tabs?.length]);
+  // w8980: a reload of All projects knows it comes back there (sessionStorage, web/src/master.ts) before /api/projects
+  // answers; the bar's place is kept for it, so its arrival does not push the page down (measured: a 0.026 layout shift).
+  const reserve = !tabs && masterOpen;
   return (
     <div className="with-tabs">
+      {reserve && <nav className="project-tabs" aria-hidden="true" data-testid="project-tabs-reserved" />}
       {bar && (
         <nav ref={nav} className="project-tabs" aria-label="Projects" data-testid="project-tabs">
           {hasAll && (
@@ -158,6 +162,14 @@ export function ProjectDown() {
   const name = useStore((s) => s.tabs?.find((t) => t.id === PROJECT)?.name) ?? PROJECT;
   // w8913: one sign-in covers every tab; a cell still taking this login in opens by itself in a few seconds.
   const opening = useStore((s) => s.opening);
+  const tabs = useStore((s) => s.tabs);
+  const admin = useStore((s) => !!s.tabsAdmin);
+  const portal = useStore((s) => !!s.tabsPortal);
+  // w8984: a way on from here, never a dead end. Who has All projects goes back to it; the admin, who can see why the project
+  // is down and start it, gets Portal settings (its Projects list says the server's state); a one-project login can only
+  // wait or sign out.
+  const all = !!tabs && (tabs.length >= 2 || portal);
+  const fix = admin && portal;
   return (
     <div className="login" data-testid="project-down">
       <div className="login-card">
@@ -165,11 +177,34 @@ export function ProjectDown() {
         <p className="dim project-down-text">
           {opening
             ? 'You are signed in. This takes a few seconds and opens by itself.'
-            : 'Its page opens by itself as soon as it starts. Nothing here needs you meanwhile.'}
+            : fix
+              ? 'Its page opens by itself as soon as it starts.'
+              : 'Its page opens by itself as soon as it starts. Nothing here needs you meanwhile.'}
         </p>
-        <button type="button" onClick={() => void logout()}>
-          Sign out
-        </button>
+        {!opening && (
+          <p className="small dim project-down-text" data-testid="project-down-why">
+            {fix
+              ? `It restarts by itself after a crash. If it stays down, restart it on the computer that runs it: Portal settings, under Projects, names that computer and says why it is down.`
+              : `The portal's admin can start it.`}
+          </p>
+        )}
+        <div className="project-down-actions">
+          {all && (
+            <button type="button" className="btn btn-outline" data-testid="project-down-all" onClick={() => setMasterOpen(true)}>
+              Back to All projects
+            </button>
+          )}
+          {fix && !opening && (
+            <button type="button" className="btn btn-outline" data-testid="project-down-settings" onClick={() => setPortalSettingsOpen(true)}>
+              See why in portal settings
+            </button>
+          )}
+          {!opening && (
+            <button type="button" className={`btn ${all ? 'btn-ghost' : 'btn-outline'}`} data-testid="project-down-signout" onClick={() => void logout()}>
+              Sign out
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

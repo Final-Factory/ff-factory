@@ -6,7 +6,7 @@ import { useSyncExternalStore } from 'react';
 import { hub, projectApi } from './base';
 import type { ProjectTab } from './api';
 import type { ForMe, ForMeCard, ForMeLine } from '../../shared/forMe';
-import { atWork, failedRead, legFor, mergeRead, opensAtLoad, readPace, settle, type PendingSend } from '../../shared/masterChat';
+import { FIRST_READ_CAP_MS, atWork, failedRead, legFor, mergeRead, opensAtLoad, readPace, settle, type PendingSend } from '../../shared/masterChat';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, type RouteAnswer } from '../../shared/masterRoute';
 
 /** What the view holds of one project. */
@@ -37,6 +37,12 @@ export interface MasterState {
   projects: MasterProject[];
   /** The person's messages on their way (shared/masterChat.ts), oldest first: shown until their project's chat shows them. */
   pending: readonly PendingSend[];
+  /**
+   * When the first-read cap passed (w8980, shared/masterChat.ts FIRST_READ_CAP_MS), and the projects not read by then or
+   * added after it: their lines and cards land after what is shown. Held in this page only, never on the device.
+   */
+  capAt?: string;
+  late: readonly string[];
 }
 
 /** Lines kept per project; older ones are in the project's own chat. */
@@ -48,10 +54,14 @@ const HOT_FOR_MS = 20_000;
 /** How long after the person last touched the page they count as there. */
 const THERE_FOR_MS = 180_000;
 
-let state: MasterState = { projects: [], pending: [] };
+let state: MasterState = { projects: [], pending: [], late: [] };
 const listeners = new Set<() => void>();
 const emit = (next: Partial<MasterState>) => {
   state = { ...state, ...next };
+  if (state.capAt) {
+    const out = state.projects.filter((p) => !p.loaded && !state.late.includes(p.id)).map((p) => p.id);
+    if (out.length) state = { ...state, late: [...state.late, ...out] };
+  }
   for (const l of listeners) l();
 };
 const subscribe = (fn: () => void) => {
@@ -87,7 +97,15 @@ export function setProjects(tabs: readonly ProjectTab[], portal = false) {
   if (portal) next.push(old.get(PORTAL_ENTRY) ?? { id: PORTAL_ENTRY, name: PORTAL_ENTRY_NAME, base: '', path: '/', ledger: 'portal', orchestrator: null, chat: [], cards: [], recent: [], loaded: false });
   if (next.length === state.projects.length && next.every((p, i) => p === state.projects[i])) return;
   emit({ projects: next });
+  armCap();
   replan();
+}
+
+let capTimer: ReturnType<typeof setTimeout> | undefined;
+/** The first-read cap runs once per page, from when the view is open and its projects are known. */
+function armCap() {
+  if (capTimer || state.capAt || !polling || !state.projects.length) return;
+  capTimer = setTimeout(() => emit({ capAt: new Date().toISOString() }), FIRST_READ_CAP_MS);
 }
 
 class MasterHttpError extends Error {
@@ -222,6 +240,7 @@ export function startPolling(): () => void {
   document.addEventListener('visibilitychange', onShow);
   for (const ev of HERE_EVENTS) window.addEventListener(ev, onHere, { passive: true, capture: true });
   void readAll();
+  armCap();
   return () => {
     polling = false;
     for (const t of timers.values()) clearTimeout(t);

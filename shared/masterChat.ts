@@ -202,8 +202,10 @@ export function noneAnswers(projects: readonly ReadProject[]): { title: string; 
  * The message box's grey words: whom a message reaches right now. The box stays while no project answers (a draft is
  * never taken from under the person, and a send then comes back with the reason), so its words say that nobody answers.
  */
-export function masterPlaceholder(projects: readonly ReadProject[]): string {
+export function masterPlaceholder(projects: readonly ReadProject[], to?: { name: string; reply?: boolean }): string {
   if (noneAnswers(projects)) return projects.length === 1 ? `${projects[0].name} is not answering yet` : 'No project is answering yet';
+  // A message aimed at one project, or a reply (which goes to its message's project), says whom it reaches (w8982).
+  if (to) return `${to.reply ? 'Reply to' : 'Message'} ${to.name}`;
   return projects.length === 1 ? `Message ${projects[0].name}` : 'Message any of your projects';
 }
 
@@ -216,18 +218,60 @@ export interface WaitingNone {
   tone: 'reading' | 'clear' | 'partial' | 'unread' | 'empty';
   title: string;
   note: string;
+  /** After the first-read cap: the quiet row for the projects whose first read is still out ("Still reading Wingman…"). */
+  still?: string;
+}
+
+/**
+ * How long All projects waits for every project's first read before it shows the ones that answered (w8980). A project
+ * still out then gets a quiet "Still reading <name>…" row, and its lines and cards land after what is already shown.
+ */
+export const FIRST_READ_CAP_MS = 2000;
+
+/**
+ * Where a line of All projects' chat stands once the cap has passed (w8980), so a project read late never moves what is
+ * already on screen: the lines from before the cap of the projects read in time (0), then those of the projects read
+ * late (1, where the "Still reading" row stood), then every line since the cap in time order (2). Before the cap: 0.
+ */
+export function linePhase(at: string, late: boolean, capAt: string | undefined): number {
+  if (!capAt) return 0;
+  return at > capAt ? 2 : late ? 1 : 0;
+}
+
+/** The quiet row for projects whose first read is still out after the cap; empty when none is. */
+export function stillReading(projects: readonly ReadProject[]): string {
+  const out = projects.filter((p) => !p.loaded).map((p) => p.name);
+  return out.length ? `Still reading ${andList(out)}…` : '';
+}
+
+/**
+ * Whether All projects still shows only "Reading your projects…": until the list of projects has landed, and until every
+ * project's first read is in, or the cap has passed and at least one is (w8980).
+ */
+export function stillWaiting(projects: readonly ReadProject[], known: boolean, capped: boolean): boolean {
+  if (!known) return true;
+  const out = projects.filter((p) => !p.loaded).length;
+  return out > 0 && (!capped || out === projects.length);
 }
 
 /**
  * The Waiting list with no card in it. `known` is false until the person's list of projects has landed. "Nothing waits on
  * you" is said only of projects that answered: one that did not is named, with what happens next.
  */
-export function waitingNone(projects: readonly ReadProject[], known = true): WaitingNone {
-  if (!known || projects.some((p) => !p.loaded)) return { tone: 'reading', title: 'Reading your projects…', note: '' };
+export function waitingNone(all: readonly ReadProject[], known = true, capped = false): WaitingNone {
+  if (stillWaiting(all, known, capped)) return { tone: 'reading', title: 'Reading your projects…', note: '' };
+  const still = stillReading(all);
+  const said = waitingRead(all.filter((p) => p.loaded), !!still);
+  return still ? { ...said, still } : said;
+}
+
+/** The Waiting list's empty words over the projects that were read; `more` when others are still being read. */
+function waitingRead(projects: readonly ReadProject[], more: boolean): WaitingNone {
   // No project: nothing waits, and no project is said to be watched. The plain check: the green one is for projects
   // that answered.
   if (!projects.length) return { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };
   const down = unreadSentence(projects);
+  if (!down && more) return { tone: 'partial', title: `Nothing waits on you in ${projects.length <= 3 ? andList(projects.map((p) => p.name)) : `the ${projects.length} projects read`}`, note: '' };
   if (!down) return { tone: 'clear', title: 'Nothing waits on you', note: `Questions, approvals and permission prompts from ${projects.length === 1 ? projects[0].name : 'every project'} land here the moment an agent asks.` };
   const read = projects.filter((p) => !p.error).map((p) => p.name);
   const they = projects.length - read.length > 1 ? 'they answer' : 'it answers';
