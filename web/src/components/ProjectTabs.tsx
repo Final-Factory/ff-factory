@@ -1,4 +1,4 @@
-import { useEffect, useRef, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { ProjectTab } from '../api';
 import { PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
@@ -42,8 +42,51 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   // back whenever the current tab or the Portal settings sheet changes.
   const nav = useRef<HTMLElement>(null);
   useEffect(() => {
-    nav.current?.querySelector('.project-tab.current')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    const current = nav.current?.querySelector(':scope > .project-tab.current');
+    if (nav.current && current) reveal(nav.current, current);
   }, [master, settingsOpen, tabs?.length]);
+  // w8938: the strip has no scrollbar, so an end with tabs out of sight shows an arrow, as the portal's other tab rows do
+  // (TabRow, ui.tsx). By the tabs, not scrollWidth: a tab under the pinned gear is out of sight, one that only stands in
+  // the bar's own padding is not. The state is set only when a flag flips, so a scroll draws nothing new meanwhile.
+  const [more, setMore] = useState({ start: false, end: false });
+  // After an arrow's press the tab that slides under the still pointer is not lit as if picked (as TabRow): the strip
+  // stays quiet till the pointer moves.
+  const [quiet, setQuiet] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    const el = nav.current;
+    if (!el) return;
+    const measure = () => {
+      const { first, last, left, right } = strip(el);
+      const start = !!first && first.left < left - 1;
+      const end = !!last && last.right > right + 1;
+      setMore((m) => (m.start === start && m.end === end ? m : { start, end }));
+    };
+    measure();
+    el.addEventListener('scroll', measure, { passive: true });
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : undefined;
+    ro?.observe(el);
+    for (const c of Array.from(el.children)) ro?.observe(c);
+    return () => {
+      el.removeEventListener('scroll', measure);
+      ro?.disconnect();
+    };
+  }, [bar, tabs, admin, portal]);
+  // A page that way, to a tab's edge: the first tab cut at the far end lands whole beside the arrow at the near one (and
+  // the last cut at the start, beside the far one), so no name rests half under an arrow or the gear. The strip's own
+  // start and end stop it sooner.
+  const page = (dir: 1 | -1, e: MouseEvent<HTMLElement>) => {
+    const el = nav.current;
+    if (!el) return;
+    const { rects, left, right } = strip(el);
+    const from = left + e.currentTarget.offsetWidth;
+    const to = right - e.currentTarget.offsetWidth;
+    // 16 px: a tab that would not move the strip on (one wider than the room between the arrows) is passed over.
+    const cut =
+      dir > 0 ? rects.find((r) => r.right > to + 1 && r.left - from > 16) : [...rects].reverse().find((r) => r.left < from - 1 && to - r.right > 16);
+    const by = cut ? (dir > 0 ? cut.left - from : cut.right - to) : dir * el.scrollWidth;
+    setQuiet({ x: e.clientX, y: e.clientY });
+    el.scrollTo({ left: el.scrollLeft + by, behavior: 'smooth' });
+  };
   // w8980: a reload of All projects knows it comes back there (sessionStorage, web/src/master.ts) before /api/projects
   // answers; the bar's place is kept for it, so its arrival does not push the page down (measured: a 0.026 layout shift).
   const reserve = !tabs && masterOpen;
@@ -51,7 +94,32 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
     <div className="with-tabs">
       {reserve && <nav className="project-tabs" aria-hidden="true" data-testid="project-tabs-reserved" />}
       {bar && (
-        <nav ref={nav} className="project-tabs" aria-label="Projects" data-testid="project-tabs">
+        <nav
+          ref={nav}
+          className={`project-tabs${quiet ? ' quiet' : ''}`}
+          aria-label="Projects"
+          data-testid="project-tabs"
+          onPointerMove={quiet ? (e) => Math.abs(e.clientX - quiet.x) + Math.abs(e.clientY - quiet.y) > 2 && setQuiet(null) : undefined}
+          // A tab the keyboard reaches stands clear of the arrows and the gear too. Not one a pointer pressed: moving the
+          // strip under a press would lose its click.
+          onFocus={(e) => e.target.parentElement === e.currentTarget && e.target.matches('.project-tab:focus-visible') && reveal(e.currentTarget, e.target)}
+        >
+          {/* w8938: a cap at each end stays in sight while the tabs scroll under it (styles.css .project-tabs-cap). It
+              takes no room in the row; its arrow lies over the tabs, so one that shows or goes moves no tab. */}
+          <span className="project-tabs-cap project-tabs-cap-start">
+            {more.start && (
+              <button
+                type="button"
+                className="project-tabs-arrow project-tabs-earlier"
+                title="Earlier projects"
+                aria-label="Earlier projects"
+                data-testid="project-tabs-earlier"
+                onClick={(e) => page(-1, e)}
+              >
+                <Icon name="back" size={15} />
+              </button>
+            )}
+          </span>
           {hasAll && (
             <button
               type="button"
@@ -84,20 +152,34 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
               +
             </button>
           )}
-          {portal && (
-            <button
-              type="button"
-              className="project-tab project-tab-settings"
-              aria-expanded={settingsOpen}
-              title="The portal's settings: the vault, people, devices"
-              aria-label="Portal settings"
-              data-testid="portal-settings-open"
-              onClick={() => setPortalSettingsOpen(true)}
-            >
-              <Icon name="settings" size={16} />
-              <span className="project-tab-name">Settings</span>
-            </button>
-          )}
+          <span className={`project-tabs-cap project-tabs-cap-end${portal ? ' project-tabs-cap-gear' : ''}`}>
+            {more.end && (
+              <button
+                type="button"
+                className="project-tabs-arrow project-tabs-more"
+                title="More projects"
+                aria-label="More projects"
+                data-testid="project-tabs-more"
+                onClick={(e) => page(1, e)}
+              >
+                <Icon name="chevron" size={15} />
+              </button>
+            )}
+            {portal && (
+              <button
+                type="button"
+                className="project-tab project-tab-settings"
+                aria-expanded={settingsOpen}
+                title="The portal's settings: the vault, people, devices"
+                aria-label="Portal settings"
+                data-testid="portal-settings-open"
+                onClick={() => setPortalSettingsOpen(true)}
+              >
+                <Icon name="settings" size={16} />
+                <span className="project-tab-name">Settings</span>
+              </button>
+            )}
+          </span>
         </nav>
       )}
       {bar && portal && settingsOpen && <PortalSettingsModal onClose={() => setPortalSettingsOpen(false)} />}
@@ -153,6 +235,35 @@ function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
       ) : null}
     </a>
   );
+}
+
+/**
+ * w8938: the strip as the screen has it, in px. `rects` are its own tabs (All projects, each project's and "+"; the gear
+ * stands in the end cap). `left` and `right` are where a tab is out of sight: the bar's left edge, and the pinned gear's
+ * left edge or, with no gear, the bar's right edge.
+ */
+function strip(el: HTMLElement) {
+  const box = el.getBoundingClientRect();
+  const cap = el.querySelector(':scope > .project-tabs-cap-end')?.getBoundingClientRect();
+  const rects = Array.from(el.querySelectorAll(':scope > .project-tab')).map((t) => t.getBoundingClientRect());
+  return { rects, first: rects[0], last: rects[rects.length - 1], left: box.left, right: cap && cap.width > 0 ? cap.left : box.right };
+}
+
+/**
+ * w8938: scrolls the strip, if it must, so this tab stands whole between the arrows' places, clear of an arrow and the
+ * gear; a tab wider than that room shows its start. In code, not `scroll-padding` on the strip: with a padding, a press
+ * on an arrow or the gear (they stand inside it, and a button that takes the focus is scrolled "into view") moved the
+ * strip by itself (measured in Chromium and WebKit: 160 and 191 px), so one press of an arrow ran to the bar's end.
+ */
+function reveal(el: HTMLElement, tab: Element) {
+  const { left, right } = strip(el);
+  const arrow = parseFloat(getComputedStyle(el).getPropertyValue('--project-tabs-arrow')) || 32;
+  const r = tab.getBoundingClientRect();
+  const from = left + arrow;
+  const to = right - arrow;
+  const by = r.left < from || r.width > to - from ? r.left - from : r.right > to ? r.right - to : 0;
+  // The strip's own start and end stop it: there no arrow stands, and the tab is whole at the bar's padding.
+  if (Math.abs(by) > 0.5) el.scrollLeft += by;
 }
 
 /** w8913: a plain click on a link to a project's page switches in the page; any other (a new tab, a download) is the browser's. */

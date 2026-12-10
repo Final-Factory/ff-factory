@@ -500,9 +500,11 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
             <div className="master-ask-text">
               <Icon name="folder" size={15} />
               <span>
-                Which project is this for?{held.r.why ? <span className="dim"> ({held.r.why})</span> : null}
-                {/* w8936: the whole message, wrapped, so the point is never cut off. */}
+                <span className="master-ask-q">Which project is this for?</span>
+                {/* w8936: the whole message, wrapped, so the point is never cut off. w8938: then why the panel asks, as
+                    the aside under it (a class and no test id: the tests count the panel's ids as its buttons). */}
                 <span className="master-ask-quote" data-testid="master-ask-quote">{held.m.text.trim() || '(an image)'}</span>
+                {held.r.why ? <span className="master-ask-why">{held.r.why}</span> : null}
               </span>
             </div>
             <div className="master-ask-choices">
@@ -522,7 +524,7 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
               ))}
               <button
                 type="button"
-                className="btn btn-sm btn-ghost"
+                className="btn btn-sm btn-ghost master-ask-cancel"
                 onClick={() => {
                   setPrefill(held.m.text);
                   setHeld(undefined);
