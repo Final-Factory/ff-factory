@@ -179,6 +179,26 @@ test("the browser gets the probe's session as a storage state, and each test of 
     { what: 'browser, phone: measured', want: 'a number', got: 'wingman: its page up 412 ms', ok: true },
     { what: 'browser, phone: measured', want: 'a number', got: 'legal: 380 ms', ok: true },
   ]);
+  // w8993: a skipped test checked nothing: it fails, with the skip's reason (the voice probe's phone clip read "skipped" as a PASS).
+  const skipped = reportChecks({
+    suites: [
+      {
+        specs: [
+          {
+            title: 'a clip',
+            tests: [
+              { projectName: 'phone', annotations: [{ type: 'skip', description: 'one size is enough' }], results: [{ status: 'skipped' }] },
+              { projectName: 'desktop', results: [{ status: 'skipped', annotations: [] }] },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(skipped, [
+    { what: 'browser, phone: a clip', want: 'passed', got: 'skipped: one size is enough', ok: false },
+    { what: 'browser, desktop: a clip', want: 'passed', got: 'skipped: no reason given', ok: false },
+  ]);
 });
 
 test('a browser run that writes no report, or runs over its limit, fails with the reason; its scratch goes either way', async (t) => {
