@@ -1,9 +1,7 @@
 import type { ReactNode, Ref } from 'react';
 import { Icon } from './ui';
 
-/** The words every "nothing waits on you" state says (w8983 item 8): the panel, the dispatcher's Waiting tab and All projects. */
-export const NOTHING_WAITS = 'Nothing waits on you';
-export const NOTHING_WAITS_NOTE = 'Questions, approvals and permission prompts land here the moment an agent asks.';
+import { NOTHING_WAITS, NOTHING_WAITS_NOTE } from '../../../shared/masterChat';
 
 /**
  * One empty state for the three places that list what waits on you (w8983 item 8): the same title and the same green check,

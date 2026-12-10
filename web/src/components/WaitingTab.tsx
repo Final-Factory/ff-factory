@@ -16,7 +16,7 @@ import { LocalImages, Markdown } from './Markdown';
 import { DetailLine, Previews, QuestionCard, type CardSummary } from './QuestionCard';
 import { PermissionCard } from './Transcript';
 import { Icon } from './ui';
-import { NOTHING_WAITS_NOTE, NothingWaits } from './NothingWaits';
+import { NothingWaits } from './NothingWaits';
 import { OnYouCard, countLine } from './WaitingPanel';
 import { currentProduct } from '../brand';
 
@@ -76,7 +76,7 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
   // zero and a second "nothing" line.
   if (!onYou && !items.length && !list.others.length)
     return (
-      <NothingWaits className="waiting-none" testId="waiting-tab" titleTestId="waiting-summary" rootRef={root} note={`Nor on anyone else. ${NOTHING_WAITS_NOTE}`} />
+      <NothingWaits className="waiting-none" testId="waiting-tab" titleTestId="waiting-summary" rootRef={root} />
     );
   return (
     <div className="sa-scroll waiting-tab" data-testid="waiting-tab" ref={root}>

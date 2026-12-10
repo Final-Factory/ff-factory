@@ -264,7 +264,7 @@ test.describe('with nothing waiting on anyone', () => {
     await expect(title).toHaveText('Nothing waits on you');
     await expect(tab).toHaveClass(/wp-empty/);
     await expect(tab.locator('.wp-empty-icon')).toBeVisible();
-    await expect(tab.locator('p')).toHaveText(['Nor on anyone else. Questions, approvals and permission prompts land here the moment an agent asks.']);
+    await expect(tab.locator('p')).toHaveText(['Questions, approvals and permission prompts land here the moment an agent asks.']);
     // One state: no summary line over a heading with a zero and a second "nothing" line.
     await expect(tab.locator('h3')).toHaveCount(0);
     // In the middle of the tab, across and down.
@@ -277,11 +277,13 @@ test.describe('with nothing waiting on anyone', () => {
     // w8983 item 8: the Waiting on you panel says the same words under the same green check.
     const mark = async (el: Locator) => el.locator('.wp-empty-icon').evaluate((e) => [getComputedStyle(e).backgroundColor, getComputedStyle(e).color, e.querySelector('svg') !== null]);
     const tabMark = await mark(tab);
+    const tabNote = await tab.locator('p').allTextContents();
     await page.goto('/#/waiting');
     const panel = page.getByTestId('wp-empty');
     await expect(panel).toBeVisible();
     if (shots) await page.screenshot({ path: `${shots}/empty-panel-${isMobile(page) ? 'phone' : 'desktop'}.png` });
     await expect(panel.locator('strong')).toHaveText('Nothing waits on you');
+    await expect(panel.locator('p')).toHaveText(tabNote);
     expect(await mark(panel)).toEqual(tabMark);
   });
 });

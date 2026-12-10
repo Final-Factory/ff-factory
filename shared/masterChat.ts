@@ -212,6 +212,11 @@ export function masterPlaceholder(projects: readonly ReadProject[]): string {
  * reading: a first read is still out. clear: every project answered and nothing waits. partial: some answered, and
  * nothing waits in those. unread: none answered, so nothing is known.
  */
+/** The words every "nothing waits on you" state says, word for word (w8983 item 8): the project's Waiting on you panel, the
+ * dispatcher's Waiting tab and All projects (web/src/components/NothingWaits.tsx). */
+export const NOTHING_WAITS = 'Nothing waits on you';
+export const NOTHING_WAITS_NOTE = 'Questions, approvals and permission prompts land here the moment an agent asks.';
+
 export interface WaitingNone {
   tone: 'reading' | 'clear' | 'partial' | 'unread' | 'empty';
   title: string;
@@ -228,7 +233,7 @@ export function waitingNone(projects: readonly ReadProject[], known = true): Wai
   // that answered.
   if (!projects.length) return { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };
   const down = unreadSentence(projects);
-  if (!down) return { tone: 'clear', title: 'Nothing waits on you', note: `Questions, approvals and permission prompts from ${projects.length === 1 ? projects[0].name : 'every project'} land here the moment an agent asks.` };
+  if (!down) return { tone: 'clear', title: NOTHING_WAITS, note: NOTHING_WAITS_NOTE };
   const read = projects.filter((p) => !p.error).map((p) => p.name);
   const they = projects.length - read.length > 1 ? 'they answer' : 'it answers';
   if (!read.length) return { tone: 'unread', title: "Can't tell what waits on you", note: `${down} This page keeps trying, and what waits on you shows once ${they}.` };
