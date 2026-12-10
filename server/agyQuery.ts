@@ -337,6 +337,35 @@ export function writePluginBridge(geminiDir: string, lists: string[]): string | 
   return file;
 }
 
+/**
+ * w8946: the ACP session config option and value that carry a reasoning effort (low, medium, high, xhigh, max) to agy:
+ * the option of category "thought_level" (else one whose id or name says thought, thinking, effort or reasoning) and its
+ * value of the same name; xhigh and max take the highest level offered and low the lowest when there is no exact one.
+ * Undefined when agy offers no such option. https://agentclientprotocol.com/protocol/session-config-options
+ */
+export function thoughtLevelFor(configOptions: unknown, effort: string): { configId: string; value: string } | undefined {
+  if (!Array.isArray(configOptions)) return undefined;
+  type Opt = { id?: unknown; name?: unknown; category?: unknown; options?: unknown };
+  const word = (o: Opt) => `${String(o.id ?? '')} ${String(o.name ?? '')}`;
+  const opts = configOptions as Opt[];
+  const opt = opts.find((o) => o?.category === 'thought_level') ?? opts.find((o) => /thought|thinking|effort|reasoning/i.test(word(o)));
+  if (!opt || typeof opt.id !== 'string') return undefined;
+  // values come flat ([{ value, name }]) or in groups ([{ group, options: [...] }])
+  const flat: { value: string; name: string }[] = [];
+  for (const v of Array.isArray(opt.options) ? (opt.options as { value?: unknown; name?: unknown; options?: unknown }[]) : []) {
+    if (Array.isArray(v?.options)) for (const w of v.options as { value?: unknown; name?: unknown }[]) { if (typeof w?.value === 'string') flat.push({ value: w.value, name: String(w.name ?? w.value) }); }
+    else if (typeof v?.value === 'string') flat.push({ value: v.value, name: String(v.name ?? v.value) });
+  }
+  if (!flat.length) return undefined;
+  const norm = (x: string) => x.toLowerCase().replace(/[^a-z]/g, '');
+  const want = norm(effort);
+  const exact = flat.find((v) => norm(v.value) === want || norm(v.name) === want);
+  if (exact) return { configId: opt.id, value: exact.value };
+  if (want === 'xhigh' || want === 'max') return { configId: opt.id, value: flat[flat.length - 1].value };
+  if (want === 'low' || want === 'minimal') return { configId: opt.id, value: flat[0].value };
+  return undefined;
+}
+
 /** A `query()` that runs the session on agy over ACP. */
 export function agyQuery(deps: AgyQueryDeps = {}) {
   return ({ prompt, options }: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options }): Query => {
@@ -350,7 +379,9 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     let rpc: Rpc | undefined;
     let mcpClose = () => {};
     let sessionId = options?.resume ?? '';
-    const picked = env.FF_AGY_MODEL || (options?.model && /^gemini/.test(options.model) ? options.model : undefined);
+    // w8946: a model the run names (a worker started on gemini-*, docs/agy-runtime.md "One worker on agy") wins over the
+    // person's Gemini pick in Settings, which is for runs that name none.
+    const picked = (options?.model && /^gemini/.test(options.model) ? options.model : undefined) || env.FF_AGY_MODEL;
     let model = picked ?? AGY_DEFAULT_MODEL;
     let msgId = 0;
     let context = { used: 0, size: 1_000_000 };
@@ -501,15 +532,30 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         ...(options?.additionalDirectories?.length ? { additionalDirectories: options.additionalDirectories } : {}),
         ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}),
       };
+      let offered: unknown;
       if (sessionId) {
         try {
-          await r.request('session/resume', { sessionId, ...common });
+          offered = (await r.request<{ configOptions?: unknown }>('session/resume', { sessionId, ...common }))?.configOptions;
         } catch {
           sessionId = '';
         }
       }
-      if (!sessionId) sessionId = String((await r.request<{ sessionId: string }>('session/new', common)).sessionId);
+      if (!sessionId) {
+        const made = await r.request<{ sessionId: string; configOptions?: unknown }>('session/new', common);
+        sessionId = String(made.sessionId);
+        offered = made.configOptions;
+      }
       if (picked) await r.request('session/set_model', { sessionId, modelId: picked }).catch(() => {});
+      // w8946: the run's reasoning effort (low…max) as agy's thought level, an ACP session config option.
+      const effort = (options as { effort?: string } | undefined)?.effort;
+      if (effort) {
+        const set = thoughtLevelFor(offered, effort);
+        if (set) await r.request('session/set_config_option', { sessionId, configId: set.configId, value: set.value }).catch((e: unknown) => options?.stderr?.(`agy: setting thought level ${set.value} failed: ${String(e)}
+`));
+        options?.stderr?.(set ? `agy: thought level ${set.value} (effort ${effort})
+` : `agy: no thought level option offered; effort ${effort} not applied
+`);
+      }
     }
 
     async function* stream(): AsyncGenerator<SDKMessage, void> {
