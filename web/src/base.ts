@@ -72,6 +72,15 @@ export const projectApi = (projectBase: string, path: string): string => `${proj
 /** A URL of the hub's own (HUB_PATHS), the same from every project's page. */
 export const hub = (path: string): string => path;
 
+/**
+ * w8937: a route both the hub and a cell serve for themselves (the vault): the hub's own from the portal's settings
+ * (`where` 'hub', the All projects view's Settings), else this page's project's. Paths: VAULT_PATHS.
+ */
+export const atOrHub = (where: 'hub' | 'page', path: string): string => (where === 'hub' ? hub(path) : at(path));
+
+/** The routes atOrHub() takes (server/webBase.test.ts): the vault's, served by the hub and by every cell for itself. */
+export const SHARED_PATHS = ['/api/vault', '/api/github/recheck', '/api/machines/'] as const;
+
 /** A socket URL of this page's project (`/ws`, `/live/<id>`). */
 export const socketUrl = (path: string): string => `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${at(path)}`;
 

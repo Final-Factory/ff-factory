@@ -217,3 +217,23 @@ export const useMasterOpen = () =>
     },
     () => open,
   );
+
+// ---- w8937: the portal's own settings (the master settings), opened from the All projects view or a project's Settings.
+
+let settingsOpen = false;
+const settingsListeners = new Set<() => void>();
+/** Open (or close) the portal's settings; opening them shows the All projects view under them, where they belong. */
+export function setPortalSettingsOpen(v: boolean) {
+  if (v) setMasterOpen(true);
+  if (v === settingsOpen) return;
+  settingsOpen = v;
+  for (const l of settingsListeners) l();
+}
+export const usePortalSettingsOpen = () =>
+  useSyncExternalStore(
+    (fn) => {
+      settingsListeners.add(fn);
+      return () => settingsListeners.delete(fn);
+    },
+    () => settingsOpen,
+  );

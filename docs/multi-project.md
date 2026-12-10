@@ -798,7 +798,7 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   plan counted. All of them go through one base-path helper, and a test fails on a new absolute one outside it. The
   server's link builders (49 `publicUrl` or `originOf` uses) read the cell's `basePath`. Switching tabs is a
   navigation, so a long Final Factory state never sits in memory while you look at Wingman.
-- **Admin: Projects & People** (Settings, admin only). S1 built the People part: add a login with its grants in one
+- **Admin: Projects & People** (Portal settings, §8.1, admin only). S1 built the People part: add a login with its grants in one
   write and a one-time set-password link, change grants, delete a login. The same link comes from the ops worker:
   `fffctl user link ID [--hours N] --by ben` prints it, and it goes to the admin who asked, in their chat, who sends
   it on (Ben, 2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for
@@ -902,6 +902,40 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   `/api/projects` and `/api/me` add `waiting` to each tab: the hub's own project counted at once, a cell's from its
   last answer, and none when that is over 2 minutes old. The page asks again every minute while it is visible and
   when its window comes back.
+
+### 8.1 Portal settings, and the hub that is not a project (w8937)
+
+The vault, the people, the devices and the rest that serve every project are the portal's, not Final Factory's. Ben,
+2026-12-10: "Final Factory is just one of the projects that we can work on."
+
+**Built in H1 (w8937, the first step).**
+
+- **Where they are.** *Settings* at the end of the project tab bar opens **Portal settings** over the All projects
+  view (`PortalSettingsModal`, `web/src/components/Settings.tsx`). It holds the hub's token vault (with Claude lending),
+  Projects & People (the admin's alone, as before) and Devices. A project tab's own Settings (the sidebar's) keeps that
+  project's settings: notifications, voice, the Claude pool and default models, the version, and on a cell's page that
+  cell's own vault. When the person manages the portal it carries a line, "Open portal settings", and never a second
+  copy of the controls.
+- **Who sees them.** `/api/projects` answers `portal: true` for the admin and for an owner of the hub's project
+  (`portalOwner`, `server/index.ts`). They see the tab bar, the All projects tab and the Settings button, even with one
+  project. Members see none of it.
+- **Lothsahn's view (an owner of Final Factory only).** He opens Portal settings and sees the vault and the devices as he
+  did in Final Factory's Settings: each vault entry keeps its owner and share rules, and the people he can grant to are
+  Final Factory's. He does not see Projects & People, which lists every project's people and stays the admin's. Why:
+  each section answers from the same owner-only route as before, so H1 changes where the controls are and nothing about
+  who reads what; w8913's isolation (no other project's contents, chats or people) holds by construction.
+- **Routes are unchanged.** The vault is still `/api/vault*` on the hub (`atOrHub('hub', ...)` in `web/src/api.ts`;
+  `SHARED_PATHS` in `web/src/base.ts` lists the routes that both the hub and a cell answer for themselves).
+  portal_action (w8928) and agents' vault routes answer as before; the tool manifest needs no change.
+
+**The steps after H1.** Today the hub is the Final Factory project: its process, data folder, ledger and orchestrators
+are Final Factory's, and every portal right is a Final Factory grant. Each step below lands green and deployed on its own.
+
+| Step | What moves | How nothing is lost |
+| --- | --- | --- |
+| H2 | A portal grant of its own (`owner` of the portal), apart from the Final Factory grant. Devices, push, the vault and Portal settings check it, not the Final Factory role. | Every Final Factory owner today becomes a portal owner by migration, so nobody's access changes on the day. |
+| H3 | A portal ledger and orchestrator at the hub for ff-factory work: `shared/portalWork.ts` and `masterRoute` point at the hub, not Final Factory; the master orchestrator's home and memory move to the hub. | ff-factory requests in Final Factory's ledger (w8013, w8936, w8937 and the rest) move with their ids, notes, chats and timers by a one-off migration with a backup and a dry run; a moved id answers from its new home. |
+| H4 | Final Factory becomes a cell like Wingman (`/p/final-factory/`). | Its data files (work.json, transcripts, timers.json, wakes.json, orchestrator-memory, intake, Max, providers, spend) move with it; the shared files (users, people, devices, push, projects, lending, machine tokens) stay; state.json, vault.json, usage.json and spend-days.json split. Old URLs redirect. Cut over with a backup and a way back. |
 
 ## 9. Rollout: each stage shippable and reversible
 

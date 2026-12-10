@@ -1,4 +1,4 @@
-import { at, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
+import { at, atOrHub, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
 import { SOCKET_PING_MS } from '../../shared/types';
 import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
 import type {
@@ -240,7 +240,7 @@ export const api = {
   /** The hub's own view of this login (w8913): the same from every tab, for a cell's page its cell cannot answer. */
   hubMe: () => request<Me>('GET', hub('/api/me')),
   /** The projects this login can open, for the tab bar (w8913, server/projects.ts tabsFor). */
-  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean }>('GET', hub('/api/projects')),
+  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean }>('GET', hub('/api/projects')),
   /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
   people: () => request<PeopleView>('GET', hub('/api/admin/people')),
   /** A new login with its grants; the answer carries a one-time link to set its password. */
@@ -277,23 +277,7 @@ export const api = {
   maxInbound: () => request<(MaxInboundChannel & { items: MaxInboundItem[] })[]>('GET', at('/api/max/inbound')),
   maxSeen: (alias: string) => request<{ ok: boolean }>('POST', at(`/api/max/inbound/${encodeURIComponent(alias)}/seen`)),
   refreshUsage: () => request<{ started: boolean; machines: number; cleared?: string[] }>('POST', at('/api/usage/refresh')),
-  // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
-  vault: () => request<VaultView>('GET', at('/api/vault')),
-  // w8013: sign a Google account in to the Antigravity CLI on the portal (server/agyAccounts.ts).
-  agySignInStart: (name: string, owner?: string) => request<{ signIn: AgySignInView }>('POST', at('/api/vault-agy/start'), { name, owner }),
-  agySignInCode: (id: string, code: string) => request<{ signIn: AgySignInView; health?: AgyAccountHealth; vault: VaultView }>('POST', at(`/api/vault-agy/${id}/code`), { code }),
-  agySignInCancel: () => request<VaultView>('POST', at('/api/vault-agy/cancel'), {}),
-  agyRecheck: () => request<VaultView>('POST', at('/api/vault-agy/check'), {}),
-  /** Probe every GitHub token and the portal's login again now (w904); ran false when the last one was under 30 s ago. */
-  githubRecheck: () => request<{ ran: boolean }>('POST', at('/api/github/recheck')),
-  vaultAdd: (e: Pick<VaultEntryMeta, 'name' | 'kind' | 'share' | 'roles' | 'machines'> & { env?: string; owner?: string; email?: string; value: string; appId?: string; appOwners?: string[]; uninstallOthers?: boolean }) => request<VaultView>('POST', at('/api/vault'), e),
-  vaultRotate: (name: string, value: string) => request<VaultView>('POST', at(`/api/vault/${encodeURIComponent(name)}/rotate`), { value }),
-  vaultUpdate: (name: string, patch: Partial<Pick<VaultEntryMeta, 'owner' | 'share' | 'roles' | 'machines' | 'disabled' | 'email' | 'appId' | 'appOwners' | 'uninstallOthers'>>) => request<VaultView>('PATCH', at(`/api/vault/${encodeURIComponent(name)}`), patch),
-  vaultRemove: (name: string) => request<VaultView>('DELETE', at(`/api/vault/${encodeURIComponent(name)}`)),
-  // w8926: lend the signed-in owner's Claude entries to their projects' cells (main portal only).
-  vaultLending: () => request<{ projects: VaultLending[] }>('GET', at('/api/vault/lending')),
-  vaultLend: (project: string, on: boolean | null) => request<{ projects: VaultLending[] }>('PUT', at('/api/vault/lending'), { project, on }),
-  revokeMachineCredential: (id: string) => request<VaultView>('POST', at(`/api/machines/${encodeURIComponent(id)}/revoke-credential`)),
+  ...vaultApi('page'),
   maxRefresh: () => request<{ ok: boolean; note?: string }>('POST', at('/api/max/refresh')),
   events: (sessionId: string, limit = 500) =>
     request<TranscriptEvent[]>('GET', at(`/api/sessions/${enc(sessionId)}/events?limit=${limit}`)),
@@ -733,5 +717,31 @@ export function connectSocket(h: SocketHandlers): () => void {
     ws?.close();
     if (spare) drop(spare);
     spare = null;
+  };
+}
+
+/**
+ * The token vault's routes (docs/vault.md) at `where`: 'page' is this page's project's own vault (a cell's, or the hub's on
+ * Final Factory's page), 'hub' the portal's, for the master settings in the All projects view (w8937).
+ */
+export function vaultApi(where: 'hub' | 'page') {
+  return {
+    // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
+    vault: () => request<VaultView>('GET', atOrHub(where, '/api/vault')),
+    // w8013: sign a Google account in to the Antigravity CLI on the portal (server/agyAccounts.ts).
+    agySignInStart: (name: string, owner?: string) => request<{ signIn: AgySignInView }>('POST', atOrHub(where, '/api/vault-agy/start'), { name, owner }),
+    agySignInCode: (id: string, code: string) => request<{ signIn: AgySignInView; health?: AgyAccountHealth; vault: VaultView }>('POST', atOrHub(where, `/api/vault-agy/${id}/code`), { code }),
+    agySignInCancel: () => request<VaultView>('POST', atOrHub(where, '/api/vault-agy/cancel'), {}),
+    agyRecheck: () => request<VaultView>('POST', atOrHub(where, '/api/vault-agy/check'), {}),
+    /** Probe every GitHub token and the portal's login again now (w904); ran false when the last one was under 30 s ago. */
+    githubRecheck: () => request<{ ran: boolean }>('POST', atOrHub(where, '/api/github/recheck')),
+    vaultAdd: (e: Pick<VaultEntryMeta, 'name' | 'kind' | 'share' | 'roles' | 'machines'> & { env?: string; owner?: string; email?: string; value: string; appId?: string; appOwners?: string[]; uninstallOthers?: boolean }) => request<VaultView>('POST', atOrHub(where, '/api/vault'), e),
+    vaultRotate: (name: string, value: string) => request<VaultView>('POST', atOrHub(where, `/api/vault/${encodeURIComponent(name)}/rotate`), { value }),
+    vaultUpdate: (name: string, patch: Partial<Pick<VaultEntryMeta, 'owner' | 'share' | 'roles' | 'machines' | 'disabled' | 'email' | 'appId' | 'appOwners' | 'uninstallOthers'>>) => request<VaultView>('PATCH', atOrHub(where, `/api/vault/${encodeURIComponent(name)}`), patch),
+    vaultRemove: (name: string) => request<VaultView>('DELETE', atOrHub(where, `/api/vault/${encodeURIComponent(name)}`)),
+    // w8926: lend the signed-in owner's Claude entries to their projects' cells (main portal only).
+    vaultLending: () => request<{ projects: VaultLending[] }>('GET', atOrHub(where, '/api/vault/lending')),
+    vaultLend: (project: string, on: boolean | null) => request<{ projects: VaultLending[] }>('PUT', atOrHub(where, '/api/vault/lending'), { project, on }),
+    revokeMachineCredential: (id: string) => request<VaultView>('POST', atOrHub(where, `/api/machines/${encodeURIComponent(id)}/revoke-credential`)),
   };
 }
