@@ -442,7 +442,8 @@ export class Auth {
     const out: UserInfo[] = [];
     for (const u of this.users()) {
       const role = projectRole(u, this.project);
-      if (role) out.push({ userId: u.username, displayName: u.displayName || u.username, role });
+      // w8945: who holds the portal grant has a portal orchestrator at the hub (a cell has no portal).
+      if (role) out.push({ userId: u.username, displayName: u.displayName || u.username, role, ...(this.project === HUB_PROJECT && portalRole(u) === 'owner' ? { portal: true as const } : {}) });
     }
     return out;
   }

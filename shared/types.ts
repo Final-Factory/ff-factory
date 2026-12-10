@@ -129,6 +129,8 @@ export type UserRole = 'owner' | 'member';
 
 export interface UserInfo extends Requester {
   role: UserRole;
+  /** w8945: holds the portal grant (auth.ts portalRole): has a portal orchestrator at the hub. Only the hub sets it. */
+  portal?: true;
 }
 
 export type SessionStatus =
@@ -275,6 +277,11 @@ export interface SessionInfo {
   requestedBy?: Requester;
   /** Kind 'orchestrator' only: the dispatcher or a person's own. Absent on an orchestrator older than this field. */
   orchestratorRole?: OrchestratorRole;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): a person's own orchestrator for the portal (FF Factory's own work, the portal's
+   * ledger), beside their orchestrator for the hub's project. Role 'personal'; personalOf finds it only when asked for it.
+   */
+  portal?: true;
   /** Who the latest message a person (or the orchestrator for a person) sent this session came from. */
   lastRequestedBy?: Requester;
   /**
@@ -3088,6 +3095,11 @@ export interface WorkItem {
    * from it when the request is filed, never guessed later from the brief.
    */
   repo?: string;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): the ledger the request is in. 'portal': the portal's own (FF Factory's work),
+   * listed and answered at the All projects view's FF Factory entry; absent: the hub's project's (Final Factory's).
+   */
+  ledger?: 'portal';
   /**
    * w4553: the files an ffu row is expected to edit, the paths its start_agent prompt named. With the paths its
    * title and brief name, they are checked before another ffu row starts (server/ffuOverlap.ts).

@@ -967,13 +967,56 @@ The vault, the people, the devices and the rest that serve every project are the
   Portal settings (the vault and devices) through the migrated grant, and not Projects & People, which stays the
   admin's.
 
+**Built in H3 (w8945): the portal's own ledger and orchestrator at the hub.** Ben (2026-12-10): "Final Factory is
+just one of the projects that we can work on."
+
+- **The ledger.** The hub keeps one `work.json`; a request in the portal's ledger carries `ledger: "portal"`
+  (`WorkItem.ledger`, `shared/types.ts`). Ids stay one sequence, so a request keeps its id wherever it lives. The
+  dispatcher and placement read every request as before; what changes is who hears about one and which chat lists it.
+  H4 moves the rest (Final Factory's) out into its cell and leaves the portal's here.
+- **What goes there.** Portal work (`isPortalWork`, `shared/portalWork.ts`: FF Factory's repo, or a title or brief that
+  names FF Factory) filed by a portal owner, and anything filed from a portal chat (whose filing of another project's
+  repo is refused: file it from that project's chat). Only a portal owner files portal work, and only at the hub
+  (`portalWorkProblem`). A delegation of portal work is tagged the same way (`fileDelegation`).
+- **The portal orchestrator.** Each portal owner has a second personal orchestrator, `SessionInfo.portal`, titled
+  "<name> · FF Factory" (`personalFor(r, true)`, `server/orchestrators.ts`). Its `list_work` shows the portal's ledger
+  only, and the project chat's shows everything else (`server/agents.ts`). News of a request (any `toPeople` line whose
+  first request id is a portal one) goes to the portal chat of a portal owner and to the project chat of anyone else;
+  closing a card looks in both chats (`chatsOf`). Its brief is `portalChatBrief`.
+- **Its memory.** `orchestrator-memory/portal-person-<id>/`, seeded once from the person's own `person-<id>/`
+  (`seedPortalMemory`, `server/orchestratorMemory.ts`), then its own. Deleting a login removes the portal chat and its
+  memory too (`server/loginDelete.ts`).
+- **In the All projects view.** A portal owner has an entry "FF Factory" (`PORTAL_ENTRY` = `portal`,
+  `shared/masterRoute.ts`; no project may take that id): its chat and cards are `GET /api/for-me?ledger=portal`, its
+  orchestrator `POST /api/for-me/orchestrator?ledger=portal`, both refused (403) to anyone without the portal grant and in
+  a cell. The router's portal choice is that entry, no longer the hub's project, and the "Which project?" panel names it
+  "FF Factory (the portal)". `POST /api/orchestrator/reset` with `which: "portal"` starts it afresh. On the Final Factory
+  tab its requests stay on the Dispatcher page, marked **FF Factory**.
+- **GitHub authority** (w8934) reads the portal grant: a portal owner's workers may act on FF Factory's repo as its owner
+  (`portalRoleOf`, `server/githubAuthority.ts`).
+- **The migration** (`server/w8945PortalLedger.ts`). Once, on the hub's first start with H3, never in a cell:
+  - it copies `work.json`, `timers.json`, `wakes.json` and `state.json` to `data/backups/w8945-<time>/`;
+  - it writes the plan (`data/w8945-portal-ledger.md.dry-run`): every request it moves and why (its repo is FF Factory's,
+    or it names no repo of ours and its title names FF Factory), and the requests whose brief only mentions FF Factory,
+    which stay;
+  - it sets `ledger` on each with one log line, and nothing else: ids, notes, chats (`sessionIds` and their transcripts),
+    timers and wakes stay where they are, and `updatedAt` is kept;
+  - it counts requests (each ledger), notes, log lines, chats, transcripts, timers (and those on requests) and wakes before
+    and after into `data/w8945-portal-ledger.md`, which is also its mark that it ran; a count that differs is named there
+    and in the portal log line `w8945: N requests moved`.
+  - By hand, on a copy of a data folder: `node server/w8945PortalLedger.ts <folder>` prints the dry run and writes
+    nothing; `--apply` runs it (only on a copy: a running portal keeps its ledger in memory).
+- **Not yet.** Identity lists the logins with a Final Factory grant, so a portal owner without one has no portal
+  orchestrator until H4 makes the hub's identity the portal's. The portal's orchestrators still run in Final Factory's
+  process and data folder, as everything at the hub does until H4.
+
 **The steps after H1.** Today the hub is the Final Factory project: its process, data folder, ledger and orchestrators
 are Final Factory's, and every portal right is a Final Factory grant. Each step below lands green and deployed on its own.
 
 | Step | What moves | How nothing is lost |
 | --- | --- | --- |
 | H2 (built, w8944) | A portal grant of its own (`owner` of the portal), apart from the Final Factory grant. Devices, push, the vault and Portal settings check it, not the Final Factory role. | Every Final Factory owner today becomes a portal owner by migration, so nobody's access changes on the day. |
-| H3 | A portal ledger and orchestrator at the hub for ff-factory work: `shared/portalWork.ts` and `masterRoute` point at the hub, not Final Factory; the master orchestrator's home and memory move to the hub. | ff-factory requests in Final Factory's ledger (w8013, w8936, w8937 and the rest) move with their ids, notes, chats and timers by a one-off migration with a backup and a dry run; a moved id answers from its new home. |
+| H3 (built, w8945) | A portal ledger and orchestrator at the hub for ff-factory work: `shared/portalWork.ts` and `masterRoute` point at the hub, not Final Factory; the master orchestrator's home and memory move to the hub. | ff-factory requests in Final Factory's ledger (w8013, w8936, w8937 and the rest) move with their ids, notes, chats and timers by a one-off migration with a backup and a dry run; a moved id answers from its new home. |
 | H4 | Final Factory becomes a cell like Wingman (`/p/final-factory/`). | Its data files (work.json, transcripts, timers.json, wakes.json, orchestrator-memory, intake, Max, providers, spend) move with it; the shared files (users, people, devices, push, projects, lending, machine tokens) stay; state.json, vault.json, usage.json and spend-days.json split. Old URLs redirect. Cut over with a backup and a way back. |
 
 ## 9. Rollout: each stage shippable and reversible
@@ -1204,7 +1247,7 @@ cell until that repo has a home the VM reaches.
     same check against its own portal (e2e/masterProbe.spec.ts), so a change that breaks it fails there first.
   - `picker` (w8939, Ben: "you have UI bugs", on the "Which project is this for?" panel), run with `--owner`: the probe
     then owns the hub (final-factory, which `--projects` must name) and is a member of the rest, so the panel offers it
-    "All projects (the portal)". Its browser is approved by the command before it signs in (an approved device record,
+    "FF Factory (the portal)". Its browser is approved by the command before it signs in (an approved device record,
     `fffctl user probe` as the approver), so owner device approval neither holds it nor tells the owners, and the record
     goes with the login. A probe login's router never runs the model (server/masterRouter.ts `PROBE_WHY`: the model would
     take a vault token): what the rules cannot place gets the panel, leaning to the portal. The script sends "make the

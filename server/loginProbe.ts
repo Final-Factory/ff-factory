@@ -12,7 +12,7 @@
 // that does not answer fails it.
 //
 // It is a member login unless `--owner` (w8939): then it owns the hub (final-factory) so the hub's owner-only pages show
-// (the master view's "All projects (the portal)" choice), and its device is approved by the command before the sign-in, so
+// (the master view's "FF Factory (the portal)" choice), and its device is approved by the command before the sign-in, so
 // owner device approval (w7474) neither holds it nor notifies the owners. It is deleted the same way, devices and all. With device approval for members on, the probe's own browser is
 // approved by the command itself (it waits like any member's first sign-in), and goes with the login.
 import { HUB_PROJECT } from './auth.ts';

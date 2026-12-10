@@ -348,7 +348,7 @@ fs.writeFileSync(path.join(dataDir, 'projects.json'), JSON.stringify({ projects:
 await auth.setUser(OUTSIDER, OUTSIDER_PASSWORD, { displayName: 'Out Sider' }, { projects: { wingman: 'member' } });
 await auth.setUser(JUGGLER, JUGGLER_PASSWORD, { displayName: 'Many Projects', role: 'member' }, { projects: { 'final-factory': 'member', wingman: 'member' } });
 await auth.setUser(PROBE_LOGIN, PROBE_PASSWORD, { displayName: 'w8927 probe', role: 'member', probe: true }, { projects: { 'final-factory': 'member', wingman: 'member' } });
-await auth.setUser(OWNER_PROBE, OWNER_PROBE_PASSWORD, { displayName: 'w8939 owner probe', probe: true }, { projects: { 'final-factory': 'owner', wingman: 'member' } });
+await auth.setUser(OWNER_PROBE, OWNER_PROBE_PASSWORD, { displayName: 'w8939 owner probe', probe: true }, { portal: true, projects: { 'final-factory': 'owner', wingman: 'member' } });
 await auth.setUser(KEEPER, KEEPER_PASSWORD, { displayName: 'Wingman Keeper' }, { projects: { wingman: 'owner' } });
 await auth.setUser(ADMIN, ADMIN_PASSWORD, { displayName: 'Project Admin' }, { admin: true });
 fs.writeFileSync(path.join(base, 'teammate-key.txt'), auth.createApiKey('teammate-laptop', MATE));
