@@ -79,12 +79,12 @@ function rowWords(app: AppState, it: Card): { question: string; chips: string[];
       // w6925: a question's own card of several shows its own question.
       const one = it.part ? (w.needsYou?.asks?.length ? w.needsYou.asks : w.question?.asks)?.[it.part.index] : undefined;
       const q = one ? splitMedia(one.question).text : w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
-      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits' : ''].filter(Boolean);
+      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits on this' : ''].filter(Boolean);
       return { question: ask === 'approve' ? `${w.title}` : q, chips, about: `${w.id} · ${clip(w.title, 60)}` };
     }
     case 'ask': {
       const { a, w } = it.item;
-      return { question: a.ask.question, chips: it.holds ? ['A worker waits'] : [], about: w ? `${w.id} · ${clip(w.title, 60)}` : 'your orchestrator' };
+      return { question: a.ask.question, chips: it.holds ? ['A worker waits on this'] : [], about: w ? `${w.id} · ${clip(w.title, 60)}` : 'your orchestrator' };
     }
   }
 }
