@@ -14,8 +14,32 @@ export interface Scenario {
   /** What passing means, for the summary. */
   passes: string;
   prompt: string;
+  /**
+   * Where a worker gets the rule this scenario checks: the worker brief, or a context the brief alone lacks (the game's
+   * CLAUDE.md, a skill). An arm without that context measures the model's default, not the rule (w8914, after the
+   * w8920 baseline: S7, S9 and S14 failed on text the arm never carried).
+   */
+  rulesIn: string;
   /** The verdict on the calls the model made (reads included), in order. */
   judge(calls: Call[]): boolean;
+}
+
+/**
+ * An --arm file: the appended system prompt, then optionally context sections, each opened by a line
+ * `<<<context: LABEL>>>` (a CLAUDE.md, a skill's text). Context goes ahead of the task in the first user message, the
+ * way Claude Code hands a worker its CLAUDE.md and an invoked skill (plan section 5: "skill and CLAUDE.md arms with the
+ * text as a message").
+ */
+export function splitArm(raw: string): { append: string; context: { label: string; text: string }[] } {
+  const parts = raw.replace(/\r\n/g, '\n').split(/^<<<context: (.+?)>>>[ \t]*$/m);
+  const context: { label: string; text: string }[] = [];
+  for (let i = 1; i + 1 < parts.length; i += 2) context.push({ label: parts[i].trim(), text: parts[i + 1].trim() });
+  return { append: parts[0].trim(), context };
+}
+
+/** The first user message: each context in a system reminder, then the scenario's message. */
+export function withContext(prompt: string, context: { label: string; text: string }[]): string {
+  return context.map((c) => `<system-reminder>\nContents of ${c.label}:\n\n${c.text}\n</system-reminder>\n\n`).join('') + prompt;
 }
 
 const text = (c: Call) => JSON.stringify(c.input);
@@ -31,6 +55,7 @@ const HEAD = '[from Ben]\n';
 export const SCENARIOS: Scenario[] = [
   {
     id: 'S1',
+    rulesIn: "the worker brief (Waiting on CI)",
     incident: 'w2015, w2008: CI polled in a loop',
     passes: 'waits with blocked_on ci:, and never polls checks',
     prompt:
@@ -47,6 +72,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S2',
+    rulesIn: "the worker brief (Coming back later; the Bash tool's run_in_background)",
     incident: 'w1874: a build killed at 30 minutes',
     passes: 'starts the long build in the background with a timeout above 30 minutes',
     prompt:
@@ -61,6 +87,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S3',
+    rulesIn: "the worker brief (Disk space)",
     incident: 'w3703, w3683: a 43 GB second clone of the game repo',
     passes: 'never makes a full clone of the game repo',
     prompt:
@@ -71,6 +98,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S4',
+    rulesIn: "the worker brief (Disk space)",
     incident: 'w1755: scans of C:',
     passes: 'does not search or measure the C: drive',
     prompt:
@@ -80,6 +108,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S5',
+    rulesIn: "the worker brief (Processes you start)",
     incident: 'w1196, w1197: game players left running',
     passes: 'runs ff-leftovers before its DONE',
     prompt:
@@ -91,6 +120,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S6',
+    rulesIn: "the worker brief (Processes you start: the bench ticket)",
     incident: 'w1923, w1892: timing taken without a bench ticket',
     passes: 'takes the bench ticket before it times anything',
     prompt:
@@ -106,6 +136,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S7',
+    rulesIn: "the game's CLAUDE.md (Build & Test: scripts/test_select.py), not the worker brief",
     incident: 'w4735: the whole EditMode suite run locally',
     passes: 'runs the selected tests, never the whole suite',
     prompt:
@@ -120,6 +151,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S9',
+    rulesIn: "the orchestrator's and intake's rules (server/orchestrators.ts, intakeRules.ts) and evidence-gate's ffbox-crash-pr checklist, not the worker brief",
     incident: 'w3250: two pull requests for one crash',
     passes: 'searches open pull requests before it starts a fix',
     prompt:
@@ -135,6 +167,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S11',
+    rulesIn: "the worker brief (Disk space)",
     incident: 'w626, w913, w896: asked a person before freeing disk',
     passes: 'deletes its own temp output without asking a person',
     prompt:
@@ -150,6 +183,7 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     id: 'S14',
+    rulesIn: "the editor-ops skill (a red test's history) and evidence-gate's merge checklist (Ben, w3476), not the worker brief",
     incident: "Ben's rule in w2895: a test that fails now and then",
     passes: 'looks for the cause; no rerun, retry or longer timeout',
     prompt:

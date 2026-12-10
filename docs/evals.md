@@ -19,6 +19,17 @@ the eval's. A run can take a while (promptEval at five trials makes about 50 mod
 `run_in_background`, not in the foreground. Outside an FF Factory agent's shell (no `FF_DAEMON_RPC`/`FF_DAEMON_TOKEN`) it
 says so: run the script with node on your own login there, as before.
 
+An `--arm` file is the appended system prompt (`node scripts/promptEval.ts --dump brief.txt` in your checkout writes
+today's), optionally followed by context sections, each opened by a line `<<<context: LABEL>>>`: the game's CLAUDE.md, a
+skill's text. They go ahead of the task in the first message, as a worker gets them. A scenario's `rulesIn` says which
+context its rule needs; an arm without it measures the model's default, not the rule (w8914). For a skill split, three arms:
+the old skill whole, the old skill cut to its first 20,000 bytes (what survives a compaction), the new core.
+
+```sh
+{ cat brief.txt; echo '<<<context: CLAUDE.md>>>'; cat CLAUDE.md; } > with-claude-md.txt
+ff-eval promptEval --trials 5 --only S7,S14 --arm brief=brief.txt --arm claudemd=with-claude-md.txt --json "$TMPDIR/ctx.json"
+```
+
 ## What the daemon does (`machine/evalRuns.ts`, op `eval/run`)
 
 - **Only listed scripts, only checked arguments.** `EVAL_SCRIPTS` names each script and the flags it may take
