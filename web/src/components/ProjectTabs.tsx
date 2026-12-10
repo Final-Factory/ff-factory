@@ -1,11 +1,11 @@
-import { useState, type MouseEvent, type ReactNode } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 import type { ProjectTab } from '../api';
 import { PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { NewProjectForm } from './Projects';
 import { Lightbox } from './Images';
 import { MasterView } from './MasterView';
-import { setMasterOpen, setPortalSettingsOpen, useMasterOpen, usePortalSettingsOpen } from '../master';
+import { setAddingProject, setMasterOpen, setPortalSettingsOpen, useAddingProject, useMasterOpen, usePortalSettingsOpen } from '../master';
 import { PortalSettingsModal } from './Settings';
 import { Icon } from './ui';
 
@@ -24,7 +24,9 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const admin = useStore((s) => !!s.tabsAdmin);
   // w8937: who manages the portal itself sees the bar and All projects even with one project: the portal's settings are there.
   const portal = useStore((s) => !!s.tabsPortal);
-  const [adding, setAdding] = useState(false);
+  // In web/src/master.ts, so the All projects view of a person with no project can open the form too (w8938).
+  const adding = useAddingProject();
+  const setAdding = setAddingProject;
   const masterOpen = useMasterOpen();
   const settingsOpen = usePortalSettingsOpen();
   useProject();

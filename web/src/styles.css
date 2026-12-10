@@ -1858,6 +1858,8 @@ select.input {
 }
 
 .orch-empty h1 {
+  /* Two even lines on a phone, never one word alone on the second (w8938: "… work / on?"). */
+  text-wrap: balance;
   font-size: var(--fs-2xl);
   font-weight: 680;
   letter-spacing: -0.01em;
@@ -1865,6 +1867,7 @@ select.input {
 }
 
 .orch-empty p {
+  text-wrap: pretty;
   color: var(--text-2);
   margin: 0 auto var(--s-6);
   max-width: 460px;
@@ -9164,7 +9167,8 @@ a.wc-pr:hover {
 /* The Waiting column's title sits on the same 56 px line as the chat's (.orch-head). */
 .master-head {
   margin: 0 calc(-1 * var(--s-3));
-  padding: 0 var(--s-4);
+  /* On the cards' own left edge (w8938: it stood 4 px to their right). */
+  padding: 0 var(--s-3);
   height: 56px;
   flex: none;
   display: flex;
@@ -9181,7 +9185,7 @@ a.wc-pr:hover {
   gap: var(--s-3);
   min-width: 0;
   overflow: hidden;
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--fs-sm);
 }
 
@@ -9192,8 +9196,9 @@ a.wc-pr:hover {
   white-space: nowrap;
 }
 
+/* A project that does not answer reads quieter than the ones that do; its red dot says why (w8938: it read brighter). */
 .master-head-project.down {
-  color: var(--text-2);
+  color: var(--text-3);
 }
 
 .master-empty {
@@ -9201,6 +9206,43 @@ a.wc-pr:hover {
   max-width: 440px;
   margin: 0 auto;
   line-height: 1.6;
+}
+
+/* w8938: the chat with nothing in it is the project chat's own first screen (.orch-empty). */
+.master-start {
+  margin-top: 8vh;
+}
+
+/* The Waiting list with no card: the project's own "Nothing waits on you" (.wp-empty). The green check is kept for
+   "every project answered": a plain check while one could not be read (the title is still good news, of the others),
+   amber when none could, so green is never shown for a project nobody heard from. */
+.master-none.partial .wp-empty-icon {
+  background: var(--panel-2);
+  color: var(--text-2);
+}
+
+.master-none.unread .wp-empty-icon {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.master-none p,
+.master-unread {
+  text-wrap: balance;
+}
+
+.master-none.reading .wp-empty-icon {
+  background: none;
+}
+
+.master-unread {
+  margin: 0;
+  text-align: center;
+}
+
+/* A project that does not answer, said over the chat on a phone, where the chat's head (which names it) is hidden. */
+.master-down {
+  display: none;
 }
 
 /* A project's name, plain like a sender in the project chat (critic r2: one colour per project clashed with the portal's
@@ -9677,17 +9719,38 @@ a.wc-pr:hover {
     display: none;
   }
 
-  /* On a phone the Waiting pane keeps its plain title over the cards (w8925), not the desktop's bar. */
+  .master-down {
+    display: flex;
+    align-items: center;
+    gap: var(--s-2);
+    flex: none;
+    margin: 0;
+    padding: var(--s-2) var(--s-3);
+    border-bottom: 1px solid var(--border);
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+  }
+
+  .master-start {
+    margin-top: 4vh;
+  }
+
   .master-waiting {
     padding-top: var(--s-3);
   }
 
+  /* The switch over the pane already says "Waiting on you": the pane's own title said it a second time 100 px lower
+     (w8925 kept it plain; w8938's critic read the pair as a bug). It stays in the page for a screen reader. */
   .master-head {
-    margin: 0;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
     padding: 0;
-    height: auto;
-    border-bottom: none;
-    font-size: var(--fs-md);
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .master-composer > .master-ask,

@@ -228,6 +228,21 @@ it.
   (w8913). In an opened notice stills are thumbnails in a row; three stills fit one row of a card. The full-size
   viewer (`Lightbox`) is mounted once in ProjectTabs, over whichever of the two is up: inside the project's page it
   was hidden with that page, and a still clicked in this view opened nothing.
+- **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
+  is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
+  `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project
+  that answers ("What's running in Final Factory and Wingman, and what needs me?"): a name is what the router sends on
+  for sure (§3), so a first click never opens "Which project is this for?", and each project answers in the one chat.
+  When no project answers, `noneAnswers` says so in place of the invitation; the box stays (a draft is never taken
+  from under the person, and a deploy makes this state for some seconds), `masterPlaceholder` makes it read "No project
+  is answering yet", and a send comes back to it with the reason. A login with no project reads "No project yet" and
+  gets no box; who may add a project gets `master-add-project`, which opens the form of the bar's + (`setAddingProject`
+  in web/src/master.ts). The Waiting list with no card is `waitingNone`: "Nothing waits on you" is said only of
+  projects whose read answered (reading, clear, partial, unread): the green check when all did, a plain check when
+  some did, amber when none did. `unreadNote` stands under the cards when another project could not be read. On a
+  phone, where the chat's head is hidden, `master-down` names the project that does not answer, and the pane's own
+  "Waiting on you" title is kept for a screen reader only, since the switch over it says the same.
+  e2e/masterEmpty.spec.ts.
 - e2e/master.spec.ts, with the login `juggler` (Final Factory and Wingman, with a token) in e2e/server.ts.
 
 ## 11. Portal-wide work from the All projects chat (w8931)

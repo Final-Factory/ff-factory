@@ -4,11 +4,11 @@ import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
 import type { ImageRef } from '../../../shared/types';
-import { atWork, type PendingSend } from '../../../shared/masterChat';
+import { andList, atWork, masterPlaceholder, masterStarters, noneAnswers, unreadNote, unreadSentence, waitingNone, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { projectApi } from '../base';
-import { aimSend, answerAsk, beginSend, decideIntake, dropSend, readAll, routeMessage, sendTo, setMasterOpen, setProjects, startPolling, useMaster, type MasterProject } from '../master';
+import { aimSend, answerAsk, beginSend, decideIntake, dropSend, readAll, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { startReply, switchProject, toast, useStore } from '../store';
@@ -38,6 +38,10 @@ export function MasterView() {
   const projects = useMaster((s) => s.projects);
   const [pane, setPane] = useState<'chat' | 'waiting'>('chat');
   const cards = useMemo(() => mergedCards(projects), [projects]);
+  // w8938: the person's list of projects has landed and is the one read here (a list of none is a list too).
+  const known = !!tabs && tabs.length === projects.length;
+  const nothing = useMemo(() => waitingNone(projects, known), [projects, known]);
+  const unread = useMemo(() => unreadNote(projects), [projects]);
   return (
     <div className="master" data-testid="master-view">
       <div className="master-switch" role="tablist" aria-label="Chat or Waiting">
@@ -49,14 +53,27 @@ export function MasterView() {
         </button>
       </div>
       <section className={`master-chat${pane === 'chat' ? ' shown' : ''}`} aria-label="Chat with every project">
-        <MasterChat projects={projects} />
+        <MasterChat projects={projects} known={known} />
       </section>
       <section className={`master-waiting${pane === 'waiting' ? ' shown' : ''}`} aria-label="Waiting on you in every project" data-testid="master-waiting">
         <h2 className="master-head">Waiting on you</h2>
-        {cards.length === 0 ? <p className="small dim">{projects.some((p) => !p.loaded) ? 'Reading your projects…' : 'Nothing waits on you in any project.'}</p> : null}
+        {/* w8938: the project's own "Nothing waits on you" (WaitingPanel), said only of the projects that answered. */}
+        {cards.length === 0 ? (
+          <div className={`wp-empty master-none ${nothing.tone}`} data-testid="master-none">
+            <div className="wp-empty-icon">{nothing.tone === 'reading' ? <span className="spinner" /> : <Icon name={nothing.tone === 'unread' ? 'alert' : 'check'} size={22} />}</div>
+            <strong>{nothing.title}</strong>
+            {nothing.note ? <p className="dim small">{nothing.note}</p> : null}
+          </div>
+        ) : null}
         {cards.map(({ p, c }) => (
           <MasterCard key={`${p.id}:${c.key}`} p={p} c={c} />
         ))}
+        {/* The cards are not the whole list while a project could not be read. */}
+        {cards.length > 0 && unread ? (
+          <p className="master-unread small dim" data-testid="master-unread">
+            {unread}
+          </p>
+        ) : null}
       </section>
       {/* The project's page, with its own Toasts, is hidden under this view (ProjectTabs): without these a failed send
           or a note said nothing here. */}
@@ -95,14 +112,12 @@ const NEAR_END = 80;
 /** How long the note of why a message went where it went stays over the box. */
 const SENT_NOTE_MS = 8000;
 
-const andList = (names: string[]) => (names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
-
 /**
  * w8929: the chat draws its lines with the project chat's own parts (the bubble, the For you tag, the jump pill of
  * ./Transcript.tsx) and sends through the same composer as every chat (./Composer.tsx): replies, pasted images and the
  * mic. Which project a message goes to is the "To" chip in the box; a reply goes to its line's project.
  */
-function MasterChat({ projects }: { projects: MasterProject[] }) {
+function MasterChat({ projects, known }: { projects: MasterProject[]; known: boolean }) {
   const lines = useMemo(() => projects.flatMap((p) => p.chat.map((l): Line => ({ l, p }))).sort((a, b) => (a.l.at < b.l.at ? -1 : a.l.at > b.l.at ? 1 : 0)), [projects]);
   const [to, setTo] = useState<string>('');
   const [held, setHeld] = useState<Held | undefined>();
@@ -118,6 +133,17 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
   const now = Date.now();
   const live = projects.filter((p) => !p.error);
+  // w8938: the chat with nothing in it offers first messages to the projects that answer, and a phone (which has no
+  // head over the chat) is told of the ones that do not.
+  const starters = useMemo(() => masterStarters(projects.filter((p) => !p.error).map((p) => p.name)), [projects]);
+  const down = useMemo(() => unreadSentence(projects), [projects]);
+  const stuck = useMemo(() => noneAnswers(projects), [projects]);
+  const mayAdd = useStore((s) => !!s.tabsAdmin);
+  const placeholder = useMemo(() => masterPlaceholder(projects), [projects]);
+  // A login with no project has nobody to write to: the first screen says how to get one, and no box asks for a message.
+  const nobody = known && projects.length === 0;
+  // The bar's form is open over the first screen: its own button is the one to press.
+  const adding = useAddingProject();
   // Whose orchestrator is at work, said under the last line as the project chat says "Working" (w8938).
   const working = projects.filter((p) => atWork(p) === 'working').map((p) => p.name);
   const starting = projects.filter((p) => atWork(p) === 'starting').map((p) => p.name);
@@ -251,21 +277,67 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
           </span>
         </div>
       </header>
+      {/* Not over the empty chat that says the same itself (no project answers). */}
+      {down && !(stuck && lines.length === 0 && pending.length === 0) ? (
+        <p className="master-down" role="status" data-testid="master-down">
+          <Dot tone="red" />
+          {down}
+        </p>
+      ) : null}
       <div className="transcript transcript-large master-transcript">
         <div className="transcript-scroll" ref={scroller} onScroll={onScroll}>
           <div className="transcript-inner" ref={inner} data-testid="master-lines">
             {lines.length === 0 && pending.length === 0 ? (
-              <div className="transcript-empty master-empty">
-                {projects.some((p) => !p.loaded) ? (
-                  <>
-                    <span className="spinner" /> Reading your projects…
-                  </>
-                ) : (
-                  <span>
-                    Write to any of your projects here. Pick one in <b>To</b>, reply to its message, or let it be worked out from what you say.
-                  </span>
-                )}
-              </div>
+              !known || projects.some((p) => !p.loaded) ? (
+                <div className="transcript-empty master-empty">
+                  <span className="spinner" /> Reading your projects…
+                </div>
+              ) : (
+                // w8938: the project chat's own first screen (OrchestratorView), for every project at once.
+                <div className="orch-empty master-start" data-testid="master-empty">
+                  <div className="orch-mark" aria-hidden>
+                    <span />
+                    <span />
+                    <span />
+                  </div>
+                  {stuck ? (
+                    <>
+                      <h1>{stuck.title}</h1>
+                      <p>{stuck.note}</p>
+                    </>
+                  ) : projects.length ? (
+                    <>
+                      {/* A short name stays on one line ("Final / Factory" read as two things on a phone). */}
+                      <h1>{projects.length === 1 ? <>What should <span className={projects[0].name.length <= 24 ? 'nowrap' : undefined}>{projects[0].name}</span> work on?</> : 'What should your projects work on?'}</h1>
+                      {projects.length === 1 ? (
+                        <p>Say it in plain words. Your orchestrator in {projects[0].name} takes it and reports back here.</p>
+                      ) : (
+                        <p>
+                          Say it in plain words. Name the project or pick it under <b>To</b>, and your orchestrator there takes it. Every project reports back here.
+                        </p>
+                      )}
+                      <div className="chips">
+                        {starters.map((s) => (
+                          <button key={s.label} type="button" className="suggest" title={s.text} onClick={() => setPrefill(s.text)}>
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <h1>No project yet</h1>
+                      <p>{mayAdd ? 'Each project has its own orchestrator, and every one of yours answers here.' : 'You hold no project in this portal yet. Once an owner or the admin adds you to one, its orchestrator answers here.'}</p>
+                      {/* The bar's own + form, opened from here: nobody has to find a 10 px + to get on. */}
+                      {mayAdd && !adding ? (
+                        <button type="button" className="btn btn-primary" onClick={() => setAddingProject(true)} data-testid="master-add-project">
+                          Add a project
+                        </button>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              )
             ) : null}
             {lines.map(({ l, p }, i) => {
               // Like the project chat (w8929 round 2): a time line after a quiet spell, and the project's name only
@@ -344,7 +416,7 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
             <Icon name="check" size={12} /> {sent}
           </p>
         )}
-        <Composer target={target} size="large" placeholder="Message any of your projects" prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={toChip} />
+        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={toChip} />}
       </div>
     </>
   );
