@@ -117,8 +117,11 @@ export async function boundedSizes<T extends { path: string; why: string }>(
     passed.push(l.path);
     out.push({ ...l, why: `${l.why} (size not measured: ${why})`, bytes: 0 });
   };
+  // Out of time once Date.now() reaches end, or once a timer set to the time left fires: Node's timers can fire a
+  // millisecond before Date.now() reaches end, which let one more walk start (w8927 CI, the w8623 test's /1,/2,/3).
+  let timeUp = false;
   for (const l of items) {
-    if (Date.now() >= end) {
+    if (timeUp || Date.now() >= end) {
       unmeasured(l, `${what}'s ${Math.round((o.stepMs ?? LISTED_STEP_MS) / 1000)} s were up`);
       continue;
     }
@@ -143,6 +146,7 @@ export async function boundedSizes<T extends { path: string; why: string }>(
       continue;
     }
     stopped = true;
+    if (left < ms) timeUp = true;
     sizing.set(l.path, walk);
     void walk.finally(() => {
       if (sizing.get(l.path) === walk) sizing.delete(l.path);
