@@ -252,6 +252,18 @@ function needsYouBlock(block: string): string | undefined {
       out.push(para);
     } else if (keep) out.push(para);
   }
+  // "Look at:" lists every still the wait names, for the orchestrator's relay to inline. One the question shows already
+  // is not listed again for the person, who would see each picture twice.
+  const look = out.findIndex((p) => /^Look at:$/.test(p));
+  if (look >= 0 && out[look + 1]?.startsWith('- ')) {
+    const shown = out.slice(0, look).join('\n\n');
+    const left = out[look + 1].split('\n').filter((line) => {
+      const m = /^- !\[[^\]\n]*\]\(<([^>\n]+)>\)$/.exec(line);
+      return !(m && shown.includes(`(<${m[1]}>)`));
+    });
+    if (left.length) out[look + 1] = left.join('\n');
+    else out.splice(look, 2);
+  }
   return asked && out.length ? out.join('\n\n') : undefined;
 }
 

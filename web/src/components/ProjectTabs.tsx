@@ -3,6 +3,7 @@ import type { ProjectTab } from '../api';
 import { PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { NewProjectForm } from './Projects';
+import { Lightbox } from './Images';
 import { MasterView } from './MasterView';
 import { setMasterOpen, setPortalSettingsOpen, useMasterOpen, usePortalSettingsOpen } from '../master';
 import { PortalSettingsModal } from './Settings';
@@ -107,6 +108,9 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
           {children}
         </div>
       </div>
+      {/* One full-size viewer for whichever is up, a project's page or the All projects view (w8938): inside the project's
+          page it was hidden with that page, so a still clicked in All projects opened nothing. */}
+      <Lightbox />
     </div>
   );
 }

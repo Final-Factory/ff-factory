@@ -202,3 +202,29 @@ test('[needs you] for the person (w8938): the question and what is theirs, witho
   // A text in no known shape is shown as it came: nothing a person was told is dropped on a guess.
   assert.equal(needsYouForPerson('Something new the harness says.\n\nTo answer: see the card.'), 'Something new the harness says.\n\nTo answer: see the card.');
 });
+
+test('[needs you] for the person (w8938): a still the question shows is not listed again under "Look at:"', async () => {
+  const { needsYouRecord, needsYouText } = await import('./needsYou.ts');
+  const { needsYouForPerson } = await import('../shared/notices.ts');
+  const w = { id: 'w112', title: 'The landing page', prs: [] };
+  const root = '/srv/fff/review';
+  const wait = {
+    kind: 'declared' as const,
+    key: 'k',
+    question: `Which hero image?\n\n![The cockpit](<${root}/w112/cockpit.png>)\n\n![The hangar](<${root}/w112/hangar.png>)`,
+    names: ['Ben'],
+    worker: 'a41c77d2',
+    about: 'The launch page.',
+    report: `Built with each.\n\nThe page itself: ${root}/w112/page.png\n\nw112: still open: waiting on Ben to pick`,
+  };
+  const r = needsYouRecord(w, wait, [{ userId: 'ben', displayName: 'Ben' }], '2026-12-10T02:31:00Z', { reviewRoot: root });
+  assert.deepEqual(r.previews, [`${root}/w112/cockpit.png`, `${root}/w112/hangar.png`, `${root}/w112/page.png`], 'the wait names all three');
+  const one = needsYouForPerson(parseNotice(needsYouText(w, r, 'Ben')).body!);
+  assert.equal(one.split('cockpit.png').length - 1, 1, `the cockpit shows once, in the question:\n${one}`);
+  assert.equal(one.split('hangar.png').length - 1, 1);
+  assert.match(one, /\n\nLook at:\n\n- !\[page\.png\]\(<\/srv\/fff\/review\/w112\/page\.png>\)\n\n/, 'the one the question does not show stays listed');
+
+  // Every still shown in the question: no "Look at:" at all.
+  const all = needsYouRecord(w, { ...wait, report: 'Built with each.' }, [{ userId: 'ben', displayName: 'Ben' }], '2026-12-10T02:31:00Z', { reviewRoot: root });
+  assert.ok(!needsYouForPerson(parseNotice(needsYouText(w, all, 'Ben')).body!).includes('Look at:'));
+});

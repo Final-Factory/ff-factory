@@ -1,4 +1,4 @@
-import { at } from '../base';
+import { at, projectApi } from '../base';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { splitMedia, type Ask } from '../../../shared/ask';
 import { cardMedia } from '../../../shared/questionCard';
@@ -22,17 +22,21 @@ export interface CardMedia {
 }
 
 /** /api/image for a path: the review folder needs no session; a worker's own file is read through its session. */
-const mediaSrc = (path: string, session?: string) => at(`/api/image?${new URLSearchParams({ ...(session ? { session } : {}), path })}`);
+/** Read from the page's own project, or from the project whose base is given (a card drawn outside its project's page). */
+const mediaSrc = (path: string, session?: string, base?: string) => {
+  const q = new URLSearchParams({ ...(session ? { session } : {}), path });
+  return base === undefined ? at(`/api/image?${q}`) : projectApi(base, `/image?${q}`);
+};
 
 /**
  * The stills as thumbnails (a click opens them full size) and the clips as players that play in the card (w1868, Ben on a
  * w1762 card: "You don't put the clip in this little intake waiting for input box, so I can't see it").
  */
-export function Previews({ media, session }: { media: CardMedia[]; session?: string }) {
+export function Previews({ media, session, base }: { media: CardMedia[]; session?: string; base?: string }) {
   const [broken, setBroken] = useState<Set<string>>(new Set());
   const shown = media.filter((m) => !broken.has(m.url));
   if (!shown.length) return null;
-  const items = shown.map((m) => ({ src: mediaSrc(m.url, session), name: m.alt || m.url.split(/[\\/]/).pop() || 'still', video: isVideoPath(m.url) }));
+  const items = shown.map((m) => ({ src: mediaSrc(m.url, session, base), name: m.alt || m.url.split(/[\\/]/).pop() || 'still', video: isVideoPath(m.url) }));
   const lost = (url: string) => setBroken((b) => new Set([...b, url]));
   const clips = shown.map((m, i) => ({ m, it: items[i] })).filter((x) => x.it.video);
   const stills = shown.map((m, i) => ({ m, it: items[i] })).filter((x) => !x.it.video);
@@ -86,6 +90,11 @@ export interface QuestionCardProps {
   previews: string[];
   /** The worker whose files the media are, when they are not in the review folder. */
   mediaSession?: string;
+  /**
+   * The project the media are read from, as its base path ('' for the hub's own, "/p/<id>" for a cell), on a card drawn
+   * outside its project's page (the All projects view, w8938). Absent: the page's own project.
+   */
+  mediaBase?: string;
   /** Whether the viewer answers it; otherwise the card says who does and its buttons are off. */
   mine: boolean;
   /** Who answers it, when it is not the viewer. */
@@ -410,7 +419,7 @@ export function QuestionCard(p: QuestionCardProps) {
           {p.note}
         </p>
       )}
-      <Previews media={media} session={p.mediaSession} />
+      <Previews media={media} session={p.mediaSession} base={p.mediaBase} />
       {sum?.noMedia && (
         <p className="small tone-amber" data-testid="qc-no-media">
           It asks about something you have to see, but no still or clip came with it: ask for one before you answer.
@@ -433,7 +442,7 @@ export function QuestionCard(p: QuestionCardProps) {
           {optionMedia.map((x) => (
             <div key={x.label} className="qc-opt-media" data-testid="qc-opt-media">
               <span className="small dim">{x.label}:</span>
-              <Previews media={x.media} session={p.mediaSession} />
+              <Previews media={x.media} session={p.mediaSession} base={p.mediaBase} />
             </div>
           ))}
           {p.extra}
