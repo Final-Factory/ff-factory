@@ -63,6 +63,11 @@ test('Max: the External strip, then the page: health, the last error, and what a
   await expect(rows.nth(4)).toContainText('thread opened');
   await expect(rows.nth(4).getByRole('link', { name: '#ask-claude › How do mass drivers aim?' })).toBeVisible();
   await expect(rows.nth(4).locator('.pv-title')).toHaveCount(0);
+  // w8984: every row keeps its time, chip and channel on one line, on a phone too (a long thread name is cut, not wrapped).
+  for (const row of await rows.all()) {
+    const [chip, chan] = [await row.locator('.chip').boundingBox(), await row.locator('.mx-channel').boundingBox()];
+    expect(Math.abs(chip!.y + chip!.height / 2 - (chan!.y + chan!.height / 2))).toBeLessThanOrEqual(4);
+  }
   await expect(panel).toHaveScreenshot('max-activity.png');
 
   // The session link opens the agent that posted.

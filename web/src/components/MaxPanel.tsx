@@ -128,7 +128,7 @@ export function MaxPanel({ app, max: m, tab, onClose }: { app: AppState; max: Ma
             <span>
               <b>Last error</b> {fmtRelative(m.lastError.at, now)}
               {m.lastError.action ? ` · ${ACTION[m.lastError.action as MaxEvent['action']] ?? m.lastError.action}` : ''}
-              {m.lastError.channel ? ` in ${m.lastError.channel}` : ''}: <span className="mono">{m.lastError.message}</span>
+              {m.lastError.channel ? ` in ${m.lastError.channel}` : ''}: <span>{m.lastError.message}</span>
               {m.lastError.session ? <span className="dim"> · {m.lastError.session}</span> : null}
             </span>
           </div>
@@ -185,11 +185,11 @@ function Activity({ list, max: m, sessions }: { list?: MaxEvent[]; max: MaxSumma
               <Chip tone={e.ok ? (e.action === 'close' ? 'grey' : 'blue') : 'red'} title={e.ok ? 'done' : 'failed'}>{`${ACTION[e.action]}${e.ok ? '' : ' failed'}`}</Chip>
               {label &&
                 (e.url ? (
-                  <a className="small mx-channel" href={e.url} target="_blank" rel="noreferrer noopener" title="Open in Discord">
+                  <a className="small mx-channel" href={e.url} target="_blank" rel="noreferrer noopener" title={`${label}: open in Discord`}>
                     {label}
                   </a>
                 ) : (
-                  <span className="small mx-channel">{label}</span>
+                  <span className="small mx-channel" title={label}>{label}</span>
                 ))}
             </div>
             {body && (
