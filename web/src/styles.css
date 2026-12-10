@@ -1908,10 +1908,13 @@ select.input {
   transition: background 0.15s, color 0.15s, border-color 0.15s;
 }
 
-.suggest:hover {
-  border-color: var(--text-3);
-  color: var(--text);
-  background: var(--hover);
+/* Only where a pointer hovers (w8982): a tap left a starter lit after its words went into the box, as if still picked. */
+@media (hover: hover) {
+  .suggest:hover {
+    border-color: var(--text-3);
+    color: var(--text);
+    background: var(--hover);
+  }
 }
 
 /* ---------- transcript ---------- */
@@ -2241,7 +2244,7 @@ button.react-chip:hover {
   overflow-wrap: anywhere;
 }
 
-/* What the request is and why it is asked now (w7369): under the question, above the buttons; the Waiting tab's .qc-subject look. */
+/* What the request is and why it is asked now (w7369): under the question, above the buttons. */
 .ask-about {
   margin: 0;
   font-size: var(--fs-base);
@@ -2459,6 +2462,8 @@ button.react-chip:hover {
 }
 
 .composer-reply-text {
+  /* text-2, not the strip's text-3: on the strip's amber tint text-3 measured 4.25:1, under the 4.5:1 of body text (w8982). */
+  color: var(--text-2);
   font-size: var(--fs-sm);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3165,6 +3170,11 @@ button.react-chip:hover {
   border-left: 3px solid var(--border-2);
   padding-left: var(--s-3);
   color: var(--text-2);
+}
+
+/* w8983: a quote's last paragraph kept its own gap inside the quote's, so a quoted answer ended on a double gap. */
+.md blockquote > :last-child {
+  margin-bottom: 0;
 }
 
 .md hr {
@@ -4336,7 +4346,7 @@ button.react-chip:hover {
   align-items: center;
   justify-content: center;
   gap: var(--s-3);
-  padding: 40px var(--s-4);
+  padding: 49px var(--s-4) 40px; /* on the same row as the chat's line on a desktop */
   color: var(--text-3);
   text-align: center;
 }
@@ -8109,10 +8119,6 @@ a.wc-pr:hover {
   background: var(--panel);
 }
 
-.qc.mine {
-  border-color: var(--accent-line);
-}
-
 .qc p {
   margin: 0;
 }
@@ -8136,13 +8142,6 @@ a.wc-pr:hover {
 .qc-what {
   font-size: var(--fs-sm);
   font-weight: 500;
-  color: var(--text-2);
-  overflow-wrap: anywhere;
-}
-
-/* The thing an intake question's "this" means, right under the question (w2856). */
-.qc-subject {
-  font-size: var(--fs-base);
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
@@ -8184,6 +8183,8 @@ a.wc-pr:hover {
 /* A card whose answer lets a worker go on (w2856): marked down its left edge, to be seen while scanning the list. */
 .qc.qc-holding {
   border-left: 3px solid var(--amber);
+  /* w8983: the 2 px the edge adds come off the padding, so its text lines up with the cards under it. */
+  padding-left: 12px;
 }
 
 .qc-holds {
@@ -8191,7 +8192,8 @@ a.wc-pr:hover {
   vertical-align: 1px;
 }
 
-.qc-meta .qc-id {
+.qc-meta .qc-id,
+.master-req .qc-id {
   color: inherit;
 }
 
@@ -8276,7 +8278,8 @@ a.wc-pr:hover {
   display: block;
   padding: 0;
   border: 1px solid var(--border-2);
-  border-radius: var(--radius-sm);
+  /* w8983: one corner on a card, its stills' as its answers'. */
+  border-radius: var(--radius);
   overflow: hidden;
   background: var(--bg-2);
   cursor: zoom-in;
@@ -8333,7 +8336,8 @@ a.wc-pr:hover {
   min-height: 40px;
   padding: 8px 12px;
   border: 1px solid var(--border-2);
-  border-radius: var(--radius-sm);
+  /* The card's own corner (w8983): a smaller one inside it read as a different kind of box. */
+  border-radius: var(--radius);
   background: transparent;
   color: var(--text);
   text-align: left;
@@ -8413,7 +8417,8 @@ a.wc-pr:hover {
   max-width: none;
   margin: 0;
   padding: 6px 6px 6px var(--s-3);
-  border-radius: 16px;
+  /* w8983: the card's and its answers' corner (it was 16 px, the chat box's, inside a 10 px card). */
+  border-radius: var(--radius);
 }
 
 .qc-free-text {
@@ -8698,10 +8703,16 @@ a.wc-pr:hover {
   scroll-margin-top: var(--s-2);
 }
 
-/* The open card: an amber bar down its left edge. */
+/* The open card. Amber down the left edge means a worker waits on it (w8983 item 3), as in All projects, so the open
+   card has it only when one does (QuestionCard's .qc-holding), not for being open. */
 .wp-open > * {
   margin: 0;
-  border-left: 3px solid var(--amber) !important;
+}
+
+/* A shut row a worker waits on: the same amber edge as its open card, the 2 px it adds taken off the padding. */
+.wp-row.wp-row-holding {
+  border-left: 3px solid var(--amber);
+  padding-left: calc(var(--s-3) - 2px);
 }
 
 .wp-deleg {
@@ -9105,6 +9116,7 @@ a.wc-pr:hover {
   .project-add-pop .project-new {
     max-width: none;
   }
+
 }
 
 .project-add-pop h3 {
@@ -9130,6 +9142,15 @@ a.wc-pr:hover {
 
 .project-new label:not(.check) .input {
   min-width: 0;
+}
+
+/* On a phone, each name over its input, as wide as the form (w8982: beside it, the inputs got two thirds of a phone's
+   form). After the rule above, which it overrides. */
+@media (max-width: 480px) {
+  .project-new label:not(.check) {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
 }
 
 .project-new p {
@@ -9195,6 +9216,28 @@ a.wc-pr:hover {
   text-align: center;
 }
 
+/* w8984: the not-running page's ways on, the app's own buttons, at a finger's size on a phone. */
+/* One centred column of equal buttons at every size, so two or three never wrap unevenly. */
+.project-down-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--s-2);
+  width: min(260px, 100%);
+  margin: 0 auto;
+}
+
+.project-down-actions .btn {
+  min-height: 40px;
+  justify-content: center;
+}
+
+@media (max-width: 860px) {
+  .project-down-actions .btn {
+    min-height: 44px;
+  }
+}
+
 /* w8925 (docs/master-view.md): "All projects", one chat and one Waiting list across a person's projects. */
 .master {
   height: 100%;
@@ -9216,9 +9259,12 @@ a.wc-pr:hover {
   border-right: 1px solid var(--border);
 }
 
+/* w8983: the project's own Waiting panel's inset (.wp-scroll, 16 px), so a card sits alike in both. */
 .master-waiting {
+  /* w8983: the cards stand as far in as the chat's lines beside them (.transcript-large, 24 px; 16 px on a phone). */
+  --pad: var(--s-6);
   overflow-y: auto;
-  padding: 0 var(--s-3) var(--s-3);
+  padding: 0 var(--pad) var(--s-4);
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
@@ -9226,11 +9272,16 @@ a.wc-pr:hover {
 
 /* The Waiting column's title sits on the same 56 px line as the chat's (.orch-head). */
 .master-head {
-  margin: 0 calc(-1 * var(--s-3));
+  margin: 0 calc(-1 * var(--pad));
   /* On the cards' own left edge (w8938: it stood 4 px to their right). */
-  padding: 0 var(--s-3);
+  padding: 0 var(--pad);
   height: 56px;
   flex: none;
+  /* w8983: the title and its count stay in view while the cards scroll under it, as the project's panel's header does. */
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
   display: flex;
   align-items: center;
   gap: var(--s-2);
@@ -9315,6 +9366,29 @@ a.wc-pr:hover {
 /* The Waiting list with no card: the project's own "Nothing waits on you" (.wp-empty). The green check is kept for
    "every project answered": a plain check while one could not be read (the title is still good news, of the others),
    amber when none could, so green is never shown for a project nobody heard from. */
+/* While the projects are read, the list says so as the chat beside it does (w8982): one grey line with the spinner before
+   it, not a bold title under a round badge. Two styles of the same "Reading your projects…" side by side read as two
+   different states. */
+.master-none.reading {
+  flex-direction: row;
+  justify-content: center;
+  gap: 10px;
+  padding: 49px var(--s-4) 40px; /* on the chat's own line beside it, on a desktop */
+  color: var(--text-3);
+  font-size: var(--fs-lg);
+}
+
+.master-none.reading .wp-empty-icon {
+  width: auto;
+  height: auto;
+  margin: 0;
+  background: none;
+}
+
+.master-none.reading strong {
+  font-weight: 400;
+}
+
 .master-none.partial .wp-empty-icon {
   background: var(--panel-2);
   color: var(--text-2);
@@ -9557,7 +9631,8 @@ a.wc-pr:hover {
 /* One line while shut (two on a phone), cut with an ellipsis: the rest is a tap away. A notice with nothing to open
    shows all of its sentence, and so does an open one. */
 .master-notice-line {
-  flex: 0 1 auto; /* the fold mark follows the sentence, and stands at the row's end only when the sentence is cut */
+  flex: 1 1 auto; /* the fold mark stands at the row's end, on a desktop and a phone alike (w8982: it followed a short
+                     sentence on a desktop and stood at the edge on a phone, where two lines fill the row) */
   min-width: 0;
   padding: 2px 0;
   line-height: 20px;
@@ -9810,8 +9885,14 @@ a.wc-pr:hover {
   cursor: default;
 }
 
+/* A reply's chip is not a choice: no chevron, and the pill hugs the name (w8982: a hidden chevron left 26 px of
+   blank room after it). */
+.master-to.locked {
+  padding-right: 12px;
+}
+
 .master-to.locked > .icon {
-  visibility: hidden;
+  display: none;
 }
 
 .master-to-label {
@@ -9984,13 +10065,20 @@ a.wc-pr:hover {
     gap: var(--s-2);
     flex: none;
     margin: 0;
-    padding: var(--s-2) var(--s-3);
+    padding: var(--s-2) var(--s-4);
     border-bottom: 1px solid var(--border);
     color: var(--text-2);
     font-size: var(--fs-sm);
   }
 
+  /* In the chat's column (w8982): the dot centred where the avatars are (24 px from the 16 px edge), the words where
+     the names start. */
+  .master-down > .dot {
+    margin-inline: 8px;
+  }
+
   .master-waiting {
+    --pad: var(--s-4);
     padding-top: var(--s-3);
   }
 
@@ -10069,4 +10157,40 @@ a.wc-pr:hover {
 .master-notice-row:has(> .master-notice-done) .master-notice-mark {
   filter: grayscale(1);
   opacity: 0.6;
+}
+
+/* w8984: an address naming a request the page does not hold says so above the list. */
+.request-not-found {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--s-2) var(--s-3);
+  margin: var(--s-3) var(--s-4) 0;
+  padding: var(--s-3);
+  border: 1px solid var(--border-2);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.request-not-found p {
+  margin: 0;
+}
+
+/* On a phone the button goes under the words, lined up with them rather than with the icon. */
+@media (max-width: 860px) {
+  .request-not-found {
+    grid-template-columns: auto 1fr;
+  }
+
+  .request-not-found .btn {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+
+.request-not-found b {
+  color: var(--text);
 }

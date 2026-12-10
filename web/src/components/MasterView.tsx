@@ -13,7 +13,7 @@ import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { refreshTabs, startReply, switchProject, toast, useStore } from '../store';
 import { NewProjectForm } from './Projects';
-import { fmtClock, fmtDay } from '../util';
+import { fmtClock, fmtDay, href } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { ImageStrip, MentionedImages } from './Images';
@@ -223,7 +223,11 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
   const down = useMemo(() => unreadSentence(own), [own]);
   const stuck = useMemo(() => noneAnswers(own), [own]);
   const mayAdd = useStore((s) => !!s.tabsAdmin);
-  const placeholder = useMemo(() => masterPlaceholder(own), [own]);
+  // A reply goes to its message's project (the chip below says so); the box names it too (w8982).
+  const replyKey = useStore((s) => s.replying[CHAT_ID]?.key);
+  const shown = replyKey ?? to;
+  const shownName = shown ? (projects.find((p) => p.id === shown)?.name ?? shown) : undefined;
+  const placeholder = useMemo(() => masterPlaceholder(own, shownName ? { name: shownName, reply: !!replyKey } : undefined), [own, shownName, replyKey]);
   // A login with no project has nobody to write to: the first screen says how to get one, and no box asks for a message.
   const nobody = known && own.length === 0;
   // Where the "new project" form is open: in this page ('page') or under the bar's + ('bar'). The screen's own button
@@ -338,14 +342,12 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
 
   // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled. With one
   // project there is nothing to pick, and the box names it: no chip.
-  const replyKey = useStore((s) => s.replying[CHAT_ID]?.key);
-  const shown = replyKey ?? to;
   const toChip = (
     <label className={`master-to${shown ? ' on' : ''}${replyKey ? ' locked' : ''}`} title={replyKey ? "A reply goes to its message's project" : 'Which project the message goes to; a reply goes to its message’s project'}>
       <span className="master-to-label">To</span>
       {/* The pill is as wide as the name it shows: the select lies over it, unseen, and a phone still gets its own picker. */}
       <span className="master-to-value" aria-hidden>
-        {shown ? (projects.find((p) => p.id === shown)?.name ?? shown) : 'Any project'}
+        {shownName ?? 'Any project'}
       </span>
       <select value={shown} onChange={(e) => setTo(e.target.value)} disabled={!!replyKey} aria-label="Send to" data-testid="master-to">
         <option value="">Any project</option>
@@ -878,9 +880,36 @@ const APPROVE_ASK: Ask = {
   ],
 };
 
-function open(p: MasterProject) {
+function open(p: MasterProject, hash?: string) {
   setMasterOpen(false);
-  switchProject(p.path);
+  switchProject(p.path, false, hash);
+}
+
+/**
+ * w8983: the request a card is of, said as one ("Request w112") and a link to it in its own project, where a bare "w112"
+ * stood beside the project's name with nothing to say what it was.
+ */
+function RequestLink({ p, id, extra }: { p: MasterProject; id: string; extra?: string }) {
+  const to = href({ view: 'dispatcher', tab: id });
+  return (
+    <span className="small dim master-req">
+      Request{' '}
+      <a
+        className="mono qc-id"
+        href={`${p.path}${to}`}
+        title={`Open ${id} in ${p.name}`}
+        data-testid={`master-req-${id}`}
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+          e.preventDefault();
+          open(p, to);
+        }}
+      >
+        {id}
+      </a>
+      {extra}
+    </span>
+  );
 }
 
 /** One card of one project, answered through that project's own routes. */
@@ -915,7 +944,7 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
       <div className={`master-card${cls}`} data-testid={testId} {...at}>
         <div className="master-line-head">
           {tag}
-          {c.w ? <span className="small dim">{c.w.id}</span> : null}
+          {c.w ? <RequestLink p={p} id={c.w.id} /> : null}
         </div>
         <QuestionCard
           id={`master.${p.id}.${c.key}`}
@@ -926,6 +955,7 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
           previews={[]}
           mediaSession={c.sessionId}
           mediaBase={p.base}
+          holds={c.holds}
           mine
           onAnswer={async (text, answers) => {
             const choice = a.ask.options.findIndex((o) => o.label === (answers[0] ?? text));
@@ -939,7 +969,6 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
             }
           }}
           details={a.after ? <p className="small">{a.after}</p> : null}
-          subject
         />
       </div>
     );
@@ -950,7 +979,7 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
       <div className={`master-card${cls}`} data-testid={testId} {...at}>
         <div className="master-line-head">
           {tag}
-          <span className="small dim">{w.id} · intake</span>
+          <RequestLink p={p} id={w.id} extra=" · intake" />
         </div>
         <QuestionCard
           id={`master.${p.id}.approve.${w.id}`}
@@ -960,6 +989,7 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
           question=""
           previews={[]}
           mediaBase={p.base}
+          holds={c.holds}
           mine={c.mine}
           answeredBy={c.on.join(' or ') || 'A reviewer'}
           freeLabel="Or decline with a reason"
@@ -973,7 +1003,6 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
             }
           }}
           details={<p className="small">{w.brief}</p>}
-          subject
         />
       </div>
     );
@@ -988,10 +1017,7 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
     <div className={`master-card${cls}`} data-testid={testId} {...at}>
       <div className="master-line-head">
         {tag}
-        <span className="small dim">
-          {w.id}
-          {c.part ? ` · question ${c.part.index + 1} of ${c.part.of}` : ''}
-        </span>
+        <RequestLink p={p} id={w.id} {...(c.part ? { extra: ` · question ${c.part.index + 1} of ${c.part.of}` } : {})} />
       </div>
       <QuestionCard
         id={`master.${p.id}.${c.key}`}
@@ -1002,6 +1028,7 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
         previews={r && !r.answered ? r.previews : []}
         {...(r?.worker ? { mediaSession: r.worker } : {})}
         mediaBase={p.base}
+        holds={c.holds}
         mine={answerable}
         answeredBy={c.on.join(' or ')}
         {...(answerable
@@ -1019,7 +1046,6 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
           : {})}
         extra={answerable ? undefined : opener}
         details={<p className="small">{w.brief}</p>}
-        subject
       />
     </div>
   );
