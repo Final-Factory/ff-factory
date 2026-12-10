@@ -152,7 +152,14 @@ function Bars({ rows, empty }: { rows: { key: string; label: string; pct: number
   if (rows.length === 1 && rows[0].pct >= 0.995)
     return (
       <p className="small spend-all" title={rows[0].title} data-testid="spend-all">
-        All of it: <strong>{rows[0].label}</strong> <span className="dim mono">· {rows[0].note}</span>
+        All of it: <strong>{rows[0].label}</strong>
+        {/* Each figure keeps its label on its line. */}
+        {rows[0].note.split(' · ').map((part) => (
+          <span key={part} className="dim nowrap">
+            {' · '}
+            {part}
+          </span>
+        ))}
       </p>
     );
   return (

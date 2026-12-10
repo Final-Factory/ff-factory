@@ -7503,7 +7503,8 @@ a.wc-pr:hover {
   font-size: var(--fs-sm);
 }
 /* A section with nothing to show says so in one line under its heading. */
-.spend-none {
+.spend-none,
+.spend-all {
   margin: var(--s-1) 0 var(--s-2);
 }
 @media (max-width: 640px) {
