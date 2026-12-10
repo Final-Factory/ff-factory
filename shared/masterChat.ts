@@ -234,3 +234,53 @@ export function waitingNone(projects: readonly ReadProject[], known = true): Wai
   if (!read.length) return { tone: 'unread', title: "Can't tell what waits on you", note: `${down} This page keeps trying, and what waits on you shows once ${they}.` };
   return { tone: 'partial', title: `Nothing waits on you in ${read.length <= 3 ? andList(read) : `your other ${read.length} projects`}`, note: unreadNote(projects) };
 }
+
+// ---- a notice and its card (w8979): a notice in the chat leads to the card it stands for in Waiting on you.
+
+/** What a notice needs to find its card: what parseNotice (shared/notices.ts) reads of it. */
+export interface NoticeRef {
+  kind: string;
+  workId?: string;
+  sessionId?: string;
+  requestId?: string;
+}
+
+/**
+ * A notice's card in its project, as the project's cards stand now. `waiting`: the card is in Waiting on you (its key is
+ * the one data-testid master-card-<project>-<key> uses), with the prompt a permission answers. `done`: nothing of it waits
+ * on the person any more. Undefined: a notice that has no card (another person's message), or a project not read yet.
+ */
+export type NoticeLink = { state: 'waiting'; key: string; permission?: { sessionId: string; requestId: string } } | { state: 'done' };
+
+/** A permission notice comes a moment after its prompt: a prompt made this long after the notice is a later one. */
+export const PROMPT_SLACK_MS = 15_000;
+
+/**
+ * The card `n` stands for among `cards` (its project's, or undefined before a read). A question ([needs you] wNNN) is its
+ * request's card, the digest the project's first question; a delegation its own card. A worker's permission is the prompt of
+ * that worker made by the notice's time (`at`) and after the worker's notice before it (`since`): a worker asks again after an
+ * answer, and its older notice must not offer to answer the new prompt.
+ */
+export function noticeLink(n: NoticeRef, cards: readonly ForMeCard[] | undefined, at: string, since?: string): NoticeLink | undefined {
+  if (!cards) return undefined;
+  if (n.kind === 'worker-permission') {
+    if (!n.sessionId) return undefined;
+    const upTo = Date.parse(at) + PROMPT_SLACK_MS;
+    const from = since ? Date.parse(since) : -Infinity;
+    for (const c of cards) {
+      if (c.kind !== 'permission' || c.sessionId !== n.sessionId) continue;
+      const t = Date.parse(c.at);
+      if (t <= upTo && t > from) return { state: 'waiting', key: c.key, permission: { sessionId: c.sessionId, requestId: c.requestId } };
+    }
+    return { state: 'done' };
+  }
+  if (n.kind === 'needs-you') {
+    const c = cards.find((x) => (x.kind === 'wait' || x.kind === 'ask') && (!n.workId || x.w?.id === n.workId));
+    return c ? { state: 'waiting', key: c.key } : { state: 'done' };
+  }
+  if (n.kind === 'delegation-request' && n.requestId) {
+    const c = cards.find((x) => x.kind === 'delegation' && x.delegationId === n.requestId);
+    return c ? { state: 'waiting', key: c.key } : { state: 'done' };
+  }
+  return undefined;
+}

@@ -9602,6 +9602,43 @@ a.wc-pr:hover {
   overflow-wrap: anywhere;
 }
 
+/* w8979: the labels of an opened question ("What it is", "After the answer", "Pull requests"), on lines of their own
+   (shared/notices.ts labelParts) and drawn as labels: run into their text they read as part of it (a fresh critic). */
+.master-notice-body .md h6 {
+  margin: var(--s-3) 0 2px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.master-notice-body .md h6:first-child {
+  margin-top: 0;
+}
+
+.master-notice-body .md h6 + * {
+  margin-top: 0;
+}
+
+/* w8979: what a notice that waits offers (Answer, or a permission's Allow and Deny), under it, in line with its text;
+   and the quiet note of one that no longer waits. */
+.master-notice-act {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: 2px 0 var(--s-2) calc(24px + var(--s-2));
+}
+
+.master-notice-done {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 var(--s-2) calc(24px + var(--s-2));
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
 @media (max-width: 860px) {
   /* A phone's line holds a few words: a shut notice keeps two lines of its sentence. */
   .master-notice:not([open]):not(.master-notice-plain) .master-notice-line {
@@ -9849,6 +9886,37 @@ a.wc-pr:hover {
 
 .master-card > p {
   margin: 0;
+}
+
+/* w8979: a card a notice's "Answer" led to wears a ring for a moment, so the eye finds it in the list. */
+.master-card {
+  border-radius: var(--radius);
+  scroll-margin: var(--s-4, 16px);
+}
+
+.master-card:focus {
+  outline: none;
+}
+
+.master-card-marked {
+  animation: master-card-mark 2s var(--ease) both;
+}
+
+@keyframes master-card-mark {
+  0%,
+  55% {
+    box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px var(--amber);
+  }
+  100% {
+    box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .master-card-marked {
+    animation: none;
+    box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px var(--amber);
+  }
 }
 
 .master-card .master-line-head {
