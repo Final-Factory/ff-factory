@@ -4341,7 +4341,7 @@ button.react-chip:hover {
   align-items: center;
   justify-content: center;
   gap: var(--s-3);
-  padding: 40px var(--s-4);
+  padding: 49px var(--s-4) 40px; /* on the same row as the chat's line on a desktop */
   color: var(--text-3);
   text-align: center;
 }
@@ -9351,6 +9351,29 @@ a.wc-pr:hover {
 /* The Waiting list with no card: the project's own "Nothing waits on you" (.wp-empty). The green check is kept for
    "every project answered": a plain check while one could not be read (the title is still good news, of the others),
    amber when none could, so green is never shown for a project nobody heard from. */
+/* While the projects are read, the list says so as the chat beside it does (w8982): one grey line with the spinner before
+   it, not a bold title under a round badge. Two styles of the same "Reading your projects…" side by side read as two
+   different states. */
+.master-none.reading {
+  flex-direction: row;
+  justify-content: center;
+  gap: 10px;
+  padding: 49px var(--s-4) 40px; /* on the chat's own line beside it, on a desktop */
+  color: var(--text-3);
+  font-size: var(--fs-lg);
+}
+
+.master-none.reading .wp-empty-icon {
+  width: auto;
+  height: auto;
+  margin: 0;
+  background: none;
+}
+
+.master-none.reading strong {
+  font-weight: 400;
+}
+
 .master-none.partial .wp-empty-icon {
   background: var(--panel-2);
   color: var(--text-2);
