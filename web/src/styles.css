@@ -7415,6 +7415,9 @@ a.wc-pr:hover {
 .vault-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 /* w8986: Remove cannot be undone: red, and set apart at the row's end from the routine actions. */
 .vault-actions .vault-remove { margin-left: auto; }
+.settings-nav { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.settings-intro { display: flex; flex-direction: column; gap: 4px; }
+.settings-intro > p { margin: 0; }
 .btn-danger-quiet { background: transparent; color: var(--red); border-color: rgba(255, 95, 95, 0.45); }
 .btn-danger-quiet:hover:not(:disabled) { background: var(--red-soft); border-color: var(--red); }
 /* w8986: a device's buttons sit on its first line, at the card's right edge (they floated mid-card in a half-width grid). */

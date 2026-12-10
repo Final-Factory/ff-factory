@@ -27,7 +27,7 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
   const name = uniq('v').toLowerCase().replace(/[^a-z0-9-]/g, '');
   const value = randomBytes(18).toString('base64url');
   const vault = (await openPortalSettings(page)).getByTestId('vault');
-  await expect(vault.getByTestId('vault-key')).toHaveText('Key loaded');
+  await expect(vault.getByTestId('vault-key')).toHaveText(/^Unlocked: the portal can hand out what is saved here/);
   await vault.getByRole('button', { name: 'Add a token' }).click();
   await vault.getByLabel('name').fill(name);
   await vault.getByLabel('kind').selectOption('env');
@@ -43,7 +43,7 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
   const row = vault.getByTestId(`vault-${name}`);
   await expect(row).toContainText(`…${value.slice(-4)}`);
   await expect(row).toContainText('FFE2E_TOKEN');
-  await expect(row).toContainText('any run · for workers and standing agents · on m3');
+  await expect(row).toContainText("any run · for worker runs and the portal's own agents · on m3");
   // The row shows as soon as the list comes back; the add form (a controlled input, whose value attribute holds the
   // typed token) closes a tick later. page.content() read in between found the token (WebKit, 2026-10-09).
   await expect(vault.getByLabel('value')).toHaveCount(0);

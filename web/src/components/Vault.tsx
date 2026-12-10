@@ -5,7 +5,15 @@ import { toast, toastError } from '../store';
 
 
 /** w8986: a vault role in a person's words (the walk read "workers, standing" as jargon). */
-const ROLE_WORDS: Record<VaultRole, string> = { workers: 'workers', standing: 'standing agents', releases: 'releases' };
+/** w8986: the vault key's state as a person reads it ("Key loaded" said nothing to one). */
+const KEY_WORDS: Record<string, string> = {
+  loaded: 'Unlocked: the portal can hand out what is saved here',
+  missing: 'Locked: the portal has no key to open the saved values',
+  unreadable: 'Locked: the portal cannot read its key file',
+  wrong: 'Locked: the key the portal has did not seal these values',
+};
+
+const ROLE_WORDS: Record<VaultRole, string> = { workers: 'worker runs', standing: "the portal's own agents", releases: 'release builds' };
 /**
  * The token vault (docs/vault.md, w512), in the settings dialog: an owner's only (anyone else gets a 403 and sees nothing).
  * A value is typed into a password field, sent once and never shown back: the list shows each entry's fingerprint and
@@ -53,6 +61,7 @@ function VaultBody() {
   return (
     <div className="field vault" data-testid="vault">
       <span>Token vault</span>
+      <div className="settings-intro">
       <p className="small dim">
         The keys the portal&apos;s work signs in with: Claude tokens, and the other tokens a computer is given. A saved value is never shown again.
       </p>
@@ -60,8 +69,9 @@ function VaultBody() {
         <summary>How it works</summary>
         Each run takes a Claude token with room left on its plan, on the computers set to take it (docs/vault.md). On the portal&apos;s server, <span className="mono">sudo fffctl vault</span> does the same as this page.
       </details>
+      </div>
       <p className={`small ${s.key === 'loaded' ? 'tone-green' : 'tone-amber'}`} data-testid="vault-key">
-        Key {s.key}
+        {KEY_WORDS[s.key] ?? `Key ${s.key}`}
         {s.why ? `: ${s.why}` : ''}
       </p>
       {view.entries.length ? (

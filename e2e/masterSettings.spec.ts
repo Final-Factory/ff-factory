@@ -146,3 +146,35 @@ test("Portal settings: Revoke at the card's edge, Remove set apart, plain intros
   expect(dev!.x + dev!.width - (revoke!.x + revoke!.width)).toBeLessThan(20);
   expect(revoke!.y - dev!.y).toBeLessThan(20);
 });
+
+test('Portal settings (w8986): a row of sections, a computer picker, plain vault words; an owner who is not the admin asks nothing it is refused', async ({ page, authed }) => {
+  // The tester owns Final Factory and holds the portal grant, but is not the admin: Projects & People is not theirs, so the
+  // sheet never asks for it (it read a 403 in the console before) and its row of sections does not list it.
+  const refused: string[] = [];
+  authed.on('response', (r) => {
+    if (r.status() === 403) refused.push(r.url());
+  });
+  await authed.goto('/');
+  const mine = await openPortalSettings(authed);
+  await expect(mine.getByTestId('devices')).toBeVisible();
+  await expect(mine.getByTestId('people-admin')).toHaveCount(0);
+  await expect(mine.getByTestId('portal-settings-nav')).not.toContainText('Projects & People');
+  expect(refused.filter((u) => u.includes('/api/admin/people'))).toEqual([]);
+
+  await signIn(page, ADMIN, ADMIN_PASSWORD);
+  await page.goto('/');
+  const sheet = await openPortalSettings(page);
+  const nav = sheet.getByTestId('portal-settings-nav');
+  await expect(nav.getByRole('button')).toHaveText(['Token vault', 'Projects & People', 'Devices']);
+  await nav.getByRole('button', { name: 'Devices' }).click();
+  await expect(sheet.getByTestId('devices')).toBeInViewport();
+  await expect(sheet.getByTestId('vault-key')).toHaveText(/^Unlocked: /);
+  await expect(sheet.getByTestId('vault')).not.toContainText('counted as 50%');
+  // The admin's form: a picker of the enrolled computers (the e2e server has some) with Assign a real button.
+  const people = await page.request.get('/api/admin/people');
+  const enrolled = ((await people.json()) as { machines?: { id: string; refusal?: string }[] }).machines ?? [];
+  const form = sheet.locator('.project-machine-new').first();
+  if (enrolled.length) await expect(form.locator('select option').first()).toHaveText('Pick a computer…');
+  else await expect(form.locator('input[placeholder^="a computer\'s id"]')).toBeVisible();
+  await expect(form.getByRole('button', { name: 'Assign' })).toHaveClass(/btn-primary/);
+});

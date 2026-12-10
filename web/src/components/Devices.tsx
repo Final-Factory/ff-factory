@@ -13,7 +13,7 @@ const OUTCOME: Record<DevicesView['log'][number]['outcome'], string> = {
 // w8986: plain words for a person (the w8938 walk read the old ones as jargon); how to change the mode is under "How it works".
 const MODE: Record<DevicesView['ownerDeviceApproval'], string> = {
   off: 'Every browser that signs in is listed here. An owner needs only the password, from anywhere.',
-  advisory: 'Every browser that signs in is listed here. A new one is let in; approve the ones you know, so what is left is the ones to look at.',
+  advisory: 'Every browser that signs in is listed here. A new one is let in at once and marked new: approve the ones you know, and any still marked new is one to look at.',
   enforce: 'A new browser of an owner that signs in from outside your own network waits here until you approve it from a browser already approved.',
 };
 const MODE_NAME: Record<DevicesView['ownerDeviceApproval'], string> = { off: 'off', advisory: 'advisory', enforce: 'enforce' };
@@ -55,6 +55,8 @@ export function DeviceSettings() {
   return (
     <div className="field devices" data-testid="devices">
       <span>Devices</span>
+      {/* w8986: the intro and its "How it works" are one block, so the link does not read as the first card's caption. */}
+      <div className="settings-intro">
       <p className="small dim" data-testid="owner-device-approval">
         {MODE[view.ownerDeviceApproval]}
       </p>
@@ -62,6 +64,7 @@ export function DeviceSettings() {
         <summary>How it works</summary>
         Sign-ins over the tailnet are never held. The mode is <b>{MODE_NAME[view.ownerDeviceApproval]}</b>; the orchestrator changes it on an owner&apos;s word (set_app_config <span className="mono">ownerDeviceApproval</span>, docs/identity.md).
       </details>
+      </div>
       {devices.length ? (
         <ul className="vault-list">
           {devices.map((d) => (
@@ -70,7 +73,7 @@ export function DeviceSettings() {
                 <b>{d.displayName}</b> {d.label}
                 {d.id === view.current ? <span className="tone-green"> (this browser)</span> : null}{' '}
                 <span className="dim small">
-                  {d.status === 'approved' ? `approved${d.decidedBy ? ` by ${d.decidedBy}` : ''}` : d.status === 'pending' ? (d.advisory ? 'new, let in (advisory)' : 'waiting for approval') : 'refused'} · from {d.ip} · seen {fmtRelative(d.lastSeenAt ?? d.createdAt, now)}
+                  {d.status === 'approved' ? d.decidedBy === 'tailnet login' ? 'approved: signed in from your own network' : `approved${d.decidedBy ? ` by ${d.decidedBy}` : ''}` : d.status === 'pending' ? (d.advisory ? 'new, let in' : 'waiting for approval') : 'refused'} · from {d.ip} · seen {fmtRelative(d.lastSeenAt ?? d.createdAt, now)}
                 </span>
               </div>
               <div className="vault-actions device-actions">
@@ -84,7 +87,7 @@ export function DeviceSettings() {
                     Deny
                   </button>
                 )}
-                <button type="button" className="btn btn-sm btn-ghost danger-hover" disabled={busy === d.id} onClick={() => void decide(d, 'revoke')} title="Forget this browser and end its sessions">
+                <button type="button" className="btn btn-sm btn-danger-quiet" disabled={busy === d.id} onClick={() => void decide(d, 'revoke')} title="Forget this browser and end its sessions">
                   {d.status === 'approved' ? 'Revoke' : 'Forget'}
                 </button>
               </div>
