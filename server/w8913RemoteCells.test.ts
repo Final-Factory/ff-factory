@@ -162,7 +162,7 @@ test('the hub brings the logins in: new ones with that project only, a name it h
   assert.match(line, /1 added \(scott\)/);
   assert.equal(line.includes('$'), false, 'never a hash');
 
-  assert.deepEqual(hub.account('scott'), { userId: 'scott', displayName: 'Scott', admin: false, projects: { wingman: 'member' } });
+  assert.deepEqual(hub.account('scott'), { userId: 'scott', displayName: 'Scott', admin: false, projects: { wingman: 'member' }, portal: false });
   assert.equal(hub.roleIn('scott', 'final-factory'), undefined, 'no Final Factory');
   assert.equal(hub.roleIn('lothsahn', 'wingman'), undefined, "a name the hub has is never granted by a cell (lothsahn's case too)");
   assert.equal(hub.account('ben')?.displayName, 'Ben');
