@@ -1219,4 +1219,10 @@ cell until that repo has a home the VM reaches.
     the conversation…". Each switch prints a `measured:` line (the ms until the project's page and its chat were up),
     which the probe shows with its checks (`server/liveBrowser.ts` `reportChecks`), and it saves a still per step. CI
     checks the same no-reload switch and the kept chat against its own portal (e2e/projects.spec.ts).
+  Speed probes (w8980), the baseline of how fast the portal is for a person, 10 runs each at the desktop and phone sizes,
+    each a `measured:` line with its median and worst, timed in the page (performance.now() at the first frame the
+    condition holds): `--browser speed-load` (All projects cold in a new browser and warm on a reload: to usable, each
+    project's first /for-me, the reload's layout shift), `speed-tabs` (each project tab to its page and chat up, back to
+    All projects, Portal settings to its sheet with `--owner`) and `speed-chat` (All projects chat: Send to the message on
+    screen, and to the probe's answer). A project that is down is named, not timed. Helpers: e2e/probe/speedMeasure.ts.
   Tests: server/w8927ProbeBrowser.test.ts, e2e/masterProbe.spec.ts, deploy/vm/test/fff-ops.test.sh.
