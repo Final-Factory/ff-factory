@@ -13,7 +13,7 @@ import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { refreshTabs, startReply, switchProject, toast, useStore } from '../store';
 import { NewProjectForm } from './Projects';
-import { fmtClock, fmtDivider } from '../util';
+import { fmtClock, fmtDay } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { ImageStrip, MentionedImages } from './Images';
@@ -123,6 +123,22 @@ const SENT_NOTE_MS = 8000;
  */
 function MasterChat({ projects, known }: { projects: MasterProject[]; known: boolean }) {
   const lines = useMemo(() => projects.flatMap((p) => p.chat.map((l): Line => ({ l, p }))).sort((a, b) => (a.l.at < b.l.at ? -1 : a.l.at > b.l.at ? 1 : 0)), [projects]);
+  // What stands before each line, worked out when the lines change and not on every draw of the view. Like the project
+  // chat (w8929 round 2), a project's name shows only where the speaker changes or after a quiet spell (or the line is
+  // marked for the person), not as a tag on every line. Only a new day gets a line of its own, and it names the day alone
+  // (w8938): every line that starts after a quiet spell carries its own time, so "09:21 PM" over a row stamped 09:21 PM
+  // said it twice. A quiet spell within a day draws nothing of its own: a band of room there read as something missing
+  // (a second critic).
+  const marks = useMemo(
+    () =>
+      lines.map(({ l, p }, i) => {
+        const prev = lines[i - 1];
+        const gap = !prev || Date.parse(l.at) - Date.parse(prev.l.at) > GAP_MS;
+        const day = !prev || new Date(l.at).toDateString() !== new Date(prev.l.at).toDateString();
+        return { day, head: gap || prev.l.from !== 'orchestrator' || prev.p.id !== p.id };
+      }),
+    [lines],
+  );
   const [to, setTo] = useState<string>('');
   const [held, setHeld] = useState<Held | undefined>();
   const [sent, setSent] = useState<string>('');
@@ -294,7 +310,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
           {down}
         </p>
       ) : null}
-      <div className="transcript transcript-large master-transcript">
+      <div className={`transcript transcript-large master-transcript${jump !== 'none' ? ' is-up' : ''}`}>
         <div className="transcript-scroll" ref={scroller} onScroll={onScroll}>
           <div className="transcript-inner" ref={inner} data-testid="master-lines">
             {lines.length === 0 && pending.length === 0 ? (
@@ -365,17 +381,13 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
               )
             ) : null}
             {lines.map(({ l, p }, i) => {
-              // Like the project chat (w8929 round 2): a time line after a quiet spell, and the project's name only
-              // where the speaker changes (or the line is marked for the person), not a tag on every line.
-              const prev = lines[i - 1];
-              const gap = !prev || Date.parse(l.at) - Date.parse(prev.l.at) > GAP_MS;
-              const head = gap || prev.l.from !== 'orchestrator' || prev.p.id !== p.id;
+              const { day, head } = marks[i];
               const k = `${p.id}:${l.seq}`;
               return (
                 <Fragment key={k}>
-                  {gap && (
+                  {day && (
                     <div className="tr-divider" role="separator">
-                      <span>{!prev || new Date(l.at).toDateString() !== new Date(prev.l.at).toDateString() ? fmtDivider(l.at, now) : fmtClock(l.at)}</span>
+                      <span>{fmtDay(l.at, now)}</span>
                     </div>
                   )}
                   <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} />
@@ -622,7 +634,9 @@ function noticeWords(n: Notice): { text: string; body?: string; markdown?: boole
   const place = n.sandboxId ?? n.machineId;
   switch (n.kind) {
     case 'worker-permission':
-      return { text: `${n.agentTitle ?? 'A worker'} wants to use ${n.tool}${n.detail ? `: ${n.detail}` : ''}${place ? ` · ${place}` : ''}` };
+      // The worker's title is its task's name ("Skip a removed station on load"), which reads as the start of a
+      // sentence about a station: quoted after "Worker", as a question's request is (w8938).
+      return { text: `${n.agentTitle ? `Worker “${n.agentTitle}”` : 'A worker'} wants to use ${n.tool}${n.detail ? `: ${n.detail}` : ''}${place ? ` · ${place}` : ''}` };
     case 'unity-blocked':
       return { text: `${n.summary}${place ? ` in ${place}` : ''}`, body: n.body };
     case 'needs-you':
@@ -634,7 +648,8 @@ function noticeWords(n: Notice): { text: string; body?: string; markdown?: boole
 }
 
 /**
- * A harness notice as a quiet row (w8938): its sentence, never the harness's own text, which is written for the
+ * A harness notice as a quiet row on the chat's own left edge (w8938), its mark where a speaker's initials stand: the
+ * project, the time and its sentence, never the harness's own text, which is written for the
  * orchestrator ("[needs you] w12 … do not ask it again with ask_person …"). Only notices that need the person reach this
  * chat (shared/forMe.ts), so its icon is amber. Opened, it shows what there is to read: the question, the dialog, the
  * words. Another person's message has no card of its own on this page, so it starts open, under who wrote it.
@@ -645,19 +660,28 @@ function MasterNotice({ text, pname, testId, where, src, children }: { text: str
   const person = n.kind === 'person-message' && !!n.fromName && !!n.body;
   return (
     <details className={`master-notice${w.body ? '' : ' master-notice-plain'}`} data-testid={testId} data-line={where} data-notice={n.kind} open={person || undefined}>
-      <summary title={w.body ? 'Show or hide the rest' : undefined}>
-        <Icon name={NOTICE_ICON[n.kind]} size={13} />
-        <span className="master-project">{pname}</span>
-        {person ? (
-          <span className="master-notice-text">
-            {n.fromName}
-            <span className="master-notice-shut">: {glance(n.body!)}</span>
-            <span className="master-notice-open"> wrote to you</span>
+      {/* A notice with nothing more to read has nothing to open: its row is no button. */}
+      <summary title={w.body ? 'Show or hide the rest' : undefined} tabIndex={w.body ? undefined : -1} onClick={w.body ? undefined : (e) => e.preventDefault()}>
+        <span className="master-notice-mark" aria-hidden>
+          <Icon name={NOTICE_ICON[n.kind]} size={15} />
+        </span>
+        <span className="master-notice-line">
+          <span className="master-project">{pname}</span> {children}{' '}
+          {person ? (
+            <span className="master-notice-text">
+              {n.fromName}
+              <span className="master-notice-shut">: {glance(n.body!)}</span>
+              <span className="master-notice-open"> wrote to you</span>
+            </span>
+          ) : (
+            <span className="master-notice-text">{w.text}</span>
+          )}
+        </span>
+        {w.body && (
+          <span className="master-notice-fold" aria-hidden>
+            <Icon name="chevron" size={14} />
           </span>
-        ) : (
-          <span className="master-notice-text">{w.text}</span>
         )}
-        {children}
       </summary>
       {w.body && (
         <div className="master-notice-body">
@@ -679,11 +703,13 @@ function MasterNotice({ text, pname, testId, where, src, children }: { text: str
   );
 }
 
+// Each label says what its answer does, so neither carries a second line (w8938): "Approve it: the dispatcher picks it
+// up and work starts" over "The dispatcher picks it up and work starts." said everything twice (a fresh critic).
 const APPROVE_ASK: Ask = {
   question: 'Should this be worked on?',
   options: [
-    { label: APPROVE_LABEL, description: 'The dispatcher picks it up and work starts.' },
-    { label: DECLINE_LABEL, description: 'Nothing is worked on it.' },
+    { label: APPROVE_LABEL, description: '' },
+    { label: DECLINE_LABEL, description: '' },
   ],
 };
 

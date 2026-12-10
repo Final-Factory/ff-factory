@@ -516,6 +516,18 @@ export function fmtDivider(iso: string, now: number): string {
   return `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${time}`;
 }
 
+/** The day alone, for a chat whose lines carry their own times (the All projects chat, w8938): "Today", "Yesterday", "Wednesday", "9 Dec". */
+export function fmtDay(iso: string, now: number): string {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((day(new Date(now)) - day(d)) / 86_400_000);
+  if (days === 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  if (days > 1 && days < 7) return d.toLocaleDateString([], { weekday: 'long' });
+  return d.toLocaleDateString([], { day: 'numeric', month: 'short', ...(d.getFullYear() === new Date(now).getFullYear() ? {} : { year: 'numeric' }) });
+}
+
 export const PERMISSION_MODES: { value: PermissionMode; label: string; hint: string }[] = [
   { value: 'default', label: 'Ask', hint: 'Ask before risky tools' },
   { value: 'acceptEdits', label: 'Accept edits', hint: 'Auto-approve file edits' },
