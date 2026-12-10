@@ -290,7 +290,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           body={
             <>
               <p>Unloads its daemon over ssh and removes it and its agents from here.</p>
-              <p className="dim">Nothing in its Final Factory clone is touched; the daemon's files stay in {m.appDir ?? '~/.ff-factory'}.</p>
+              <p className="dim">Nothing in its repository clone is touched; the daemon's files stay in {m.appDir ?? '~/.ff-factory'}.</p>
             </>
           }
           onConfirm={async () => {
@@ -629,7 +629,7 @@ function SshMachineModal({ onClose, onJoin }: { onClose: () => void; onJoin: () 
           <input className="input mono" value={portalUrl} onChange={(e) => setPortalUrl(e.target.value)} />
         </label>
         <label className="field">
-          <span>Final Factory clone</span>
+          <span>Repository clone</span>
           <input className="input mono" value={repoPath} onChange={(e) => setRepoPath(e.target.value)} placeholder="found automatically" />
         </label>
         <div className="field-row">

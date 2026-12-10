@@ -39,6 +39,8 @@ export interface StoreState {
   tabsAdmin?: boolean;
   /** w8937: the login manages the portal itself (the All projects view's Settings): the admin or an owner of the hub's project. */
   tabsPortal?: boolean;
+  /** w8946: what /api/projects reports as `current` ('portal' on a portal-only hub, else the hub's built-in project id). */
+  tabsCurrent?: string;
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -539,12 +541,19 @@ setUnauthorizedHandler(() => {
   forgetPageCache(true);
   // w8938: the login is gone, and so is its tab bar: whoever signs in next is asked for theirs.
   forgetTabs();
-  set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined });
+  set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined });
 });
 
 // w8913: a good login with no grant to this project (removed while the page was open, or never given): no socket, no state;
 // the page shows the projects it may enter. The socket's refusals carry no reason, so the first refused request decides.
 function noAccess(me?: Me) {
+  // w8946: on a portal-only hub, a non-portal multi-project login at `/` opens All projects directly without showing NoAccess.
+  if (state.tabsCurrent === 'portal' && BASE === '' && !state.tabsPortal && (state.tabs?.length ?? 0) >= 2) {
+    stopSocket();
+    setMasterOpen(true);
+    set({ auth: 'ok', app: null, shell: null });
+    return;
+  }
   if (state.auth === 'elsewhere') return;
   stopSocket();
   forgetPageCache();
@@ -598,10 +607,41 @@ export function refreshTabs() {
       // Not on a page that signed out meanwhile, or that someone else signed in to since: an answer still on its way
       // is the last person's.
       if (my !== tabsEpoch || state.auth === 'needed') return;
-      set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal });
+      set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal, tabsCurrent: r.current });
       saveTabs(r.user);
       if (r.user) readAhead(r.projects, r.user);
       forgetProjects(new Set(r.projects.map((p) => p.id)));
+      // w8946: on a portal-only hub (`current: 'portal'`), `/` is the portal shell, not Final Factory.
+      if (r.current === 'portal' && BASE === '') {
+        const ff = r.projects.find((p) => p.id === 'final-factory');
+        const h = location.hash;
+        const legacyFfHash = /^#\/?(?:provider\/ffbox|max|intake)(?:\/|$)/.test(h) || (() => {
+          const m = /^#\/?dispatcher\/(w\d+)(?:\/|$)/.exec(h);
+          if (!m) return false;
+          // If the hub's portal ledger is loaded and doesn't contain this request, it belongs to the FF cell.
+          return !state.app?.work?.some((w) => w.id === m[1]);
+        })();
+        if (ff && legacyFfHash) {
+          setMasterOpen(false);
+          switchProject(ff.path, true, h);
+          return;
+        }
+        if (!r.portal) {
+          if (r.projects.length === 1) {
+            setMasterOpen(false);
+            switchProject(r.projects[0].path, true);
+            return;
+          }
+          if (r.projects.length >= 2) {
+            stopSocket();
+            setMasterOpen(true);
+            set({ auth: 'ok', app: null, shell: null });
+            return;
+          }
+        } else if (!isPortalHash(h) && (!h || h === '#' || h === '#/')) {
+          setMasterOpen(true);
+        }
+      }
     },
     () => (tabsAsked = false),
   );
@@ -807,6 +847,19 @@ export const BOOT_FETCH_AFTER_MS = 2500;
 
 export async function boot() {
   const my = epoch;
+  // w8946: on a portal-only hub, a non-portal multi-project login at `/` uses MasterView directly with no hub socket.
+  if (state.tabsCurrent === 'portal' && BASE === '' && state.tabs && !state.tabsPortal) {
+    if (state.tabs.length === 1) {
+      switchProject(state.tabs[0].path, true);
+      return;
+    }
+    if (state.tabs.length >= 2) {
+      stopSocket();
+      setMasterOpen(true);
+      set({ auth: 'ok', app: null, shell: null });
+      return;
+    }
+  }
   // w5861: the socket's first message is the whole state (megabytes at thousands of sessions), and the page used to
   // fetch /api/state first as well: two copies before the page was connected, 5-10 s over Funnel. Now the socket's is
   // the one. A failed attempt fetches the state (onFailure: signed out shows the login), and so does an attempt that
@@ -1017,6 +1070,7 @@ function returnTo(live: LivePage) {
     tabs: state.tabs,
     tabsAdmin: state.tabsAdmin,
     tabsPortal: state.tabsPortal,
+    tabsCurrent: state.tabsCurrent,
     ws: 'closed',
     drawer: false,
     shell: live.state.shell ?? live.leftAt,
@@ -1107,7 +1161,7 @@ export async function logout() {
   } finally {
     forgetPageCache(true);
     forgetTabs();
-    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 

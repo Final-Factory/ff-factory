@@ -558,6 +558,7 @@ export type Route =
    * the portal's own requests. Its Dispatcher is `{ view: 'dispatcher', portal: true }` (`#/portal/dispatcher[/<tab>]`).
    */
   | { view: 'workers'; portal: true }
+  | { view: 'computers'; portal: true }
   /** item: the tab's one thing, e.g. #/provider/ffbox/conversation/812 (w426). */
   | { view: 'provider'; providerId: string; tab?: string; item?: string }
   | { view: 'max'; tab?: string }
@@ -570,7 +571,7 @@ export type Route =
 export function parseRoute(hash: string): Route {
   const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   const portal = portalViewOf(parts);
-  if (portal) return portal.view === 'workers' ? { view: 'workers', portal: true } : { view: 'dispatcher', tab: portal.tab, portal: true };
+  if (portal) return portal.view === 'workers' ? { view: 'workers', portal: true } : portal.view === 'computers' ? { view: 'computers', portal: true } : { view: 'dispatcher', tab: portal.tab, portal: true };
   if (parts[0] === 'chat' && parts[1]) return { view: 'chat', userId: parts[1] };
   if (parts[0] === 'dispatcher') return { view: 'dispatcher', tab: parts[1] };
   if (parts[0] === 'sandbox' && parts[1]) return { view: 'sandbox', sandboxId: parts[1], sessionId: parts[2] };
@@ -607,6 +608,8 @@ export function href(r: Route): string {
       return r.portal ? portalHash({ view: 'dispatcher', tab: r.tab }) : `#/dispatcher${r.tab ? '/' + encodeURIComponent(r.tab) : ''}`;
     case 'workers':
       return portalHash({ view: 'workers' });
+    case 'computers':
+      return portalHash({ view: 'computers' });
     case 'sandbox':
       return `#/sandbox/${encodeURIComponent(r.sandboxId)}${r.sessionId ? '/' + encodeURIComponent(r.sessionId) : ''}`;
     case 'session':

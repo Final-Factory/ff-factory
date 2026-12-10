@@ -6,7 +6,6 @@ import { WaitingPanel } from './components/WaitingPanel';
 import { Login } from './components/Login';
 import { NoAccess } from './components/Projects';
 import { ProjectDown, ProjectTabs } from './components/ProjectTabs';
-import { DeviceRequests } from './components/DeviceRequests';
 import { NewSandboxModal } from './components/Modals';
 import { OrchestratorView } from './components/OrchestratorView';
 import { DispatcherPanel } from './components/DispatcherPanel';
@@ -21,11 +20,12 @@ import { ProviderPanel } from './components/ProviderPanel';
 import { MaxPanel } from './components/MaxPanel';
 import { MachineSandboxPanel } from './components/MachineSandboxPanel';
 import { LiveView } from './components/LiveView';
-import { OverviewBoard, PortalWorkersBoard } from './components/Fleet';
+import { OverviewBoard, PortalComputersBoard, PortalWorkersBoard } from './components/Fleet';
 import { usePortalViews } from './ledgerScope';
 import { Toasts } from './components/Toasts';
 import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
+import { BASE } from './base';
 import { getState, PageBaseContext, setDrawer, toast, toastError, useMountedPages, useProject, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
 import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRoute, type Route } from './util';
@@ -64,9 +64,10 @@ function ProjectPage() {
 
 /** One project's page, reading that project's state (store.ts useStore): its own while hidden, the page's once shown. */
 const KeptPage = memo(function KeptPage({ base }: { base: string }) {
+  const tabsCurrent = useStore((s) => s.tabsCurrent);
   return (
     <PageBaseContext.Provider value={base}>
-      <div className="project-page" data-project={base.slice(3) || 'final-factory'}>
+      <div className="project-page" data-project={base.slice(3) || tabsCurrent || 'portal'}>
         <Page />
       </div>
     </PageBaseContext.Provider>
@@ -76,8 +77,13 @@ const KeptPage = memo(function KeptPage({ base }: { base: string }) {
 function Page() {
   const auth = useStore((s) => s.auth);
   const app = useStore((s) => s.app);
+  const portalOnly = useStore((s) => s.tabsCurrent === 'portal' && BASE === '');
+  const tabsPortal = useStore((s) => !!s.tabsPortal);
+  const tabsCount = useStore((s) => s.tabs?.length ?? 0);
 
   if (auth === 'needed') return <Login />;
+  // w8946: on a portal-only hub, a non-portal multi-project login uses All projects (MasterView) directly with no hub socket.
+  if (portalOnly && !tabsPortal && tabsCount >= 2) return null;
   if (auth === 'elsewhere') return <NoAccess />;
   if (auth === 'down' && !app) return <ProjectDown />;
   if (auth === 'unknown' || !app) {
@@ -125,23 +131,26 @@ function Shell({ app }: { app: AppState }) {
 
   const orch = app.sessions.find((s) => s.id === app.orchestratorId);
   const portalViews = usePortalViews();
-  const content = renderRoute(route, app, wide, portalViews);
+  const portalOnly = useStore((s) => s.tabsCurrent === 'portal' && BASE === '');
+  const content = renderRoute(route, app, wide, portalViews, () => setNewMachine(true), portalOnly);
 
   return (
-    <div className={`shell${drawer ? ' drawer-open' : ''}`}>
+    <div className={`shell${drawer ? ' drawer-open' : ''}${portalOnly ? ' shell-portal-only' : ''}`}>
       <BrowserTitle brand={brand} />
-      <div className="sidebar-wrap">
-        <Sidebar app={app} route={route} onNewSandbox={() => setNewSandbox(true)} onNewStanding={() => setNewStanding(true)} onNewMachine={() => setNewMachine(true)} onNavigate={() => setDrawer(false)} />
-      </div>
-      <div className="scrim" onClick={() => setDrawer(false)} />
+      {!portalOnly && (
+        <>
+          <div className="sidebar-wrap">
+            <Sidebar app={app} route={route} onNewSandbox={() => setNewSandbox(true)} onNewStanding={() => setNewStanding(true)} onNewMachine={() => setNewMachine(true)} onNavigate={() => setDrawer(false)} />
+          </div>
+          <div className="scrim" onClick={() => setDrawer(false)} />
+        </>
+      )}
 
       <div className="main-col">
         {/* Global notices sit above the page in the layout flow: they push it down, never cover its header. */}
         <div className="gbars">
           <ConnectionBanner />
-          <NewVersionBanner />
           <HostBanner host={app.host} app={app} />
-          <DeviceRequests app={app} />
         </div>
         <main className={`main main-${content.layout}`}>{content.node ?? <OrchestratorView session={orch} />}</main>
       </div>
@@ -222,7 +231,7 @@ function ConnectionBanner() {
 }
 
 /** The server serves a newer web UI than this page runs, and reloading by itself now would lose something (web/src/freshness.ts). */
-function NewVersionBanner() {
+export function NewVersionBanner() {
   const product = useProduct();
   if (!useNewVersion()) return null;
   return (
@@ -383,7 +392,7 @@ function fmtSince(iso: string): string {
   return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
 }
 
-function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: boolean): { node: ReactNode; layout: string; title: string } {
+function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: boolean, onNewMachine: () => void, portalOnly: boolean): { node: ReactNode; layout: string; title: string } {
   // An old #/sandbox/<id> link (the portal's own sandboxes, gone in w510): the same name on this host's own daemon.
   if (route.view === 'sandbox') route = { view: 'msandbox', machineId: app.machines.find((m) => m.local)?.id ?? '', sandboxId: route.sandboxId, sessionId: route.sessionId };
   const orch = app.sessions.find((s) => s.id === app.orchestratorId);
@@ -394,11 +403,11 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
     if (s.id === app.orchestratorId) return home(app, wide);
     return { layout: 'single', title: s.title, node: <OrchestratorView key={s.id} session={s} readOnly /> };
   }
-  // w8997: the All projects view's Dispatcher and Workers (shared/ledgerScope.ts), on the hub's page of a portal owner:
-  // the portal ledger's requests and workers, full width (the chat beside them is All projects', one tab away).
-  if ((route.view === 'dispatcher' && route.portal) || route.view === 'workers') {
+  // w8997 / w8946: the All projects view's Dispatcher, Workers and Computers (shared/ledgerScope.ts), on the hub's page of a portal owner.
+  if ((route.view === 'dispatcher' && (route.portal || portalOnly)) || route.view === 'workers' || route.view === 'computers') {
     if (!portalViews) return { node: <Missing what="page" />, layout: 'single', title: 'Not found' };
     if (route.view === 'workers') return { layout: 'single', title: 'FF Factory workers', node: <PortalWorkersBoard app={app} /> };
+    if (route.view === 'computers') return { layout: 'single', title: 'Computers', node: <PortalComputersBoard app={app} onNewMachine={onNewMachine} /> };
     return { layout: 'single', title: 'FF Factory dispatcher', node: <DispatcherPanel app={app} tab={route.tab} scope="portal" /> };
   }
   if (route.view === 'dispatcher') {
@@ -530,7 +539,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
     const s = app.sessions.find((x) => x.id === route.sessionId);
     if (!s) return { node: <MissingSession id={route.sessionId} />, layout: 'single', title: 'Session' };
     if (s.id === app.orchestratorId) return home(app, wide);
-    if (s.kind === 'orchestrator') return renderRoute(sessionRoute(s, app), app, wide, portalViews);
+    if (s.kind === 'orchestrator') return renderRoute(sessionRoute(s, app), app, wide, portalViews, onNewMachine, portalOnly);
     return {
       layout: 'single',
       title: s.title,
@@ -538,7 +547,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
         <SessionView
           session={s}
           fullWidth
-          readOnly={s.kind === 'ops' ? "Only Lothsahn's and Ben's own orchestrators give the orchestration worker jobs (their ops_worker tool); nobody writes to it here. Every command it runs is in this transcript, with secrets redacted." : undefined}
+          readOnly={s.kind === 'ops' ? "Only portal owners' own orchestrators give the orchestration worker jobs (their ops_worker tool); nobody writes to it here. Every command it runs is in this transcript, with secrets redacted." : undefined}
           onBack={() =>
             navigate(
               s.machineId && s.machineSandbox
@@ -554,6 +563,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
       ),
     };
   }
+  if (portalOnly && portalViews) return { layout: 'single', title: 'FF Factory dispatcher', node: <DispatcherPanel app={app} scope="portal" /> };
   return home(app, wide);
 }
 

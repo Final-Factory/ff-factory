@@ -1,24 +1,23 @@
 // The product's name on this install (w15, docs/project.md): "FF Factory" on Final Factory's own install, "Ryding Factory"
 // on every other, whose page reads "Ryding Factory for <project>". The server says which (AppState.config.project.product).
 import type { ProjectView } from '../../shared/types';
+import { FINAL_FACTORY_PRODUCT, resolvePageProject } from '../../shared/pageBrand.ts';
 import { PROJECT } from './base';
 import { getState, useStore } from './store';
 
-export const FINAL_FACTORY_PRODUCT = 'FF Factory';
-/** server/config.ts PRODUCT_NAME: every project but Final Factory. */
-const PRODUCT = 'Ryding Factory';
+export { FINAL_FACTORY_PRODUCT };
 
 /** The name the server gave the page before any script ran (server/webStatic.ts withBrand), for the login page. */
 const served = typeof document !== 'undefined' && document.title ? document.title : FINAL_FACTORY_PRODUCT;
 
 /**
- * w8913: the project this page shows. A cell's page always reads as its project ("Ryding Factory for Wingman"), even
- * when the cell's state names none of its own; Final Factory's page is the server's view as it was.
+ * w8913 / w8946: the project this page shows. A cell's page preserves its server-supplied ProjectView (so `/p/final-factory/`
+ * keeps `custom: false, product: 'FF Factory'`); only when `p` is absent (pre-load or a legacy cell) does it synthesize a
+ * custom Ryding Factory view from its tab name.
  */
 export function pageProject(p: ProjectView | undefined): ProjectView | undefined {
-  if (!PROJECT || p?.custom) return p;
-  const name = getState().tabs?.find((t) => t.id === PROJECT)?.name ?? PROJECT;
-  return { community: false, ...p, name, custom: true, product: PRODUCT };
+  const name = PROJECT ? getState().tabs?.find((t) => t.id === PROJECT)?.name : undefined;
+  return resolvePageProject(PROJECT, p, name);
 }
 
 export const productOf = (p: ProjectView | undefined): string => pageProject(p)?.product ?? FINAL_FACTORY_PRODUCT;

@@ -56,10 +56,11 @@ test('w8913: every absolute /api, /ws, /live and /mcp URL in web/src goes throug
   assert.ok(hubCalls.length >= 10, `the hub's routes are found (${hubCalls.length})`);
 });
 
-test('w8913: a page\'s base is /p/<id> on a cell\'s page and nothing on Final Factory\'s', () => {
+test('w8913: a page\'s base is /p/<id> on a cell\'s page and nothing on the hub\'s', () => {
   assert.equal(baseOf('/'), '');
   assert.equal(baseOf('/index.html'), '');
   assert.equal(baseOf('/p/wingman/'), '/p/wingman');
+  assert.equal(baseOf('/p/final-factory/'), '/p/final-factory');
   assert.equal(baseOf('/p/wingman/anything'), '/p/wingman');
   assert.equal(baseOf('/p/wingman'), '', 'the hub redirects it to /p/wingman/ first');
   assert.equal(baseOf('/p/Wingman/'), '', 'not a project id');
@@ -67,11 +68,13 @@ test('w8913: a page\'s base is /p/<id> on a cell\'s page and nothing on Final Fa
   assert.equal(baseOf('/x/p/wingman/'), '');
 });
 
-test('w8913 (F9): Final Factory\'s stored keys are as they were; a cell\'s carry its id, and the id is read back', () => {
+test('w8913 (F9): the hub\'s stored keys are unscoped; a cell\'s carry its id (including final-factory), and the id is read back', () => {
   for (const n of ['last', 'ffsb.kept', 'ffsb.draft', 'ffsb.meters']) assert.equal(storeKey(n, ''), n);
   assert.equal(storeKey('last', 'wingman'), 'last@wingman');
+  assert.equal(storeKey('last', 'final-factory'), 'last@final-factory');
   assert.equal(`${storeKey('ffsb.kept', 'wingman')}.composer`, 'ffsb.kept@wingman.composer');
   assert.equal(keyProject('ffsb.kept@wingman.composer', SCOPED_NAMES), 'wingman');
+  assert.equal(keyProject('ffsb.kept@final-factory.composer', SCOPED_NAMES), 'final-factory');
   assert.equal(keyProject('ffsb.draft@lens-scout.orch-1', SCOPED_NAMES), 'lens-scout');
   assert.equal(keyProject('ffsb.meters@wingman', SCOPED_NAMES), 'wingman');
   assert.equal(keyProject('last@wingman', ['last']), 'wingman');

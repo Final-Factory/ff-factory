@@ -727,3 +727,57 @@ export function PortalWorkersBoard({ app }: { app: AppState }) {
     </section>
   );
 }
+
+/**
+ * w8946: the All projects view's Computers (`#/portal/computers`), on the hub's page: the hub's enrolled computers and
+ * fleet overview, with machine enrollment ("Add a computer") at the hub rather than inside a project tab.
+ */
+export function PortalComputersBoard({ app, onNewMachine }: { app: AppState; onNewMachine: () => void }) {
+  const keep = useKeepScroll('portal:computers');
+  const now = useNow(15_000);
+  const fleet = fleetFor(app);
+  const live = fleet.reduce((n, c) => n + c.live, 0);
+  const busy = fleet.reduce((n, c) => n + c.busy, 0);
+  const go = (r: Route) => navigate(r);
+  return (
+    <section className="overview portal-computers" data-testid="portal-computers">
+      <AllProjectsViews current="computers" />
+      <header className="page-head">
+        <span className="page-title">Computers</span>
+        <span className="overview-sum dim small">
+          {fleet.length} {fleet.length === 1 ? 'computer' : 'computers'} · {live} {live === 1 ? 'agent' : 'agents'} live · {busy} busy
+        </span>
+        <span className="spacer" />
+        <button type="button" className="btn btn-sm btn-outline" data-testid="portal-add-machine" onClick={onNewMachine}>
+          Add a computer
+        </button>
+      </header>
+      <div className="board" ref={keep}>
+        {fleet.map((c) => (
+          <article key={c.key} className="board-card" data-testid={`board-${c.key}`}>
+            <header className="board-head">
+              {c.machine ? (
+                <button className="board-head-link" onClick={() => go({ view: 'machine', machineId: c.machine!.id })} title={`Open ${c.name}`}>
+                  <Head c={c} now={now} bench={false} />
+                </button>
+              ) : c.daemon ? (
+                <button className="board-head-link" onClick={() => go({ view: 'machine', machineId: c.daemon!.id })} title={`Open ${c.name}'s daemon (${c.daemon.id})`}>
+                  <Head c={c} health={app.host?.health} now={now} bench={false} />
+                </button>
+              ) : (
+                <div className="board-head-link">
+                  <Head c={c} health={app.host?.health} now={now} bench={false} />
+                </div>
+              )}
+            </header>
+            <div className="board-bench">
+              <BenchLine c={c} now={now} />
+              <BenchStopButtons machineId={(c.machine ?? c.daemon)?.id} bench={c.online ? c.bench : undefined} exclusiveOnly />
+            </div>
+            <Places c={c} viewer={viewerOf(app)} now={now} sel={{}} variant="board" go={go} />
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}

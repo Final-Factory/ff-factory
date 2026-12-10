@@ -190,6 +190,13 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
           {assigned.map(([m, s]) => (
             <li key={m}>
               <span className="mono">{m}</span>{' '}
+              {s.profile === 'full' && (
+                <>
+                  <span className="badge badge-blue" data-testid={`machine-full-${p.id}-${m}`}>
+                    full
+                  </span>{' '}
+                </>
+              )}
               <small className="dim">
                 cap {s.cap ?? 2}, reserve {s.reserve ?? 1}
               </small>{' '}
