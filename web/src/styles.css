@@ -9887,7 +9887,8 @@ a.wc-pr:hover {
   margin: 0;
 }
 
-/* w8979: a card a notice's "Answer" led to wears a ring for a moment, so the eye finds it in the list. */
+/* w8979: a card a notice's "Answer" led to glows amber for a moment, so the eye finds it in the list: a wash, not a
+   ring (a fresh critic: a ring pressed on the project's tag and doubled the card's own border). */
 .master-card {
   border-radius: var(--radius);
   scroll-margin: var(--s-4, 16px);
@@ -9904,17 +9905,20 @@ a.wc-pr:hover {
 @keyframes master-card-mark {
   0%,
   55% {
-    box-shadow: 0 0 0 2px var(--amber);
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 16%, transparent);
   }
   100% {
-    box-shadow: 0 0 0 2px transparent;
+    background: transparent;
+    box-shadow: 0 0 0 4px transparent;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .master-card-marked {
     animation: none;
-    box-shadow: 0 0 0 2px var(--amber);
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 16%, transparent);
   }
 }
 
