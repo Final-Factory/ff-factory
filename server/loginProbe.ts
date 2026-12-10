@@ -37,6 +37,8 @@ export interface ProbeDeps {
   /** How long a granted tab may say "getting ready" before it counts as not opening (default 45 s). */
   readyMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** w8927: run while still signed in, after the checks and before the sign-out (the browser check, server/liveBrowser.ts). */
+  signedIn?: (cookie: string) => Promise<ProbeCheck[]>;
 }
 
 /** The hub's answer while a cell takes a login in (cellProxy.ts GETTING_READY). */
@@ -112,7 +114,13 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
       if (has) out.push(await opensSignedIn(p.id));
     }
   }
-  await call('/api/logout', { method: 'POST', body: '{}' }, cookie);
+  try {
+    if (d.signedIn) out.push(...(await d.signedIn(cookie)));
+  } catch (e) {
+    out.push({ what: 'browser: the run', want: 'done', got: `failed: ${(e as Error).message}`, ok: false });
+  } finally {
+    await call('/api/logout', { method: 'POST', body: '{}' }, cookie);
+  }
   return out;
 
   /** The tab of `id` opens signed in as this login: /p/<id>/api/me answers 200 for it, waiting out "getting ready". */

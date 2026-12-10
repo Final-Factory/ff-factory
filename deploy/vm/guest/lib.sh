@@ -137,7 +137,7 @@ load_conf() {
   # Read by the scripts that source this.
   # shellcheck disable=SC2034
   DATA=$FFF_ROOT/data APP=$FFF_ROOT/app REPO=$FFF_ROOT/app/repo.git RELEASES=$FFF_ROOT/app/releases \
-    CURRENT=$FFF_ROOT/app/current PREVIOUS=$FFF_ROOT/app/previous PREPARED=$FFF_ROOT/app/update.prepared.json
+    CURRENT=$FFF_ROOT/app/current PREVIOUS=$FFF_ROOT/app/previous PREPARED=$FFF_ROOT/app/update.prepared.json     BROWSERS=$FFF_ROOT/app/browsers
 }
 
 # as_fff CMD...: run as the service account, in its home, with git's LFS smudge off (no LFS downloads anywhere here).

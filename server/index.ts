@@ -84,6 +84,7 @@ import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
+import { serveProbeStills } from './probeStills.ts';
 import { addRemoteProject, serveProjectAdds } from './projectAdd.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
@@ -4881,6 +4882,17 @@ setInterval(() => {
   } catch (e) {
     console.warn('login delete:', (e as Error).message);
   }
+}, 1000);
+
+// w8927: a live browser check's stills (`fffctl user probe --browser`, server/probeStills.ts) become attachments the
+// asking agent reads: data/probe-stills/<id>.json in, <id>.result.json out.
+let probeStillsBusy = false;
+setInterval(() => {
+  if (isDryRun || probeStillsBusy) return;
+  probeStillsBusy = true;
+  serveProbeStills(cfg.dataDir, (file, by) => attachments.addFile(file, { uploadedBy: by, source: 'probe' }))
+    .catch((e) => console.warn('probe stills:', (e as Error).message))
+    .finally(() => (probeStillsBusy = false));
 }, 1000);
 
 // w8913 S5a: `fffctl project add-remote` (server/projectCli.ts) hands the running hub a remote project to add, as the
