@@ -1354,7 +1354,7 @@ test('w8913: install and uninstall leave a logon task that runs another install\
   assert.match(win.installScript({ sid: SID, home: 'C:\\Users\\rydin', config: '{}', node: 'C:\\n\\node.exe', flag: false, appDir: 'E:\\work\\x\\daemon', service: { task: 'FFFactoryDaemon-x', only: true } }), /Get-FFTaskElsewhere 'FFFactoryDaemon-x' \$FFDirs/);
 });
 
-test('w8913 (real PowerShell): Get-FFTaskElsewhere names a task folder that is not one of ours, and only that', { skip: !powershell && 'no PowerShell here' }, () => {
+test('w8913 (real PowerShell): Get-FFTaskElsewhere names a task folder that is not one of ours, and only that', { skip: (process.platform !== 'win32' || !powershell) && 'Windows paths: Windows PowerShell only' }, () => {
   const run = (wd: string, dirs: string[]) =>
     execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', `${win.TASK_OWNER_FN}\n$r = Get-FFTaskElsewhere 'FFFactoryDaemon' @(${dirs.map((d) => `'${d}'`).join(',')}) '${wd}' -Given\nif ($r) { 'other=' + $r } else { 'ours' }`], { encoding: 'utf8', windowsHide: true }).trim();
   // BEAST: the hub's task runs its worker root's daemon folder; the Wingman cell's deploy (default folder) must not take it.
