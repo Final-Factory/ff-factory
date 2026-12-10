@@ -135,6 +135,8 @@ export interface BlockerWatchDeps {
   evidenceScript?: () => string | undefined | Promise<string | undefined>;
   /** Whose GitHub token a request's reads use (w868); undefined: the portal's own gh login. */
   githubPerson?: (w: WorkItem) => string | undefined;
+  /** w8934: why FF Factory may not merge this request's PR (an owner-only repo, and not every person of it an owner of Final Factory), else undefined. Absent: not checked. */
+  ownerOnlyMerge?: (w: WorkItem, ref: string) => string | undefined;
   /**
    * w4925: what CI says of a commit's compile (ghCompileVerdict): its `error CS` lines once a run failed on them. Set by the
    * server; absent in tests that do not read GitHub, where no pair run is checked.
@@ -739,6 +741,8 @@ export class BlockerWatch {
    * the worker's own branch the gate was armed on (server/mergeOwner.ts): else it throws, and the worker merges by hand.
    */
   private async ownedAtMerge(w: WorkItem, g: { ref?: string; mergeOnGreen?: { headRef?: string } }): Promise<void> {
+    const owner = this.d.ownerOnlyMerge?.(w, g.ref!);
+    if (owner) throw new Error(`not merged: ${owner}`);
     const h = await this.healthOf(g.ref!, this.d.githubPerson?.(w));
     const why = mergeTimeProblem(g.ref!, h, g.mergeOnGreen?.headRef);
     if (why) throw new Error(`not merged: ${why}`);

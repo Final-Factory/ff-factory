@@ -29,6 +29,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import type { CrashHoldMark } from '../shared/types.ts';
+import { ownerOnlyWhy } from './githubAuthority.ts';
 
 /**
  * A PreToolUse hook that runs even in bypassPermissions mode (canUseTool does not).
@@ -176,6 +177,11 @@ export function sandboxGuard(opts: {
    * checkout, reopen Unity) instead of refused whole; Write and Edit there, and every other protected path, stay refused.
    */
   mainClone?: MainCloneGrant;
+  /**
+   * w8934: the repos this worker may not change, set when not every person it acts for is an owner of Final Factory
+   * (server/githubAuthority.ts): checkShell refuses a push, a PR or repo write, an API write and ff-pr push/merge there.
+   */
+  ownerOnlyRepos?: string[];
   /**
    * w1750: while another worker's timed run holds this machine's bench lock, its "bench lock held by ..." line, else
    * undefined (machine/benchLock.ts foreignTimedHold). A player started by its slot path or an ffmpeg screen grab is
@@ -349,7 +355,7 @@ export function sandboxGuard(opts: {
       // first: it may ask the portal whether the runner's machine went down (w4136), which is async.
       const flakyRerun = await checkFlakyRerun(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, reader: opts.rerunJobs, drops: opts.machineDrops });
       const reason =
-        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env })) ??
+        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos } : {}) })) ??
         (opts.privacy ? checkPrivacyShell(withoutTextArgs(cmd), { ...opts.privacy, cwd: input.cwd || opts.sandboxPath }) : undefined) ??
         (opts.workerSsh ? checkWorkerSsh(withoutTextArgs(cmd), 0, cmd) : undefined) ??
         (opts.editorRunning?.() ? checkEditorSwitch(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, opts.env) : undefined) ??
@@ -1171,6 +1177,8 @@ export interface ShellContext {
   publicIdentity?: PublicIdentity;
   /** The worker shell's environment, for `cd $TMPDIR/x`. */
   env?: Record<string, string | undefined>;
+  /** w8934: repos this worker may not change (sandboxGuard ownerOnlyRepos, server/githubAuthority.ts). Absent: none. */
+  ownerOnly?: string[];
 }
 
 /** w6815: one remote branch delete a shell command makes: by `git push` (its remote, in dir) or the GitHub API (its repo). */
@@ -1453,6 +1461,38 @@ export function gitPushAt(lower: readonly string[]): number {
 
 const PUSH_AIM = 'The shell returns to your sandbox after every command: to push another repo (Final-Factory/ffbox master is pushed straight, docs/ffbox.md), name its clone in the same command, `cd <clone> && git push origin HEAD:master` (a path, or one under $TMPDIR), or push to its URL.';
 
+/**
+ * w8934: why this worker may not run `what` against an owner-only repo (ShellContext.ownerOnly), else undefined. `named` is
+ * what the command names: a git remote's name, a URL or path, or (gh) owner/name; a remote name is read in `dir`. With
+ * nothing named, every push remote of `dir` counts: git may push to the branch's upstream or pushDefault, and gh picks
+ * among them. A target that cannot be read counts as owner-only, for a worker that may not change one.
+ */
+function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: string | undefined, dir: string | undefined, lost: string | undefined, gh = false): string | undefined {
+  const only = new Set((ctx?.ownerOnly ?? []).map(repoKey));
+  if (!ctx || !only.size) return undefined;
+  if (named && (gh || /[/:\\]/.test(named))) {
+    const key = repoKey(gh ? named : plainUrl(named));
+    return only.has(key) ? ownerOnlyWhy(key, what) : undefined;
+  }
+  const remotes = dir ? now(ctx.remotes(dir)) : undefined;
+  if (!remotes) {
+    const why = dir ? `${dir} is not a git repo it could read` : lost ? `\`${lost}\` has a variable the shell does not have, or runs a command` : 'no directory is known for it';
+    return `${what} a repository this check could not read (${why}) is refused for this worker (w8934): it might be FF Factory's own, which only an owner's worker changes. Run it in the clone itself, or name the repository (a URL, or gh -R <owner>/<repo>).`;
+  }
+  const urls = named ? [remotes.get(named)].filter((u): u is string => !!u) : [...remotes.values()];
+  const hit = urls.map((u) => repoKey(plainUrl(u))).find((k) => only.has(k));
+  return hit ? ownerOnlyWhy(hit, what) : undefined;
+}
+
+/** w8934: gh's commands that change a repository, a PR or its CI, refused on an owner-only repo for a worker that may not change one. */
+const GH_REPO_WRITES = new Set([
+  'pr create', 'pr merge', 'pr edit', 'pr close', 'pr reopen', 'pr ready', 'pr review',
+  'repo edit', 'repo rename', 'repo archive', 'repo unarchive', 'repo delete', 'repo sync',
+  'release create', 'release edit', 'release delete', 'release upload',
+  'workflow run', 'workflow enable', 'workflow disable', 'run rerun', 'run cancel', 'run delete',
+  'secret set', 'secret delete', 'variable set', 'variable delete', 'cache delete',
+]);
+
 /** Why a push of branch `dst` to `remote` is refused: the game repo's master/main or develop, or a PR-only repo's master/main (w3111). */
 function judgePushDst(ctx: ShellContext | undefined, dst: string, remote: string | undefined, dir: string | undefined, lost: string | undefined): string | undefined {
   const retired = RETIRED_BRANCH.test(dst);
@@ -1708,6 +1748,16 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
       const identity = checkPublicIdentity(ctx, positionals[0] ?? 'origin', srcs.length ? srcs : ['HEAD'], pushDir);
       if (identity) return identity;
       if (args.force) return 'Force pushes are blocked in sandboxes. Use --force-with-lease on your own branch if you must rewrite it.';
+      // w8934: a worker that may not change an owner-only repo pushes nothing there, no branch and no delete. A config
+      // given on the command line (`-c url.<x>.pushInsteadOf`, GIT_CONFIG_*) or --repo moves a push where `git remote -v`
+      // does not show, so such a worker gets neither.
+      if (ctx?.ownerOnly?.length) {
+        const pre = lower.slice(0, pushAt);
+        if (pre.some((w) => w.startsWith('git_config') || w.startsWith('--config-env')) || pre.some((w, i) => pre[i - 1] === '-c' && /^(?:url|remote)\./.test(w)) || lower.slice(pushAt + 1).some((w) => w.startsWith('--rep')))
+          return 'git push with a remote or URL set on the command line (-c url.*/remote.*, GIT_CONFIG_*, --config-env or --repo) is refused for this worker (w8934): it could reach FF Factory\'s own repository, which only an owner\'s worker changes. Push to a remote of the clone by name.';
+        const refused = ownerOnlyRefusal(ctx, 'Pushing to', positionals[0], pushDir, pushLost);
+        if (refused) return refused;
+      }
       if (args.blocked) return `git push ${args.blocked} is blocked in sandboxes; push your own branch.`;
       // w6815: a delete (`--delete`/`-d` names branches; a `:<branch>` refspec deletes one) passes for a feature branch and is
       // refused for master, main and the release branches (server/protectedBranches.ts), on every repo.
@@ -1751,11 +1801,22 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
       raw.splice(0, envEnd);
       lower.splice(0, envEnd);
     }
+    // w8934: ff-pr pushes and merges in the folder's repo through child processes the guard does not see.
+    if (/(?:^|[/\\])ff-pr(?:\.(?:cmd|ps1|exe|sh|js|ts))?$/.test(lower[0] ?? '') && ['push', 'merge'].includes(lower[1] ?? '')) {
+      const refused = ownerOnlyRefusal(ctx, `ff-pr ${lower[1]} to`, undefined, dir, lost);
+      if (refused) return refused;
+    }
     if (lower[0] === 'gh' || lower[0]?.endsWith('/gh') || lower[0] === 'gh.exe') {
       const sub = lower.slice(1, 3).join(' ');
       const rAt = lower.findIndex((w) => w === '-r' || w === '--repo');
       const repoFlag = rAt >= 0 ? raw[rAt + 1] : (raw.find((w) => w.toLowerCase().startsWith('--repo='))?.slice('--repo='.length) ?? ghRepoEnv);
       if (sub === 'repo delete') return "gh repo delete is blocked: deleting a repository is the user's call, done by hand.";
+      // w8934: a PR, repo, release or CI write on an owner-only repo, named by -R, GH_REPO, a PR's URL or the folder's remotes.
+      if (GH_REPO_WRITES.has(sub)) {
+        const urlRepo = raw.map((w) => /github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|issues)\//i.exec(w)?.[1]).find(Boolean);
+        const refused = ownerOnlyRefusal(ctx, `gh ${sub} on`, repoFlag ?? urlRepo, dir, lost, true);
+        if (refused) return refused;
+      }
       // w6815: the other ways gh deletes or moves a ref: a release's tag, and the GraphQL ref mutations.
       if (sub === 'release delete' && lower.includes('--cleanup-tag')) return 'gh release delete --cleanup-tag is blocked in sandboxes: it deletes the tag. Tags are never deleted from a sandbox.';
       if (lower[1] === 'api' && lower.includes('graphql') && /\b(?:deleteref|updateref|updaterefs|createref)\b/.test(command.toLowerCase())) return 'Changing refs through the GitHub GraphQL API is blocked in sandboxes. Deleting a feature branch is allowed: gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>, or git push origin --delete <branch>.';
@@ -1789,6 +1850,18 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
           .find((w) => !!w)
           ?.toUpperCase();
         const writes = (method && method !== 'GET') || lower.some((w) => w === '-f' || w === '--field' || w === '--raw-field' || w === '--input');
+        // w8934: an API write under repos/<owner-only repo>/ (gh fills {owner}/{repo} from the folder), or a GraphQL mutation
+        // run in such a clone or naming one. A mutation by node id alone is not read here (docs/github-authority.md).
+        if (ctx?.ownerOnly?.length) {
+          const apiRepo = raw.map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+?)(?:\/|$)/i.exec(w)?.[1]).find(Boolean);
+          const lc = command.toLowerCase();
+          const mutation = lower.includes('graphql') && /\bmutation\b/.test(lc);
+          if ((writes && apiRepo) || mutation) {
+            const named = apiRepo && !apiRepo.includes('{') ? apiRepo : mutation && ctx.ownerOnly.some((k) => lc.includes(repoKey(k).replace(/^github\.com\//, ''))) ? ctx.ownerOnly[0] : undefined;
+            const refused = ownerOnlyRefusal(ctx, mutation ? 'A GraphQL mutation on' : 'An API write to', named ?? repoFlag, dir, lost, true);
+            if (refused) return refused;
+          }
+        }
         // w6815: DELETE of one branch's ref (repos/<owner>/<repo>/git/refs/heads/<branch>, no body) passes for a feature
         // branch and is refused for master, main and the release branches (server/protectedBranches.ts).
         const refDelete = method === 'DELETE' ? ghApiBranchDelete(raw, lower) : undefined;
@@ -1817,6 +1890,13 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
         if (pvr && method && method !== 'GET' && ghIsGameRepo(ctx, pvr, dir)) return "Changing the game repo's security settings is the user's call, not an agent's.";
       }
     }
+  }
+  // w8934: the REST API by hand (curl, wget, Invoke-RestMethod...) on an owner-only repo, for a worker that may not change one.
+  if (ctx?.ownerOnly?.length) {
+    const lc = command.toLowerCase();
+    const http = /(?:^|[\s;&|(`'"/\\])(?:curl|wget|xh|https?|invoke-restmethod|invoke-webrequest|irm|iwr)(?:\.exe)?(?=[\s;&|)`'"]|$)/.test(lc);
+    const hit = ctx.ownerOnly.map(repoKey).find((k) => lc.includes(`api.github.com/repos/${k.replace(/^github\.com\//, '')}`));
+    if (http && hit) return ownerOnlyWhy(hit, 'A call to the GitHub API on');
   }
   if (runsPowerOff(cmd)) return 'Shutting down or restarting the machine is blocked.';
   const runtimeDir = runtimeDirInTemp(cmd);

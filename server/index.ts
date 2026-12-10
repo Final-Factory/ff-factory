@@ -97,6 +97,7 @@ import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
+import { githubAuthority, ownerOnlyRepoOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
@@ -1427,6 +1428,12 @@ const blockerWatch = new BlockerWatch({
   benchResume: () => agents.resumeBenchWaits(),
   awayMove: () => agents.moveAwayWork(),
   githubPerson: (w) => githubPersonOf(tokenPersonForWork(cfg, w), w, identity.systemPayer().userId),
+  // w8934: a merge on green of FF Factory's own repository, only for a request every person of which is an owner of Final Factory.
+  ownerOnlyMerge: (w, ref) => {
+    const key = ownerOnlyRepoOf(ref);
+    const ok = !key || githubAuthority({ cellMode: !!cfg.cellMode, people: requestPeople(w, tokenPersonForWork(cfg, w)), payer: identity.systemPayer().userId, roleOf: (u) => identity.get(u)?.role });
+    return ok ? undefined : ownerOnlyWhy(key!, 'Merging a pull request of');
+  },
   // w3110: the merge-on-green pilot's Evidence check runs here, on the portal: its own checkout of the plugin repo.
   evidenceScript: () => portalPrEvidence({ dataDir: cfg.dataDir, run: runProc }),
   // w4925: a pair run of a commit whose CI failed to compile ends with the errors before its legs run players.

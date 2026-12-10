@@ -51,6 +51,7 @@ import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
 import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { OWNER_ONLY_REPOS, githubAuthority, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
@@ -4180,6 +4181,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** Whose own Claude tokens each session's latest launch spec gives (w1076), for SessionInfo.ranFor. */
   private readonly launchedFor = new Map<string, string | undefined>();
 
+  /** w8934: whether each session's latest launch spec let it change the owner-only repos (machineSandboxSpec). */
+  private readonly launchedAuthority = new Map<string, boolean>();
+
+  /**
+   * w8934 (docs/github-authority.md): whether worker `info` may change FF Factory's own repository: at the hub, every person
+   * it acts for (its requester, the latest person who messaged it, the people of the requests it has in hand) is an owner
+   * of Final Factory; nobody at all is the system payer.
+   */
+  private githubAuthority(info: SessionInfo): boolean {
+    const hand = this.orchestrators.requestsInHand(info.id);
+    const starting = this.store.work.get(this.startingFor.get(info.id) ?? '');
+    const items = starting ? [...hand, starting] : hand;
+    const people = [
+      info.requestedBy?.userId,
+      info.lastRequestedBy?.userId,
+      this.tokenUserOf(info.id),
+      ...items.flatMap((w) => requestPeople(w, personForWork(this.cfg, w))),
+    ];
+    return githubAuthority({ cellMode: !!this.cfg.cellMode, people, payer: this.identity.systemPayer().userId, roleOf: (u) => this.identity.get(u)?.role });
+  }
+
   /**
    * Whose Claude pool and GitHub token a worker session's next process gets (w1031, w1076): the person of the requests it
    * has in hand (Orchestrators.sessionPersonOf), else undefined (the session's own requester).
@@ -4364,6 +4386,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // cleanup revival, a dispatch, a check-in) restarts it on its person's usable account, or queues it on the pool as a new job.
     const unusable = i.account && !isMidTurn(i) ? this.tokenUnusable?.(i.account) : undefined;
     if (unusable) return `its process runs on ${unusable}, which the Claude token pool skips for every new job, so it restarts on its person's usable account before this turn (w1375)`;
+    // w8934: its process may change FF Factory's own repository, and a member now drives it (joined a request, took one
+    // over, or messaged it): it restarts with the guard's owner-only rule before this turn.
+    if (!isMidTurn(i) && this.launchedAuthority.get(i.id) === true && !this.githubAuthority(i))
+      return 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
     if (!i.ranFor) return undefined;
     const want = this.tokenUserOf(i.id) ?? i.requestedBy?.userId;
     if (!want) return undefined;
@@ -7625,6 +7651,8 @@ A report is for a person who asked for one, and people want very few. File one w
     const run = machineRunEnv(this.cfg, m, { role: 'workers', requestedBy: info.requestedBy, sessionId: info.id, tokenUser: this.tokenUserOf(info.id) });
     this.launchedAs.set(info.id, run.account);
     this.launchedFor.set(info.id, run.person);
+    const authority = this.githubAuthority(info);
+    this.launchedAuthority.set(info.id, authority);
     const clone = this.mainCloneGrantOf(info, m);
     const cleanup = this.diskCleanupOf(info, m).length > 0;
     return {
@@ -7712,6 +7740,8 @@ A report is for a person who asked for one, and people want very few. File one w
         daemonReads: { dir: appDirOf(m), ...(m.root ? { root: m.root } : {}) },
         // w936: a request of this worker's was granted work in the machine's main clone (an older daemon ignores it).
         ...(clone ? { mainClone: { path: clone.path, requests: clone.requests } } : {}),
+        // w8934: a worker not driven only by owners of Final Factory changes nothing in FF Factory's own repository.
+        ...(authority ? {} : { ownerOnlyRepos: OWNER_ONLY_REPOS }),
         // w17: no whole-desktop capture, personal files, remote access or open servers (server/privacyGuard.ts).
         ...(privacyGuardsOn(this.cfg) ? { privacy: true } : {}),
       },
