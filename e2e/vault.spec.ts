@@ -33,7 +33,7 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
   await vault.getByLabel('kind').selectOption('env');
   await vault.getByLabel('variable').fill('FFE2E_TOKEN');
   await vault.getByLabel('share').selectOption('anyone');
-  await vault.getByLabel('machines').fill('m3');
+  await vault.getByLabel('computers').fill('m3');
   await vault.getByLabel('value').fill(value);
   const added = page.waitForResponse((r) => r.url().endsWith('/api/vault') && r.request().method() === 'POST');
   await vault.getByRole('button', { name: 'Add', exact: true }).click();

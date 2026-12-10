@@ -4,13 +4,13 @@ import { PAUSED_STATE, unavailableAs } from '../../shared/availability.ts';
 import { ledgerGlance, workLiveAll, type WorkLive } from '../../shared/workState.ts';
 import { agentQueueAll, agentQueueFacts, queueWaitsAll, type AgentQueue, type QueueWait } from '../../shared/queueWaits.ts';
 import type { AppState, BenchLock, AppVersion, CompactionTrigger, ImageInput, Machine, MachineSandbox, MaxSummary, PermissionMode, PersonPlayReport, Provider, Sandbox, SessionInfo, WorkItem, WorkStatus, SessionStatus, UnityState, SandboxStatus, StandingAgent, StandingRunOutcome, StandingTrigger } from '../../shared/types';
-import { displayName, isUnused } from '../../shared/labels';
+import { computerName, displayName, isUnused } from '../../shared/labels';
 import { questionFor } from '../../shared/types';
 import { playGlance } from '../../shared/personPlay';
 import { updaterHealth } from '../../shared/updaterHealth';
 import { devRequestsHealth } from '../../shared/devRequestsHealth';
 
-export { displayName, isUnused };
+export { computerName, displayName, isUnused };
 
 // ---------- formatting ----------
 
@@ -454,7 +454,7 @@ export function machineGlance(m: Machine, sessions: SessionInfo[], now: number, 
   if (m.pause?.paused) return { tone: 'amber', label: PAUSED_STATE, detail: m.pause.detail, attention };
   // A person plays Final Factory there (w1894): its agents yield and it takes no new work until the grace after the game.
   if (play) return { tone: 'amber', label: 'Playing', detail: playGlance(play), attention };
-  const g = agentsGlance(displayName(m), sessions, attention, undefined, false);
+  const g = agentsGlance(computerName(m), sessions, attention, undefined, false);
   return g.label === 'Idle' || g.label === 'No agents' ? { ...g, tone: 'green', label: 'Online' } : g;
 }
 
@@ -494,7 +494,7 @@ export function standingGlance(a: StandingAgent, pendingDelegations: number, now
   if (pendingDelegations) return { tone: 'amber', label: 'Needs you', detail: `${pendingDelegations} request${pendingDelegations === 1 ? '' : 's'}`, attention };
   if (a.state === 'running') return { tone: 'blue', label: 'Running', attention };
   // Its run waits (w643): for its machine, offline (Blocked), or for a free agent slot (Queued).
-  if (a.state === 'waiting') return /^blocked/.test(a.stateDetail ?? '') ? { tone: 'violet', label: 'Blocked on its machine', detail: a.stateDetail, attention } : { tone: 'grey', label: 'Queued for a slot', attention };
+  if (a.state === 'waiting') return /^blocked/.test(a.stateDetail ?? '') ? { tone: 'violet', label: 'Blocked on its computer', detail: a.stateDetail, attention } : { tone: 'grey', label: 'Queued for a slot', attention };
   const last = lastRun(a);
   if (last && (last.outcome === 'error' || last.outcome === 'budget' || last.outcome === 'timeout')) {
     return { tone: 'red', label: outcomeLabel[last.outcome], detail: a.state === 'paused' ? 'paused' : undefined, attention };

@@ -117,8 +117,8 @@ export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: 
             <input className="input input-sm mono" placeholder="e.g. http://100.x.y.z:8894" aria-label="Portal address" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
           </label>
           <label>
-            <span>On machine</span>
-            <input className="input input-sm mono" placeholder="e.g. beast" aria-label="Machine it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+            <span>On computer</span>
+            <input className="input input-sm mono" placeholder="e.g. beast" aria-label="Computer it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
           </label>
           <p className="small dim">Its people and their passwords come in once it runs as this project's server (the ops worker switches it over).</p>
         </>
@@ -207,7 +207,7 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
           ))}
         </ul>
       ) : (
-        <p className="small dim">No machine runs its work yet.</p>
+        <p className="small dim">No computer runs its work yet.</p>
       )}
       <form
         className="project-machine-new"

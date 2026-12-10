@@ -4757,6 +4757,38 @@ button.react-chip:hover {
   gap: var(--s-1) var(--s-2);
 }
 
+/* w8984: a source's state no click changes: a dot and its words, not a chip like the switches. */
+.intake-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.intake-state-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.intake-state.on .intake-state-dot {
+  background: var(--green);
+}
+
+/* Its settings in full, folded under its plain line. */
+.intake-more {
+  flex-basis: 100%;
+}
+
+.intake-more > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
 .intake-h {
   margin: var(--s-3) 2px 0;
   font-size: var(--fs-sm);
@@ -5429,6 +5461,14 @@ button.react-chip:hover {
 .login-err {
   color: var(--red);
   font-size: var(--fs-md);
+  /* One line kept while empty (w8984), so the card does not jump when an error appears. */
+  min-height: 1.5em;
+  line-height: 1.5;
+}
+
+.login-forgot {
+  margin: 0;
+  text-align: center;
 }
 
 .login-pending {
@@ -5947,10 +5987,6 @@ button.react-chip:hover {
     text-overflow: ellipsis;
   }
 
-  .model-chip-mark {
-    display: none;
-  }
-
   .menu-pop {
     position: fixed;
     top: calc(env(safe-area-inset-top) + 60px);
@@ -6410,6 +6446,29 @@ body {
 .mx-failed {
   box-shadow: inset 3px 0 0 var(--red);
 }
+/* w8984: the time, what happened and where, always on the row's first line; a long thread name ends in an ellipsis. */
+.mx-row > .pv-line {
+  flex-wrap: nowrap;
+}
+.mx-row .mx-channel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.mx-row > .pv-line > .run-when,
+.mx-row > .pv-line > .chip {
+  flex: none;
+}
+.mx-row .mx-msg {
+  margin: 2px 0 0;
+  font-size: var(--fs-sm);
+}
+.mx-who {
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
 .mx-unread {
   box-shadow: inset 3px 0 0 var(--amber);
 }
@@ -6473,6 +6532,17 @@ body {
   margin: 0 0 var(--s-3);
   color: var(--text-2);
 }
+/* w8984: a setup step's how-to, folded under its line. */
+.pv-step-more {
+  margin-top: 2px;
+}
+
+.pv-step-more > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
 .pv-steps {
   list-style: none;
   margin: 0 0 var(--s-3);
@@ -6760,6 +6830,18 @@ body {
   min-height: 44px;
 }
 
+/* w8985: a row on a computer's page opens the sandbox's page: a chevron at its end says so. */
+.fl-place-go {
+  flex: none;
+  align-self: center;
+  display: flex;
+  color: var(--text-3);
+}
+
+.row.fl-place:hover .fl-place-go {
+  color: var(--text);
+}
+
 .fl-place-title {
   display: flex;
   align-items: center;
@@ -6798,11 +6880,6 @@ body {
   opacity: 0.7;
 }
 
-/* In words ("Unity off") it is read, not only seen: full strength (w8938). */
-.fl-unity-words.tone-grey {
-  opacity: 1;
-}
-
 .fl-branch {
   font-size: var(--fs-xs);
 }
@@ -6810,7 +6887,8 @@ body {
 .fl-agents {
   display: flex;
   flex-direction: column;
-  margin: 0 0 4px 16px;
+  /* w8985: an agent's dot lines up under its sandbox's name, not 5 px left of it. */
+  margin: 0 0 4px 21px;
 }
 
 .fl-agent {
@@ -6850,6 +6928,17 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.fl-agent-for {
+  /* w8985: on every board row, so the names stand in one column; an empty one gives its width to the title. */
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fl-agent-for:empty {
+  display: none;
 }
 
 .fl-agent-for,
@@ -7027,6 +7116,11 @@ body {
   text-align: left;
 }
 
+.board-head {
+  /* w8985: the link takes the card's width, so the agent count stands at the row's end, not mid-row. */
+  display: flex;
+}
+
 button.board-head-link:hover {
   background: var(--hover);
 }
@@ -7063,7 +7157,32 @@ button.board-head-link:hover {
   max-width: 760px;
 }
 
-/* "2/4 sandboxes · 1/2 editors": a fact beside the heading, in plain letters. */
+/* w8985: what the computer is, as the sidebar's card has it: OS, CPU, RAM, GPU and disk, then the live meters. */
+.machine-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  /* The sandboxes' heading's inset: the list's 12 px and the heading's own 12 px. */
+  padding: var(--s-2) var(--s-3) 0 calc(var(--s-3) * 2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+/* Packed as the cards pack them, not spread over the page's width. */
+.machine-facts .fl-meters {
+  flex: none;
+  justify-content: start;
+  gap: 12px;
+}
+
+.machine-places-add {
+  margin-left: auto;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* "1 taken, 1 free · room for 1 more": a fact beside the heading, in plain letters. */
 .machine-places-cap {
   font-weight: 500;
   letter-spacing: 0;
@@ -10372,6 +10491,13 @@ a.wc-pr:hover {
   color: var(--text);
 }
 
+/* w8985: on a phone the Overview's Machines/Workers switch kept 4 px from the screen's edge: the page's own margin. */
+@media (max-width: 860px) {
+  .overview > .page-head {
+    padding-right: max(var(--s-3), env(safe-area-inset-right));
+  }
+}
+
 /* w8979: a notice whose card is gone no longer calls for the person: its mark goes quiet (a fresh critic: a lit amber
    bell over "No longer waiting on you" still read as a call). */
 .master-notice-row:has(> .master-notice-done) .master-notice-mark {
@@ -10429,4 +10555,13 @@ a.wc-pr:hover {
 
 .request-not-found b {
   color: var(--text);
+/* w8984: the Spend tab's counting rules, folded under one line. */
+.spend-how > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
+.spend-how > p {
+  margin: var(--s-1) 0 0;
 }

@@ -128,7 +128,7 @@ export function MaxPanel({ app, max: m, tab, onClose }: { app: AppState; max: Ma
             <span>
               <b>Last error</b> {fmtRelative(m.lastError.at, now)}
               {m.lastError.action ? ` · ${ACTION[m.lastError.action as MaxEvent['action']] ?? m.lastError.action}` : ''}
-              {m.lastError.channel ? ` in ${m.lastError.channel}` : ''}: <span className="mono">{m.lastError.message}</span>
+              {m.lastError.channel ? ` in ${m.lastError.channel}` : ''}: <span>{m.lastError.message}</span>
               {m.lastError.session ? <span className="dim"> · {m.lastError.session}</span> : null}
             </span>
           </div>
@@ -175,22 +175,30 @@ function Activity({ list, max: m, sessions }: { list?: MaxEvent[]; max: MaxSumma
         // A thread's name is already in the label.
         const body = e.error ?? (e.thread?.name && e.text === e.thread.name ? undefined : e.text);
         return (
-          <div key={e.id} className={`run-row pv-item${e.ok ? '' : ' mx-failed'}`}>
+          // w8984: one template on one left edge: when, what and where; the message; who. The action's chip is the only
+          // mark of a failure, and the error reads in the body's font.
+          <div key={e.id} className="run-row pv-item mx-row">
             <div className="pv-line">
-              <Dot tone={e.ok ? 'green' : 'red'} title={e.ok ? 'done' : 'failed'} />
-              <span className="run-when mono" title={new Date(e.at).toLocaleString()}>
+              <span className="run-when" title={new Date(e.at).toLocaleString()}>
                 {when(e.at)}
               </span>
-              <Chip tone={e.ok ? (e.action === 'close' ? 'grey' : 'blue') : 'red'}>{`${ACTION[e.action]}${e.ok ? '' : ' failed'}`}</Chip>
+              <Chip tone={e.ok ? (e.action === 'close' ? 'grey' : 'blue') : 'red'} title={e.ok ? 'done' : 'failed'}>{`${ACTION[e.action]}${e.ok ? '' : ' failed'}`}</Chip>
               {label &&
                 (e.url ? (
-                  <a className="small mx-channel" href={e.url} target="_blank" rel="noreferrer noopener" title="Open in Discord">
+                  <a className="small mx-channel" href={e.url} target="_blank" rel="noreferrer noopener" title={`${label}: open in Discord`}>
                     {label}
                   </a>
                 ) : (
-                  <span className="small mx-channel">{label}</span>
+                  <span className="small mx-channel" title={label}>{label}</span>
                 ))}
-              <span className="dim small">
+            </div>
+            {body && (
+              <div className={`pv-title mx-msg${e.error ? ' tone-red' : ''}`} title={body}>
+                {body}
+              </div>
+            )}
+            {(s || e.session || e.agent) && (
+              <div className="dim small mx-who">
                 {s ? (
                   <button className="link-btn" onClick={() => navigate({ view: 'session', sessionId: s.id })} title="Open the session">
                     {s.title}
@@ -201,11 +209,6 @@ function Activity({ list, max: m, sessions }: { list?: MaxEvent[]; max: MaxSumma
                 {(s || e.session) && e.agent ? ' · ' : ''}
                 {e.agent}
                 {e.where !== 'host' && !e.agent?.includes(e.where) ? ` · ${e.where}` : ''}
-              </span>
-            </div>
-            {body && (
-              <div className={`pv-title${e.error ? ' mono tone-red' : ''}`} title={body}>
-                {body}
               </div>
             )}
           </div>

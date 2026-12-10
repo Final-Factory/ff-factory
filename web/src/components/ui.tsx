@@ -354,8 +354,8 @@ export function ModelChip({ session, className = '', who }: { session: Pick<Sess
       data-testid="active-model"
       data-source={g.configured ? 'configured' : 'reply'}
     >
+      {/* w8984: one name for a model on every page; the hover says when it is the configured one, before a first reply. */}
       {g.name}
-      {g.configured && <span className="model-chip-mark"> (configured)</span>}
     </span>
   );
 }
