@@ -1873,6 +1873,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     fetchNow();
     // Your own slot keeps its checkout as you left it, unless you ask for another branch.
     const yours = pick.holder === d.session || pick === back;
+    // w8948: a slot of this session's set up again (switched to another branch, or its checkout made again) starts a new build
+    let restarted = false;
     if (!yours || (o.branch && o.branch !== pick.branch) || !fs.existsSync(path.join(slotCheckout(d.root, pick.id), '.git'))) {
       if (yours) {
         const work = checkoutWork(d, pick.id);
@@ -1883,9 +1885,13 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       if (uncommitted(d, pick.id)) (st.rescues ??= []).push(rescueWork(d, pick.holder || pick.freedFrom ? pick : { ...pick, freedFrom: 'released' }));
       prepare(d, pick.id, o.branch, base);
       pick.branch = o.branch;
+      restarted = yours;
     }
     const at = new Date(d.now()).toISOString();
-    if (pick.holder !== d.session) pick.takenAt = at;
+    // w8948: a switch of a slot this session holds is dated as a take too: admission's sums count a build still writing for an
+    // hour from its take (pendingGB), and a switched slot's build starts now, not at the hold's first take. Hold age in the
+    // slots view restarts with it (the hold's new build is what the view's "taken" line is read for).
+    if (pick.holder !== d.session || restarted) pick.takenAt = at;
     // w8544: decided here, under the lock: a slot this session held, was given back (freedFrom) or released and takes again
     // has not changed hands; one last someone else's, or never anyone's, has.
     if (o.claimed) {
@@ -1906,7 +1912,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     // w8726 (fourth review): the need admit judged, on the slot only now that this take has it. Fifth review: a take again of a
     // slot this session holds on the branch (each command's `eval "$(ffu-slot take ...)"`) is not judged and keeps its record.
     const judged = d.admission?.judged;
-    if (pick !== mine) {
+    // w8948: a slot of its own set up again (a branch switch, a checkout made again) was not judged: its old record goes.
+    if (pick !== mine || restarted) {
       if (judged?.slot === pick.id) pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB };
       else delete pick.admitted;
     }

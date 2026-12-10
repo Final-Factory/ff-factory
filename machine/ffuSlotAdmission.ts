@@ -179,7 +179,11 @@ export interface AdmissionVerdict {
   text: string;
 }
 
-const n0 = (v: number) => v.toFixed(0);
+/** GB with one decimal (w8948): m3 logged "needs 14 GB ... 14 GB left for it" beside "would wait" when whole numbers hid a room of 13.5-14. */
+const n1 = (v: number) => (Object.is(v, -0) ? 0 : v).toFixed(1);
+/** Down (`up` false) or up to the tenth, so the need and the room printed always agree with the verdict: a refusal shows the room
+ * rounded down and the need rounded up (room < need on the line too), a fit the other way round. The 1e-9 keeps 14 as 14.0. */
+const tenth = (v: number, up: boolean) => n1((up ? Math.ceil(v * 10 - 1e-9) : Math.floor(v * 10 + 1e-9)) / 10);
 
 export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
   const needGB = i.fresh ? FFU_COLD_BUILD_GB : admissionNeedGB({ targetGB: i.target.gb, ownBranch: i.ownBranch });
@@ -188,8 +192,8 @@ export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
   const roomGB = i.freeGB - pending - warnGB;
   const fits = needGB <= 0 || needGB <= roomGB;
   const target = i.fresh ? 'a new slot, no target' : `target ${i.target.whole ? '' : 'at least '}${i.target.gb.toFixed(1)} GB${i.ownBranch ? ', its own branch' : ''}`;
-  const others = i.others.length ? `${n0(pending)} GB the other holders' cold builds still have to write (${i.others.map((o) => `${o.slot} ${n0(o.gb)}`).join(', ')})` : 'no other cold build writing';
-  const text = `needs ${n0(needGB)} GB, ${n0(i.freeGB)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n0(warnGB)} GB; ${n0(roomGB)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3, a guess elsewhere)`;
+  const others = i.others.length ? `${n1(pending)} GB the other holders' cold builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other cold build writing';
+  const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3, a guess elsewhere)`;
   return { fits, needGB, roomGB, pendingGB: pending, warnGB, text };
 }
 
