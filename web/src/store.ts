@@ -952,11 +952,14 @@ interface LivePage {
 }
 const keptLive = new Map<string, LivePage>();
 /** The projects whose pages are mounted, by base, in the order first mounted (a page never moves in the DOM). */
-let mounted: readonly string[] = [BASE];
+let mountedList: readonly string[] | undefined;
+/** Read at each call: the first project's base is the one the page opened on (a module constant would keep it, w8913). */
+const mountedNow = () => (mountedList ??= [BASE]);
 const mountedListeners = new Set<() => void>();
 function setMounted(next: readonly string[]) {
+  const mounted = mountedNow();
   if (next.length === mounted.length && next.every((b, i) => b === mounted[i])) return;
-  mounted = next;
+  mountedList = next;
   for (const l of mountedListeners) l();
 }
 function subscribeMounted(l: () => void) {
@@ -965,7 +968,7 @@ function subscribeMounted(l: () => void) {
 }
 /** The bases of the project pages mounted (App.tsx ProjectPage): the one shown is BASE, every other one is kept hidden. */
 export function useMountedPages(): readonly string[] {
-  return useSyncExternalStore(subscribeMounted, () => mounted);
+  return useSyncExternalStore(subscribeMounted, mountedNow);
 }
 
 function keepLive(base: string) {
@@ -976,7 +979,7 @@ function keepLive(base: string) {
 
 /** Mount the page now shown beside the kept ones, dropping the longest unseen past KEEP_MOUNTED and any with no kept state. */
 function mountOnly(base: string) {
-  let next = mounted.filter((b) => b === base || keptLive.has(b));
+  let next = mountedNow().filter((b) => b === base || keptLive.has(b));
   if (!next.includes(base)) next = [...next, base];
   while (next.length > KEEP_MOUNTED) {
     const oldest = next.filter((b) => b !== base).sort((a, b) => keptLive.get(a)!.leftAt - keptLive.get(b)!.leftAt)[0];
