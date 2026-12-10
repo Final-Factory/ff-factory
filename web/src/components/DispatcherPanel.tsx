@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { FLAG_LABEL, type AppState, type IntakeSummary, type WorkItem, type WorkPriority } from '../../../shared/types';
 
 /** The priorities the dashboard sets (w2049), highest first. */
@@ -449,6 +449,26 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe 
 
 const onOff = (on: boolean) => (on ? 'on' : 'off');
 
+/** w8984: a source's state that no click changes: a dot and its words, not a chip that looks like the switches beside it. */
+function SourceState({ on, children }: { on: boolean; children: ReactNode }) {
+  return (
+    <span className={`intake-state${on ? ' on' : ''}`} data-testid="intake-state">
+      <span className="intake-state-dot" aria-hidden />
+      {children}
+    </span>
+  );
+}
+
+/** w8984: a source's settings in full, folded under its plain line (they are the "intake" settings in config.json). */
+function SourceMore({ children }: { children: ReactNode }) {
+  return (
+    <details className="intake-more small">
+      <summary>Details</summary>
+      <span className="dim">{children}</span>
+    </details>
+  );
+}
+
 /**
  * The intake (docs/intake.md): what is switched on, today's numbers, the Discord and FFBox requests waiting for a
  * person's approval (Approve / Decline), those already in the ledger with their state and how the fix reaches players,
@@ -488,24 +508,27 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
     <div className="sa-scroll intake-tab" data-testid="intake-tab" ref={keep}>
       <section className="intake-settings" data-testid="intake-settings">
         <div className="intake-source">
-          <Chip tone={d.enabled ? 'green' : 'grey'}>Discord {onOff(d.enabled)}</Chip>
-          <span className="dim small">
+          <SourceState on={d.enabled}>Discord {onOff(d.enabled)}</SourceState>
+          <span className="small">{d.enabled ? 'Files bug reports, and requests to Max, from Discord.' : 'Files nothing from Discord.'}</span>
+          <SourceMore>
             bug reports from {d.bugChannels.map((c) => `#${c.replace(/_/g, '-')}`).join(', ') || 'no channel'}{d.ffboxOwned?.length ? ` (${d.ffboxOwned.map((c) => `#${c.replace(/_/g, '-')}`).join(', ')}: FFBox's, never filed from)` : ''}; requests to Max in {d.requestChannels.map((c) => `#${c.replace(/_/g, '-')}`).join(', ') || 'no channel'} from {d.trustedPeople.length ? d.trustedPeople.join(', ') : 'nobody trusted yet'}; at most {d.dailyCap} a day, {d.perReporterPerDay} per reporter; auto-approve {d.autoApprove.enabled ? `on, ${d.autoApprove.maxPerDay} a day${!d.autoApprove.bugs ? ', not bug reports' : ''}${!d.autoApprove.requests ? ', not requests' : ''}` : 'off'}
             {d.polledAt ? `; checked ${fmtRelative(d.polledAt, now)}` : ''}
-          </span>
+          </SourceMore>
         </div>
         <div className="intake-source">
-          <Chip tone={f.enabled ? 'green' : 'grey'}>FFBox {onOff(f.enabled)}</Chip>
-          <span className="dim small">
+          <SourceState on={f.enabled}>FFBox {onOff(f.enabled)}</SourceState>
+          <span className="small">{f.enabled ? 'Takes fixes and diagnoses from FFBox, the game’s build server.' : 'Takes nothing from FFBox, the game’s build server.'}</span>
+          <SourceMore>
             fix branches {onOff(f.branches)}, diagnoses {onOff(f.diagnoses)}, its own requests {onOff(f.requests)}, its ledger check {onOff(f.boardCheck)}, sending it work {onOff(f.sendWork)}; at most {f.dailyCap} a day; auto-approve {f.autoApprove.enabled ? `on, ${f.autoApprove.maxPerDay} a day` : 'off'}
             {f.desync ? `; desync PRs ${f.desync.enabled ? `approved at once under the desync PR policy, ${f.desync.maxPerDay} a day` : 'off (the usual triage)'}` : ''}
-          </span>
+          </SourceMore>
         </div>
         <div className="intake-source">
-          <Chip tone={s.release.enabled ? 'green' : 'grey'}>Release follow-ups {onOff(s.release.enabled)}</Chip>
-          <span className="dim small">
+          <SourceState on={s.release.enabled}>Release follow-ups {onOff(s.release.enabled)}</SourceState>
+          <span className="small">{s.release.enabled ? 'Tells each reporter when the release with their fix is out.' : 'Tells no reporter when their fix ships.'}</span>
+          <SourceMore>
             a “live in {s.release.lastVersion ?? '<version>'}” reply {s.release.delayMinutes} min after the release that carries each fix{s.release.checkedAt ? `; checked ${fmtRelative(s.release.checkedAt, now)}` : ''}
-          </span>
+          </SourceMore>
         </div>
         {n && (
           <div className="intake-source">
@@ -518,10 +541,11 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
             >
               File regressions based on Nightly run: {onOff(n.enabled)}
             </ToggleChip>
-            <span className="dim small">
+            <span className="small">Files the lab’s new regressions as requests.</span>
+            <SourceMore>
               new regressions, and scenarios flaky {n.flakyNights} nights running, from the lab's report; more than {n.batchOver} in a night become one request; at most {n.dailyCap} a day; auto-approve {n.autoApprove.enabled ? `on, ${n.autoApprove.maxPerDay} a day` : 'off'}
               {n.last ? `; last report ${n.last.date} from ${n.last.lab} (master ${n.last.sha.slice(0, 9)}): ${n.last.filed} filed, ${n.last.attached} added to open requests, ${n.last.skipped} skipped` : ''}
-            </span>
+            </SourceMore>
           </div>
         )}
         {n?.run && (
@@ -535,10 +559,11 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
             >
               Nightly run {onOff(n.run.enabled)}
             </ToggleChip>
-            <span className="dim small">
+            <span className="small">Runs the game’s test lab every night at {n.run.time}.</span>
+            <SourceMore>
               the portal starts the lab every night at {n.run.time} {n.run.tz} on {n.run.machine}
               {n.run.person ? ` for ${n.run.person}` : ''}; no report within {n.run.reportWithinHours} h is an alarm{n.run.next ? `; next ${fmtRelative(n.run.next, now)}` : ''}
-            </span>
+            </SourceMore>
           </div>
         )}
         {n?.review && (
@@ -552,12 +577,13 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
             >
               Nightly merge review {onOff(n.review.enabled)}
             </ToggleChip>
-            <span className="dim small">
+            <span className="small">Checks the day’s risky merges at {n.review.time}.</span>
+            <SourceMore>
               regression checks on risky merges and a guarding test for every merged fix, filed every day at {n.review.time} {n.review.tz} on {n.review.machine}
               {n.review.person ? ` for ${n.review.person}` : ''}
               {n.review.next ? `; next ${fmtRelative(n.review.next, now)}` : ''}
               {n.reviews?.[0] ? `; last ${n.reviews[0].date}: ${n.reviews[0].status}${n.reviews[0].jobs?.length ? `, filed ${n.reviews[0].jobs.join(', ')}` : ''}${n.reviews[0].cause ? ` (${n.reviews[0].cause})` : ''}` : ''}
-            </span>
+            </SourceMore>
           </div>
         )}
         {!!n?.nights?.length && (
@@ -578,7 +604,7 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
         )}
         <p className="dim small">
           Today: {s.today.filed} filed, {s.today.autoApproved} auto-approved, {s.today.skipped} skipped, {s.today.pending} need a human. Reviewers (approve, decline, answer design questions): {s.reviewers.join(', ') || 'the owner'}. Only obvious bugs and nightly regressions are ever worked without them, and only with their auto-approve on.{' '}
-          {anyOn ? 'Settings live in config.json, "intake".' : 'Everything is off: switch it on in config.json, "intake" (docs/intake.md).'}
+          {anyOn ? 'To change the rest, ask the orchestrator.' : 'Everything is off: ask the orchestrator to turn a source on.'}
         </p>
         {d.error && <p className="small tone-red">Last problem: {d.error}</p>}
         {d.enabled && (
