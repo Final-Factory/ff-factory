@@ -235,6 +235,15 @@ listed in `ci.yml` (w1191; `scripts/e2e-legs.test.ts` fails a project left out o
 for a pull request that touches only `docs/`, `changelog.d/`, a top-level `*.md`, `deploy/` or `.github/` other than
 `ci.yml`.
 
+On a computer other workers share, another worker's e2e server may already listen on 8791-8798. Outside CI the config
+reuses a server it finds there (`reuseExistingServer`), so your tests run against that worker's build and fail, or pass,
+for code that is not yours (w8985: a run read "1/5 sandboxes" from a build without the change). Check with
+`ss -ltn | grep ':879'`; when a port is taken, run on free ones with `CI=1` and a copy of the config, for example
+`sed 's/port: 879\([0-9]\)/port: 974\1/' playwright.config.ts > pw-mine.config.ts`, then
+`CI=1 npx playwright test -c pw-mine.config.ts ...`, and delete the copy afterwards. Rebuild `web/dist` first: the server
+serves whatever was built last. A change to the words a page shows needs the e2e specs of that page run before the first
+push: `e2e/fleet.spec.ts` alone checks a dozen exact lines of the sidebar, the Overview and a computer's page.
+
 Tests in one project share one server, so they share the owner's orchestrator chat (w866, which went red twice on CI
 for it). In a test that reads that chat: find your own lines by the unique tag or the text you quoted, never by position
 (`events.slice(before)`) or by a count of every user event; and press a hover-only button (`Reply`, `React`) with the
@@ -278,7 +287,9 @@ node web/perf/bench.ts --check --live 0                  # the budgets (npm run 
 rendered, and long tasks; at rest, the main thread's busy share and layouts per second; the heap over time. With
 `MOCK_STATE_FILE`, `MOCK_TRANSCRIPT_FILE` and `MOCK_WORK_FILE` it uses a portal's own `state.json`, a transcript
 and `work.json` instead of generated ones (strip any secrets first, and never commit them). `--check` fails on
-components rendered per key, DOM size, typing p95, long tasks and layouts at rest.
+components rendered per key, DOM size, typing p95, long tasks and layouts at rest. Its mock listens on 8799 (`--port` to change it): an
+`EADDRINUSE` there means another worker is running perf at the same time, so the machine is not quiet for timings
+either (w8985).
 
 **CI runs no performance, load or timing tests** (lothsahn, 2026-10-12, w1173: "Let's move performance benchmarks out
 of the CI pipeline and just have the agents run it locally"). The budgets moved out of the e2e job when CI moved to
