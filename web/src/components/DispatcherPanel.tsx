@@ -531,7 +531,7 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
               testId="nightly-run-toggle"
               disabled={busy === 'nightly-run'}
               onClick={() => flip('run', !n.run!.enabled)}
-              title={`Click to turn ${n.run.enabled ? 'off' : 'on'}: whether the portal starts the nightly lab run on its schedule (config intake.nightly.run, enabled). The time, zone, machine and person stay as they are.`}
+              title={`Click to turn ${n.run.enabled ? 'off' : 'on'}: whether the portal starts the nightly lab run on its schedule (config intake.nightly.run, enabled). The time, zone, computer and person stay as they are.`}
             >
               Nightly run {onOff(n.run.enabled)}
             </ToggleChip>
@@ -548,7 +548,7 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
               testId="nightly-review-toggle"
               disabled={busy === 'nightly-review'}
               onClick={() => flip('review', !n.review!.enabled)}
-              title={`Click to turn ${n.review.enabled ? 'off' : 'on'}: whether the portal starts the nightly merge review (the Nightly Regression Sentry's duties) on its schedule (config intake.nightly.review, enabled). The time, zone, machine and person stay as they are.`}
+              title={`Click to turn ${n.review.enabled ? 'off' : 'on'}: whether the portal starts the nightly merge review (the Nightly Regression Sentry's duties) on its schedule (config intake.nightly.review, enabled). The time, zone, computer and person stay as they are.`}
             >
               Nightly merge review {onOff(n.review.enabled)}
             </ToggleChip>

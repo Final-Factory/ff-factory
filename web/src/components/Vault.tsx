@@ -87,12 +87,12 @@ function VaultBody() {
       <ClaudeLendingPanel />
       <AgySignInPanel view={view} setView={setView} />
       <p className="small dim">
-        Every Claude process runs on a token from the vault: the portal's orchestrators, the dispatcher and the orchestration worker, and every machine's runs{view.machines.length ? ` (${view.machines.map((m) => m.id).join(', ')})` : ''}.{' '}
+        Every Claude process runs on a token from the vault: the portal's orchestrators, the dispatcher and the orchestration worker, and every computer's runs{view.machines.length ? ` (${view.machines.map((m) => m.id).join(', ')})` : ''}.{' '}
         <small>A person with no usable token waits; nothing falls back to another credential.</small>
       </p>
       <p className="small dim" data-testid="vault-github-on">
         GitHub tokens from the vault on: {[...(view.githubPortal ? ['the portal\'s own reads'] : []), ...view.machines.filter((m) => m.githubFromVault).map((m) => m.id)].join(', ') || 'nowhere yet: every caller uses its own gh login'}{' '}
-        <small>(set_app_config machines.githubFromVault, per machine; machine "portal" for the portal's reads; docs/vault.md section 13)</small>
+        <small>(set_app_config machines.githubFromVault, per computer; its key "portal" for the portal's reads; docs/vault.md section 13)</small>
       </p>
       {view.github?.filter((h) => h.portal).map((h) => (
         <GithubHealth key={h.fingerprint} h={h} name="portal-login" />
@@ -191,7 +191,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
       )}
       {editing && (
         <div className="field-row">
-          <input className="input" aria-label="machines" placeholder="machines: m3, m5 or *" value={machines} onChange={(x) => setMachines(x.target.value)} />
+          <input className="input" aria-label="computers" placeholder="computers: m3, m5 or *" value={machines} onChange={(x) => setMachines(x.target.value)} />
           <input className="input" aria-label="roles" placeholder="roles: workers, standing" value={roles} onChange={(x) => setRoles(x.target.value)} />
           {(e.kind === 'claude' || e.kind === 'gemini') && <input className="input" type="email" aria-label="account email" placeholder={e.kind === 'gemini' ? 'Google account email (optional)' : 'Claude account email (optional)'} value={email} onChange={(x) => setEmail(x.target.value)} />}
           {e.kind === 'github-app' && (
@@ -272,7 +272,7 @@ function ClaudeLendingPanel() {
               <input type="checkbox" checked={p.on} onChange={(ev) => void set(p, ev.target.checked)} /> {p.name}
             </label>{' '}
             <span className="small dim">
-              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your Claude or Antigravity entries is granted to the machine it runs on') : 'not lent'}
+              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your Claude or Antigravity entries is granted to the computer it runs on') : 'not lent'}
               {p.chosen ? '' : ' (the default)'}
             </span>
             {p.chosen && (
@@ -340,7 +340,7 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
       </div>
       <div className="field-row">
         <input className="input" aria-label="roles" placeholder="roles: workers, standing" value={roles} onChange={(x) => setRoles(x.target.value)} />
-        <input className="input" aria-label="machines" placeholder="machines: m3, m5 or *" value={machines} onChange={(x) => setMachines(x.target.value)} />
+        <input className="input" aria-label="computers" placeholder="computers: m3, m5 or *" value={machines} onChange={(x) => setMachines(x.target.value)} />
       </div>
       {kind === 'github-app' && (
         <div className="field-row">
@@ -384,7 +384,7 @@ function MachineCredentials({ view, onChange }: { view: VaultView; onChange: Act
   if (!view.enrolled.length) return null;
   return (
     <div className="small">
-      <span className="dim">Machine credentials (revoke cuts a machine off now; a new one: </span>
+      <span className="dim">Computer credentials (revoke cuts a computer off now; a new one: </span>
       <span className="mono">fffctl machine-credential issue</span>
       <span className="dim">):</span>{' '}
       {view.enrolled.map((id) => (

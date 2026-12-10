@@ -65,7 +65,7 @@ export function routeOf(t: IdTarget, app: AppState): Route | undefined {
   }
 }
 
-const KIND_LABEL: Record<IdTarget['kind'], string> = { session: 'worker', sandbox: 'sandbox', machine: 'machine', request: 'request' };
+const KIND_LABEL: Record<IdTarget['kind'], string> = { session: 'worker', sandbox: 'sandbox', machine: 'computer', request: 'request' };
 
 /**
  * A request's link clicked while the page is already on it (w7954): the hash stays the same, so the browser sends no

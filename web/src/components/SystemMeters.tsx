@@ -533,7 +533,7 @@ function UsageRefresh() {
   return (
     <div className="plan-refresh">
       <span className="plan-refresh-title">Plan usage</span>
-      <button className="btn btn-ghost btn-sm" onClick={() => void refresh()} disabled={busy} title="Ask every Claude account for its usage now, here and on each machine" data-testid="usage-refresh">
+      <button className="btn btn-ghost btn-sm" onClick={() => void refresh()} disabled={busy} title="Ask every Claude account for its usage now, here and on each computer" data-testid="usage-refresh">
         <Icon name="refresh" size={12} /> {busy ? 'Refreshing…' : 'Refresh usage'}
       </button>
     </div>
