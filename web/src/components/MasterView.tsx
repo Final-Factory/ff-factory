@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
 import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
@@ -8,10 +8,10 @@ import { answerAsk, decideIntake, readAll, routeMessage, sendTo, setMasterOpen, 
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { startReply, switchProject, toast, useStore } from '../store';
-import { fmtClock } from '../util';
+import { fmtClock, fmtDivider } from '../util';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { Markdown } from './Markdown';
-import { glance } from './MessageActions';
+import { glance, useActionsHost } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
 import { ForYouTag, JumpPill } from './Transcript';
 import { Dot, Icon } from './ui';
@@ -100,6 +100,8 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
   const atEnd = useRef(true);
   const [jump, setJump] = useState<'none' | 'far' | 'new'>('none');
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
+  // Each project speaks in its own colour, kept by its place in the tab bar.
+  const now = Date.now();
   const live = projects.filter((p) => !p.error);
 
   // Follow the end while it is in view, also as a line grows after it is drawn (a diagram, an image); else offer the pill.
@@ -221,9 +223,24 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
                 )}
               </div>
             ) : null}
-            {lines.map((l) => (
-              <MasterLine key={`${l.p.id}:${l.seq}`} l={l} onReply={reply} />
-            ))}
+            {lines.map((l, i) => {
+              // Like the project chat (w8929 round 2): a time line after a quiet spell, and the project's name only
+              // where the speaker changes (or the line is marked for the person), not a tag on every line.
+              const prev = lines[i - 1];
+              const gap = !prev || Date.parse(l.at) - Date.parse(prev.at) > GAP_MS;
+              const head = gap || prev.from !== 'orchestrator' || prev.p.id !== l.p.id;
+              const k = `${l.p.id}:${l.seq}`;
+              return (
+                <Fragment key={k}>
+                  {gap && (
+                    <div className="tr-divider" role="separator">
+                      <span>{!prev || new Date(l.at).toDateString() !== new Date(prev.at).toDateString() ? fmtDivider(l.at, now) : fmtClock(l.at)}</span>
+                    </div>
+                  )}
+                  <MasterLine l={l} head={head} onReply={reply} />
+                </Fragment>
+              );
+            })}
           </div>
         </div>
         {jump !== 'none' && <JumpPill fresh={jump === 'new'} label="New messages" onJump={() => ((atEnd.current = true), toEnd(), setJump('none'))} />}
@@ -268,9 +285,26 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
   );
 }
 
-/** One line of the chat: the person's own as a bubble, an orchestrator's as prose with its project, a notice as a row. */
-const MasterLine = memo(function MasterLine({ l, onReply }: { l: Line; onReply: (l: Line) => void }) {
-  const tag = <span className="master-project">{l.p.name}</span>;
+/** A project's colour in the chat: its name, its initials and the line under your message to it. */
+/** A quiet spell that starts a new time line, as in the project chat (Transcript's GAP_MS). */
+const GAP_MS = 15 * 60_000;
+
+const initials = (name: string) =>
+  name
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+
+/**
+ * One line of the chat, drawn like the project chat (w8929 round 2): the person's own as a bubble with the project it
+ * went to under it, an orchestrator's as prose under its project's name where the speaker changes, a notice as a quiet
+ * row. Reply floats at the corner on hover, or once the line is tapped on a touch screen, as in the project chat.
+ */
+const MasterLine = memo(function MasterLine({ l, head, onReply }: { l: Line; head: boolean; onReply: (l: Line) => void }) {
+  const host = useActionsHost(l.from === 'orchestrator');
   const time = (
     <time dateTime={l.at} title={new Date(l.at).toLocaleString()}>
       {fmtClock(l.at)}
@@ -283,10 +317,6 @@ const MasterLine = memo(function MasterLine({ l, onReply }: { l: Line; onReply: 
     return (
       <div className="msg msg-user master-msg-user" data-testid={testId} data-line={where}>
         <div className="msg-user-body">
-          <span className="master-msg-meta">
-            {tag}
-            {time}
-          </span>
           {v.quote && (
             <span className="reply-quote master-quote">
               <Icon name="reply" size={12} />
@@ -298,22 +328,24 @@ const MasterLine = memo(function MasterLine({ l, onReply }: { l: Line; onReply: 
               <div className="bubble-text">{v.words}</div>
             </div>
           )}
-          {v.voice && (
-            <span className="msg-via msg-sent" title="Dictated with the mic" data-testid="msg-voice">
-              <Icon name="mic" size={11} /> voice
-            </span>
-          )}
+          <span className="master-sent-to">
+            {v.voice && (
+              <span className="master-voice" title="Dictated with the mic" data-testid="msg-voice">
+                <Icon name="mic" size={11} />
+              </span>
+            )}
+            to <span className="master-project">{l.p.name}</span> · {time}
+          </span>
         </div>
       </div>
     );
   }
-  const fy = splitForYou(l.text);
   if (l.from === 'notice') {
     return (
       <details className="master-notice" data-testid={testId} data-line={where}>
         <summary>
-          <Icon name="info" size={14} />
-          {tag}
+          <Icon name="info" size={13} />
+          <span className="master-project">{l.p.name}</span>
           <span className="master-notice-text">{glance(l.text)}</span>
           {time}
         </summary>
@@ -323,16 +355,36 @@ const MasterLine = memo(function MasterLine({ l, onReply }: { l: Line; onReply: 
       </details>
     );
   }
+  // The server sends the mark as a flag (shared/forMe.ts); a line from an older hub may still carry it in its text.
+  const fy = splitForYou(l.text);
+  const forYou = !!l.forYou || fy.forYou;
   return (
-    <div className={`msg msg-assistant master-msg${fy.forYou ? ' for-you' : ''}`} data-testid={testId} data-line={where}>
-      <div className="master-msg-meta">
-        {tag}
-        {fy.forYou && <ForYouTag />}
-        {time}
-        <button type="button" className="btn btn-ghost btn-sm master-reply" onClick={() => onReply(l)} title={`Reply in ${l.p.name}`} aria-label={`Reply in ${l.p.name}`}>
-          <Icon name="reply" size={14} /> Reply
+    <div className={`msg msg-assistant master-msg${head || forYou ? ' master-run' : ''}${forYou ? ' for-you' : ''}${host.open ? ' actions-open' : ''}`} data-testid={testId} data-line={where} ref={host.ref} onClick={host.onClick}>
+      <div className="msg-actions" role="toolbar" aria-label="Message actions">
+        <button
+          type="button"
+          className="msg-action master-reply"
+          title={`Reply to ${l.p.name}`}
+          aria-label={`Reply in ${l.p.name}`}
+          onClick={() => {
+            host.close();
+            onReply(l);
+          }}
+        >
+          <Icon name="reply" size={16} />
+          <span className="master-reply-label">Reply</span>
         </button>
       </div>
+      {(head || forYou) && (
+        <div className="master-speaker">
+          <span className="master-avatar" aria-hidden>
+            {initials(l.p.name)}
+          </span>
+          <span className="master-project">{l.p.name}</span>
+          {time}
+          {forYou && <ForYouTag />}
+        </div>
+      )}
       <Markdown text={fy.text} />
     </div>
   );

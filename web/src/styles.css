@@ -9011,74 +9011,158 @@ a.wc-pr:hover {
   line-height: 1.6;
 }
 
-/* The project of a line: the same small pill on every line, the person's and the orchestrators'. */
+/* A project's name, plain like a sender in the project chat (critic r2: one colour per project clashed with the portal's
+   orange and with the project's pill elsewhere): over its orchestrator's run, under your message to it. */
 .master-project {
-  font-size: var(--fs-xs);
   font-weight: 650;
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: var(--panel-3);
-  border: 1px solid var(--border-2);
-  color: var(--text-2);
+  color: var(--text);
   white-space: nowrap;
-  line-height: 16px;
 }
 
-/* A line's project, For you tag, time and Reply, in one quiet row over it. */
-.master-msg-meta {
+/* Who speaks, where the speaker changes (w8929 round 2): the project's initials, its name, the time, For you. */
+.master-speaker {
   display: flex;
   align-items: center;
   gap: var(--s-2);
-  min-height: 24px;
+  margin-bottom: 6px;
+  font-size: var(--fs-sm);
+  line-height: 20px;
+}
+
+.master-speaker time {
   font-size: var(--fs-xs);
   color: var(--text-3);
 }
 
-.master-msg-meta .msg-for-you {
+.master-speaker .msg-for-you {
   margin-bottom: 0;
+  border-color: transparent;
 }
 
-.master-msg > .master-msg-meta {
-  margin-bottom: var(--s-1);
+/* The message you hover or tap is lit, and its Reply sits inside its own corner (critic r2: a button floating between two
+   messages could belong to either). */
+.master-msg.msg-assistant {
+  padding: var(--s-2) var(--s-3);
+  margin-inline: calc(-1 * var(--s-3));
+  border-radius: var(--radius);
 }
 
-.master-msg-user .master-msg-meta {
-  padding: 0 6px;
+.master-msg.actions-open {
+  background: var(--panel-2);
 }
 
-.master-msg.for-you {
-  padding-left: var(--s-3);
-  border-left: 2px solid var(--amber);
+@media (hover: hover) {
+  .master-msg.msg-assistant:hover {
+    background: var(--panel-2);
+  }
 }
 
-/* Reply is always there, quiet until its line is hovered. */
-.master-reply {
-  margin-left: auto;
+.master-msg > .msg-actions {
+  top: var(--s-2);
+  right: var(--s-3);
+}
+
+/* The word shows only on a phone, where the tapped message gets a labelled Reply at its foot (critic r2d: an unlabelled
+   44 px circle in an empty strip). */
+.master-reply-label {
+  display: none;
+}
+
+@media (hover: none) {
+  .master-msg.actions-open {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .master-msg > .msg-actions {
+    position: static;
+    order: 9;
+    align-self: flex-start;
+    margin: var(--s-2) 0 var(--s-1);
+    background: none;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+  }
+
+  .master-msg > .msg-actions .master-reply {
+    gap: var(--s-1);
+    min-width: 0;
+    height: 36px;
+    padding: 0 var(--s-3);
+    border: 1px solid var(--border-2);
+    border-radius: 999px;
+    background: var(--panel-3);
+    color: var(--text);
+    font-size: var(--fs-sm);
+    font-weight: 600;
+  }
+
+  .master-msg > .msg-actions .master-reply-label {
+    display: inline;
+  }
+}
+
+.master-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--panel-3);
+  border: 1px solid var(--border-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.02em;
+}
+
+/* A new speaker gets room above it; the same speaker's next message follows close. */
+.master-msg.master-run {
+  margin-top: var(--s-1);
+}
+
+.master-msg.master-run:first-child,
+.tr-divider + .master-msg.master-run {
+  margin-top: 0;
+}
+
+/* Under your bubble: the project it went to, and when. */
+.master-sent-to {
+  display: flex;
+  align-items: center;
   gap: 4px;
+  padding: 0 6px;
+  font-size: var(--fs-xs);
   color: var(--text-3);
 }
 
-.master-msg:hover .master-reply,
-.master-reply:focus-visible {
-  color: var(--text);
+.master-sent-to .master-project {
+  font-weight: 600;
+}
+
+.master-voice {
+  display: inline-flex;
 }
 
 .master-quote {
   pointer-events: none;
 }
 
-/* A harness line: one quiet row, opened for its text. */
+/* A harness line: one quiet centred row, opened for its text. */
 .master-notice {
-  font-size: var(--fs-md);
-  color: var(--text-2);
-  margin: 0 calc(-1 * var(--s-2));
+  font-size: var(--fs-sm);
+  color: var(--text-3);
 }
 
 .master-notice > summary {
   display: flex;
   align-items: center;
-  gap: var(--s-2);
-  padding: 6px var(--s-2);
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px var(--s-2);
   border-radius: var(--radius);
   cursor: pointer;
   list-style: none;
@@ -9090,17 +9174,20 @@ a.wc-pr:hover {
 
 .master-notice > summary:hover {
   background: var(--hover);
+  color: var(--text-2);
 }
 
 .master-notice > summary > .icon,
 .master-notice time {
   flex: none;
-  color: var(--text-3);
   font-size: var(--fs-xs);
 }
 
+.master-notice .master-project {
+  flex: none;
+}
+
 .master-notice-text {
-  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -9112,7 +9199,8 @@ a.wc-pr:hover {
 }
 
 .master-notice-body {
-  padding: var(--s-1) var(--s-2) var(--s-2) 30px;
+  padding: var(--s-1) var(--s-3) var(--s-2);
+  color: var(--text-2);
 }
 
 /* The question when the router is not sure, and the line after a send: over the box, as wide as it. */
@@ -9262,11 +9350,15 @@ a.wc-pr:hover {
   pointer-events: none;
 }
 
-/* In the Waiting column the project pill keeps w8925's warm tint; the chat's lines use the quiet one above. */
+/* In the Waiting column the project is a pill with w8925's warm tint; the chat names it in its colour instead. */
 .master-waiting .master-project {
+  font-size: var(--fs-xs);
+  padding: 1px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
   background: var(--accent-soft);
-  border-color: transparent;
   color: var(--text);
+  line-height: 16px;
 }
 
 .master-card {
