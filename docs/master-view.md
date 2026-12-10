@@ -120,6 +120,17 @@ GET /api/for-me?after=<seq>
   a message the person placed needs none. The view draws its own toasts: the project's page, with the app's, is hidden
   under it, so before this a failed send said nothing here.
 
+- **The first read is capped (w8980).** The view draws nothing of the projects ("Reading your projects…") until every
+  project's first /for-me has answered, or 2 s have passed and at least one has (`FIRST_READ_CAP_MS`, `stillWaiting` in
+  shared/masterChat.ts). Then it shows what answered: the chat's lines, or its first screen only once every project has
+  answered (never the empty first screen and then a full chat), and "Nothing waits on you in <the projects read>". A
+  project still out gets a quiet "Still reading <name>…" row in the chat and in Waiting. When it lands, its lines and
+  cards go after what is shown, where the row stood (`linePhase`: before the cap, the projects read in time, then the
+  ones read late, then every line since in time order), and the chat keeps its place with its "New messages" pill
+  instead of scrolling what the person reads away. The late set and the cap's time are held in the page
+  (web/src/master.ts `late`, `capAt`), never on the device. A reload of All projects keeps the project bar's place from
+  the first frame (web/src/components/ProjectTabs.tsx), so the bar's arrival no longer pushes the page down (a 0.026
+  layout shift before). Tests: server/masterChat.test.ts, e2e/masterCap.spec.ts (one project's /for-me held back).
 How cell projects behind the hub are reached: the page calls `/p/<id>/api/for-me` (Final Factory's is `/api/for-me`),
 through the hub's existing proxy (multi-project.md §4.2). The proxy checks the hub session and the grant, signs the
 person's identity, and the cell answers for that person. Remote cells on BEAST are reached the same way; the hub adds
@@ -245,6 +256,18 @@ it.
   head on a desktop and a sixth of a phone's chat, so it went. The hub's approval card says each answer once: its two
   options carried a second line that repeated the label. The project chat's own notices, dividers and button are as
   they were.
+- **A notice leads to its answer (w8979, ben).** A notice that stands for something waiting on the person is matched
+  to that project's card (`noticeLink`, shared/masterChat.ts): a needs-you notice to the wait or ask card of its
+  request (any such card for a digest), a permission notice to the permission card of the same worker session made no
+  later than 15 s after the notice and after that worker's previous permission notice (so an old notice never takes a
+  newer prompt's card), a delegation notice to its delegation card. While the card is there the row offers its answer
+  under it: a question's **Answer** (`master-line-<pid>-<seq>-answer-go`) brings the card into view, focuses it and washes it
+  amber for 2 s (`.master-card-marked`; a phone switches to the Waiting pane first); a permission's **Allow** and
+  **Deny** (`…-answer-allow`, `…-answer-deny`) post to that project's own `<base>/api/sessions/<sid>/permission`, so the
+  project checks the person's cookie as for every other act there (w8913). Once the card is gone the row says "No
+  longer waiting on you" (`…-done`) and offers nothing; a project not read yet draws neither. Every card carries
+  `data-card="<pid>:<key>"`. An opened question's "What it is", "After the answer", "Pull requests", "Look at" and "The
+  end of its last report" stand as small labels over their text (`labelParts`, shared/notices.ts).
 - **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
   is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
   `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project
@@ -284,7 +307,8 @@ No new hub-level ledger. Why (sourced from the code, 2026-12-09):
 - A second ledger would need a second dispatcher, its own machines and sandboxes view and its own close rules, and would
   split FF Factory's history in two. Nothing it would buy is asked for.
 
-What w8931 added:
+What w8931 added (w8945 since moved the portal's work out of the hub's project into the portal's own ledger, with the
+"FF Factory" entry and a portal chat for each portal owner, and the gate reads the portal grant: docs/multi-project.md §8.1 H3):
 
 - **The router** marks the hub's project "portal-wide work goes here" for a caller who is an owner there (an admin is one),
   set by the route from the caller's grants, never from the body. A message that names FF Factory (`FF Factory`,
@@ -359,7 +383,7 @@ so it asked a worker.
   Antigravity, OpenAI), machines and people. Bare "model", "plan" or "agent" are left out on purpose: those words come up in
   project work too. When the model router's one pick is the portal's own project, it counts as sure.
 - **The panel** (`web/src/components/MasterView.tsx`). When the router still asks, a person who holds the portal project
-  gets an **All projects (the portal)** choice first. It is marked recommended whenever the router leans to the portal (its
+  gets an **FF Factory (the portal)** choice first. It is marked recommended whenever the router leans to the portal (its
   pick, or "portal" in its reason; `portalLean`). No project button is highlighted as the default, and Final Factory is just
   one of them. The reason and the quoted message wrap in full, scrolling past 9 lines, with no ellipsis.
 - **A routing check: `GET /api/master/route?text=<message>`** answers where the All projects chat would send that message

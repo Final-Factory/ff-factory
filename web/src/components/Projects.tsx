@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, api, type Account, type AdminProject, type CellState, type PeopleView } from '../api';
+import { ApiError, api, type Account, type AdminProject, type CellState, type EnrolledMachine, type PeopleView } from '../api';
 import { PAGE_PATH } from '../base';
 import { logout, switchProject, toast, toastError, useStore } from '../store';
 import { inPage } from './ProjectTabs';
@@ -39,7 +39,7 @@ export function NoAccess() {
         ) : (
           <p className="dim">You have no projects yet. Ask the portal's admin to add you to one.</p>
         )}
-        <button type="button" onClick={() => void logout()}>
+        <button type="button" className="btn btn-outline" onClick={() => void logout()}>
           Sign out
         </button>
       </div>
@@ -114,11 +114,11 @@ export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: 
         <>
           <label>
             <span>Its address</span>
-            <input className="input input-sm mono" placeholder="http://100.x.y.z:8894" aria-label="Portal address" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
+            <input className="input input-sm mono" placeholder="e.g. http://100.x.y.z:8894" aria-label="Portal address" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
           </label>
           <label>
             <span>On machine</span>
-            <input className="input input-sm mono" placeholder="beast" aria-label="Machine it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+            <input className="input input-sm mono" placeholder="e.g. beast" aria-label="Machine it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
           </label>
           <p className="small dim">Its people and their passwords come in once it runs as this project's server (the ops worker switches it over).</p>
         </>
@@ -164,7 +164,7 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
  * there) and reserve (the agents it is owed there when it has work waiting). Assigning one starts the project's own daemon
  * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder.
  */
-function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise<void> }) {
+function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () => Promise<void>; enrolled?: EnrolledMachine[] }) {
   const [busy, setBusy] = useState(false);
   const [machine, setMachine] = useState('');
   const [cap, setCap] = useState(2);
@@ -216,7 +216,22 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           void act(() => api.assignMachine(p.id, id, { cap, reserve }), `Assigned ${id} to ${p.name}: its daemon there starts`);
         }}
       >
-        <input className="input input-sm mono" placeholder="Machine id" aria-label={`Machine to assign to ${p.name}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+        {/* w8986: a picker of the enrolled computers (one that cannot take it says why); free text only where none is listed. */}
+        {enrolled?.length ? (
+          <select className="input input-sm" aria-label={`Computer to assign to ${p.name}`} value={machine} onChange={(e) => setMachine(e.target.value)}>
+            <option value="">Pick a computer…</option>
+            {enrolled
+              .filter((m) => !(m.id in (p.machines ?? {})))
+              .map((m) => (
+                <option key={m.id} value={m.id} disabled={!!m.refusal} title={m.refusal}>
+                  {m.id}
+                  {m.refusal ? (m.refusal.includes('offline') ? ' (offline)' : m.refusal.startsWith('no machine') ? ' (not enrolled)' : ' (cannot take one yet)') : ''}
+                </option>
+              ))}
+          </select>
+        ) : (
+          <input className="input input-sm mono" placeholder="a computer's id, e.g. lothdesktop" aria-label={`Computer to assign to ${p.name}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+        )}
         <label>
           <span>Cap</span>
           <input className="input input-sm" type="number" inputMode="numeric" min={1} max={64} aria-label="Cap" value={cap} onChange={(e) => setCap(Math.max(1, Math.trunc(Number(e.target.value)) || 1))} />
@@ -225,7 +240,7 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           <span>Reserve</span>
           <input className="input input-sm" type="number" inputMode="numeric" min={0} max={cap} aria-label="Reserve" value={reserve} onChange={(e) => setReserve(Math.max(0, Math.trunc(Number(e.target.value)) || 0))} />
         </label>
-        <button type="submit" className="btn btn-sm btn-outline" disabled={busy || !/^[a-z0-9][a-z0-9-]{0,23}$/.test(id) || reserve > cap}>
+        <button type="submit" className="btn btn-sm btn-primary" disabled={busy || !/^[a-z0-9][a-z0-9-]{0,23}$/.test(id) || reserve > cap} title={id ? undefined : 'Pick a computer first'}>
           Assign
         </button>
       </form>
@@ -288,7 +303,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
                 </button>
               )}
             </div>
-            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} />}
+            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} enrolled={view.machines} />}
           </li>
         ))}
       </ul>
@@ -326,10 +341,12 @@ export function PeopleSettings() {
         if (e instanceof ApiError && (e.status === 403 || e.status === 404)) setView(null);
         else toastError(e);
       });
+  // w8986: only the portal's admin is answered (the route says 403 to anyone else): nobody else asks, so no refusal shows.
+  const admin = useStore((s) => !!s.tabsAdmin);
   useEffect(() => {
-    void load();
-  }, []);
-  if (!view) return null;
+    if (admin) void load();
+  }, [admin]);
+  if (!admin || !view) return null;
   const projects = view.projects.filter((p) => !p.archived);
 
   const save = async (a: Account, patch: { admin?: boolean; portal?: boolean; projects?: Record<string, UserRole> }) => {

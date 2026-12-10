@@ -218,6 +218,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
         </button>
       </TabRow>
 
+      {current === 'requests' && focus && <RequestNotFound work={app.work} id={focus} />}
       {current === 'requests' && <Requests app={app} work={work} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={totals.total} onMe={onMe} />}
       {current === 'waiting' && <WaitingTab app={app} now={now} />}
       {current === 'intake' && app.intake && <IntakeTab app={app} intake={app.intake} work={work} now={now} />}
@@ -294,6 +295,37 @@ function StateFilter({ live, picked, onChange, testId }: { live: ReadonlyMap<str
 }
 
 const pickedLabel = (picked: ReadonlySet<WorkLiveState>) => WORK_LIVE_STATES.filter((s) => picked.has(s)).map((s) => WORK_LIVE_LABEL[s].toLowerCase()).join(' or ');
+
+/**
+ * w8984: the address of a request the page does not hold (`#/dispatcher/w99999`) says so, once the ledger is in, rather
+ * than showing the list as if the link had worked. The page holds every open request and those closed in the last 3 days
+ * (AppState.work), so an older closed one is "not here", and only a number past the newest is "no such request".
+ */
+function RequestNotFound({ work, id }: { work?: WorkItem[]; id: string }) {
+  if (!work || work.some((w) => w.id === id)) return null;
+  const n = Number(id.slice(1));
+  const newest = work.reduce((m, w) => Math.max(m, Number(w.id.slice(1)) || 0), 0);
+  const never = work.length > 0 && n > newest;
+  return (
+    <div className="request-not-found" role="status" data-testid="request-not-found">
+      <Icon name="search" size={16} />
+      <p>
+        {never ? (
+          <>
+            There is no request <b>{id}</b> yet.
+          </>
+        ) : (
+          <>
+            Request <b>{id}</b> was not found: it is not open, and did not close in the last 3 days.
+          </>
+        )}
+      </p>
+      <button type="button" className="btn btn-sm btn-outline" onClick={() => navigate({ view: 'dispatcher' }, true)}>
+        Show all requests
+      </button>
+    </div>
+  );
+}
 
 function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe }: { app: AppState; work: WorkItem[]; open: WorkItem[]; stalled: WorkItem[]; closed: WorkItem[]; focus?: string; now: number; waiting: number; onMe: number }) {
   // Opened from a link, the list goes to the request, not back to where it was last scrolled (w7954): the kept place
@@ -644,6 +676,13 @@ function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = 
             {fromLink && (
               <span className="work-from-link" data-testid="work-from-link">
                 shown from link
+              </span>
+            )}
+            {/* w8945: a request in the portal's own ledger is FF Factory's work, not this project's; its news goes to the
+                portal owners' FF Factory chat in the All projects view. */}
+            {w.ledger === 'portal' && (
+              <span className="work-from-link" title="In the portal's own ledger: FF Factory's work, worked from the All projects view" data-testid={`work-portal-${w.id}`}>
+                FF Factory
               </span>
             )}
             {w.title}

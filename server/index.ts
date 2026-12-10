@@ -44,6 +44,7 @@ import { TestHistory, localRunKey, localRunTags, parseLocalRecord, queryTestHist
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
+import { moveOne, runPortalLedgerMigration } from './w8945PortalLedger.ts';
 import { parseNightlyReport } from './nightlyRules.ts';
 import { parseEscalation } from './escalationRules.ts';
 import { benchText, holdReason } from './placement.ts';
@@ -86,6 +87,7 @@ import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
+import { goneProbeChats } from './probeChat.ts';
 import { serveProbeStills } from './probeStills.ts';
 import { addRemoteProject, serveProjectAdds } from './projectAdd.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
@@ -97,9 +99,9 @@ import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson,
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
-import { clock, firstFree, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
+import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
-import { githubAuthority, ownerOnlyRepoOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
+import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
@@ -140,7 +142,7 @@ import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineL
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
-import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
+import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import { NoticeLog } from './cellNotices.ts';
 import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
@@ -1442,7 +1444,7 @@ const blockerWatch = new BlockerWatch({
     // Every session on the request counts too (its own requester, whoever messaged it), not only the request's people.
     const ok =
       !key ||
-      (githubAuthority({ cellMode: !!cfg.cellMode, people: requestPeople(w, tokenPersonForWork(cfg, w)), payer: identity.systemPayer().userId, roleOf: (u) => identity.get(u)?.role }) &&
+      (githubAuthority({ cellMode: !!cfg.cellMode, people: requestPeople(w, tokenPersonForWork(cfg, w)), payer: identity.systemPayer().userId, roleOf: (u) => portalRoleOf(identity.get(u)) }) &&
         (w.sessionIds ?? []).every((id) => agents.sessionGithubAuthority(id) !== false));
     return ok ? undefined : ownerOnlyWhy(key!, 'Merging a pull request of');
   },
@@ -1549,6 +1551,21 @@ runWaitsMigration({
   machines: [...store.machines.keys()],
   tell: (text) => agents.orchestrators.toDispatcher(text),
 });
+// Once, on the first start with w8945, at the hub: FF Factory's own requests move to the portal's ledger with their ids,
+// notes, chats, timers and wakes, after a backup; the plan and the counts before and after are in data/w8945-portal-ledger.md.
+if (!cfg.cellMode)
+  runPortalLedgerMigration({
+    dataDir: cfg.dataDir,
+    gameRepo: cfg.repo?.url,
+    items: () => [...store.work.values()],
+    move: (id, line) => {
+      const w = store.work.get(id);
+      if (!w) return;
+      moveOne(w, line, new Date());
+      store.putWork(w);
+    },
+    flush: () => store.flush(),
+  });
 blockerWatch.start();
 // w7754: a batch culprit's revert, in the game repo and ffu alike, is a pull request FF Factory opens and merges on green
 // (server/batchRevert.ts, docs/intake.md "Reverting a batch culprit"); what it cannot merge goes to the ops people.
@@ -1827,14 +1844,32 @@ route('GET', '/api/for-me', async (req, _p, url) => {
   if (!me) throw new HttpError(401, 'login required');
   // w8938 (server/forMePoll.ts): no transcript read and no ledger sort while nothing is new.
   // personalOf, not personalFor: a read makes no orchestrator for anyone.
-  const sources = { project: cfg.cellMode?.project ?? HUB_PROJECT, chat: forMeChat, waiting, orchestratorOf: (userId: string) => agents.orchestrators.personalOf(userId)?.info };
+  // w8945: `?ledger=portal`, the portal's own entry (its ledger and the person's portal orchestrator), at the hub for who
+  // holds the portal grant.
+  const portal = forPortal(url, me.userId);
+  const sources = { project: portal ? PORTAL_ENTRY : (cfg.cellMode?.project ?? HUB_PROJECT), chat: forMeChat, waiting, orchestratorOf: (userId: string) => agents.orchestrators.personalOf(userId, portal)?.info, portal };
   return forMe(sources, me, Number(url.searchParams.get('after') ?? 0));
 });
-// w8925: the person's own orchestrator here, made on first use as their chat page makes it, for the view's first message.
-route('POST', '/api/for-me/orchestrator', async (req) => {
+/** w8945: whether a for-me call asks for the portal's own entry; refused to anyone without the portal grant, and in a cell. */
+function forPortal(url: URL, userId: string): boolean {
+  if (url.searchParams.get('ledger') !== 'portal') return false;
+  if (cfg.cellMode || !agents.orchestrators.holdsPortal(userId)) throw new HttpError(403, 'the portal’s entry is for its owners, at the hub');
+  return true;
+}
+// w8983: the whole text of a line of the person's own chat that /api/for-me sent cut at LINE_MAX (8,000 characters).
+route('GET', '/api/for-me/line', async (req, _p, url) => {
   const me = auth.userInfo(auth.user(req));
   if (!me) throw new HttpError(401, 'login required');
-  const mine = agents.orchestrators.personalFor(me);
+  const mine = agents.orchestrators.personalOf(me.userId)?.info;
+  const text = mine ? forMeChat.whole(mine.id, Number(url.searchParams.get('seq'))) : undefined;
+  if (text === undefined) throw new HttpError(404, 'no such line in your chat here');
+  return { text };
+});
+// w8925: the person's own orchestrator here, made on first use as their chat page makes it, for the view's first message.
+route('POST', '/api/for-me/orchestrator', async (req, _p, url) => {
+  const me = auth.userInfo(auth.user(req));
+  if (!me) throw new HttpError(401, 'login required');
+  const mine = agents.orchestrators.personalFor(me, forPortal(url, me.userId));
   return { id: mine.info.id, status: mine.info.status };
 });
 // w8925 (docs/master-view.md §3): which of the caller's projects a message in the "All projects" chat is for. At the hub only;
@@ -1849,9 +1884,11 @@ route('POST', '/api/master/route', async (req) => {
   if (!text.trim()) throw new HttpError(400, 'text required');
   return masterRouter.route(username, text, routeHeld(username), body?.recent);
 });
-// w8931: the hub's project is where portal-wide work is filed, for an owner there (an admin is one) only.
+// w8931, w8945: portal-wide work goes to the portal's own entry (its ledger and orchestrator at the hub), for who holds
+// the portal grant (an admin always does); the hub's project is a project like the others.
 function routeHeld(username: string): RouteProject[] {
-  return projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name, recent: [], ...(t.id === HUB_PROJECT && t.role === 'owner' ? { portal: true } : {}) }));
+  const held = projects.tabsFor(auth, username).map((t): RouteProject => ({ id: t.id, name: t.name, recent: [] }));
+  return auth.ownsPortal(username) ? [...held, { id: PORTAL_ENTRY, name: PORTAL_ENTRY_NAME, recent: [], portal: true }] : held;
 }
 // w8936: where the All projects chat would send `text` for the caller by its rules alone (no model, nothing sent): a read,
 // so an orchestrator checks the live routing as its person with portal_action GET. `quick: null` means the model decides.
@@ -1900,7 +1937,9 @@ function grantsFrom(body: Record<string, unknown>): Grants {
 }
 route('GET', '/api/admin/people', async (req) => {
   adminOf(req);
-  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {} };
+  // w8986: the enrolled computers, each with why it cannot take a project now, so the admin picks one instead of typing an id.
+  const enrolled = machines.list().map((m) => ({ id: m.id, ...(machines.childDaemonsRefusal(m.id) ? { refusal: machines.childDaemonsRefusal(m.id) } : {}) }));
+  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled };
 });
 // w8936: who may open which project, for "can lothsahn log in to Wingman?" answered from the records (portal_action GET).
 // The admin sees every login and project; anyone else only their own projects and the logins that hold one (w8913).
@@ -2281,7 +2320,7 @@ function vaultClaudeStates(): VaultClaudeState[] {
   for (const list of gatePoolsRaw().values())
     for (const t of list) {
       const r = usage.refusedOf(`token:${t.entry.fingerprint}`);
-      out.push({ fingerprint: t.entry.fingerprint, label: poolLabel(t.view, t.priority), text: t.view.shown, ...(r ? { refused: { at: new Date(r.at).toISOString(), why: r.why } } : {}) });
+      out.push({ fingerprint: t.entry.fingerprint, label: poolLabel(t.view, t.priority), text: t.view.shown.replace(NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET), ...(r ? { refused: { at: new Date(r.at).toISOString(), why: r.why } } : {}) });
     }
   return out;
 }
@@ -3017,7 +3056,8 @@ route('DELETE', '/api/sessions/([\\w-]+)', async (req, [id]) => {
 
 /** A fresh conversation: your own orchestrator's (the default), or the dispatcher's (an owner only). */
 route('POST', '/api/orchestrator/reset', async (req) => {
-  const { which } = await readJson<{ which?: 'mine' | 'dispatcher' }>(req);
+  // w8945: 'portal', the person's portal orchestrator (who holds the portal grant).
+  const { which } = await readJson<{ which?: 'mine' | 'dispatcher' | 'portal' }>(req);
   const me = requesterOf(req);
   let id: string;
   let was: string | undefined;
@@ -3026,8 +3066,10 @@ route('POST', '/api/orchestrator/reset', async (req) => {
     was = agents.dispatcherId;
     id = agents.newDispatcher().info.id;
   } else {
-    was = agents.orchestrators.personalOf(me.userId)?.info.id;
-    id = agents.orchestrators.resetPersonal(me).info.id;
+    const portal = which === 'portal';
+    if (portal && !agents.orchestrators.holdsPortal(me.userId)) throw new HttpError(403, 'only a portal owner has a portal orchestrator');
+    was = agents.orchestrators.personalOf(me.userId, portal)?.info.id;
+    id = agents.orchestrators.resetPersonal(me, portal).info.id;
   }
   // A fresh conversation keeps its standing timers (server/timers.ts): they are the person's jobs, not the transcript's.
   if (was) agents.timers.rehome(was, id);
@@ -3463,7 +3505,16 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
     await cellInternal(
       {
         project: cellIdentity.project,
-        writePeople: (people) => auth.writeHubPeople(people),
+        writePeople: (people) => {
+          const r = auth.writeHubPeople(people);
+          const gone = goneProbeChats(
+            [...sessions.sessions.values()].map((h) => h.info),
+            new Set(people.map((p) => p.userId)),
+          );
+          for (const id of gone) sessions.remove(id);
+          if (gone.length) console.log(`cell mode: removed ${gone.length} chat(s) of probe logins the hub no longer lists`);
+          return r;
+        },
         closeUser: closeCellUser,
         applySettings: applyCellSettings,
         readJson: (r) => readJson(r, 256 * 1024),
@@ -4992,11 +5043,16 @@ setInterval(() => {
             const h = agents.orchestrators.personalOf(u);
             return h ? { id: h.info.id, status: h.info.status } : undefined;
           },
+          portalOf: (u) => {
+            const h = agents.orchestrators.personalOf(u, true);
+            return h ? { id: h.info.id, status: h.info.status } : undefined;
+          },
           removeSession: (id) => sessions.remove(id),
           pushEndpoints: (u) => notifier.list(u).map((x) => x.endpoint),
           unsubscribe: (e) => notifier.drop(e),
           memoryRoot,
           memoryDir: (u) => memoryDirFor(cfg, { orchestratorRole: 'personal', requestedBy: { userId: u, displayName: u } }, false),
+          portalMemoryDir: (u) => memoryDirFor(cfg, { orchestratorRole: 'personal', requestedBy: { userId: u, displayName: u }, portal: true }, false),
         },
         r,
       ),

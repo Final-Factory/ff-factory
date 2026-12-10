@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import type { AppState, SessionInfo } from '../shared/types.ts';
 import { appState, expect, go, isMobile, settle, signIn, test, uniq, useTool } from './fixtures.ts';
 
@@ -267,10 +267,13 @@ test.describe('with nothing waiting on anyone', () => {
     await page.goto('/#/dispatcher/waiting');
     const tab = page.getByTestId('waiting-tab');
     const title = tab.getByTestId('waiting-summary');
-    await expect(title).toHaveText('Nothing waits on input');
+    await expect(title).toBeVisible();
+    const shots = process.env.WAITING_SHOTS; // stills for a design review (w8983)
+    if (shots) await page.screenshot({ path: `${shots}/empty-tab-${isMobile(page) ? 'phone' : 'desktop'}.png` });
+    await expect(title).toHaveText('Nothing waits on you');
     await expect(tab).toHaveClass(/wp-empty/);
     await expect(tab.locator('.wp-empty-icon')).toBeVisible();
-    await expect(tab.locator('p')).toHaveText(['Questions and approvals that wait on a person show here, yours first.']);
+    await expect(tab.locator('p')).toHaveText(['Questions, approvals and permission prompts land here the moment an agent asks.']);
     // One state: no summary line over a heading with a zero and a second "nothing" line.
     await expect(tab.locator('h3')).toHaveCount(0);
     // In the middle of the tab, across and down.
@@ -280,5 +283,16 @@ test.describe('with nothing waiting on anyone', () => {
     const down = (at.y + at.height / 2 - box.y) / box.height;
     expect(down).toBeGreaterThan(0.3);
     expect(down).toBeLessThan(0.7);
+    // w8983 item 8: the Waiting on you panel says the same words under the same green check.
+    const mark = async (el: Locator) => el.locator('.wp-empty-icon').evaluate((e) => [getComputedStyle(e).backgroundColor, getComputedStyle(e).color, e.querySelector('svg') !== null]);
+    const tabMark = await mark(tab);
+    const tabNote = await tab.locator('p').allTextContents();
+    await page.goto('/#/waiting');
+    const panel = page.getByTestId('wp-empty');
+    await expect(panel).toBeVisible();
+    if (shots) await page.screenshot({ path: `${shots}/empty-panel-${isMobile(page) ? 'phone' : 'desktop'}.png` });
+    await expect(panel.locator('strong')).toHaveText('Nothing waits on you');
+    await expect(panel.locator('p')).toHaveText(tabNote);
+    expect(await mark(panel)).toEqual(tabMark);
   });
 });

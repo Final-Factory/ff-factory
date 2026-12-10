@@ -14,7 +14,7 @@ import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
-import { portalWorkProblem } from '../shared/portalWork.ts';
+import { isPortalWork, portalWorkProblem } from '../shared/portalWork.ts';
 import {
   subjectKeys,
   STRONG,
@@ -1074,29 +1074,56 @@ export class Orchestrators {
     this.confirmReportSubjects();
   }
 
-  /** A person's own orchestrator, if they have one yet. */
-  personalOf(userId: string): SessionHandle | undefined {
+  /**
+   * A person's own orchestrator, if they have one yet: the hub's project's, or (w8945, `portal`) their portal orchestrator,
+   * which works the portal's ledger (docs/multi-project.md §8.1 H3).
+   */
+  personalOf(userId: string, portal = false): SessionHandle | undefined {
     for (const h of this.sessions.sessions.values()) {
-      if (this.isPersonal(h.info) && h.info.requestedBy && same(h.info.requestedBy.userId, userId)) return h;
+      if (this.isPersonal(h.info) && !!h.info.portal === portal && h.info.requestedBy && same(h.info.requestedBy.userId, userId)) return h;
     }
     return undefined;
   }
 
-  /** A person's own orchestrator, made on first use (no process until it gets a message). */
-  personalFor(r: Requester): SessionHandle {
+  /**
+   * A person's own orchestrator, made on first use (no process until it gets a message). w8945: `portal` asks for their
+   * portal orchestrator, which only a holder of the portal grant has; for anyone else it is their project's.
+   */
+  personalFor(r: Requester, portal = false): SessionHandle {
+    const p = portal && this.holdsPortal(r.userId);
     return (
-      this.personalOf(r.userId) ??
-      this.sessions.create({ kind: 'orchestrator', orchestratorRole: 'personal', title: r.displayName, model: claudeModelOf(this.store.settings.model, r.userId) ?? this.d.cfg.orchestrator.model, permissionMode: 'default', options: this.d.options, requestedBy: asRequester(r) })
+      this.personalOf(r.userId, p) ??
+      this.sessions.create({ kind: 'orchestrator', orchestratorRole: 'personal', title: p ? `${r.displayName} · FF Factory` : r.displayName, model: claudeModelOf(this.store.settings.model, r.userId) ?? this.d.cfg.orchestrator.model, permissionMode: 'default', options: this.d.options, requestedBy: asRequester(r), ...(p ? { portal: true as const } : {}) })
     );
   }
 
+  /** w8945: whether a login holds the portal grant here (the hub's portal owners; never in a cell). */
+  holdsPortal(userId: string): boolean {
+    return !this.d.cfg.cellMode && !!this.d.identity.get(userId)?.portal;
+  }
+
+  /** w8945: whether request `id` is in the portal's ledger. */
+  inPortalLedger(id: string | undefined): boolean {
+    return !!id && this.store.work.get(id)?.ledger === 'portal';
+  }
+
+  /** w8945: the chat a person hears about request `w` in: their portal orchestrator for a portal request, else their own. */
+  chatAbout(r: Requester, w: Pick<WorkItem, 'ledger'> | undefined): SessionHandle {
+    return this.personalFor(r, w?.ledger === 'portal');
+  }
+
+  /** w8945: a person's orchestrators that exist (their project's and their portal one), for closing their cards. */
+  chatsOf(userId: string): SessionHandle[] {
+    return [this.personalOf(userId), this.personalOf(userId, true)].filter((h): h is SessionHandle => !!h);
+  }
+
   /** Start a person's conversation afresh: a new session in place of the old one (whose transcript goes). */
-  resetPersonal(r: Requester): SessionHandle {
-    const old = this.personalOf(r.userId);
+  resetPersonal(r: Requester, portal = false): SessionHandle {
+    const old = this.personalOf(r.userId, portal);
     if (old) this.sessions.remove(old.info.id);
     this.filed.delete(old?.info.id ?? '');
     this.tallies.delete(old?.info.id ?? '');
-    return this.personalFor(r);
+    return this.personalFor(r, portal);
   }
 
   /**
@@ -1171,7 +1198,7 @@ export class Orchestrators {
     const max = loopGuards(this.d.cfg).messages;
     if (!owners && n >= max) throw new Error(`${max} messages to ${to.displayName} since ${owner.displayName} or ${to.displayName} last wrote to their orchestrator; ask ${owner.displayName} before sending more`);
     const answered = answers ?? this.answersFor(chat.info.id, to, input.reply_to);
-    const target = this.personalFor(to);
+    const target = this.personalFor(to, !!chat.info.portal);
     const id = `pm-${this.now().getTime().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     // Sent as the harness's (a turn it starts is not the recipient's own), about the sender.
     // w5896: another person's words, relayed: they never pass as the recipient's own (turnRelayed).
@@ -1914,7 +1941,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const { w, h } = this.handUpCardFor(id, by);
     this.stamp(w, `${by.displayName} chose File on the card for its ${handUpsPending(w)} handed-up follow-ups (w5577)`);
     this.store.putWork(w);
-    const chat = this.personalFor(by);
+    const chat = this.chatAbout(by, w);
     let text: string;
     if (h.items.length) {
       text = this.fileFollowUps(chat, { request: w.id });
@@ -2201,14 +2228,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return told;
   }
 
-  /** Send each of these people's own orchestrators a harness message (made if missing; `existing`: only to one they have, w5921). */
+  /**
+   * Send each of these people's own orchestrators a harness message (made if missing; `existing`: only to one they have, w5921).
+   * w8945: a message about a request in the portal's ledger (the request it names first, as every work notice does) goes
+   * to their portal orchestrator, its new home, for who holds the portal grant.
+   */
   toPeople(people: readonly Requester[], text: string, existing = false) {
     const seen = new Set<string>();
+    const portal = this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
     for (const r of people) {
       if (seen.has(r.userId.toLowerCase())) continue;
       seen.add(r.userId.toLowerCase());
       try {
-        const to = existing ? this.personalOf(r.userId) : this.personalFor(r);
+        const to = existing ? this.personalOf(r.userId, portal && this.holdsPortal(r.userId)) : this.personalFor(r, portal);
         if (!to) continue;
         this.sessions.send(to.info.id, text, 'system', undefined, { requestedBy: asRequester(r) });
       } catch {
@@ -2783,9 +2815,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const title = input.title.replace(/\s+/g, ' ').trim();
     const brief = input.brief.trim();
     if (!title || !brief) throw new Error('give a title and a brief');
-    // w8931: portal-wide work (FF Factory itself) is the hub's, filed only for an owner of Final Factory or the admin.
-    const portal = portalWorkProblem({ repo: input.repo, title, brief, constraints: input.constraints }, { displayName: owner.displayName, role: this.d.identity.get(owner.userId)?.role, cell: !!this.d.cfg.cellMode }, this.d.cfg.repo?.url);
+    // w8931: portal-wide work (FF Factory itself) is the hub's, filed only for who holds the portal grant (w8945: the
+    // portal's owners, the admin among them). w8945: it goes to the portal's ledger, and so does all a portal orchestrator files.
+    const what = { repo: input.repo, title, brief, constraints: input.constraints };
+    const portal = portalWorkProblem(what, { displayName: owner.displayName, role: this.holdsPortal(owner.userId) ? 'owner' : 'member', cell: !!this.d.cfg.cellMode }, this.d.cfg.repo?.url, !!chat.info.portal);
     if (portal) throw new Error(portal);
+    const toPortal = !this.d.cfg.cellMode && (!!chat.info.portal || isPortalWork(what, this.d.cfg.repo?.url));
     // w5507: theirs only as their own words: a turn they started that nothing relayed joined, or their words quoted.
     const mine = this.turnOwnWords(chat, input.words);
     const human = mine.own;
@@ -2862,6 +2897,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       ...(scope ? { scope } : {}),
       needs: placed.needs,
       ...(input.repo?.trim() ? { repo: clip(input.repo.trim(), 120) } : {}),
+      ...(toPortal ? { ledger: 'portal' as const } : {}),
       ...(input.ledger_read ? { ledgerRead: { by: owner.displayName, at: now.toISOString() } } : {}),
       ...(input.spend_read ? { spendRead: { by: owner.displayName, at: now.toISOString() } } : {}),
       ...(input.report && (REPORT_KINDS as readonly string[]).includes(input.report) ? { report: { kind: input.report, at: now.toISOString(), by: owner.displayName, asked: human } } : {}),
@@ -3153,8 +3189,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // w3606: and so do those of the owner it waited on, when another owner moves it.
     if (w.humanAsked) {
       for (const p of [from, ...(forOwner ? before : [])].filter((r, i, all) => !same(r.userId, to.userId) && all.findIndex((x) => same(x.userId, r.userId)) === i)) {
-        const mine = this.personalOf(p.userId);
-        if (mine) this.closeAsks(mine.info.id, (a) => a.request === w.id);
+        for (const mine of this.chatsOf(p.userId)) this.closeAsks(mine.info.id, (a) => a.request === w.id);
       }
     }
     this.stamp(w, `${from.displayName} handed the question to ${to.displayName}${note ? `: ${note}` : ''}`);
@@ -3643,8 +3678,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * its card at 14:42 and the orchestrator's copy, filed under w6786 (#151470), stayed open, a card nobody could see.
    */
   private closeAsksAnsweredBy(person: Requester, w: WorkItem, note: string, record?: { question: string; asks: Ask[] }) {
-    const chat = this.personalOf(person.userId);
-    if (!chat) return;
+    for (const chat of this.chatsOf(person.userId)) this.closeAsksIn(chat, w, note, record);
+  }
+
+  private closeAsksIn(chat: SessionHandle, w: WorkItem, note: string, record?: { question: string; asks: Ask[] }) {
     const about = (chat.info.openAsks ?? []).filter((a) => a.request === w.id);
     const hit = about.filter((a) => asksAnsweredBy([a.ask], note).length);
     const go = hit.length ? hit : about.length === 1 ? about : [];
@@ -3671,8 +3708,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (r && !opts.keepRecord) r.answered = { by, at: this.now().toISOString(), ...(w.outcome ? { outcome: w.outcome } : {}) };
     let cards = 0;
     for (const p of asked) {
-      const chat = this.personalOf(p.userId);
-      if (chat) cards += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since);
+      for (const chat of this.chatsOf(p.userId)) cards += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since);
     }
     if (!asked.length) return { asked, line: `it settles the question asked at ${(q?.at ?? r!.at).slice(11, 16)} UTC (w3615)` };
     return { asked, line: `it settles the question that waited on ${names(asked)} (asked ${(q?.at ?? r!.at).slice(11, 16)} UTC): nothing waits on ${asked.length > 1 ? 'them' : 'their answer'} now${cards ? `, and ${cards > 1 ? `${cards} cards about it are` : 'their card about it is'} withdrawn` : ''} (w3615)` };
@@ -8933,8 +8969,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const title = clip(f.title.replace(/\s+/g, ' ').trim(), 120);
     const brief = f.task.trim();
     if (!title || !brief) throw new Error('a delegation needs a title and a task');
-    // w8931: portal-wide work only for an owner of Final Factory or the admin, and never from a project cell.
-    const portal = portalWorkProblem({ title, brief }, { displayName: f.owner.displayName, role: this.d.identity.get(f.owner.userId)?.role, cell: !!this.d.cfg.cellMode }, this.d.cfg.repo?.url);
+    // w8931: portal-wide work only for who holds the portal grant (w8945), and never from a project cell.
+    const portal = portalWorkProblem({ title, brief }, { displayName: f.owner.displayName, role: this.holdsPortal(f.owner.userId) ? 'owner' : 'member', cell: !!this.d.cfg.cellMode }, this.d.cfg.repo?.url);
     if (portal) throw new Error(portal);
     const lookbackMs = f.lookbackMs ?? DELEGATION_LOOKBACK_MS;
     const norm = normalizeTitle(title);
@@ -8964,6 +9000,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       constraints: delegationConstraints(f),
       priority: 'normal',
       relatedIds: [f.delegationId],
+      // w8945: portal-wide work goes to the portal's ledger.
+      ...(!this.d.cfg.cellMode && isPortalWork({ title, brief }, this.d.cfg.repo?.url) ? { ledger: 'portal' as const } : {}),
       keys,
       requestedBy: asRequester(f.owner),
       requesters,

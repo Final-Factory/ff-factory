@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { andList, atWork, failedRead, hotWait, legFor, masterPlaceholder, masterStarters, mergeRead, noneAnswers, opensAtLoad, readPace, settle, unreadNote, unreadSentence, waitingNone, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
+import { andList, atWork, failedRead, hotWait, legFor, masterPlaceholder, noticeLink, masterStarters, mergeRead, noneAnswers, opensAtLoad, readPace, settle, unreadNote, unreadSentence, waitingNone, linePhase, stillReading, stillWaiting, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
 import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import type { ForMe, ForMeCard, ForMeLine } from '../shared/forMe.ts';
 
@@ -229,6 +229,10 @@ test('masterPlaceholder: the box names whom a message reaches, and says so when 
   assert.equal(masterPlaceholder([stopped('Wingman')]), 'Wingman is not answering yet');
   // Before the projects are known the box reads as usual.
   assert.equal(masterPlaceholder([]), 'Message any of your projects');
+  // w8982: aimed at one project, or a reply to one of its lines, the box names that project.
+  assert.equal(masterPlaceholder([up('Final Factory'), up('Wingman')], { name: 'Wingman' }), 'Message Wingman');
+  assert.equal(masterPlaceholder([up('Final Factory'), up('Wingman')], { name: 'Wingman', reply: true }), 'Reply to Wingman');
+  assert.equal(masterPlaceholder([stopped('Final Factory'), stopped('Wingman')], { name: 'Wingman', reply: true }), 'No project is answering yet');
 });
 
 test('noneAnswers: the empty chat asks for no message while no project can take one', () => {
@@ -249,8 +253,9 @@ test('waitingNone: "nothing waits on you" is said only of projects that answered
   assert.equal(clear.tone, 'clear');
   assert.equal(clear.title, 'Nothing waits on you');
   // A person who holds no project has nothing waiting either.
-  assert.equal(clear.note, 'Questions, approvals and permission prompts from every project land here the moment an agent asks.');
-  assert.equal(waitingNone([up('Wingman')]).note, 'Questions, approvals and permission prompts from Wingman land here the moment an agent asks.');
+  // w8983 item 8: word for word the project panel's and the dispatcher tab's sentence.
+  assert.equal(clear.note, 'Questions, approvals and permission prompts land here the moment an agent asks.');
+  assert.equal(waitingNone([up('Wingman')]).note, clear.note);
   // No project: nothing waits, and no project is said to be watched (the plain check, not the green one).
   assert.deepEqual(waitingNone([]), { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' });
   // One answered, one did not: the claim names the one that answered, and the other is named with what happens next.
@@ -261,4 +266,55 @@ test('waitingNone: "nothing waits on you" is said only of projects that answered
   // None answered: nothing is known, and the page says it keeps trying.
   const unread = waitingNone([stopped('Wingman')]);
   assert.deepEqual(unread, { tone: 'unread', title: "Can't tell what waits on you", note: 'Wingman is not running. This page keeps trying, and what waits on you shows once it answers.' });
+});
+
+test('noticeLink (w8979): a notice leads to the card it stands for, and says when nothing of it waits', () => {
+  const work = (id: string) => ({ id, title: id, status: 'open', priority: 'normal', brief: '', requestedBy: { userId: 'ben', displayName: 'Ben' } }) as never;
+  const cards: ForMeCard[] = [
+    { kind: 'permission', key: 'p:r2', at: '2026-12-10T04:10:00Z', holds: true, sessionId: 's1', requestId: 'r2' },
+    { kind: 'delegation', key: 'd:dl1', at: '2026-12-10T04:00:00Z', holds: true, delegationId: 'dl1' },
+    { kind: 'wait', key: 'w:w12:q2', at: '2026-12-10T04:00:00Z', holds: true, ask: 'answer', mine: true, on: ['Ben'], text: '', w: work('w12') },
+  ];
+  // Before a read: nothing is known.
+  assert.equal(noticeLink({ kind: 'needs-you', workId: 'w12' }, undefined, '2026-12-10T04:00:00Z'), undefined);
+  // A question: its request's card (here its second part), or done once it has none.
+  assert.deepEqual(noticeLink({ kind: 'needs-you', workId: 'w12' }, cards, '2026-12-10T04:00:00Z'), { state: 'waiting', key: 'w:w12:q2' });
+  assert.deepEqual(noticeLink({ kind: 'needs-you', workId: 'w13' }, cards, '2026-12-10T04:00:00Z'), { state: 'done' });
+  // The digest names no one request: the project's first question.
+  assert.deepEqual(noticeLink({ kind: 'needs-you' }, cards, '2026-12-10T04:00:00Z'), { state: 'waiting', key: 'w:w12:q2' });
+  // A permission: the prompt of its worker made by the notice's time, with what Allow and Deny answer.
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, cards, '2026-12-10T04:10:01Z', '2026-12-10T04:01:00Z'), { state: 'waiting', key: 'p:r2', permission: { sessionId: 's1', requestId: 'r2' } });
+  // The worker's earlier notice (answered; the worker asked again since) does not offer to answer the new prompt.
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, cards, '2026-12-10T04:01:00Z'), { state: 'done' });
+  // Another worker's notice, and a worker with no prompt left.
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's2' }, cards, '2026-12-10T04:10:01Z'), { state: 'done' });
+  assert.deepEqual(noticeLink({ kind: 'delegation-request', requestId: 'dl1' }, cards, '2026-12-10T04:00:00Z'), { state: 'waiting', key: 'd:dl1' });
+  assert.deepEqual(noticeLink({ kind: 'delegation-request', requestId: 'dl9' }, cards, '2026-12-10T04:00:00Z'), { state: 'done' });
+  // Another person's message has no card.
+  assert.equal(noticeLink({ kind: 'person-message' }, cards, '2026-12-10T04:00:00Z'), undefined);
+});
+
+test('the first-read cap: after it, what answered shows, and the rest is "still reading" (w8980)', () => {
+  const out = (name: string) => ({ name, loaded: false });
+  // Before the cap a read still out holds the view on "Reading your projects…"; so does an unknown list, cap or not.
+  assert.equal(stillWaiting([up('Final Factory'), out('Wingman')], true, false), true);
+  assert.equal(stillWaiting([], false, true), true);
+  // After it, one answer is enough, but none is not.
+  assert.equal(stillWaiting([up('Final Factory'), out('Wingman')], true, true), false);
+  assert.equal(stillWaiting([out('Final Factory'), out('Wingman')], true, true), true);
+  assert.equal(stillWaiting([up('Final Factory'), up('Wingman')], true, false), false);
+  assert.equal(stillReading([up('A'), out('Wingman'), out('Legal')]), 'Still reading Wingman and Legal…');
+  assert.equal(stillReading([up('A')]), '');
+  // The Waiting list claims nothing of the project still out, and names it on the quiet row.
+  assert.deepEqual(waitingNone([up('Final Factory'), out('Wingman')], true, true), { tone: 'partial', title: 'Nothing waits on you in Final Factory', note: '', still: 'Still reading Wingman…' });
+  assert.equal(waitingNone([up('Final Factory'), out('Wingman')], true, false).tone, 'reading');
+  assert.deepEqual(waitingNone([up('Final Factory'), stopped('Lens'), out('Wingman')], true, true), { tone: 'partial', title: 'Nothing waits on you in Final Factory', note: 'Lens is not running. What waits on you there shows once it answers.', still: 'Still reading Wingman…' });
+  assert.equal(waitingNone([up('A'), up('B'), up('C'), up('D'), out('E')], true, true).title, 'Nothing waits on you in the 4 projects read');
+  // Lines: before the cap, time order; after it, the late project's earlier lines after the others', and new ones last.
+  const cap = '2026-12-10T10:00:02.000Z';
+  assert.equal(linePhase('2026-12-10T09:00:00.000Z', true, undefined), 0);
+  assert.equal(linePhase('2026-12-10T09:00:00.000Z', false, cap), 0);
+  assert.equal(linePhase('2026-12-10T08:00:00.000Z', true, cap), 1);
+  assert.equal(linePhase('2026-12-10T10:00:03.000Z', false, cap), 2);
+  assert.equal(linePhase('2026-12-10T10:00:03.000Z', true, cap), 2);
 });
