@@ -8,6 +8,7 @@ import { api } from './api';
 import { lsGet, lsSet, navigate, parseRoute } from './util';
 import { PAGE_PATH } from './base';
 import { currentProduct } from './brand';
+import { setMasterOpen } from './master';
 
 export const DEFAULT_PREFS: NotifyPrefs = { permission: true, person: true, turnEnd: true, error: true, standing: true, delegation: true, unity: true, host: true };
 
@@ -61,6 +62,15 @@ export function usePush(): PushState {
 
 let registration: ServiceWorkerRegistration | undefined;
 
+/**
+ * A notification the person tapped goes to its target in this project's page. w8938: the All projects view is closed
+ * first: it sits over the page, so the tap changed the page under it and showed nothing.
+ */
+function goTo(hash: string) {
+  setMasterOpen(false);
+  navigate(parseRoute(hash));
+}
+
 /** Register the service worker and learn whether this device is subscribed. Called once at boot. */
 export async function initNotifications() {
   void tellServiceWorker(state.off);
@@ -68,7 +78,7 @@ export async function initNotifications() {
   try {
     registration = await navigator.serviceWorker.register('/sw.js');
     navigator.serviceWorker.addEventListener('message', (e) => {
-      if (e.data?.type === 'navigate' && typeof e.data.hash === 'string') navigate(parseRoute(e.data.hash));
+      if (e.data?.type === 'navigate' && typeof e.data.hash === 'string') goTo(e.data.hash);
     });
     const sub = await registration.pushManager?.getSubscription();
     if (state.off) {
@@ -197,7 +207,7 @@ async function show(n: { title: string; body: string; url: string; tag: string }
   const note = new Notification(n.title, opts);
   note.onclick = () => {
     window.focus();
-    navigate(parseRoute(n.url));
+    goTo(n.url);
   };
 }
 

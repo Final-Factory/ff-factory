@@ -119,3 +119,15 @@ export function readPace(q: { seen: boolean; there: boolean; busy: boolean; last
   if (!q.seen) return awayMs;
   return q.there && q.busy ? hotWait(q.lastReadMs, calmMs) : calmMs;
 }
+
+/**
+ * w8938: does a page load come back to the All projects view this browser tab had open? Only a load that returns to where
+ * the person was: a reload (theirs, or the page's own after a deploy), or Back and Forward into the page. A load that goes
+ * somewhere (a link, a typed address, a bookmark, a notification that opens the page) shows its target: the view on top of
+ * it would hide the very thing the person asked for. `kind` is the load's PerformanceNavigationTiming type; a browser that
+ * does not say (undefined) keeps the view, as every load did before.
+ */
+export function opensAtLoad(stored: boolean, kind: string | undefined): boolean {
+  if (!stored) return false;
+  return kind === undefined || kind === 'reload' || kind === 'back_forward';
+}
