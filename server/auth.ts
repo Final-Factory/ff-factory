@@ -5,6 +5,7 @@ import { createHash, randomBytes, scrypt, timingSafeEqual, type ScryptOptions } 
 import type { UserInfo, UserRole } from '../shared/types.ts';
 import { checkArray, checkObject, isObject, readJsonCached, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
 import { clientAddress } from './clientAddress.ts';
+import { isProbeLogin } from './probeChat.ts';
 import { FailureTable, LoginTimer, SWEEP_MS, addressKey, addressRefused, quoteForLog, userWaitMs } from './loginThrottle.ts';
 import { DeviceLog, Devices, deviceCookie, deviceId, newDeviceId, type DeviceApproval, type DeviceLogEntry, type DeviceRecord, type DeviceView, type OwnerDeviceApproval } from './devices.ts';
 
@@ -68,6 +69,8 @@ interface UserRecord {
 export interface UserProfile {
   displayName?: string;
   role?: UserRole;
+  /** w8927: `fffctl user probe` making its throwaway login; any other caller is refused a probe-shaped name. Not stored. */
+  probe?: true;
 }
 
 /** w8913: the hub's own project, which every login held before projects existed. */
@@ -448,7 +451,10 @@ export class Auth {
     // w8913: "hub" is the name the hub signs its own calls to a cell with (cellIdentity.ts HUB_USER); no new login takes it.
     const old = all.find((u) => u.username === username);
     if (username.toLowerCase() === 'hub' && !old) throw new Error('username: "hub" is reserved');
-    const p = checkProfile(profile);
+    // w8927: a probe-shaped name gets the probe's canned chat (server/probeChat.ts), so only the probe makes one.
+    if (isProbeLogin(username) && !old && !profile.probe) throw new Error('username: probe-<8 hex digits> is reserved for fffctl user probe');
+    const { probe: _probe, ...asked } = profile;
+    const p = checkProfile(asked);
     const rec: UserRecord = { ...old, username, hash: await hashPassword(password), ...p };
     rec.role ??= old ? 'owner' : all.length ? 'member' : 'owner';
     if (!old) {

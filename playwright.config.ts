@@ -22,6 +22,8 @@ const IPAD = /ipad\.spec\.ts/;
 const PROVIDER = /provider\.spec\.ts/;
 // The intake (e2e/intake.spec.ts) likewise, with the Discord intake switched on (E2E_INTAKE=1).
 const INTAKE = /intake\.spec\.ts/;
+// The live browser checks of `fffctl user probe --browser` (e2e/probe, w8927) run against the live portal only.
+const PROBE = /[\\/]probe[\\/]/;
 // What Firefox runs (w1419): how images and clips show in a chat.
 const FIREFOX = /(images|video|ask)\.spec\.ts/;
 // Chrome on an Android phone runs only what a phone does differently (w1191; Ben, 2026-10-13: "I approve everything"):
@@ -91,7 +93,7 @@ export default defineConfig({
   projects: ACTIVE.map((p) => ({
     name: p.name,
     use: { ...p.use, baseURL: `http://127.0.0.1:${p.port}` },
-    ...(p.only ? { testMatch: p.only } : { testIgnore: [IPAD, PROVIDER, INTAKE] }),
+    ...(p.only ? { testMatch: p.only } : { testIgnore: [IPAD, PROVIDER, INTAKE, PROBE] }),
   })),
   webServer: ACTIVE.map((p) => ({
     command: 'node e2e/server.ts',

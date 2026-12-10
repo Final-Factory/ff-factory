@@ -67,10 +67,12 @@
 #   fffctl user admin ben --by ben     make Ben's login the portal's admin (w8913: "this is my portal, Ben"): Settings >
 #                                      People and every project. Only ben, only --by ben; --off and any other login are a
 #                                      person's (sudo fffctl user admin)
-#   fffctl user probe --projects IDS|none --by LOGIN
+#   fffctl user probe --projects IDS|none [--browser NAME] --by LOGIN
 #                                      the per-role check (w8913): a throwaway member login (probe-<hex>) holding those
 #                                      projects signs in at the running portal, its tabs and each project's gate are
-#                                      checked, and it is deleted; prints PASS or FAIL per check, never a password
+#                                      checked, and it is deleted; prints PASS or FAIL per check, never a password.
+#                                      --browser NAME (w8927): while signed in, the release's e2e/probe/NAME.spec.ts drives
+#                                      the portal in headless Chromium over loopback; its stills become attachments
 #   fffctl project list | project add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by ben
 #                                      the hub's projects (w8913): add-remote adds a portal already running on an enrolled
 #                                      machine as a project's remote cell, as Ben's Settings form does (his words, w8913:
@@ -418,15 +420,21 @@ case "${1:-help}" in
       probe)
         # w8913: the per-role check of the live portal; it makes and deletes a member login of its own, nothing else.
         # --like LOGIN: that probe login holds the projects LOGIN holds (a person's own login is never signed in).
-        if [ $# -eq 6 ] && [ "$3" = --like ] && [ "$5" = --by ]; then
-          [[ $4 =~ ^[A-Za-z0-9._-]{2,32}$ ]] || refuse "not a login id: '${4:0:40}'"
-          case "$6" in ben | lothsahn) ;; *) refuse "--by is ben or lothsahn, whose job this is (not '${6:0:40}')" ;; esac
-          exec "$FFFCTL" user probe --like "$4" --by "$6"
+        # w8927: --browser NAME, one of the release's own scripts (e2e/probe/NAME.spec.ts), run as that login.
+        how=${3:-} what=${4:-} browser=()
+        if [ $# -eq 8 ] && [ "$5" = --browser ] && [ "$7" = --by ]; then
+          [[ $6 =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || refuse "--browser is a script's name: letters, digits and dashes (not '${6:0:40}')"
+          browser=(--browser "$6")
+          set -- "$1" "$2" "$3" "$4" "$7" "$8"
         fi
-        [ $# -eq 6 ] && [ "$3" = --projects ] && [ "$5" = --by ] || refuse "user probe --projects IDS|none --by LOGIN, or user probe --like LOGIN --by LOGIN"
-        [[ $4 =~ ^(none|[a-z0-9][a-z0-9-]{1,31}(,[a-z0-9][a-z0-9-]{1,31}){0,15})$ ]] || refuse "--projects is project ids separated by commas, or none (not '${4:0:60}')"
+        [ $# -eq 6 ] && [ "$5" = --by ] || refuse "user probe --projects IDS|none [--browser NAME] --by LOGIN, or user probe --like LOGIN [--browser NAME] --by LOGIN"
         case "$6" in ben | lothsahn) ;; *) refuse "--by is ben or lothsahn, whose job this is (not '${6:0:40}')" ;; esac
-        exec "$FFFCTL" user probe --projects "$4" --by "$6"
+        case $how in
+          --like) [[ $what =~ ^[A-Za-z0-9._-]{2,32}$ ]] || refuse "not a login id: '${what:0:40}'" ;;
+          --projects) [[ $what =~ ^(none|[a-z0-9][a-z0-9-]{1,31}(,[a-z0-9][a-z0-9-]{1,31}){0,15})$ ]] || refuse "--projects is project ids separated by commas, or none (not '${what:0:60}')" ;;
+          *) refuse "user probe --projects IDS|none [--browser NAME] --by LOGIN, or user probe --like LOGIN [--browser NAME] --by LOGIN" ;;
+        esac
+        exec "$FFFCTL" user probe "$how" "$what" "${browser[@]}" --by "$6"
         ;;
       add)
         # w8913: a new member login of some projects, for Ben, the portal's admin, as Settings > Projects & People adds one
@@ -451,7 +459,7 @@ case "${1:-help}" in
         fi
         exec "$FFFCTL" user add "$3" --projects "$5" --by ben
         ;;
-      *) refuse "user list | user delete ID --by LOGIN | user admin ben --by ben | user probe --projects IDS|none|--like LOGIN --by LOGIN | user add ID --projects IDS [--name NAME] --by ben (an owner login, ben's or lothsahn's is a person's: sudo fffctl user delete)" ;;
+      *) refuse "user list | user delete ID --by LOGIN | user admin ben --by ben | user probe --projects IDS|none|--like LOGIN [--browser NAME] --by LOGIN | user add ID --projects IDS [--name NAME] --by ben (an owner login, ben's or lothsahn's is a person's: sudo fffctl user delete)" ;;
     esac
     ;;
   conf)

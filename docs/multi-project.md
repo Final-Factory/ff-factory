@@ -1103,3 +1103,26 @@ cell until that repo has a home the VM reaches.
   never ends or a cell that does not answer (502-504, not proven) fails. A tab it lacks gets no such check: it stays
   404, as if it were not there.
   Tests: server/w8913Probe.test.ts.
+
+  In a real browser (w8927, Ben: "let a worker drive a throwaway login in a real browser on the live portal"):
+  `fffctl user probe --projects IDS --browser NAME --by LOGIN` (or `--like LOGIN --browser NAME`). While the probe
+  login is still signed in, server/liveBrowser.ts runs the release's own `e2e/probe/NAME.spec.ts` (only a script of
+  that folder: letters, digits and dashes) with its config `e2e/probe/playwright.config.ts`: headless Chromium at a
+  desktop size (1440 x 900) and a phone size (Pixel 7), one worker, no retries, against the portal over loopback. The
+  session cookie goes to the browser as a storage-state file only fff reads, removed after. Each test and size is one
+  PASS or FAIL line beside the others. The stills the script saves go to the portal's attachment store through a
+  hand-off like the login delete's (server/probeStills.ts: `data/probe-stills/<id>/`, plain PNG names, no links) and
+  the command prints their attachment ids, which a worker reads with `fetch_attachment`. The login is deleted after,
+  whatever happened.
+  - The browser: the ops worker that runs the probe reaches no internet, so fff-update fetches the headless Chromium
+    of the release's own Playwright at each build, as the build account, into `$FFF_ROOT/app/browsers`
+    (`PLAYWRIGHT_BROWSERS_PATH`, passed by `fffctl user`); install.sh adds its libraries and fonts. A failed fetch
+    is a warning, never a failed release: the browser probe then says the browser is missing.
+  - No spend: a probe login (`probe-` and 8 hex digits, a name `auth.setUser` keeps for the probe) has no orchestrator.
+    A message to its own orchestrator is recorded as theirs and answered by the probe's line and a card
+    (server/probeChat.ts); answering the card records the answer and closes it. Nothing starts.
+  - `master-view` (the first script, e2e/probe/masterCheck.ts): with two or more projects it opens All projects
+    (w8925), sends one message to each project, sees it come back with the probe's reply, then answers each project's
+    card from Waiting on you and sees it go; with one project it checks there is no All projects tab. CI runs the
+    same check against its own portal (e2e/masterProbe.spec.ts), so a change that breaks it fails there first.
+  Tests: server/w8927ProbeBrowser.test.ts, e2e/masterProbe.spec.ts, deploy/vm/test/fff-ops.test.sh.
