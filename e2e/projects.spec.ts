@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { expect, isMobile, signIn, test } from './fixtures.ts';
+import { expect, isMobile, signIn, test, uniqDigits } from './fixtures.ts';
 
 // Logins of e2e/server.ts (importing it would start a server).
 const OUTSIDER = 'outsider';
@@ -118,7 +118,7 @@ test("a project's tab opens its own page, which says when the project is not run
 // request to root waits; archiving it takes its tab away. Only the admin sees the "+".
 test('the admin adds a project from the tab bar, and archives it', async ({ page }, info) => {
   // A cell id is at most 22 characters (server/projects.ts cellIdProblem): a short name per browser.
-  const name = `E2E ${info.project.name.startsWith('mobile') ? 'phone' : 'desk'} ${Date.now() % 1_000_000}`;
+  const name = `E2E ${info.project.name.startsWith('mobile') ? 'phone' : 'desk'} ${uniqDigits(6)}`;
   const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   await signIn(page, ADMIN, ADMIN_PASSWORD);
   await page.goto('/');
@@ -128,20 +128,27 @@ test('the admin adds a project from the tab bar, and archives it', async ({ page
   await expect(form.getByLabel('Project id')).toHaveValue(id);
   await still(page, 'admin-add');
   await form.getByRole('button', { name: 'Add project' }).click();
-  await expect(page).toHaveURL(new RegExp(`/p/${id}/$`));
-  await expect(page.getByTestId('project-down').locator('h1')).toHaveText(`${name} is not running`, { useInnerText: true });
-  await expect(page.getByTestId(`project-tab-${id}`)).toHaveAttribute('aria-current', 'page');
-  const view = await (await page.request.get('/api/admin/people')).json();
-  expect(view.cells[id]).toEqual({ pending: 'create' });
-  expect(view.projects.find((p: { id: string }) => p.id === id).cell.port).toBeGreaterThanOrEqual(7411);
-  // The same id again is refused.
-  expect((await page.request.post('/api/admin/projects', { data: { id, name } })).status()).toBe(400);
-  // Archived: no tab, and the request to root is now to stop it.
-  expect((await page.request.put(`/api/admin/projects/${id}`, { data: { archived: true } })).status()).toBe(200);
-  await page.goto('/');
-  await expect(page.getByTestId('project-tabs')).toBeVisible();
-  await expect(page.getByTestId(`project-tab-${id}`)).toHaveCount(0);
-  expect((await (await page.request.get('/api/admin/people')).json()).cells[id]).toEqual({ pending: 'archive' });
+  // w8987: the server keeps it across runs; a run cut off before the archive below left a live project in the admin's bar.
+  let archived = false;
+  try {
+    await expect(page).toHaveURL(new RegExp(`/p/${id}/$`));
+    await expect(page.getByTestId('project-down').locator('h1')).toHaveText(`${name} is not running`, { useInnerText: true });
+    await expect(page.getByTestId(`project-tab-${id}`)).toHaveAttribute('aria-current', 'page');
+    const view = await (await page.request.get('/api/admin/people')).json();
+    expect(view.cells[id]).toEqual({ pending: 'create' });
+    expect(view.projects.find((p: { id: string }) => p.id === id).cell.port).toBeGreaterThanOrEqual(7411);
+    // The same id again is refused.
+    expect((await page.request.post('/api/admin/projects', { data: { id, name } })).status()).toBe(400);
+    // Archived: no tab, and the request to root is now to stop it.
+    expect((await page.request.put(`/api/admin/projects/${id}`, { data: { archived: true } })).status()).toBe(200);
+    archived = true;
+    await page.goto('/');
+    await expect(page.getByTestId('project-tabs')).toBeVisible();
+    await expect(page.getByTestId(`project-tab-${id}`)).toHaveCount(0);
+    expect((await (await page.request.get('/api/admin/people')).json()).cells[id]).toEqual({ pending: 'archive' });
+  } finally {
+    if (!archived) await page.request.put(`/api/admin/projects/${id}`, { data: { archived: true } }).catch(() => undefined);
+  }
 });
 
 test('only the admin adds projects', async ({ page }) => {

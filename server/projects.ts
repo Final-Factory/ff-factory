@@ -57,6 +57,11 @@ export interface ProjectTab {
   path: string;
   /** w8913 S2c: how many things wait on this login there (its "Waiting on you"); absent when its cell has not said lately. */
   waiting?: number;
+  /**
+   * w8987: the hub has no way to its cell now (no route in projects.json), so every read of it would be the hub's 503. The
+   * All projects view reads no such project and shows it not running: each failed read was an error in the browser's console.
+   */
+  down?: true;
 }
 
 /** Where the hub reaches a routable cell. */

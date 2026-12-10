@@ -1100,7 +1100,9 @@ function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
 function tabsWithCounts(user: string) {
   return projects.tabsFor(auth, user).map((t) => {
     const waiting = t.id === HUB_PROJECT && !cfg.cellMode ? waitingCounts([user])[user] : cellProxy?.badgeOf(t.id, user);
-    return waiting === undefined ? t : { ...t, waiting };
+    // w8987: a project the hub has no way to (ProjectTab.down): the All projects view does not read it.
+    const down = !cfg.cellMode && t.id !== HUB_PROJECT && !projects.cellOf(t.id);
+    return { ...t, ...(waiting === undefined ? {} : { waiting }), ...(down ? { down: true as const } : {}) };
   });
 }
 // The portal VM's agents as their own OS account (w5598, server/agentAccount.ts): the owner's setting ("warn" while unset;

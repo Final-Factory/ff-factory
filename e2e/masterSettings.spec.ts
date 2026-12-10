@@ -70,6 +70,13 @@ test("a member sees no portal settings", async ({ page }) => {
  * Portal settings and no vault until the admin ticks Portal on its card, then both, from All projects; untick, none again.
  */
 test("the admin gives and takes the portal grant; an owner of one project without it sees no portal settings", async ({ browser }) => {
+  const adminCtx = await browser.newContext();
+  const admin = await adminCtx.newPage();
+  await signIn(admin, ADMIN, ADMIN_PASSWORD);
+  // w8987: Keeper's grant is the server's, kept across runs: a run cut off while it was given left it given, and every run
+  // after failed here. Put it back through the API first and last, so this test starts from the seed whatever ran before.
+  const takeGrant = async () => expect((await admin.request.put(`/api/admin/people/${KEEPER}`, { data: { portal: false } })).status()).toBe(200);
+  await takeGrant();
   const keeperCtx = await browser.newContext();
   const keeper = await keeperCtx.newPage();
   await signIn(keeper, KEEPER, KEEPER_PASSWORD);
@@ -80,9 +87,6 @@ test("the admin gives and takes the portal grant; an owner of one project withou
   // One project and no portal grant: no tab bar, so no way to Portal settings.
   await expect(keeper.getByTestId('portal-settings-open')).toHaveCount(0);
 
-  const adminCtx = await browser.newContext();
-  const admin = await adminCtx.newPage();
-  await signIn(admin, ADMIN, ADMIN_PASSWORD);
   await admin.goto('/');
   let sheet = await openPortalSettings(admin);
   const own = sheet.getByTestId('person-portal-boss');
@@ -96,7 +100,8 @@ test("the admin gives and takes the portal grant; an owner of one project withou
   try {
     await toggle.click();
     await expect(toggle).toBeChecked();
-    expect(await cards()).toEqual(before);
+    // Only the cards that were there: peopleList.spec adds a person on this server at the same time (w8987).
+    expect((await cards()).filter((c) => before.includes(c))).toEqual(before);
     expect(await portalFlag()).toBe(true);
     expect((await keeper.request.get('/api/vault')).status()).toBe(200);
     await keeper.reload();
@@ -104,12 +109,15 @@ test("the admin gives and takes the portal grant; an owner of one project withou
     await expect(keeperSheet.getByTestId('vault')).toBeVisible();
     await expect(keeperSheet.getByTestId('devices')).toBeVisible();
     await expect(keeperSheet.getByTestId('people-admin')).toHaveCount(0);
-  } finally {
+    // The admin takes it back on the card.
     await admin.reload();
     sheet = await openPortalSettings(admin);
     const t = sheet.getByTestId(`person-portal-${KEEPER}`);
-    if (await t.isChecked()) await t.click();
+    await expect(t).toBeChecked();
+    await t.click();
     await expect(t).not.toBeChecked();
+  } finally {
+    await takeGrant();
   }
   expect(await portalFlag()).toBe(false);
   expect((await keeper.request.get('/api/vault')).status()).toBe(403);

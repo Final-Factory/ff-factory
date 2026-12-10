@@ -24,6 +24,8 @@ export interface MasterProject {
   /** The last read failed: why, shown on that project's chip. */
   error?: string;
   loaded: boolean;
+  /** w8987: the hub has no way to it (ProjectTab.down): it is not read, so a stopped project logs no failed load. */
+  down?: boolean;
 }
 
 export interface MasterState {
@@ -70,7 +72,9 @@ export function setProjects(tabs: readonly ProjectTab[]) {
   const next = tabs.map((t): MasterProject => {
     const base = t.path === '/' ? '' : t.path.replace(/\/$/, '');
     const was = old.get(t.id);
-    return was && was.base === base ? { ...was, name: t.name, path: t.path } : { id: t.id, name: t.name, base, path: t.path, orchestrator: null, chat: [], cards: [], recent: [], loaded: false };
+    const down = !!t.down;
+    if (was && was.base === base && was.name === t.name && was.path === t.path && !!was.down === down) return was;
+    return was && was.base === base ? { ...was, name: t.name, path: t.path, down } : { id: t.id, name: t.name, base, path: t.path, orchestrator: null, chat: [], cards: [], recent: [], loaded: false, down };
   });
   if (next.length === state.projects.length && next.every((p, i) => p === state.projects[i])) return;
   emit({ projects: next });
@@ -114,6 +118,8 @@ const lastReadMs = new Map<string, number>();
 async function read(id: string) {
   const p = state.projects.find((x) => x.id === id);
   if (!p) return;
+  // w8987: the hub said it has no way to this project; the tab bar's next answer (each minute) says when it has.
+  if (p.down) return patch(id, (q) => failedRead(q, 'not running'));
   const after = p.chat.at(-1)?.seq ?? 0;
   const t0 = performance.now();
   try {

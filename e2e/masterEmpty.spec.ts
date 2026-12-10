@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { BOX, boxText, expect, expectNoHorizontalOverflow, signIn, test } from './fixtures.ts';
+import { BOX, boxText, cellsUp, expect, expectNoHorizontalOverflow, signIn, test } from './fixtures.ts';
 
 // A login of e2e/server.ts (importing it would start a server): a member of Final Factory and of Wingman.
 const JUGGLER = 'juggler';
@@ -17,13 +17,16 @@ test.describe('the All projects view with nothing in it', () => {
 
   type Answer = 'empty' | 'stopped' | { cards: unknown[] };
   /** Each project's read answers as told: nothing yet, its cell not running (the hub's 503), or cards. */
-  const reads = (page: Page, answers: { ff: Answer; wingman: Answer }) =>
-    page.route(/\/api\/for-me/, (route) => {
+  const reads = async (page: Page, answers: { ff: Answer; wingman: Answer }) => {
+    // Wingman's cell does not run here; its reads are answered below, as a cell that runs (or one stopped behind its route).
+    await cellsUp(page);
+    await page.route(/\/api\/for-me/, (route) => {
       const wg = new URL(route.request().url()).pathname.includes('/p/wingman/');
       const a = wg ? answers.wingman : answers.ff;
       if (a === 'stopped') return route.fulfill({ status: 503, json: { error: 'the project is not running' } });
       return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: 'o', status: 'idle' }, chat: [], cards: a === 'empty' ? [] : a.cards, recent: [] } });
     });
+  };
   const open = async (page: Page) => {
     await signIn(page, JUGGLER, JUGGLER_PASSWORD);
     await page.goto('/');
@@ -205,13 +208,14 @@ test.describe('the All projects view with nothing in it', () => {
   });
 
   test('one project: the screen and the box name it, and there is no project to pick', async ({ page }) => {
+    // First: the route set last answers first, and this one's tab bar is the one with one project.
+    await reads(page, { ff: 'empty', wingman: 'empty' });
     await page.route('**/api/projects', async (route) => {
       if (route.request().method() !== 'GET') return route.continue();
       const res = await route.fetch();
       const body = (await res.json()) as { projects: { id: string }[] };
       await route.fulfill({ response: res, json: { ...body, projects: body.projects.filter((p) => p.id === 'final-factory') } });
     });
-    await reads(page, { ff: 'empty', wingman: 'empty' });
     // The portal's admin sees the bar and All projects with one project too.
     await signIn(page, 'boss', 'e2e-password-975');
     await page.goto('/');

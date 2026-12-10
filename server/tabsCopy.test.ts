@@ -62,3 +62,11 @@ test('tabsCopy: a stored tab points at its own project page and nowhere else (w8
   assert.equal(withTab(FF), undefined);
   assert.equal(withTab({ ...WINGMAN, path: '/' }), undefined);
 });
+
+test('tabsCopy: a project the hub has no way to stays down in the copy, so a reload reads it no sooner (w8987)', () => {
+  const down = { ...BAR, projects: [FF, { ...WINGMAN, down: true }] };
+  assert.equal(readTabsCopy(tabsCopy('ben', down), 'ben')?.projects[1].down, true);
+  assert.equal(readTabsCopy(tabsCopy('ben', { ...BAR, projects: [FF, { ...WINGMAN, down: false }] }), 'ben')?.projects[1].down, undefined);
+  const bad = stored((r) => ((r.projects as { down?: unknown }[])[1].down = 'yes'));
+  assert.equal(readTabsCopy(bad, 'ben'), undefined);
+});

@@ -1,5 +1,5 @@
 import type { Locator } from '@playwright/test';
-import { BOX, boxText, expect, expectNoHorizontalOverflow, signIn, test } from './fixtures.ts';
+import { BOX, boxText, cellsUp, expect, expectNoHorizontalOverflow, signIn, test, uniqDigits } from './fixtures.ts';
 import { fakeVoice } from './voice.ts';
 
 // Logins of e2e/server.ts (importing it would start a server).
@@ -33,7 +33,7 @@ test('a login of two projects opens All projects, sends to one, and goes back wi
   await expect(composer.getByRole('button', { name: 'Dictate' })).toBeVisible();
   await expect(page.getByTestId('master-to').locator('option[value="wingman"]')).toHaveAttribute('disabled', '');
 
-  const words = `master view e2e ${Date.now()}`;
+  const words = `master view e2e ${uniqDigits(12)}`;
   await page.getByTestId('master-to').selectOption('final-factory');
   await composer.locator('.composer-input').fill(words);
   await composer.getByRole('button', { name: 'Send', exact: true }).click();
@@ -55,6 +55,30 @@ test('a login of two projects opens All projects, sends to one, and goes back wi
   await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
   expect(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed)).toBe(1);
   expect(loads, 'no page load').toEqual([]);
+});
+
+/**
+ * w8987: a stopped project (Wingman has no cell here) is shown not running and never read: each read of it was the hub's
+ * 503, and the browser logged every one as an error ("Failed to load resource"), 2 to 3 a minute in the view.
+ */
+test('a stopped project in All projects logs nothing in the browser', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
+  // Playwright's WebKit does not know the viewport's interactive-widget key (Safari on a phone does), and says so.
+  page.on('console', (m) => m.type() === 'error' && !/interactive-widget/.test(m.text()) && errors.push(`console: ${m.text()}`));
+  page.on('response', (r) => r.status() >= 500 && errors.push(`${r.status()} ${r.url()}`));
+  await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+  await page.goto('/');
+  expect(((await (await page.request.get('/api/projects')).json()) as { projects: { id: string; down?: boolean }[] }).projects.find((p) => p.id === 'wingman')?.down).toBe(true);
+  await page.getByTestId('project-tab-all').click();
+  await expect(page.getByTestId('master-project-wingman')).toHaveClass(/down/);
+  await expect(page.getByTestId('master-to').locator('option[value="wingman"]')).toHaveAttribute('disabled', '');
+  // Two rounds of the 4 s reads, and a reload that draws the bar from its saved copy first.
+  await page.waitForTimeout(9000);
+  await page.reload();
+  await expect(page.getByTestId('master-project-wingman')).toHaveClass(/down/);
+  await page.waitForTimeout(5000);
+  expect(errors).toEqual([]);
 });
 
 /**
@@ -128,7 +152,7 @@ test('the All projects box dictates with the chat mic', async ({ page, browserNa
   const bar = composer.locator('.dictation-bar');
   await expect(bar).toBeVisible();
   await expect(composer.getByRole('button', { name: 'Stop dictation' })).toHaveAttribute('aria-pressed', 'true');
-  const words = `renew the domain ${Date.now()}`;
+  const words = `renew the domain ${uniqDigits(12)}`;
   await page.evaluate((t) => (window as unknown as { __speech: { say(t: string, f: boolean): void } }).__speech.say(t, true), words);
   await bar.getByRole('button', { name: 'Done' }).click();
   await expect(bar).toBeHidden();
@@ -152,6 +176,7 @@ test('the All projects chat names a speaker once per run, shows For you, and rep
     { seq: 2, at: at(1), from: 'orchestrator', text: 'Second from Final Factory, same run.' },
     { seq: 3, at: at(3), from: 'orchestrator', forYou: true, text: 'Shall I renew the domain?' },
   ];
+  await cellsUp(page);
   await page.route(/\/api\/for-me/, (route) => {
     const u = new URL(route.request().url());
     const after = Number(u.searchParams.get('after') ?? 0);
@@ -189,6 +214,7 @@ test('a message shows at once, says where it goes, and its answer does not wait 
   const ff: { seq: number; at: string; from: string; text: string }[] = [{ seq: 1, at: new Date(t0).toISOString(), from: 'orchestrator', text: 'Earlier from Final Factory.' }];
   let status = 'idle';
   const readsAtWork: number[] = [];
+  await cellsUp(page);
   await page.route(/\/api\/for-me/, (route) => {
     const u = new URL(route.request().url());
     const after = Number(u.searchParams.get('after') ?? 0);
@@ -203,7 +229,7 @@ test('a message shows at once, says where it goes, and its answer does not wait 
   };
   const routed = gate();
   const posted = gate();
-  const words = `make the settings button a gear ${Date.now()}`;
+  const words = `make the settings button a gear ${uniqDigits(12)}`;
   await page.route('**/api/master/route', async (route) => {
     await routed.wait;
     await route.fulfill({ json: { projects: ['final-factory'], sure: true, why: 'it names the portal’s settings', by: 'model' } });
@@ -284,6 +310,7 @@ test('a notice in the All projects chat reads as a sentence, and opens to the pe
     { seq: 4, at: at(40), from: 'orchestrator', text: 'Both are in.' },
   ];
   const WG = [{ seq: 1, at: at(5), from: 'notice', text: PERSON }];
+  await cellsUp(page);
   await page.route(/\/api\/for-me/, (route) => {
     const u = new URL(route.request().url());
     const after = Number(u.searchParams.get('after') ?? 0);
@@ -364,6 +391,7 @@ test('the All projects chat fades out at its foot, under the jump button, and ne
     from: 'orchestrator',
     text: `Line ${i + 1} of the night's report, long enough to fill a row of the chat.`,
   }));
+  await cellsUp(page);
   await page.route(/\/api\/for-me/, (route) => {
     const u = new URL(route.request().url());
     const after = Number(u.searchParams.get('after') ?? 0);
@@ -431,6 +459,7 @@ test('pictures in the All projects view are read from their own project and open
     text: 'Which hero image should the landing page use?',
     w: { id: 'w112', title: 'The landing page for launch', status: 'open', priority: 2, question: 'Which hero image should the landing page use?', brief: 'The launch page.', requestedBy: [{ userId: JUGGLER, displayName: 'Juggler' }], needsYou },
   };
+  await cellsUp(page);
   await page.route(/\/api\/for-me/, (route) => {
     const u = new URL(route.request().url());
     const after = Number(u.searchParams.get('after') ?? 0);
@@ -552,6 +581,7 @@ test('a portal message goes to the hub; the panel offers the portal and shows th
  */
 test('a pick closes the panel at once, and a send that fails brings it back', async ({ page }) => {
   const ff: { seq: number; at: string; from: string; text: string }[] = [];
+  await cellsUp(page);
   await page.route(/\/api\/for-me/, (route) => {
     const u = new URL(route.request().url());
     const after = Number(u.searchParams.get('after') ?? 0);
@@ -559,7 +589,7 @@ test('a pick closes the panel at once, and a send that fails brings it back', as
     return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: 'o', status: 'idle' }, chat: wg ? [] : ff.filter((l) => l.seq > after), cards: [], recent: [] } });
   });
   await page.route('**/api/master/route', (route) => route.fulfill({ json: { projects: [], sure: false, why: 'It could be for either.', by: 'model' } }));
-  const words = `tidy the release notes ${Date.now()}`;
+  const words = `tidy the release notes ${uniqDigits(12)}`;
   let fail = true;
   let open!: () => void;
   const posted = new Promise<void>((r) => (open = r));

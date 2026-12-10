@@ -24,6 +24,8 @@ export interface TabCopy {
   role: 'owner' | 'member';
   path: string;
   waiting?: number;
+  /** w8987: the hub has no way to its cell now (server/projects.ts ProjectTab.down). */
+  down?: boolean;
 }
 
 export interface TabsCopy {
@@ -44,7 +46,7 @@ export function tabsCopy(user: string, tabs: TabsCopy): string {
 }
 
 function tabOf(t: TabCopy): TabCopy {
-  return { id: t.id, name: t.name, role: t.role, path: t.path, ...(t.waiting ? { waiting: t.waiting } : {}) };
+  return { id: t.id, name: t.name, role: t.role, path: t.path, ...(t.waiting ? { waiting: t.waiting } : {}), ...(t.down ? { down: true } : {}) };
 }
 
 /**
@@ -79,11 +81,12 @@ export function readTabsCopy(raw: string | null | undefined, user: string | unde
 
 function readTab(p: unknown): TabCopy | undefined {
   if (!p || typeof p !== 'object') return undefined;
-  const t = p as { id?: unknown; name?: unknown; role?: unknown; path?: unknown; waiting?: unknown };
+  const t = p as { id?: unknown; name?: unknown; role?: unknown; path?: unknown; waiting?: unknown; down?: unknown };
   if (typeof t.id !== 'string' || !ID.test(t.id)) return undefined;
   if (typeof t.name !== 'string' || !t.name || t.name.length > MAX_NAME) return undefined;
   if (t.role !== 'owner' && t.role !== 'member') return undefined;
   if (t.path !== '/' && t.path !== `/p/${t.id}/`) return undefined;
   if (t.waiting !== undefined && (typeof t.waiting !== 'number' || !Number.isInteger(t.waiting) || t.waiting < 0)) return undefined;
-  return { id: t.id, name: t.name, role: t.role, path: t.path, ...(t.waiting ? { waiting: t.waiting } : {}) };
+  if (t.down !== undefined && typeof t.down !== 'boolean') return undefined;
+  return { id: t.id, name: t.name, role: t.role, path: t.path, ...(t.waiting ? { waiting: t.waiting } : {}), ...(t.down ? { down: true } : {}) };
 }

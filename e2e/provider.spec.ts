@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { appState, expect, expectNoHorizontalOverflow, expectPaneTitle, go, openSidebar, test, uniq, useTool } from './fixtures.ts';
+import { appState, expect, expectNoHorizontalOverflow, expectPaneTitle, go, openSidebar, test, uniq, uniqDigits, useTool } from './fixtures.ts';
 import { E2E_PROVIDER_TOKEN, MockConnector, SAMPLE_CLASSES, SAMPLE_CONVERSATION_ANSWER, SAMPLE_CONVERSATIONS, SAMPLE_INTAKE } from './mockConnector.ts';
 
 test('FFBox: the card follows the connector, and its page lists capacity, conversations and intake reports', async ({ authed: page, request }) => {
@@ -117,7 +117,7 @@ test('FFBox protocol 2: the handshake, a board_check by thread key, and an ffbox
   const base = test.info().project.use.baseURL!;
   const tag = uniq('ledger');
   // A Discord thread id unique to this run, so a reused server's ledger cannot answer for it.
-  const thread = String(1554582984567562253n + BigInt(Date.now() % 1_000_000) * 1000n + BigInt(Math.floor(Math.random() * 1000)));
+  const thread = String(1554582984567562253n + BigInt(uniqDigits(9)));
   const me = await appState(page.request);
   // The request is the work for that thread: its subjects say so (a brief's link alone is a reference, w343).
   const link = `https://discord.com/channels/530867164866150410/${thread}`;
@@ -158,7 +158,7 @@ test("Max's escalations: only an ffbox-scoped key files, the body is checked, an
   const ffboxKey = fs.readFileSync(path.join(dir, 'ffbox-key.txt'), 'utf8').trim();
   const mateKey = fs.readFileSync(path.join(dir, 'teammate-key.txt'), 'utf8').trim();
   const tag = uniq('esc');
-  const thread = String(1554888928090263565n + BigInt(Date.now() % 1_000_000) * 1000n + BigInt(Math.floor(Math.random() * 1000)));
+  const thread = String(1554888928090263565n + BigInt(uniqDigits(9)));
   const body = {
     v: 1, ref: `conv-${tag}-turn-1`, conversation: `c${tag}`, kind: 'design', maxClass: 'needs-human',
     title: `Attack waves have no size cap ${tag}`, diagnosis: 'Each camp spends its whole budget on one wave.',
@@ -196,7 +196,7 @@ test("FFBox's intake diagnoses (w361): the Discord-less body only with source in
   const base = test.info().project.use.baseURL!;
   const dir = path.join(os.tmpdir(), `ffsb-e2e-${new URL(base).port}`);
   const ffboxKey = fs.readFileSync(path.join(dir, 'ffbox-key.txt'), 'utf8').trim();
-  const n = Date.now() % 1_000_000;
+  const n = Number(uniqDigits(6));
   const lead = `20261004T${String(n).padStart(6, '0')}Z-desync-${n.toString(16).padStart(6, '0')}`;
   const body = {
     v: 1, source: 'intake', ref: `intake-e2e${n}-turn-1`, conversation: `e2e${n}`, link: 'https://ffbox.example/intake/1',
@@ -372,7 +372,7 @@ test("FFBox in the sidebar's load panel: mini bars, then a row with CPU over 100
 test("FFBox's conversations open in FF Factory (w426): FFBox's own page is the second link, on Loth's network", async ({ authed: page }) => {
   const base = test.info().project.use.baseURL!;
   const c = new MockConnector(base, E2E_PROVIDER_TOKEN);
-  const id = String(700000 + (Date.now() % 100000));
+  const id = String(700000 + Number(uniqDigits(5)));
   const lan = `https://192.168.51.10:8787/conversation/${id}`;
   const asked: unknown[] = [];
   const stop = c.answerQueries((what, args) => {

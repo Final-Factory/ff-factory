@@ -1,4 +1,4 @@
-import { expect, openPortalSettings, signIn, test } from './fixtures.ts';
+import { expect, openPortalSettings, signIn, test, uniqDigits } from './fixtures.ts';
 
 // The admin's login of e2e/server.ts (importing it would start a server).
 const ADMIN = 'boss';
@@ -39,7 +39,7 @@ test("the admin's People list fits the sheet, and a password link opens in its p
   expect(await fit()).toEqual([]);
 
   // A new person: their card comes with the one-time link in it, in view.
-  const login = `e2e-${info.project.name.startsWith('mobile') ? 'phone' : 'desk'}-${Date.now() % 1_000_000}`;
+  const login = `e2e-${info.project.name.startsWith('mobile') ? 'phone' : 'desk'}-${uniqDigits(6)}`;
   const form = people.getByTestId('person-new');
   const addPerson = form.getByRole('button', { name: 'Add person' });
   await expect(addPerson).toBeDisabled();
