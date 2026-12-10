@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn as nodeSpawn } from "node:child_process";
+import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import { PINNED_AGY } from "./uvGhPin.ts";
 import {
   Vault,
   newKeyText,
@@ -13,6 +15,7 @@ import {
 } from "./vault.ts";
 import {
   AgyAccounts,
+  AgyRunner,
   AgySignIn,
   agyEnv,
   codeFromPaste,
@@ -434,4 +437,31 @@ test("agy: a pasted code, or the whole address Google lands on, gives agy the co
   assert.equal(codeFromPaste("https://antigravity.google/oauth-callback?code=4%2F0AbCdEfGhIj", link), "4/0AbCdEfGhIj");
   assert.throws(() => codeFromPaste("https://antigravity.google/oauth-callback?code=4%2F0X&state=other", link), /another sign-in/);
   assert.throws(() => codeFromPaste("https://antigravity.google/oauth-callback?error=access_denied", link), /no code/);
+});
+
+test("w8912: a portal with no data/tools folder yet downloads its pinned agy (the Wingman cell: ENOENT at mkdtemp)", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dl-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const src = path.join(tmp, "src");
+  fs.mkdirSync(src);
+  fs.writeFileSync(path.join(src, "antigravity"), "#!/bin/sh" + String.fromCharCode(10));
+  const r = spawnSync("tar", ["-czf", "../agy.tgz", "antigravity"], { cwd: src });
+  assert.equal(r.status, 0, String(r.stderr));
+  const buf = fs.readFileSync(path.join(tmp, "agy.tgz"));
+  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  const pinned = { ...PINNED_AGY, version: "9.9.9", base: "https://example.invalid", assets: { [`linux-${process.arch}`]: { file: "agy.tgz", sha256 } } } as unknown as typeof PINNED_AGY;
+  const dataDir = path.join(tmp, "data");
+  fs.mkdirSync(dataDir);
+  assert.equal(fs.existsSync(path.join(dataDir, "tools")), false);
+  const runner = new AgyRunner({
+    dataDir,
+    vault: () => undefined,
+    platform: "linux",
+    pinned,
+    fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) }),
+  });
+  const bin = await runner.agy();
+  assert.equal(bin, path.join(dataDir, "tools", "agy-9.9.9", "bin", "agy"));
+  assert.ok(fs.existsSync(bin));
+  assert.deepEqual(fs.readdirSync(path.join(dataDir, "tools")), ["agy-9.9.9"], "no stage folder left behind");
 });

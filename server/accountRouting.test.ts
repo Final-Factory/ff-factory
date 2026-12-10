@@ -775,3 +775,23 @@ test('w8912: a role on agy (config agentProvider) gets the person\'s Antigravity
   // lothsahn has no sign-in of his own and none is shared: his agy run does not start, with the reason
   assert.throws(() => machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: LOTH, sessionId: 's4' }, ctx), /no Antigravity sign-in of lothsahn's/);
 });
+
+test("w8912: a person whose pool setting names another's pool runs on agy on that person's sign-in, like the Claude token; no setting, no borrowing", (t) => {
+  // ben, 2026-12-10: "scott can make requests through his orchestrator into my machines, thats the whole point"
+  const { v } = vaultOf(t);
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{}').toString('base64') } });
+  v.add({ name: 'agy-ben', kind: 'antigravity', value: bundle, owner: 'ben', share: 'owner' });
+  const SCOTT = { userId: 'scott', displayName: 'Scott' };
+  const poolOf = (p: string) => (p === 'scott' ? 'ben' : p);
+  const ctx = { ...ctxOf(v), poolOf, providerOf: () => 'agy' as const, agyPath: () => '/opt/agy' };
+  const w = machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: SCOTT, sessionId: 's1' }, ctx);
+  assert.equal(w.env.FF_AGY_BUNDLE, bundle, "Scott's worker runs on Ben's sign-in: his pool setting names Ben's pool");
+  assert.match(w.account, /agy-ben .*scott's pool setting names ben's/);
+  const o = poolRunEnv({ role: 'orchestrator', personId: 'scott', sessionId: 's2' }, ctx);
+  assert.equal(o.env.FF_AGY_BUNDLE, bundle, "and so does Scott's orchestrator");
+  // the dispatcher on "pool:scott" runs on scott's own pool whatever his setting names (w5891): none of his, no start
+  assert.throws(() => poolRunEnv({ role: 'orchestrator', personId: 'scott', sessionId: 's3', ownPool: true }, ctx), /no Antigravity sign-in of scott's/);
+  // lothsahn's setting names his own pool: Ben's owner-only sign-in is not his
+  assert.throws(() => machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: LOTH, sessionId: 's4' }, ctx), /no Antigravity sign-in of lothsahn's/);
+  assert.throws(() => poolRunEnv({ role: 'orchestrator', personId: 'lothsahn', sessionId: 's5' }, ctx), /no Antigravity sign-in of lothsahn's/);
+});
