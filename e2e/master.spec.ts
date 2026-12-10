@@ -545,7 +545,8 @@ test.describe('w8945 portal entry', () => {
     await page.goto('/');
     await page.getByTestId('project-tab-all').click();
     await expect(page.getByTestId('master-project-portal')).toContainText('FF Factory');
-    await expect(page.getByTestId('master-project-final-factory')).toBeVisible();
+    // On a phone the chat's head is kept for a screen reader only (styles.css, w8938): present, not drawn.
+    await expect(page.getByTestId('master-project-final-factory')).toBeAttached();
 
     const ctx = await browser.newContext();
     const member = await ctx.newPage();
@@ -554,7 +555,7 @@ test.describe('w8945 portal entry', () => {
     expect((await member.request.post('/api/for-me/orchestrator?ledger=portal', { data: {} })).status()).toBe(403);
     await member.goto('/');
     await member.getByTestId('project-tab-all').click();
-    await expect(member.getByTestId('master-project-final-factory')).toBeVisible();
+    await expect(member.getByTestId('master-project-final-factory')).toBeAttached();
     await expect(member.getByTestId('master-project-portal')).toHaveCount(0);
     await ctx.close();
   });

@@ -42,7 +42,8 @@ export function MasterView() {
   const cards = useMemo(() => mergedCards(projects), [projects]);
   // w8938: the person's list of projects has landed and is the one read here (a list of none is a list too).
   const known = !!tabs && tabs.length + (portal ? 1 : 0) === projects.length;
-  const nothing = useMemo(() => waitingNone(projects, known), [projects, known]);
+  // w8945: FF Factory's own entry is no project of the person's: with only it, they still have none.
+  const nothing = useMemo(() => waitingNone(projects.some((p) => !p.ledger) ? projects : [], known), [projects, known]);
   const unread = useMemo(() => unreadNote(projects), [projects]);
   return (
     <div className="master" data-testid="master-view">
@@ -139,15 +140,17 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const now = Date.now();
   // w8945: the portal's own entry is offered by its own button below, not again among the projects.
   const live = projects.filter((p) => !p.error && !p.ledger);
+  // The projects themselves: the portal's entry is no project of the person's, so the first screens, the box and To count without it.
+  const own = useMemo(() => projects.filter((p) => !p.ledger), [projects]);
   // w8938: the chat with nothing in it offers first messages to the projects that answer, and a phone (which has no
   // head over the chat) is told of the ones that do not.
-  const starters = useMemo(() => masterStarters(projects.filter((p) => !p.error).map((p) => p.name)), [projects]);
-  const down = useMemo(() => unreadSentence(projects), [projects]);
-  const stuck = useMemo(() => noneAnswers(projects), [projects]);
+  const starters = useMemo(() => masterStarters(own.filter((p) => !p.error).map((p) => p.name)), [projects]);
+  const down = useMemo(() => unreadSentence(own), [own]);
+  const stuck = useMemo(() => noneAnswers(own), [own]);
   const mayAdd = useStore((s) => !!s.tabsAdmin);
-  const placeholder = useMemo(() => masterPlaceholder(projects), [projects]);
+  const placeholder = useMemo(() => masterPlaceholder(own), [own]);
   // A login with no project has nobody to write to: the first screen says how to get one, and no box asks for a message.
-  const nobody = known && projects.length === 0;
+  const nobody = known && own.length === 0;
   // Where the "new project" form is open: in this page ('page') or under the bar's + ('bar'). The screen's own button
   // shows for neither.
   const adding = useAddingProject();
@@ -317,12 +320,12 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
                       <h1>{stuck.title}</h1>
                       <p>{stuck.note}</p>
                     </>
-                  ) : projects.length ? (
+                  ) : own.length ? (
                     <>
                       {/* A short name stays on one line ("Final / Factory" read as two things on a phone). */}
-                      <h1>{projects.length === 1 ? <>What should <span className={projects[0].name.length <= 24 ? 'nowrap' : undefined}>{projects[0].name}</span> work on?</> : 'What should your projects work on?'}</h1>
-                      {projects.length === 1 ? (
-                        <p>Say it in plain words. Your orchestrator in {projects[0].name} takes it and reports back here.</p>
+                      <h1>{own.length === 1 ? <>What should <span className={own[0].name.length <= 24 ? 'nowrap' : undefined}>{own[0].name}</span> work on?</> : 'What should your projects work on?'}</h1>
+                      {own.length === 1 ? (
+                        <p>Say it in plain words. Your orchestrator in {own[0].name} takes it and reports back here.</p>
                       ) : (
                         <p>
                           Say it in plain words. Name the project or pick it under <b>To</b>, and your orchestrator there takes it. Every project reports back here.
@@ -443,7 +446,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
             <Icon name="check" size={12} /> {sent}
           </p>
         )}
-        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={projects.length > 1 ? toChip : undefined} />}
+        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={own.length > 1 ? toChip : undefined} />}
       </div>
     </>
   );
