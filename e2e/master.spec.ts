@@ -39,8 +39,9 @@ test('a login of two projects opens All projects, sends to one, and goes back wi
   // w8938: the words are in the chat at once (on their way, then the project's own line), so the "Sent to" note under the
   // box is kept for a message the router placed: with "To" set, the line itself says where it went.
   await expect(page.getByTestId('master-lines').locator('[data-testid="master-pending"], [data-testid^="master-line-final-factory-"]', { hasText: words }).first()).toBeVisible();
-  // The words come back as the person's own line in that project's chat, labelled with it.
-  const line = page.getByTestId('master-lines').locator('[data-testid^="master-line-final-factory-"]', { hasText: words });
+  // The words come back as the person's own line in that project's chat, labelled with it. (Their own line only: the
+  // fixture's orchestrator echoes the words, and its answer can land in the same read.)
+  const line = page.getByTestId('master-lines').locator('.master-msg-user[data-testid^="master-line-final-factory-"]', { hasText: words });
   await expect(line).toBeVisible({ timeout: 15_000 });
   await expect(line.locator('.master-sent-to')).toContainText('Final Factory');
   await expect(page.getByTestId('master-pending')).toHaveCount(0);

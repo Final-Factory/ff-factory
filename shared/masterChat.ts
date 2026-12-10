@@ -131,3 +131,106 @@ export function opensAtLoad(stored: boolean, kind: string | undefined): boolean 
   if (!stored) return false;
   return kind === undefined || kind === 'reload' || kind === 'back_forward';
 }
+
+// ---- the view with nothing in it (w8938): what the empty chat offers, and what the Waiting list says when it holds no
+// card. Both were one grey sentence, and the list said "Nothing waits on you in any project." while a project did not
+// answer at all, which nobody can know of a project that was not read.
+
+/** "A", "A and B", "A, B and C". */
+export const andList = (names: readonly string[]): string => (names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+
+/** A first message the empty chat offers: the chip's words, and the message it puts in the box. */
+export interface MasterStarter {
+  label: string;
+  text: string;
+}
+
+/**
+ * The empty chat's starters, for the projects that answer (`names`). The message names each of them: a name in a message
+ * is what sends it there for sure (shared/masterRoute.ts namedIn), and every project named answers in the one chat. A
+ * starter that named none would open "Which project is this for?" on a person's first click. The chip keeps the short
+ * words; the box shows the whole message before it is sent. No project answers: no starter.
+ */
+export function masterStarters(names: readonly string[]): MasterStarter[] {
+  if (!names.length) return [];
+  const all = andList(names);
+  return [
+    { label: "What's running, and what needs me?", text: `What's running in ${all}, and what needs me?` },
+    { label: 'What changed since yesterday?', text: `What changed in ${all} since yesterday?` },
+    { label: 'What should I look at first?', text: `What should I look at first in ${all}?` },
+  ];
+}
+
+/** What the sentences below read of a project: its name and why its last read failed (web/src/master.ts errorText). */
+export interface ReadProject {
+  name: string;
+  error?: string;
+  loaded: boolean;
+}
+
+/** The reason a project's cell gives when it is not running (the hub's 502, 503 or 504; web/src/master.ts errorText). */
+export const NOT_RUNNING = 'not running';
+
+/**
+ * One sentence on the projects that could not be read: "Wingman is not running.", "Wingman and Lens Scout are not
+ * running.", "Wingman did not answer.", or both kinds in one. Empty when every project answered.
+ */
+export function unreadSentence(projects: readonly ReadProject[]): string {
+  const stopped = projects.filter((p) => p.error === NOT_RUNNING).map((p) => p.name);
+  const silent = projects.filter((p) => p.error && p.error !== NOT_RUNNING).map((p) => p.name);
+  const parts = [stopped.length ? `${andList(stopped)} ${stopped.length > 1 ? 'are' : 'is'} not running` : '', silent.length ? `${andList(silent)} did not answer` : ''].filter(Boolean);
+  return parts.length ? `${parts.join(', and ')}.` : '';
+}
+
+/** Under the cards of the projects that answered: the ones that did not, and what happens next. Empty when all answered. */
+export function unreadNote(projects: readonly ReadProject[]): string {
+  const down = unreadSentence(projects);
+  return down ? `${down} What waits on you there shows once ${projects.filter((p) => p.error).length > 1 ? 'they answer' : 'it answers'}.` : '';
+}
+
+/**
+ * The empty chat when none of the person's projects answers: a message cannot be taken, so the chat says that instead of
+ * asking for one. Null while one answers, and for a person who holds no project.
+ */
+export function noneAnswers(projects: readonly ReadProject[]): { title: string; note: string } | null {
+  if (!projects.length || projects.some((p) => !p.error)) return null;
+  const one = projects.length === 1;
+  return { title: one ? `${projects[0].name} is not answering` : 'None of your projects is answering', note: `${unreadSentence(projects)} This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once ${one ? 'it answers' : 'one of them answers'}.` };
+}
+
+/**
+ * The message box's grey words: whom a message reaches right now. The box stays while no project answers (a draft is
+ * never taken from under the person, and a send then comes back with the reason), so its words say that nobody answers.
+ */
+export function masterPlaceholder(projects: readonly ReadProject[]): string {
+  if (noneAnswers(projects)) return projects.length === 1 ? `${projects[0].name} is not answering yet` : 'No project is answering yet';
+  return projects.length === 1 ? `Message ${projects[0].name}` : 'Message any of your projects';
+}
+
+/**
+ * What the Waiting list says when it holds no card.
+ * reading: a first read is still out. clear: every project answered and nothing waits. partial: some answered, and
+ * nothing waits in those. unread: none answered, so nothing is known.
+ */
+export interface WaitingNone {
+  tone: 'reading' | 'clear' | 'partial' | 'unread' | 'empty';
+  title: string;
+  note: string;
+}
+
+/**
+ * The Waiting list with no card in it. `known` is false until the person's list of projects has landed. "Nothing waits on
+ * you" is said only of projects that answered: one that did not is named, with what happens next.
+ */
+export function waitingNone(projects: readonly ReadProject[], known = true): WaitingNone {
+  if (!known || projects.some((p) => !p.loaded)) return { tone: 'reading', title: 'Reading your projects…', note: '' };
+  // No project: nothing waits, and no project is said to be watched. The plain check: the green one is for projects
+  // that answered.
+  if (!projects.length) return { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };
+  const down = unreadSentence(projects);
+  if (!down) return { tone: 'clear', title: 'Nothing waits on you', note: `Questions, approvals and permission prompts from ${projects.length === 1 ? projects[0].name : 'every project'} land here the moment an agent asks.` };
+  const read = projects.filter((p) => !p.error).map((p) => p.name);
+  const they = projects.length - read.length > 1 ? 'they answer' : 'it answers';
+  if (!read.length) return { tone: 'unread', title: "Can't tell what waits on you", note: `${down} This page keeps trying, and what waits on you shows once ${they}.` };
+  return { tone: 'partial', title: `Nothing waits on you in ${read.length <= 3 ? andList(read) : `your other ${read.length} projects`}`, note: unreadNote(projects) };
+}

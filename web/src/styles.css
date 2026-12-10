@@ -1858,6 +1858,8 @@ select.input {
 }
 
 .orch-empty h1 {
+  /* Two even lines on a phone, never one word alone on the second (w8938: "… work / on?"). */
+  text-wrap: balance;
   font-size: var(--fs-2xl);
   font-weight: 680;
   letter-spacing: -0.01em;
@@ -1865,6 +1867,8 @@ select.input {
 }
 
 .orch-empty p {
+  /* Even lines: "pretty" still left a lone "A" at a line's end (w8938's second critic). */
+  text-wrap: balance;
   color: var(--text-2);
   margin: 0 auto var(--s-6);
   max-width: 460px;
@@ -9044,6 +9048,19 @@ a.wc-pr:hover {
   width: min(360px, calc(100vw - 2 * var(--s-2)));
 }
 
+/* On a phone the form takes the bar's width, with the same edge on both sides (w8938: it stood 8 px from the left and 22 px
+   from the right). */
+@media (max-width: 480px) {
+  .project-add-pop {
+    right: var(--s-2);
+    width: auto;
+  }
+
+  .project-add-pop .project-new {
+    max-width: none;
+  }
+}
+
 .project-add-pop h3 {
   margin: 0 0 var(--s-2);
   font-size: var(--fs-md);
@@ -9164,11 +9181,13 @@ a.wc-pr:hover {
 /* The Waiting column's title sits on the same 56 px line as the chat's (.orch-head). */
 .master-head {
   margin: 0 calc(-1 * var(--s-3));
-  padding: 0 var(--s-4);
+  /* On the cards' own left edge (w8938: it stood 4 px to their right). */
+  padding: 0 var(--s-3);
   height: 56px;
   flex: none;
   display: flex;
   align-items: center;
+  gap: var(--s-2);
   border-bottom: 1px solid var(--border);
   font-size: var(--fs-lg);
   font-weight: 650;
@@ -9181,7 +9200,7 @@ a.wc-pr:hover {
   gap: var(--s-3);
   min-width: 0;
   overflow: hidden;
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--fs-sm);
 }
 
@@ -9192,8 +9211,9 @@ a.wc-pr:hover {
   white-space: nowrap;
 }
 
+/* A project that does not answer reads quieter than the ones that do; its red dot says why (w8938: it read brighter). */
 .master-head-project.down {
-  color: var(--text-2);
+  color: var(--text-3);
 }
 
 .master-empty {
@@ -9201,6 +9221,74 @@ a.wc-pr:hover {
   max-width: 440px;
   margin: 0 auto;
   line-height: 1.6;
+}
+
+/* w8938: the chat with nothing in it is the project chat's own first screen (.orch-empty). */
+.master-start {
+  margin-top: 8vh;
+}
+
+/* The "new project" form in the page itself, where its button was pressed (the bar's + opens the same form under itself). */
+.master-add {
+  max-width: calc(360px + 2 * var(--s-3));
+  margin: 0 auto;
+  padding: var(--s-3);
+  text-align: left;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+/* The form's own small notes, not the first screen's centred paragraph. */
+.master-add p {
+  max-width: none;
+  margin: 0;
+  color: var(--text-3);
+  text-wrap: wrap;
+}
+
+/* Its title, as under the bar's + (.project-add-pop h3). */
+.master-add h3 {
+  margin: 0 0 var(--s-2);
+  font-size: var(--fs-md);
+}
+
+/* The Waiting list with no card: the project's own "Nothing waits on you" (.wp-empty). The green check is kept for
+   "every project answered": a plain check while one could not be read (the title is still good news, of the others),
+   amber when none could, so green is never shown for a project nobody heard from. */
+.master-none.partial .wp-empty-icon {
+  background: var(--panel-2);
+  color: var(--text-2);
+}
+
+.master-none.unread .wp-empty-icon {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+/* No project at all: nothing was checked, so no tick (w8938's critic: an "all clear" for a login with no project). */
+.master-none.empty .wp-empty-icon {
+  background: var(--panel-2);
+  color: var(--text-3);
+}
+
+.master-none p,
+.master-unread {
+  text-wrap: balance;
+}
+
+.master-none.reading .wp-empty-icon {
+  background: none;
+}
+
+.master-unread {
+  margin: 0;
+  text-align: center;
+}
+
+/* A project that does not answer, said over the chat on a phone, where the chat's head (which names it) is hidden. */
+.master-down {
+  display: none;
 }
 
 /* A project's name, plain like a sender in the project chat (critic r2: one colour per project clashed with the portal's
@@ -9564,7 +9652,6 @@ a.wc-pr:hover {
 
 .master-to.locked select {
   cursor: default;
-  opacity: 1;
 }
 
 .master-to.locked > .icon {
@@ -9575,18 +9662,31 @@ a.wc-pr:hover {
   color: var(--text-3);
 }
 
+/* The name the pill shows. The pill is as wide as this, not as its select's longest option (w8938: on a phone "To Any
+   project" was 190 px wide for an 80 px label, and wider still once a project was marked "(not running)"). */
+.master-to-value {
+  min-width: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+/* The select itself lies over the whole pill, unseen, so a click or a tap anywhere on the pill opens it. */
 .master-to select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   appearance: none;
   -webkit-appearance: none;
   border: none;
   background: transparent;
   color: inherit;
   font: inherit;
-  font-weight: 600;
   padding: 0;
-  min-width: 0;
-  max-width: 160px;
-  text-overflow: ellipsis;
+  opacity: 0;
   cursor: pointer;
   outline: none;
 }
@@ -9672,22 +9772,49 @@ a.wc-pr:hover {
     border-bottom-color: var(--accent);
   }
 
+  .master-switch .wp-count {
+    margin-left: 2px;
+  }
+
+  /* Room for a second line in the box, and for the line that names a stopped project, before the first screen has to
+     scroll (w8938's critics: a 10 px scroll, then 5 px). */
+  .master-start {
+    margin-top: 2vh;
+  }
+
   /* The switch over it names the pane: the chat's own head would be a third bar. */
   .master-chat-head {
     display: none;
   }
 
-  /* On a phone the Waiting pane keeps its plain title over the cards (w8925), not the desktop's bar. */
+  .master-down {
+    display: flex;
+    align-items: center;
+    gap: var(--s-2);
+    flex: none;
+    margin: 0;
+    padding: var(--s-2) var(--s-3);
+    border-bottom: 1px solid var(--border);
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+  }
+
   .master-waiting {
     padding-top: var(--s-3);
   }
 
+  /* The switch over the pane already says "Waiting on you": the pane's own title said it a second time 100 px lower
+     (w8925 kept it plain; w8938's critic read the pair as a bug). It stays in the page for a screen reader. */
   .master-head {
-    margin: 0;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
     padding: 0;
-    height: auto;
-    border-bottom: none;
-    font-size: var(--fs-md);
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .master-composer > .master-ask,

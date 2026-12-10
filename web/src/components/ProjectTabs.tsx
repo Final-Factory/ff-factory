@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, type MouseEvent, type ReactNode } from 'react';
 import type { ProjectTab } from '../api';
 import { PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { NewProjectForm } from './Projects';
 import { Lightbox } from './Images';
 import { MasterView } from './MasterView';
-import { setMasterOpen, setPortalSettingsOpen, useMasterOpen, usePortalSettingsOpen } from '../master';
+import { setAddingProject, setMasterOpen, setPortalSettingsOpen, useAddingProject, useMasterOpen, usePortalSettingsOpen } from '../master';
 import { PortalSettingsModal } from './Settings';
 import { Icon } from './ui';
 
@@ -24,7 +24,10 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const admin = useStore((s) => !!s.tabsAdmin);
   // w8937: who manages the portal itself sees the bar and All projects even with one project: the portal's settings are there.
   const portal = useStore((s) => !!s.tabsPortal);
-  const [adding, setAdding] = useState(false);
+  // In web/src/master.ts: the All projects view of a person with no project opens the same form in its own page, and
+  // only one of the two is open at a time (w8938).
+  const adding = useAddingProject();
+  const setAdding = setAddingProject;
   const masterOpen = useMasterOpen();
   const settingsOpen = usePortalSettingsOpen();
   useProject();
@@ -72,7 +75,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
               title="Add a project"
               aria-label="Add a project"
               data-testid="project-tab-add"
-              onClick={() => setAdding(!adding)}
+              onClick={() => setAdding(adding === 'bar' ? false : 'bar')}
             >
               +
             </button>
@@ -94,10 +97,11 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
         </nav>
       )}
       {bar && portal && settingsOpen && <PortalSettingsModal onClose={() => setPortalSettingsOpen(false)} />}
-      {bar && adding && (
+      {bar && adding === 'bar' && (
         <div className="project-add-pop" role="dialog" aria-label="Add a project">
           <h3>New project</h3>
           <NewProjectForm
+            autoFocus
             onCancel={() => setAdding(false)}
             onAdded={(p) => {
               setAdding(false);

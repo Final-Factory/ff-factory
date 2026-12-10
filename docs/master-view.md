@@ -228,6 +228,25 @@ it.
   (w8913). In an opened notice stills are thumbnails in a row; three stills fit one row of a card. The full-size
   viewer (`Lightbox`) is mounted once in ProjectTabs, over whichever of the two is up: inside the project's page it
   was hidden with that page, and a still clicked in this view opened nothing.
+- **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
+  is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
+  `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project
+  that answers ("What's running in Final Factory and Wingman, and what needs me?"): a name is what the router sends on
+  for sure (§3), so a first click never opens "Which project is this for?", and each project answers in the one chat.
+  When no project answers, `noneAnswers` says so in place of the invitation; the box stays (a draft is never taken
+  from under the person, and a deploy makes this state for some seconds), `masterPlaceholder` makes it read "No project
+  is answering yet", and a send comes back to it with the reason. A login with no project reads "No project yet" and
+  gets no box; who may add a project gets `master-add-project`, which opens the bar's form in the page itself, where
+  it was pressed (`master-add-form`; `setAddingProject` in web/src/master.ts keeps it and the bar's + from both being
+  open). With one project the box names it and the To pill, with nothing to pick, is not shown. The Waiting list with
+  no card is `waitingNone`: "Nothing waits on you" is said only of projects whose read answered (reading, clear,
+  partial, unread, empty): the green check when all did, a plain check when some did, amber when none did, and a folder
+  with no tick for a login that holds no project (nothing was checked, so nothing is all clear). The To pill
+  (`master-to`) shows the chosen name in `master-to-value` and is as wide as it; its select lies over the pill unseen,
+  so a tap anywhere on it opens the browser's own picker, and the pill no longer grows with its longest option. The count of cards stands on the title and on the phone's switch in the project's own amber badge (`wp-count`). `unreadNote` stands under the cards when another project could not be read. On a
+  phone, where the chat's head is hidden, `master-down` names the project that does not answer, and the pane's own
+  "Waiting on you" title is kept for a screen reader only, since the switch over it says the same.
+  e2e/masterEmpty.spec.ts.
 - e2e/master.spec.ts, with the login `juggler` (Final Factory and Wingman, with a token) in e2e/server.ts.
 
 ## 11. Portal-wide work from the All projects chat (w8931)

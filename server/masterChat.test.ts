@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { atWork, failedRead, hotWait, legFor, mergeRead, opensAtLoad, readPace, settle, type HeldProject, type PendingSend } from '../shared/masterChat.ts';
+import { andList, atWork, failedRead, hotWait, legFor, masterPlaceholder, masterStarters, mergeRead, noneAnswers, opensAtLoad, readPace, settle, unreadNote, unreadSentence, waitingNone, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
+import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import type { ForMe, ForMeCard, ForMeLine } from '../shared/forMe.ts';
 
 // w8938: how a project's read joins what the All projects view holds. A read that changes nothing must answer the object
@@ -169,4 +170,95 @@ test('opensAtLoad: a reload and Back or Forward come back to the view; a link, a
   assert.equal(opensAtLoad(true, undefined), true);
   // The view was not open: no load opens it.
   for (const kind of ['reload', 'back_forward', 'navigate', undefined]) assert.equal(opensAtLoad(false, kind), false);
+});
+
+// ---- w8938: the view with nothing in it.
+const up = (name: string): ReadProject => ({ name, loaded: true });
+const stopped = (name: string): ReadProject => ({ name, loaded: true, error: 'not running' });
+const silent = (name: string, error = 'Failed to fetch'): ReadProject => ({ name, loaded: true, error });
+
+test('andList: one name, two with "and", more with commas', () => {
+  assert.equal(andList([]), '');
+  assert.equal(andList(['A']), 'A');
+  assert.equal(andList(['A', 'B']), 'A and B');
+  assert.equal(andList(['A', 'B', 'C']), 'A, B and C');
+});
+
+test('masterStarters: each message names the projects that answer, so it is sent without a question back', () => {
+  const projects: RouteProject[] = [
+    { id: 'final-factory', name: 'Final Factory', recent: [], portal: true },
+    { id: 'wingman', name: 'Wingman', recent: [] },
+    { id: 'lens-scout', name: 'Lens Scout', recent: [] },
+  ];
+  const starters = masterStarters(projects.map((p) => p.name));
+  assert.equal(starters.length, 3);
+  assert.equal(starters[0].label, "What's running, and what needs me?");
+  assert.equal(starters[0].text, "What's running in Final Factory, Wingman and Lens Scout, and what needs me?");
+  for (const s of starters) {
+    // The hub's own rule, with no model call: every project named, and sure. Also for an owner of the hub, whose
+    // questions about logins or the portal's setup go to the hub alone: a starter must not read as one of those.
+    const r = quickRoute(s.text, projects);
+    assert.deepEqual(r && { projects: r.projects, sure: r.sure, by: r.by }, { projects: ['final-factory', 'wingman', 'lens-scout'], sure: true, by: 'named' }, s.text);
+    // The chip is short enough for a phone whatever the projects are called.
+    assert.ok(s.label.length <= 36, s.label);
+  }
+  // Two of three answer: only those are named, and only those are sent to.
+  for (const s of masterStarters(['Final Factory', 'Lens Scout'])) assert.deepEqual(quickRoute(s.text, projects)?.projects, ['final-factory', 'lens-scout'], s.text);
+  assert.equal(masterStarters(['Wingman'])[1].text, 'What changed in Wingman since yesterday?');
+  // No project answers: nothing to send to, so nothing is offered.
+  assert.deepEqual(masterStarters([]), []);
+});
+
+test('unreadSentence: names the projects that are not running and the ones that did not answer', () => {
+  assert.equal(unreadSentence([up('Final Factory')]), '');
+  assert.equal(unreadSentence([up('Final Factory'), stopped('Wingman')]), 'Wingman is not running.');
+  assert.equal(unreadSentence([stopped('Wingman'), stopped('Lens Scout')]), 'Wingman and Lens Scout are not running.');
+  assert.equal(unreadSentence([silent('Wingman')]), 'Wingman did not answer.');
+  assert.equal(unreadSentence([stopped('Wingman'), up('Final Factory'), silent('Lens Scout', 'no answer')]), 'Wingman is not running, and Lens Scout did not answer.');
+  // Under the cards of the projects that answered: the same, with what happens next.
+  assert.equal(unreadNote([up('Final Factory')]), '');
+  assert.equal(unreadNote([up('Final Factory'), stopped('Wingman')]), 'Wingman is not running. What waits on you there shows once it answers.');
+});
+
+test('masterPlaceholder: the box names whom a message reaches, and says so when nobody answers', () => {
+  assert.equal(masterPlaceholder([up('Final Factory'), up('Wingman')]), 'Message any of your projects');
+  // One that answers is enough for a message to go somewhere.
+  assert.equal(masterPlaceholder([up('Final Factory'), stopped('Wingman')]), 'Message any of your projects');
+  assert.equal(masterPlaceholder([up('Wingman')]), 'Message Wingman');
+  assert.equal(masterPlaceholder([stopped('Final Factory'), silent('Wingman')]), 'No project is answering yet');
+  assert.equal(masterPlaceholder([stopped('Wingman')]), 'Wingman is not answering yet');
+  // Before the projects are known the box reads as usual.
+  assert.equal(masterPlaceholder([]), 'Message any of your projects');
+});
+
+test('noneAnswers: the empty chat asks for no message while no project can take one', () => {
+  // One answers, or a read is still out, or the person holds none: the chat's own first screen.
+  assert.equal(noneAnswers([up('Final Factory'), stopped('Wingman')]), null);
+  assert.equal(noneAnswers([{ name: 'Wingman', loaded: false }]), null);
+  assert.equal(noneAnswers([]), null);
+  assert.deepEqual(noneAnswers([stopped('Final Factory'), stopped('Wingman')]), { title: 'None of your projects is answering', note: "Final Factory and Wingman are not running. This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once one of them answers." });
+  assert.deepEqual(noneAnswers([silent('Wingman')]), { title: 'Wingman is not answering', note: "Wingman did not answer. This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once it answers." });
+});
+
+test('waitingNone: "nothing waits on you" is said only of projects that answered', () => {
+  // A first read still out, or the list of projects not landed yet: nothing is claimed.
+  assert.equal(waitingNone([up('Final Factory'), { name: 'Wingman', loaded: false }]).tone, 'reading');
+  assert.equal(waitingNone([], false).tone, 'reading');
+  // Every project answered.
+  const clear = waitingNone([up('Final Factory'), up('Wingman')]);
+  assert.equal(clear.tone, 'clear');
+  assert.equal(clear.title, 'Nothing waits on you');
+  // A person who holds no project has nothing waiting either.
+  assert.equal(clear.note, 'Questions, approvals and permission prompts from every project land here the moment an agent asks.');
+  assert.equal(waitingNone([up('Wingman')]).note, 'Questions, approvals and permission prompts from Wingman land here the moment an agent asks.');
+  // No project: nothing waits, and no project is said to be watched (the plain check, not the green one).
+  assert.deepEqual(waitingNone([]), { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' });
+  // One answered, one did not: the claim names the one that answered, and the other is named with what happens next.
+  const partial = waitingNone([up('Final Factory'), stopped('Wingman')]);
+  assert.deepEqual(partial, { tone: 'partial', title: 'Nothing waits on you in Final Factory', note: 'Wingman is not running. What waits on you there shows once it answers.' });
+  assert.equal(waitingNone([up('A'), up('B'), up('C'), up('D'), stopped('E'), silent('F')]).title, 'Nothing waits on you in your other 4 projects');
+  assert.equal(waitingNone([up('A'), stopped('E'), silent('F')]).note, 'E is not running, and F did not answer. What waits on you there shows once they answer.');
+  // None answered: nothing is known, and the page says it keeps trying.
+  const unread = waitingNone([stopped('Wingman')]);
+  assert.deepEqual(unread, { tone: 'unread', title: "Can't tell what waits on you", note: 'Wingman is not running. This page keeps trying, and what waits on you shows once it answers.' });
 });
