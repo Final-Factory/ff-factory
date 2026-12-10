@@ -34,7 +34,7 @@ The groups (`TOOL_GROUPS`), picked from what the tools are used for together:
 | `ffbox` | `ffbox_activity`, `send_to_ffbox`, `reply_to_ffbox`, `fetch_ffbox_report`, `fetch_discord_thread_files`, `fetch_ffbox_history`, `list_ffbox_files`, `fetch_ffbox_symbols` |
 | `max` | `max_activity`, `post_as_max`, `open_bug_threads`, `close_bug_threads` (a person's orchestrator only, w2670) |
 | `spend` | `spend_report` |
-| `admin` | `set_app_config`, `set_ffbox_config`, `portal_action`, `set_pool`, `set_default_model`, `request_app_update`, `republish_public` |
+| `admin` | `set_app_config`, `set_ffbox_config`, `portal_action`, `ask_project`, `set_pool`, `set_default_model`, `request_app_update`, `republish_public` |
 | `standing` | the standing-agent and delegation tools, `request_delegation`, `my_delegations` |
 | `review` | `attach_review_file`, `publish_review`, `publish_attachment`, `fetch_attachment`, `fetch_lab_fixture` |
 | `chat` | `/mcp`'s `ask_orchestrator`, `orchestrator_transcript`, `orchestrator_send`, `orchestrator_inbox`, `orchestrator_attach` |

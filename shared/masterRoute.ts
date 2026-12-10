@@ -24,7 +24,7 @@ export interface RouteAnswer {
   /** One short line on why, shown under the buttons when it asks. */
   why: string;
   /** How it decided: the only project, a name in the message, or the model. */
-  by: 'only' | 'named' | 'model' | 'none';
+  by: 'only' | 'named' | 'portal' | 'model' | 'none';
 }
 
 const words = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -47,10 +47,27 @@ export function namedIn(text: string, projects: readonly RouteProject[]): string
   return out;
 }
 
+/**
+ * w8936: a question about the portal itself: who may log in or open which project, a login's grants, users, which
+ * machines a project has ("can lothsahn log in to Wingman?", "who has access to Lens Scout?"). Only a question (a "?", or
+ * it opens with a question word), so an ask for work that mentions a login page ("fix the login page in Wingman") is not one.
+ */
+export function asksAboutAccess(text: string): boolean {
+  const t = ` ${words(text)} `;
+  const question = text.includes('?') || /^ (can|could|who|whom|which|what|does|do|did|is|are|has|have|may|will|why|how) /.test(t);
+  if (!question) return false;
+  return /( log ?in(to)?| logs ?in(to)?| logged ?in(to)?| sign ?in(to)?| signs ?in(to)?| signed ?in(to)?| access| grant| grants| granted| permission| permissions| logins?| accounts?| users?| people| members?| owners?| admin| see| sees| open| opens| get into| has the project| holds?| machines?)( |$)/.test(t);
+}
+
 /** The answer without the model, when there is one: a single project, or names in the message. */
 export function quickRoute(text: string, projects: readonly RouteProject[]): RouteAnswer | undefined {
   if (projects.length === 0) return { projects: [], sure: false, why: 'You hold no project.', by: 'none' };
   if (projects.length === 1) return { projects: [projects[0].id], sure: true, why: `${projects[0].name} is your only project.`, by: 'only' };
+  // w8936 (ben: "when i ask questions about general access, you can answer it"): a question about logins and projects is
+  // for the hub's orchestrator, which reads them all (GET /api/access), even when it names another project. Only for a
+  // caller who is an owner of the hub (portal); a member's goes where its words say, as before.
+  const hub = projects.find((p) => p.portal);
+  if (hub && asksAboutAccess(text)) return { projects: [hub.id], sure: true, why: `A question about logins and projects: ${hub.name}'s orchestrator reads them all.`, by: 'portal' };
   const named = namedIn(text, projects);
   if (named.length) return { projects: named, sure: true, why: 'The message names it.', by: 'named' };
   return undefined;
@@ -64,6 +81,8 @@ export const ROUTE_SYSTEM = [
   'Pick the project the message is about. Pick more than one only when the message clearly asks for work in each.',
   'Work on FF Factory itself (the portal these chats run in: its web app, chats, the hub, project tabs, logins,',
   'machines and workers) goes to the project marked "portal-wide work goes here"; when no project is marked, it fits none.',
+  'So does a question about the portal at large (who can log in, which projects a login opens, users, machines), even when',
+  'it names another project.',
   'Say sure false when the message could fit two projects or none (a greeting, a general question): the person will be',
   'asked. Answer with only a JSON object and nothing else:',
   '{"projects": ["<id>", ...], "sure": true or false, "why": "<one short line>"}.',

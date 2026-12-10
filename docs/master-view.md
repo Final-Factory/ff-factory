@@ -232,3 +232,35 @@ through the ledger. It is not a wall around the ff-factory repository:
 - An owner's orchestrator acts on relayed words in its chat, a member's among them, as for all work there: it files for
   the person who asked (`for_user`), and a member's ask is refused at the gate.
 - Members of Final Factory can read its ledger, FF Factory requests included, as before.
+
+## 12. Questions about the portal answered in the All projects chat (w8936)
+
+Ben: "when i ask questions about general access, you can answer it... or talk to the projects you think you need to to
+figure out the answer". Before this change, a question like "can lothsahn log in to Wingman?" had two problems. The router
+sent it to Wingman because the message names Wingman. At the hub, the orchestrator had no single read of who opens what,
+so it asked a worker.
+
+- **Routing** (`shared/masterRoute.ts`, `asksAboutAccess`): for a person whose hub project is marked `portal` (an owner of
+  Final Factory, or the admin), a *question* that uses access words goes to the hub. That holds even when it names another
+  project. Access words: log in, access, grant, permission, login, account, user, people, member, owner, admin, see, open,
+  holds, machines. Work that only mentions a login ("fix the login page in Wingman") still goes where it names. The model
+  router's prompt carries the same rule.
+- **One read: `GET /api/access[?login=<name>]`** (`shared/portalAccess.ts`): who may open which live project, and their role
+  there. The orchestrator reads it with `portal_action` (a GET needs no words). It is scoped as w8913 isolates people:
+  - The admin sees every login and project.
+  - Anyone else sees only the projects they hold, and only the logins that hold one of those.
+  - A login outside that view answers `unknown`, worded the same whether it exists elsewhere or not.
+  - A cell answers 404: logins live at the hub.
+- **`ask_project`** (personal orchestrators at the hub; `server/projectAsk.ts`, `shared/projectAsk.ts`): for a project's own
+  facts (its open requests, what its workers found), the hub sends the question to the same person's own orchestrator in
+  that cell (`POST /internal/ask`, signed as the hub). The question reaches it as a harness line,
+  `[project question <id>]`, never the person's words. That line asks for an answer only: it files no work, messages no
+  worker and changes nothing. The hub then reads the reply every 10 s through `/internal/ask-answer` until that turn ends
+  (at most 15 minutes), and sends it back to the asker as a `[project answer <id>]` line, fenced as data.
+  - It refuses a project the person does not hold, with the same words as one that does not exist.
+  - It allows at most 4 questions in flight per asker.
+  - The wait lives in the portal process: a restart drops it.
+- **Brief**: one line in the personal brief tells the orchestrator to answer these questions itself and never to file work
+  or message a worker for them. The owner's brief cap moved to its measured 30,325 characters.
+
+Logs: `w8936: ask_project <id>: ...` at the hub and `w8936: question <id> from ...` in the cell.

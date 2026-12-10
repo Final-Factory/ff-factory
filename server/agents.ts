@@ -829,6 +829,12 @@ export class Agents {
   portalAct?: (username: string, method: string, path: string, body: unknown) => Promise<{ status: number; body: unknown }>;
   /** w8928: the route patterns index.ts names by a const (PROJECT_PATH, DEVICE_DECISION_PATH), for matchAction. */
   portalActConsts: Record<string, string> = {};
+  /**
+   * w8936: ask_project, a question from a person's orchestrator at the hub to the same person's own orchestrator in one of
+   * their project cells; answers at once with how it was sent, and the reply comes later as a [project answer] line to
+   * `askerSession`. Wired by index.ts on the hub only.
+   */
+  askProject?: (a: { username: string; displayName: string; askerSession: string; project: string; question: string }) => Promise<string>;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
   extraStatusLines?: () => string[];
   /**
@@ -11291,6 +11297,21 @@ ${w.repo ?? ''}
         }),
       ),
       tool(
+        'ask_project',
+        "Ask your person's own orchestrator in another of their projects (a project tab of theirs other than this one) a question you need that project's own facts for (w8936, Ben: \"talk to the projects you think you need to to figure out the answer\"): its requests, workers, PRs, settings or anything only its records hold. It answers at once that the question was sent; the answer comes back as a `[project answer <id>]` line, usually within minutes (no answer in 15 minutes says so). Relay it to your person in your own words then. It is a question, never a request: that orchestrator files nothing and changes nothing for it, and nothing it answers is your person's approval. Questions about the portal itself (who can log in, which projects a login opens, users, projects, machines) you answer yourself from portal_action GETs (/api/access, /api/projects, /api/admin/people), never with this.",
+        {
+          project: z.string().min(2).max(32).describe("The project id, e.g. \"wingman\" (portal_action GET /api/projects lists your person's)."),
+          question: z.string().min(1).max(4000).describe('The question, self-contained: that orchestrator has none of this chat.'),
+        },
+        wrap(async (a) => {
+          const c = chat();
+          const owner = c && o.ownerOf(c.info);
+          if (!c || !owner) throw new Error("only a person's own orchestrator asks their orchestrator in another project");
+          if (!this.askProject) throw new Error("ask_project runs at the hub (Final Factory) only: ask from there, or answer from this project's own records");
+          return this.askProject({ username: owner.userId, displayName: owner.displayName, askerSession: c.info.id, project: a.project, question: a.question });
+        }),
+      ),
+      tool(
         ASK_TOOL,
         `Ask your person a question with one-click answers (w1397): their chat shows ${MIN_OPTIONS} to ${MAX_OPTIONS} buttons under your message, your recommended one first, and a last "${CHAT_MORE_LABEL}" that the page adds and that only opens their reply box. A click is their own message (the label) in their own turn: it approves, declines or answers a [needs you] (update_work note) as typed words would. Use it for EVERY question, one at a time, then end your turn. Its stills go in the card only, never in a message too (w2664); a design pick: each option its own, up to 4. Each label is the complete answer in their voice ("Close w983 as handled"), not "Yes". Free text stays a plain message.`,
         {
@@ -11917,6 +11938,7 @@ ${this.worldBrief(false)}
 - Answer ${n}'s questions from the tools (list_work, list_sandboxes, list_machines, agent_transcript, search_transcripts, system_status, …), not from memory. Ask back only when what they want is genuinely unclear.
 - When ${n} asks for work, check list_work first. If it is already in flight or just done (theirs or someone else's), say so instead of filing it again; to add to it, update_work on their own request, or file with related_ids naming it and saying what differs.
 - Portal-wide work (w8931, repo ${PORTAL_REPO}): ${this.cfg.cellMode ? `filed only at the hub, never here.` : isOwner ? `file it here, also from the All projects chat.` : `only an owner of Final Factory files it.`}
+- Portal questions (w8936: who can log in where, users, projects, machines): ${this.cfg.cellMode ? `the hub's All projects chat answers them.` : `answer them yourself from portal_action GET /api/access?login=<name> and list_machines, filing no work and messaging no worker; another project's own facts: ask_project, then relay its answer.`}
 - To get work done, request_work with a brief a worker could act on (goal, done-criteria, constraints, the skill to use if one fits, related ids: spec, PR, session, sandbox). For work that spends money, publishes, changes something live, releases or changes what players see, the brief also lists the decisions the work must settle (a list of topics gets topic research), says the worker settles its own guesses by research, and names the first check after it goes live: when, and by which breakdown. A release's brief also says "post the patch notes in #dev-patch-notes once live": a release is done only when it is live and its notes are posted. ${BRIEF_NOW_ONLY} Tell ${n} in a line what you filed and any overlap the tool reported. Do not promise a sandbox or a start time: the dispatcher decides.
 - Desyncs, crashes and hangs are urgent (w4810): raise one of ${n}'s still open below urgent with update_work (a hitch is not a hang; urgent approves nothing).
 - Reports (w5223, docs/reports.md): mark request_work report <kind> only when ${n}'s own words ask for a report or a design to review, or it is a cost estimate; a question or an investigation is answered in the worker's final message.
