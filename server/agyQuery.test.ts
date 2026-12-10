@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { agyQuery, agyArgs, isAgyEnv, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
+import { agyQuery, agyArgs, isAgyEnv, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -117,6 +117,56 @@ test("a tool agy asks to run goes through the portal's guard and canUseTool; a r
   assert.equal(textOf(await r.until(isResult)), 'not allowed');
   assert.deepEqual(asked, ['Bash:git status', 'Bash:git status']);
   r.q.close();
+});
+
+test('w8946: the session\'s permission mode and allowed tools answer before canUseTool, as Claude Code does', async () => {
+  // A worker runs in bypassPermissions: the Neon planning worker 25592f94 asked a person to read its own request.
+  const asked: string[] = [];
+  const canUseTool = async (name: string, input: Record<string, unknown>) => {
+    asked.push(name);
+    return { behavior: 'allow' as const, updatedInput: input };
+  };
+  const bypass = run({ permissionMode: 'bypassPermissions', canUseTool, disallowedTools: ['mcp__ffsb'] });
+  await bypass.until((m) => m.type === 'system');
+  bypass.input.push('mcptool');
+  assert.equal(textOf(await bypass.until(isResult)), 'ran it');
+  const use = bypass.seen.find((m) => m.type === 'assistant' && JSON.stringify(m).includes('tool_use')) as { message: { content: { name: string }[] } };
+  assert.equal(use.message.content[0].name, 'mcp__machine__read_work', 'the guards see Claude Code\'s name for the MCP tool');
+  bypass.input.push('tool');
+  assert.equal(textOf(await bypass.until(isResult)), 'ran it');
+  assert.deepEqual(asked, []);
+  bypass.q.close();
+
+  // Default mode: a tool in allowedTools runs unasked, any other is asked; a disallowed one is refused even in bypass.
+  const listed = run({ allowedTools: ['Read', 'mcp__machine'], canUseTool });
+  await listed.until((m) => m.type === 'system');
+  listed.input.push('mcptool');
+  assert.equal(textOf(await listed.until(isResult)), 'ran it');
+  listed.input.push('tool');
+  assert.equal(textOf(await listed.until(isResult)), 'ran it');
+  assert.deepEqual(asked, ['Bash']);
+  listed.q.close();
+
+  const fenced = run({ permissionMode: 'bypassPermissions', disallowedTools: ['mcp__machine'], canUseTool });
+  await fenced.until((m) => m.type === 'system');
+  fenced.input.push('mcptool');
+  assert.equal(textOf(await fenced.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, ['Bash']);
+  fenced.q.close();
+});
+
+test('w8946: agy MCP titles map to Claude Code names; permission rules match as Claude Code\'s do', () => {
+  assert.equal(toolNameOf({ title: 'Run mcp_machine_read_work', kind: 'other' }), 'mcp__machine__read_work');
+  assert.equal(toolNameOf({ title: 'mcp_machine_read_work' }, ['machine']), 'mcp__machine__read_work');
+  assert.equal(toolNameOf({ title: 'Run mcp_unity_bridge_eval' }, ['unity_bridge', 'machine']), 'mcp__unity_bridge__eval');
+  assert.equal(toolNameOf({ title: 'Run ls', kind: 'execute' }), 'Bash');
+  assert.equal(permissionRule('mcp__machine__read_work', { allowedTools: ['mcp__machine'] }), 'allow');
+  assert.equal(permissionRule('mcp__machine__read_work', { allowedTools: ['mcp__machine__*'] }), 'allow');
+  assert.equal(permissionRule('mcp__machinery__x', { allowedTools: ['mcp__machine'] }), undefined);
+  assert.equal(permissionRule('Bash', { allowedTools: ['Read'] }), undefined);
+  assert.equal(permissionRule('Edit', { permissionMode: 'acceptEdits' }), 'allow');
+  assert.equal(permissionRule('mcp__ffsb__x', { permissionMode: 'bypassPermissions', disallowedTools: ['mcp__ffsb'] }), 'deny');
+  assert.equal(permissionRule('Bash', undefined), undefined);
 });
 
 test('a PreToolUse guard that denies stops the tool before canUseTool is asked', async () => {

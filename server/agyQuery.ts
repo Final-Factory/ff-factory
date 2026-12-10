@@ -229,11 +229,23 @@ export function agyArgs(home: string): string[] {
   return ['acp', '--gemini-dir', path.join(home, '.gemini')];
 }
 
-/** The tool name the portal's guards and canUseTool see for an agy tool call: Claude Code's for the same kind of act. */
-export function toolNameOf(call: Json): string {
+/**
+ * The tool name the portal's guards and canUseTool see for an agy tool call: Claude Code's for the same kind of act. An MCP
+ * tool is Claude Code's `mcp__<server>__<tool>`: agy titles it "Run mcp_<server>_<tool>" (w8946, seen on the Neon planning
+ * worker 25592f94: "Run mcp_machine_read_work"), and `servers` (the session's MCP server names) says where the server's
+ * name ends when it or the tool holds an underscore.
+ */
+export function toolNameOf(call: Json, servers: readonly string[] = []): string {
   const title = String(call.title ?? call.name ?? '');
-  const mcp = /^mcp__[\w-]+__[\w-]+$/.exec(title);
-  if (mcp) return title;
+  const bare = title.trim().replace(/^Run\s+(?=mcp_)/, '');
+  if (/^mcp__[\w-]+__[\w-]+$/.test(bare)) return bare;
+  const one = /^mcp_([\w-]+)$/.exec(bare)?.[1];
+  if (one) {
+    const server = [...servers].sort((a, b) => b.length - a.length).find((s) => one.startsWith(`${s}_`));
+    if (server) return `mcp__${server}__${one.slice(server.length + 1)}`;
+    const m = /^([a-z0-9-]+)_(.+)$/i.exec(one);
+    if (m) return `mcp__${m[1]}__${m[2]}`;
+  }
   switch (call.kind) {
     case 'execute':
       return 'Bash';
@@ -250,6 +262,26 @@ export function toolNameOf(call: Json): string {
     default:
       return title || String(call.kind ?? 'tool');
   }
+}
+
+/** Whether a Claude Code permission rule ("Read", "mcp__machine", "mcp__machine__*", "mcp__machine__read_work") names a tool. */
+function ruleNames(rule: string, name: string): boolean {
+  if (rule === name) return true;
+  const server = /^(mcp__[\w-]+?)(?:__\*)?$/.exec(rule)?.[1];
+  return !!server && !server.slice(5).includes('__') && name.startsWith(`${server}__`);
+}
+
+/**
+ * w8946: what the session's own permission settings answer for a tool before anyone is asked, as Claude Code applies them:
+ * a disallowed tool is refused; bypassPermissions (every worker), a tool in allowedTools, or an edit under acceptEdits is
+ * allowed; anything else goes to canUseTool. Without this every Neon worker asked a person to read its own request.
+ */
+export function permissionRule(name: string, o: Pick<Options, 'permissionMode' | 'allowedTools' | 'disallowedTools'> | undefined): 'allow' | 'deny' | undefined {
+  if ((o?.disallowedTools ?? []).some((r) => ruleNames(r, name))) return 'deny';
+  if (o?.permissionMode === 'bypassPermissions') return 'allow';
+  if ((o?.allowedTools ?? []).some((r) => ruleNames(r, name))) return 'allow';
+  if (o?.permissionMode === 'acceptEdits' && (name === 'Edit' || name === 'Write' || name === 'NotebookEdit')) return 'allow';
+  return undefined;
 }
 
 /** The tool input the portal sees: agy's raw input, with a shell command also under `command` as Claude Code's Bash has it. */
@@ -374,6 +406,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const env = { ...(process.env as Record<string, string | undefined>), ...(options?.env ?? {}) };
     const bundle = env[AGY_BUNDLE_ENV];
     const cwd = options?.cwd ?? process.cwd();
+    const servers = Object.keys(options?.mcpServers ?? {});
     const runTmp = options?.env?.TMPDIR || options?.env?.TEMP;
     const home = fs.mkdtempSync(path.join(deps.tmpDir ?? runTmp ?? os.tmpdir(), 'ffagy-'));
     let proc: ChildProcess | undefined;
@@ -455,7 +488,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
             toolsSeen.add(id);
             const said = flush();
             if (said) lastSaid = said;
-            push({ msg: { type: 'assistant', ...base(), message: { id: `m${msgId}`, role: 'assistant', model, content: [{ type: 'tool_use', id, name: toolNameOf(u), input: toolInputOf(u) }], usage: usage() } } as never });
+            push({ msg: { type: 'assistant', ...base(), message: { id: `m${msgId}`, role: 'assistant', model, content: [{ type: 'tool_use', id, name: toolNameOf(u, servers), input: toolInputOf(u) }], usage: usage() } } as never });
           }
           if ((u.status === 'completed' || u.status === 'failed') && !done.has(id)) {
             done.add(id);
@@ -481,12 +514,17 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const options_ = (p.options ?? []) as { optionId: string; kind: string }[];
       const pick = (kinds: string[]) => options_.find((o) => kinds.includes(o.kind))?.optionId;
       if (turn?.cancelled || abort.signal.aborted) return { outcome: { outcome: 'cancelled' } };
-      const name = toolNameOf(call);
+      const name = toolNameOf(call, servers);
       const input = toolInputOf(call);
       const toolUseID = String(call.toolCallId ?? `p${++msgId}`);
       const hook = await preToolUse(options, name, input, { sessionId, toolUseID, cwd }, abort.signal);
-      let decision: PermissionResult = hook.deny ? { behavior: 'deny', message: hook.deny } : { behavior: 'allow', updatedInput: input };
-      if (!hook.deny && options?.canUseTool) decision = (await options.canUseTool(name, input, { signal: abort.signal, toolUseID } as never)) ?? { behavior: 'deny', message: 'no answer' };
+      const rule = hook.deny ? undefined : permissionRule(name, options);
+      let decision: PermissionResult = hook.deny
+        ? { behavior: 'deny', message: hook.deny }
+        : rule === 'deny'
+          ? { behavior: 'deny', message: `${name} is not available in this session` }
+          : { behavior: 'allow', updatedInput: input };
+      if (!hook.deny && !rule && options?.canUseTool) decision = (await options.canUseTool(name, input, { signal: abort.signal, toolUseID } as never)) ?? { behavior: 'deny', message: 'no answer' };
       if (decision.behavior === 'allow') {
         const id = pick(['allow_once', 'allow_always']);
         return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };

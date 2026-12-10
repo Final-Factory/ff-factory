@@ -40,7 +40,7 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 | each message | `session/prompt` |
 | words streamed into the chat | `agent_message_chunk` → text deltas and an assistant message; `agent_thought_chunk` → thinking |
 | tool calls in the transcript | `tool_call` / `tool_call_update` → tool_use and tool_result |
-| permission, guards and fences | `session/request_permission` → the PreToolUse hooks, then canUseTool; allow or reject is sent back |
+| permission, guards and fences | `session/request_permission` → the PreToolUse hooks, then the session's own rules as Claude Code applies them (disallowedTools refused; bypassPermissions, allowedTools and acceptEdits edits allowed), then canUseTool; allow or reject is sent back. agy's MCP title `Run mcp_<server>_<tool>` is seen as `mcp__<server>__<tool>` (w8946) |
 | Stop / interrupt | `session/cancel`: no result for that turn, and the next message runs |
 | the portal's MCP tools (mcp__machine__*) | in-process servers become stdio servers through server/agyMcpRelay.mjs and a loopback socket with a one-time key; stdio and http servers pass through as they are |
 | context meter | `usage_update` (used / size) |
@@ -55,7 +55,7 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 - **Claude Code only features.**
   - Subagents (Task)
   - Claude Code plugin subagents and hooks. A plugin's skills do reach agy when its marketplace ships an Antigravity plugin list (below). In the repo agy reads `AGENTS.md`/`GEMINI.md` (not `CLAUDE.md`) and `.agents/skills/`.
-  - Permission modes such as plan or acceptEdits
+  - Plan mode (bypassPermissions, acceptEdits and the allowed and disallowed tools do apply, w8946)
   - Hooks other than PreToolUse, such as the PostToolUse nudges (temp-folder size, read chains)
 - **The account meters.** An agy session's account is `agy:<hash of its sign-in>`. Claude's usage meters do not track it.
 

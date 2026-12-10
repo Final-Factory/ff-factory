@@ -35,8 +35,11 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'usage_update', used: 1234, size: 1000000, cost: { amount: 0, currency: 'USD' } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
-  if (text === 'tool') {
-    const call = { toolCallId: 't1', title: 'git status', kind: 'execute', status: 'pending', rawInput: { command: 'git status' } };
+  if (text === 'tool' || text === 'mcptool') {
+    // agy 1.5.23 titles an MCP tool call "Run mcp_<server>_<tool>" and adds a toolSummary to its input (w8946).
+    const call = text === 'tool'
+      ? { toolCallId: 't1', title: 'git status', kind: 'execute', status: 'pending', rawInput: { command: 'git status' } }
+      : { toolCallId: 't1', title: 'Run mcp_machine_read_work', kind: 'other', status: 'pending', rawInput: { id: 'w8946', toolSummary: 'Read w8946 request details' } };
     update(sid, { sessionUpdate: 'tool_call', ...call });
     const r = await ask('session/request_permission', { sessionId: sid, toolCall: call, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
     const ok = r.outcome?.optionId === 'a';
