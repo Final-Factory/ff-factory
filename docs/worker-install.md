@@ -522,7 +522,9 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
    commit, the job moves the new code to `app.failed` and `app.old` back to `app`, restarts the daemon (its agents run on)
    and waits up to 3 minutes, restarting once after one, for the portal to see the old commit online. A job a reboot cut off
    starts again at logon and only checks and puts back. The job is the watcher outside the daemon's process that the
-   request asked for.
+   request asked for. A portal that refuses the daemon as a project's cell (403 "not from the hub": its daemon.json
+   `portalUrl` names the cell, not `<hub>/p/<project>`) ends the wait at once and nothing is put back: the old code would
+   be refused the same way, and the report says which `portalUrl` to set (w8913, docs/multi-project.md §4.6).
 6. **The report**: `<daemon>/update/result.json`, sent by the daemon that runs afterwards (`self_update_report`, the new one
    or the old one put back); then the job's task or LaunchAgent is removed. The report carries the installer's lines
    (`Before:`, `After:`, any `~ key: before -> after`), never a credential (any `ffm_` token is cut to its machine id).
@@ -1325,6 +1327,13 @@ What the read believes (review w7353):
   status's age stands for it. The task runs the runner at boot and every hour, and runs a missed hour on waking. This
   install's runner with a status older than that reads `baselineRunner not-running runner-<sha12>.ps1` (its task is gone,
   disabled or failing; the step registers it again). An older status never counts as "replaces itself" under enforce.
+  w8941: an update that finds the status old first waits for the runner's next hour, since a PC back from days off
+  runs its missed hour only on waking (LothLaptop, 2026-12-09: back after 36 h offline, updated 28 s later, and a UAC
+  prompt for a runner that was fine). Until the same old status has been seen for 2 hours (`BASELINE_OLD_STATUS_WAIT_MS`,
+  kept in `<root>\baseline-status-seen.json`; a gap of more than 26 hours between two reads starts the wait over), it
+  reads `baselineRunner unread old-status runner-<sha12>.ps1`, which raises no prompt on its own; so does an enforce
+  runner of another install, which may replace itself on that hour. A fresh status ends the wait; a task that is
+  really gone is `not-running` at the first update 2 hours on, one prompt, and a declined one is not asked again.
   An hour whose fetch from GitHub failed (its status `result=failed: could not read main's commit ...` and the like,
   `BASELINE_FETCH_FAILED`, written with `effective=off`) says nothing of main's cap, so under local enforce it still counts
   as replacing itself rather than raising a prompt. Any other failure stays from hour to hour and never replaces the

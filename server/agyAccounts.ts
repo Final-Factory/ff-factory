@@ -91,6 +91,28 @@ export function signInLink(raw: string): string | undefined {
   return url && /[?&]state=/.test(url) ? url : undefined;
 }
 
+/**
+ * What the person pasted, as the code agy reads (w8013): the code Google's page shows, or that page's whole address
+ * (`https://antigravity.google/oauth-callback?code=…&state=…`), from which the code is taken. A pasted address whose state
+ * is not this sign-in's is refused: it belongs to another sign-in.
+ */
+export function codeFromPaste(paste: string, link?: string): string {
+  const s = paste.trim();
+  if (!/^https?:\/\//i.test(s)) return s;
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new Error("that address is not a whole web address; copy the code Google shows, or the page's whole address");
+  }
+  const code = u.searchParams.get("code");
+  if (!code) throw new Error("that address carries no code; copy the code Google shows, or the address of the page Google sent you to");
+  const want = link ? new URL(link).searchParams.get("state") : null;
+  const got = u.searchParams.get("state");
+  if (want && got && want !== got) throw new Error("that address is from another sign-in; open this sign-in's own Google link");
+  return code;
+}
+
 /** Answers to the terminal probes agy sends at start (it waits for them; measured): device attributes, cursor, colours, size. */
 export function probeAnswers(chunk: string): string {
   let out = "";
@@ -125,8 +147,30 @@ const PY_PTY = [
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
+function winRoot(): string {
+  return process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows";
+}
+
 /** A minimal environment for an agy process in `home`: never the portal's own (it holds secrets). */
-export function agyEnv(home: string): Record<string, string> {
+export function agyEnv(home: string, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  // w8912: on Windows agy finds its home through USERPROFILE (measured with agy 1.5.23: .gemini/antigravity-cli under it), and a
+  // Windows program needs SystemRoot to start at all; its own temp folder stays inside the private home.
+  if (platform === "win32") {
+    const root = winRoot();
+    return {
+      SystemRoot: root,
+      PATH: `${root}\\System32;${root}`,
+      HOME: home,
+      USERPROFILE: home,
+      APPDATA: path.join(home, "AppData", "Roaming"),
+      LOCALAPPDATA: path.join(home, "AppData", "Local"),
+      TEMP: path.join(home, "tmp"),
+      TMP: path.join(home, "tmp"),
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      AGY_CLI_HIDE_LOGO: "1",
+      SSH_CONNECTION: "127.0.0.1 1 127.0.0.1 22",
+    };
+  }
   return {
     PATH: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     HOME: home,
@@ -214,12 +258,11 @@ export class AgyRunner {
     const key =
       `${this.d.platform ?? process.platform}-${process.arch}` as keyof typeof PINNED_AGY.assets;
     const asset = PINNED_AGY.assets[key];
-    if (!asset || key.startsWith("win32"))
-      throw new Error(
-        `no pinned Antigravity CLI for ${key} (the portal runs it on Linux or macOS)`,
-      );
+    if (!asset)
+      throw new Error(`no pinned Antigravity CLI for ${key}`);
+    const win = key.startsWith("win32");
     const dir = path.join(this.d.dataDir, "tools", `agy-${PINNED_AGY.version}`);
-    const bin = path.join(dir, "bin", "agy");
+    const bin = path.join(dir, "bin", win ? "agy.exe" : "agy");
     if (fs.existsSync(bin)) return bin;
     const f =
       this.d.fetch ??
@@ -238,13 +281,15 @@ export class AgyRunner {
     );
     try {
       fs.writeFileSync(path.join(stage, asset.file), buf);
-      await this.exec("tar", ["-xzf", asset.file], stage);
+      // w8912: Windows ships a .zip holding antigravity.exe (measured, 1.5.23); Windows' own bsdtar opens it.
+      if (win) await this.exec(path.join(winRoot(), "System32", "tar.exe"), ["-xf", asset.file], stage);
+      else await this.exec("tar", ["-xzf", asset.file], stage);
       fs.mkdirSync(path.join(stage, "bin"));
       fs.renameSync(
-        path.join(stage, "antigravity"),
-        path.join(stage, "bin", "agy"),
+        path.join(stage, win ? "antigravity.exe" : "antigravity"),
+        path.join(stage, "bin", win ? "agy.exe" : "agy"),
       );
-      fs.chmodSync(path.join(stage, "bin", "agy"), 0o755);
+      if (!win) fs.chmodSync(path.join(stage, "bin", "agy"), 0o755);
       fs.rmSync(path.join(stage, asset.file));
       fs.renameSync(stage, dir);
     } finally {
@@ -274,6 +319,12 @@ export class AgyRunner {
   pty(agy: string, args: string[], home: string): ChildProcess {
     const sp =
       this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe" }));
+    // w8912: Windows has no pty module, and needs none: `agy acp --login` with plain pipes prints the sign-in link and
+    // "Then paste the authorization code ... and press Enter:", reads the code from stdin and exits once signed in, and it
+    // waits for the code without a limit (measured on LothDesktop, agy 1.5.23: still waiting at 100 s; `agy -p` gives up
+    // after 60 s, too short for a person). The Wingman instance portal runs on Windows (BEAST).
+    if ((this.d.platform ?? process.platform) === "win32")
+      return sp(agy, [...args, "acp", "--login"], { cwd: home, env: agyEnv(home, "win32") });
     const line = `stty cols 200 rows 50 2>/dev/null; exec ${[agy, ...args].map(shq).join(" ")}`;
     // Python's pty module on every host: BSD script refuses a stdin that is not a terminal (measured on m5: "tcgetattr/ioctl:
     // Operation not supported on socket"); the portal's Ubuntu VM has python3 (fffctl uses it).
@@ -295,7 +346,7 @@ export class AgyRunner {
         nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"] }));
     const t0 = Date.now();
     return new Promise((resolve) => {
-      const p = sp(agy, args, { cwd: home, env: agyEnv(home) });
+      const p = sp(agy, args, { cwd: home, env: agyEnv(home, this.d.platform ?? process.platform) });
       let out = "";
       const add = (b: Buffer) => {
         if (out.length < OUT_MAX) out += b.toString("utf8");
@@ -487,7 +538,9 @@ export class AgyAccounts {
       }
       h.ok = true;
       const now = collectBundle(home);
-      if (now && now !== value && hasToken(now)) {
+      // w8912: a sign-in lent by the main portal (fromHub) is the hub's to refresh: its own check rotates it and the push
+      // brings the new files here, and a copy rotated here would only be put back by the next push.
+      if (now && now !== value && hasToken(now) && !entry.fromHub) {
         this.d.vault()?.rotate(entry.name, now);
         h.refreshed = true;
       }
@@ -560,13 +613,28 @@ export class AgySignIn {
     c.view.state = state;
     if (error) c.view.error = error;
     delete c.view.url;
+    const proc = c.proc;
     try {
-      c.proc?.kill("SIGKILL");
+      proc?.kill("SIGKILL");
     } catch {
       /* gone */
     }
     c.proc = undefined;
-    fs.rmSync(c.home, { recursive: true, force: true });
+    const rm = () => fs.rmSync(c.home, { recursive: true, force: true });
+    try {
+      rm();
+    } catch (e) {
+      // w8912: on Windows a killed agy.exe still holds files in its home until it has exited (measured: EBUSY); remove the
+      // home once it has.
+      if (!proc || c.exited) throw e;
+      proc.once("exit", () => {
+        try {
+          rm();
+        } catch (err) {
+          this.d.log?.(`agy sign-in: could not remove its private home: ${(err as Error).message}`);
+        }
+      });
+    }
   }
 
   cancel(): void {
@@ -675,7 +743,7 @@ export class AgySignIn {
     const c = this.cur;
     if (!c || c.view.id !== id || c.view.state !== "link" || !c.proc)
       throw new Error("no sign-in is waiting for a code; start again");
-    const trimmed = code.trim();
+    const trimmed = codeFromPaste(code, c.view.url);
     if (!/^[A-Za-z0-9/_.~%+-]{8,1024}$/.test(trimmed))
       throw new Error(
         "that does not look like the code Google showed (copy it whole from the page)",
@@ -684,7 +752,10 @@ export class AgySignIn {
     const before = c.raw.length;
     c.proc.stdin?.write(trimmed);
     await sleep(300);
-    c.proc.stdin?.write("\r");
+    // A Windows pipe has no terminal to turn Enter into a line end: there agy reads up to "\n".
+    c.proc.stdin?.write(
+      (this.accounts.runner.d.platform ?? process.platform) === "win32" ? "\r\n" : "\r",
+    );
     const until = Date.now() + CODE_WAIT_MS;
     let bundle: string | undefined;
     while (Date.now() < until) {

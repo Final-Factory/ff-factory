@@ -18,6 +18,10 @@ a box and make it faster and easier to install new workers."
   login to fall back to: lothsahn, 2026-10-12, "Delete claudeTokenFile and its associated config. Also delete claudeEnv, get
   rid of the fallback mode, everything runs off the vault". The other secrets are given only where an entry is granted.
   How the cut-over went (before w1078 it was a switch per machine): [Cut-over](#cut-over).
+- **A model eval a worker runs goes through its daemon on the worker's own token (w8920).** The token stays out of the
+  worker's shell, so `ff-eval` asks the daemon, which runs an allowed eval script from its deployed code with the token on
+  the eval's stdin, never in its environment, argv or a file, and charges what it spent to the worker's request:
+  [evals.md](evals.md).
 
 ## 1. Inventory: every secret a worker or its daemon uses
 
@@ -156,7 +160,7 @@ so a removed value leaves no copy) under a lock file, and re-read when its modif
   the command line, where any process could read it. Root's writes are handed to the `fff` user. For a person's Claude
   token there is a short form, `sudo fffctl vault add-claude <person> [<name>]` (hidden prompt or stdin; section 12.1), and
   what is added in the VM is copied to the FFBox host at night (section 12.2).
-- The owner's settings dialog (Settings → Token vault), backed by owner-only routes (`/api/vault`). A member gets 403.
+- The owner's settings dialog (Portal settings (Settings at the end of the project tab bar) → Token vault), backed by owner-only routes (`/api/vault`). A member gets 403.
   An API key cannot reach them: `/api` takes only a signed-in browser session.
 
 **One value per variable.** When two entries granted to a run give the same variable (two GitHub tokens), the run's
@@ -511,6 +515,33 @@ code and covered by `server/tokenSwitch.test.ts`:
   request's live state gives that as its reason (Working, then Stalled past the 15-minute bound), and the w2217 re-offer waits
   until the dispatcher runs again instead of going to the same stuck process (`Orchestrators.undecidedBound`). Moving the
   dispatcher itself off the token is the next change (w5921, w5891).
+**When Claude refuses a token (w8924).** On 2026-12-09 at 20:10Z worker 0ced0cfc (w8923) started on Ben's vault token ben-pw
+(…EQAA) and its whole first turn was "Your organization has disabled Claude subscription access for Claude Code · Use an
+Anthropic API key instead, or ask your admin to enable access", while system_status still showed the token `pool:ok priority`,
+so every new job of Ben's would have gone to it and failed the same way. Such a refusal is not a limit and has no reset. Now
+(`server/tokenSwitch.ts` `authEnded`, `server/usage.ts` `markRefused`; tests in `server/tokenSwitch.test.ts`, "w8924"):
+- **What counts.** A turn whose whole result (short, at its start) is Claude refusing the credential itself
+  (`authRefused` in `server/ledgerRules.ts`): an organization that disabled Claude subscription access, "Invalid API key", an
+  OAuth token revoked or expired, an account or organization disabled, a subscription revoked or ended, the API's own 401
+  `authentication_error` or 403 `permission_error`. Never a rate or usage limit (`LIMIT_END`, a 429, "rate limit"): those mark a
+  window used up until its reset, as above. A report that quotes the line is not one.
+- **The token is marked unusable, with the reason** (`UsageTracker.markRefused`, kept in `usage.json` as `refused`, so a
+  restart keeps it). Its pool state is `exhausted` with `refused` set, so every role's pick skips it (workers, the
+  orchestrators' use-it-up, the ops worker, the dispatcher) and every agent on it moves at its next turn, whatever its meters
+  read. It has no reset: it stays until an owner clears it (`clear_token_mark`, which lists it, or the **Refresh usage**
+  button) or the token is rotated (a new value is a new key) or removed. A token Claude still refuses is marked again at its
+  next refusal.
+- **The turn runs again on the next token of the pool.** The agent is resumed like one a limit stopped: its process stops on
+  the refused token, and a `[token refused]` message asks it to do what the message before asked, on the pool's pick, in the
+  same conversation, sandbox and requests. With no other token that can serve it, a worker's requests are held on the usage
+  gate, as after a limit. The ops worker is not resumed (a fresh process per job).
+- **Where it shows.** The pool label reads `pool:refused` with "refused by Claude since <time> (<the refusal>)" in the accounts
+  list, `fffctl vault list` and system_status's pool lines, and system_status has a `Token refused (w8924): <name> …<last4>:
+  Claude refuses it since ...` line with who is still on it. The vault page (in Portal settings (Settings at the end of the project tab bar) → Token vault) shows each Claude
+  token's pool label and line under it, the refusal in red.
+- **Its owner is told once.** The token's owner's orchestrator (the vault entry's `owner`; only one that exists) gets one
+  `[token refused]` message per mark, naming the token by vault name and last four only, what refused it and what clears it.
+
 **Near a weekly reset (w1539; the w1659 offset retired by w2722).** lothsahn, 2026-10-21: "Instead of having it go first like that, can we just adjust the
 weighting so it gets used sooner? Like subtract 12 or 18 hours from the time remaining so that it starts getting consumed
 first?", then "Let's make the new setting 24 hours, not 12", with his earlier limit (2026-10-19): "We don't want it to always use the token about to expire first, though, as we
@@ -1105,9 +1136,9 @@ try; the vault's are not ours to use): the token is minted with `user:inference`
 organisation (issue 90298, "no way to verify which org/account a setup-token token is scoped to"); the one owner-naming reply header found (documented for API keys, never seen for a token) is
 `anthropic-organization-id`, an organisation id, not an address (Anthropic's API overview, headers). So the email
 is whatever someone types, and is shown only then (nothing is shown, never a guess, when none is recorded). Set it:
-- when adding: `sudo fffctl vault add-claude <person> [<name>] --email <address>` (on a terminal it asks, Enter skips), or Settings, Token vault,
+- when adding: `sudo fffctl vault add-claude <person> [<name>] --email <address>` (on a terminal it asks, Enter skips), or the portal's Settings, Token vault,
   Add a token, "account email";
-- afterwards, without the token: `sudo fffctl vault grant vault-ben-2 --email <address>` (`--email ''` clears), or Settings, Token vault,
+- afterwards, without the token: `sudo fffctl vault grant vault-ben-2 --email <address>` (`--email ''` clears), or the portal's Settings, Token vault,
   the entry's **Grant**, "account email". `fffctl vault put --email` does the same; `put` without `--email` (the host's sync) leaves it alone.
 The Claude usage sheet and the footer's plan line name a plan by it (`AccountUsage.vaultEmail`, a display field apart from `email`, which usage gates match; w1389), the vault name ("ben-2") when none is recorded; the full address and the vault name are on the row's hover.
 It is on the entry's subtext line on the dashboard and in `system_status` ("- vault-ben-2 …dAAA [ben@example.com; agents on it: …]"), before
@@ -1520,7 +1551,7 @@ the same way. `system_status` shows `RATE LIMITED by GitHub (…)` on the creden
 **Also loud:** a `WARNING: GitHub token …` line per such token in `system_status`, and a `[host]` notice to the dispatcher
 plus the host notification, once when a token turns bad (or what it lacks changes) and once when it has everything again.
 
-**The vault page.** Each GitHub entry on Settings → Token vault has a line under it: the GitHub account it acts as, its
+**The vault page.** Each GitHub entry on Portal settings (Settings at the end of the project tab bar) → Token vault has a line under it: the GitHub account it acts as, its
 expiry with the days left, what it lacks, when it was probed, its last use ("given to a workers run on m3 for lothsahn",
 "CI on Final-Factory/FinalFactory#1372") and its last error; amber when it lacks anything. Below the list: where GitHub
 tokens from the vault are on, the portal login's line, and **Re-check now**. Last use and last error live in the portal's
@@ -1549,7 +1580,7 @@ anyone sees is the new line on the vault page.
    Ben types his own at the second prompt (a shared tmux session), or hands it over outside chat (Cut-over, step 2).
    This needs the portal deployed with w868 (`sudo fff-vm ssh 'sudo fffctl update'`): on an older portal the entries would
    go to every run at once (the pre-w868 behaviour).
-4. **Check before switching:** Settings → Token vault, or `system_status`: each `vault-<person>-github` line shows the
+4. **Check before switching:** Portal settings (Settings at the end of the project tab bar) → Token vault, or `system_status`: each `vault-<person>-github` line shows the
    right GitHub account (lothsahn's has id 10092359), an expiry, and "reads ok on 7 repositories" (or names what is
    missing: fix it in the token's settings; a new or rotated token is probed within 5 minutes, a permission changed on the
    same token shows at its next probe, within 6 hours, or at once after a portal restart).
@@ -1703,7 +1734,7 @@ entirely: `sudo fff-vm ssh 'sudo fffctl machine-credential revoke <id>'`.
 (a hidden prompt); the nightly copies it to the host, or now: `sudo fff-vm vault-pull` (section 12). **Remove for good:** delete the
 host file, then `sudo fff-vm vault-sync` (section 12.5).
 
-**Any other secret** (in the VM): `sudo fffctl vault add … --file FILE`, or Settings → Token vault → Add a token
+**Any other secret** (in the VM): `sudo fffctl vault add … --file FILE`, or Portal settings (Settings at the end of the project tab bar) → Token vault → Add a token
 (owners only). The value is never shown again. `sudo fffctl vault rotate <name> --file FILE` replaces it; runs started
 from then get it.
 
@@ -1850,7 +1881,7 @@ section 15 `gemini` key kind stays: no run is given one, and it checks only keys
   for answers to its terminal probes before drawing (measured).
 
 **Signing in** (`server/agyAccounts.ts`, `AgySignIn`): Settings → Vault → "Sign in a Google account (Antigravity CLI)", a name
-(e.g. `agy-ben`) and its owner. The portal runs `agy` in a pseudo-terminal (a small python3 relay) in a fresh, empty HOME under
+(e.g. `agy-ben`) and its owner. The portal runs `agy` in a pseudo-terminal (a small python3 relay; on Windows, pipes, below) in a fresh, empty HOME under
 its data folder, with a minimal environment of its own (never the portal's), answers the probes, picks Google OAuth and shows
 Google's link. The owner opens it, signs in with their Google account, and pastes the code into the page. The portal then
 collects the token files agy wrote under `.gemini/` and `.config/antigravity/` (names holding oauth, token, credential or
@@ -1858,8 +1889,50 @@ secret; at most 8 files of 16 KB), seals them as one entry (`{"v":1,"files":{pat
 HOME and checks it at once. One sign-in runs at a time; it expires after 15 minutes. Only an owner can start one. The code and
 the files are never logged or shown; agy's output is masked before it is kept.
 
+**Started by the person's orchestrator, finished on one page** (w8013; ben, 2026-12-09: "I want to use, like, my ultra
+subscription, just like we use the ultra subscription for Anthropic. So, please make sure there's a way to do that easily,
+and ideally agentically, so I don't have to use the UI"). `portal_action` `POST /api/vault-agy/start` with `{name, owner}`
+starts the sign-in, as the owner's click does, and answers `page`: `<publicUrl>/agy-sign-in/<id>`, a page of the portal's
+own (`server/agySignInPage.ts`, no app bundle). The orchestrator hands the person that one link; it holds no secret (the
+page reads the sign-in through the owner-only `GET /api/vault-agy/<id>` with the person's own portal cookie). On the page
+the person presses "Sign in with Google", signs in, and pastes back what Google's page shows: the code, or that page's whole
+address (`codeFromPaste` takes the `code` from it and refuses an address whose `state` is another sign-in's). The code
+goes from their browser to the portal only, never through a chat, a ledger or a log; pasting it stays the person's
+(`portal_action` refuses the code route). The page then shows the account, the model that answered and `agy usage`.
+
+**Why one paste is left** (2026-12-09): the sign-in link's redirect is `https://antigravity.google/oauth-callback`, a page of
+Google's, fixed by agy's Google client (measured on m5, 2026-12-05). Google sends the code to that page, in the person's
+browser, and nowhere the portal can listen; the PKCE verifier that turns the code into tokens stays inside agy. That page
+shows the code with a "Copy to clipboard" button and "Paste this code into your application to complete authentication"
+(sourced: https://antigravity.google/oauth-callback). Google documents the same paste for a CLI on a remote machine, and no
+device-code flow, loopback flag or token import (sourced: https://antigravity.google/docs/install/?tab=cli; a token import
+was only proposed by a user, https://github.com/google-antigravity/antigravity-cli/issues/78). `AGY_ADC_AUTH` with gcloud
+credentials is documented "for headless enterprise environments", a Google Cloud project, so a guess is that it bills the
+project and not the Ultra plan: not used.
+
+**Plan quota, not API billing** (2026-12-09). A Google OAuth sign-in runs on the Google AI plan's Antigravity quota: Ultra
+has "The highest, most generous quota, refreshed every five hours", and a Gemini API key instead bills "directly at Gemini
+Developer API pricing"; Workspace plans include none (sourced: https://antigravity.google/docs/plans?app=cli). Past the
+quota, Pro and Ultra may spend bought AI credits, but only when the CLI's `useG1Credits` setting (or "Use AI Credits" in
+`/config`) is on (sourced: https://antigravity.google/docs/cli/credits; agy's changelog: "a new `UseG1Credits` setting to
+enable automatic credit usage"). The portal's HOMEs hold no agy settings, so it stays off (a guess that off is the default
+from that wording; not measured). `agy usage` prints one row per quota limit, with the model group, limit, remaining and reset
+time (sourced: https://antigravity.google/docs/cli/commands/usage, from 1.5.22); the docs do not say it names the plan, so
+whether "Ultra" shows is measured at Ben's first sign-in. The section 15 API-key kind is left out of anything a person is asked
+to do.
+
 The portal runs the pinned agy 1.5.23 build (the one w8014 put on machines), downloaded into its data folder and checked by
-SHA-256; Windows is refused.
+SHA-256.
+
+**On a Windows portal** (w8912: the Wingman instance portal runs on BEAST): the pinned `agy_cli_windows_x64.zip` holds one
+`antigravity.exe`, opened with Windows' own `System32\tar.exe` (Git Bash's tar cannot read a zip) and kept as `bin\agy.exe`.
+agy finds its home through `USERPROFILE` there, so the environment sets it, `HOME`, `APPDATA`, `LOCALAPPDATA` and `TEMP` inside
+the private home, plus `SystemRoot`. There is no pty: the sign-in runs `agy acp --login` on plain pipes, which prints "Open
+this link in a browser to log in with Google:", the link, and "Then paste the authorization code, or the full URL of the page
+you land on, and press Enter:", reads one line ending in `\n`, and exits once signed in. It waits for the code with no time
+limit (measured on LothDesktop, agy 1.5.23: still waiting at 100 s). `agy -p` would also print the link, but it gives up
+after 60 s ("Error: authentication timed out"), which is too short for a person. A killed agy.exe keeps its home's files
+busy until it has exited (EBUSY, measured), so a cancelled sign-in removes the home on its exit.
 
 **What the portal does with it today.** No run is given one: `eligible` is false for every `antigravity` entry. Once a day,
 and on demand ("Check now" on the vault page), the portal restores each entry's files into a fresh HOME, runs `agy usage`, and
@@ -1873,3 +1946,86 @@ It touches `eligible`/`forRun` (an `antigravity` entry for that runtime's runs o
 `machine/agentHost.ts` (start agy, not claude), `server/sessions.ts` and the transcript store (agy's event format), the MCP
 config (agy's own), `server/guard.ts`'s hooks, and `server/spend.ts` (plan quota, not dollars). Two runs sharing one sign-in
 may race on a refresh; that needs a lock or one sign-in per machine.
+
+## 17. Claude sign-ins lent from the main portal to project cells (w8926)
+
+ben, 2026-12-09 (w8926): an owner signs in to Claude once, on the main portal (the hub), and each project cell they own runs
+their orchestrator and workers on that account, with no token pasted into the cell's vault.
+
+**Antigravity CLI sign-ins go the same way** (w8912, 2026-12-10). An owner's enabled `antigravity` entries (section 16, a
+Google sign-in for agy) are lent with their Claude entries, by the same switch: `LentClaude.kind` is `antigravity` (absent
+means `claude`, so an older hub's push reads as before), the cell checks the bundle as `agyBundleProblem` does (up to
+`AGY_BUNDLE_MAX`, where a Claude token keeps its 4096 limit) and keeps it as an `antigravity` entry with `fromHub`, and the
+cell's agy runs (`Vault.agyFor`, config `agentProvider`) take it like one signed in there. So Ben signs in to Google once, on
+the hub, and a project cell he lends to (Wingman) runs on it. Like a Claude entry it keeps the hub's `share`: an `owner`
+sign-in serves only its owner's sessions (`agyFor` takes the session's person, not their Claude pool setting), so another
+member's agy runs there need their own sign-in or one shared with anyone. A cell on code older than w8912 refuses a push
+carrying one (a bundle is over its 4096 limit) and keeps what it had until it updates.
+
+**What goes where** (`server/claudeLending.ts`, `Vault.lendable`, `Vault.syncFromHub`):
+
+- The hub keeps each person's choice per project in `data/claude-lending.json` (`{version: 1, choices: {person: {project:
+  boolean}}}`). Settings → Vault on the main portal shows "Your Claude sign-in in your projects": one switch per project with
+  a cell that the signed-in person owns, the entries that go, and "(the default)" until they choose; Default forgets the
+  choice.
+- Only an owner of a project lends to it, and **only by their own switch: the default is off for everyone, the admin
+  too**. The request allowed "on by default for Ben's own projects" if that was safe; it is not: the admin holds every
+  project as owner (`auth.ts` `projectRole`), so that default meant every cell, a project added later on another machine
+  (Legal on m5) included, would get his tokens with no click (w8926's adversarial review, finding 1). A member's choice
+  lends nothing; Lothsahn's pool, or any other owner's, moves only by that owner's switch.
+- What a cell gets (`lentFor`): each lending owner's enabled `claude` entries, never one the hub was itself lent. A remote
+  cell (one on another machine) gets only entries whose machines grant is `*` or names that cell's `cell.machine`; a cell on
+  the hub's VM holds them where the hub does. When the hub's own key is not loaded or one of the entries does not open,
+  the hub sends that cell nothing (said once in its log), never a short list: a key problem on the hub must not take the
+  tokens from every project's runs.
+- The hub sends the list as `PUT /internal/claude` (`{entries: [{id, name, owner, email?, share, roles, machines, value}]}`)
+  with the people and settings pushes (`CellProxy.pushCell`): at start, every 15 s when it changed, every ten minutes
+  anyway, at once on a vault change or a switch. It keeps only a SHA-256 of what it sent and never logs the body. A cell
+  that is not allowed gets an empty list, which takes back what it was lent.
+- **No token before the cell says yes.** The hub first sends `{probe: true}`; only a 200 (the cell runs this code and its
+  vault key is loaded) lets the list follow. A cell older than w8926 answers 404 (said once, asked again every ten minutes),
+  one with no vault key 503: neither is ever sent a token. A failed push asks again with a probe.
+- **Archiving takes them back.** An archived project gets no pushes, so the admin's archive sends its cell an empty list
+  first (`CellProxy.takeBackClaude`); if the cell does not answer, the hub logs it, and the entries are rotated on the hub.
+- **Only an entry's owner (or the admin) gives a Claude entry to someone else** (`PATCH /api/vault/<name>` with `owner`):
+  the owner now decides where it is lent, so a relabel by another Final Factory owner would move the token to their cells.
+- The cell checks the body (`checkLentBody`: at most 32 entries, each field typed and bounded) and makes its hub entries
+  exactly that list (`syncFromHub`), under its file lock in one write, and writes nothing when nothing changed. Each entry
+  is checked as a typed add is (`valueProblem`, `checkGrant`, a value already held under another name), and its owner must
+  be an owner of the cell's project (the cell's own people, from `/internal/people`): an entry failing a check is refused
+  and named in the answer and the cell's log, never its value.
+- On the cell such an entry carries `fromHub: {id, adopted?}` and shows "Lent by the main portal…" in place of Rotate,
+  Change and Remove; the API refuses those with 409 (the next push would undo them anyway). `fffctl` on the cell's machine
+  still can, as a repair; the next push sets the entry back.
+
+**The copies pasted into cells before** (BEAST, measured 2026-12-09: `ben-factory` held vault-ben-1 and vault-ben-github,
+`lens-factory` vault-ben-1 to 3 and vault-ben-github, `math-factory` ben-main-ultra; Wingman's vault was empty). Nothing changes
+in a cell until its owner switches lending on there. The first push after that **takes them over**, with nothing lost: an
+enabled local `claude` entry of the same owner with the same value, or with the same name when both carry the same account
+email, becomes the hub's entry (`adopted`), keeps its name, so a run, a cap or a pin naming it still works, and takes the
+hub's grant (and, for a name match, its value). Any other same-name entry (another owner's, one with no email to prove its
+account, one switched off) is left exactly as it is and the hub's entry is added beside it as `<name>-hub`; an owner who
+wants one name removes the pasted copy. A copy switched off in the cell is never taken over. GitHub and other kinds are
+never touched. When the owner stops lending (or removes the entry on the
+hub), an adopted entry goes with the rest: the owner took it back.
+
+**Checking a cell runs on a lent sign-in** (w8926, measured on Wingman, 2026-12-10). A throwaway member login does not test
+it: lent entries keep the hub's `share` (`owner` for vault-ben-1 and -3), so only their owner's orchestrator, or someone
+billed to the owner's pool, runs on them. Read the cell's own files on its machine instead, read-only and with no values:
+each orchestrator in its `data/state.json` names its `account` as `token:<12 hex>`, which is the `fingerprint` of the
+`data/vault.json` entry it ran on, and an entry from the hub carries `fromHub`. Then check that the `lastResultAt` of the
+owner's personal orchestrator and the dispatcher is after the cell's `w8926: the hub's Claude entries: added …` line, and that
+no "has no Claude token" line follows it in the cell's log. On Wingman, both ran a turn at 00:44Z on vault-ben-3, three
+minutes after the push. The cell's own notices (a ledger re-offer or its update restart) start them, so no test message is
+needed.
+
+**Review.** A fresh adversarial reviewer (an `ff-agents:deep-thinker` agent, given the code and this threat model, not the
+author's conclusions) reviewed the first version: the default, name matching, a hub key problem, archiving, owner relabels,
+disabled copies and tokens sent to cells that cannot take them were fixed as above. Left as they were: the hub's signature
+covers the method, path, time and nonce but not the body (true of every `/internal` call; the channel to a remote cell runs
+inside the tailnet's WireGuard), and `cell.machine` is a label the admin types.
+
+**Threat model.** A remote cell runs on another machine and is treated as untrusted: it is sent only what its owners chose to
+lend it and what their machines grants allow on its machine, and the hub takes nothing from it (the push is one way; the
+cell's answer is names and counts, logged by the hub as counts). A cell compromised on its machine holds the tokens it was
+lent, as it held the pasted copies before: switching the project off, or rotating the entry on the hub, is the way back.

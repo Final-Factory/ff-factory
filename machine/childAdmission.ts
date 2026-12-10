@@ -1,0 +1,294 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+
+/**
+ * w8913 S3 (docs/multi-project.md §5, review F12 and F13): the machine's admission. A machine assigned to other projects runs
+ * one child daemon per project beside its own (machine/childDaemons.ts); every agent start on it, the parent's and each
+ * child's, is decided here, in the parent, against the machine's total, each project's cap and reserve, and the machine's
+ * holds (its pause, an exclusive bench ticket). A child asks over loopback with a token of its own before it starts a worker.
+ *
+ * A reserve is a floor only while its project has work waiting (a refused start in the last WAITING_MS): the last free
+ * slots go to a project under its reserve with a start waiting. Nothing running is stopped.
+ */
+export const ADMISSION = {
+  /** A start admitted but not yet in its child's census holds its slot this long. */
+  PENDING_MS: 60_000,
+  /** A project whose start was refused this recently has work waiting (its reserve holds slots for it). */
+  WAITING_MS: 5 * 60_000,
+  /** A child's ask that takes longer is refused (fail closed). */
+  ASK_TIMEOUT_MS: 15_000,
+};
+
+/**
+ * Every refusal of the machine's admission ends with this, so the portal's queue takes the start back (server/machines.ts
+ * AGENT_CAP_REFUSAL) instead of failing the request.
+ */
+export const ADMISSION_TAG = "(the machine's admission)";
+
+/** One project's share of this machine (docs/multi-project.md §7: defaults cap 2, reserve 1). */
+export interface ProjectShare {
+  cap: number;
+  reserve: number;
+}
+
+/** What the machine holds now, and its own agents (the parent's census). */
+export interface MachineHolds {
+  /** Why the machine is paused, or undefined. */
+  paused?: string;
+  /** An exclusive bench ticket granted on this machine, or undefined. */
+  bench?: string;
+  /** The machine's agent total (its agent cap, max_sandbox_agents). */
+  total: number;
+  /** The parent's own agents mid-turn (Final Factory's). */
+  parentUsed: number;
+}
+
+interface ProjectState extends ProjectShare {
+  /** The sessions its child counted mid-turn at its last report or ask. */
+  counted: Set<string>;
+  /** Starts admitted and not yet counted: session id to when the hold lapses. */
+  pending: Map<string, number>;
+  /** When a start of it was last refused (it has work waiting). */
+  refusedAt?: number;
+}
+
+/** The parent's admission over its children (pure: no clock or I/O of its own). Exported for tests. */
+export class Admission {
+  private readonly projects = new Map<string, ProjectState>();
+
+  /** Take on a project's share, or change it (its census kept). */
+  set(project: string, share: ProjectShare): void {
+    const p = this.projects.get(project);
+    if (p) Object.assign(p, share);
+    else this.projects.set(project, { ...share, counted: new Set(), pending: new Map() });
+  }
+
+  drop(project: string): void {
+    this.projects.delete(project);
+  }
+
+  ids(): string[] {
+    return [...this.projects.keys()];
+  }
+
+  /** A child's census: the sessions mid-turn there now. An admitted start it counts holds no pending slot any more. */
+  report(project: string, counted: readonly string[]): void {
+    const p = this.projects.get(project);
+    if (!p) return;
+    p.counted = new Set(counted);
+    for (const id of counted) p.pending.delete(id);
+  }
+
+  /** A project's slots in use: counted, and admitted starts not yet counted. */
+  used(project: string, now: number): number {
+    const p = this.projects.get(project);
+    return p ? this.usedOf(p, now).size : 0;
+  }
+
+  /** Every child's slots in use together. */
+  childrenUsed(now: number): number {
+    let n = 0;
+    for (const p of this.projects.values()) n += this.usedOf(p, now).size;
+    return n;
+  }
+
+  private usedOf(p: ProjectState, now: number): Set<string> {
+    for (const [id, until] of p.pending) if (until <= now) p.pending.delete(id);
+    return new Set([...p.counted, ...p.pending.keys()]);
+  }
+
+  /** The slots the reserves of projects with work waiting still claim, leaving out `except`. */
+  private owed(now: number, except?: string): number {
+    let n = 0;
+    for (const [id, p] of this.projects) {
+      if (id === except || p.refusedAt === undefined || now - p.refusedAt > ADMISSION.WAITING_MS) continue;
+      n += Math.max(0, p.reserve - this.usedOf(p, now).size);
+    }
+    return n;
+  }
+
+  /** Whether `project`'s child may start `sessionId` now: undefined (admitted, its slot held) or why not. */
+  admit(project: string, sessionId: string, holds: MachineHolds, now: number): string | undefined {
+    const p = this.projects.get(project);
+    if (!p) return `this machine is not assigned to project ${project} ${ADMISSION_TAG}`;
+    const why = this.refusal(project, p, sessionId, holds, now);
+    if (why) {
+      p.refusedAt = now;
+      return why;
+    }
+    p.refusedAt = undefined;
+    p.pending.set(sessionId, now + ADMISSION.PENDING_MS);
+    return undefined;
+  }
+
+  private refusal(project: string, p: ProjectState, sessionId: string, holds: MachineHolds, now: number): string | undefined {
+    const mine = this.usedOf(p, now);
+    // Its own start asked again (a retry after a lost answer) holds the slot it has.
+    if (mine.has(sessionId)) return undefined;
+    if (holds.paused) return `this machine is paused: ${holds.paused}; send again when it runs ${ADMISSION_TAG}`;
+    if (holds.bench) return `this machine is held by an exclusive bench ticket (${holds.bench}); send again when it ends ${ADMISSION_TAG}`;
+    if (mine.size >= p.cap) return `already ${mine.size} agents mid-turn for project ${project} on this machine (its cap ${p.cap}) ${ADMISSION_TAG}`;
+    const all = holds.parentUsed + this.childrenUsed(now);
+    const free = holds.total - all;
+    if (free <= 0) return `already ${all} agents mid-turn on this machine, every project's together (its total ${holds.total}) ${ADMISSION_TAG}`;
+    // Under its own reserve it takes a free slot; at or over it, only one no waiting project's reserve still claims.
+    if (mine.size >= p.reserve) {
+      const owed = this.owed(now, project);
+      if (free <= owed) return `already ${all} agents mid-turn on this machine; its last ${free} free slot(s) are held for other projects under their reserve ${ADMISSION_TAG}`;
+    }
+    return undefined;
+  }
+
+  /**
+   * The parent's own start (Final Factory's), only while it has children: refused at the machine's total counting theirs,
+   * or when the free slots are owed to a child under its reserve with a start waiting.
+   */
+  parentRefusal(parentUsed: number, total: number, now: number): string | undefined {
+    if (!this.projects.size) return undefined;
+    const all = parentUsed + this.childrenUsed(now);
+    const free = total - all;
+    if (free <= 0) return `already ${all} agents mid-turn on this machine, every project's together (its total ${total}) ${ADMISSION_TAG}`;
+    const owed = this.owed(now);
+    if (free <= owed) return `already ${all} agents mid-turn on this machine; its last ${free} free slot(s) are held for other projects under their reserve ${ADMISSION_TAG}`;
+    return undefined;
+  }
+}
+
+/** Where a child finds its parent's admission: the loopback URL and its own token (a file in the child's secrets folder). */
+export interface AdmissionChannel {
+  url: string;
+  token: string;
+}
+
+/** What a child reports: its census, and (once its cell welcomed it) that it is linked and on which daemon version. */
+export interface ChildReport {
+  counted: string[];
+  linked?: boolean;
+  version?: string;
+}
+
+export interface AdmissionServerDeps {
+  admission: Admission;
+  /** The project a token is the child token of, or undefined. */
+  projectOf(token: string): string | undefined;
+  holds(): MachineHolds;
+  /** A child's report (after its census is taken). */
+  reported?(project: string, r: ChildReport): void;
+  log(line: string): void;
+  now?(): number;
+}
+
+const tokenSha = (t: string) => crypto.createHash('sha256').update(t).digest();
+
+/** Whether two tokens are the same, in constant time. Exported for the daemon's token table. */
+export function sameToken(a: string, b: string): boolean {
+  return crypto.timingSafeEqual(tokenSha(a), tokenSha(b));
+}
+
+/** A new child token (written only into the child's secrets folder). */
+export const newChildToken = () => crypto.randomBytes(32).toString('base64url');
+
+const strings = (v: unknown): string[] | undefined => (Array.isArray(v) && v.length <= 1000 && v.every((x) => typeof x === 'string' && x.length <= 200) ? (v as string[]) : undefined);
+
+/**
+ * The parent's loopback channel: POST /admit {sessionId, counted} answers {ok} or {ok: false, why}; POST /report
+ * {counted, linked?, version?}. Only 127.0.0.1, only with a child's token. Resolves with its URL once it listens.
+ */
+export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<{ url: string; close(): Promise<void> }> {
+  const now = d.now ?? Date.now;
+  const server = http.createServer((req, res) => {
+    const reply = (status: number, body: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    const auth = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
+    const project = auth ? d.projectOf(auth[1]) : undefined;
+    if (!project) return reply(401, { ok: false, why: 'no child token' });
+    if (req.method !== 'POST' || (req.url !== '/admit' && req.url !== '/report')) return reply(404, { ok: false, why: 'no such call' });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > 64 * 1024) req.destroy();
+      else chunks.push(c);
+    });
+    req.on('end', () => {
+      let body: Record<string, unknown>;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      } catch {
+        return reply(400, { ok: false, why: 'not JSON' });
+      }
+      const counted = strings(body.counted);
+      if (!counted) return reply(400, { ok: false, why: 'counted is a list of session ids' });
+      d.admission.report(project, counted);
+      if (req.url === '/report') {
+        d.reported?.(project, { counted, ...(body.linked === true ? { linked: true } : {}), ...(typeof body.version === 'string' ? { version: body.version.slice(0, 80) } : {}) });
+        return reply(200, { ok: true });
+      }
+      const sessionId = typeof body.sessionId === 'string' && body.sessionId.length <= 200 ? body.sessionId : undefined;
+      if (!sessionId) return reply(400, { ok: false, why: 'no sessionId' });
+      const why = d.admission.admit(project, sessionId, d.holds(), now());
+      d.log(why ? `admission: ${project}'s start of ${sessionId} refused: ${why}` : `admission: ${project}'s start of ${sessionId} admitted`);
+      reply(200, why ? { ok: false, why } : { ok: true });
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      const a = server.address() as { port: number };
+      resolve({
+        url: `http://127.0.0.1:${a.port}`,
+        close: () => new Promise<void>((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+/** The channel file a parent wrote into its child's secrets folder, or undefined. */
+export function readChannel(file: string): AdmissionChannel | undefined {
+  try {
+    const c = JSON.parse(fs.readFileSync(file, 'utf8')) as AdmissionChannel;
+    return typeof c.url === 'string' && typeof c.token === 'string' ? c : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** One call to the parent's channel; its JSON answer. */
+async function call(file: string, what: '/admit' | '/report', body: unknown, timeoutMs: number): Promise<{ ok: boolean; why?: string }> {
+  const c = readChannel(file);
+  if (!c) throw new Error(`no admission channel in ${file}`);
+  const r = await fetch(`${c.url}${what}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${c.token}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const j = (await r.json().catch(() => ({}))) as { ok?: boolean; why?: string };
+  if (r.status !== 200) throw new Error(`the parent answered ${r.status}${j.why ? `: ${j.why}` : ''}`);
+  return { ok: j.ok === true, ...(typeof j.why === 'string' ? { why: j.why } : {}) };
+}
+
+/**
+ * A child's ask before it starts `sessionId`: undefined when the parent admits it, else why not. A parent that does not
+ * answer refuses it (fail closed: the start goes back to its queue).
+ */
+export async function askAdmission(file: string, sessionId: string, counted: string[], timeoutMs = ADMISSION.ASK_TIMEOUT_MS): Promise<string | undefined> {
+  try {
+    const r = await call(file, '/admit', { sessionId, counted }, timeoutMs);
+    return r.ok ? undefined : (r.why ?? `refused ${ADMISSION_TAG}`);
+  } catch (e) {
+    return `the machine's parent daemon did not answer its admission (${(e as Error).message}); send again in a minute ${ADMISSION_TAG}`;
+  }
+}
+
+/** A child's report to its parent; false when the parent did not take it. */
+export async function reportToParent(file: string, r: ChildReport, timeoutMs = ADMISSION.ASK_TIMEOUT_MS): Promise<boolean> {
+  try {
+    return (await call(file, '/report', r, timeoutMs)).ok;
+  } catch {
+    return false;
+  }
+}

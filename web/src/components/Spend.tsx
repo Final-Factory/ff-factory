@@ -5,6 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { AppState } from '../../../shared/types';
 import { CATEGORY_LABEL, COORDINATION_NOTE, isCoordinatorRole, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
 import { api } from '../api';
+import { onBaseChange } from '../base';
 import { sessionRoute } from '../attention';
 import { fmtCost, fmtTokens, href, navigate } from '../util';
 
@@ -14,6 +15,11 @@ type Summary = SpendSummaryReply['requests'];
 let summary: Summary = {};
 let timer: ReturnType<typeof setInterval> | undefined;
 const listeners = new Set<() => void>();
+// w8913: a tab switch drops the last project's costs (its request ids are not this one's) and reads this one's.
+onBaseChange(() => {
+  summary = {};
+  if (timer) loadSummary();
+});
 const loadSummary = () => void api.spendSummary().then((r) => { summary = r.requests; listeners.forEach((l) => l()); }).catch(() => {});
 function subscribe(l: () => void) {
   listeners.add(l);
@@ -139,7 +145,9 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
   );
 }
 
-function Bars({ rows }: { rows: { key: string; label: string; pct: number; note: string; title?: string }[] }) {
+/** Bars, one per row; with no rows, `empty` says so in one line (w8938: a heading with nothing under it read as broken). */
+function Bars({ rows, empty }: { rows: { key: string; label: string; pct: number; note: string; title?: string }[]; empty?: string }) {
+  if (!rows.length && empty) return <p className="small dim spend-none">{empty}</p>;
   return (
     <div className="spend-bars">
       {rows.map((r) => (
@@ -183,7 +191,7 @@ export function SpendTab() {
       <p className="small">
         <label>
           Last{' '}
-          <select value={days} onChange={(e) => setDays(Number(e.target.value))}>
+          <select className="input input-sm spend-days" value={days} onChange={(e) => setDays(Number(e.target.value))} data-testid="spend-days">
             {[1, 3, 7, 14, 30].map((d) => (
               <option key={d} value={d}>
                 {d} day{d > 1 ? 's' : ''}
@@ -205,38 +213,42 @@ export function SpendTab() {
         </p>
       )}
       <h3 className="small">By model</h3>
-      <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd).map(([m, t]) => ({ key: m, label: m.replace('claude-', ''), pct: t.usd / total, note: `${money(t.usd)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} />
+      <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd).map(([m, t]) => ({ key: m, label: m.replace('claude-', ''), pct: t.usd / total, note: `${money(t.usd)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} empty="No spend in this window yet." />
       <h3 className="small">Top requests by the workers’ own cost</h3>
-      <table className="spend-table small">
-        <thead>
-          <tr>
-            <th>Request</th>
-            <th>Workers</th>
-            <th>Coordination</th>
-            <th>Kind</th>
-            <th>Where its tokens went</th>
-          </tr>
-        </thead>
-        <tbody>
-          {p.top.map((t) => (
-            <tr key={t.id}>
-              <td>
-                <a href={href({ view: 'dispatcher', tab: t.id })}>{t.id}</a> {t.title.slice(0, 70)}
-                <div className="dim">
-                  {t.sessions} session(s){t.person ? ` · ${t.person}` : ''}
-                  {t.closed ? ' · closed' : ''}
-                </div>
-              </td>
-              <td className="mono">{money(t.usd)}</td>
-              <td className="mono" title={t.coordination.by.map((b) => `${b.who} ${money(b.usd)}`).join(', ')}>{t.coordination.usd > 0.005 ? money(t.coordination.usd) : '–'}</td>
-              <td>{t.kind}</td>
-              <td>{t.cats.length ? t.cats.map((c) => `${c.cat} ${pct(c.pct)}`).join(', ') : <span className="dim">no context reading yet</span>}</td>
+      {p.top.length === 0 ? (
+        <p className="small dim spend-none">No request has spent anything in this window yet.</p>
+      ) : (
+        <table className="spend-table small">
+          <thead>
+            <tr>
+              <th>Request</th>
+              <th>Workers</th>
+              <th>Coordination</th>
+              <th>Kind</th>
+              <th>Where its tokens went</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {p.top.map((t) => (
+              <tr key={t.id}>
+                <td>
+                  <a href={href({ view: 'dispatcher', tab: t.id })}>{t.id}</a> {t.title.slice(0, 70)}
+                  <div className="dim">
+                    {t.sessions} session(s){t.person ? ` · ${t.person}` : ''}
+                    {t.closed ? ' · closed' : ''}
+                  </div>
+                </td>
+                <td className="mono">{money(t.usd)}</td>
+                <td className="mono" title={t.coordination.by.map((b) => `${b.who} ${money(b.usd)}`).join(', ')}>{t.coordination.usd > 0.005 ? money(t.coordination.usd) : '–'}</td>
+                <td>{t.kind}</td>
+                <td>{t.cats.length ? t.cats.map((c) => `${c.cat} ${pct(c.pct)}`).join(', ') : <span className="dim">no context reading yet</span>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <h3 className="small">By kind of work</h3>
-      <Bars rows={p.kinds.map((k) => ({ key: k.kind, label: k.kind, pct: k.usd / total, note: `${money(k.usd)} over ${k.requests} · ${money(k.avg)} each · coordination ${money(k.coordination)}` }))} />
+      <Bars rows={p.kinds.map((k) => ({ key: k.kind, label: k.kind, pct: k.usd / total, note: `${money(k.usd)} over ${k.requests} · ${money(k.avg)} each · coordination ${money(k.coordination)}` }))} empty="No requests to sort by kind in this window yet." />
       <h3 className="small">Where the money goes inside sessions</h3>
       {p.where.length ? (
         <>
@@ -247,7 +259,7 @@ export function SpendTab() {
           </p>
         </>
       ) : (
-        <p className="small dim">No context readings in this window yet: they come from agents running this version (a machine’s daemon, once updated).</p>
+        <p className="small dim spend-none">No context readings in this window yet: they come from agents running this version (a machine’s daemon, once updated).</p>
       )}
       {p.buckets.length > 0 && (
         <>

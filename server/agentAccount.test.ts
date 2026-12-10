@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import { AGENT_BREAKER, AGENT_PROBE_EVERY_MS, AGENT_PROBE_TOKEN, AGENT_SOCKET_VAR, AGENT_SWITCH_VAR, agentAccountFellBack, agentAccountMode, agentProbe, agentAccountTripped, agentRunEnded, resultWatcher, agentHeader, agentProcessOptions, agentSpawner, configureAgentAccount } from './agentAccount.ts';
+import { AGENT_BREAKER, AGENT_PROBE_EVERY_MS, AGENT_PROBE_TOKEN, AGENT_SOCKET_VAR, AGENT_SWITCH_VAR, agentAccountFellBack, agentAccountMode, agentProbe, agentAccountTripped, agentRunEnded, resultWatcher, agentHeader, agentProcessOptions, agentSpawner, configureAgentAccount, refusingSpawner } from './agentAccount.ts';
 import { tokenPipeSpawner } from './tokenPipe.ts';
 /** The launcher's socket and its /bin/sh fakes are POSIX only: agentProcessOptions gives Windows no socket (agentAccount.ts). */
 const POSIX_ONLY = process.platform === 'win32' && 'the agent account launcher is POSIX only';
@@ -412,4 +412,150 @@ test('w5651: output after OK disarms the stall watchdog', { skip: POSIX_ONLY }, 
     srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/**
+ * w8913 S2c (docs/multi-project.md 4.7): a project cell's agents start through its own fff-<id>-agent.socket whatever the
+ * mode, the switch or the breaker say, and on any failure nothing starts as the cell's portal account (no tokenPipeSpawner
+ * fallback: its portal may not exec what it writes); the process the SDK holds errors and exits, and the owners are told.
+ */
+
+/** Every 'error' and 'exit' the process emits, in order. */
+function events(p: SpawnedProcess): unknown[][] {
+  const ev: unknown[][] = [];
+  p.on('error', (e: Error) => ev.push(['error', e.message]));
+  p.on('exit', (...a: unknown[]) => ev.push(['exit', ...a]));
+  return ev;
+}
+
+const CELL = 'e2e-cell';
+const cellOn = (alerts: string[], setting: 'off' | 'warn' | 'on' | undefined = undefined) =>
+  configureAgentAccount({ setting: () => setting, alert: (t, b) => alerts.push(`${t}: ${b}`), probe: async () => assert.fail('a cell never probes'), cell: CELL });
+const hubAgain = () => configureAgentAccount({ setting: () => undefined, alert: () => {} });
+
+test('w8913: a cell\'s launcher ERR starts nothing: the process errors and exits with no output, and the owners are alerted once', { skip: POSIX_ONLY }, async () => {
+  const { dir, file } = sockPath();
+  const seen: { header?: Record<string, unknown> } = {};
+  const srv = await launcher(file, 'ERR cwd /srv/fff/data is not under /srv/fff/projects/e2e-cell', seen);
+  const alerts: string[] = [];
+  // "off" (and the hub's switch file) would start a hub's agent as the portal's account; a cell has no such mode.
+  cellOn(alerts, 'off');
+  try {
+    for (let i = 0; i < 2; i++) {
+      const { spawnClaudeCodeProcess } = agentProcessOptions({ [AGENT_SOCKET_VAR]: file, [AGENT_SWITCH_VAR]: '/nonexistent' }, 'linux');
+      const p = spawnClaudeCodeProcess!(opts());
+      const ev = events(p);
+      p.stdin.write('hello\n');
+      const out = await lines(p, 1);
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(out, [], 'nothing ran as the portal\'s account');
+      assert.equal(ev.length, 2);
+      assert.deepEqual(ev[0][0], 'error');
+      assert.match(String(ev[0][1]), /the agent did not start: fff-agent-launch refused: cwd \/srv\/fff\/data is not under/);
+      assert.deepEqual(ev[1], ['exit', null, null]);
+      assert.equal(p.exitCode, 1);
+    }
+    assert.ok(seen.header, 'the header went through the cell\'s socket');
+    assert.equal(alerts.length, 1, 'one alert per reason');
+    assert.match(alerts[0], /^An agent did not start: No agent of this project runs until the admin repairs fff-e2e-cell-agent \(fffctl cell status e2e-cell; fffctl cell create e2e-cell --port/);
+    assert.doesNotMatch(alerts[0], new RegExp(tok));
+  } finally {
+    hubAgain();
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w8913: a cell with no socket file refuses, naming its own units', { skip: POSIX_ONLY }, async () => {
+  const { dir, file } = sockPath();
+  const alerts: string[] = [];
+  cellOn(alerts, 'on');
+  try {
+    const p = agentProcessOptions({ [AGENT_SOCKET_VAR]: file }, 'linux').spawnClaudeCodeProcess!(opts());
+    const ev = events(p);
+    assert.deepEqual(await lines(p, 1), []);
+    await new Promise((r) => setImmediate(r));
+    assert.match(String(ev[0]?.[1]), /fff-e2e-cell-agent\.socket is not running: fffctl cell create repairs it/);
+    assert.deepEqual(ev[1], ['exit', null, null]);
+    assert.equal(alerts.length, 1);
+  } finally {
+    hubAgain();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w8913: a cell\'s Claude Code that stalls after OK is ended, never restarted as the portal\'s account', { skip: POSIX_ONLY }, async () => {
+  const { dir, file } = sockPath();
+  const srv = net.createServer({ allowHalfOpen: true }, (c) => c.once('data', () => c.write('OK\n')));
+  await new Promise<void>((r) => srv.listen({ path: file }, () => r()));
+  const refused: string[] = [];
+  const ran: boolean[] = [];
+  try {
+    const p = agentSpawner(file, { version: '9', firstOutputMs: 200, unit: 'fff-e2e-cell-agent', noFallback: (w) => refused.push(w), fallback: () => assert.fail('no fallback in a cell'), fellBack: () => assert.fail('no fallback in a cell'), ran: (ok) => ran.push(ok) })(opts());
+    const ev = events(p);
+    p.stdin.write('{"type":"user"}\n');
+    const ex = exited(p);
+    assert.deepEqual(await ex, [null, null]);
+    assert.deepEqual(ran, [false]);
+    assert.equal(refused.length, 1);
+    assert.match(refused[0], /wrote nothing for 0 s after its input/);
+    assert.equal(ev[0][0], 'error');
+  } finally {
+    srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w8913: a cell under systemd whose unit names no socket refuses after spawn returns; outside systemd its agents start as before', async () => {
+  const alerts: string[] = [];
+  cellOn(alerts);
+  try {
+    const systemd = { FFSB_SUPERVISOR: 'systemd', INVOCATION_ID: '0123abcd' };
+    const p = agentProcessOptions(systemd, 'linux').spawnClaudeCodeProcess!(opts());
+    const ev = events(p);
+    assert.deepEqual(ev, [], 'nothing is emitted before the SDK attaches its handlers');
+    assert.deepEqual(alerts, []);
+    const ex = exited(p);
+    assert.deepEqual(await ex, [null, null]);
+    assert.match(String(ev[0][1]), /fff-cell@e2e-cell\.service names no FFF_AGENT_SOCKET/);
+    assert.equal(alerts.length, 1);
+    assert.equal(p.exitCode, 1);
+    // A stop before the refusal: it exits by the signal, and nobody is alerted for it.
+    const q = agentProcessOptions(systemd, 'linux').spawnClaudeCodeProcess!(opts());
+    const qx = exited(q);
+    q.kill('SIGTERM');
+    assert.deepEqual(await qx, [null, 'SIGTERM']);
+    assert.equal(alerts.length, 1);
+    assert.equal(agentProcessOptions({ FFSB_SUPERVISOR: 'systemd' }, 'linux').spawnClaudeCodeProcess?.toString(), tokenPipeSpawner().toString(), 'a shell that copied the variable is not systemd');
+    assert.equal(agentProcessOptions({}, 'linux').spawnClaudeCodeProcess?.toString(), tokenPipeSpawner().toString());
+    assert.deepEqual(agentProcessOptions(systemd, 'win32'), {});
+  } finally {
+    hubAgain();
+  }
+});
+
+test('w8913: a tripped breaker leaves a cell on its socket; the hub configured again is the hub', () => {
+  const alerts: string[] = [];
+  const sock = { [AGENT_SOCKET_VAR]: '/run/fff-e2e-cell-agent/claude.sock' };
+  cellOn(alerts);
+  try {
+    for (let i = 0; i < AGENT_BREAKER.failures; i++) agentRunEnded(false, 'a test failure');
+    assert.ok(agentAccountTripped());
+    assert.notEqual(agentProcessOptions(sock, 'linux').spawnClaudeCodeProcess?.toString(), tokenPipeSpawner().toString());
+    configureAgentAccount({ setting: () => 'off', alert: () => {} });
+    assert.equal(agentProcessOptions(sock, 'linux').spawnClaudeCodeProcess?.toString(), tokenPipeSpawner().toString(), 'no cell: "off" is the hub\'s');
+  } finally {
+    hubAgain();
+  }
+});
+
+test('w8913: refusingSpawner\'s abort signal stops it before the refusal', async () => {
+  const refused: string[] = [];
+  const ac = new AbortController();
+  const p = refusingSpawner('why', (w) => refused.push(w))({ ...opts(), signal: ac.signal } as SpawnOptions);
+  const ex = exited(p);
+  ac.abort();
+  assert.deepEqual(await ex, [null, 'SIGTERM']);
+  assert.deepEqual(refused, []);
+  assert.equal(p.killed, true);
 });

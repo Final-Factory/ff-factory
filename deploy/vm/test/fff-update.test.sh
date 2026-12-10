@@ -72,8 +72,21 @@ case "$1" in
 esac
 EOF
 sed -i "s|@EVIL@|$T/evil|" "$T/bin/npm"
+# node (w8927): Playwright's "install --only-shell chromium" makes the browser's folders as its zip has none, here under
+# the umask 077 runuser gave it on the VM (fff-update must mend that); "-e" is browser_check's launch, which fails as
+# Playwright does when the account cannot reach the executable, or when $T/evil says nobrowser.
+cat >"$T/bin/node" <<'EOF'
+#!/usr/bin/env bash
+evil=$(cat "${FAKE_NPM_EVIL:-@EVIL@}" 2>/dev/null || true)
+d=${PLAYWRIGHT_BROWSERS_PATH:?}/chromium_headless_shell-1243/chrome-headless-shell-linux64
+case "$1 $2" in
+  "node_modules/@playwright/test/cli.js install") (umask 077 && mkdir -p "$d" && printf '#!/bin/sh\n' >"$d/chrome-headless-shell" && chmod 0755 "$d/chrome-headless-shell") ;;
+  "-e "*) [ "$evil" != nobrowser ] && [ -x "$d/chrome-headless-shell" ] || { echo "browserType.launch: Executable doesn't exist at $d/chrome-headless-shell" >&2; exit 1; } ;;
+esac
+EOF
+sed -i "s|@EVIL@|$T/evil|" "$T/bin/node"
 printf '#!/bin/sh\nexit 0\n' >"$T/bin/systemctl"
-chmod 0755 "$T/bin/npm" "$T/bin/systemctl"
+chmod 0755 "$T/bin/npm" "$T/bin/node" "$T/bin/systemctl"
 : >"$T/evil"
 chmod 0644 "$T/evil"
 # NODE_ENV=production: fff-portal.service's, which the activate step inherits; the build must not get it (w5523).
@@ -117,6 +130,10 @@ for p in "$APP" "$RELEASES" "$REPO" "$(r "$S1")"; do [ "$(mode "$p")" = "root:ro
 [ "$(as_u git -C "$(r "$S0")" rev-parse HEAD)" = "$S0" ] || fail "fff's git no longer reads fff's old release"
 [ "$(as_u git -C "$(r "$S1")" rev-parse HEAD)" = "$S1" ] || fail "fff's git does not read root's release (safe.directory)"
 [ -z "$(problem "$(r "$S1")" "$S1")" ] || fail "the new release is not fit: $(problem "$(r "$S1")" "$S1")"
+as_u test -x "$APP/browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell" ||
+  fail "fff cannot reach the probe's Chromium the build fetched under umask 077 (w8927): $(namei -l "$APP/browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell" | tr '\n' ';')"
+[ -z "$(find "$APP/browsers" ! -user root -print -quit)" ] || fail "the probe's Chromium is not all root's, so own_app removes it (w8927)"
+ok "the probe's headless Chromium is fetched, root's, and fff can launch it (w8927)"
 if as_u touch "$(r "$S1")/server/x" 2>/dev/null || as_u sh -c "echo x >>'$(r "$S1")/server/index.ts'" 2>/dev/null ||
   as_u touch "$PREPARED" 2>/dev/null || as_u mv "$APP" "$R/app2" 2>/dev/null; then
   fail "fff could write into the release, \$APP or $R's app"
@@ -215,6 +232,11 @@ done
 matches 'leads out' "$T/evil-outlink.log" || { cat "$T/evil-outlink.log"; fail "outlink: refused for another reason"; }
 matches 'not clean' "$T/evil-untracked.log" || { cat "$T/evil-untracked.log"; fail "untracked: refused for another reason"; }
 ok "a build that leaves a link out or adds a file is refused"
+echo nobrowser >"$T/evil"
+if upd prepare origin/main >/dev/null 2>"$T/evil-nobrowser.log"; then fail "a build whose Chromium fff cannot launch was marked ready"; fi
+[ ! -e "$(r "$S3").ready" ] || fail "nobrowser: the release is marked ready"
+matches "cannot launch the probe's headless Chromium" "$T/evil-nobrowser.log" || { cat "$T/evil-nobrowser.log"; fail "nobrowser: refused for another reason"; }
+ok "a build whose headless Chromium fff cannot launch is refused, not marked ready (w8927)"
 # A process the build account left holding a built file open is ended before the release becomes root's (w5523).
 echo holdfd >"$T/evil"
 upd prepare origin/main >/dev/null 2>"$T/s3.log" || { cat "$T/s3.log"; fail "a build whose leftover writer was ended failed"; }
@@ -248,6 +270,9 @@ upd init origin/main 2>"$T/init-mend.log" || { cat "$T/init-mend.log"; fail "ini
 [ -z "$(unreadable)" ] || fail "init left $(unreadable) unreadable by fff"
 bundles "$(r "$S4")" || { cat "$T/bundle.log"; fail "after init, fff's git still cannot bundle the release"; }
 ok "init (each update's system setup runs it) mends objects and folders root wrote under umask 077"
+as_u test -x "$APP/browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell" ||
+  fail "init (each update's system setup) removed the probe's Chromium or left fff unable to reach it (w8927)"
+ok "the probe's headless Chromium survives init, which every update's system setup runs (w8927)"
 # ---- 8. An unfit build account (w5523): the release is built as fff, as before, the update goes on, and the journal
 # and the dispatcher are told; fff's leftover writer is then refused by harden_release, as before.
 gs commit -q --allow-empty -m s5

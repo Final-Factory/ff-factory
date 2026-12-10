@@ -3,14 +3,17 @@
 // without) and read back when the page is drawn again. Anything a page cannot keep this way makes it wait instead
 // (web/src/freshness.ts, shared/freshness.ts busyLevel).
 import { useEffect, useState } from 'react';
+import { storeKey } from './base';
 
-const PREFIX = 'ffsb.kept.';
+// w8913 (F9): a cell's tab keeps its own (`ffsb.kept@wingman.`); Final Factory's key is unchanged.
+/** Read at each call: a tab switch moves the page to another project's keys. */
+const prefix = () => `${storeKey('ffsb.kept')}.`;
 /** A kept value this old belongs to something long gone (a card nobody opened again). */
 const MAX_AGE_MS = 6 * 3600_000;
 
 function read<T>(key: string): T | undefined {
   try {
-    const raw = sessionStorage.getItem(PREFIX + key);
+    const raw = sessionStorage.getItem(prefix() + key);
     if (!raw) return undefined;
     const { v, t } = JSON.parse(raw) as { v: T; t: number };
     return Date.now() - t < MAX_AGE_MS ? v : undefined;
@@ -21,8 +24,8 @@ function read<T>(key: string): T | undefined {
 
 function write(key: string, value: unknown) {
   try {
-    if (value === undefined) sessionStorage.removeItem(PREFIX + key);
-    else sessionStorage.setItem(PREFIX + key, JSON.stringify({ v: value, t: Date.now() }));
+    if (value === undefined) sessionStorage.removeItem(prefix() + key);
+    else sessionStorage.setItem(prefix() + key, JSON.stringify({ v: value, t: Date.now() }));
   } catch {
     /* storage full or off: the reload waits for such a box instead (it is not marked data-kept by then) */
   }

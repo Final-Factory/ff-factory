@@ -51,8 +51,9 @@ export function readFenceOnHeld(appDir: string, platform: string = process.platf
  * held (readFenceOnHeld). The mode file is read at each start, so `read-fence-off` takes effect for the next run with
  * nobody at the machine (the unattended way back).
  */
-export function readRulesForNewRun(appDir: string, probePassed: boolean, platform: string = process.platform): boolean {
-  return readFenceMode(appDir) === 'on' && probePassed && !readFenceOnHeld(appDir, platform);
+export function readRulesForNewRun(appDir: string, probePassed: boolean, platform: string = process.platform, codeAppDir: string = appDir): boolean {
+  // `codeAppDir`: the daemon folder whose code runs; a child daemon's is its parent's (w8913 S3, childDaemons.ts ChildFence).
+  return readFenceMode(appDir) === 'on' && probePassed && !readFenceOnHeld(codeAppDir, platform);
 }
 
 export function writeReadFenceMode(appDir: string, mode: ReadFenceMode): void {

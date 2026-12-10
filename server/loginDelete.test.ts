@@ -193,4 +193,31 @@ test('fffctl user (server/userCli.ts): delete reaches the running portal through
   const again = await cli(['delete', 'w1021-test', '--by', 'lothsahn']);
   assert.equal(again.status, 2);
   assert.match(again.stderr, /no login 'w1021-test'/);
+
+  // w8913: admin sets the portal's admin flag straight in users.json, which the running portal reads on every request.
+  assert.equal(auth.isAdmin('ben'), false);
+  const admin = await cli(['admin', 'ben', '--by', 'ben']);
+  assert.equal(admin.status, 0, admin.stderr);
+  assert.match(admin.stdout, /^ben \("[^"]+"\), admin, projects .*final-factory=owner.* \(asked by ben\)\n$/);
+  assert.equal(auth.isAdmin('ben'), true);
+  const last = await cli(['admin', 'ben', '--by', 'ben', '--off']);
+  assert.equal(last.status, 1);
+  assert.match(last.stderr, /last admin/);
+  assert.equal(auth.isAdmin('ben'), true, 'the last admin keeps the flag');
+  for (const [args, code, why] of [
+    [['admin', 'ben'], 2, /--by LOGIN/],
+    [['admin', 'ben', '--by', 'nobody'], 2, /--by nobody: no such login/],
+    [['admin', 'nobody', '--by', 'ben'], 1, /no login "nobody"/],
+    [['admin', 'ben', '--by', 'ben', '--members-only'], 2, /admin ID --by LOGIN/],
+  ] as const) {
+    const x = await cli([...args]);
+    assert.equal(x.status, code, `${args.join(' ')}: ${x.stdout}${x.stderr}`);
+    assert.match(x.stderr, why, args.join(' '));
+  }
+  const two = await cli(['admin', 'lothsahn', '--by', 'ben']);
+  assert.equal(two.status, 0, two.stderr);
+  const off = await cli(['admin', 'lothsahn', '--by', 'ben', '--off']);
+  assert.equal(off.status, 0, off.stderr);
+  assert.match(off.stdout, /^lothsahn \("[^"]+"\), not admin, /);
+  assert.deepEqual([auth.isAdmin('ben'), auth.isAdmin('lothsahn')], [true, false]);
 });

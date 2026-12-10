@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn as nodeSpawn } from "node:child_process";
 import {
   Vault,
   newKeyText,
@@ -14,6 +15,7 @@ import {
   AgyAccounts,
   AgySignIn,
   agyEnv,
+  codeFromPaste,
   collectBundle,
   maskSecrets,
   probeAnswers,
@@ -272,6 +274,76 @@ test("agy: a sign-in on the vault page gives the link, takes the code, seals the
   );
 });
 
+test("agy: on a Windows portal the sign-in runs `agy acp --login` on pipes, with a Windows env, and ends the code with a line end (w8912)", async (t) => {
+  const { dir, v } = setup(t);
+  // A fake Windows agy in node: `acp --login` prints the link as plain text (as agy 1.5.23 does on Windows, measured), reads
+  // one line ending in "\n", and writes the token under USERPROFILE; `usage` and `-p` answer the account check.
+  const fake = path.join(dir, "fake-agy.mjs");
+  const link =
+    "https://accounts.google.com/o/oauth2/auth?access_type=offline&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=win_1";
+  fs.writeFileSync(
+    fake,
+    `import fs from "node:fs"; import path from "node:path";
+const a = process.argv.slice(2); const home = process.env.USERPROFILE;
+const tok = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+if (a[0] === "usage") { if (!fs.existsSync(tok)) { console.log("Error: Please sign in"); process.exit(1); } console.log("Signed in as ben@example.com (Google AI Pro)"); process.exit(0); }
+if (a[0] === "-p") { console.log('{"model":"gemini-4-neon","result":"ok"}'); process.exit(0); }
+if (a.join(" ") !== "acp --login" || !process.env.SystemRoot || process.env.HOME !== home || process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "1") { console.log("bad start " + a.join(" ")); process.exit(2); }
+process.stdout.write("Open this link in a browser to log in with Google:\\n\\n  ${link}\\n\\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\\n");
+let buf = "";
+process.stdin.on("data", (b) => { buf += b; const i = buf.indexOf("\\n"); if (i < 0) return;
+  if (buf.slice(0, i).trim() !== "4/0AbCdEfGhIj") { console.log("invalid code"); process.exit(1); }
+  fs.mkdirSync(path.dirname(tok), { recursive: true });
+  fs.writeFileSync(tok, JSON.stringify({ access_token: ${JSON.stringify(TOKEN)}, refresh_token: ${JSON.stringify(REFRESH)} }));
+  console.log("Logged in."); process.exit(0); });
+`,
+  );
+  const started: { args: string[]; env: Record<string, string> }[] = [];
+  const deps = {
+    dataDir: path.join(dir, "data"),
+    vault: () => v,
+    agyPath: "C:\\ffw\\data\\tools\\agy-1.5.23\\bin\\agy.exe",
+    platform: "win32" as const,
+    spawn: (_c: string, args: string[], o: { cwd: string; env: Record<string, string> }) => {
+      started.push({ args, env: o.env });
+      return nodeSpawn(process.execPath, [fake, ...args], {
+        cwd: o.cwd,
+        env: { ...o.env, PATH: process.env.PATH ?? "" },
+        stdio: "pipe",
+      });
+    },
+  };
+  fs.mkdirSync(deps.dataDir);
+  const accounts = new AgyAccounts(deps);
+  const s = new AgySignIn(accounts, deps);
+  t.after(() => s.cancel());
+  const view = await s.start("agy-ben", "ben");
+  assert.equal(view.state, "link", view.error ?? "");
+  assert.equal(view.url, link);
+  assert.deepEqual(started[0].args, ["acp", "--login"]);
+  const env = started[0].env;
+  assert.equal(env.USERPROFILE, env.HOME, "agy finds its home through USERPROFILE on Windows");
+  assert.match(env.PATH, /System32/);
+  assert.ok(env.APPDATA.startsWith(env.HOME) && env.TEMP.startsWith(env.HOME), "nothing lands outside the private home");
+  // The page takes the whole address of the page Google lands on, too (w8013): the portal hands agy only its code.
+  const state = new URL(view.url!).searchParams.get("state");
+  const got = await s.code(view.id, `https://antigravity.google/oauth-callback?code=4%2F0AbCdEfGhIj&state=${state}`);
+  assert.equal(got.view.state, "done", got.view.error ?? "");
+  assert.deepEqual(Object.keys(JSON.parse(v.agySignIns()[0].token).files), [
+    ".gemini/antigravity-cli/antigravity-oauth-token",
+  ]);
+  assert.equal(got.health?.ok, true, got.health?.error ?? "");
+});
+
+test("agy: the env is POSIX's off Windows and Windows' on it", () => {
+  const posix = agyEnv("/h", "linux");
+  assert.equal(posix.HOME, "/h");
+  assert.equal(posix.USERPROFILE, undefined);
+  const win = agyEnv("C:\\h", "win32");
+  assert.equal(win.USERPROFILE, "C:\\h");
+  assert.ok(win.SystemRoot);
+});
+
 test("agy: a wrong code fails the sign-in and stores nothing", async (t) => {
   const { dir, v } = setup(t);
   const { agy } = fakeAgy(dir);
@@ -351,4 +423,13 @@ test("agy: the daily check takes refreshed files into the vault, and a signed-ou
   v.remove("agy-ben");
   await b.tick();
   assert.deepEqual(b.statusLines(), []);
+});
+
+test("agy: a pasted code, or the whole address Google lands on, gives agy the code; another sign-in's address is refused (w8013)", () => {
+  const link = "https://accounts.google.com/o/oauth2/auth?client_id=x&state=abc123";
+  assert.equal(codeFromPaste("  4/0AbCdEfGhIj \n", link), "4/0AbCdEfGhIj");
+  assert.equal(codeFromPaste("https://antigravity.google/oauth-callback?code=4%2F0AbCdEfGhIj&state=abc123&scope=x", link), "4/0AbCdEfGhIj");
+  assert.equal(codeFromPaste("https://antigravity.google/oauth-callback?code=4%2F0AbCdEfGhIj", link), "4/0AbCdEfGhIj");
+  assert.throws(() => codeFromPaste("https://antigravity.google/oauth-callback?code=4%2F0X&state=other", link), /another sign-in/);
+  assert.throws(() => codeFromPaste("https://antigravity.google/oauth-callback?error=access_denied", link), /no code/);
 });

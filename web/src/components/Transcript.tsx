@@ -565,13 +565,14 @@ export const Transcript = memo(function Transcript({
         </div>
       </div>
       {jump !== 'none' && (
-        <button className={`jump-pill${jump === 'new' ? ' has-new' : ''}`} onClick={() => {
+        <JumpPill
+          fresh={jump === 'new'}
+          label={endAsk && !streaming ? 'Question below' : 'New messages'}
+          onJump={() => {
             markJump();
             followEnd(true);
-          }} aria-label="Jump to latest" title="Jump to the latest message">
-          {jump === 'new' && <span>{endAsk && !streaming ? 'Question below' : 'New messages'}</span>}
-          <Icon name="arrowDown" size={16} />
-        </button>
+          }}
+        />
       )}
     </div>
     </LocalImages.Provider>
@@ -579,6 +580,25 @@ export const Transcript = memo(function Transcript({
     </ReadOnly.Provider>
   );
 });
+
+/** The pill at a chat's bottom edge while the latest line is out of view; with `fresh`, it says new lines came (w8929: shared with the All projects chat). */
+export function JumpPill({ fresh, label, onJump }: { fresh: boolean; label: string; onJump: () => void }) {
+  return (
+    <button className={`jump-pill${fresh ? ' has-new' : ''}`} onClick={onJump} aria-label="Jump to latest" title="Jump to the latest message">
+      {fresh && <span>{label}</span>}
+      <Icon name="arrowDown" size={16} />
+    </button>
+  );
+}
+
+/** The tag of an orchestrator's "[for you]" message (w3253; w8929: shared with the All projects chat). */
+export function ForYouTag({ title = 'Your orchestrator marked it for you' }: { title?: string }) {
+  return (
+    <span className="msg-for-you" title={title} data-testid="for-you-tag">
+      For you
+    </span>
+  );
+}
 
 const ItemView = memo(function ItemView({ it, sessionId, pending, live, owner }: { it: Item; sessionId: string; pending: Map<string, PendingPermission>; live: boolean; owner?: string }) {
   switch (it.type) {
@@ -631,8 +651,9 @@ function UserMessage({ ev, sessionId, owner }: { ev: UserEv; sessionId: string; 
   const host = useActionsHost(!!chat?.interactive);
   // A reply carries the message it answers after their words (shared/replies.ts): the words are the bubble, the quote sits above it.
   // A message from Claude Code or Desktop starts with its client's label line (w1021): shown as a tag, not as text.
+  // A message dictated with the page's mic starts with the voice line (w8923): shown as a mic tag.
   // A reply sent straight to another person from the bubble over the message box carries FF Factory's note (w1831): a tag.
-  const { words, quote, via, sentTo } = useMemo(() => personMessageView(ev.text), [ev.text]);
+  const { words, quote, via, sentTo, voice } = useMemo(() => personMessageView(ev.text), [ev.text]);
   const q = quote && quoteLabel(quote.from, quote.excerpt, chat?.me?.displayName);
   const mine = !ev.requestedBy || ev.requestedBy.userId === chat?.me?.userId;
   return (
@@ -654,6 +675,11 @@ function UserMessage({ ev, sessionId, owner }: { ev: UserEv; sessionId: string; 
           <div className="bubble">
             <div className="bubble-text">{words}</div>
           </div>
+        )}
+        {voice && (
+          <span className="msg-via msg-sent" title="Dictated: your orchestrator reads it as speech, with misheard words likely" data-testid="msg-voice">
+            <Icon name="mic" size={11} /> voice
+          </span>
         )}
         {via && (
           <span className="msg-via" title="Sent from outside this page" data-testid="msg-via">
@@ -726,11 +752,7 @@ function AssistantMessage({ ev, end, sessionId }: { ev: AssistantEv; end?: Resul
     <div className={`msg msg-assistant${host.open ? ' actions-open' : ''}`} data-seq={ev.seq} data-turn-end={end ? (end.ok ? 'ok' : 'stopped') : undefined} ref={host.ref} onClick={host.onClick}>
       {chat && <MessageActions seq={ev.seq} from="Orchestrator" excerpt={glance(forYou.text)} onDone={host.close} />}
       {/* A message that waits for its person (w3253): its mark shows as a tag, and it sits in the bubble over the message box. */}
-      {forYou.forYou && (
-        <span className="msg-for-you" title="It waits over your message box until you reply to it or clear it" data-testid="for-you-tag">
-          For you
-        </span>
-      )}
+      {forYou.forYou && <ForYouTag title="It waits over your message box until you reply to it or clear it" />}
       <LocalImages.Provider value={src}>
         <Markdown text={forYou.text} />
       </LocalImages.Provider>

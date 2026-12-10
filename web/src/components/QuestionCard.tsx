@@ -1,3 +1,4 @@
+import { at } from '../base';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { splitMedia, type Ask } from '../../../shared/ask';
 import { cardMedia } from '../../../shared/questionCard';
@@ -21,7 +22,7 @@ export interface CardMedia {
 }
 
 /** /api/image for a path: the review folder needs no session; a worker's own file is read through its session. */
-const mediaSrc = (path: string, session?: string) => `/api/image?${new URLSearchParams({ ...(session ? { session } : {}), path })}`;
+const mediaSrc = (path: string, session?: string) => at(`/api/image?${new URLSearchParams({ ...(session ? { session } : {}), path })}`);
 
 /**
  * The stills as thumbnails (a click opens them full size) and the clips as players that play in the card (w1868, Ben on a
@@ -317,11 +318,12 @@ export function QuestionCard(p: QuestionCardProps) {
       />
     </>
   );
+  const sendLabel = n > 1 && step < n - 1 ? 'Next' : 'Send';
   const free = p.mine && p.onAnswer && !p.done && (
     <>
       {p.attachable && <PendingFileChips ownerId={filesKey} files={attach.files} thumbs />}
       <div
-        className={`qc-free${p.attachable ? ' qc-free-files' : ''}${dragging ? ' dragging' : ''}`}
+        className={`composer-box qc-free${dragging ? ' dragging' : ''}`}
         onDragOver={(e) => {
           if (!p.attachable || !e.dataTransfer.types.includes('Files')) return;
           e.preventDefault();
@@ -336,7 +338,7 @@ export function QuestionCard(p: QuestionCardProps) {
         <textarea
           ref={freeBox}
           data-kept
-          className="input qc-free-text"
+          className="composer-input qc-free-text"
           rows={options.length ? 1 : 2}
           placeholder={freePrompt}
           aria-label={freePrompt}
@@ -349,18 +351,22 @@ export function QuestionCard(p: QuestionCardProps) {
           }}
           onKeyDown={(e) => void voice.keyDown(e)}
         />
-        {attachButton}
-        <MicButton d={voice.d} className="qc-mic" />
-        <button
-          type="button"
-          className={`btn btn-sm ${typed.trim() || attachments.length ? 'btn-primary' : 'btn-outline'}`}
-          disabled={!live || waitingForFiles || (!typed.trim() && !attachments.length)}
-          title={waitingForFiles ? 'Waiting for the attachments to upload' : undefined}
-          onClick={() => void give(typed)}
-          data-testid="qc-send"
-        >
-          {n > 1 && step < n - 1 ? 'Next' : 'Send'}
-        </button>
+        {/* w8930: the chat box's own parts at a compact size: the field, then the paperclip, the mic and a round send inside it. */}
+        <div className="composer-actions qc-free-actions">
+          {attachButton}
+          <MicButton d={voice.d} className="qc-mic" />
+          <button
+            type="button"
+            className="btn btn-primary btn-icon btn-send"
+            disabled={!live || waitingForFiles || (!typed.trim() && !attachments.length)}
+            title={waitingForFiles ? 'Waiting for the attachments to upload' : sendLabel}
+            aria-label={sendLabel}
+            onClick={() => void give(typed)}
+            data-testid="qc-send"
+          >
+            <Icon name="send" size={16} />
+          </button>
+        </div>
       </div>
       <DictationBar d={voice.d} />
     </>

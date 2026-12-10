@@ -70,6 +70,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   machineConfigWriters: '"warn"',
   editorGitPackages: '"warn"',
   longRuns: '"warn"',
+  evalRuns: '"on"', // w8920: ff-eval, on unless daemon.json says off
   sandboxCacheTrim: 'on',
   unityMcpScopedHome: 'true',
   pinnedClaude: '"on"',
@@ -78,6 +79,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuCacheShare: '"off"',
   ffuTakeSweepMode: '"warn"',
   ffuFirstSweepMode: '"warn"',
+  // w8942: unset reads trim (released ffu slot targets trimmed to the cap above the critical line, not deleted whole).
+  ffuSlotLowMode: '"trim"',
   deadSlotCacheMode: '"warn"',
   ffuTakeAdmissionMode: '"warn"',
   runnerTargetMode: '"off"',

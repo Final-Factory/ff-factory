@@ -27,7 +27,7 @@ import { SettingsModal } from './Settings';
 import { SystemFooter } from './SystemMeters';
 import { ExternalStrip } from './External';
 import { FleetGroups, fleetFor, type FleetSelection } from './Fleet';
-import { brandOf, productOf } from '../brand';
+import { brandOf, pageProject, productOf } from '../brand';
 
 export function Sidebar({
   app,
@@ -67,6 +67,9 @@ export function Sidebar({
   const waitsOnMe = attention.some((i) => i.kind === 'wait');
   const selection = selectionOf(route, sessionsById);
   const fleet = fleetFor(app);
+  // w8913: a cell's page reads as its project (its tab's name, once the tab bar has it).
+  useStore((s) => s.tabs);
+  const project = pageProject(app.config?.project);
 
   const go = (r: Route) => {
     navigate(r);
@@ -84,9 +87,9 @@ export function Sidebar({
           </svg>
         </div>
         {/* w15: another job's install reads "Ryding Factory" over "for <project>"; Final Factory's keeps its host name beside. */}
-        <div className={`brand-text${app.config?.project?.custom ? ' brand-stacked' : ''}`} title={brandOf(app.config?.project)}>
-          <span className="brand-name">{productOf(app.config?.project)}</span>
-          {app.config?.project?.custom ? <span className="brand-host">{app.config.project.product ? `for ${app.config.project.name}` : app.config.project.name}</span> : app.system?.hostname && <span className="brand-host">{app.system.hostname}</span>}
+        <div className={`brand-text${project?.custom ? ' brand-stacked' : ''}`} title={brandOf(project)}>
+          <span className="brand-name">{productOf(project)}</span>
+          {project?.custom ? <span className="brand-host">{project.product ? `for ${project.name}` : project.name}</span> : app.system?.hostname && <span className="brand-host">{app.system.hostname}</span>}
         </div>
         <button className="btn btn-ghost btn-icon side-icon" title="Search every conversation" aria-label="Search" onClick={() => go({ view: 'search' })}>
           <Icon name="search" size={17} />

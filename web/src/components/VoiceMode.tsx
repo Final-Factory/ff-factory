@@ -5,17 +5,19 @@ import { toast } from '../store';
 import { VoiceModeController, type VoiceModeView } from '../voice/voiceMode';
 import { Icon } from './ui';
 
-/** Voice mode for one session. start() must run inside the tap (iOS unlocks audio only there). */
-export function useVoiceMode(session: SessionInfo) {
+/** Voice mode for one session (none for a composer with no session, w8929). start() must run inside the tap (iOS unlocks audio only there). */
+export function useVoiceMode(session: SessionInfo | undefined) {
   const [view, setView] = useState<VoiceModeView | null>(null);
   const ctl = useRef<VoiceModeController | null>(null);
 
+  const sessionId = session?.id;
   const start = useCallback(() => {
-    if (ctl.current) return;
+    if (ctl.current || !sessionId) return;
     const c = new VoiceModeController({
-      sessionId: session.id,
+      sessionId,
       send: async (text) => {
-        const r = await api.sendMessage(session.id, text);
+        // Voice mode's every message is speech (w8923): the orchestrator reads it with the voice line.
+        const r = await api.sendMessage(sessionId, text, undefined, undefined, undefined, undefined, true);
         if (r?.note) toast(r.note);
         return true;
       },
@@ -31,7 +33,7 @@ export function useVoiceMode(session: SessionInfo) {
     });
     ctl.current = c;
     c.start();
-  }, [session.id]);
+  }, [sessionId]);
 
   const end = useCallback(() => ctl.current?.end(), []);
   const level = useCallback(() => ctl.current?.level() ?? 0, []);

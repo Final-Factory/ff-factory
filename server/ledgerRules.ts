@@ -324,6 +324,30 @@ export type CutOff = { kind: 'limit' | 'restart' | 'refused'; reason: string };
 export const LIMIT_END = /^\W*(you'?ve (hit|reached) your (\w+[ -])?limit|(claude )?(usage|session|weekly) limit (reached|hit))/i;
 
 /**
+ * w8924: a turn whose whole result is Claude refusing the credential itself (an auth or entitlement refusal), not a limit:
+ * "Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your
+ * admin to enable access" (vault token ben-pw, 2026-12-09 20:10Z, worker 0ced0cfc on w8923), "Invalid API key · Please run
+ * /login", "OAuth token has been revoked", an account or organization disabled, a subscription revoked or ended, or the
+ * API's own 401 authentication_error / 403 permission_error. Such a token fails every turn until a person acts, so it is
+ * marked unusable (UsageTracker.markRefused), never a rate or usage limit (LIMIT_END, a 429): that case resets by itself.
+ * Anchored at the start and short, so a report that quotes the line is not one.
+ */
+const AUTH_REFUSED_RE = new RegExp(
+  '^\\W*(api error: 40[13]\\b.*(authentication_error|permission_error|oauth|revoked|disabled)|' +
+    'your organization has disabled claude|(your |this )?organization (has been|is) (disabled|suspended)|' +
+    '(your |this )?account (has been|is) (disabled|suspended|banned|deactivated)|' +
+    'invalid api key|oauth token (has been revoked|has expired|is invalid|was revoked)|' +
+    '(your )?(claude )?(subscription|plan) (access )?(has been |was |is )?(revoked|disabled|cancell?ed|ended|expired|inactive)|' +
+    'claude (code|subscription) access (has been |is )?(disabled|revoked))',
+  'i',
+);
+export function authRefused(text: string | undefined): boolean {
+  const t = (text ?? '').trim();
+  if (!t || t.length > 400 || LIMIT_END.test(t) || /\b(rate|usage|session|weekly)[ -]limit|\b429\b|too many requests/i.test(t)) return false;
+  return AUTH_REFUSED_RE.test(t);
+}
+
+/**
  * Whether a worker that is not running stopped for a reason a resume could fix: a usage or rate limit, an app restart
  * (its turn was still open when its process ended), or a refused tool (which would refuse again). `evidence` is its
  * status detail and the text of its last few events.

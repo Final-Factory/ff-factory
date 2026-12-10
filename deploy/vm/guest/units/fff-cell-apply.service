@@ -1,0 +1,8 @@
+[Unit]
+Description=FF Factory project cells: act on the hub's requests and answer them (fff-cell apply)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/fff/fff-cell apply
+# Each create waits up to 2 minutes for its cell; a few at once fit.
+TimeoutStartSec=15min

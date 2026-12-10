@@ -83,6 +83,12 @@
 #                                       checks the socket, on through it; default leaves it to the owner's setting agentAccount
 #                                       (unset: warn). Read at each agent's start: no restart. The ops worker's forms: status,
 #                                       off, warn (the recovery route that needs no orchestrator)
+#   fffctl cell list | status ID | create ID --port N [--name TEXT] [--public-url URL] | archive ID | apply
+#                                       the project cells (w8913 S2c; docs/multi-project.md 4.7): one portal per project, each
+#                                       as its own account (fff-ID) in /srv/fff/projects/ID, behind the hub at /p/ID. create
+#                                       makes or repairs one (never wipes) and starts fff-cell@ID; archive stops and disables
+#                                       it and keeps its folder, account and key; apply acts on the hub's request files
+#                                       (data/cell-requests) and answers each in data/cell-results (fff-cell help)
 #   fffctl state                        what is set up, as JSON (the host's install.sh reads it to do only what is missing)
 #   fffctl vault list | add | rotate | grant | remove ...
 #                                       the token vault (docs/vault.md): secrets the portal hands worker runs. A value comes
@@ -110,13 +116,28 @@
 #                                       it to FILE (0600), never the screen, and --create-member makes the login first (a member,
 #                                       a random password nobody sees). Never an owner's login, never ben's or lothsahn's, never a
 #                                       key that acts for the owner or has a scope (node server/apikey.ts; docs/ops-worker.md)
-#   fffctl user list | delete ID --by LOGIN [--members-only]
+#   fffctl user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none --by LOGIN
+#               | probe --like LOGIN --by LOGIN | add ID --projects IDS [--name NAME] --by LOGIN | link ID [--hours N] --by LOGIN
 #                                       the portal's logins (w1864): list shows id, role and display name (never a hash); delete
 #                                       removes a login with its API keys, sessions, pool entry and other settings, push
 #                                       subscriptions and its own orchestrator (session and memory, the memory to its trash),
 #                                       done by the running portal in one step. --by is the login it is run as or for, never the
 #                                       one deleted; the last owner is refused; --members-only refuses an owner. Prints what it
-#                                       removed (key names, counts), never a key or a password (node server/userCli.ts)
+#                                       removed (key names, counts), never a key or a password (node server/userCli.ts). admin
+#                                       makes a login the portal's admin (w8913: Settings > People, every project), at once;
+#                                       --off takes it back, never from the last admin. probe (w8913) signs a throwaway member
+#                                       login holding those projects in at the running portal, checks its tabs and each
+#                                       project's gate, prints PASS or FAIL per check and deletes the login (never a password);
+#                                       --like LOGIN holds the projects that login holds. add makes a member login of those
+#                                       projects with a random password nobody keeps: its person sets theirs from the one-time
+#                                       link the admin makes on Settings > Projects & People, or from link: that link, printed
+#                                       for the admin who asked (--by), who gets it in their chat and sends it on (w8913)
+#   fffctl project list | add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by LOGIN
+#                                       the hub's projects (w8913): list shows id, name and where each cell is; add-remote adds a
+#                                       portal already running on an enrolled machine as a project's remote cell, as Settings >
+#                                       Projects & People does: the running hub sends that machine the cell secret and checks it
+#                                       reaches the cell's /api/health (node server/projectCli.ts). Again with the same values,
+#                                       it adds nothing and checks again. Exit 1: not reached or no answer; 2: refused
 #   fffctl scrub-secrets [--dry-run]    mask every vault value and token shape already on disk (w1584): the data folder (transcripts,
 #                                       saved generations of state.json and work.json, logs) and the portal account's Claude Code
 #                                       transcripts. Prints paths and counts, never a value; the last line is "remaining: N", and
@@ -522,7 +543,13 @@ apikey_cli() {
 # (server/userCli.ts, server/loginDelete.ts), as the portal's account.
 user_cli() {
   [ -e "$CURRENT/server/userCli.ts" ] || die "the current release has no server/userCli.ts (fffctl update first)"
-  as_fff_in "$CURRENT" env FFSB_CONFIG="$FFF_ROOT/config/config.json" node server/userCli.ts "$@"
+  # PLAYWRIGHT_BROWSERS_PATH: the headless Chromium fff-update fetched, for `user probe --browser` (w8927).
+  as_fff_in "$CURRENT" env FFSB_CONFIG="$FFF_ROOT/config/config.json" PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node server/userCli.ts "$@"
+}
+
+project_cli() {
+  [ -e "$CURRENT/server/projectCli.ts" ] || die "the current release has no server/projectCli.ts (fffctl update first)"
+  as_fff_in "$CURRENT" env FFSB_CONFIG="$FFF_ROOT/config/config.json" node server/projectCli.ts "$@"
 }
 
 # vault_add_claude PERSON [NAME]:one Claude token into a person's pool (docs/vault.md, section 12). The pool's entries are named
@@ -1318,12 +1345,14 @@ case "${1:-status}" in
   disk-usage) shift; cmd_disk_usage "$@" ;;
   fence-check) shift; cmd_fence_check "$@" ;;
   agents) shift; cmd_agents "$@" ;;
+  cell) shift; exec "$FFF_LIB/fff-cell" "$@" ;;
   state) cmd_state ;;
   migrate) shift; exec "$FFF_LIB/fff-migrate" "$@" ;;
   vault) shift; cmd_vault "$@" ;;
   machine-credential) shift; vault_cli machine-credential "$@" ;;
   apikey) shift; apikey_cli "$@" ;;
   user) shift; user_cli "$@" ;;
+  project) shift; project_cli "$@" ;;
   scrub-secrets) shift; case "${1:-}" in '' | --dry-run) [ $# -le 1 ] || die "fffctl scrub-secrets [--dry-run]"; scrub_cli "$@" ;; *) die "fffctl scrub-secrets [--dry-run]" ;; esac ;;
   -h | --help | help) sed -n '2,/^set -o/{/^#/p}' "$0" ;;
   *) die "unknown command $1 (fffctl help)" ;;

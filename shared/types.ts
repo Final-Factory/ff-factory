@@ -737,6 +737,19 @@ export interface MachineStats extends HostStats {
   playerCache?: PlayerCacheReport;
   /** Its ffu build slots (w5912, machine/ffuSlots.ts slotsReport); absent: an older daemon, or no slot made there yet. */
   ffuSlots?: FfuSlotsReport;
+  /**
+   * w8913 S4: the other projects' agents there, as this page's person may see them (server/machineCensus.ts labelOthers):
+   * a project's name only with a grant to it, the rest summed as "other projects". Added per person as it is sent.
+   */
+  others?: OtherProjectCount[];
+}
+
+/** w8913 S4: another project's agents on a machine, for one viewer: `project` and `cap` only with a grant to it. */
+export interface OtherProjectCount {
+  name: string;
+  workers: number;
+  project?: string;
+  cap?: number;
 }
 
 /**
@@ -2359,6 +2372,12 @@ export interface PlanUsage {
    * passed counts as 0% either way. Never stored; computed when the numbers are read.
    */
   reading?: { kind: 'persisted' | 'stale'; asOf: string; ageMs: number; why: string };
+  /**
+   * w8924: Claude refused the token itself (an auth or entitlement refusal: organization disabled, subscription revoked, an
+   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a person clears the mark
+   * (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
+   */
+  refused?: { at: string; why: string };
 }
 
 /**
@@ -3884,7 +3903,8 @@ export interface BuildHold {
 /**
  * The project as the web app shows it (config `project`, docs/project.md; w2932): `custom` when it is not Final Factory,
  * so the sidebar names it; `product` is the product's name there (w15); `community` false hides the Max and FFBox strip; `heading` and `suggestions` replace the
- * orchestrator page's empty state. Absent from a server older than the field.
+ * orchestrator page's empty state, and `timerExample` the Timers dialog's example (w8938): each is sent only when the
+ * project's config sets it, and shared/projectHome.ts holds what the page shows without one. Absent from a server older than the field.
  */
 export interface ProjectView {
   name: string;
@@ -3894,6 +3914,7 @@ export interface ProjectView {
   community: boolean;
   heading?: string;
   suggestions?: string[];
+  timerExample?: string;
 }
 
 export interface AppState {
@@ -4162,6 +4183,8 @@ export interface SendMessageRequest {
   replyTo?: number;
   /** Names this send (w893): the page sends the same id again after an answer that never came, and the server takes the message once. */
   clientId?: string;
+  /** Dictated, wholly or in part, with the page's mic (w8923): the agent reads it with shared/replies.ts VOICE_LINE first. */
+  voice?: boolean;
 }
 
 /** An emoji reaction on a message of a person's orchestrator chat (w866), or taking it back with on: false. */
@@ -4236,12 +4259,31 @@ export interface VaultEntryMeta {
   /** kind github-app: uninstall the app from accounts not in appOwners (DELETE /app/installations/{id}); default off. */
   uninstallOthers?: boolean;
   disabled?: boolean;
+  /**
+   * w8926 (docs/vault.md §17): a Claude entry the main portal lends this project's cell, its owner's own, kept in step
+   * with the main portal's vault while the owner allows it. id is the entry's id there; adopted: the cell held the same
+   * value under this name before, and the main portal took it over. Changed and removed only on the main portal.
+   */
+  fromHub?: { id: string; adopted?: true };
   /** The first 12 hex characters of the value's SHA-256 (for a Claude token, the usage meters' key without "token:"). */
   fingerprint: string;
   last4: string;
   createdAt: string;
   updatedAt: string;
   rotatedAt?: string;
+}
+
+/**
+ * w8926 (docs/vault.md §17): one project with a cell that the signed-in person owns, on the main portal's vault page:
+ * whether their own Claude entries are lent to it, whether that is their choice (else the default: on for the admin's
+ * own projects, off for everyone else), and the names of the entries that go.
+ */
+export interface VaultLending {
+  project: string;
+  name: string;
+  on: boolean;
+  chosen: boolean;
+  entries: string[];
 }
 
 export interface VaultStatus {
@@ -4427,4 +4469,18 @@ export interface VaultView {
   antigravity?: AgyAccountHealth[];
   /** The Antigravity CLI sign-in in progress on the vault page, if any (w8013). */
   agySignIn?: AgySignInView;
+  /**
+   * w8924: each pooled Claude token's state as the pool reads it, by fingerprint: `pool:ok priority`, `pool:refused` ... and
+   * the line behind it (the meters, or why it is out). `refused`: Claude refuses the token itself, with when and why.
+   */
+  claude?: VaultClaudeState[];
+}
+
+/** w8924: a Claude token's pool state on the vault page. */
+export interface VaultClaudeState {
+  fingerprint: string;
+  /** `pool:ok priority`, `pool:refused`, ... (poolLabel). */
+  label: string;
+  text: string;
+  refused?: { at: string; why: string };
 }

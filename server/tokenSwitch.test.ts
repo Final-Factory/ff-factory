@@ -12,6 +12,8 @@ import { PoolHeldError, Vault, fingerprintOf, newKeyText, type KeySource, type V
 import { machineRunEnv } from './secrets.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { UsageTracker, withOut } from './usage.ts';
+import { authRefused } from './ledgerRules.ts';
+import { poolLabel } from './tokenPool.ts';
 import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, refusedWindow, type DispatcherAccount, type TokenSwitchDeps } from './tokenSwitch.ts';
 import type { Config } from './config.ts';
 import type { PlanUsage, SessionInfo, UserInfo } from '../shared/types.ts';
@@ -126,6 +128,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
   const resumed: { id: string; text: string }[] = [];
   const held: { id: string; ref: string; what: string }[] = [];
   const notes: string[] = [];
+  const told: { owner?: string; line: string }[] = [];
   const deps: TokenSwitchDeps = {
     label,
     meters: (account) => usage.usageOf(account),
@@ -148,6 +151,9 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
       return ['w9001'];
     },
     log: (l) => logs.push(l),
+    // w8924, as server/index.ts wires them.
+    markRefused: (account, r, l) => usage.markRefused(account, r, l),
+    tellOwner: (account, line) => told.push({ owner: ownerOf(account), line }),
   };
   const sw = new TokenSwitch(deps);
   agents.accountMoving = (i, why) => sw.moving(i, why);
@@ -169,7 +175,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
   deps.serves = (s) => (s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher' ? !!s.account && !!agents.dispatcherAccountMove?.(s.account) : dispatcherServes(s));
   deps.dispatcherWait = () => dispatcherWait(dispatcherCfg.now, [...pools()].find(([p]) => p === dispatcherCfg.now.pool)?.[1].map((x) => ({ label: `${x.entry.name} …${x.entry.last4}`, until: x.view.until ? Date.parse(x.view.until) : undefined })) ?? [], Date.now());
   const pin = (token: string) => ({ pinned: { name: label(key(token))!.split(' ')[0], key: key(token), label: label(key(token)) }, pool: '', named: false });
-  return { dir, store, sessions, agents, usage, meter, sw, deps, add, runEnv, resumed, held, notes, logs, poolSetting, views, label, dispatcherCfg, pin };
+  return { dir, cfg, store, sessions, agents, usage, meter, sw, deps, add, runEnv, resumed, held, notes, logs, poolSetting, views, label, dispatcherCfg, pin, told, pools };
 }
 
 const worker = (id: string, account: string, over: Partial<SessionInfo> = {}): SessionInfo =>
@@ -696,4 +702,147 @@ test('w5921: dispatcherWait names the earliest reset of its pool', () => {
   const now = Date.parse('2026-11-26T00:00:00Z');
   const line = dispatcherWait(c, [{ label: 'a …1111', until: now + 5 * 3_600_000 }, { label: 'b …2222', until: now + 2 * 3_600_000 }, { label: 'c …3333' }], now);
   assert.match(line, /every token of ben's pool \(claudeAccounts.dispatcher\) is out, so it waits and never runs on another pool; the first to reset is b …2222, at 2026-11-26 02:00Z$/);
+});
+
+// w8924 (Ben, 2026-12-09): worker 0ced0cfc's whole first turn on vault token ben-pw was Claude refusing the token itself, and
+// system_status still showed it "pool:ok priority", so every new job of Ben's went to it and failed the same way. Such a
+// refusal marks the token unusable with the reason, re-runs the turn on the next token of the pool, shows on the vault page
+// and in system_status, and tells the token's owner's orchestrator once. A rate or usage limit is not one.
+const ORG_DISABLED = 'Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access';
+
+test('w8924: authRefused knows auth and entitlement refusals, never a rate or usage limit, nor a report that quotes one', () => {
+  for (const line of [
+    ORG_DISABLED,
+    'Invalid API key · Please run /login',
+    'OAuth token has been revoked. Please obtain a new token.',
+    'Your account has been disabled. Contact support.',
+    'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}',
+    'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"Your organization has been disabled."}}',
+    'Your subscription has been cancelled.',
+  ])
+    assert.ok(authRefused(line), line);
+  for (const line of [
+    LIMIT_LINE,
+    "You've hit your session limit · resets 7pm",
+    'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}',
+    'Claude usage limit reached. Your limit will reset at 5pm.',
+    'Done. PR #12 merged.',
+    `The worker's first turn was: "${ORG_DISABLED}". I filed w8924.`,
+    `${ORG_DISABLED}\n${'more of a long report '.repeat(30)}`,
+  ])
+    assert.ok(!authRefused(line), line);
+});
+
+test('w8924: a turn ending on an auth refusal marks the token unusable with the reason, for every job, across a restart', (t) => {
+  const w = world(t);
+  w.meter(B1, reading(5, 10));
+  w.meter(B2, reading(30, 40));
+  const h = w.add(worker('w-a', key(B1), { lastResult: ORG_DISABLED, turns: 1 }));
+  w.sw.turnEnded(h.info);
+  const r = w.usage.refusedOf(key(B1));
+  assert.ok(r, 'marked refused');
+  assert.match(r.why, /Your organization has disabled Claude subscription access/);
+  assert.match(r.why, /worker w-a/);
+  assert.equal(w.usage.outOf(key(B1)), undefined, 'no used-up window: a refusal is not a limit');
+  // Every role's pick skips it: its pool state is out, whatever its 10% weekly meter says.
+  const v = [...w.pools().values()].flat().find((x) => x.entry.name === 'vault-ben-1')!.view;
+  assert.equal(v.state, 'exhausted');
+  assert.equal(v.refused, true);
+  assert.match(v.why, /refused by Claude since .*Your organization has disabled/);
+  assert.match(w.agents.tokenUnusable?.(key(B1)) ?? '', /vault-ben-1 …\w{4} \(refused by Claude/);
+  // A new job of Ben's lands on vault-ben-2.
+  assert.match(w.runEnv('w-new', 'ben').account, /vault token vault-ben-2 …/);
+  // The mark is kept in usage.json: a portal restart keeps the token out.
+  w.usage.flush();
+  const again = new UsageTracker(w.cfg, () => {}, { log: () => {} });
+  assert.match(again.refusedOf(key(B1))?.why ?? '', /disabled Claude subscription access/);
+  assert.equal(again.usageOf(key(B1))?.refused?.why, r.why);
+  // A person clears it (clear_token_mark, Refresh usage): the token counts by its readings again.
+  const cleared = w.usage.clearOuts(B1.slice(-4), 'Ben'); // by its last four characters, as clear_token_mark takes it
+  assert.equal(cleared.length, 1);
+  assert.equal(cleared[0].refused, true);
+  assert.equal(w.usage.refusedOf(key(B1)), undefined);
+  assert.ok(w.logs.some((l) => /is no longer refused \(w8924\): Ben cleared its mark/.test(l)));
+});
+
+test('w8924: the refused turn runs again on the next token of the pool, in the same conversation', (t) => {
+  const w = world(t);
+  w.meter(B1, reading(5, 10));
+  w.meter(B2, reading(30, 40));
+  const h = w.add(worker('w-a', key(B1), { lastResult: ORG_DISABLED, turns: 1 }));
+  w.sw.turnEnded(h.info);
+  assert.equal(w.resumed.length, 1);
+  assert.match(w.resumed[0].text, /^\[token refused\] Your last turn did not run: Claude refused vault token vault-ben-1 …\w{4} \("Your organization has disabled/);
+  assert.match(w.resumed[0].text, /Do now what the message before this one asked, from its start/);
+  assert.equal(h.stops, 1, 'its process on the refused token stops first');
+  assert.equal(h.sent.length, 0, 'the turn does not run on the refused token again');
+  const env = w.runEnv('w-a', 'ben');
+  assert.match(env.account, /vault token vault-ben-2 …/);
+  assert.equal(env.env.CLAUDE_CODE_OAUTH_TOKEN, B2);
+  assert.equal(w.sessions.drain(), 1);
+  assert.equal(h.sent.length, 1, 'the re-run reaches the new process');
+  w.sw.seen({ ...h.info, status: 'starting', account: key(B2) });
+  assert.match(w.notes[0], /moved from vault-ben-1 …\w{4} to vault-ben-2 …\w{4}: Claude refused vault token vault-ben-1/);
+  // No other token in the pool can serve: the worker is held, never resumed on the refused token.
+  const w2 = world(t);
+  w2.meter(B1, reading(5, 10));
+  w2.meter(B2, reading(100, 100));
+  const h2 = w2.add(worker('w-b', key(B1), { lastResult: ORG_DISABLED }));
+  w2.sw.turnEnded(h2.info);
+  assert.equal(w2.resumed.length, 0);
+  assert.equal(w2.held.length, 1);
+  assert.match(w2.held[0].what, /Claude refuses vault-ben-1 …\w{4}/);
+});
+
+test('w8924: the refused state shows in system_status and on the vault page', (t) => {
+  const w = world(t);
+  w.meter(B1, reading(5, 10));
+  w.meter(B2, reading(30, 40));
+  const h = w.add(worker('w-a', key(B1), { lastResult: ORG_DISABLED }));
+  w.sw.turnEnded(h.info);
+  const status = w.sw.statusLines(w.usage.outsNow(), () => ['worker w-a'], w.usage.refusedNow()).join('\n');
+  assert.match(status, /Token refused \(w8924\): vault-ben-1 …\w{4}: Claude refuses it since \d{4}-\d\d-\d\d \d\d:\d\dZ: "Your organization has disabled Claude subscription access/);
+  assert.match(status, /Unusable for every job until an owner clears the mark/);
+  assert.match(status, /Still on it: worker w-a/);
+  // The vault page and the pool lines read the pool's label and line (index.ts vaultClaudeStates, system_status's pool lines).
+  const list = [...w.pools().values()].flat();
+  const b1 = list.find((x) => x.entry.name === 'vault-ben-1')!;
+  const b2 = list.find((x) => x.entry.name === 'vault-ben-2')!;
+  assert.equal(poolLabel(b1.view, b1.priority), 'pool:refused');
+  assert.match(b1.view.shown, /refused by Claude since/);
+  assert.equal(b1.priority, false, 'never the priority token');
+  assert.equal(poolLabel(b2.view, b2.priority), 'pool:ok priority');
+  for (const line of [status, b1.view.shown, ...w.logs]) assert.ok(!line.includes(B1) && !line.includes(fingerprintOf(B1)), 'no token or key');
+});
+
+test("w8924: the token's owner's orchestrator is told once, however many turns the token refuses", (t) => {
+  const w = world(t);
+  w.meter(B1, reading(5, 10));
+  w.meter(B2, reading(30, 40));
+  w.sw.turnEnded(w.add(worker('w-a', key(B1), { lastResult: ORG_DISABLED })).info);
+  w.sw.turnEnded(w.add(worker('w-b', key(B1), { lastResult: ORG_DISABLED })).info);
+  w.sw.turnEnded(w.add(worker('w-c', key(B1), { lastResult: 'Invalid API key · Please run /login' })).info);
+  assert.equal(w.told.length, 1);
+  assert.equal(w.told[0].owner, 'ben', "told to the token's owner");
+  assert.match(w.told[0].line, /^\[token refused\] Claude refuses your vault token vault-ben-1 …\w{4}: worker w-a's turn ended on "Your organization has disabled/);
+  assert.equal(w.resumed.length, 3, 'each agent is still re-run');
+  // Cleared and refused again: a new mark, told again.
+  w.usage.clearOuts('all', 'Ben');
+  w.sw.turnEnded(w.add(worker('w-d', key(B1), { lastResult: ORG_DISABLED })).info);
+  assert.equal(w.told.length, 2);
+});
+
+test('w8924: a rate or usage limit is never marked refused; it stays a used-up window with its reset', (t) => {
+  const w = world(t);
+  w.meter(B1, reading(50, 97));
+  w.meter(B2, reading(10, 20));
+  const h = w.add(worker('w-a', key(B1), { lastResult: LIMIT_LINE }));
+  w.sw.turnEnded(h.info);
+  w.sw.rateLimit(h.info, { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.floor((NOW + HOUR) / 1000) });
+  assert.equal(w.usage.refusedOf(key(B1)), undefined);
+  assert.deepEqual(w.usage.refusedNow(), []);
+  assert.equal(w.told.length, 0);
+  assert.ok(w.usage.outOf(key(B1)), 'the limit path marks it out until its reset, as before');
+  const v = [...w.pools().values()].flat().find((x) => x.entry.name === 'vault-ben-1')!.view;
+  assert.equal(poolLabel(v), 'pool:exhausted');
 });

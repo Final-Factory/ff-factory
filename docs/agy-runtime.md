@@ -1,0 +1,55 @@
+# Agents on the Antigravity CLI (agy) instead of Claude Code (w8912)
+
+A portal can run some or all of its agents on Google's Antigravity CLI (`agy`, Gemini models such as Gemini 4 Neon) instead of Claude Code. Each agent is signed in with a person's Google account from the vault. No API key is used.
+
+## Turning it on
+
+`config.json`, per instance:
+
+```json
+"agentProvider": "agy"
+```
+
+That runs every role on agy. You can also set roles one by one: `{ "orchestrator": "agy", "dispatcher": "agy", "ops": "claude", "workers": "agy", "standing": "claude" }`. A role left out stays on Claude, and so does a missing `agentProvider`. A bad value stops the portal at start with the reason (config.ts `checkProviderConfig`).
+
+## Where the sign-in comes from
+
+- **Which entry.** A run on agy takes the Antigravity sign-in of the person it runs for (docs/vault.md section 16, kind `antigravity`). That is the entry they own; if they have none, an entry shared with anyone. The person is the same one whose Claude pool would have paid: the requester, the token user, or the system payer for the dispatcher. With no such entry, the start fails and gives the reason. It never falls back to Claude or to another person's sign-in.
+- **How it travels.** The entry goes into the run's environment as `FF_AGY_BUNDLE`. A machine's daemon masks it like any vault secret. The session restores it into a private temp folder (mode 0600) and starts `agy acp --gemini-dir <that folder>/.gemini`. agy and its tools never get `FF_AGY_BUNDLE`, and they get no Claude credential.
+- **HOME is not changed.** git, gh, uv and the rest keep their own settings.
+- **The model.** Each person's Gemini model choice in Settings (`FF_AGY_MODEL`) is set with ACP `session/set_model`. With no choice, agy uses its default, Gemini 4 Neon.
+- **The agy binary.** Machines run their pinned agy from PATH (machine/sharedCaches.ts `pinnedAgy`). A portal downloads its own pinned copy at start when any role is on agy (agyAccounts.ts `AgyRunner`). A start before that download finishes waits about a minute.
+
+## How a session runs (server/agyQuery.ts)
+
+The session talks to `agy acp` over stdio using the Agent Client Protocol (https://agentclientprotocol.com). The adapter has the same `query()` shape that server/sessions.ts uses for Claude Code, so the portal's chat, ledger and stop button work unchanged.
+
+| Portal | agy over ACP |
+| --- | --- |
+| a new conversation | `session/new` with the session's cwd, MCP servers and system prompt (`_meta.antigravity.systemPrompt.append`) |
+| resume after a restart | `session/resume` with the id agy gave (kept as sdkSessionId); if agy no longer has it, a fresh one |
+| each message | `session/prompt` |
+| words streamed into the chat | `agent_message_chunk` → text deltas and an assistant message; `agent_thought_chunk` → thinking |
+| tool calls in the transcript | `tool_call` / `tool_call_update` → tool_use and tool_result |
+| permission, guards and fences | `session/request_permission` → the PreToolUse hooks, then canUseTool; allow or reject is sent back |
+| Stop / interrupt | `session/cancel`: no result for that turn, and the next message runs |
+| the portal's MCP tools (mcp__machine__*) | in-process servers become stdio servers through server/agyMcpRelay.mjs and a loopback socket with a one-time key; stdio and http servers pass through as they are |
+| context meter | `usage_update` (used / size) |
+
+## What does not carry over
+
+- **Reads are not asked about.** agy's default mode (`toolPermission: request-review`) asks only before writes, shell commands, web access and MCP tools. So the portal's read fences (secretGuard on Read) do not see agy's own file reads. agy's own rule still applies: it does not read outside the workspace (`allowNonWorkspaceAccess` is false by default), and shell commands, the usual way out, are guarded.
+- **A refusal's reason.** ACP has no field for it. agy learns only that the tool was rejected. The reason is shown in the portal's transcript.
+- **Claude Code's transcript file.** agy keeps its own. There is no transcript seal (w5563), no tool-schema refresh on resume (w2626), and no rebuild of the tally from a Claude transcript. The portal's own transcript of the chat is kept as usual.
+- **Tokens and cost.** ACP reports context size and, when it has one, a cost. It reports no per-turn input/output counts. A Google AI plan has a quota, not a price per token, so spend shows US$0 and no tokens. The quota is read with `agy usage` by the daily sign-in check (agyAccounts.ts).
+- **Rate limits.** agy sends no `rate_limit_event`, so the token switch and pool caps do not apply to agy runs. When agy refuses for quota, the turn ends in an error with agy's words.
+- **Claude Code only features.**
+  - Subagents (Task)
+  - Claude Code plugin subagents and hooks. A plugin's skills do reach agy when its marketplace ships an Antigravity plugin list (below). In the repo agy reads `AGENTS.md`/`GEMINI.md` (not `CLAUDE.md`) and `.agents/skills/`.
+  - Permission modes such as plan or acceptEdits
+  - Hooks other than PreToolUse, such as the PostToolUse nudges (temp-folder size, read chains)
+- **The account meters.** An agy session's account is `agy:<hash of its sign-in>`. Claude's usage meters do not track it.
+
+## Skills from the Claude plugin marketplaces
+
+A session on agy gets its own global `config/plugins.json` in its `--gemini-dir` (server/agyQuery.ts `writePluginBridge`). It inherits the `.agents/plugins.json` of every Claude Code plugin marketplace the run has (`<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/marketplaces/<name>/`). So a marketplace that is also an Antigravity plugin source (each plugin folder holds a `plugin.json` and `skills/<name>/SKILL.md`, and the repo root lists the plugins folder in `.agents/plugins.json`) gives its skills to the person's agy sessions with no install step. A marketplace without that file is skipped.

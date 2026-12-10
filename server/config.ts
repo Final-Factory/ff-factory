@@ -4,6 +4,8 @@ import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
+import type { CellModeConfig } from './cellIdentity.ts';
+import net from 'node:net';
 import { gitExecFileSync } from './safeGit.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -206,8 +208,13 @@ export interface ProjectConfig {
   workerBriefFile?: string;
   /** The orchestrator page's empty-state heading (default "What should the factory work on?"). Optional. */
   heading?: string;
-  /** The orchestrator page's suggestion chips, at most 6 (default Final Factory's). Optional. */
+  /**
+   * The orchestrator page's suggestion chips, at most 6. Optional: without them Final Factory keeps its own and every
+   * other project gets neutral ones (w8938, shared/projectHome.ts).
+   */
   suggestions?: string[];
+  /** The standing job the Timers dialog gives as its example, e.g. "check the nightly export every morning at 7". Optional, defaulted like the chips. */
+  timerExample?: string;
 }
 
 export const PROJECT_DEFAULTS: ProjectConfig = {
@@ -267,6 +274,7 @@ export function projectView(cfg: Partial<Pick<Config, 'project'>>): ProjectView 
     community: p.community,
     ...(p.heading ? { heading: p.heading } : {}),
     ...(p.suggestions?.length ? { suggestions: p.suggestions } : {}),
+    ...(p.timerExample ? { timerExample: p.timerExample } : {}),
   };
 }
 
@@ -292,7 +300,7 @@ export function checkProjectConfig(cfg: Partial<Pick<Config, 'project'>>): void 
   const p = cfg.project;
   if (p === undefined) return;
   if (typeof p !== 'object' || p === null || Array.isArray(p)) throw new Error('config project is an object, e.g. { "name": "Ken Martin Audiology", "unity": false }');
-  for (const key of ['name', 'description', 'worldBriefFile', 'orchestratorBriefFile', 'workerBriefFile', 'heading'] as const) {
+  for (const key of ['name', 'description', 'worldBriefFile', 'orchestratorBriefFile', 'workerBriefFile', 'heading', 'timerExample'] as const) {
     if (p[key] !== undefined && (typeof p[key] !== 'string' || !p[key]!.trim())) throw new Error(`config project.${key} is a non-empty string`);
   }
   for (const key of ['unity', 'community'] as const) {
@@ -334,6 +342,14 @@ export interface Config {
    * "warn" logs what would be refused and lets it in, "off" skips the check (the recovery switch, docs/machines.md).
    */
   machineLinkTailnet?: 'off' | 'warn' | 'enforce';
+  /**
+   * w8913 (docs/multi-project.md §4.2, §4.8): this portal is a project's cell behind the hub. Every request must come
+   * from the hub, signed with the secret in secretFile; its own logins, passwords, API keys and device approval are off,
+   * and so is every service that belongs to the host (the ops worker, deploys, FFBox, Max, the intake, the watchdogs).
+   * hubPeer: "loopback" for a cell on the hub's machine, else the hub's tailnet address (loopback is then refused).
+   * Unset (every portal today): nothing changes.
+   */
+  cellMode?: CellModeConfig;
   /**
    * The portal VM's agents (orchestrators, the dispatcher, the bug-thread judge) as their own OS account (w5598,
    * server/agentAccount.ts, docs/vault.md "In the VM"): "on" starts them through fff-agent.socket as fff-agent, "warn"
@@ -566,6 +582,12 @@ export interface Config {
    * ENABLE_CLAUDEAI_MCP_SERVERS=false for any other process. docs/accounts.md, "claude.ai connectors".
    */
   claudeAiConnectors?: Partial<Record<ConnectorRole, boolean>>;
+  /**
+   * Which agent runtime each role's sessions run on (w8912): `claude` (Claude Code, the default) or `agy` (Google's
+   * Antigravity CLI over ACP, signed in with a person's Google account from the vault: server/agyQuery.ts). One value for
+   * every role, or an object of role → value (orchestrator, dispatcher, ops, workers, standing). docs/agy-runtime.md.
+   */
+  agentProvider?: AgentProvider | Partial<Record<ProviderRole, AgentProvider>>;
   /**
    * The token vault (docs/vault.md, w512): `keyFile`, the file holding its key (32 bytes, base64), outside the data folder.
    * In the VM the systemd credential fff-vault-key wins (deploy/vm/guest/units/fff-portal.service). The vault itself is
@@ -1297,6 +1319,21 @@ export function hostDefaultWarning(file: string, raw: { host?: unknown }): strin
   return `[config] ${file} has no "host": the portal listens on 127.0.0.1 only (the default since w5538). Set "host": "0.0.0.0" where something reaches it on its own address, as the portal VM's host check does (docs/portal-bind-address.md).`;
 }
 
+/** w8913: config cellMode checked (docs/multi-project.md §4.2, §4.6); throws on a bad one. */
+export function checkCellMode(c: unknown): CellModeConfig | undefined {
+  if (c === undefined) return undefined;
+  if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error('config cellMode is { "project": "<id>", "hubPeer": "loopback" | "<tailnet address of the hub>", "secretFile": "<absolute path>" }');
+  const m = c as Record<string, unknown>;
+  if (typeof m.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(m.project) || m.project === 'final-factory') throw new Error('config cellMode.project is the id of a project other than final-factory');
+  if (typeof m.hubPeer !== 'string' || (m.hubPeer !== 'loopback' && !net.isIP(m.hubPeer))) throw new Error('config cellMode.hubPeer is "loopback" or the tailnet IP address of the hub');
+  if (m.hubPeer !== 'loopback' && /^(127\.|::1$|::ffff:127\.)/i.test(m.hubPeer)) throw new Error('config cellMode.hubPeer: write "loopback" for a hub on this machine');
+  if (typeof m.secretFile !== 'string' || !path.isAbsolute(m.secretFile)) throw new Error('config cellMode.secretFile is the absolute path of the hub secret');
+  return { project: m.project, hubPeer: m.hubPeer, secretFile: path.resolve(m.secretFile) };
+}
+
+/** w8913: whether this portal runs as a project's cell (config cellMode); every §4.8 service checks it where it is built. */
+export const isCell = (cfg: Pick<Config, 'cellMode'>): boolean => !!cfg.cellMode;
+
 export function loadConfig(): Config {
   const file = configPath();
   // Damaged by a crash: the newest good version (config.json.1.., or the .prev setAppConfig keeps) takes its place.
@@ -1315,7 +1352,9 @@ export function loadConfig(): Config {
   if (windowsOnly.length) throw new Error(`config.json names Windows paths on ${process.platform}: ${windowsOnly.join(', ')}. Use this computer's paths (the portal VM's template is deploy/vm/guest/config.vm.example.json).`);
   checkAccountConfig(cfg);
   checkConnectorConfig(cfg);
+  checkProviderConfig(cfg);
   checkProjectConfig(cfg);
+  cfg.cellMode = checkCellMode(raw.cellMode);
   cfg.dataDir = path.resolve(ROOT, cfg.dataDir);
   cfg.sandboxRoot = path.resolve(cfg.sandboxRoot || path.join(cfg.dataDir, 'sandboxes'));
   cfg.standingRoot = path.resolve(raw.standingRoot ?? path.join(cfg.sandboxRoot, '_agents'));
@@ -1442,6 +1481,35 @@ export function connectorEnv(cfg: Pick<Config, 'claudeAiConnectors'>, role: Conn
   return claudeAiConnectorsFor(cfg, role) ? {} : { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' };
 }
 
+/** The agent runtimes config agentProvider names (w8912). */
+export type AgentProvider = 'claude' | 'agy';
+export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'agy'];
+/** The roles config agentProvider names: the connector roles and the orchestration worker. */
+export type ProviderRole = ConnectorRole | 'ops';
+export const PROVIDER_ROLES: readonly ProviderRole[] = [...CONNECTOR_ROLES, 'ops'];
+
+/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. */
+export function agentProviderFor(cfg: Pick<Config, 'agentProvider'>, role: ProviderRole): AgentProvider {
+  const v = cfg.agentProvider;
+  if (typeof v === 'string') return v;
+  return v?.[role] ?? 'claude';
+}
+
+/** Throws when config agentProvider is malformed. */
+export function checkProviderConfig(cfg: Pick<Config, 'agentProvider'>) {
+  const c: unknown = cfg.agentProvider;
+  if (c === undefined) return;
+  const one = (v: unknown, where: string) => {
+    if (!AGENT_PROVIDERS.includes(v as AgentProvider)) throw new Error(`config ${where} is ${AGENT_PROVIDERS.map((x) => `"${x}"`).join(' or ')}`);
+  };
+  if (typeof c === 'string') return one(c, 'agentProvider');
+  if (typeof c !== 'object' || c === null || Array.isArray(c)) throw new Error('config agentProvider is "claude", "agy", or an object of role → one of them, e.g. { "workers": "agy" }');
+  for (const [role, v] of Object.entries(c)) {
+    if (!PROVIDER_ROLES.includes(role as ProviderRole)) throw new Error(`config agentProvider.${role}: no such role (${PROVIDER_ROLES.join(', ')})`);
+    one(v, `agentProvider.${role}`);
+  }
+}
+
 /** Throws when config claudeAiConnectors is malformed: an object of role → true or false. */
 export function checkConnectorConfig(cfg: Pick<Config, 'claudeAiConnectors'>) {
   const c: unknown = cfg.claudeAiConnectors;
@@ -1458,12 +1526,19 @@ export const SENDER_RULE =
   'Each message names its sender on its first line: "[from <name>]" when a person wrote it, "[from the orchestrator, for <name>]" when an orchestrator sent it on their behalf. Attribute an approval, a hold, an override or a decision only to the person a message names (or the ledger records as asking), in PR descriptions, release notes, ledger notes and reports. When a message names nobody, write "unconfirmed" and ask; never write a name.';
 
 /**
+ * How to read a message a person dictated (w8923, ben: "sometimes the transcription can be weird"): the page marks it with
+ * shared/replies.ts VOICE_LINE. Every agent reads it, since an orchestrator quotes or relays those words to workers.
+ */
+export const VOICE_RULE =
+  'Text starting "[voice: …]" was dictated: read it for intent, map misheard names to the known requests, people and machines, keep the line when you relay it, and ask back only if the meaning is truly unclear.';
+
+/**
  * The lines agents' prompts add about who runs the portal and whose a message is. Several people use the portal, so
  * the owner is named as the one who runs it, never as the one speaking (w389).
  */
 export function ownerLine(cfg: Pick<Config, 'ownerName'>): string {
   const n = cfg.ownerName?.replace(/\s+/g, ' ').trim();
-  return n ? `\nThe person who runs this portal is ${n}; others use it too, so that does not make ${n} the sender of a message. ${SENDER_RULE}\n` : `\n${SENDER_RULE}\n`;
+  return n ? `\nThe person who runs this portal is ${n}; others use it too, so that does not make ${n} the sender of a message. ${SENDER_RULE} ${VOICE_RULE}\n` : `\n${SENDER_RULE} ${VOICE_RULE}\n`;
 }
 
 let appOrigin: string | undefined | null = null;

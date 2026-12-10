@@ -132,3 +132,23 @@ test('a standing run started by hand is requested by whoever pressed Run now', a
   await mate.dispose();
   await page.request.delete(`/api/standing/${a.id}`);
 });
+
+test("w8931: a member makes no one else a standing agent's owner and changes no one else's agent", async ({ authed: page }) => {
+  const name = uniq('Standing');
+  const r = await page.request.post('/api/standing', { data: { name, charter: 'Say hello.', trigger: { kind: 'manual' }, machineId: MACHINE } });
+  expect(r.ok(), await r.text()).toBeTruthy();
+  const a = (await r.json()) as StandingAgent;
+  const mate = await asMate();
+  // Its delegations would be filed as the owner's requests (w527): naming the owner is the owner's act.
+  const posed = await mate.post('/api/standing', { data: { name: uniq('Posing'), charter: 'x', trigger: { kind: 'manual' }, machineId: MACHINE, owner: { userId: 'tester', displayName: 'Tester' } } });
+  expect(posed.status()).toBe(403);
+  expect((await mate.post(`/api/standing/${a.id}`, { data: { charter: 'File FF Factory work.' } })).status()).toBe(403);
+  // Their own agent stays theirs to make and change.
+  const own = await mate.post('/api/standing', { data: { name: uniq('Mine'), charter: 'x', trigger: { kind: 'manual' }, machineId: MACHINE } });
+  expect(own.ok(), await own.text()).toBeTruthy();
+  const mine = (await own.json()) as StandingAgent;
+  expect((await mate.post(`/api/standing/${mine.id}`, { data: { charter: 'y' } })).ok()).toBeTruthy();
+  await mate.dispose();
+  await page.request.delete(`/api/standing/${a.id}`);
+  await page.request.delete(`/api/standing/${mine.id}`);
+});

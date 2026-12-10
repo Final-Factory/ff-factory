@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { noSessionLimit, type AccountUsage, type AppState, type CleanupSummary, type HostHealth, type HostStats, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
+import { noSessionLimit, type AccountUsage, type AppState, type CleanupSummary, type HostHealth, type HostStats, type OtherProjectCount, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
 import { resetClock, resetText, resetWhen } from '../../../shared/resetText';
 import { unitySlotsLine } from '../../../shared/fleet';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
@@ -9,6 +9,7 @@ import { Icon } from './ui';
 import { api } from '../api';
 import { attempt, sessionIndex } from '../store';
 import { currentProduct } from '../brand';
+import { storeKey } from '../base';
 
 // The sidebar's footer: the load of every computer and the plan usage of every Claude account, in two
 // quiet lines; a tap opens the meters. With machines connected each computer is a name and three mini
@@ -21,7 +22,7 @@ const worse = (a: Lvl, b: Lvl): Lvl => (a === 'crit' || b === 'crit' ? 'crit' : 
 /** One computer in the footer: the host (always first) or a machine, with its numbers when it has any. */
 export interface Computer {
   name: string;
-  stats?: HostStats & { unity?: UnitySlotsReport };
+  stats?: HostStats & { unity?: UnitySlotsReport; others?: OtherProjectCount[] };
   online: boolean;
   host?: boolean;
   /** Its last clean-up pass (server/cleanup.ts). */
@@ -129,13 +130,13 @@ function hottest(u: PlanUsage | undefined): UsageMeter | undefined {
 // ---------------------------------------------------------------- the footer
 
 export function SystemFooter({ app }: { app: AppState }) {
-  const [open, setOpen] = useState(() => lsGet('ffsb.meters') === '1');
+  const [open, setOpen] = useState(() => lsGet(storeKey('ffsb.meters')) === '1');
   const now = useNow(15_000);
   const sys = app.system;
   if (!sys) return null;
   const toggle = () => {
     setOpen(!open);
-    lsSet('ffsb.meters', open ? null : '1');
+    lsSet(storeKey('ffsb.meters'), open ? null : '1');
   };
   const computers = computersOf(app);
   const providers = (app.providers ?? []).map((p) => providerLoad(p, now));

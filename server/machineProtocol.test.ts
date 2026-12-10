@@ -240,7 +240,21 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w8518 (no bump): `remove_gone_now` (portal to daemon) and `remove_gone_result` (daemon to portal), both new; an older daemon
 // has no case for remove_gone_now and drops it (the worker's firewall_remove_gone ends at its 22-minute limit saying the
 // daemon is older), and an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '7b9edb39606be671' };
+// w8920 (no bump): `eval_cost` (daemon to portal, new): what an ff-eval run spent, for the session's request; an older portal has
+// no case for it and drops it (the run is not charged), and an older daemon has no eval/run route, so none comes.
+// w8913 S3 (no bump): `childDaemons` on hello (daemon to portal, optional), `project_assign`, `project_unassign` and
+// `project_sync` (portal to daemon, new) and `project_rollout` (daemon to portal, new). An older portal drops the hello
+// field and never sends project_*, so no child starts and no project_rollout comes; an older daemon says no
+// childDaemons, so the portal sends it none of project_*, and assigning a machine to a project there
+// is refused as needing an update.
+// w8913 S4 (no bump): `projects` on `stats` (daemon to portal, optional, only while children run): an older portal drops it,
+// and an older daemon sends none, which the hub reads as no other project there.
+// w8913 S5a (no bump): `cellSecrets` on hello (daemon to portal, optional), `cell_secret` (portal to daemon, new) and
+// `cell_secret_saved` (daemon to portal, new). An older daemon says no cellSecrets, so the portal sends it no secret and the
+// admin is told its daemon needs an update; an older portal drops the hello field and cell_secret_saved, and never sends one.
+// w8934 (no bump): LaunchSpec.guard ownerOnlyRepos (portal to daemon, optional). An older daemon ignores it, so its member-driven
+// workers are not refused FF Factory pushes until it updates (the automatic update after a deploy); an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '4fea7ef3fc17a028' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -198,7 +198,7 @@ function target(root: string, slot: string, ageH: number, incBytes = 10, depsByt
   return t;
 }
 
-async function plan(root: string, o: { low?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry'; slots?: string[] } = {}) {
+async function plan(root: string, o: { low?: boolean; critical?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry'; slots?: string[] } = {}) {
   const guard: CleanupGuard = { keep: [path.join(root, 'sandboxes')], inUse: o.inUse ?? [], home: path.join(root, 'home') };
   return planInstallLeftovers({
     root,
@@ -211,6 +211,7 @@ async function plan(root: string, o: { low?: boolean; procs?: ProcLite[]; places
     now: NOW,
     localWork: async () => false,
     low: o.low,
+    ...(o.critical ? { critical: true } : {}),
     heldMinBytes: 0,
     alive: () => true,
     runnerLog: () => undefined,
@@ -248,14 +249,17 @@ test('w3764: a target over the slot cap loses its incremental cache first, then 
   assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot1/target/debug/incremental', 'ffu-sandboxes/slot2/target']);
 });
 
-test('w3764: a low pass takes an unheld slot whole and only the incremental cache of a held one', async (t) => {
+test('w3764, w8942: a critical pass takes an unheld slot whole and only the incremental cache of a held one', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w3764c-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   target(root, 'slot1', 1);
   target(root, 'slot2', 1);
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', holder: 'live0002' }] }));
-  const p = await plan(root, { low: true, inUse: [path.join(root, 'tmp', 'ffa-live0002')] });
+  const p = await plan(root, { low: true, critical: true, inUse: [path.join(root, 'tmp', 'ffa-live0002')] });
   assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot1/target', 'ffu-sandboxes/slot2/target/debug/incremental']);
+  // w8942: ffuSlotLowMode 'whole' keeps the rule before it on a low pass above the critical line too.
+  const whole = await plan(root, { low: true, inUse: [path.join(root, 'tmp', 'ffa-live0002')], settings: { ffuSlotLowMode: 'whole' } });
+  assert.deepEqual(ffuItems(root, whole), ['ffu-sandboxes/slot1/target', 'ffu-sandboxes/slot2/target/debug/incremental']);
 });
 
 /** A slot target with a current build (ffu_sim and its test, an hour old) and one from four days ago that nothing current uses. */
@@ -751,8 +755,11 @@ test('w6044: the ffu-slots scope takes a released slot whole on a low pass, at o
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', holder: 'live0002' }, { id: 'slot5', holder: 'gone0005' }] }));
   const inUse = [path.join(root, 'tmp', 'ffa-live0002')];
   const procs: ProcLite[] = [{ pid: 43, ppid: 1, cmd: `${t3}/debug/deps/golden-1234 --test-threads 4` } as ProcLite];
-  const low = await plan(root, { low: true, inUse, procs, scope: 'ffu-slots' });
+  const low = await plan(root, { low: true, critical: true, inUse, procs, scope: 'ffu-slots' });
   assert.deepEqual(ffuItems(root, low), ['ffu-sandboxes/slot1/target', 'ffu-sandboxes/slot5/target', 'ffu-sandboxes/slot6/target']);
+  // w8942: a low pass above the critical line leaves released targets to the sweep (trimmed, not whole); the week-idle one still goes.
+  const lowTrim = await plan(root, { low: true, inUse, procs, scope: 'ffu-slots' });
+  assert.deepEqual(ffuItems(root, lowTrim), ['ffu-sandboxes/slot6/target']);
   assert.ok(low.items.every((i) => /taken first in the pass \(w6044\)/.test(i.why)));
   assert.ok(!low.items.some((i) => /slot2/.test(i.path)), 'a held slot is never taken in the first step, not even its incremental cache or a stray ffu/target');
   assert.deepEqual(low.items.map((i) => i.ffuSlot), [{ id: 'slot1', mark: '@@' }, { id: 'slot5', mark: 'gone0005@@' }, { id: 'slot6', mark: '@@' }], 'the slot mark rides the item for the re-check');
@@ -1729,9 +1736,9 @@ test('w8522: the sweep part leaves a released slot the first part takes whole to
   target(root, 'slot1', 2, 2000, 5000); // released and settled: the first part takes it whole at low
   unitTarget(root, 'slot2'); // released, written an hour ago: kept whole on a pass that is not low, its stale units swept
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [] }));
-  const first = await plan(root, { low: true, scope: 'ffu-slots' });
+  const first = await plan(root, { low: true, critical: true, scope: 'ffu-slots' });
   assert.ok(ffuItems(root, first).includes('ffu-sandboxes/slot1/target'));
-  const sweep = await plan(root, { low: true, scope: 'ffu-slots-sweep', settings: { ffuFirstSweepMode: 'on' } });
+  const sweep = await plan(root, { low: true, critical: true, scope: 'ffu-slots-sweep', settings: { ffuFirstSweepMode: 'on' } });
   assert.ok(!ffuItems(root, sweep).includes('ffu-sandboxes/slot1/target'), 'the released-whole verdict is the first part\'s only');
   const hourly = await plan(root, { scope: 'ffu-slots-sweep', settings: { ffuFirstSweepMode: 'on' } });
   const it = hourly.items.find((i) => rel(root, i.path) === 'ffu-sandboxes/slot2/target');
@@ -2392,4 +2399,58 @@ test('w5616 (review of #2066, F2): a conversion\'s leftover .git.worktree beside
   assert.equal(takeSlot(b, { remote }), 'slot1');
   assert.ok(!fs.existsSync(path.join(wt, '.git.worktree')));
   assert.doesNotMatch(b.said.join(''), /rescue/i, b.said.join(''));
+});
+
+// w8942: on m3 every low pass took a released slot's target whole (15.0, 12.8, 9.7 GB on 2026-12-07) and each next take built
+// cold, writing 12 to 22 GB within the hour (w8725). Above the critical line a released target is now trimmed to the cap.
+test('w8942: a low pass above the critical line trims a released target (stale units, idle incremental) and never takes it whole', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8942a-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  unitTarget(root, 'slot1'); // released: an old sim build and the dependency only it used are stale
+  target(root, 'slot2', 2, 2000, 5000); // released, no units: only its idle incremental cache goes
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [] }));
+  for (const scope of [undefined, 'ffu-slots-sweep'] as const) {
+    const p = await plan(root, { low: true, ...(scope ? { scope } : {}), settings: { ffuFirstSweepMode: 'on' } });
+    const m = `${scope ?? 'all'}: ${JSON.stringify(p.items.map((i) => i.why))}`;
+    assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot1/target', 'ffu-sandboxes/slot2/target/debug/incremental'], m);
+    const it = p.items.find((i) => rel(root, i.path) === 'ffu-sandboxes/slot1/target');
+    assert.ok(it?.members, `slot1 is swept by its members, not taken whole: ${m}`);
+    assert.deepEqual(sweptHashes(it), ['2222222222222222', '4444444444444444'], m);
+    const slot2 = p.items.find((i) => rel(root, i.path) === 'ffu-sandboxes/slot2/target/debug/incremental');
+    assert.match(slot2?.why ?? '', /stays warm \(w8942\)|incremental off/, m);
+  }
+  // Below the critical line the released targets go whole, as before.
+  const critical = await plan(root, { low: true, critical: true });
+  assert.deepEqual(ffuItems(root, critical), ['ffu-sandboxes/slot1/target', 'ffu-sandboxes/slot2/target']);
+});
+
+test('w8942: over the cap after its trims, the machine\'s newest slot target is kept (one warm target), an older one goes whole', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8942b-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  // cap 3000 bytes: 5000 bytes of deps stay over it after the incremental cache goes.
+  const settings = { ffuSlotTargetCapGB: 3000 / 1024 ** 3 };
+  target(root, 'slot1', 3, 2000, 5000);
+  target(root, 'slot2', 1, 2000, 5000); // the newest
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [] }));
+  for (const low of [false, true]) {
+    const p = await plan(root, { low, settings });
+    const m = `low ${low}: ${JSON.stringify(p.items.map((i) => i.why))}`;
+    assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot1/target', 'ffu-sandboxes/slot2/target/debug/incremental'], m);
+    assert.match(p.items.find((i) => rel(root, i.path) === 'ffu-sandboxes/slot1/target')!.why, /another slot's target \(slot2\) is the machine's warm one \(w8942\)/);
+    const kept = (p as { held?: { path: string; why: string }[] }).held?.find((h) => rel(root, h.path) === 'ffu-sandboxes/slot2/target');
+    assert.match(kept?.why ?? '', /kept as the machine's one warm ffu target \(w8942\)/, m);
+  }
+  // ffuSlotLowMode 'whole', or a critical pass: both go whole.
+  for (const o of [{ settings: { ...settings, ffuSlotLowMode: 'whole' } }, { settings, low: true, critical: true }]) {
+    assert.deepEqual(ffuItems(root, await plan(root, o)), ['ffu-sandboxes/slot1/target', 'ffu-sandboxes/slot2/target']);
+  }
+});
+
+test('w8942: ffuSlotLowMode reads trim or whole from daemon.json, the default trim, and says so at start', async () => {
+  const { runnerFirstSettings, ffuSlotLowModeLine } = await import('./installLeftovers.ts');
+  assert.equal(runnerFirstSettings({}).ffuSlotLowMode, 'trim');
+  assert.equal(runnerFirstSettings({ ffuSlotLowMode: 'whole' }).ffuSlotLowMode, 'whole');
+  assert.equal(runnerFirstSettings({ ffuSlotLowMode: 'nope' }).ffuSlotLowMode, 'trim');
+  assert.match(ffuSlotLowModeLine({}), /trim \(the default\) \(w8942\)/);
+  assert.match(ffuSlotLowModeLine({ ffuSlotLowMode: 'whole' }), /taken whole: whole \(daemon.json ffuSlotLowMode\)/);
 });

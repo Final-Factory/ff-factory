@@ -23,6 +23,19 @@ import type { BenchHourRow } from '../shared/benchHours.ts';
 import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueueReport, NoTimedRuns, TimedAskMark, BenchState, BenchWarning, CompactionTrigger, CleanupSummary, HostHealth, HostStats, ImageFile, ImageInput, Machine, MachinePause, LiveStageStep, MachineSandbox, PermissionMode, PersonPlayReport, PlayerCacheReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, TranscriptEvent, UnitySlotsReport, WorkerFenceReport } from '../shared/types.ts';
 
 /**
+ * w8913 S4: one other project's share of a machine, as its parent daemon counts it (machine/childDaemons.ts): its agents
+ * mid-turn there, its cap and reserve, and whether its child daemon runs. The hub counts these against the machine's total
+ * and shows them in list_machines and the Machines view (docs/multi-project.md §6).
+ */
+export interface ProjectOccupancy {
+  project: string;
+  workers: number;
+  cap: number;
+  reserve: number;
+  running: boolean;
+}
+
+/**
  * Bumped when what the portal and a daemon send each other changes (machineProtocol.test.ts fails until someone
  * decides: a bump, or a new fingerprint for a change both sides ignore safely). Only a protocol outside the range
  * both sides serve makes a daemon outdated (OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL; w605), never its commit.
@@ -112,12 +125,28 @@ export const BATCH_CLEAR_PROTOCOL = 9;
 /** The oldest protocol that follows the portal to a new URL without a redeploy (`relocate`, w466). */
 export const RELOCATE_PROTOCOL = 8;
 
+/**
+ * w8913: a cell's refusal of a socket says why in this header (server/index.ts). A cell answers only the hub; an
+ * instance's own daemon still dialling it directly after the switch (scripts/instance/to-cell.ts) reads NOT_FROM_HUB.
+ */
+export const REFUSED_HEADER = 'x-ff-refused';
+/** The cell's reason for a caller that is not the hub (server/cellIdentity.ts), in REFUSED_HEADER and its HTTP error. */
+export const NOT_FROM_HUB = 'not from the hub';
+/** What a daemon refused with NOT_FROM_HUB must do, for its log and its update job's report. */
+export const cellRefusalNote = (portalUrl: string) =>
+  `the portal at ${portalUrl} is a project's cell now and answers only the hub (${NOT_FROM_HUB}): this daemon must dial it through the hub, <hub>/p/<project>, its daemon.json portalUrl (docs/multi-project.md §4.6); its code is not the cause`;
+
 /** How long a relocated daemon dials only its new URL before it tries the one before too, every other time. */
 export const RELOCATE_FALLBACK_MINUTES = 10;
 
-/** Why `url` cannot be a portal URL a daemon dials (a base URL: http(s), a host, no path), or undefined. */
+/**
+ * Why `url` cannot be a portal URL a daemon dials, or undefined: a base URL (http(s), a host, no path), or a project's
+ * cell behind the hub, `<hub>/p/<project id>` (w8913, docs/multi-project.md §4.6: an instance switched to a cell sends its
+ * daemons there, since the cell answers only the hub).
+ */
 export function relocateProblem(url: string): string | undefined {
-  if (!/^https?:\/\/[^/\s?#]+$/.test(url)) return `"${url}" is not a portal base URL (http:// or https://, a host and port, no path), e.g. https://<host>.<tailnet>.ts.net`;
+  if (!/^https?:\/\/[^/\s?#]+(?:\/p\/[a-z0-9][a-z0-9-]{1,31})?$/.test(url))
+    return `"${url}" is not a portal base URL (http:// or https://, a host and port, no path but a project's /p/<id>), e.g. https://<host>.<tailnet>.ts.net`;
   try {
     new URL(url);
   } catch {
@@ -485,7 +514,28 @@ export type ToDaemon =
    * over ssh: its supervisor stopped and unregistered, its agents ended, its files kept. Answered by daemon_control_result
    * before it goes (w1596). Sent only to a daemon whose hello offered `selfUpdate`.
    */
-  | { type: 'daemon_control'; id: string; action: 'restart' | 'uninstall' | 'read-fence-off' | 'read-fence-warn' | 'read-fence-on' };
+  | { type: 'daemon_control'; id: string; action: 'restart' | 'uninstall' | 'read-fence-off' | 'read-fence-warn' | 'read-fence-on' }
+  /**
+   * w8913 S3 (docs/multi-project.md §5): this machine is assigned to `project`. The parent daemon writes its child daemon's
+   * config in a sibling of its root and starts it (machine/childDaemons.ts), `cap` agent slots and `reserve` of the machine's,
+   * dialling `<portal>/p/<project>` with `token`, the project cell's credential for this machine, kept only in the child's
+   * secrets folder. Sent only to a daemon whose hello offered `childDaemons`; never for Final Factory.
+   */
+  | { type: 'project_assign'; project: string; cap: number; reserve: number; token: string }
+  /** w8913 S3: the assignment is over: the child daemon stops; its folder stays. Sent only to a daemon that offered `childDaemons`. */
+  | { type: 'project_unassign'; project: string }
+  /**
+   * w8913 S3: every project this machine is assigned to, at each welcome: a child of a project not listed stops (unassigned
+   * while the link was down); a listed one takes its cap and reserve. Sent only to a daemon that offered `childDaemons`.
+   */
+  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number }[] }
+  /**
+   * w8913 S5a (docs/multi-project.md §4.6): the hub's secret for a remote cell this machine runs (an instance put under the
+   * hub in place). The daemon keeps it in `<root>/secrets/cells/<project>/hub-secret` (machine/cellSecrets.ts), the file the
+   * instance's config cellMode.secretFile names. Sent at each welcome while the project lists this machine as its cell's,
+   * only to a daemon whose hello offered `cellSecrets`.
+   */
+  | { type: 'cell_secret'; project: string; secret: string };
 
 /** A live view a daemon runs (w1509), as its hello reports it. */
 export interface DaemonLiveView {
@@ -561,6 +611,10 @@ export type FromDaemon =
       labFixtures?: boolean;
       /** It makes, reports and deletes light agent folders (w5924, machine/lightFolders.ts; ids agent1, agent2, ...). An older portal ignores it, and the portal places agent-only work in a light folder only where it is set. */
       lightFolders?: boolean;
+      /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
+      childDaemons?: boolean;
+      /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */
+      cellSecrets?: boolean;
       /** Its owner's pause (w1532, machine/pause.ts): from its tray, its schedule or a person's input. An older portal ignores it. */
       pause?: MachinePause;
       /** It updates, restarts and unloads itself on the portal's word over this link (w1596, `self_update`, `daemon_control`): the version. An older portal ignores it. */
@@ -588,6 +642,13 @@ export type FromDaemon =
   | { type: 'runner_hold'; report: RunnerHoldReport | null }
   /** Its worker write fence's state, at welcome and when it changes (w5555): a failed one holds its sandbox workers. */
   | { type: 'worker_fence'; fence: WorkerFenceReport }
+  /**
+   * w8913 S3: a child daemon's state, as its parent saw it: not linked to its cell within 10 minutes of a start (a failed
+   * rollout of that project on this machine, which fails nothing of the parent's), or an assignment it could not carry out.
+   */
+  | { type: 'project_rollout'; project: string; ok: boolean; why?: string }
+  /** w8913 S5a: whether it kept a remote cell's secret (`cell_secret`): the file it wrote, or why not. */
+  | { type: 'cell_secret_saved'; project: string; ok: boolean; file?: string; why?: string }
   /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */
   | { type: 'machine_config'; machineConfig: MachineConfigReport }
   /** w7093: its baseline again (as the hello's info.baseline), when a late helper read finished and every hour. */
@@ -638,9 +699,10 @@ export type FromDaemon =
    * The Mac's CPU, RAM, GPU and disk (server/system.ts), every 15 s (protocol 4+). `unity` (w469): every Unity editor
    * there against max_unity, and the launches waiting for a slot (machine/unitySlots.ts); an older daemon sends none.
    * `benchLock` (w1600): its bench lock while a timed run holds it (machine/benchLock.ts). `bench` (w1835): its bench
-   * queue's mode, holders and waiters (machine/benchState.ts), for the machine view.
+   * queue's mode, holders and waiters (machine/benchState.ts), for the machine view. `projects` (w8913 S4): the other
+   * projects' child daemons there and their agents mid-turn (machine/childDaemons.ts occupancy); only while it runs any.
    */
-  | { type: 'stats'; stats: HostStats; unity?: UnitySlotsReport; benchLock?: BenchLock; benchQueue?: BenchQueueReport; benchWarnings?: BenchWarning[]; bench?: BenchState; personPlay?: PersonPlayReport; playerCache?: PlayerCacheReport; ffuSlots?: FfuSlotsReport; agents?: AgentCensus; longRuns?: LongRunHold[] }
+  | { type: 'stats'; stats: HostStats; unity?: UnitySlotsReport; benchLock?: BenchLock; benchQueue?: BenchQueueReport; benchWarnings?: BenchWarning[]; bench?: BenchState; personPlay?: PersonPlayReport; playerCache?: PlayerCacheReport; ffuSlots?: FfuSlotsReport; agents?: AgentCensus; longRuns?: LongRunHold[]; projects?: ProjectOccupancy[] }
   /** The plan usage of the Mac's own Claude login (not the host token), every config usagePollMinutes and on usage_now (protocol 4+). */
   | { type: 'usage'; account: AccountIdentity; usage: PlanUsage }
   /** A clean-up pass finished; `notice` only when it could not get above the soft threshold (then the orchestrator is told). */
@@ -666,6 +728,12 @@ export type FromDaemon =
    * connect and every hour. The portal merges the hours (server/benchHoursStore.ts). An older portal drops it.
    */
   | { type: 'bench_hours'; rows: BenchHourRow[] }
+  /**
+   * w8920: what one `ff-eval` run spent (machine/evalRuns.ts), a model eval the daemon ran on the session's own Claude
+   * credential: charged to the session's request in the spend ledger (server/spend.ts recordExtra) like its own turns.
+   * An older portal drops it.
+   */
+  | { type: 'eval_cost'; sessionId: string; runId: string; script: string; usd: number; tokens: { in: number; out: number; cr: number; cw: number }; models?: Record<string, { usd: number; in: number; out: number; cr: number; cw: number }>; calls: number; at: number }
   /**
    * One local test run a sandbox's editor recorded (w4922, machine/testHistorySpool.ts, the game repo's
    * Assets/Editor/TestHistoryRecorder.cs): the file's name and its JSON as written. The portal keeps it in the per-test

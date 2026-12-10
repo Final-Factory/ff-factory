@@ -24,8 +24,9 @@
 #                            for the server's restart summary, and start verifying it.
 #   fff-update verify        fff-health calls it: once the new code answers /api/health with its SHA the update is
 #                            done (data/update.verified.json is written: the portal then updates every machine's
-#                            daemon, w887); past UPDATE_VERIFY_MIN minutes without that, roll back.
-#   fff-update rollback [WHY] back to the previous release, restart.
+#                            daemon, w887); past UPDATE_VERIFY_MIN minutes without that, roll back. Then the running
+#                            project cells follow, one at a time (cells_rollout, w8913).
+#   fff-update rollback [WHY] back to the previous release, restart (the running cells follow it as well).
 #   fff-update prepare [REF [--on-branch]]  build REF (default origin/<branch>; --on-branch: refused unless REF is on
 #                            origin/<branch>) and print the release folder.
 #   fff-update init [REF]    the first release (install.sh).
@@ -176,14 +177,46 @@ prepare() {
   done
   log "building ${sha:0:12}: web build as $BUILD_AS"
   as_build_in "$dir" npm --prefix web run build --silent >&2 || { end_build_processes; die "the web build failed"; }
+  # The headless Chromium of the release's own Playwright (w8927, `fffctl user probe --browser`): the probe runs under the
+  # ops worker, which reaches no internet, so the browser is fetched here. The build account fetches it into $BROWSERS,
+  # its own folder that everyone reads; a version already there is kept (seconds). Its zip holds no folder entries, so
+  # Playwright makes the folders with the fetching process's umask: under runuser's 077 they were 0700, the build
+  # account's, and fff's probe saw "Executable doesn't exist" (w8927, measured on bb90026). So it fetches under umask
+  # 022, and every folder and file of it is made readable by all again, which also mends a version already there.
+  # Then it is made root's: own_app removes whatever in $APP root does not own, and every update's system setup runs
+  # it (install.sh, fff-update init) after this build, so a folder left the build account's was gone before any probe
+  # ran (w8927, measured on 27e5433 and 6d21276). The build account gets it back for the fetch, which writes .links.
+  install -d -m 0755 -o "$BUILD_AS" -g "$BUILD_AS" "$BROWSERS" && chown -R -h "$BUILD_AS:$BUILD_AS" "$BROWSERS"
+  # shellcheck disable=SC2016 # $@ is the inner sh's
+  as_build_in "$dir" sh -c 'umask 022 && exec "$@"' _ env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" \
+    node node_modules/@playwright/test/cli.js install --only-shell chromium >&2 || { end_build_processes; die "building ${sha:0:12}: the probe's headless Chromium could not be fetched"; }
   end_build_processes
+  chown -R -h root:root "$BROWSERS"
+  chmod -R a+rX,go-w "$BROWSERS"
   harden_release "$dir" "$sha" >&2 || die "release ${sha:0:12} could not be made root's and read-only"
+  # The release's own Playwright launches that Chromium as fff, as `fffctl user probe --browser` does; a release whose
+  # probe would only print "Executable doesn't exist" is not deployed, and is built again on the next try (no .ready).
+  local why
+  if ! why=$(browser_check "$dir" 2>&1); then
+    rm -f "$dir.ready"
+    log "building ${sha:0:12}: $(namei -l "$BROWSERS"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell 2>&1 | tr '\n' ';')"
+    die "release ${sha:0:12}: fff cannot launch the probe's headless Chromium: ${why:0:400}"
+  fi
   # Who built it, root's like .ready: deps_from reuses only node_modules the build account built (w5523).
   printf '%s\n' "$BUILD_AS" >"$dir.builder.new"
   chmod 0644 "$dir.builder.new"
   mv -f "$dir.builder.new" "$dir.builder"
   log "release ${sha:0:12} built in $(($(date +%s) - t)) s, as $BUILD_AS"
   echo "$dir"
+}
+
+# browser_check DIR: release DIR's Playwright launches its headless Chromium from $BROWSERS as fff and closes it (w8927),
+# what `fffctl user probe --browser` launches; prints the first line of why not, and fails.
+browser_check() {
+  # shellcheck disable=SC2016 # node's, not the shell's
+  as_fff_in "$1" timeout 90 env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node -e '
+    require("playwright-core").chromium.launch().then((b) => b.close())
+      .catch((e) => { console.error(String(e && e.message).split("\n")[0]); process.exit(1); });'
 }
 
 # Keep current, previous, the prepared one and RELEASES_KEEP_EXTRA more (newest first).
@@ -307,6 +340,13 @@ cmd_request() {
   if ! system_setup "$dir" 2>&1 | tee -a "$buildlog" >&2; then
     not_done "the system setup of ${sha:0:9} (its guest install.sh) failed"
   fi
+  # The probe's Chromium once more, after the system setup (its own_app removed it before, w8927): what
+  # `fffctl user probe --browser` will launch, from the same $BROWSERS, as fff.
+  local why
+  if ! why=$(browser_check "$dir" 2>&1); then
+    log "building ${sha:0:12}: $(namei -l "$BROWSERS"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell 2>&1 | tr '\n' ';')" 2>&1 | tee -a "$buildlog" >&2
+    not_done "after the system setup of ${sha:0:9}, fff cannot launch the probe's headless Chromium: ${why:0:400}"
+  fi
   if [ "$sha" = "$cur_sha" ]; then
     log "already at ${sha:0:12}; nothing to restart"
     tell_dispatcher "[app update] Already up to date at ${sha:0:9} (origin/$FFF_BRANCH); nothing was restarted."
@@ -390,6 +430,16 @@ portal_unit_back() {
   fi
 }
 
+# The project cells (w8913 S2c) run the hub's current release: once the hub runs a new one (verified, or rolled back), each
+# running cell is restarted onto it, one at a time, each with a bounded wait for its health (fff-cell restart-running), in a
+# unit of its own so the hub's verify (fff-health) never waits for them. A cell that does not come back is reported to the
+# dispatcher; it never fails or rolls back the hub, and a cell has no rollback of its own (it follows the hub's release).
+cells_rollout() {
+  compgen -G "$FFF_CELLS_ETC/*/cell.json" >/dev/null || return 0
+  systemd-run --no-block --collect --quiet --unit=fff-cell-rollout "$FFF_LIB/fff-cell" restart-running \
+    || warn "the project cells were not restarted onto the hub's release (is fff-cell-rollout still running?): fffctl cell list"
+}
+
 cmd_rollback() {
   local why=${1:-asked for by hand} cur prev cur_sha prev_sha
   cur=$(current_dir); prev=$(readlink -e "$PREVIOUS" 2>/dev/null || true)
@@ -409,6 +459,7 @@ cmd_rollback() {
   tell_dispatcher "[app update] Rolled back from ${cur_sha:0:9} to ${prev_sha:0:9}: $why. Data files are not rolled back (formats only move forward); the host's disk snapshots hold older states."
   log "rolled back ${cur_sha:0:12} -> ${prev_sha:0:12}: $why; restarting the portal"
   systemctl restart fff-portal.service
+  cells_rollout
 }
 
 cmd_verify() {
@@ -422,6 +473,7 @@ cmd_verify() {
     jq -n --arg sha "$sha" --arg prev "$(jq -r '.previous // empty' "$f")" --arg at "$(date -u +%FT%TZ)" '{sha: $sha, previous: $prev, at: $at}' | data_write update.verified.json
     rm -f "$f"
     log "update to ${sha:0:12} verified: the portal answers with it"
+    cells_rollout
     return 0
   fi
   if [ "$(date +%s)" -gt "$deadline" ]; then

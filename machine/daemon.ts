@@ -28,7 +28,7 @@ import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newSt
 import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
-import { MAIN_CLONE_NO_AGENTS, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
+import { MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { StallProfiler } from '../server/stallProfile.ts';
@@ -90,7 +90,7 @@ import { ISOLATION_VALUES, ISOLATION_VAR, healWorkerHomes, isolationSetting } fr
 import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
-import { copyTree, removeTree, run } from '../server/proc.ts';
+import { copyTree, killTree, removeTree, run } from '../server/proc.ts';
 import { agentClaude, helperReadInFlight, pinnedClaude, pinnedClaudePathDir, probeBaseline } from './baseline.ts';
 import { auditLine } from './portalSshAudit.ts';
 import { readPortalSshAudit, type PortalSshConfig } from './portalSshAuditRead.ts';
@@ -122,7 +122,7 @@ import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, ffuSlotLowModeLine, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -138,6 +138,8 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
+import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
+import { installEvalShim } from './evalCli.ts';
 import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
@@ -213,6 +215,9 @@ import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
+import { askAdmission, reportToParent, type MachineHolds } from './childAdmission.ts';
+import { ChildDaemons, readChildFence } from './childDaemons.ts';
+import { saveCellSecret } from './cellSecrets.ts';
 
 /**
  * w7004 step 5: every agent's claude stays the version the installer placed. Claude Code's own updater would write a newer
@@ -502,6 +507,12 @@ export interface DaemonConfig {
    */
   ffuFirstSweepMode?: 'off' | 'warn' | 'on';
   /**
+   * w8942: what a clean-up pass above the critical line does to a released ffu slot's target (server/installLeftovers.ts
+   * ffuSlotLowMode). "trim" (the default when unset): its stale units and idle incremental cache down to the cap, the machine's
+   * newest target kept whole when that is not enough; "whole": the rule before w8942. Read once at the daemon's start.
+   */
+  ffuSlotLowMode?: 'trim' | 'whole';
+  /**
    * w8741: the rule ffu-runner-target (w6291, server/installLeftovers.ts runnerTargetMode): an idle FFU CI runner's cargo
    * target outside a low pass, its stale units at 48 h, the window narrowing over the 24 GB cap, then the whole target.
    * "off" (the default when unset) touches nothing, "warn" lists what "on" would take and counts misses in
@@ -645,6 +656,11 @@ export interface DaemonConfig {
    * `ops_worker machine_update long_runs`; warn or off is the way back.
    */
   longRuns?: 'off' | 'warn' | 'on';
+  /**
+   * w8920: the eval route (machine/evalRuns.ts, `ff-eval`): the daemon runs an allowed model eval for a worker on that worker's
+   * own Claude credential, charged to its request. On unless "off".
+   */
+  evalRuns?: 'off' | 'on';
   /** The sandbox pool (add_machine sandbox_root and limits; docs/machines.md "Machine sandboxes"); the portal's welcome overrides it. */
   sandboxes?: SandboxPoolSettings;
   /** Stop a sandbox editor after this long without agent activity there (default 120; 0: never). */
@@ -721,6 +737,14 @@ export interface DaemonConfig {
    * GPU"). Off unless `enabled`; the worker install sets it (`--voice-whisper`), and an update carries it.
    */
   voice?: DaemonVoiceSettings;
+  /**
+   * w8913 S3 (machine/childDaemons.ts): set only in a child daemon's config, written by its parent: the file with its parent's
+   * admission channel (`<root>/secrets/parent-admission.json`). The child asks there before each worker start, reports its
+   * census, and stops when its parent ends its stdin. Unset (every daemon but a child): the daemon runs as before.
+   */
+  parentAdmission?: string;
+  /** w8913 S3: a child daemon's project (for its log); set with parentAdmission. */
+  project?: string;
 }
 
 /** How long a relocated daemon dials only its new URL (tests shorten it). */
@@ -1002,6 +1026,12 @@ export class Daemon {
   readonly pool: SandboxPool;
   /** Light agent folders (w5924, machine/lightFolders.ts): agent-only workers' plain folders under the sandbox root, reported with the sandboxes. */
   readonly light: LightFolders;
+  /**
+   * w8913 S3: the child daemons of a worker root install's own daemon (machine/childDaemons.ts), one per other project this
+   * machine is assigned to, and the machine's admission over them. Undefined in a child, or a daemon with no root; with no
+   * project assigned it has nothing and does nothing.
+   */
+  readonly children?: ChildDaemons;
   /** Each sandbox's local test runs, sent to the portal's per-test history (w4922, machine/testHistorySpool.ts). */
   private readonly testHistory: TestHistorySpool;
   /** Every Unity editor on the machine against max_unity, and the queue for launches (machine/unitySlots.ts, w469). */
@@ -1366,6 +1396,18 @@ export class Daemon {
       published: () => publishedOrigin(this.cfg.configFile) ?? this.cfg.updateOrigin,
       readFence: (mode) => this.setReadFence(mode),
     });
+    if (cfg.root && !cfg.parentAdmission) {
+      this.children = new ChildDaemons({
+        cfg,
+        appDir: appDirOfConfig(cfg),
+        script: import.meta.filename,
+        nodeArgs: hostNodeArgs(),
+        version: readVersion(),
+        holds: () => this.machineHolds(),
+        send: (msg) => this.send(msg),
+        log: (line) => log(line),
+      });
+    }
     this.pause = new PauseKeeper({
       file: pauseFile(appDirOfConfig(cfg)),
       log: (line) => log(line),
@@ -1633,6 +1675,7 @@ export class Daemon {
     // w6861 (w6900's review): the mode is said at start, so a person sees the switch took (any value but "warn" enforces)
     log(runnerFirstModeLine(cfg));
     log(ffuFirstSweepModeLine(cfg));
+    log(ffuSlotLowModeLine(cfg));
     log(runnerTargetModeLine(cfg));
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
@@ -2412,7 +2455,7 @@ export class Daemon {
           // w6044: the released ffu slots' targets taken first, before the slow steps a restart cuts off.
           first: this.ffuFirstStep(low, guard, '', !!opts.critical),
           // w8522: then the slots' stale units and over-cap trims by ffuFirstSweepMode, after the released targets went.
-          firstSweep: this.ffuFirstSweep(low, guard),
+          firstSweep: this.ffuFirstSweep(low, guard, !!opts.critical),
           busyNow: this.cleanupBusyNow(),
           // w6314: removals inside the shared-lock folders (a player slot nobody holds, a cache seed) are the daemon's writes.
           // w6316 finding 3: only the batch's locked items are marked, each its own path.
@@ -2522,12 +2565,12 @@ export class Daemon {
    * sweeps and over-cap trims the cap step would plan, for every slot the first part did not take whole. 'warn' only logs them
    * (with their count and size, so the switch to 'on' can be judged), 'off' plans nothing.
    */
-  private ffuFirstSweep(low: boolean, guard: CleanupGuard) {
+  private ffuFirstSweep(low: boolean, guard: CleanupGuard, critical = false) {
     const mode = runnerFirstSettings(this.cfg).ffuFirstSweepMode;
     if (mode === 'off') return undefined;
     return {
       plan: async () => {
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots-sweep', low, settings: runnerFirstSettings(this.cfg) });
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots-sweep', low, ...(critical ? { critical } : {}), settings: runnerFirstSettings(this.cfg) });
         const swept = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (ffuFirstSweepMode'));
         if (swept.length) log(`clean-up: ffu slots first, sweep (w8522): ${swept.length} slot item(s) listed, none removed: ${swept.map((l) => `${l.path} (${l.why.slice(0, 300)})`).join('; ')}`);
         // With the sweep on, the slots a build kept busy go to the busy re-check (w6290) from here too.
@@ -3297,6 +3340,10 @@ export class Daemon {
       initBootAnchor(bootAnchorFile(this.cfg.root));
       if (bootAnchorWarning) log(bootAnchorWarning);
     }
+    // w8913 S3: the child daemons of the projects this machine is assigned to, again (none assigned: nothing at all), and a
+    // child's census to its parent every 15 s.
+    void this.children?.start().catch((e) => log(`child daemons: could not start them: ${(e as Error).message}`));
+    if (this.cfg.parentAdmission) this.timers.push(setInterval(loopLabel('timer parentReport', () => this.reportToParent(this.welcomed && this.ws?.readyState === WebSocket.OPEN)), 15_000));
     this.startGuard();
     this.startSlotFence();
     this.startWorkerIsolation();
@@ -3396,6 +3443,8 @@ export class Daemon {
       installLeftoversShim(bin, node, undefined, undefined, cleanupFactsFile(appDirOfConfig(this.cfg)));
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
       installPrShim(bin, node);
+      // ff-eval (w8920): a model eval on the worker's own Claude login, run here (machine/evalRuns.ts).
+      installEvalShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
       // w7004 step 6: it runs the agents' pinned python once placed; whether it is wanted comes from the computer's PATH.
       // w7004 step 6d: each folder it is written in is kept, so a late hit on the agents' python rewrites it there.
@@ -3763,7 +3812,8 @@ export class Daemon {
       key: this.rpcKey,
       infoFile: rpcInfoFile(appDirOfConfig(this.cfg)),
       alsoInfoFile: legacyRpcInfoFile(appDirOfConfig(this.cfg)),
-      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers() },
+      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers(), ...this.evalRunsHandlers() },
+      bodyLimits: { 'eval/run': EVAL_BODY_LIMIT },
       ...(this.cfg.root ? { benchLock: benchLockDir(this.cfg.root) } : {}),
       log: (line) => log(line),
     });
@@ -3786,6 +3836,8 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    // w8913 S3: the children stop with their parent (their agents run on in their hosts, as the parent's do).
+    void this.children?.stopAll();
     // w8095 finding 2: the build tools an exclusive bench turn paused run again (exitWhenWritten waits for it)
     this.quietReleased = this.benchQuiet.release();
     this.slotHomesStop.abort();
@@ -3925,7 +3977,8 @@ export class Daemon {
     ws.on('unexpected-response', (req, res) => {
       // With this listener, ws leaves the aborting to us: without it each refused attempt (a 502 while the
       // portal restarts) hung until the handshake timeout, and a restart took 40 s to get over.
-      log(`portal refused the connection: HTTP ${res.statusCode}`);
+      const why = res.headers[REFUSED_HEADER];
+      log(`portal refused the connection: HTTP ${res.statusCode}${why ? ` (${String(why).slice(0, 120)})` : ''}${why === NOT_FROM_HUB ? `: ${cellRefusalNote(base)}` : ''}`);
       answered = true;
       failed({ status: res.statusCode });
       // ws follows no redirect (followRedirects is off): it is refused here as before, and reported (w5576).
@@ -4435,6 +4488,10 @@ export class Daemon {
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
       lightFolders: true,
+      // w8913 S3: it runs child daemons for the other projects the hub assigns this machine to (machine/childDaemons.ts).
+      ...(this.children ? { childDaemons: true } : {}),
+      // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
+      ...(this.children ? { cellSecrets: true } : {}),
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
       // w6727: it starts the installed Steam client in its desktop session on a person's ask (Windows).
       ...(this.steamStarter() ? { steamStart: true } : {}),
@@ -4535,7 +4592,7 @@ export class Daemon {
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
       // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
-      this.send({ type: 'stats', stats, ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds() });
+      this.send({ type: 'stats', stats, ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
     } catch (e) {
       log('stats:', (e as Error).message);
     }
@@ -5531,6 +5588,27 @@ export class Daemon {
    * clone, slots.json and the lock. Registered whatever the setting, so a flip needs no restart: "off" answers 409, and the
    * worker runs it itself. A take's slot gets its own CARGO_HOME, seeded from the machine's before the answer.
    */
+  /**
+   * w8920: `eval/run` (machine/evalRuns.ts): an allowed eval script from this daemon's own code, on the credential of the
+   * caller session's launch spec (sent with each turn, so held while it is the daemon's), its spend charged to that session's
+   * request through the portal (eval_cost) like the session's own turns.
+   */
+  private evalRunsHandlers(): Record<string, RpcHandler> {
+    const appDir = appDirOfConfig(this.cfg);
+    const root = this.cfg.root;
+    const bash = process.platform === 'win32' && root && fs.existsSync(agentGitBash(root)) ? agentGitBash(root) : undefined;
+    return evalRunsRpcHandlers({
+      dir: path.join(appDir, 'eval-runs'),
+      credential: (session) => credentialOf(this.entries.get(session)?.spec?.env),
+      charge: (caller, r) =>
+        this.out({ type: 'eval_cost', sessionId: caller.session, runId: r.id, script: r.script, usd: r.spend.usd, tokens: { in: r.spend.in, out: r.spend.out, cr: r.spend.cr, cw: r.spend.cw }, models: r.spend.models, calls: r.spend.calls, at: Date.now() }),
+      mode: () => (this.cfg.evalRuns === 'off' ? 'off' : 'on'),
+      env: { ...process.env, ...(bash ? { CLAUDE_CODE_GIT_BASH_PATH: bash } : {}) },
+      killTree: (child) => (child.pid ? killTree(child.pid, 5000).catch(() => undefined) : undefined),
+      log: (l) => log(l),
+    });
+  }
+
   private ffuSlotHandlers(): Record<string, RpcHandler> {
     const root = this.cfg.root;
     if (!root) return {};
@@ -6757,7 +6835,15 @@ export class Daemon {
 
   /** w5546: every secrets folder the fences close (`<root>/secrets`, and the Dev Drive host folder's: lockout review B3). */
   private get secretsDirs(): string[] {
-    return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...this.loginFiles.closed] : [];
+    // w8913 S3 (review item 1): a parent's runs are fenced from its children's credentials, and a child's from its parent's
+    // and its siblings' (fence.json, which the parent keeps).
+    const more = this.cfg.parentAdmission ? (readChildFence(appDirOfConfig(this.cfg))?.secrets ?? []) : (this.children?.secretsDirs() ?? []);
+    return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...more, ...this.loginFiles.closed] : [];
+  }
+
+  /** The daemon folder whose code runs here: a child daemon runs its parent's (readFenceOnHeld looks at its `app` link). */
+  private get fenceCodeDir(): string {
+    return (this.cfg.parentAdmission ? readChildFence(appDirOfConfig(this.cfg))?.codeAppDir : undefined) ?? appDirOfConfig(this.cfg);
   }
 
   /**
@@ -6805,7 +6891,7 @@ export class Daemon {
     // a run reaches systemd's (`systemd-run --user` starts a job outside every rule, w5463) and the Secret Service, so the
     // file rules would claim the Claude and gh logins closed while one command reads them (w6443's review, B1).
     const sockets = process.platform !== 'linux' || this.ownerSocketsOpen.length === 0;
-    return !!this.cfg.root && sockets && readRulesForNewRun(appDirOfConfig(this.cfg), !this.readProbeBlocks);
+    return !!this.cfg.root && sockets && readRulesForNewRun(appDirOfConfig(this.cfg), !this.readProbeBlocks, process.platform, this.fenceCodeDir);
   }
 
   /**
@@ -6893,7 +6979,7 @@ export class Daemon {
         return;
       }
       this.readProbeBlocks = v.wronglyRefused.length > 0 || v.unknown.length > 0 || tools.blocks;
-      if (mode === 'on' && readFenceOnHeld(appDir)) log(`read fence (on): not enforced here, warn only: ${readFenceOnHeld(appDir)}`);
+      if (mode === 'on' && readFenceOnHeld(this.fenceCodeDir)) log(`read fence (on): not enforced here, warn only: ${readFenceOnHeld(this.fenceCodeDir)}`);
       else if (mode === 'on' && process.platform === 'linux' && this.ownerSocketsOpen.length)
         log(`read fence (on): not enforced here, warn only: a fenced run still reaches ${this.ownerSocketsOpen.length} owner socket(s) (the line above says which; systemd's starts a job outside the lock), which only Landlock ABI 9 (Linux 7.1) can refuse; runs start without read rules until a probe finds every one refused (w5748, w6443)`);
       else if (mode === 'on' && this.readProbeBlocks) log('read fence (on): the probe found a path workers need refused, could not judge one, or a tool leg failed; runs start without read rules until a probe passes (warn, not a lockout)');
@@ -7129,6 +7215,8 @@ export class Daemon {
   async setReadFence(mode: ReadFenceMode): Promise<void> {
     const appDir = appDirOfConfig(this.cfg);
     writeReadFenceMode(appDir, mode);
+    // w8913 S3: a child daemon's runs follow the machine's fence.
+    this.children?.writeFences();
     this.readProbeBlocks = true;
     log(`read fence: ${mode} for runs started from now on (daemon_control)`);
     if (process.platform === 'win32' && this.cfg.workerIntegrity === 'low' && this.cfg.root) {
@@ -7545,11 +7633,47 @@ export class Daemon {
   }
 
   /**
+   * w8913 S3 (review F13): what the machine's admission weighs a child's start against, in the parent: its pause, an exclusive
+   * bench ticket granted (a timed run its children's load would spoil), its agent cap as the machine's total, and its own
+   * agents mid-turn.
+   */
+  private machineHolds(): MachineHolds {
+    let bench: string | undefined;
+    if (this.cfg.root) {
+      try {
+        const t = queueTickets(benchLockDir(this.cfg.root), pidAlive).find((q) => q.mode === 'exclusive' && q.granted && !q.revoked);
+        if (t) bench = `${t.what}${t.session ? `, ${t.session}` : ''}`;
+      } catch {
+        // no queue: no hold
+      }
+    }
+    const p = this.pause.current();
+    return { ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.maxSessions, parentUsed: this.census().midTurn.length };
+  }
+
+  /** w8913 S3: a child's census to its parent (and, once its cell welcomed it, that it is linked, on which version). */
+  private reportToParent(linked: boolean): void {
+    const file = this.cfg.parentAdmission;
+    if (!file) return;
+    const counted = this.census().midTurn.map((a) => a.id);
+    void reportToParent(file, { counted, ...(linked ? { linked: true, version: readVersion() } : {}) }).then((ok) => {
+      if (!ok && linked) log("admission: the parent daemon did not take this child's report; it says so again in 15 s");
+    });
+  }
+
+  /**
    * Why a new agent process for `spec` may not start here, or undefined: the main clone takes no agent (w536), the
    * machine maxSessions (its agent cap) mid-turn in its sandboxes and standing agents together, each sandbox
    * maxAgentsPerSandbox, and a sandbox agent needs its sandbox ready at the folder the spec names.
    */
   private startRefusal(spec: LaunchSpec, sessionId: string): string | undefined {
+    const why = this.localStartRefusal(spec, sessionId);
+    if (why || !this.children?.active()) return why;
+    // w8913 S3 (review F13): while this machine runs children, its own starts count theirs against the machine's total too.
+    return this.children.admission.parentRefusal(this.census().midTurn.length, this.maxSessions, Date.now());
+  }
+
+  private localStartRefusal(spec: LaunchSpec, sessionId: string): string | undefined {
     // The worker fence failed its setup or probe (w5555): no sandbox agent starts unfenced on this machine.
     const fenced = spec.sandbox ? this.fence.startGate(true) : undefined;
     if (fenced && 'refuse' in fenced) return fenced.refuse;
@@ -7836,6 +7960,8 @@ export class Daemon {
         this.welcomed = true;
         this.welcomedLink = this.ws;
         this.portalUnreachable = undefined;
+        // w8913 S3: a child tells its parent it is linked to its cell, on this version (its rollout came through).
+        this.reportToParent(true);
         void this.reportBenchHours();
         // The worker fence's state (w5555): the portal alerts on a failed one and places no worker here.
         this.send({ type: 'worker_fence', fence: this.fence.state });
@@ -7866,7 +7992,10 @@ export class Daemon {
       }
       case 'send': {
         const id = msg.info.id;
-        const refusal = () => (this.entries.get(id)?.s.live ? undefined : this.startRefusal(msg.spec, id));
+        // w8913 S3: a child's start also needs its parent's admission (asked below, before delivery); its refusal goes back to
+        // the queue like a cap's (server/machines.ts AGENT_CAP_REFUSAL).
+        let parentWhy: string | undefined;
+        const refusal = () => (this.entries.get(id)?.s.live ? undefined : (this.startRefusal(msg.spec, id) ?? parentWhy));
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           try {
             const why = refusal();
@@ -7901,7 +8030,14 @@ export class Daemon {
         // fenced, or is refused if the fence failed) instead of starting unfenced or failing.
         const fenceGate = this.fence.startGate(!!msg.spec.sandbox);
         const queued = this.sending.get(id);
-        const before = 'wait' in fenceGate ? (queued ?? Promise.resolve()).then(() => fenceGate.wait) : queued;
+        let before = 'wait' in fenceGate ? (queued ?? Promise.resolve()).then(() => fenceGate.wait) : queued;
+        const parentFile = this.cfg.parentAdmission;
+        if (parentFile && !this.entries.get(id)?.s.live) {
+          before = (before ?? Promise.resolve()).then(async () => {
+            if (this.entries.get(id)?.s.live || this.startRefusal(msg.spec, id)) return;
+            parentWhy = await askAdmission(parentFile, id, this.census().midTurn.map((a) => a.id));
+          });
+        }
         if (!files.length && !before) return deliver();
         // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
         // message sent meanwhile waits its turn behind this one.
@@ -7938,6 +8074,31 @@ export class Daemon {
       case 'daemon_control':
         void this.selfUpdate.onControl(msg);
         return;
+      // w8913 S3: the hub assigns this machine to another project, unassigns it, or says at a welcome which ones it has.
+      case 'project_assign':
+        if (this.children) void this.children.assign(msg.project, msg.cap, msg.reserve, msg.token);
+        else this.send({ type: 'project_rollout', project: msg.project, ok: false, why: 'this daemon runs no child daemons (a worker root install does)' });
+        return;
+      case 'project_unassign':
+        void this.children?.unassign(msg.project).catch((e) => log(`child daemons: could not unassign ${msg.project}: ${(e as Error).message}`));
+        return;
+      case 'project_sync':
+        if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects).catch((e) => log(`child daemons: could not sync: ${(e as Error).message}`));
+        return;
+      // w8913 S5a: the hub's secret of a remote cell on this machine (an instance under the hub); never logged.
+      case 'cell_secret': {
+        const project = typeof msg.project === 'string' ? msg.project.slice(0, 40) : '?';
+        try {
+          if (!this.children || !this.cfg.root) throw new Error('only a worker root install keeps cell secrets');
+          const r = saveCellSecret(this.cfg.root, msg.project, msg.secret);
+          if (r.changed) log(`cell secrets: kept the hub's secret for ${project} in ${r.file}`);
+          this.send({ type: 'cell_secret_saved', project, ok: true, file: r.file });
+        } catch (e) {
+          log(`cell secrets: could not keep the hub's secret for ${project}: ${(e as Error).message}`);
+          this.send({ type: 'cell_secret_saved', project, ok: false, why: (e as Error).message.slice(0, 300) });
+        }
+        return;
+      }
       case 'switch': {
         // An older portal may still ask for the main clone: no agent works there (w536).
         if (!msg.sandbox) {
@@ -8270,6 +8431,18 @@ if (isMainModule(import.meta.filename)) {
   };
   process.on('SIGTERM', quit);
   process.on('SIGINT', quit);
+  // w8913 S3: a child daemon stops when its parent ends its stdin, or ends itself (machine/childDaemons.ts).
+  if (cfg.parentAdmission) {
+    let parentGone = false;
+    const once = () => {
+      if (parentGone) return;
+      parentGone = true;
+      quit();
+    };
+    process.stdin.on('end', once);
+    process.stdin.on('close', once);
+    process.stdin.resume();
+  }
   process.on('uncaughtException', (e) => log('UNCAUGHT (kept running):', e));
   process.on('unhandledRejection', (e) => log('UNHANDLED REJECTION (kept running):', e));
 }

@@ -8,8 +8,10 @@
 #     every service after basic.target, that is an ordering cycle, and systemd breaks it at boot by dropping the socket's
 #     job (fff-ops.socket, 2026-10-08). Checked by rule, and by systemd-analyze on the whole boot graph when it is there,
 #     where the old socket must fail the same check (the test proves it sees the bug);
-#   - every other unit file is triggered by a timer, a path or a socket, or is a critical unit; templates (*.in) render
-#     with fff.conf.example's values and no @TOKEN@ is left.
+#   - every other unit file is triggered by a timer, a path or a socket, or is a critical unit (a project cell is started by
+#     fff-cell create); templates (*.in) render with fff.conf.example's values and no @TOKEN@ is left;
+#   - the project cells' units (w8913 S2c): their account, key, release, hardening, start limit, and their agents' own
+#     account, socket, unit and views (fff-cell agent-units, for the e2e's cell), none of which the hub's globs match.
 set -o errexit -o nounset -o pipefail
 cd "$(dirname "$0")/../../.."
 G=deploy/vm/guest
@@ -44,8 +46,13 @@ OPS_IMAGE_DIR=$(dirname "$OPS_IMAGE")
 OPS_ROOT_PARENT=$(dirname "$OPS_ROOT")
 for f in "$U"/*.in; do
   name=$(basename "$f" .in)
-  render_unit "$f" OPS_DISK_MB OPS_ROOT OPS_IMAGE OPS_USER OPS_IMAGE_DIR OPS_ROOT_PARENT FFF_LIB FFF_ROOT OPS_ALLOW_NETS RESOLVERS OPS_MEMORY_MAX OPS_RUNTIME_MAX BACKUP_TIME AGENT_USER AGENT_ROOT "BASE_PATH=${BASE_PATH:-$FFF_ROOT/base}" >"$out/$name"
+  render_unit "$f" OPS_DISK_MB OPS_ROOT OPS_IMAGE OPS_USER OPS_IMAGE_DIR OPS_ROOT_PARENT FFF_LIB FFF_ROOT OPS_ALLOW_NETS RESOLVERS OPS_MEMORY_MAX OPS_RUNTIME_MAX BACKUP_TIME AGENT_USER AGENT_ROOT "BASE_PATH=${BASE_PATH:-$FFF_ROOT/base}" \
+    "PORTAL_DIR=$FFF_ROOT" AGENT_UNIT=fff-agent AGENT_VIEWS=/run/fff-agent-views >"$out/$name"
 done
+# A project cell's agents' units (w8913 S2c), as fff-cell create writes them, for the e2e's cell; their paths as on the VM.
+FFF_LIB=$PWD/$G FFF_TEST_NOROOT=1 FFF_UNITS_DIR=$out FFF_SYSTEMCTL=true FFF_CELL_LOCKED=1 bash $G/fff-cell agent-units e2e-cell >/dev/null ||
+  fail "fff-cell agent-units e2e-cell failed"
+sed -i "s#$PWD/$G#$FFF_LIB#g" "$out"/fff-e2e-cell-agent*
 ! grep -E '@[A-Z_]+@' "$out"/* >/dev/null || fail "a template left a token: $(grep -HE '@[A-Z_]+@' "$out"/*)"
 mkdir -p "$out/tailscaled.service.d"
 cp "$U/tailscaled-restart.conf" "$out/tailscaled.service.d/10-fff-restart.conf"
@@ -169,6 +176,10 @@ for f in "$out"/*.service; do
   base=${name%.service}
   base=${base%@}
   if [ -f "$out/$base.timer" ] || [ -f "$out/$base.path" ] || [ -f "$out/$base.socket" ]; then continue; fi
+  # A project cell (w8913): fff-cell create enables and starts each one (fff-cell@<id>), checked below.
+  [ "$name" != fff-cell@.service ] || continue
+  # A cell's agents' views (w8913 S2c): fff-cell create enables and starts them (agents_up), checked below.
+  case $name in fff-*-agent-views.service) [ "$(value "$f" Install WantedBy)" != multi-user.target ] || continue ;; esac
   # Not critical on purpose, started at boot all the same: install.sh enables it (fff-agent-views.service, w5598).
   if [ "$(value "$f" Install WantedBy)" = multi-user.target ] && grep -qE "systemctl enable .*\b$name\b" $G/install.sh; then continue; fi
   fail "$name is neither a critical unit nor triggered by a timer, path or socket: nothing starts it"
@@ -220,7 +231,93 @@ grep -qx "ExecStartPre=-+/usr/bin/systemctl stop 'fff-agent@\*.service'" "$p" ||
 grep -qx "ExecStopPost=-+/usr/bin/systemctl stop --no-block 'fff-agent@\*.service'" "$p" || fail "fff-portal.service does not stop its agents when it stops"
 [ "$(value "$a" Service TimeoutStopSec)" = 15 ] || fail "fff-agent@.service has no short TimeoutStopSec"
 grep -qx 'Environment=FFF_AGENT_SWITCH=/etc/fff/agent-account' "$p" || fail "fff-portal.service does not name the switch fffctl agents writes"
+# The template is shared with the cells (w8913 S2c): the hub's render keeps its own names.
+{ grep -qx 'Environment=FFF_ROOT=/srv/fff AGENT_ROOT=/srv/fff-agent PORTAL_DIR=/srv/fff AGENT_UNIT=fff-agent' "$a" && [ "$(value "$a" Service SyslogIdentifier)" = fff-agent ] &&
+  [ "$(value "$a" Unit Requires)" = fff-agent-views.service ] && [[ "$(value "$a" Service BindPaths)" == '/run/fff-agent-views/claude:/srv/fff/home/.claude '* ]]; } ||
+  fail "the hub's fff-agent@.service lost its own names (PORTAL_DIR, AGENT_UNIT, its views)"
+# shellcheck disable=SC2016 # install.sh's literal arguments
+grep -qF '"PORTAL_DIR=$FFF_ROOT" AGENT_UNIT=fff-agent AGENT_VIEWS=/run/fff-agent-views | write_file /etc/systemd/system/fff-agent@.service' $G/install.sh ||
+  fail "install.sh does not render the hub's fff-agent@.service with its own names"
 # shellcheck disable=SC2016 # a fixed string from install.sh, not expanded here
 grep -qF '"$(cat "$FFF_AGENT_SWITCH" 2>/dev/null)" = off' $G/install.sh || fail "install.sh starts fff-agent.socket even when fffctl agents switched it off"
 ok "the agents end with their portal (ExecStartPre and ExecStopPost, TimeoutStopSec=15), and fffctl agents' switch reaches the portal and install.sh"
+# ---------------------------------------------------------------- the project cells (w8913 S2c)
+# One portal per project, each its own account (fff-<id>), started by fff-cell create (systemctl enable --now
+# fff-cell@<id>), never by install.sh; the hub's requests reach root through a path unit. A cell gives up after five
+# crashes in ten minutes, has its own vault key as a descriptor, sees only the release and its own folder of /srv/fff,
+# and runs no agent itself: nothing under /srv or /tmp executes, and the hub's agent and ops machinery is out of sight.
+c=$out/fff-cell@.service
+[ "$(value "$c" Service User)" = 'fff-%i' ] && [ "$(value "$c" Service Group)" = 'fff-%i' ] || fail "fff-cell@.service does not run as the cell's own account fff-%i"
+# OpenFile= expands no specifier: the key is in each cell's drop-in, which fff-cell create writes (key_dropin).
+[ -z "$(value "$c" Service OpenFile)" ] || fail "fff-cell@.service has an OpenFile= line: systemd does not expand %i there, so the cell would fail at step FDS"
+! grep -qE '^LoadCredential(Encrypted)?=' "$c" || fail "fff-cell@.service hands the vault key over as a credential file the cell's account may read"
+# shellcheck disable=SC2016 # the literal line in fff-cell
+grep -qF 'OpenFile=$FFF_CELLS_ETC/$1/vault.key:fff-vault-key:read-only' deploy/vm/guest/fff-cell || fail "fff-cell does not write the cell's vault-key drop-in (OpenFile= with the cell's own path)"
+[ "$(value "$c" Service Restart)" = on-failure ] && [ "$(value "$c" Unit StartLimitBurst)" = 5 ] && [ "$(value "$c" Unit StartLimitIntervalSec)" = 600 ] || fail "fff-cell@.service: want Restart=on-failure, StartLimitBurst=5, StartLimitIntervalSec=600"
+[ -n "$(value "$c" Service MemoryMax)" ] || fail "fff-cell@.service has no MemoryMax"
+[ "$(value "$c" Service ExecStart)" = "$(value "$p" Service ExecStart)" ] && [ "$(value "$c" Service WorkingDirectory)" = "$(value "$p" Service WorkingDirectory)" ] || fail "fff-cell@.service does not run the hub's release the hub's way"
+{ grep -qx 'Environment=FFSB_CONFIG=/srv/fff/projects/%i/config/config.json' "$c" && grep -qx 'Environment=HOME=/srv/fff/projects/%i/home' "$c"; } || fail "fff-cell@.service's FFSB_CONFIG or HOME is not in the cell's folder"
+for k in NoNewPrivileges ProtectSystem ProtectKernelTunables ProtectKernelModules ProtectControlGroups; do
+  [ "$(value "$c" Service "$k")" = "$(value "$p" Service "$k")" ] || fail "fff-cell@.service lacks the hub's $k=$(value "$p" Service "$k")"
+done
+[ "$(value "$c" Service TemporaryFileSystem)" = '/srv/fff:mode=0755' ] && [ "$(value "$c" Service BindPaths)" = '/srv/fff/projects/%i' ] || fail "fff-cell@.service does not see only its own folder of /srv/fff"
+for x in /srv /tmp /dev/shm; do [[ " $(value "$c" Service NoExecPaths) " == *" $x "* ]] || fail "fff-cell@.service may execute files under $x (an agent's Claude Code): a cell's agents run in their own unit"; done
+for x in /usr/local/lib/fff/ops /etc/fff /run/fff-agent /srv/fff-cell-agents; do
+  [[ " $(value "$c" Service InaccessiblePaths) " == *" -$x "* ]] || fail "fff-cell@.service does not hide $x"
+done
+! grep -qE '^Environment=FFF_AGENT_SWITCH=' "$c" || fail "fff-cell@.service names the hub's agent switch"
+[ "$(grep -E '^Environment=FFF_AGENT_SOCKET=' "$c")" = 'Environment=FFF_AGENT_SOCKET=/run/fff-%i-agent/claude.sock' ] || fail "fff-cell@.service does not name its own agents' socket (/run/fff-%i-agent/claude.sock)"
+grep -qx "ExecStartPre=-+/usr/bin/systemctl stop 'fff-%i-agent@\*.service'" "$c" || fail "fff-cell@.service does not stop its old agents before it starts"
+grep -qx "ExecStopPost=-+/usr/bin/systemctl stop --no-block 'fff-%i-agent@\*.service'" "$c" || fail "fff-cell@.service does not stop its agents when it stops"
+# The hub stops its own agents with a glob: it must never match a cell.
+one_cell=fff-cell@e2e-cell.service
+case $one_cell in fff-agent@*.service) fail "the hub's 'fff-agent@*.service' matches a cell" ;; esac
+grep -qx "ExecStartPre=-+/usr/bin/systemctl stop 'fff-agent@\*.service'" "$p" || fail "the hub's agent stop is not the glob this test checks"
+[ "$(value "$out/fff-cell-apply.path" Path Unit)" = fff-cell-apply.service ] && [ "$(value "$out/fff-cell-apply.path" Path PathExistsGlob)" = '/srv/fff/data/cell-requests/*.json' ] || fail "fff-cell-apply.path does not watch the hub's request folder for fff-cell-apply.service"
+[ "$(value "$out/fff-cell-apply.service" Service ExecStart)" = "$FFF_LIB/fff-cell apply" ] || fail "fff-cell-apply.service does not run fff-cell apply"
+{ grep -qE 'systemctl enable .*\bfff-cell-apply\.path\b' $G/install.sh && grep -qE '^for u in .*\bfff-cell@\.service\b' $G/install.sh; } || fail "install.sh does not write the cell units and enable fff-cell-apply.path"
+# shellcheck disable=SC2016 # fff-cell's literal source
+grep -qF 'enable --now "fff-cell@$id.service"' $G/fff-cell || fail "fff-cell create does not enable and start its cell"
+{ grep -q '^cells_rollout()' deploy/vm/guest/fff-update && sed -n '/^cmd_verify()/,/^}/p' deploy/vm/guest/fff-update | grep -q cells_rollout; } || fail "fff-update does not move the cells after the hub is verified"
+ok "fff-cell@.service runs each cell as its own account with its own key, the hub's release and hardening, its own folder, its agents only through its own socket (no exec of its own) and a start limit; the hub's agent glob misses it; fff-cell-apply.path answers the hub"
+
+# ---------------------------------------------------------------- a project cell's agents (w8913 S2c)
+# Each cell's agents run as fff-<id>-agent through fff-<id>-agent.socket (only the cell's account connects), one
+# fff-<id>-agent@.service per connection: the hub's agent unit with the cell's account, folders and views (nothing of
+# /srv/fff/data or another cell's) and the same hardening. None of the names matches the hub's fff-agent@*.service.
+cs=$out/fff-e2e-cell-agent.socket
+ca=$out/fff-e2e-cell-agent@.service
+cv=$out/fff-e2e-cell-agent-views.service
+for f in "$cs" "$ca" "$cv"; do [ -f "$f" ] || fail "fff-cell agent-units wrote no $(basename "$f")"; done
+for n in fff-e2e-cell-agent@.service fff-e2e-cell-agent@3-1234-1000.service fff-e2e-cell-agent.socket fff-e2e-cell-agent-views.service; do
+  case $n in fff-agent@*.service | fff-agent.socket | fff-agent-views.service) fail "$n is matched by the hub's agent units' names" ;; esac
+done
+[ "$(value "$cs" Socket ListenStream)" = /run/fff-e2e-cell-agent/claude.sock ] && [ "$(grep -E '^Environment=FFF_AGENT_SOCKET=' "$c" | sed 's/%i/e2e-cell/')" = 'Environment=FFF_AGENT_SOCKET=/run/fff-e2e-cell-agent/claude.sock' ] ||
+  fail "fff-e2e-cell-agent.socket does not listen where fff-cell@e2e-cell.service looks"
+[ "$(value "$cs" Socket SocketUser)" = fff-e2e-cell ] && [ "$(value "$cs" Socket SocketGroup)" = fff-e2e-cell ] && [ "$(value "$cs" Socket SocketMode)" = 0600 ] && [ "$(value "$cs" Socket Accept)" = yes ] ||
+  fail "fff-e2e-cell-agent.socket is not the cell account's alone (0600, Accept=yes)"
+[ "$(value "$cs" Install WantedBy)" = sockets.target ] || fail "fff-e2e-cell-agent.socket is not WantedBy=sockets.target"
+[ "$(value "$ca" Service User)" = fff-e2e-cell-agent ] && [ "$(value "$ca" Service Group)" = fff-e2e-cell-agent ] || fail "fff-e2e-cell-agent@.service does not run as fff-e2e-cell-agent"
+[ "$(value "$ca" Unit Requires)" = fff-e2e-cell-agent-views.service ] && [ "$(value "$ca" Service SyslogIdentifier)" = fff-e2e-cell-agent ] || fail "fff-e2e-cell-agent@.service does not require its own views or log as itself"
+grep -qx 'Environment=FFF_ROOT=/srv/fff AGENT_ROOT=/srv/fff-cell-agents/e2e-cell PORTAL_DIR=/srv/fff/projects/e2e-cell AGENT_UNIT=fff-e2e-cell-agent' "$ca" ||
+  fail "fff-e2e-cell-agent@.service does not give fff-agent-launch the cell's folders"
+for k in ExecStart NoNewPrivileges RestrictSUIDSGID ProtectProc ProtectSystem PrivatePIDs ProtectHome PrivateTmp ProtectKernelTunables ProtectKernelModules ProtectKernelLogs ProtectControlGroups UMask TimeoutStopSec TemporaryFileSystem TasksMax StandardInput StandardOutput; do
+  [ "$(value "$ca" Service "$k")" = "$(value "$a" Service "$k")" ] || fail "fff-e2e-cell-agent@.service lacks the hub agent's $k=$(value "$a" Service "$k")"
+done
+for b in $(value "$ca" Service BindReadOnlyPaths) $(value "$ca" Service BindPaths); do
+  [[ $b == /run/fff-e2e-cell-agent-views/*:* ]] || fail "fff-e2e-cell-agent@.service binds $b, not one of its own views"
+  case ${b#*:} in /srv/fff/app | /srv/fff/projects/e2e-cell/*) ;; *) fail "fff-e2e-cell-agent@.service puts a view at ${b#*:}, outside the release and the cell's folder" ;; esac
+done
+! grep -nE "/srv/fff/(data|secrets|config|home)|/srv/fff-agent( |/|$)|secrets|/etc/fff" "$ca" | grep -vE '^[0-9]+:#' | grep -q . ||
+  fail "fff-e2e-cell-agent@.service names the hub's folders, a secrets folder or /etc/fff: $(grep -nE "/srv/fff/(data|secrets|config|home)|secrets|/etc/fff" "$ca" | grep -vE '^[0-9]+:#')"
+[ "$(value "$cv" Service ExecStart)" = "$FFF_LIB/fff-agent-views start e2e-cell" ] && [ "$(value "$cv" Service ExecStop)" = "-$FFF_LIB/fff-agent-views stop e2e-cell" ] &&
+  [ "$(value "$cv" Service Type)" = oneshot ] && [ "$(value "$cv" Service RemainAfterExit)" = yes ] || fail "fff-e2e-cell-agent-views.service does not mount the cell's views (fff-agent-views start e2e-cell)"
+# shellcheck disable=SC2016 # fff-agent-views's and fff-cell's literal source
+{ grep -qF 'PORTAL=$FFF_ROOT/projects/$cell' $G/fff-agent-views && grep -qF 'VIEWS=/run/fff-$cell-agent-views' $G/fff-agent-views; } || fail "fff-agent-views does not mount a cell's views of its own folder"
+# shellcheck disable=SC2016
+{ sed -n '/^cmd_create()/,/^}/p' $G/fff-cell | grep -qF 'agents_up "$id"' && sed -n '/^cmd_archive()/,/^}/p' $G/fff-cell | grep -qF 'agents_down "$id"' &&
+  sed -n '/^agents_down()/,/^}/p' $G/fff-cell | grep -qF 'disable --now "$u.socket"'; } || fail "fff-cell create does not make the cell's agents, or archive does not stop them"
+grep -qF 'units/fff-agent@.service.in' $G/lib.sh || fail "install_scripts does not install the agents' unit template fff-cell renders"
+ok "a cell's agents run as fff-<id>-agent behind its own socket, in the hub agent's hardening with only the cell's views (no /srv/fff/data); fff-cell create makes them and archive stops them; no name matches fff-agent@*"
+
 echo "all unit checks pass"

@@ -1,13 +1,14 @@
 // First (w5525): everything the portal prints reaches the journal redacted (server/journalRedact.ts).
 import './journalRedactStart.ts';
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gitExecFileSync } from './safeGit.ts';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { HOST_ROLES, FINAL_FACTORY_PRODUCT_NAME, brandName, configPath, loadConfig, productName, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
+import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, FINAL_FACTORY_PRODUCT_NAME, PRODUCT_NAME, brandName, configPath, loadConfig, productName, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
@@ -50,12 +51,17 @@ import { groupIntake } from '../shared/intake.ts';
 import { Notifier } from './notify.ts';
 import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
-import { Auth } from './auth.ts';
+import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
+import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type ProjectRecord } from './projects.ts';
+import { CellRequests } from './cellRequests.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
+import { AGY_PAGE_PATH, agySignInPage } from './agySignInPage.ts';
 import { Identity, asRequester } from './identity.ts';
 import { routeMcp } from './mcp.ts';
 import { IMAGE_TYPES, SOCKET_PING_MS, WORK_PRIORITIES, asWorkPriority, priorityIndex, type WorkPriority, type ImageInput, type NotifyPrefs, type AnswerRequest, type ReactRequest, type SendMessageRequest } from '../shared/types.ts';
 import { isOpen } from './work.ts';
+import { CHAT_TAIL } from '../shared/forMe.ts';
+import { ChatRead, WaitingRead, forMe } from './forMePoll.ts';
 import { listImages, MEDIA_TYPE, openVideo, parseRange, readImage, VIDEO_FILE } from './images.ts';
 import { VideoPreviews } from './videoPreview.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -64,22 +70,24 @@ import { AttachmentError, AttachmentStore, downloadDisposition, machineAttachmen
 import { TimedRuns } from './timedRuns.ts';
 import { LabFixtures } from './labFixtures.ts';
 import { BenchHoursStore } from './benchHoursStore.ts';
-import type { ToDaemon } from './machineProtocol.ts';
 import { REVIEW_DEFAULTS, ReviewStore, reviewHttp } from './review.ts';
 import { ReportError, ReportStore, backfillAudienceOf, isReportKind } from './reports.ts';
 import { HostHealthMonitor } from './hostHealth.ts';
 import { PATH_HEALTH_FILE, PathHealthMonitor, filePathHealth } from './pathHealth.ts';
 import { withDismissed } from '../shared/dismissals.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
+import { voiceText } from '../shared/replies.ts';
 import { diskCriticalNotice } from '../shared/blockers.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
 import { ActScope, NOT_YOURS, type ActPolicy } from '../shared/actAccess.ts';
-import { checkObject, dataRecoveries, describeRecovery, readJsonDurable, SnapshotFile } from './durable.ts';
+import { checkObject, dataRecoveries, describeRecovery, readJsonDurable, SnapshotFile, writeFileDurable } from './durable.ts';
 import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.ts';
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
+import { serveProbeStills } from './probeStills.ts';
+import { addRemoteProject, serveProjectAdds } from './projectAdd.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
@@ -91,6 +99,7 @@ import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
+import { githubAuthority, ownerOnlyRepoOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
@@ -103,7 +112,7 @@ import { ghLoginBanner, ghLoginStatusLines } from '../shared/ghLogin.ts';
 import { GITHUB_REQUIRED_REPOS } from '../shared/githubRequirements.ts';
 import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideWatchState, watchedPortalUrl, watcherOf } from './outsideWatch.ts';
 import { endMaybeGzip } from './compress.ts';
-import { serveStatic, webBuild, type WebBrand } from './webStatic.ts';
+import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
 import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
@@ -120,13 +129,28 @@ import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
 import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
 import { bundleServedLine, updateBundleFor } from './machineLink.ts';
-import { issueMachineToken } from './machineTokens.ts';
-import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp } from './remoteChat.ts';
+import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
+import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
+import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
-import { clientAddress, configureClientAddress, directAddress } from './clientAddress.ts';
+import { syntheticRequest } from './portalAct.ts';
+import { clientAddress, configureClientAddress, directAddress, useSignedPeer } from './clientAddress.ts';
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
+import { CellProxy, FILE_CSP } from './cellProxy.ts';
+import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
+import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
+import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
+import { NoticeLog } from './cellNotices.ts';
+import type { OnYou } from '../shared/waiting.ts';
+import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
+import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
+import { accessView } from '../shared/portalAccess.ts';
+import { ProjectAsks } from './projectAsk.ts';
+import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
+import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
+import type { UserRole, VaultClaudeState } from '../shared/types.ts';
 import type { AccountUsage, AppState, CreateSandboxRequest, HostStatus, Machine, TokenWarning, PermissionDecisionRequest, Requester, ServerEvent, SessionInfo, SessionKind, StandingAgentInput, StartSessionRequest, SystemStats, LiveKnobRequest, PoolPerson, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { slugify } from './sandboxes.ts';
 import { SpendStore, buildReport } from './spend.ts';
@@ -142,6 +166,9 @@ import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts
 import { PageOpenQueue } from './pageOpenQueue.ts';
 import { costMark, costSince } from './placeCost.ts';
 import { pageAllStats } from './ffuSlotsView.ts';
+import { CellCensusStore, censusFor, checkCensus, labelOthers, type HubMachineFacts } from './machineCensus.ts';
+import { noLoadTestsOf as censusNoLoadTests } from '../shared/workSettings.ts';
+import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
 import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
 import { dropKeptParts } from '../shared/pageParts.ts';
 import { holdsOwnCopy } from '../shared/pageCache.ts';
@@ -199,6 +226,21 @@ fs.mkdirSync(cfg.dataDir, { recursive: true });
 // The dry run (server/dryRun.ts, change 17): this portal runs on a copy of another's data and acts on nothing outside.
 const isDryRun = dryRun();
 if (isDryRun) console.warn(`\n!!!!!!!! DRY RUN (FFSB_DRY_RUN=1). ${DRY_RUN_BANNER}\n`);
+/**
+ * w8913 (docs/multi-project.md §4.2, §4.8): this portal is a project's cell behind the hub (config cellMode). Every request
+ * must come from the hub, signed (server/cellIdentity.ts); the host's services are off. Unset (the hub and every portal
+ * today): undefined, and nothing below changes.
+ */
+const cellIdentity = cfg.cellMode ? new CellIdentity(cfg.cellMode, (u) => !!auth.userInfo(u)) : undefined;
+/** The §4.8 services a cell did not start, named where each is skipped, for the start log (and the test that reads it). */
+const offInCell: string[] = [];
+/** True in a cell, after noting `what` as off. */
+const cellSkips = (what: string): boolean => {
+  if (!cfg.cellMode) return false;
+  offInCell.push(what);
+  return true;
+};
+if (cfg.cellMode) console.log(`cell mode: this portal is the cell of the project "${cfg.cellMode.project}"; the hub is at ${cfg.cellMode.hubPeer} (docs/multi-project.md §4.2)`);
 
 // First of all, before anything is started: never run elevated (server/elevation.ts). Everything this
 // server starts inherits its token: the orchestrators' shells would have admin rights.
@@ -302,6 +344,14 @@ const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) 
 const agyAccounts = new AgyAccounts(agyDeps);
 if (!isDryRun) agyAccounts.start();
 const agySignIn = new AgySignIn(agyAccounts, agyDeps);
+// w8912: a portal whose config runs a role on agy (agentProvider) puts its pinned agy in place at the start, for the portal-side
+// sessions (orchestrators, the dispatcher, the orchestration worker); machines run their own (machine/sharedCaches.ts pinnedAgy).
+let portalAgy: string | undefined;
+if (!isDryRun && PROVIDER_ROLES.some((r) => agentProviderFor(cfg, r) === 'agy'))
+  void agyAccounts.runner.agy().then(
+    (p) => (portalAgy = p),
+    (e) => console.warn(`agy: this portal's Antigravity CLI is not in place, so its agy sessions cannot start: ${(e as Error)?.message ?? e}`),
+  );
 // w3758: the portal's gh calls by caller, with the token's budget beside them, every 15 minutes (server/ghBudget.ts).
 startGhCallLog(ghRunner(undefined, 'the rate limit read'));
 // w5888: what a start can put off waits until the coordinators resumed after a restart have answered (their first turns waited
@@ -355,7 +405,10 @@ const providers = new ProviderManager(cfg);
 const max = new MaxManager(cfg, {
   session: (id) => store.sessions.get(id),
   standingName: (id) => store.standing.get(id)?.name,
-}).start();
+});
+// w8913 (§4.8): Max is the host's; a cell neither starts it nor takes FFBox's connector (the upgrade below refuses /provider).
+if (!cellSkips('Max')) max.start();
+if (cfg.cellMode) offInCell.push('FFBox provider');
 machines.maxEvent = (machineId, line) => max.ingestLine(line, machineId);
 // A daemon that has not come back 2 minutes after a restart (or a drop) while ssh reaches its Mac is redeployed.
 // The machines' own Unity watch: tell the orchestrator and the user, and the machine's agents after a restart.
@@ -524,7 +577,7 @@ machines.cleanupNotice = (machineId, text) => {
 // The outside watchdog (docs/self-recovery.md): a Mac watches this host and alerts the user's phone through ntfy.
 const outside = loadOutsideWatchState(cfg.dataDir);
 const watcher = () =>
-  cfg.outsideWatch?.enabled === false || isDryRun
+  cfg.outsideWatch?.enabled === false || isDryRun || cfg.cellMode
     ? undefined
     : watcherOf(
         cfg.outsideWatch?.machine,
@@ -540,8 +593,12 @@ machines.outsideWatchFor = (id) => (id === watcher() ? (watchConfig() ?? null) :
 // FFBox watches through its connector (w5892): it gets the topic while it is the watcher, null otherwise. Every minute,
 // so a config change reaches it without a hook; the manager sends a value once per link.
 const pushProviderWatch = () => providers.setOutsideWatch(watcher() === providers.id ? (watchConfig()?.ntfyTopic ?? null) : null);
-pushProviderWatch();
-setInterval(pushProviderWatch, 60_000).unref();
+// w8913 (§4.8): the outside watch watches the host; a cell names no watcher and learns no LAN adapter.
+const outsideWatchOn = !cellSkips('outside watch');
+if (outsideWatchOn) {
+  pushProviderWatch();
+  setInterval(pushProviderWatch, 60_000).unref();
+}
 const learnNetwork = () =>
   void collectNetwork()
     .then((n) => {
@@ -551,8 +608,10 @@ const learnNetwork = () =>
       machines.pushOutsideWatch();
     })
     .catch((e) => console.warn('outside watch: could not read the LAN adapter:', (e as Error).message));
-learnNetwork();
-setInterval(learnNetwork, 6 * 3_600_000);
+if (outsideWatchOn) {
+  learnNetwork();
+  setInterval(learnNetwork, 6 * 3_600_000);
+}
 setInterval(() => {
   void machines.watchOffline().catch((e) => console.warn('machine watchdog:', (e as Error).message));
   machines.checkOutdated();
@@ -564,9 +623,151 @@ const auth = new Auth(cfg.dataDir, {
   // w5524: advisory unless config says otherwise; a login over the tailnet (not through Funnel) is never held.
   ownerDeviceApproval: () => cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT,
   onTailnet: (req) => tailnetOnly(req) === undefined,
+  // w8913: a cell serves its own project, and its people are who the hub signed for (§4.2); the hub: unchanged.
+  ...(cellIdentity ? { project: cellIdentity.project, signedUser: (req: http.IncomingMessage) => cellIdentity.signed(req) } : {}),
 });
+// A cell's tailnet-only routes read the reach the hub signed (§4.2 item 5), not the hub's own address.
+if (cellIdentity) useSignedReach((req) => cellIdentity.reach(req));
+// ...and its client address is the one the hub signed (S2a review L3): a machine join throttles and asks whois about
+// the machine, not the hub, whose address every proxied request comes from.
+if (cellIdentity) useSignedPeer((req) => cellIdentity.peer(req));
 // w7474: a portal that starts with ownerDeviceApproval "enforce" ends the owner sessions enforce would not have let in.
 auth.endUnapprovedOwnerSessions('portal start');
+// w8913 (docs/multi-project.md §3.2, review F5): every login's grants written out once, so a missing one is never read as access.
+if (!cfg.cellMode && auth.writeExplicitGrants()) console.log('w8913: wrote every login\'s project grants out in users.json');
+/** w8913: the project registry (docs/multi-project.md §3.1); the hub's own project is named by config.project. */
+const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name);
+/** w8926 (docs/vault.md §17): each owner's choice of the project cells their Claude entries are lent to. The hub's. */
+const claudeLending = new ClaudeLending(cfg.dataDir);
+/** w8913: the hub's proxy to its project cells (§4.2); answers nothing while projects.json lists no cell. A cell has none. */
+const cellProxy = cfg.cellMode
+  ? undefined
+  : new CellProxy({
+      auth,
+      projects,
+      secretsDir: secretsDirOf(configPath()),
+      machineLinkMode: () => machineLinkMode(cfg.machineLinkTailnet),
+      publicUrl: () => cfg.publicUrl,
+      send: (res, status, body) => send(res, status, body),
+      // S2c (§4.9): a cell's notice goes to the phones of the people who hold a grant to it, checked as it is sent. The
+      // polls that call this start below, once the notifier exists.
+      relay: (id, n, users) => notifier.relay(n, users, (u) => !!auth.roleIn(u, id)),
+      // w8926: what each cell is lent of its owners' Claude entries, by their choice (server/claudeLending.ts).
+      claude: (cell) => lentFor({ id: cell.id, remote: cell.remote, machine: projects.list().find((p) => p.id === cell.id)?.cell?.machine }, auth, claudeLending, (owner) => vault.lendable(owner)),
+    });
+// w8913 S3: at each welcome, a parent daemon is told the projects its machine is assigned to (one unassigned meanwhile stops),
+// and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
+if (!cfg.cellMode) {
+  machines.projectsFor = (id) => projects.assignedTo(id);
+  // w8913 S5a (§4.6): the hub's secret of each remote cell a machine runs, sent at each welcome of its daemon.
+  machines.cellSecretsFor = (id) => projects.remoteOn(id).map((p) => ({ project: p.id, secret: cellSecret(secretsDirOf(configPath()), p.id) }));
+  machines.childAlert = (machineId, project, ok, why) => {
+    const title = ok ? `${machineId}: project ${project}'s child daemon is back` : `${machineId}: project ${project}'s child daemon failed`;
+    const text = ok ? `Machine ${machineId}'s child daemon for the project "${project}" is linked to its cell again.` : `Machine ${machineId}'s child daemon for the project "${project}": ${why ?? 'no reason given'}. The machine's own work goes on.`;
+    console.log(`w8913: ${text}`);
+    notifier.host(title, text);
+    machines.report?.(text);
+  };
+}
+// w8913 S4 (docs/multi-project.md §6): the machine census. The hub counts the other projects' agents on each machine (their
+// parent daemons' beats) and sends every cell the census every 15 s; a cell keeps it, shows it, and counts none of it
+// against its own project's cap there (the parent daemon enforces the machine's total).
+const cellCensus = cfg.cellMode ? new CellCensusStore(cfg.cellMode.project, machines.occupancy) : undefined;
+if (cellCensus) {
+  machines.occupancyFromBeats = false;
+  machines.countOthers = false;
+  machines.elsewhere = () => cellCensus.elsewhereLines((id) => store.machines.has(id), Date.now());
+}
+/** The other projects on machine `id` as `user` may see them (MachineStats.others): a name only with a grant to it. */
+function othersFor(id: string, user: string): OtherProjectCount[] {
+  const now = Date.now();
+  if (cellCensus) return cellCensus.othersFor(id, user, now);
+  const list = machines.occupancy.listOn(id, now);
+  if (!list.length) return [];
+  const names = new Map(projects.list().map((p) => [p.id, p.name]));
+  return labelOthers(list, (p) => !!auth.roleIn(user, p), (p) => names.get(p));
+}
+/** `stats` with the others on it as `user` may see them; as it is when none runs there. */
+function statsForUser(id: string, stats: MachineStats, user: string): MachineStats {
+  const others = othersFor(id, user);
+  return others.length ? { ...stats, others } : stats;
+}
+/** The hub's facts of every machine for the census: shared machine state and agent counts, no titles or ids of work. */
+function censusFacts(): HubMachineFacts[] {
+  const all = machines.allStats();
+  const now = Date.now();
+  return machines.list().map((m) => {
+    const s = all[m.id];
+    const noLoad = censusNoLoadTests(m);
+    return {
+      id: m.id,
+      name: m.name || m.id,
+      online: machines.isOnline(m.id),
+      ...(m.platform ? { platform: m.platform } : {}),
+      ...(s ? { loadPct: s.loadPct } : {}),
+      ...(s?.memTotalBytes ? { memUsedPct: ((s.memTotalBytes - (s.memFreeBytes ?? 0)) / s.memTotalBytes) * 100 } : {}),
+      ...(s?.diskFreeBytes !== undefined ? { diskFreeGb: s.diskFreeBytes / 1024 ** 3 } : {}),
+      ...(m.pause?.paused ? { paused: m.pause.reason ?? 'paused' } : {}),
+      ...(s?.personPlay?.who ? { person: s.personPlay.who } : {}),
+      ...(noLoad ? { noLoadTests: typeof noLoad === 'string' ? noLoad : 'yes' } : {}),
+      hubWorkers: machines.midTurnTotal(m.id),
+      projects: machines.occupancy.listOn(m.id, now),
+    };
+  });
+}
+if (cellProxy) {
+  const hub = { id: HUB_PROJECT, name: projectOf(cfg).name };
+  const grantsOf = (u: string) => projects.list().filter((p) => !p.archived && auth.roleIn(u, p.id)).map((p) => p.id);
+  setInterval(() => {
+    if (!projects.cells().length) return;
+    const facts = censusFacts();
+    const names = new Map(projects.list().map((p) => [p.id, p.name]));
+    void cellProxy.pushCensus((cell, people) => censusFor(cell, hub, facts, people, grantsOf, (p) => names.get(p)));
+  }, 15_000).unref();
+}
+/** w8913 S2c: the hub's requests to root for a cell, and root's answers (§4.7); a cell makes none. */
+const cellRequests = cfg.cellMode ? undefined : new CellRequests(cfg.dataDir);
+if (cellRequests) {
+  setInterval(() => {
+    for (const r of cellRequests.collect()) {
+      console.log(`w8913: the cell "${r.id}": ${r.action} ${r.ok ? 'done' : `failed: ${r.error ?? 'no reason given'}`}`);
+      // A cell that just started is told its people and settings now, not at the next ten-minute push.
+      if (r.ok && r.action === 'create') cellProxy?.peopleChanged();
+    }
+  }, 5_000).unref();
+}
+/** w8913: the /api routes a login reaches without a grant to this project: its own login and its projects (§4.1), and
+ * (w8925) the All projects router, which names only the projects the caller holds. */
+const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*|master\/route)$/;
+/** w8913: a cell's own routes under `/p/<id>`, which the hub proxies to it (§4.2); anything else there is its page. */
+const CELL_ROUTE = /^\/(api|ws|live|mcp|machine)(\/|$)/;
+
+/**
+ * w8913 (S2b, docs/multi-project.md §8): `/p/<id>/...`. A page path is the hub's own index.html, named for the project
+ * when this login may enter it (a stranger learns no project's name). A cell route (`/p/<id>/api/...`) is the proxy's;
+ * without it, the answer the proxy gives a project that does not answer: 401 signed out, 404 for a project this login
+ * cannot see (F15: the same as none), else 503.
+ */
+function cellPath(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, rest: string | undefined) {
+  if (id === HUB_PROJECT) {
+    res.writeHead(308, { location: `${rest || '/'}${url.search}`, 'cache-control': 'no-store' });
+    return res.end();
+  }
+  if (!rest) {
+    res.writeHead(308, { location: `/p/${encodeURIComponent(id)}/${url.search}`, 'cache-control': 'no-store' });
+    return res.end();
+  }
+  const username = auth.user(req);
+  const project = username && auth.roleIn(username, id) ? projects.list().find((p) => p.id === id && !p.archived) : undefined;
+  if (CELL_ROUTE.test(rest)) {
+    if (!username) return send(res, 401, { error: 'login required' });
+    if (!project) return send(res, 404, { error: 'no such project' });
+    return send(res, 503, { error: 'project not running' });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 404, { error: 'no such endpoint' });
+  const brand: WebBrand = project ? { title: `${PRODUCT_NAME} for ${project.name}`, short: project.name } : { title: PRODUCT_NAME, short: PRODUCT_NAME };
+  servePage(WEB, req, res, brand, brand.title);
+}
 {
   // w5533: counts only, never a key, a name or a session: what the refusal of logins that no longer exist cuts off.
   const gone = auth.goneLogins();
@@ -718,9 +919,12 @@ const labFixtures = new LabFixtures({
   holders: () => machines.list().filter((m) => machines.offersLabFixtures(m.id)).map((m) => m.id),
   log: (line) => console.log(line),
 });
-agents.labFixtures = labFixtures;
-machines.onLabHolder = (id) => labFixtures.onHolder(id);
-machines.labFixtureReport = (id, msg) => labFixtures.onReport(id, msg);
+// w8913 (§4.8): the nightly lab's fixtures are the host's; a cell wires none (fetch_lab_fixture says so).
+if (!cellSkips('lab fixtures')) {
+  agents.labFixtures = labFixtures;
+  machines.onLabHolder = (id) => labFixtures.onHolder(id);
+  machines.labFixtureReport = (id, msg) => labFixtures.onReport(id, msg);
+}
 agents.wireSteamUploads();
 // What each machine's exclusive bench tickets cost it, per UTC hour (w1996): portal_logs source bench_hours.
 const benchHours = new BenchHoursStore({ dataDir: cfg.dataDir });
@@ -842,13 +1046,69 @@ function mayDrive(req: http.IncomingMessage, s: SessionInfo) {
   if (identity.get(me.userId)?.role !== 'owner') throw new HttpError(403, "only the owner answers the dispatcher's permission requests or changes its mode; ask your own orchestrator, which files work with it");
 }
 const notifier = new Notifier(cfg.dataDir, store, sessions);
+// w8913: a login without a grant to this project hears nothing from it.
+notifier.mayHear = (u) => !!auth.userInfo(u);
+/**
+ * w8913 S2c (docs/multi-project.md §4.9): a cell pushes to no phone itself (people subscribe at the hub): it keeps what
+ * it fires in a log the hub collects (POST /internal/notices) and sends on under the project's name.
+ */
+const noticeLog = cfg.cellMode ? new NoticeLog() : undefined;
+if (noticeLog) notifier.fired = (n, users) => noticeLog.add(n, users);
+
+/** onYou's inputs for everyone here, kept a few seconds (server/forMePoll.ts): workLive reads every request. */
+const waiting = new WaitingRead(() => {
+  const all = agents.orchestrators.forPage();
+  return {
+    sessions: [...store.sessions.values()],
+    delegations: [...store.delegations.values()],
+    work: all.filter(isOpen),
+    allWork: all,
+    live: agents.workLive(),
+    reviewers: agents.orchestrators.reviewers().map((r) => r.userId.toLowerCase()),
+  };
+});
+/** w8938: the All projects view's chat lines, without a transcript read while a transcript holds nothing newer. */
+const forMeChat = new ChatRead(store);
+/**
+ * w8913 S2c: how many things wait on each login in this project, the count its own page shows (onYou, "Waiting on you"):
+ * the tab bar's badge (§4.9). A login without a grant here counts nothing.
+ */
+function waitingCounts(users: readonly string[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const u of users) {
+    const me = auth.userInfo(u);
+    if (me) out[me.userId] = onYouOf(me).items.length;
+  }
+  return out;
+}
+
+/** What waits on `me` in this project: the list their own Waiting tab shows (onYou), from inputs kept a few seconds. */
+function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
+  // personalOf, not personalFor: counting makes no orchestrator for anyone.
+  return waiting.onYou(me, agents.orchestrators.personalOf(me.userId)?.info.id);
+}
+
+/** The tab bar for `user` with each project's count of what waits on them (undefined: its cell has not said lately). */
+function tabsWithCounts(user: string) {
+  return projects.tabsFor(auth, user).map((t) => {
+    const waiting = t.id === HUB_PROJECT && !cfg.cellMode ? waitingCounts([user])[user] : cellProxy?.badgeOf(t.id, user);
+    return waiting === undefined ? t : { ...t, waiting };
+  });
+}
 // The portal VM's agents as their own OS account (w5598, server/agentAccount.ts): the owner's setting ("warn" while unset;
 // the VM's fffctl agents switch wins), read at each start, and the owners told when one started as the portal's account
-// instead or warn's check failed.
-configureAgentAccount({ setting: () => cfg.agentAccount, alert: (title, body) => notifier.host(title, body) });
+// instead or warn's check failed. A project cell's agents start through its own fff-<id>-agent.socket or not at all, its
+// owners and the admin told (w8913 S2c, docs/multi-project.md 4.7).
+configureAgentAccount({ setting: () => cfg.agentAccount, alert: (title, body) => notifier.host(title, body), cell: cfg.cellMode?.project });
 notifier.orchestratorId = () => store.orchestratorId;
 // Device approval (docs/identity.md): a member's login from a new browser waits; the owners are told.
-auth.onDevicePending = (d) => notifier.device(auth.userInfo(d.username)?.displayName ?? d.username, d.label, identity.list().filter((u) => u.role === 'owner').map((u) => u.userId));
+// w8913 (review F4): a browser of one of this project's people goes to its owners; of a login of other projects only, to the admins.
+auth.onDevicePending = (d) =>
+  notifier.device(
+    auth.account(d.username)?.displayName ?? d.username,
+    d.label,
+    auth.userInfo(d.username) ? identity.list().filter((u) => u.role === 'owner').map((u) => u.userId) : auth.admins(),
+  );
 // The data folder's disk guard (w859, server/dataGuard.ts, docs/spend.md "Data guard"): idle transcripts are compressed from
 // half a disk used, those past their retention (7 days after their request closed) deleted from three quarters, and a disk the
 // guard cannot get below 90% says so, once a day at most. The cost record in spend.json is never touched.
@@ -1036,8 +1296,11 @@ const pathHealth = new PathHealthMonitor({
   },
   log: (line) => console.warn(line),
 });
-setInterval(() => pathHealth.tick(), 15_000);
-setTimeout(() => pathHealth.tick(), 5000); // after the drainer (the banner broadcast reads it)
+// w8913 (§4.8): path health, the unit watchdog and host health watch the host; a cell reads none of them.
+if (!cellSkips('path health')) {
+  setInterval(() => pathHealth.tick(), 15_000);
+  setTimeout(() => pathHealth.tick(), 5000); // after the drainer (the banner broadcast reads it)
+}
 // What the VM's unit watchdog (fff-health, every 30 s) restarted and why (server/unitWatchdog.ts).
 const unitWatchdog = new UnitWatchdogMonitor({
   read: fileUnitWatchdog(process.env.FFF_UNIT_WATCHDOG_FILE || path.join(cfg.dataDir, UNIT_WATCHDOG_FILE)),
@@ -1061,8 +1324,10 @@ const unitWatchdog = new UnitWatchdogMonitor({
   },
   log: (line) => console.warn(line),
 });
-setInterval(() => unitWatchdog.tick(), 15_000);
-setTimeout(() => unitWatchdog.tick(), 5500);
+if (!cellSkips('unit watchdog')) {
+  setInterval(() => unitWatchdog.tick(), 15_000);
+  setTimeout(() => unitWatchdog.tick(), 5500);
+}
 agents.providers = providers;
 agents.max = max;
 // waiting_on_person's decided check reads the pull request's diff (w2085), under the request's person's GitHub token.
@@ -1104,7 +1369,9 @@ const intake = new IntakeManager({
     addSecretValues([key]);
     return key;
   },
-}).start();
+});
+// w8913 (§4.8): the intake (nightly, FFBox, Discord) and the bug threads are the host's; a cell starts neither.
+if (!cellSkips('intake')) intake.start();
 // Every bug thread has an owner (w1783, docs/intake.md): an owner's acknowledgement files their request, and the coverage
 // check files every thread nothing owns, for a reviewer. Read from FFBox's stored copy (the portal holds no Discord token;
 // FFBox's bug_threads and thread_messages queries); nothing reaches Discord. On unless config intake.bugThreads says off.
@@ -1115,7 +1382,8 @@ const bugThreads = new BugThreadWatch({
   orchestrators: agents.orchestrators,
   discord: new FfboxBugThreads(providers),
   conversations: () => providers.conversations(500),
-}).start();
+});
+if (!cellSkips('bug threads')) bugThreads.start();
 agents.nightlyKeyFor = (ids, portalUrl) => intake.nightlyRunEnv(ids, portalUrl);
 // The nightly merge review's jobs (w905): filed from its worker's final message, as the Sentry's delegations were.
 agents.nightlyWorkerTurn = (ids, text) => intake.onNightlyWorkerTurn(ids, text);
@@ -1160,6 +1428,16 @@ const blockerWatch = new BlockerWatch({
   benchResume: () => agents.resumeBenchWaits(),
   awayMove: () => agents.moveAwayWork(),
   githubPerson: (w) => githubPersonOf(tokenPersonForWork(cfg, w), w, identity.systemPayer().userId),
+  // w8934: a merge on green of FF Factory's own repository, only for a request every person of which is an owner of Final Factory.
+  ownerOnlyMerge: (w, ref) => {
+    const key = ownerOnlyRepoOf(ref);
+    // Every session on the request counts too (its own requester, whoever messaged it), not only the request's people.
+    const ok =
+      !key ||
+      (githubAuthority({ cellMode: !!cfg.cellMode, people: requestPeople(w, tokenPersonForWork(cfg, w)), payer: identity.systemPayer().userId, roleOf: (u) => identity.get(u)?.role }) &&
+        (w.sessionIds ?? []).every((id) => agents.sessionGithubAuthority(id) !== false));
+    return ok ? undefined : ownerOnlyWhy(key!, 'Merging a pull request of');
+  },
   // w3110: the merge-on-green pilot's Evidence check runs here, on the portal: its own checkout of the plugin repo.
   evidenceScript: () => portalPrEvidence({ dataDir: cfg.dataDir, run: runProc }),
   // w4925: a pair run of a commit whose CI failed to compile ends with the errors before its legs run players.
@@ -1240,12 +1518,14 @@ bus.on('event', (e) => {
 });
 setInterval(() => providers.dev?.recheck(), 60_000).unref();
 agents.orchestrators.onIntakeAttention = (w, what) => notifier.intake(w, what, (what === 'design' && w.flag ? w.flag.for : agents.orchestrators.reviewers()).map((r) => r.userId));
-if (cfg.hostGuard.pollSeconds > 0) {
+if (!cellSkips('host health') && cfg.hostGuard.pollSeconds > 0) {
   setInterval(() => void hostHealth.tick(), cfg.hostGuard.pollSeconds * 1000);
   setTimeout(() => void hostHealth.tick(), 5000);
 }
-if (!auth.hasUsers()) console.warn('No users yet. Create one on this machine: node server/user.ts <username>');
+if (!auth.hasUsers()) console.warn(cfg.cellMode ? 'No people yet: the hub sends them (PUT /internal/people).' : 'No users yet. Create one on this machine: node server/user.ts <username>');
 const cutOff = agents.boot();
+// agents.boot() starts neither in a cell (server/agents.ts).
+if (cfg.cellMode) offInCell.push('ops worker', 'machine rollout', 'AutoDeploy');
 // Once, on the first start with w643: requests queued with a note naming what they wait on become Blocked on it, and the
 // dispatcher gets the before and after of every open and stalled request (data/w643-migration.md).
 runWaitsMigration({
@@ -1274,10 +1554,14 @@ const batchReverts = new BatchReverts({
   },
   // The culprit's request hears a revert FF Factory cannot merge and reverts by hand (w7779's review).
   toRequest: (id, a) => agents.orchestrators.revertFailed(id, a),
-}).start();
+});
+// w8913: the game repo's and ffu's CI watches are the hub's (Final Factory's): a cell would act on those repos with the
+// machine's gh login (a BEAST trial cell tried to open three ffu reverts), so none of them starts there.
+if (!cellSkips('batch reverts')) batchReverts.start();
 // A red master batch of the game repo goes back to the culprit PR's request as an urgent request to land the fix again,
 // after FF Factory opened the revert (w1180, w7754, docs/intake.md).
-const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts }).start();
+const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts });
+if (!cellSkips('master batch watch')) masterBatch.start();
 // w5914: a worker's "no other route" for a shell command files a request to build that route, and the waiting cards are
 // denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
 const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
@@ -1286,9 +1570,12 @@ const ffuPostMerge = new FfuPostMergeWatch({
   cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts,
   // w7904: the culprit job's verdict labels the red main run's failures in the per-test history.
   onVerdict: (repo, v) => void testHistory.idle().then(() => testHistory.noteMainVerdict(repo, v)).catch((e: Error) => console.warn(`test history: ffu verdict: ${e.message}`)),
-}).start();
-const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) }).start();
-const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) }).start();
+});
+if (!cellSkips('ffu post-merge watch')) ffuPostMerge.start();
+const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) });
+if (!cellSkips('CI test history')) testHistoryCi.start();
+const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) });
+if (!cellSkips('gate tuning')) gateTuning.start();
 
 let lastSystem: SystemStats | undefined;
 
@@ -1382,7 +1669,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   lap('summaries');
   const accounts = accountsNow();
   lap('accounts');
-  const machineStats = pageAllStats(machines.allStats());
+  const machineStats = Object.fromEntries(Object.entries(pageAllStats(machines.allStats())).map(([id, s]) => [id, statsForUser(id, s, me.userId)]));
   lap('machineStats');
   const reportList = reports.all();
   lap('reports');
@@ -1515,8 +1802,350 @@ route('POST', '/api/live/([\\w-]{1,80})/keep', async (req, [id]) => {
   return { ok: true, ...kept };
 });
 route('GET', '/api/me', async (req) => {
-  const u = auth.userInfo(auth.user(req));
-  return { username: auth.user(req), ...(u ?? {}) };
+  const username = auth.user(req);
+  const u = auth.userInfo(username);
+  // w8913: whether this login is the admin, and the projects it may enter (its tab bar); without a role it has no access
+  // to this project and the page shows its projects only.
+  const a = auth.account(username);
+  return { username, ...(a ? { displayName: a.displayName } : {}), ...(u ?? {}), admin: auth.isAdmin(username), projects: username ? tabsWithCounts(username) : [] };
+});
+
+// ---- w8913 (docs/multi-project.md): projects and people. Open to every login: its own tabs. The rest is the admin's.
+// w8925 (docs/master-view.md §4): what this project holds for the signed-in person, for the "All projects" view, which
+// reads it from every project the person holds (a cell's through the hub's proxy, under their own grant). Only their own
+// orchestrator's chat with them and their own onYou list; a read makes no orchestrator.
+route('GET', '/api/for-me', async (req, _p, url) => {
+  const me = auth.userInfo(auth.user(req));
+  if (!me) throw new HttpError(401, 'login required');
+  // w8938 (server/forMePoll.ts): no transcript read and no ledger sort while nothing is new.
+  // personalOf, not personalFor: a read makes no orchestrator for anyone.
+  const sources = { project: cfg.cellMode?.project ?? HUB_PROJECT, chat: forMeChat, waiting, orchestratorOf: (userId: string) => agents.orchestrators.personalOf(userId)?.info };
+  return forMe(sources, me, Number(url.searchParams.get('after') ?? 0));
+});
+// w8925: the person's own orchestrator here, made on first use as their chat page makes it, for the view's first message.
+route('POST', '/api/for-me/orchestrator', async (req) => {
+  const me = auth.userInfo(auth.user(req));
+  if (!me) throw new HttpError(401, 'login required');
+  const mine = agents.orchestrators.personalFor(me);
+  return { id: mine.info.id, status: mine.info.status };
+});
+// w8925 (docs/master-view.md §3): which of the caller's projects a message in the "All projects" chat is for. At the hub only;
+// the projects are the caller's own grants, so it names no project they do not hold.
+const masterRouter = new MasterRouter(sdkRouteModel(cfg));
+route('POST', '/api/master/route', async (req) => {
+  if (cfg.cellMode) throw new HttpError(404, 'not found');
+  const username = auth.user(req);
+  if (!username) throw new HttpError(401, 'login required');
+  const body = await readJson<{ text?: unknown; recent?: unknown }>(req, 64 * 1024);
+  const text = typeof body?.text === 'string' ? body.text.slice(0, 8000) : '';
+  if (!text.trim()) throw new HttpError(400, 'text required');
+  return masterRouter.route(username, text, routeHeld(username), body?.recent);
+});
+// w8931: the hub's project is where portal-wide work is filed, for an owner there (an admin is one) only.
+function routeHeld(username: string): RouteProject[] {
+  return projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name, recent: [], ...(t.id === HUB_PROJECT && t.role === 'owner' ? { portal: true } : {}) }));
+}
+// w8936: where the All projects chat would send `text` for the caller by its rules alone (no model, nothing sent): a read,
+// so an orchestrator checks the live routing as its person with portal_action GET. `quick: null` means the model decides.
+route('GET', '/api/master/route', async (req, _p, url) => {
+  if (cfg.cellMode) throw new HttpError(404, 'not found');
+  const username = auth.user(req);
+  if (!username) throw new HttpError(401, 'login required');
+  const text = (url.searchParams.get('text') ?? '').slice(0, 8000);
+  if (!text.trim()) throw new HttpError(400, 'text required');
+  return { quick: quickRoute(text, routeHeld(username)) ?? null };
+});
+route('GET', '/api/projects', async (req) => {
+  const username = auth.user(req)!;
+  // w8937: `portal` opens the portal's own settings (the All projects view's Settings, docs/multi-project.md §8.1): the
+  // admin, and an owner of the hub's project (today's owners of the vault, devices and the rest the hub holds).
+  return { projects: tabsWithCounts(username), current: HUB_PROJECT, admin: auth.isAdmin(username), portal: portalOwner(username) };
+});
+/** w8937: whether `username` manages the portal itself (the master settings): the admin, or an owner of the hub's project. */
+function portalOwner(username: string | undefined): boolean {
+  return !cfg.cellMode && (auth.isAdmin(username) || auth.roleIn(username, HUB_PROJECT) === 'owner');
+}
+function adminOf(req: http.IncomingMessage): string {
+  const username = auth.user(req);
+  if (!auth.isAdmin(username)) throw new HttpError(403, 'only the admin manages projects and people');
+  return username!;
+}
+/** A one-time set-password link for a login, as its person opens it. */
+function passwordLinkFor(username: string): { link: string; expires: number } {
+  const { token, expires } = auth.mintPasswordLink(username);
+  const base = (cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '');
+  return { link: `${base}/set-password#t=${token}`, expires };
+}
+/** The grants a request body sets, checked against the registry: a grant names a project that exists. */
+function grantsFrom(body: Record<string, unknown>): Grants {
+  const g: Grants = {};
+  if (body.admin !== undefined) g.admin = body.admin as boolean;
+  if (body.projects !== undefined) {
+    if (!body.projects || typeof body.projects !== 'object') throw new HttpError(400, 'projects: an object of project id to role');
+    for (const id of Object.keys(body.projects)) if (!projects.has(id)) throw new HttpError(400, `no project "${id.slice(0, 40)}"`);
+    g.projects = body.projects as Record<string, UserRole>;
+  }
+  return g;
+}
+route('GET', '/api/admin/people', async (req) => {
+  adminOf(req);
+  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {} };
+});
+// w8936: who may open which project, for "can lothsahn log in to Wingman?" answered from the records (portal_action GET).
+// The admin sees every login and project; anyone else only their own projects and the logins that hold one (w8913).
+route('GET', '/api/access', async (req, _p, url) => {
+  const username = auth.user(req);
+  if (!username) throw new HttpError(401, 'login required');
+  if (cfg.cellMode) throw new HttpError(404, 'logins and their projects are on the hub (Final Factory): ask there');
+  return accessView(username, auth.accounts(), projects.list(), url.searchParams.get('login') ?? undefined);
+});
+route('POST', '/api/admin/people', async (req) => {
+  const by = adminOf(req);
+  const body = (await readJson(req)) as Record<string, unknown>;
+  const username = String(body.username ?? '');
+  if (auth.account(username)) throw new HttpError(409, `the login "${username}" exists already`);
+  const grants = grantsFrom(body);
+  // A new login gets a password nobody knows; its person sets their own through the one-time link (docs/identity.md). Its
+  // grants go in the same write (review F5): it never holds Final Factory, even for a moment, unless it was given it.
+  try {
+    await auth.setUser(username, randomBytes(32).toString('base64url'), { displayName: typeof body.displayName === 'string' ? body.displayName : undefined }, { projects: {}, ...grants });
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} added the login "${username}" with ${JSON.stringify(auth.account(username)?.projects ?? {})}`);
+  cellProxy?.peopleChanged();
+  return { person: auth.account(username), ...passwordLinkFor(username) };
+});
+route('PUT', '/api/admin/people/([a-zA-Z0-9._-]{2,32})', async (req, [username]) => {
+  const by = adminOf(req);
+  const body = (await readJson(req)) as Record<string, unknown>;
+  if (!auth.account(username)) throw new HttpError(404, `no login "${username}"`);
+  const grants = grantsFrom(body);
+  if (username === by && grants.admin === false) throw new HttpError(400, 'an admin does not take their own admin away');
+  try {
+    if (typeof body.displayName === 'string') auth.setProfile(username, { displayName: body.displayName });
+    auth.setGrants(username, grants);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} set ${username}'s grants to ${JSON.stringify(auth.account(username)?.projects ?? {})}${grants.admin !== undefined ? ` (admin ${grants.admin})` : ''}`);
+  // A grant taken away ends that login's pages of this project now, not at its next reconnect.
+  if (!auth.userInfo(username)) for (const [c, u] of clients) if (u === username) c.close(4403, 'no access to this project');
+  // ...and its sockets to each cell it lost (§4.2 item 6); each cell is told its people now.
+  cellProxy?.peopleChanged();
+  return { person: auth.account(username) };
+});
+route('POST', '/api/admin/people/([a-zA-Z0-9._-]{2,32})/link', async (req, [username]) => {
+  const by = adminOf(req);
+  if (!auth.account(username)) throw new HttpError(404, `no login "${username}"`);
+  console.log(`w8913: ${by} made a set-password link for ${username}`);
+  return passwordLinkFor(username);
+});
+
+// w8913 S2c (§4.7, §8): the admin adds a project, renames it, archives it or brings it back. Each asks root (on the VM) to
+// create or stop its cell; the project's tab says it is not running until its cell answers.
+const cellPublicUrl = (id: string) => `${(cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '')}/p/${id}`;
+const askCell = (action: 'create' | 'archive', p: ProjectRecord, by: string) => {
+  if (!cellRequests || !p.cell?.port) return;
+  // The hub's copy of the cell secret first: root copies it into the cell's folder (§3.3).
+  if (action === 'create') cellSecret(secretsDirOf(configPath()), p.id);
+  cellRequests.request({ action, id: p.id, name: p.name, port: p.cell.port, publicUrl: cellPublicUrl(p.id), by });
+};
+route('POST', '/api/admin/projects', async (req) => {
+  const by = adminOf(req);
+  if (!cellRequests) throw new HttpError(404, 'not found');
+  const body = (await readJson(req)) as Record<string, unknown>;
+  // w8913 S5a (§4.6, §9.1): a portal already running on an enrolled machine becomes the project's remote cell.
+  const url = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : undefined;
+  const machine = typeof body.machine === 'string' && body.machine.trim() ? body.machine.trim().toLowerCase() : undefined;
+  if ((url || machine) && !(url && machine)) throw new HttpError(400, 'a portal on another computer needs both its address and the machine it runs on');
+  if (machine && !machines.hasMachine(machine)) throw new HttpError(400, `no machine "${machine.slice(0, 40)}" is enrolled`);
+  let p: ProjectRecord;
+  try {
+    p = projects.add({ id: String(body.id ?? ''), name: String(body.name ?? ''), by, ...(url && machine ? { url, machine } : {}) });
+    askCell('create', p, by);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  if (p.cell?.url && p.cell.machine) {
+    // Its secret goes to the machine's daemon now, and at each of its welcomes after (machines.cellSecretsFor).
+    const why = machines.sendCellSecret(p.cell.machine, p.id, cellSecret(secretsDirOf(configPath()), p.id));
+    console.log(`w8913: ${by} added the project "${p.id}" (${p.name}): the portal at ${p.cell.url} on ${p.cell.machine} is its cell; its secret ${why ? `waits: ${why}` : 'was sent to that machine'}`);
+    setTimeout(() => void importDue(), 5_000).unref?.();
+    return { project: p, ...(why ? { warning: `Its secret is not on ${p.cell.machine} yet: ${why}.` } : {}) };
+  }
+  console.log(`w8913: ${by} added the project "${p.id}" (${p.name}), its cell on port ${p.cell?.port}`);
+  return { project: p };
+});
+
+// w8913 S5a (§9.1 step 3): the logins an instance had before it became a remote cell come in, with their password hashes,
+// once its cell answers (every minute while the project is marked importLogins), or at once on the admin's ask.
+const loginImports = new Set<string>();
+const loginImportSaid = new Map<string, string>();
+async function importCellLoginsOf(id: string): Promise<LoginImport | string> {
+  const cell = projects.cellOf(id);
+  if (!cell || !cellProxy) return 'its cell is not reachable from here';
+  if (loginImports.has(id)) return 'its logins are being brought in now';
+  loginImports.add(id);
+  try {
+    const r = await cellProxy.call(cell, 'POST', '/internal/logins', {}, true);
+    if (r.status !== 200) return `its cell answered ${r.status || `nothing (${r.body.slice(0, 200)})`}`;
+    let body: unknown;
+    try {
+      body = JSON.parse(r.body);
+    } catch {
+      return 'its cell answered no JSON';
+    }
+    const list = checkCellLogins(body);
+    if (typeof list === 'string') return `its cell's answer was refused: ${list}`;
+    const done = importCellLogins(list, id, (l, project) => auth.importLogin(l, project));
+    projects.update(id, { importLogins: false });
+    console.log(loginImportLine(id, done));
+    if (done.added.length) cellProxy.peopleChanged();
+    return done;
+  } finally {
+    loginImports.delete(id);
+  }
+}
+async function importDue() {
+  for (const p of projects.list()) {
+    if (!p.importLogins || p.archived || !projects.cellOf(p.id)) continue;
+    const r = await importCellLoginsOf(p.id);
+    if (typeof r !== 'string') {
+      loginImportSaid.delete(p.id);
+      continue;
+    }
+    // Said once per reason, not every minute.
+    if (loginImportSaid.get(p.id) !== r) console.log(`w8913: the logins of ${p.id} are not in yet: ${r}`);
+    loginImportSaid.set(p.id, r);
+  }
+}
+if (!cfg.cellMode) setInterval(() => void importDue().catch((e) => console.warn(`w8913: login import: ${(e as Error).message}`)), 60_000).unref();
+route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/import-logins', async (req, [id]) => {
+  const by = adminOf(req);
+  if (!cellRequests) throw new HttpError(404, 'not found');
+  const p = projects.list().find((x) => x.id === id);
+  if (!p || p.builtIn) throw new HttpError(404, `no project "${id}"`);
+  if (!p.cell?.url) throw new HttpError(400, `${p.name} is no portal from another computer: it had no logins of its own`);
+  projects.update(id, { importLogins: true });
+  console.log(`w8913: ${by} asked for the logins of ${id} from before it became a cell`);
+  const r = await importCellLoginsOf(id);
+  if (typeof r === 'string') throw new HttpError(502, `Not yet: ${r}. The hub tries again every minute.`);
+  return { import: r };
+});
+route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) => {
+  const by = adminOf(req);
+  if (!cellRequests) throw new HttpError(404, 'not found');
+  const body = (await readJson(req)) as Record<string, unknown>;
+  const before = projects.list().find((p) => p.id === id);
+  if (!before) throw new HttpError(404, `no project "${id}"`);
+  let p: ProjectRecord;
+  // w8926: a project being archived gets no more pushes, so the Claude entries lent to it are taken back first.
+  if (body.archived === true && !before.archived && cellProxy) {
+    const back = await cellProxy.takeBackClaude(id);
+    if (back) console.log(`w8926: ${id}'s cell did not hand back its lent Claude entries before it was archived (${back}): rotate them on the main portal's Vault page`);
+  }
+  try {
+    p = projects.update(id, { name: typeof body.name === 'string' ? body.name : undefined, archived: typeof body.archived === 'boolean' ? body.archived : undefined });
+    if (!!p.archived !== !!before.archived) askCell(p.archived ? 'archive' : 'create', p, by);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} changed the project "${id}": ${JSON.stringify({ name: p.name, archived: !!p.archived })}`);
+  // An archived project's sockets end now; its people keep their grants for when it comes back.
+  cellProxy?.peopleChanged();
+  // S3: an archived project's child daemons stop (their folders stay); brought back, the admin assigns its machines again.
+  if (p.archived && !before.archived) for (const mid of Object.keys(p.machines ?? {})) machines.post(mid, { type: 'project_unassign', project: id }, false);
+  return { project: p };
+});
+
+// w8913 S3 (docs/multi-project.md §5, §7): the admin assigns a machine to a project, with its cap and reserve, or unassigns it.
+// Assign: the project's cell issues the machine a credential (POST /internal/machine-credential, over the hub's signed
+// channel), the machine's daemon gets it in project_assign and starts the project's child daemon, and the assignment is
+// recorded. Unassign: the child stops (its folder stays) and the cell revokes the credential. Never Final Factory's.
+const PROJECT_PATH = '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/machines/([a-z0-9][a-z0-9-]{0,23})';
+function assignableProject(id: string): { p: ProjectRecord; cell: NonNullable<ReturnType<typeof projects.cellOf>> } {
+  if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
+  if (id === HUB_PROJECT) throw new HttpError(400, `${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
+  const p = projects.list().find((x) => x.id === id);
+  if (!p) throw new HttpError(404, `no project "${id}"`);
+  if (p.builtIn) throw new HttpError(400, `${p.name}'s machines are every enrolled machine; none is assigned to it`);
+  if (p.archived) throw new HttpError(400, `the project "${id}" is archived`);
+  const cell = projects.cellOf(id);
+  if (!cell) throw new HttpError(409, `the project "${id}" has no cell to issue the machine's credential`);
+  return { p, cell };
+}
+const shareOf = (v: unknown, dflt: number, min: number, name: string): number => {
+  if (v === undefined) return dflt;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > 64) throw new HttpError(400, `${name} is a whole number from ${min} to 64`);
+  return v;
+};
+route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
+  const by = adminOf(req);
+  const { cell } = assignableProject(id);
+  if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
+  const body = ((await readJson(req)) ?? {}) as Record<string, unknown>;
+  const cap = shareOf(body.cap, PROJECT_CAP, 1, 'cap');
+  const reserve = shareOf(body.reserve, Math.min(PROJECT_RESERVE, cap), 0, 'reserve');
+  if (reserve > cap) throw new HttpError(400, `the reserve (${reserve}) is at most the cap (${cap})`);
+  const why = machines.childDaemonsRefusal(mid);
+  if (why) throw new HttpError(409, why);
+  const r = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap });
+  let token: string | undefined;
+  try {
+    token = r.status === 200 ? (JSON.parse(r.body) as { token?: string }).token : undefined;
+  } catch {
+    token = undefined;
+  }
+  if (typeof token !== 'string' || !token) throw new HttpError(502, `the project's cell did not issue the machine a credential (${r.status || 'unreachable'})`);
+  // A credential the machine will not use is taken back; a revoke that fails is said, never thrown over the answer.
+  const revoke = async (): Promise<string> => {
+    try {
+      const v = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' });
+      return v.status >= 200 && v.status < 300 ? 'the credential is revoked again' : `revoking the credential failed (${v.status || 'unreachable'})`;
+    } catch (re) {
+      return `revoking the credential failed: ${(re as Error).message}`;
+    }
+  };
+  try {
+    machines.post(mid, { type: 'project_assign', project: id, cap, reserve, token });
+  } catch (e) {
+    throw new HttpError(409, `${(e as Error).message}; ${await revoke()}`);
+  }
+  let p: ProjectRecord;
+  try {
+    p = projects.setMachine(id, mid, { cap, reserve });
+  } catch (e) {
+    // The machine took it but the hub could not keep it (review of S3, item 3): the machine lets it go again.
+    try {
+      machines.post(mid, { type: 'project_unassign', project: id });
+    } catch {
+      // the machine left: its next welcome's project_sync drops it
+    }
+    throw new HttpError(400, `${(e as Error).message}; ${await revoke()}`);
+  }
+  console.log(`w8913: ${by} assigned machine ${mid} to the project "${id}" (cap ${cap}, reserve ${reserve})`);
+  return { project: p };
+});
+route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
+  const by = adminOf(req);
+  if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
+  if (id === HUB_PROJECT) throw new HttpError(400, `${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
+  const before = projects.list().find((x) => x.id === id);
+  if (!before || before.builtIn) throw new HttpError(404, `no project "${id}"`);
+  if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
+  // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
+  machines.post(mid, { type: 'project_unassign', project: id }, false);
+  const cell = projects.cellOf(id);
+  const r = cell ? await cellProxy.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' }) : undefined;
+  let p: ProjectRecord;
+  try {
+    p = projects.setMachine(id, mid, null);
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+  console.log(`w8913: ${by} unassigned machine ${mid} from the project "${id}"${r?.status === 200 ? '' : `; its cell did not revoke the credential (${r?.status || 'unreachable'})`}`);
+  return { project: p, ...(r?.status === 200 ? {} : { warning: "the project's cell did not answer: revoke the machine's credential there when it is back" }) };
 });
 
 // ---- providers (docs/ffbox-integration.md): what FFBox's connector reported, newest first
@@ -1632,10 +2261,23 @@ const vaultView = () => ({
   gemini: gemini.list(),
   antigravity: agyAccounts.list(),
   agySignIn: agySignIn.view(),
+  claude: vaultClaudeStates(),
 });
+/** w8924: every pooled Claude token's state for the vault page (poolLabel and its line; a refusal's when and why). */
+function vaultClaudeStates(): VaultClaudeState[] {
+  const out: VaultClaudeState[] = [];
+  for (const list of gatePoolsRaw().values())
+    for (const t of list) {
+      const r = usage.refusedOf(`token:${t.entry.fingerprint}`);
+      out.push({ fingerprint: t.entry.fingerprint, label: poolLabel(t.view, t.priority), text: t.view.shown, ...(r ? { refused: { at: new Date(r.at).toISOString(), why: r.why } } : {}) });
+    }
+  return out;
+}
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean) : undefined);
 const vaultChanged = () => {
   usage.poke();
+  // w8926: a lent Claude entry rotated, regranted or removed here reaches the cells now, not at the next 15-second push.
+  void cellProxy?.pushAll();
   // The banners follow at once, not at the next 20-second refresh: a removed entry's banner goes now (its health is read
   // from what the vault holds), and what the checks below find shows when they are done.
   refreshTokenWarnings();
@@ -1658,19 +2300,28 @@ const requireDeviceOwner = (req: http.IncomingMessage) => {
   if (me?.role !== 'owner') throw new HttpError(403, 'only an owner approves devices');
   return me;
 };
-const deviceViews = () => auth.deviceList().map((d) => ({ ...d, displayName: auth.userInfo(d.username)?.displayName ?? d.username }));
+// w8913 (review F4): an owner sees the browsers of this project's people; the admin sees every login's.
+const deviceViews = (by: string) =>
+  auth
+    .deviceList()
+    .filter((d) => auth.decidesDevicesOf(by, d.username))
+    .map((d) => ({ ...d, displayName: auth.account(d.username)?.displayName ?? d.username }));
 // w5524: what owner device approval held or would have held, newest first, for the owners' Devices list.
-const deviceLogViews = () => auth.deviceLogList().map((e) => ({ ...e, displayName: auth.userInfo(e.username)?.displayName ?? e.username }));
+const deviceLogViews = (by: string) =>
+  auth
+    .deviceLogList()
+    .filter((e) => auth.decidesDevicesOf(by, e.username))
+    .map((e) => ({ ...e, displayName: auth.account(e.username)?.displayName ?? e.username }));
 route('GET', '/api/devices', async (req) => {
-  requireDeviceOwner(req);
-  return { deviceApproval: cfg.deviceApproval ?? 'off', ownerDeviceApproval: cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, devices: deviceViews(), current: auth.currentDevice(req), log: deviceLogViews() };
+  const me = requireDeviceOwner(req);
+  return { deviceApproval: cfg.deviceApproval ?? 'off', ownerDeviceApproval: cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, devices: deviceViews(me.userId), current: auth.currentDevice(req), log: deviceLogViews(me.userId) };
 });
 route('POST', DEVICE_DECISION_PATH, async (req, [id, action]) => {
   // w7465: under enforce, only a browser already approved (or the tailnet) decides, so a held browser never approves itself.
   // w7474: the route's checks live in auth.deviceDecisionRoute, so ownerDevices.test.ts runs them.
   const r = auth.deviceDecisionRoute(req, id, action as 'approve' | 'deny' | 'revoke');
   if (r.status !== 200) throw new HttpError(r.status, r.error);
-  return { device: r.device, devices: deviceViews() };
+  return { device: r.device, devices: deviceViews(auth.user(req)!) };
 });
 route('GET', '/api/vault', async (req) => {
   requireOwner(req);
@@ -1703,7 +2354,17 @@ route('POST', '/api/vault-agy/start', async (req) => {
   requireOwner(req);
   const b = await readJson<{ name?: unknown; owner?: unknown }>(req, 4 * 1024);
   const owner = typeof b.owner === 'string' && b.owner.trim() ? b.owner.trim() : undefined;
-  return { signIn: await agySignIn.start(String(b.name ?? '').trim(), owner) };
+  const signIn = await agySignIn.start(String(b.name ?? '').trim(), owner);
+  // The page the person opens (server/agySignInPage.ts): a link an orchestrator can hand them, holding no secret.
+  const base = (cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '');
+  return { signIn, page: `${base}/agy-sign-in/${signIn.id}` };
+});
+// The sign-in the page shows (owner-only; the link is no secret, the code it gives back needs agy's own verifier).
+route('GET', '/api/vault-agy/([0-9a-f]{12})', async (req, [id]) => {
+  requireOwner(req);
+  const v = agySignIn.view();
+  if (!v || v.id !== id) throw new HttpError(404, 'no sign-in under this link; ask for a new one');
+  return { signIn: v, ...(v.state === 'done' ? { health: agyAccounts.list().find((h) => h.name === v.name) } : {}) };
 });
 route('POST', '/api/vault-agy/([0-9a-f]{12})/code', async (req, [id]) => {
   requireOwner(req);
@@ -1722,8 +2383,47 @@ route('POST', '/api/vault-agy/check', async (req) => {
   await agyAccounts.tick(true, true);
   return vaultView();
 });
+/**
+ * w8926 (docs/vault.md §17): on a cell, an entry the main portal lends is changed there only; the next push would undo a
+ * change made here anyway. fffctl on the cell's machine still can (a repair), and the hub's next push sets it back.
+ */
+const refuseLent = (name: string) => {
+  if (vault.list().find((e) => e.name === name)?.fromHub) throw new HttpError(409, `${name} is lent by the main portal: rotate, change or remove it on the main portal's Vault page, or stop lending it to this project there`);
+};
+/**
+ * w8926: the projects the signed-in person owns that have a cell, each with whether their Claude entries are lent to it,
+ * whether that is their own choice or the default, and how many entries go (names only).
+ */
+const lendingView = (me: string) =>
+  projects
+    .list()
+    .filter((p) => !p.builtIn && !p.archived && p.cell && auth.roleIn(me, p.id) === 'owner')
+    .map((p) => {
+      const cell = projects.cells().find((c) => c.id === p.id);
+      const lent = (cell ? lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) : []) ?? [];
+      const choice = claudeLending.choice(me, p.id);
+      return { project: p.id, name: p.name, on: claudeLending.lends(auth, me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
+    });
+route('GET', '/api/vault/lending', async (req) => {
+  requireOwner(req);
+  if (cfg.cellMode) return { projects: [] };
+  return { projects: lendingView(auth.user(req)!) };
+});
+route('PUT', '/api/vault/lending', async (req) => {
+  requireOwner(req);
+  if (cfg.cellMode) throw new HttpError(400, 'a project lends nothing on; its owners choose on the main portal');
+  const me = auth.user(req)!;
+  const b = await readJson<{ project?: unknown; on?: unknown }>(req, 4 * 1024);
+  const project = typeof b.project === 'string' ? b.project : '';
+  if (auth.roleIn(me, project) !== 'owner' || !projects.cells().some((c) => c.id === project)) throw new HttpError(403, 'you lend your Claude entries only to a project with a cell that you own');
+  claudeLending.set(me, project, typeof b.on === 'boolean' ? b.on : undefined);
+  console.log(`w8926: ${me} ${typeof b.on === 'boolean' ? (b.on ? 'lends' : 'stopped lending') : 'reset to the default lending of'} their Claude entries ${typeof b.on === 'boolean' ? 'to' : 'for'} ${project}`);
+  void cellProxy?.pushAll();
+  return { projects: lendingView(me) };
+});
 route('POST', '/api/vault/([a-z0-9._-]{1,40})/rotate', async (req, [name]) => {
   requireOwner(req);
+  refuseLent(name);
   const b = await readJson<{ value?: unknown }>(req, 64 * 1024);
   vault.rotate(name, typeof b.value === 'string' ? b.value.trim() : '');
   vaultChanged();
@@ -1731,7 +2431,13 @@ route('POST', '/api/vault/([a-z0-9._-]{1,40})/rotate', async (req, [name]) => {
 });
 route('PATCH', '/api/vault/([a-z0-9._-]{1,40})', async (req, [name]) => {
   requireOwner(req);
+  refuseLent(name);
   const b = await readJson<Record<string, unknown>>(req, 16 * 1024);
+  // w8926: a Claude entry's owner decides where it is lent, so only that owner or the admin gives it to someone else.
+  const was = vault.list().find((e) => e.name === name);
+  const me = auth.user(req);
+  if (was?.kind === 'claude' && typeof b.owner === 'string' && b.owner.trim().toLowerCase() !== (was.owner ?? '').toLowerCase() && was.owner && !(me && (me.toLowerCase() === was.owner.toLowerCase() || auth.isAdmin(me))))
+    throw new HttpError(403, `${name} is ${was.owner}'s Claude sign-in: only ${was.owner} or the admin gives it to someone else`);
   vault.update(name, {
     ...(typeof b.owner === 'string' ? { owner: b.owner.trim() } : {}),
     ...(typeof b.email === 'string' ? { email: b.email.trim() } : {}),
@@ -1749,6 +2455,7 @@ route('PATCH', '/api/vault/([a-z0-9._-]{1,40})', async (req, [name]) => {
 });
 route('DELETE', '/api/vault/([a-z0-9._-]{1,40})', async (req, [name]) => {
   requireOwner(req);
+  refuseLent(name);
   vault.remove(name);
   vaultChanged();
   return vaultView();
@@ -1836,7 +2543,7 @@ route('POST', '/api/sessions/([\\w-]+)/message', async (req, [id]) => {
   agents.orchestrators.refuseHumanChat(sessions.get(id).info);
   if (sessions.get(id).info.kind !== 'orchestrator' && sessions.get(id).info.kind !== 'ops') mayAct(req, sessions.get(id).info);
   // Images come base64 in the JSON (the UI shrinks them first), so this body may be large.
-  const { text, images, attachments: attachmentIds, replyTo, clientId } = await readJson<SendMessageRequest>(req, 40 * 1024 * 1024);
+  const { text, images, attachments: attachmentIds, replyTo, clientId, voice } = await readJson<SendMessageRequest>(req, 40 * 1024 * 1024);
   const sendKey = typeof clientId === 'string' && clientId && clientId.length <= 80 ? `${id}:${clientId}` : undefined;
   if (sendKey) {
     const now = Date.now();
@@ -1872,7 +2579,9 @@ route('POST', '/api/sessions/([\\w-]+)/message', async (req, [id]) => {
     agents.orchestrators.personWrote(id);
   }
   // The calls a gate refused in earlier turns ride along with the person's message (w830), marked as FF Factory's.
-  const said = words + (s.info.kind === 'orchestrator' ? agents.orchestrators.heldOffer(id, words) : '');
+  // A dictated message (w8923) starts with the voice line, so the agent reads misheard words as the transcript's, not the person's.
+  const spoken = voice === true ? voiceText(words) : words;
+  const said = spoken + (s.info.kind === 'orchestrator' ? agents.orchestrators.heldOffer(id, words) : '');
   await agents.sendWithAttachments(id, said, 'human', { images: imgs, attachments: files, requestedBy: requesterOf(req) });
   return taken({});
 });
@@ -2026,8 +2735,8 @@ class StreamReply {
   }
 }
 
-/** Served files are never pages: an SVG opened on its own runs nothing and loads nothing, in an origin of its own. */
-const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+// Served files are never pages: an SVG opened on its own runs nothing and loads nothing, in an origin of its own
+// (FILE_CSP, server/cellProxy.ts, which forces it on a cell's answers too).
 
 class FileReply {
   readonly type: string;
@@ -2326,13 +3035,35 @@ route('POST', '/api/sandboxes', async (req) => {
 
 // ---- standing agents (docs/standing-agents.md)
 
+/**
+ * w8931: a standing agent's delegations are filed as its owner's requests (w527), so naming another person as its owner
+ * is an owner's act: a member naming an owner would file work (portal-wide work included) as that owner.
+ */
+function standingOwnerCheck(req: http.IncomingMessage, owner: unknown) {
+  if (owner === undefined) return;
+  const me = requesterOf(req);
+  const named = owner && typeof owner === 'object' ? (owner as { userId?: unknown }).userId : undefined;
+  if (typeof named === 'string' && named.toLowerCase() === me.userId.toLowerCase()) return;
+  if (auth.userInfo(auth.user(req))?.role !== 'owner') throw new HttpError(403, "only an owner makes another person a standing agent's owner");
+}
+
 route('POST', '/api/standing', async (req) => {
   const body = await readJson<StandingAgentInput>(req);
-  // Its delegations are filed as its owner's requests (w527): the person who made it, unless the body names another.
+  // Its delegations are filed as its owner's requests (w527): the person who made it, unless an owner names another.
+  standingOwnerCheck(req, body.owner);
   return agents.standing.create({ ...body, owner: body.owner ?? requesterOf(req) });
 });
 
-route('POST', '/api/standing/([\\w-]+)', async (req, [id]) => agents.standing.update(id, await readJson<Partial<StandingAgentInput>>(req)));
+route('POST', '/api/standing/([\\w-]+)', async (req, [id]) => {
+  const patch = await readJson<Partial<StandingAgentInput>>(req);
+  standingOwnerCheck(req, patch.owner);
+  // w8931: its task and rules decide what is filed as its owner's: only that owner, or an owner, changes them. One with no
+  // owner files for the system payer, so it is an owner's to change.
+  const a = agents.standing.require(id);
+  if (a.owner?.userId.toLowerCase() !== requesterOf(req).userId.toLowerCase() && auth.userInfo(auth.user(req))?.role !== 'owner')
+    throw new HttpError(403, `only ${a.owner?.displayName ?? 'an owner'} or an owner changes this standing agent`);
+  return agents.standing.update(id, patch);
+});
 
 route('DELETE', '/api/standing/([\\w-]+)', async (_r, [id]) => {
   agents.standing.remove(id);
@@ -2609,7 +3340,8 @@ const voice = new VoiceService(cfg, () => buildVoicePrompt(vocabulary()), {
   transcribe: (machine, req, timeoutMs) => machines.transcribeOn(machine, req, timeoutMs),
   warm: (machine) => machines.warmVoice(machine),
 });
-voice.autoInstall();
+// w8913: not in a cell, which would download and install its own Whisper (GBs of CUDA wheels on BEAST) at its first start.
+if (!cellSkips('voice auto-install')) voice.autoInstall();
 
 let specCache: { at: number; names: string[] } | undefined;
 /** Names Whisper should know, from the current state: sandboxes, machines, agents, recent specs. */
@@ -2700,6 +3432,139 @@ function parseUrl(raw: string | undefined): URL | undefined {
   }
 }
 
+/**
+ * w8913 (docs/multi-project.md §4.2, §4.5, §4.8): a cell's gate, before any of its routes. Every request but the local
+ * health check must come from the hub, signed; /internal is the hub's channel; the routes of a login (sign-in, passwords,
+ * devices, people) and the intake are the hub's alone. True when it answered.
+ */
+const CELL_HUB_ONLY = /^\/(?:api\/login|set-password|api\/set-password|api\/logout|api\/intake(?:\/.*)?|api\/devices(?:\/.*)?|api\/admin\/.*)$/;
+async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean> {
+  if (!cellIdentity) return false;
+  if (url.pathname === '/api/health' && req.method === 'GET') return false;
+  const v = cellIdentity.verify(req, url.pathname);
+  if (!v.ok) {
+    send(res, v.status, { error: `refused: ${v.why}` });
+    return true;
+  }
+  if (url.pathname === '/internal' || url.pathname.startsWith('/internal/')) {
+    await cellInternal(
+      {
+        project: cellIdentity.project,
+        writePeople: (people) => auth.writeHubPeople(people),
+        closeUser: closeCellUser,
+        applySettings: applyCellSettings,
+        readJson: (r) => readJson(r, 256 * 1024),
+        send,
+        // w8913 S3: the credentials of the machines the hub assigns to this project (server/cellMachines.ts).
+        machineCredential: (body) => machineCredential(cellMachineDeps(), cellIdentity!.project, body),
+        notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
+        badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
+        // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
+        logins: () => auth.preCellLogins(),
+        // w8926: the Claude entries the hub lends; only an owner of this project may be lent one (docs/vault.md §17).
+        claude: (body) => {
+          const items = checkLentBody(body);
+          // The hub asks first whether this cell takes lent entries; it sends a token only after a yes.
+          if (items === 'probe') return vault.status().key === 'loaded' ? { status: 200, body: { probe: 'ok' } } : { status: 503, body: { error: 'this project has no vault key loaded' } };
+          if (typeof items === 'string') return { status: 400, body: { error: items } };
+          try {
+            const r = vault.syncFromHub(items, (p) => auth.roleIn(p, cellIdentity!.project) === 'owner');
+            const moved = [...r.added, ...r.adopted, ...r.rotated, ...r.updated, ...r.removed];
+            if (moved.length) vaultChanged();
+            if (moved.length || r.problems.length)
+              console.log(`w8926: the hub's Claude entries: added ${r.added.join(', ') || 'none'}; taken over ${r.adopted.join(', ') || 'none'}; rotated ${r.rotated.join(', ') || 'none'}; regranted ${r.updated.join(', ') || 'none'}; taken back ${r.removed.join(', ') || 'none'}${r.problems.length ? `; refused: ${r.problems.join('; ')}` : ''}`);
+            return { status: 200, body: r };
+          } catch (e) {
+            return { status: 503, body: { error: `the vault here could not take them: ${(e as Error).message}` } };
+          }
+        },
+        // w8913 S4: the hub's machine census (server/machineCensus.ts).
+        // w8936 (shared/projectAsk.ts): a question from a person's orchestrator at the hub, for the same person's own
+        // orchestrator here, delivered as a harness line (never their words); and its reply so far.
+        ask: (body) => {
+          const b = checkAskBody(body);
+          if (typeof b === 'string') return { status: 400, body: { error: b } };
+          const me = auth.userInfo(b.person);
+          if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
+          const mine = agents.orchestrators.personalFor(me);
+          sessions.send(mine.info.id, askLine({ id: b.id, displayName: me.displayName, question: b.question }), 'system');
+          console.log(`w8936: question ${b.id} from ${me.userId}'s orchestrator at the hub, to their orchestrator ${mine.info.id}`);
+          return { status: 200, body: { ok: true } };
+        },
+        askAnswer: (body) => {
+          const b = checkAskBody(body, false);
+          if (typeof b === 'string') return { status: 400, body: { error: b } };
+          const me = auth.userInfo(b.person);
+          const mine = me && agents.orchestrators.personalOf(me.userId);
+          if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
+          return { status: 200, body: replyTo(store.readTranscript(mine.info.id, CHAT_TAIL), b.id) };
+        },
+        census: (body) => {
+          const c = checkCensus(body);
+          if (typeof c === 'string') return { status: 400, body: { error: c } };
+          cellCensus?.put(c, Date.now());
+          return { status: 200, body: { ok: true, machines: c.machines.length } };
+        },
+      },
+      req,
+      res,
+      url.pathname,
+    );
+    return true;
+  }
+  if (CELL_HUB_ONLY.test(url.pathname)) {
+    send(res, 404, { error: 'this is a project cell: sign-in, passwords, devices, people and the intake are on the hub (Final Factory)' });
+    return true;
+  }
+  return false;
+}
+
+/** A cell: close the page and live-view sockets of a person the hub took off this project (§4.2 item 6, §4.5). */
+/**
+ * w8913 S3: a cell's machine credentials (server/cellMachines.ts): a machine the hub assigns gets a record here (its child
+ * daemon's hello fills in its folders and pool) and a credential; unassign revokes it, and the link drops at the next beat.
+ */
+function cellMachineDeps(): CellMachineDeps {
+  return {
+    has: (id) => store.machines.has(id),
+    register: (id, cap) => machines.register({ id, host: id, purpose: `assigned to ${cellIdentity?.project ?? 'this project'} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: cfg.publicUrl ?? '', noSsh: true, maxSandboxAgents: cap }).token,
+    issue: (id) => issueMachineToken(cfg.dataDir, id),
+    revoke: (id) => revokeMachineToken(cfg.dataDir, id),
+    log: (line) => console.log(`w8913: ${line}`),
+  };
+}
+
+function closeCellUser(user: string) {
+  for (const [c, u] of clients) if (u === user) c.close(4403, 'no access to this project');
+  for (const [ws, u] of liveUsers) if (u === user) {
+    liveUsers.delete(ws);
+    ws.close(4403, 'no access to this project');
+  }
+}
+
+/** A cell: the hub's settings for it (§4.5 PUT /internal/project), kept in <dataDir>/cell-project.json and applied. */
+function applyCellSettings(s: CellSettings) {
+  const file = path.join(cfg.dataDir, CELL_SETTINGS_FILE);
+  const text = `${JSON.stringify(s, null, 2)}\n`;
+  let old = '';
+  try {
+    old = fs.readFileSync(file, 'utf8');
+  } catch {
+    // none yet
+  }
+  if (old !== text) {
+    writeFileDurable(file, text);
+    console.log(`cell mode: the hub set this project's settings (${s.publicUrl ?? 'no publicUrl'})`);
+  }
+  if (s.publicUrl) cfg.publicUrl = s.publicUrl;
+}
+if (cellIdentity) {
+  // The settings the hub sent last, until it sends them again.
+  const kept = readJsonDurable<unknown>(path.join(cfg.dataDir, CELL_SETTINGS_FILE), { check: checkObject });
+  const s = kept === undefined ? undefined : checkCellSettings(cellIdentity.project, kept);
+  if (s && typeof s !== 'string' && s.publicUrl) cfg.publicUrl = s.publicUrl;
+}
+
 const server = http.createServer(async (req, res) => {
   // Every answer (w5518): no content sniffing, and over HTTPS (Funnel) HSTS, so a browser never comes back over plain HTTP.
   // writeHead's own headers win over these; a browser ignores HSTS sent over plain HTTP anyway.
@@ -2708,6 +3573,10 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = parseUrl(req.url);
     if (!url) return send(res, 400, { error: 'bad request' });
+    // w8913 (docs/multi-project.md §4.2): the hub's /p/<id>/{api,ws,live,mcp,machine} go to that project's cell. The hub's
+    // own paths never start with /p/, so nothing else here changes; with no cell in projects.json it answers 401 or 404.
+    if (cellProxy && (await cellProxy.handle(req, res, url))) return;
+    if (cellIdentity && (await cellRequest(req, res, url))) return;
     // The daemon link's HTTP routes from the tailnet only (w5575; machineLinkTailnet: warn logs, enforce refuses, off skips).
     if (isMachineLinkPath(url.pathname)) {
       const v = checkMachineLink(req, machineLinkMode(cfg.machineLinkTailnet), `HTTP ${url.pathname.split('/').slice(0, 3).join('/')}`);
@@ -2717,7 +3586,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (url.pathname === '/mcp' || url.pathname === '/mcp/upload') {
-      return await routeMcp({ agents, auth, identity, attachments, send, readJson }, req, res, url);
+      return await routeMcp({ agents, auth, identity, attachments, send, readJson, ...(cellIdentity ? { cellUser: (r: http.IncomingMessage) => cellIdentity.signed(r) } : {}) }, req, res, url);
     }
     if (url.pathname.startsWith('/api/') && req.method !== 'GET') {
       // CSRF: a cross-site form cannot send application/json, and SameSite=Strict keeps the cookie home. An attachment
@@ -2859,7 +3728,7 @@ const server = http.createServer(async (req, res) => {
     }
     // Liveness and version, for scripts, monitors and the E2E harness. No login needed: the
     // version of an open-source app is public anyway. loopLagMs: the event loop's worst lag of the last minute (w1377).
-    if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, ...appNow(), ...(portalCommit() ? { commit: portalCommit() } : {}), loopLagMs: loopWatch.lagMs(), pageSockets: pageSockets.health(fromThisMachine(req)), ...(isDryRun ? { dryRun: true } : {}) });
+    if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, ...appNow(), ...(portalCommit() ? { commit: portalCommit() } : {}), loopLagMs: loopWatch.lagMs(), pageSockets: pageSockets.health(fromThisMachine(req) && !cellIdentity), ...(isDryRun ? { dryRun: true } : {}) });
     if (url.pathname === '/api/login' && req.method === 'POST') {
       const { username, password } = await readJson<{ username?: string; password?: string }>(req);
       if (typeof username !== 'string' || typeof password !== 'string') return send(res, 400, { error: 'username and password required' });
@@ -2875,6 +3744,12 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'` });
       return res.end(html);
     }
+    // An Antigravity CLI sign-in's page (w8013): no secret in it; its fetches carry the person's own portal cookie.
+    if (AGY_PAGE_PATH.test(url.pathname) && req.method === 'GET') {
+      const { nonce, html } = agySignInPage();
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'` });
+      return res.end(html);
+    }
     if (url.pathname === '/api/set-password' && req.method === 'POST') {
       const { token, password } = await readJson<{ token?: string; password?: string }>(req);
       if (typeof token !== 'string' || typeof password !== 'string') return send(res, 400, { error: 'token and password required' });
@@ -2885,7 +3760,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {}, { 'set-cookie': auth.logout(req) });
     }
     if (url.pathname.startsWith('/api/')) {
-      if (!auth.user(req)) return send(res, 401, { error: 'login required' });
+      const signedIn = auth.user(req);
+      if (!signedIn) return send(res, 401, { error: 'login required' });
+      // w8913 (docs/multi-project.md §4.1): a login without a grant to this project reaches only the routes about its own
+      // login and its projects. The admin routes check the admin flag themselves.
+      if (!auth.userInfo(signedIn) && !OPEN_WITHOUT_PROJECT.test(url.pathname)) return send(res, 403, { error: 'no access to this project' });
       for (const [method, re, h] of routes) {
         const m = req.method === method ? re.exec(url.pathname) : null;
         if (!m) continue;
@@ -2899,6 +3778,9 @@ const server = http.createServer(async (req, res) => {
       }
       return send(res, 404, { error: 'no such endpoint' });
     }
+    // w8913 (S2b): a project's page, or one of its routes while the hub holds no way to it.
+    const cell = /^\/p\/([a-z0-9][a-z0-9-]{1,31})(\/.*)?$/.exec(url.pathname);
+    if (cell) return cellPath(req, res, url, cell[1], cell[2]);
     await serveStatic(WEB, req, url, res, webBrand);
   } catch (e) {
     const status = e instanceof HttpError || e instanceof AttachmentError || e instanceof DispatcherChatRefused ? e.status : /^no (sandbox|session|standing agent|delegation|machine)/.test((e as Error).message) ? 404 : 400;
@@ -2946,7 +3828,23 @@ auth.onSessionEnded = (key) => {
     socketSession.delete(ws);
     if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(4401, 'session ended');
   }
+  // w8913: the sockets this session opened to a cell through the hub close too (§4.2 item 6).
+  cellProxy?.sessionEnded(key);
 };
+/** A cell's live-view sockets with their person, so the hub taking a person away closes them (closeCellUser). Empty on the hub. */
+const liveUsers = new Map<WebSocket, string>();
+if (cellProxy) {
+  // Sockets whose grant went another way (a login deleted from the command line) close within 15 s; each cell hears its
+  // people and settings when they change, and every ten minutes regardless (§4.5).
+  setInterval(() => {
+    cellProxy.sweep();
+    void cellProxy.pushAll();
+    void cellProxy.pollBadges();
+  }, 15_000).unref();
+  setTimeout(() => void cellProxy.pushAll(true), 2000).unref();
+  // S2c (§4.9): each cell's notices reach the phones within a few seconds.
+  setInterval(() => void cellProxy.pollNotices(), 5_000).unref();
+}
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();
 /** w7668: page sockets waiting for their first state, built one per turn of the loop. */
@@ -2965,6 +3863,20 @@ function pushLive() {
 }
 
 server.on('upgrade', (req, socket, head) => {
+  // w8913 (§4.2): the hub's /p/<id>/{ws,live,machine} sockets go to that project's cell.
+  if (cellProxy && cellProxy.upgrade(req, socket, head, parseUrl(req.url))) return;
+  if (cellIdentity) {
+    // A cell: every socket comes from the hub, signed; FFBox's connector and /internal are never a cell's sockets.
+    const p = parseUrl(req.url)?.pathname ?? '';
+    const v = p === '/provider' || p === '/internal' || p.startsWith('/internal/') ? ({ ok: false, status: 404, why: 'not a cell socket' } as const) : cellIdentity.verify(req, p);
+    if (!v.ok) {
+      // w8913: why, for the daemon's log (machine/daemon.ts): an instance's own daemon that still dials it directly once
+      // it is a cell reads "not from the hub", the cue that its portalUrl must be <hub>/p/<project>.
+      socket.write(`HTTP/1.1 ${v.status} ${http.STATUS_CODES[v.status] ?? 'Refused'}\r\n${REFUSED_HEADER}: ${v.why}\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+  }
   // Cross-site WebSocket hijacking: the page's own origin only. Compared as strings; parsing an
   // attacker-supplied Origin ("null", garbage) must never be able to throw.
   if (parseUrl(req.url)?.pathname === '/provider') {
@@ -2999,7 +3911,8 @@ server.on('upgrade', (req, socket, head) => {
   const watch = /^\/live\/([\w-]{1,80})$/.exec(parseUrl(req.url)?.pathname ?? '');
   if (watch) {
     // A page watching a live view (w1398): signed in, same origin, the session's person or an owner.
-    const me = auth.user(req) ? requesterOf(req).userId : undefined;
+    // w8913: a login without a grant to this project has no userInfo here, and watches nothing.
+    const me = auth.userInfo(auth.user(req))?.userId;
     if (!sameOrigin || !me || !liveHub.canWatch(watch[1], me)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       return socket.destroy();
@@ -3011,11 +3924,16 @@ server.on('upgrade', (req, socket, head) => {
         socketSession.set(ws, liveKey);
         ws.on('close', () => socketSession.delete(ws));
       }
+      if (cellIdentity) {
+        liveUsers.set(ws, me);
+        ws.on('close', () => liveUsers.delete(ws));
+      }
       if (!liveHub.addViewer(watch[1], ws, requesterOf(req).displayName)) ws.close(4404, 'no live view for this session');
     });
     return;
   }
-  if (parseUrl(req.url)?.pathname !== '/ws' || !auth.user(req) || !sameOrigin) {
+  // w8913: the page socket only for a login that may enter this project (docs/multi-project.md §4.1).
+  if (parseUrl(req.url)?.pathname !== '/ws' || !auth.userInfo(auth.user(req)) || !sameOrigin) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     return socket.destroy();
   }
@@ -3201,6 +4119,11 @@ function broadcast(e: ServerEvent) {
     atWorkSent.set(machine.id, atWorkKey({ sandboxes: (machine.sandboxes ?? []).map((sb) => sb.sessionIds), machine: machine.sessionIds }));
     e = { ...e, machine };
   }
+  // w8913 S4: a machine with other projects' agents on it shows them to each person as they may see them (othersFor).
+  if (e.type === 'machine_stats' && e.stats && machines.occupancy.listOn(e.id, Date.now()).length) {
+    for (const [c, user] of clients) if (c.readyState === c.OPEN) c.send(JSON.stringify({ ...e, stats: statsForUser(e.id, e.stats, user) } satisfies ServerEvent));
+    return;
+  }
   if (e.type === 'host') {
     for (const [c, user] of clients) if (c.readyState === c.OPEN) c.send(JSON.stringify({ ...e, host: hostForUser(e.host, user) } satisfies ServerEvent));
     return;
@@ -3283,6 +4206,8 @@ server.listen(cfg.port, cfg.host, () => {
   // Port 0 (a test's, w1095): the one the OS gave, for this line, which the test reads, and every later use of cfg.port.
   cfg.port = (server.address() as { port: number }).port;
   console.log(`FF Factory ${formatVersion(appVersion())} on http://${cfg.host}:${cfg.port} — base clone ${cfg.repo.basePath}; sandboxes are the machines' (w510)`);
+  // w8913 (§4.8): what a cell left to the hub, in one line (server/cellProxy.test.ts reads it).
+  if (cfg.cellMode) console.log(`cell mode (${cfg.cellMode.project}): off: ${[...offInCell, 'logins, passwords, API keys and device approval'].join('; ')}`);
 });
 
 /** This app's git HEAD, to tell the orchestrator what an update or restart changed. */
@@ -3404,6 +4329,9 @@ setVaultContext({
   reservedFor,
   payer: () => identity.systemPayer().userId,
   poolOf: (person) => agents.poolOf(person),
+  providerOf: (role) => agentProviderFor(cfg, role),
+  agyPath: () => portalAgy,
+  agyModelFor: (person) => geminiModelIdOf(store.settings.geminiModel, person),
   dispatcherOn: () => dispatcherAccount(),
   githubUsable: github.usable,
   onGithubUse: (e, what) => github.noteUse(e, what),
@@ -3521,6 +4449,21 @@ bus.on('event', (e: ServerEvent) => {
 machines.onUsage = (id, account, u) => usage.report(id, account, u);
 for (const s of sessions.sessions.values()) usage.recordCost(s.info.id, s.info.costUsd); // baselines
 sessions.events.on('result', (s: { info: { id: string; costUsd: number } }) => usage.recordCost(s.info.id, s.info.costUsd));
+// w8920: an ff-eval run's spend (machine/evalRuns.ts), a model eval a machine's daemon ran on a worker's own Claude login:
+// charged to the worker's request like its own turns, and to the day's total.
+machines.evalCost = (sessionId, msg) => {
+  const usd = Number.isFinite(msg.usd) && msg.usd > 0 ? Math.min(msg.usd, 1000) : 0;
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  const models: Record<string, { in: number; out: number; cr: number; cw: number; usd: number }> = {};
+  for (const [m, t] of Object.entries(msg.models ?? {}).slice(0, 8)) models[String(m).slice(0, 60)] = { in: n(t?.in), out: n(t?.out), cr: n(t?.cr), cw: n(t?.cw), usd: n(t?.usd) };
+  const summed = Object.values(models).reduce((a, t) => a + t.usd, 0);
+  // the per-model figures when they add up to the run's dollars, else the run's totals on one line
+  const charged = Object.keys(models).length && Math.abs(summed - usd) < 0.01 ? models : { [String(Object.keys(msg.models ?? {})[0] ?? 'eval').slice(0, 60)]: { in: n(msg.tokens?.in), out: n(msg.tokens?.out), cr: n(msg.tokens?.cr), cw: n(msg.tokens?.cw), usd } };
+  const at = new Date(Number.isFinite(msg.at) ? msg.at : Date.now()).toISOString();
+  spend.recordExtra(sessionId, at, charged, `ff-eval ${String(msg.script).slice(0, 40)} ${String(msg.runId).slice(0, 40)}`);
+  usage.recordExtra(usd);
+  console.log(`ff-eval: ${sessionId} ran ${String(msg.script).slice(0, 40)} (run ${String(msg.runId).slice(0, 40)}): ${msg.calls} model call(s), $${usd.toFixed(2)}, charged to its request`);
+};
 // The SDK's rate_limit_event (the API's rate-limit headers on the session's own requests) raises its token's meter between polls (w739).
 sessions.events.on('rateLimit', (s: { info: { account?: string } }, info: { rateLimitType?: string; utilization?: number; resetsAt?: number }) => usage.noteRateLimit(s.info.account, info));
 agents.usageLines = () => {
@@ -3531,6 +4474,48 @@ agents.usageLines = () => {
     ...accountLines(accountsNow(), store.sessions, new Date()),
   ];
 };
+// w8928: portal_action, a person's own orchestrator running one of the page's routes as that person (server/portalAct.ts):
+// the same route table, the same checks as their click, in this process.
+agents.portalAct = async (username, method, path, body) => {
+  const url = new URL(path, 'http://portal-action.invalid');
+  const req = syntheticRequest(method, url.pathname + url.search, body);
+  auth.actAs(req, username);
+  try {
+    if (!auth.userInfo(username) && !OPEN_WITHOUT_PROJECT.test(url.pathname)) return { status: 403, body: { error: 'no access to this project' } };
+    for (const [m, re, h] of routes) {
+      const hit = req.method === m ? re.exec(url.pathname) : null;
+      if (!hit) continue;
+      const out = await h(req, hit.slice(1), url);
+      if (out instanceof StreamReply || out instanceof FileReply) return { status: 200, body: { note: 'a file or a stream: open it in the portal' } };
+      return { status: 200, body: out };
+    }
+    return { status: 404, body: { error: 'no such endpoint' } };
+  } catch (e) {
+    const status = e instanceof HttpError || e instanceof AttachmentError || e instanceof DispatcherChatRefused ? e.status : /^no (sandbox|session|standing agent|delegation|machine)/.test((e as Error).message) ? 404 : 400;
+    return { status, body: { error: (e as Error).message } };
+  }
+};
+agents.portalActConsts = { PROJECT_PATH, DEVICE_DECISION_PATH };
+// w8936: ask_project, at the hub only: a person's orchestrator here asks their own orchestrator in one of their cells.
+if (cellProxy) {
+  const proxy = cellProxy;
+  const asks = new ProjectAsks({
+    tabs: (u) => projects.tabsFor(auth, u),
+    call: async (project, p, body) => {
+      const cell = projects.cellOf(project);
+      return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
+    },
+    send: (session, text) => {
+      try {
+        sessions.send(session, text, 'system');
+      } catch (e) {
+        console.warn(`w8936: could not hand a project answer to ${session}: ${(e as Error).message}`);
+      }
+    },
+    log: (line) => console.log(line),
+  });
+  agents.askProject = (a) => asks.ask(a);
+}
 // w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
 agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');
 // usagePollMinutes changed (set_app_config): this host's next poll moves, and the daemons hear the new interval.
@@ -3776,6 +4761,15 @@ const tokenSwitch = new TokenSwitch({
   dispatcherId: () => agents.orchestrators.dispatcherId,
   outUntil: (account) => usage.outOf(account)?.until,
   dispatcherWait: dispatcherWaitWhy,
+  // w8924: a token Claude refuses itself (organization disabled, subscription or token revoked) is unusable until a person
+  // clears it; its owner's orchestrator is told once (only one that exists: telling starts none).
+  markRefused: (account, r, label) => usage.markRefused(account, r, label),
+  tellOwner: (account, line) => {
+    const owner = agents.tokenOwner?.(account);
+    const to = owner ? identity.list().filter((u) => u.userId.toLowerCase() === owner.toLowerCase()) : [];
+    if (!to.length) return console.warn(`token refused (w8924): ${tokenLabel(account) ?? 'a vault token'} has no owner to tell`);
+    agents.orchestrators.toPeople(to, line, true);
+  },
 });
 agents.accountMoving = (info, why) => tokenSwitch.moving(info, why);
 // w5921: the ledger says why a request sits undecided when the dispatcher is rate-limited, and does not offer it again then.
@@ -3800,7 +4794,12 @@ if (!isDryRun) {
   setInterval(() => tokenSwitch.tick(store.sessions.values()), 60_000).unref();
 }
 const tokenSwitchLines = () =>
-  tokenSwitch.statusLines(usage.outsNow(), (key) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => `${s.kind} ${s.id}`));
+  tokenSwitch.statusLines(
+    usage.outsNow(),
+    (key) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => `${s.kind} ${s.id}`),
+    // w8924: only tokens still in the vault: a removed one's mark is kept for a rotation's sake but names nothing live.
+    usage.refusedNow().filter(([k]) => !!tokenLabel(k)),
+  );
 if (!isDryRun) setInterval(() => tokenStop.tick(), 30_000).unref();
 const outsideWatchLines = () => {
   const w = watcher();
@@ -3900,7 +4899,8 @@ let appRepo: Promise<string | undefined> | undefined;
 let appSlug: string | undefined;
 const autoDeploy = new AutoDeploy({
   dataDir: cfg.dataDir,
-  enabled: () => cfg.autoDeploy?.enabled !== false && systemdSupervised() && !isDryRun,
+  // w8913 (§4.8): a cell's portal is deployed by the hub (S2c), never by itself.
+  enabled: () => cfg.autoDeploy?.enabled !== false && systemdSupervised() && !isDryRun && !cfg.cellMode,
   settings: () => cfg.autoDeploy ?? {},
   running: () => appVersion().sha,
   github: ghAutoDeploy(
@@ -3992,6 +4992,49 @@ setInterval(() => {
     console.warn('login delete:', (e as Error).message);
   }
 }, 1000);
+
+// w8927: a live browser check's stills (`fffctl user probe --browser`, server/probeStills.ts) become attachments the
+// asking agent reads: data/probe-stills/<id>.json in, <id>.result.json out.
+let probeStillsBusy = false;
+setInterval(() => {
+  if (isDryRun || probeStillsBusy) return;
+  probeStillsBusy = true;
+  serveProbeStills(cfg.dataDir, (file, by) => attachments.addFile(file, { uploadedBy: by, source: 'probe' }))
+    .catch((e) => console.warn('probe stills:', (e as Error).message))
+    .finally(() => (probeStillsBusy = false));
+}, 1000);
+
+// w8913 S5a: `fffctl project add-remote` (server/projectCli.ts) hands the running hub a remote project to add, as the
+// admin's Settings form does, and the hub proves it reaches the cell: data/project-add/<id>.json in, <id>.result.json out.
+let projectAddsBusy = false;
+if (!cfg.cellMode)
+  setInterval(() => {
+    if (isDryRun || projectAddsBusy || !cellRequests || !cellProxy) return;
+    projectAddsBusy = true;
+    const proxy = cellProxy;
+    void serveProjectAdds(cfg.dataDir, (r) =>
+      addRemoteProject(
+        {
+          list: () => projects.list(),
+          add: (p) => projects.add(p),
+          isAdmin: (login) => auth.accounts().some((u) => u.userId === login && u.admin === true),
+          hasMachine: (id) => machines.hasMachine(id),
+          sendSecret: (machine, id) => machines.sendCellSecret(machine, id, cellSecret(secretsDirOf(configPath()), id)),
+          health: async (id) => {
+            const cell = projects.cellOf(id);
+            return cell ? proxy.call(cell, 'GET', '/api/health', {}) : { status: 0, body: 'it has no routable cell (archived?)' };
+          },
+          importSoon: () => void setTimeout(() => void importDue(), 5_000).unref?.(),
+          log: (line) => console.log(line),
+        },
+        r,
+      ),
+    )
+      .catch((e) => console.warn('project add:', (e as Error).message))
+      .finally(() => {
+        projectAddsBusy = false;
+      });
+  }, 1000);
 
 // Local scripts that outlive a restart (scripts/republish-public.ps1) report to the orchestrator by dropping a
 // text file in data/orchestrator-inbox; each is sent once as a system message, then renamed *.sent.

@@ -1,0 +1,598 @@
+import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { FromDaemon, ProjectOccupancy } from '../server/machineProtocol.ts';
+import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildReport, type MachineHolds } from './childAdmission.ts';
+import type { DaemonConfig } from './daemon.ts';
+import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
+import { addSecretValues } from '../server/secrets.ts';
+
+/**
+ * w8913 S3 (docs/multi-project.md §3, §4.4, §5; review F12, F13): the child daemons a worker's own daemon (the parent) runs for
+ * the other projects this machine is assigned to. One child per project, a daemon like any other started from the parent's
+ * own app folder, with a root of its own beside the parent's (never inside it), so nothing of the parent walks it:
+ * - root `<parent of root>/ff-<project>`; its folder, temp, token file and Unity mailbox are its root's defaults;
+ * - it dials `<hub>/p/<project>` with the credential its cell issued (`<root>/secrets/machine-token`);
+ * - it asks the parent before each worker start (machine/childAdmission.ts), which owns the machine's total and holds.
+ *
+ * A machine with no project assigned has no children.json: start() makes nothing, listens on nothing and starts nothing.
+ */
+
+/** A project's id as the hub names it (server/projects.ts). Final Factory's own is never a child. */
+export const CHILD_PROJECT = /^[a-z0-9][a-z0-9-]{1,31}$/;
+const HUB_PROJECT = 'final-factory';
+
+/** How the parent keeps its children. Tests shorten them. */
+export const CHILDREN = {
+  /** A child that said no hello on the parent's commit in this long is that project's failed rollout. */
+  ROLLOUT_MS: 10 * 60_000,
+  /** Restart backoff: BACKOFF_MS * 2^n, at most BACKOFF_MAX_MS; n starts again after a child ran UP_RESET_MS. */
+  BACKOFF_MS: 2_000,
+  BACKOFF_MAX_MS: 5 * 60_000,
+  UP_RESET_MS: 10 * 60_000,
+  /** A child asked to stop (its stdin ended) that is still running after this long is killed. */
+  STOP_KILL_MS: 30_000,
+  /** A child's log past this size is moved to daemon.log.1 at its next start. */
+  LOG_ROTATE_BYTES: 50 * 1024 * 1024,
+};
+
+/** The platform's own path rules: a Windows path is resolved as one on any host (the tests check Windows cases on Linux). */
+const pathOf = (platform: NodeJS.Platform) => (platform === 'win32' ? path.win32 : path.posix);
+const key = (p: string, platform: NodeJS.Platform) => {
+  const x = pathOf(platform).resolve(p).replace(/[\\/]+$/, '');
+  return platform === 'win32' ? x.toLowerCase() : x;
+};
+
+/** Whether `p` is `root` or inside it (exact, by whole folder names, case-insensitive on Windows). Exported for tests. */
+export function inside(p: string, root: string, platform: NodeJS.Platform = process.platform): boolean {
+  const a = key(p, platform);
+  const r = key(root, platform);
+  return a === r || a.startsWith(r + pathOf(platform).sep) || (platform === 'win32' && a.startsWith(r + '/'));
+}
+
+/**
+ * A child's root: `<parent of root>/ff-<project>`, a sibling of the parent's (review F12: never nested, so no sweep, scan or
+ * reaper of the parent's ever walks it). Throws for a bad project id, Final Factory's, or a parent root at a drive's root.
+ */
+export function childRootOf(parentRoot: string, project: string, platform: NodeJS.Platform = process.platform): string {
+  if (!CHILD_PROJECT.test(project) || project === HUB_PROJECT) throw new Error(`no child daemon for project "${project}"`);
+  const root = path.resolve(parentRoot);
+  const up = path.dirname(root);
+  if (up === root) throw new Error(`the worker root ${root} is a drive's root: a child's root beside it has no place`);
+  const child = path.join(up, `ff-${project}`);
+  if (inside(child, root, platform) || inside(root, child, platform)) throw new Error(`a child's root ${child} would be inside the worker root ${root}, or hold it`);
+  return child;
+}
+
+/** The files of a child: its daemon.json, credential, admission channel and log. */
+export function childFiles(root: string) {
+  return {
+    appDir: path.join(root, 'daemon'),
+    config: path.join(root, 'daemon', 'daemon.json'),
+    secrets: path.join(root, 'secrets'),
+    token: path.join(root, 'secrets', 'machine-token'),
+    channel: path.join(root, 'secrets', 'parent-admission.json'),
+    logs: path.join(root, 'logs'),
+    log: path.join(root, 'logs', 'daemon.log'),
+    tmp: path.join(root, 'tmp'),
+  };
+}
+
+/**
+ * What a child's runs are fenced from besides its own secrets (review of S3, item 1), written by the parent into
+ * `<child appDir>/fence.json` at every start and every change of its children: the parent's secrets folders and every
+ * other child's, and the parent's daemon folder, whose code the child runs (Linux holds the read rules until its `app`
+ * is the code link, readFenceOnHeld). The child's `read-fence` mode file is the parent's, copied beside it.
+ */
+export interface ChildFence {
+  secrets: string[];
+  codeAppDir: string;
+}
+
+export const childFenceFile = (appDir: string) => path.join(appDir, 'fence.json');
+
+/** A child's fence.json, checked: absolute paths only, and only folders named `secrets` (as secretsDirs); undefined when none. */
+export function readChildFence(appDir: string): ChildFence | undefined {
+  try {
+    const v = JSON.parse(fs.readFileSync(childFenceFile(appDir), 'utf8')) as Partial<ChildFence>;
+    if (typeof v.codeAppDir !== 'string' || !path.isAbsolute(v.codeAppDir) || !Array.isArray(v.secrets)) return undefined;
+    const secrets = v.secrets.filter((s): s is string => typeof s === 'string' && path.isAbsolute(s) && path.basename(s).toLowerCase() === 'secrets');
+    return { secrets, codeAppDir: v.codeAppDir };
+  } catch {
+    return undefined;
+  }
+}
+
+/** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
+const COPIED = ['workerFence', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+
+/** The machine-wide managers a parent runs for the whole machine (runners, CI hooks, bench quiet): off in a child. */
+const MACHINE_WIDE_OFF = {
+  runnerPlace: 'off',
+  runnerStart: 'off',
+  runnerPriority: 'off',
+  winCiFirst: 'off',
+  ciHookRefresh: 'off',
+  ciHookInstall: 'off',
+  ciHookRestart: 'off',
+  licenseClientHeal: 'off',
+  runnerEnvHeal: 'off',
+  benchQuiet: 'off',
+  runnerFirstMode: 'off',
+  ffuFirstSweepMode: 'off',
+  helperHeal: 'off',
+  liveRunGuard: 'off',
+  ffuTakeSweepMode: 'off',
+  deadSlotCacheMode: 'off',
+} as const;
+
+/**
+ * A child's daemon.json (review F12): its own root, folder and repository path, never the parent's; the cell's portal; the
+ * fence of the machine; no tray, no clean-up and no leftover reaper (as a test install beside a computer's main one, w1596:
+ * they read the whole machine, which is the parent's); light folders only (no game sandbox, no Unity editor). Exported for tests.
+ */
+export function childConfig(parent: DaemonConfig, project: string, cap: number, root: string): DaemonConfig {
+  const f = childFiles(root);
+  const copied: Record<string, unknown> = {};
+  for (const k of COPIED) if (parent[k] !== undefined) copied[k] = parent[k];
+  return {
+    ...copied,
+    ...MACHINE_WIDE_OFF,
+    portalUrl: `${parent.portalUrl.replace(/\/+$/, '')}/p/${project}`,
+    id: parent.id,
+    token: '',
+    root,
+    repoPath: path.join(root, 'repo'),
+    parentAdmission: f.channel,
+    project,
+    tray: false,
+    foregroundLockGuard: false,
+    leftovers: false,
+    cleanup: { everyMinutes: 0, softFreeGB: 0 },
+    sandboxes: {
+      root: path.join(root, 'sandboxes'),
+      maxSandboxes: 0,
+      maxAgentsPerSandbox: 1,
+      maxAgents: cap,
+      maxUnity: 0,
+      diskWarnGB: parent.sandboxes?.diskWarnGB ?? 30,
+      diskCriticalGB: parent.sandboxes?.diskCriticalGB ?? 15,
+    },
+  } as DaemonConfig;
+}
+
+const PATH_KEY = /^path$/i;
+
+/**
+ * A child's environment from its parent's (review F12): nothing that names the parent's root or its own settings, so the child's
+ * entry point sets its own (rootEnv, `??=`): no FF_* variable, no CLAUDE_CONFIG_DIR, no variable whose value is in the parent's
+ * root, and PATH without the parent root's folders. Its temp folder is its own. Exported for tests.
+ */
+export function childEnv(env: NodeJS.ProcessEnv, parentRoot: string, childRoot: string, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const out: Record<string, string> = {};
+  const delim = platform === 'win32' ? ';' : ':';
+  const inParent = (v: string) => v.length > 0 && (path.isAbsolute(v) || /^[A-Za-z]:[\\/]/.test(v)) && inside(v, parentRoot, platform);
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== 'string') continue;
+    if (/^FF_/i.test(k) || /^CLAUDE_CONFIG_DIR$/i.test(k)) continue;
+    const parts = v.split(delim);
+    if (PATH_KEY.test(k)) {
+      out[k] = parts.filter((p) => !inParent(p)).join(delim);
+      continue;
+    }
+    if (parts.some(inParent)) continue;
+    out[k] = v;
+  }
+  const tmp = childFiles(childRoot).tmp;
+  for (const k of ['TMP', 'TEMP', 'TMPDIR']) if (k in env && !(k in out)) out[k] = tmp;
+  return out;
+}
+
+/** One assignment, as children.json keeps it (no secret: the credential is in the child's own secrets folder). */
+export interface ChildRecord {
+  project: string;
+  cap: number;
+  reserve: number;
+  assignedAt: string;
+}
+
+/** The parent's list of its children: `<parent appDir>/children.json`. */
+export const childrenFile = (appDir: string) => path.join(appDir, 'children.json');
+
+export function readChildren(file: string): ChildRecord[] {
+  try {
+    const list = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+    if (!Array.isArray(list)) return [];
+    return list.filter((r): r is ChildRecord => !!r && typeof r.project === 'string' && CHILD_PROJECT.test(r.project) && r.project !== HUB_PROJECT && Number.isInteger(r.cap) && Number.isInteger(r.reserve));
+  } catch {
+    return [];
+  }
+}
+
+/** The process a child runs in (a ChildProcess; tests give a fake). */
+export type ChildProc = Pick<ChildProcess, 'pid' | 'stdin' | 'kill' | 'once'>;
+export type SpawnChild = (cmd: string, args: string[], opts: SpawnOptions) => ChildProc;
+
+/** The secrets folder owner-only, before the credential is written: owner and SYSTEM on Windows (as the installer's lockDown), 0700 elsewhere. */
+export async function lockSecrets(dir: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (platform !== 'win32') {
+    fs.chmodSync(dir, 0o700);
+    return;
+  }
+  const exec = (cmd: string, args: string[]) => new Promise<string>((resolve, reject) => execFile(cmd, args, { windowsHide: true, timeout: 60_000 }, (e, out) => (e ? reject(e) : resolve(String(out)))));
+  // System32's own tools by path: a PATH with Git's bin first has a GNU whoami that knows no /user.
+  const sys32 = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const who = await exec(path.win32.join(sys32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh']);
+  const sid = /"(S-1-[0-9-]+)"\s*$/.exec(who.trim())?.[1];
+  if (!sid) throw new Error('whoami named no SID to give the secrets folder to');
+  await exec(path.win32.join(sys32, 'icacls.exe'), [dir, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F', '/Q']);
+}
+
+export interface ChildDaemonsDeps {
+  /** The parent's config, with its root's defaults. */
+  cfg: DaemonConfig;
+  /** The parent's own folder (children.json). */
+  appDir: string;
+  /** machine/daemon.ts of the parent's app folder, and the node flags it runs with. */
+  script: string;
+  nodeArgs: string[];
+  /** The parent's daemon version (a child on another one is not on the parent's commit). */
+  version: string;
+  holds(): MachineHolds;
+  send(msg: FromDaemon): void;
+  log(line: string): void;
+  spawn?: SpawnChild;
+  lockSecrets?(dir: string): Promise<void>;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  now?(): number;
+}
+
+interface Child {
+  rec: ChildRecord;
+  root: string;
+  token?: string;
+  proc?: ChildProc;
+  startedAt?: number;
+  attempts: number;
+  /** Stopped on purpose (unassign, shutdown): no restart. */
+  stopping?: boolean;
+  /** Stopped to start again at once (a new credential). */
+  restart?: boolean;
+  backoff?: NodeJS.Timeout;
+  killTimer?: NodeJS.Timeout;
+  rollout?: NodeJS.Timeout;
+  /** A failed rollout was told: its recovery is told too. */
+  failed?: boolean;
+  exited?: Promise<void>;
+}
+
+/** The parent's children: assign, unassign, keep running, and admission over them. */
+export class ChildDaemons {
+  readonly admission = new Admission();
+  private readonly children = new Map<string, Child>();
+  private server?: { url: string; close(): Promise<void> };
+  private serving?: Promise<void>;
+  private stopped = false;
+  private readonly platform: NodeJS.Platform;
+  private readonly spawn: SpawnChild;
+  private readonly now: () => number;
+
+  private readonly d: ChildDaemonsDeps;
+
+  constructor(d: ChildDaemonsDeps) {
+    this.d = d;
+    this.platform = d.platform ?? process.platform;
+    this.spawn = d.spawn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
+    this.now = d.now ?? Date.now;
+  }
+
+  private get file() {
+    return childrenFile(this.d.appDir);
+  }
+
+  /** Whether any project is assigned here (only then does the parent's own start count its children). */
+  active(): boolean {
+    return this.children.size > 0;
+  }
+
+  projects(): ChildRecord[] {
+    return [...this.children.values()].map((c) => c.rec);
+  }
+
+  /**
+   * w8913 S4 (docs/multi-project.md §6): each child's occupancy for the census, by project: its workers mid-turn (counted,
+   * and admitted starts not yet counted), its share, and whether its child daemon runs. Counts only: nothing of what the
+   * work is. Empty with no project assigned.
+   */
+  occupancy(): ProjectOccupancy[] {
+    const now = this.now();
+    return [...this.children.values()].map((c) => ({
+      project: c.rec.project,
+      workers: this.admission.used(c.rec.project, now),
+      cap: c.rec.cap,
+      reserve: c.rec.reserve,
+      running: !!c.proc && !c.stopping,
+    }));
+  }
+
+  /** At the parent's start: its children again, on its own (possibly new) code. No children.json: nothing at all. */
+  async start(): Promise<void> {
+    if (!fs.existsSync(this.file)) return;
+    for (const rec of readChildren(this.file)) {
+      try {
+        const root = childRootOf(this.d.cfg.root ?? '', rec.project, this.platform);
+        this.children.set(rec.project, { rec, root, attempts: 0 });
+        this.admission.set(rec.project, { cap: rec.cap, reserve: rec.reserve });
+      } catch (e) {
+        this.d.log(`child daemons: ${rec.project}: ${(e as Error).message}`);
+      }
+    }
+    if (!this.children.size) return;
+    this.writeFences();
+    await this.ensureServer();
+    for (const c of this.children.values()) {
+      try {
+        this.writeConfig(c);
+        this.writeChannel(c);
+        this.launch(c);
+      } catch (e) {
+        this.failRollout(c, `could not start its child daemon: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /** project_assign: its root, config and credential, then its daemon (again, on a new credential). Never Final Factory's. */
+  async assign(project: string, cap: number, reserve: number, token: string): Promise<void> {
+    try {
+      if (!this.d.cfg.root) throw new Error('this daemon has no worker root: a child daemon needs a root install');
+      if (!Number.isInteger(cap) || cap < 1 || cap > 64 || !Number.isInteger(reserve) || reserve < 0 || reserve > cap) throw new Error(`cap ${cap} and reserve ${reserve}: a cap from 1 to 64 and a reserve from 0 to the cap`);
+      if (typeof token !== 'string' || !token.trim() || /\s/.test(token.trim())) throw new Error('no credential came with it');
+      const root = childRootOf(this.d.cfg.root, project, this.platform);
+      const f = childFiles(root);
+      for (const dir of [root, f.appDir, f.logs, f.tmp]) fs.mkdirSync(dir, { recursive: true });
+      // Owner-only before the credential is in it.
+      await (this.d.lockSecrets ?? ((dir) => lockSecrets(dir, this.platform)))(f.secrets);
+      fs.writeFileSync(f.token, `${token.trim()}\n`, { mode: 0o600 });
+      const rec: ChildRecord = { project, cap, reserve, assignedAt: this.children.get(project)?.rec.assignedAt ?? new Date(this.now()).toISOString() };
+      let c = this.children.get(project);
+      if (c) c.rec = rec;
+      else {
+        c = { rec, root, attempts: 0 };
+        this.children.set(project, c);
+      }
+      // Never in the parent's log, whatever line names it (review of S3, item 7).
+      addSecretValues([token.trim()]);
+      this.admission.set(project, { cap, reserve });
+      this.writeConfig(c);
+      this.writeFences();
+      this.save();
+      await this.ensureServer();
+      this.writeChannel(c);
+      this.d.log(`child daemons: assigned to project ${project} (cap ${cap}, reserve ${reserve}); its root ${root}`);
+      if (c.proc) {
+        c.restart = true;
+        this.stopProc(c);
+      } else this.launch(c);
+    } catch (e) {
+      this.d.log(`child daemons: could not take project ${project}: ${(e as Error).message}`);
+      this.d.send({ type: 'project_rollout', project, ok: false, why: `the machine could not take the assignment: ${(e as Error).message}` });
+    }
+  }
+
+  /** project_unassign: its daemon stops; its folder stays (its workers' work in it is the person's to keep or delete). */
+  async unassign(project: string): Promise<void> {
+    const c = this.children.get(project);
+    if (!c) return;
+    this.children.delete(project);
+    this.admission.drop(project);
+    this.save();
+    this.writeFences();
+    this.d.log(`child daemons: unassigned from project ${project}; its daemon stops and its folder ${c.root} stays`);
+    c.stopping = true;
+    clearTimeout(c.rollout);
+    clearTimeout(c.backoff);
+    this.stopProc(c);
+    await c.exited;
+  }
+
+  /** project_sync at each welcome: what is no longer assigned stops; a cap or reserve changed is taken. */
+  async sync(list: { project: string; cap: number; reserve: number }[]): Promise<void> {
+    const want = new Map(list.filter((p) => p && typeof p.project === 'string').map((p) => [p.project, p]));
+    for (const project of [...this.children.keys()]) if (!want.has(project)) await this.unassign(project);
+    let changed = false;
+    for (const [project, p] of want) {
+      const c = this.children.get(project);
+      if (!c) {
+        this.d.send({ type: 'project_rollout', project, ok: false, why: 'the hub lists this machine for the project but its daemon has no child for it: assign it again' });
+        continue;
+      }
+      if (Number.isInteger(p.cap) && Number.isInteger(p.reserve) && p.cap >= 1 && p.reserve >= 0 && p.reserve <= p.cap && (c.rec.cap !== p.cap || c.rec.reserve !== p.reserve)) {
+        c.rec = { ...c.rec, cap: p.cap, reserve: p.reserve };
+        this.admission.set(project, { cap: p.cap, reserve: p.reserve });
+        this.writeConfig(c);
+        changed = true;
+      }
+    }
+    if (changed) this.save();
+  }
+
+  /** A child's report over the admission channel: linked on the parent's version ends its rollout wait. */
+  reported(project: string, r: ChildReport): void {
+    const c = this.children.get(project);
+    if (!c || !r.linked) return;
+    if (r.version !== undefined && r.version !== this.d.version) {
+      this.failRollout(c, `its child daemon says hello on ${r.version}, not the parent's ${this.d.version}`);
+      return;
+    }
+    clearTimeout(c.rollout);
+    c.rollout = undefined;
+    if (c.failed) {
+      c.failed = false;
+      this.d.send({ type: 'project_rollout', project, ok: true });
+    }
+  }
+
+  /** With the parent: each child is asked to stop (its stdin ends), then killed if it has not. */
+  async stopAll(): Promise<void> {
+    this.stopped = true;
+    const all = [...this.children.values()];
+    for (const c of all) {
+      c.stopping = true;
+      clearTimeout(c.rollout);
+      clearTimeout(c.backoff);
+      this.stopProc(c);
+    }
+    await Promise.all(all.map((c) => c.exited));
+    await this.server?.close();
+  }
+
+  /** Every child's secrets folder: the parent's runs may never read one (review of S3, item 1; daemon.ts secretsDirs). */
+  secretsDirs(): string[] {
+    return [...this.children.values()].map((c) => childFiles(c.root).secrets);
+  }
+
+  /**
+   * Each child's fence (review of S3, item 1): its read-fence mode is the parent's, and its runs are fenced from the parent's
+   * secrets and every other child's (fence.json, read by the child at each run's start). Called at start, at every change of
+   * the children, and when the hub switches the parent's read fence (daemon.ts setReadFence). A child it cannot write is logged.
+   */
+  writeFences(): void {
+    const mode = readFenceMode(this.d.appDir);
+    const parent = this.d.cfg.root ? secretsDirs(this.d.cfg.root, this.d.cfg.tokenFile) : [];
+    for (const c of this.children.values()) {
+      try {
+        const f = childFiles(c.root);
+        fs.mkdirSync(f.appDir, { recursive: true });
+        const others = [...this.children.values()].filter((o) => o !== c).map((o) => childFiles(o.root).secrets);
+        const fence: ChildFence = { secrets: [...parent, ...others], codeAppDir: path.resolve(this.d.appDir) };
+        fs.writeFileSync(childFenceFile(f.appDir), JSON.stringify(fence, null, 2), { mode: 0o600 });
+        writeReadFenceMode(f.appDir, mode);
+      } catch (e) {
+        this.d.log(`child daemons: could not write project ${c.rec.project}'s fence: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  private save() {
+    fs.mkdirSync(this.d.appDir, { recursive: true });
+    const tmp = `${this.file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.projects(), null, 2));
+    fs.renameSync(tmp, this.file);
+  }
+
+  private writeConfig(c: Child) {
+    const f = childFiles(c.root);
+    fs.mkdirSync(f.appDir, { recursive: true });
+    fs.writeFileSync(f.config, JSON.stringify(childConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root), null, 2), { mode: 0o600 });
+  }
+
+  /** A new token for the child at each parent start (only in memory here and in the child's secrets folder). */
+  private writeChannel(c: Child) {
+    if (!this.server) throw new Error('the admission channel is not listening');
+    c.token = newChildToken();
+    const f = childFiles(c.root);
+    fs.writeFileSync(f.channel, JSON.stringify({ url: this.server.url, token: c.token }), { mode: 0o600 });
+  }
+
+  private ensureServer(): Promise<void> {
+    this.serving ??= startAdmissionServer({
+      admission: this.admission,
+      projectOf: (token) => [...this.children.values()].find((c) => c.token && sameToken(c.token, token))?.rec.project,
+      holds: () => this.d.holds(),
+      reported: (project, r) => this.reported(project, r),
+      log: (line) => this.d.log(line),
+      now: this.now,
+    }).then((s) => {
+      this.server = s;
+      this.d.log(`child daemons: the machine's admission listens at ${s.url}`);
+    });
+    return this.serving;
+  }
+
+  private launch(c: Child) {
+    if (this.stopped || c.stopping || c.proc) return;
+    const f = childFiles(c.root);
+    fs.mkdirSync(f.logs, { recursive: true });
+    fs.mkdirSync(f.tmp, { recursive: true });
+    try {
+      if (fs.statSync(f.log).size > CHILDREN.LOG_ROTATE_BYTES) fs.renameSync(f.log, `${f.log}.1`);
+    } catch {
+      // no log yet
+    }
+    const fd = fs.openSync(f.log, 'a');
+    let proc: ChildProc;
+    try {
+      proc = this.spawn(process.execPath, [...this.d.nodeArgs, this.d.script, f.config], {
+        cwd: path.dirname(path.dirname(this.d.script)),
+        env: childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform),
+        stdio: ['pipe', fd, fd],
+        windowsHide: true,
+      });
+    } finally {
+      fs.closeSync(fd);
+    }
+    c.proc = proc;
+    c.startedAt = this.now();
+    this.d.log(`child daemons: started project ${c.rec.project}'s daemon (pid ${proc.pid ?? '?'})`);
+    clearTimeout(c.rollout);
+    c.rollout = setTimeout(() => this.failRollout(c, `its child daemon said no hello on the parent's version ${this.d.version} within ${Math.round(CHILDREN.ROLLOUT_MS / 60_000)} min`), CHILDREN.ROLLOUT_MS);
+    c.rollout.unref?.();
+    c.exited = new Promise<void>((resolve) => {
+      let over = false;
+      const ended = (how: string) => {
+        if (over) return;
+        over = true;
+        clearTimeout(c.killTimer);
+        if (c.proc === proc) c.proc = undefined;
+        this.d.log(`child daemons: project ${c.rec.project}'s daemon ${how}`);
+        resolve();
+        this.exited(c);
+      };
+      proc.once('exit', (code, signal) => ended(`exited (${signal ?? `code ${code}`})`));
+      // A process that never started fires only 'error' (review of S3, item 6): it ends here, so it is started again.
+      proc.once('error', (e: Error) => (proc.pid === undefined ? ended(`could not start: ${e.message}`) : this.d.log(`child daemons: project ${c.rec.project}'s daemon: ${e.message}`)));
+    });
+  }
+
+  private exited(c: Child) {
+    if (this.stopped || c.stopping || this.children.get(c.rec.project) !== c) return;
+    if (c.restart) {
+      c.restart = false;
+      c.attempts = 0;
+      this.launch(c);
+      return;
+    }
+    if (c.startedAt !== undefined && this.now() - c.startedAt >= CHILDREN.UP_RESET_MS) c.attempts = 0;
+    const wait = Math.min(CHILDREN.BACKOFF_MAX_MS, CHILDREN.BACKOFF_MS * 2 ** c.attempts);
+    c.attempts++;
+    this.d.log(`child daemons: project ${c.rec.project}'s daemon starts again in ${Math.round(wait / 1000)} s`);
+    c.backoff = setTimeout(() => this.launch(c), wait);
+    c.backoff.unref?.();
+  }
+
+  private stopProc(c: Child) {
+    const proc = c.proc;
+    if (!proc) return;
+    try {
+      proc.stdin?.end();
+    } catch {
+      // already closed
+    }
+    clearTimeout(c.killTimer);
+    c.killTimer = setTimeout(() => {
+      if (c.proc === proc) proc.kill();
+    }, CHILDREN.STOP_KILL_MS);
+    c.killTimer.unref?.();
+  }
+
+  private failRollout(c: Child, why: string) {
+    clearTimeout(c.rollout);
+    c.rollout = undefined;
+    if (this.children.get(c.rec.project) !== c) return;
+    c.failed = true;
+    this.d.log(`child daemons: project ${c.rec.project}: ${why}`);
+    this.d.send({ type: 'project_rollout', project: c.rec.project, ok: false, why });
+  }
+}

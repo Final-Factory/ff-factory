@@ -97,6 +97,9 @@ export interface State {
   alerts?: Record<string, string>;
   /** How the last pass ended (w7265): a pass that rolls nothing logs no line, so this says it ran. */
   lastPass?: { at: string; result: string };
+  /** Instances whose portal does not answer while their task(s) are enabled and no roll of ours is open (w8913): since
+   *  when, when this updater last started their task, and how often. Removed once the portal answers. */
+  down?: Record<string, { since: string; last: string; starts: number }>;
 }
 
 /** A roll under way (w7265): enough for the next pass to finish or revert it after this process dies. */
@@ -160,6 +163,17 @@ export interface Resolved extends Instance {
 }
 
 export const DEFAULTS = { stableMinutes: 5, drainMinutes: 30, healthMinutes: 6, branch: 'main' };
+
+/**
+ * w8913: how long a portal may stay silent, with its task(s) enabled and no roll of ours open, before this updater starts
+ * its task (and again after each such wait). A portal starts in well under a minute; its task restarts it only after a
+ * failing exit, so one that exits cleanly (the plain restart.request of a roll whose stop gave up first) stays down: on
+ * 2026-12-06 left-to-solve's stop timed out ("pid 53180 still listens"), the Start the roll gave it found the task still
+ * running, the portal then exited cleanly, and every pass for 2.5 days logged "it may be starting".
+ */
+export const DOWN_START_MINUTES = 10;
+/** After this many starts that did not bring it back, a person is alerted (the starts go on). */
+export const DOWN_ALERT_STARTS = 3;
 const SHA = /^[0-9a-f]{7,40}$/;
 /** An instance name: lower case letters, digits and -, as the list takes it (scripts/instance/new.ts makes them). */
 export const INSTANCE_NAME = /^[a-z0-9][a-z0-9-]{0,40}$/;
@@ -304,6 +318,20 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
     }
     if (r?.ok) res.rolled.push(name);
   }
+  // w8913: a portal that is down with no roll of ours open is looked at every pass, whatever the lead does.
+  const down = new Set<string>();
+  for (const i of instances) {
+    if (state.rolling?.[i.name]) continue;
+    if (await d.health(`http://127.0.0.1:${i.port}`)) {
+      if (state.down?.[i.name]) {
+        d.log(`${i.name}: its portal answers again (down since ${state.down[i.name].since})`);
+        delete state.down[i.name];
+      }
+      continue;
+    }
+    down.add(i.name);
+    portalDown(i, state, d, o.dryRun);
+  }
   if (!lead) {
     d.log(`the lead portal ${l.leader.url} does not answer; nothing to follow`);
     return res;
@@ -337,16 +365,8 @@ export async function tick(l: InstanceList, state: State, d: Deps, o: { dryRun?:
     }
     if (sameCommit(cur, short)) continue;
     if (!cur) {
-      // Warn only (w7265): a portal that is down with its task(s) disabled and no roll of ours under way stays down until
-      // someone enables them. Bringing it back is a person's call here (the Lens Scout case); the updater says so loudly.
-      let off: string[] = [];
-      try {
-        off = d.disabled(i);
-      } catch {
-        /* unknown: the plain line below */
-      }
-      if (off.length) alert(state, i.name, `its portal on :${i.port} does not answer and its task(s) ${off.join(', ')} are Disabled, with no roll of this updater under way to heal it: it stays down until someone enables them`, d);
-      else d.log(`${i.name}: its portal on :${i.port} does not answer; not touched (it may be starting)`);
+      // Said (and its task started when it has been down long enough) by portalDown above, unless it went down since.
+      if (!down.has(i.name)) d.log(`${i.name}: its portal on :${i.port} does not answer; not touched (it may be starting)`);
       res.skipped.push(i.name);
       continue;
     }
@@ -472,6 +492,46 @@ function finishRoll(i: Resolved, prev: string, target: string, r: RollResult, st
 }
 
 /** Says a problem a person must act on, as ALERT in the log once per change, and keeps it in the state (w7265). */
+/**
+ * A portal that does not answer, with no roll of ours open (w8913). Its task(s) Disabled: warn only (w7265), since a
+ * disabled task is a person's call (the Lens Scout case). Enabled: its task should be running it, so once it has been
+ * silent DOWN_START_MINUTES this starts the task (Start does nothing to a task that is still running, so a slow start is
+ * not doubled), again after each such wait, and alerts after DOWN_ALERT_STARTS starts that did not bring it back.
+ */
+function portalDown(i: Resolved, state: State, d: Deps, dryRun?: boolean) {
+  let off: string[] = [];
+  try {
+    off = d.disabled(i);
+  } catch {
+    /* unknown: treated as enabled; a Start of a disabled task fails and says so */
+  }
+  if (off.length) {
+    alert(state, i.name, `its portal on :${i.port} does not answer and its task(s) ${off.join(', ')} are Disabled, with no roll of this updater under way to heal it: it stays down until someone enables them`, d);
+    return;
+  }
+  const iso = new Date(d.now()).toISOString();
+  const m = ((state.down ??= {})[i.name] ??= { since: iso, last: iso, starts: 0 });
+  const quiet = (d.now() - Date.parse(m.last)) / 60_000;
+  if (quiet < DOWN_START_MINUTES) {
+    d.log(`${i.name}: its portal on :${i.port} does not answer; not touched (it may be starting; its task is started after ${DOWN_START_MINUTES} min)`);
+    return;
+  }
+  if (dryRun) {
+    d.log(`${i.name}: its portal on :${i.port} has not answered since ${m.since}: would start its task (dry run)`);
+    return;
+  }
+  m.starts++;
+  m.last = iso;
+  d.log(`${i.name}: its portal on :${i.port} has not answered since ${m.since}, with its task(s) enabled: starting its task (start ${m.starts})`);
+  try {
+    d.start(i);
+  } catch (e) {
+    alert(state, i.name, `its portal on :${i.port} has not answered since ${m.since}, and starting its task failed: ${(e as Error).message}`, d);
+    return;
+  }
+  if (m.starts >= DOWN_ALERT_STARTS) alert(state, i.name, `its portal on :${i.port} has not answered since ${m.since}, though its task was started ${DOWN_ALERT_STARTS} times or more: a person must read its log`, d);
+}
+
 function alert(state: State, name: string, why: string, d: Deps) {
   if ((state.alerts ??= {})[name] !== why) d.log(`${name}: ALERT: ${why}`);
   state.alerts[name] = why;

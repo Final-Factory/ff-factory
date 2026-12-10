@@ -273,6 +273,8 @@ export const machineLogin = (machineId: string) => `login:${machineId}`;
  * SessionInfo.account when the process starts (server/sessions.ts).
  */
 export function accountKeyOf(env: Record<string, string | undefined>): string {
+  // w8912: a session on agy runs on a Google sign-in, never on the host's Claude login: its own key, by the bundle's hash
+  if (env.FF_AGY_BUNDLE) return tokenKey(env.FF_AGY_BUNDLE).replace(/^token:/, 'agy:');
   const t = env.CLAUDE_CODE_OAUTH_TOKEN;
   return t ? tokenKey(t) : HOST_LOGIN;
 }
@@ -661,6 +663,21 @@ interface UsageFile {
   holds?: Record<string, { noScopeAt?: number; retryAt?: number }>;
   /** Tokens Claude refused (w1745), by token key: which window, until when, why. */
   outs?: Record<string, TokenOutMark>;
+  /** Tokens Claude refused outright (w8924, an auth or entitlement refusal), by token key: when and why. */
+  refused?: Record<string, TokenRefusal>;
+}
+
+/**
+ * w8924: Claude refused a vault token itself, not by a limit: a turn ended on an auth or entitlement refusal (ledgerRules
+ * authRefused: "Your organization has disabled Claude subscription access for Claude Code", "Invalid API key", a revoked
+ * token, a disabled account). Unlike an out mark it has no reset: the token is unusable for every job until a person clears
+ * it (clearOuts: clear_token_mark, the Refresh usage button) or rotates the token (a new value is a new key).
+ */
+export interface TokenRefusal {
+  /** Epoch ms: when it was refused. */
+  at: number;
+  /** What refused it and where: the refusal's own words, the session. */
+  why: string;
 }
 
 /**
@@ -690,7 +707,7 @@ export function withOut(u: PlanUsage | undefined, o: TokenOutMark | undefined, n
 }
 
 /** A mark with its token's key and label ("vault-ben-1 …nQAA"), for a list or a clear's answer. Never a token. */
-export type OutLine = TokenOutMark & { key: string; label: string };
+export type OutLine = TokenOutMark & { key: string; label: string; refused?: true };
 
 /** What one real request on a token answered (probeToken): served, or refused by a plan limit, with what the refusal named. */
 export type TokenProbe = { ok: true } | { ok: false; field?: 'session' | 'weekly'; resetAt?: number };
@@ -792,6 +809,8 @@ export class UsageTracker {
   private readonly freshKeys = new Set<string>();
   /** Tokens Claude refused, by token key (w1745, markOut). */
   private readonly outs = new Map<string, TokenOutMark>();
+  /** Tokens Claude refused outright (w8924, markRefused), by token key: no reset, a person clears them. */
+  private readonly refusals = new Map<string, TokenRefusal>();
   /** Each mark's one re-check at its reset (w8737, armRecheck), by token key. */
   private readonly recheckTimers = new Map<string, NodeJS.Timeout>();
   private readonly probe: NonNullable<UsageDeps['probeToken']>;
@@ -829,6 +848,7 @@ export class UsageTracker {
           this.outs.set(k, o);
           this.armRecheck(k);
         }
+        for (const [k, r] of Object.entries(f.refused ?? {})) if (r && typeof r.at === 'number' && typeof r.why === 'string') this.refusals.set(k, r);
       }
     } catch {
       // first run
@@ -851,7 +871,35 @@ export class UsageTracker {
    */
   usageOf(key: string, now: number = Date.now()): PlanUsage | undefined {
     const u = this.entries.get(key)?.usage;
-    return withOut(effectiveUsage(u, now, !!u && (!this.freshKeys.has(key) || !!u.error)), this.outOf(key, now), now);
+    const read = withOut(effectiveUsage(u, now, !!u && (!this.freshKeys.has(key) || !!u.error)), this.outOf(key, now), now);
+    const r = this.refusals.get(key);
+    if (!r) return read;
+    // w8924: a refused token reads as refused whatever its meters say (judge: pool:refused, unusable for every job).
+    return { ...(read ?? { available: false, asOf: new Date(r.at).toISOString(), models: [] }), refused: { at: new Date(r.at).toISOString(), why: r.why } };
+  }
+
+  /**
+   * w8924: Claude refused this token itself (an auth or entitlement refusal, ledgerRules authRefused). It is unusable for every
+   * job, every role's pick included, until a person clears it (clearOuts) or rotates the token. True when it is newly marked
+   * (the caller tells the token's owner once); false when it already was, or the key is no vault token's.
+   */
+  markRefused(key: string, r: TokenRefusal, label?: string): boolean {
+    if (!key.startsWith('token:') || this.refusals.has(key)) return false;
+    this.refusals.set(key, r);
+    this.log(`usage: ${label ?? 'a vault token'} is refused (w8924): ${r.why}; it is unusable for every job until a person clears its mark (clear_token_mark, Refresh usage) or rotates it`);
+    this.save();
+    this.changed();
+    return true;
+  }
+
+  /** The token's refusal (w8924), else undefined. */
+  refusedOf(key: string): TokenRefusal | undefined {
+    return this.refusals.get(key);
+  }
+
+  /** Every refused token (w8924), by key. */
+  refusedNow(): [string, TokenRefusal][] {
+    return [...this.refusals];
   }
 
   /**
@@ -878,7 +926,12 @@ export class UsageTracker {
 
   /** Every mark that holds now (w1745), with its token's label: what clear_token_mark lists. */
   outsList(now: number = Date.now()): OutLine[] {
-    return this.outsNow(now).map(([key, o]) => ({ ...o, key, label: this.outLabel(key) }));
+    return [...this.outsNow(now).map(([key, o]) => ({ ...o, key, label: this.outLabel(key) })), ...[...this.refusals].map(([k, r]) => this.refusalLine(k, r))];
+  }
+
+  /** A refusal (w8924) as a mark's line: no reset (`until` is when it was refused), `refused` set. */
+  private refusalLine(key: string, r: TokenRefusal): OutLine {
+    return { key, label: this.outLabel(key), field: 'weekly', until: r.at, at: r.at, why: r.why, refused: true };
   }
 
   /**
@@ -893,6 +946,7 @@ export class UsageTracker {
     const want = which.trim().toLowerCase().replace(/^…/, '');
     const cleared: OutLine[] = [];
     for (const line of this.outsList()) {
+      if (line.refused) continue;
       const l = line.label.toLowerCase();
       const [name, last4 = ''] = l.split(' …');
       if (want !== 'all' && want !== l && want !== name && want !== last4) continue;
@@ -901,6 +955,16 @@ export class UsageTracker {
       this.recheckTimers.delete(line.key);
       this.log(`usage: ${line.label} is no longer out (w8737): ${by} cleared its mark (its ${line.field === 'weekly' ? 'weekly' : '5-hour'} window counted as used up until ${new Date(line.until).toISOString()}: ${line.why}); a refusal marks it again`);
       cleared.push(line);
+    }
+    // w8924: a refusal is cleared the same way (a person says the token works again); a token Claude still refuses is marked again.
+    for (const [k, r] of [...this.refusals]) {
+      const lbl = this.outLabel(k);
+      const l = lbl.toLowerCase();
+      const [name, last4 = ''] = l.split(' …');
+      if (want !== 'all' && want !== l && want !== name && want !== last4) continue;
+      this.refusals.delete(k);
+      this.log(`usage: ${lbl} is no longer refused (w8924): ${by} cleared its mark (${r.why}); a refusal marks it again`);
+      cleared.push(this.refusalLine(k, r));
     }
     if (cleared.length) {
       this.save();
@@ -1099,6 +1163,13 @@ export class UsageTracker {
     this.spendSnap.changed();
   }
 
+  /** w8920: spend a session made outside its own turns (an ff-eval run on its credential): added to today's total. */
+  recordExtra(usd: number) {
+    if (!(usd > 0)) return;
+    this.ledger = addSpend(this.ledger, localDay(), usd);
+    this.spendSnap.changed();
+  }
+
   /** Save the day totals now (shutdown, tests). */
   flush() {
     if (this.spendSnap.pending) this.spendSnap.flushSync();
@@ -1235,7 +1306,8 @@ export class UsageTracker {
       for (const [k, at] of this.noScope) if (now - at < NO_SCOPE_RETRY_MS) holds[k] = { ...holds[k], noScopeAt: at };
       for (const [k, at] of this.retryAt) if (at > now) holds[k] = { ...holds[k], retryAt: at };
       const outs = Object.fromEntries([...this.outs].filter(([, o]) => o.until > now));
-      writeJsonDurable(this.file, { entries: Object.fromEntries(this.entries), ...(Object.keys(holds).length ? { holds } : {}), ...(Object.keys(outs).length ? { outs } : {}) } satisfies UsageFile);
+      const refused = Object.fromEntries(this.refusals);
+      writeJsonDurable(this.file, { entries: Object.fromEntries(this.entries), ...(Object.keys(holds).length ? { holds } : {}), ...(Object.keys(outs).length ? { outs } : {}), ...(Object.keys(refused).length ? { refused } : {}) } satisfies UsageFile);
     } catch {
       // not fatal
     }

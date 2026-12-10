@@ -457,7 +457,19 @@ EOF
   # ---- user (w1864): list, and delete a member login for the person whose job it is, always with --members-only.
   for bad in 'user' 'user list extra' 'user delete' 'user delete w1021-test' 'user delete w1021-test --by carol' 'user delete w1021-test --by Ben' \
     'user delete ben --by lothsahn' 'user delete LOTHSAHN --by ben' 'user delete a;id --by ben' 'user delete w1021-test --by ben --members-only' \
-    'user delete w1021-test --by ben extra' 'user delete w1021-test --as ben' 'user remove w1021-test' 'user add x'; do
+    'user delete w1021-test --by ben extra' 'user delete w1021-test --as ben' 'user remove w1021-test' 'user add x' \
+    'user add kyled --projects light-tree' 'user add kyled --projects light-tree --by lothsahn' 'user add ben --projects light-tree --by ben' \
+    'user add kyled --projects final-factory --by ben' 'user add kyled --projects light-tree,final-factory --by ben' 'user add kyled --projects Light --by ben' \
+    'user add a;b --projects light-tree --by ben' 'user add kyled --projects light-tree --by ben extra' 'user add kyled --name Kyle --projects light-tree --by ben' \
+    'user add kyled --projects light-tree --name $x --by ben' 'user probe --like kyled --by carol' 'user probe --like a;b --by ben' 'user probe --like kyled --projects x' \
+    'user probe --projects a,b --browser ../x --by ben' 'user probe --projects a,b --browser Master --by ben' 'user probe --projects a,b --by ben --browser x' \
+    'user probe --projects a,b --browser x --by carol' 'user probe --projects a,b --browser --by ben' 'user probe --like a;b --browser x --by ben' \
+    'user probe --like kyled --owner --by ben' 'user probe --projects a,b --browser x --owner --by ben' 'user probe --projects a,b --owner --owner --by ben' 'user probe --projects a,b --owner --by carol' \
+    'user admin' 'user admin ben' 'user admin lothsahn --by ben' 'user admin ben --by lothsahn' 'user admin ben --by ben --off' \
+    'user admin w1021-test --by ben' 'user admin Ben --by ben' 'user admin ben --by ben extra' \
+    'user link' 'user link kyled' 'user link kyled --by lothsahn' 'user link kyled --by carol' 'user link ben --by ben' 'user link Lothsahn --by ben' \
+    'user link a;b --by ben' 'user link kyled --hours 2x --by ben' 'user link kyled --hours 1000 --by ben' 'user link kyled --by ben extra' \
+    'user link kyled --by ben --hours 2' 'user link kyled --projects light-tree --by ben'; do
     clear_logs
     rc=0
     # shellcheck disable=SC2086 # the words are the arguments
@@ -468,6 +480,15 @@ EOF
   clear_logs
   kpriv user list >/dev/null || fail "priv: user list failed"
   kpriv user delete w1021-test --by lothsahn >/dev/null || fail "priv: user delete failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only')" ] || fail "priv: user list and delete: $(cat "$klib/fffctl.log")"
-  echo "ok: fff-ops-priv user passes list, and delete only for a member login, --by ben or lothsahn, with --members-only; it refuses ben, lothsahn and every other word"
+  kpriv user admin ben --by ben >/dev/null || fail "priv: user admin failed"
+  kpriv user add kyled --projects light-tree --name 'Kyle Daling' --by ben >/dev/null || fail "priv: user add failed"
+  kpriv user add kyled --projects light-tree --by ben >/dev/null || fail "priv: user add without a name failed"
+  kpriv user probe --like kyled --by ben >/dev/null || fail "priv: user probe --like failed"
+  kpriv user probe --projects final-factory,lens-scout --browser master-view --by ben >/dev/null || fail "priv: user probe --browser failed"
+  kpriv user probe --like kyled --browser master-view --by lothsahn >/dev/null || fail "priv: user probe --like --browser failed"
+  kpriv user probe --projects final-factory,wingman --owner --browser picker --by ben >/dev/null || fail "priv: user probe --owner --browser failed"
+  kpriv user link kyled --by ben >/dev/null || fail "priv: user link failed"
+  kpriv user link kyled --hours 48 --by ben >/dev/null || fail "priv: user link --hours failed"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben\nuser probe --projects final-factory,lens-scout --browser master-view --by ben\nuser probe --like kyled --browser master-view --by lothsahn\nuser probe --projects final-factory,wingman --owner --browser picker --by ben\nuser link kyled --by ben\nuser link kyled --hours 48 --by ben')" ] || fail "priv: user list, delete, admin, add, probe, probe --browser and link: $(cat "$klib/fffctl.log")"
+  echo "ok: fff-ops-priv user passes list, delete only for a member login, --by ben or lothsahn, with --members-only, admin only as 'admin ben --by ben', and add, probe (with --browser) and link (--by ben, never ben's or lothsahn's login); it refuses every other word"
 fi

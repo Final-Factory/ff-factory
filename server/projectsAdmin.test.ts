@@ -1,0 +1,105 @@
+// w8913 S2c (docs/multi-project.md §3.1, §4.7): the admin adds and archives projects, and the hub asks root for each cell
+// through a request file that deploy/vm/guest/fffctl `cell apply` answers.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { CELL_PORTS, CELL_ROOT, Projects } from './projects.ts';
+import { CellRequests } from './cellRequests.ts';
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-s2c-'));
+
+test('add: a new project gets a local cell on the lowest free port; a used, reserved or bad id is refused', () => {
+  const dir = tmp();
+  // A record list() leaves out (bad port) still holds its port, and survives the write.
+  fs.writeFileSync(path.join(dir, 'projects.json'), JSON.stringify({ projects: [{ id: 'old', name: 'Old', cell: { port: CELL_PORTS.first } }, { id: 'odd', name: 'Odd', cell: { port: 1 } }] }));
+  const projects = new Projects(dir, () => 'Final Factory');
+  const p = projects.add({ id: 'legal', name: '  Legal\u0007 ', by: 'ben', now: new Date('2026-12-08T00:00:00Z') });
+  assert.deepEqual(p, { id: 'legal', name: 'Legal', cell: { dir: `${CELL_ROOT}/legal`, port: CELL_PORTS.first + 1 }, createdBy: 'ben', createdAt: '2026-12-08T00:00:00.000Z' });
+  assert.deepEqual(projects.cellOf('legal'), { id: 'legal', protocol: 'http:', host: '127.0.0.1', port: CELL_PORTS.first + 1, remote: false });
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'projects.json'), 'utf8'));
+  assert.deepEqual(raw.projects.map((r: { id: string }) => r.id), ['old', 'odd', 'legal'], 'a record the reader leaves out is kept');
+  assert.throws(() => projects.add({ id: 'legal', name: 'Again', by: 'ben' }), /exists already/);
+  assert.throws(() => projects.add({ id: 'odd', name: 'Odd', by: 'ben' }), /exists already/);
+  assert.throws(() => projects.add({ id: 'final-factory', name: 'FF', by: 'ben' }), /exists already/);
+  assert.throws(() => projects.add({ id: 'Bad Id', name: 'Bad', by: 'ben' }), /slug/);
+  assert.throws(() => projects.add({ id: 'blank', name: '   ', by: 'ben' }), /name/);
+  // The VM's own rules (deploy/vm/guest/fff-cell id_problem): fff-<id> fits useradd, and is none of the VM's names.
+  assert.throws(() => projects.add({ id: 'a'.repeat(23), name: 'Long', by: 'ben' }), /at most 22/);
+  assert.ok(projects.add({ id: 'a'.repeat(22), name: 'Long enough', by: 'ben' }));
+  for (const id of ['ops', 'portal', 'update', 'scott-agent']) assert.throws(() => projects.add({ id, name: 'X', by: 'ben' }), /keeps for itself/, id);
+});
+
+test('update: archive takes the tab and the cell away and keeps the record; bringing it back restores both', () => {
+  const dir = tmp();
+  const projects = new Projects(dir, () => 'Final Factory');
+  projects.add({ id: 'legal', name: 'Legal', by: 'ben' });
+  const a = projects.update('legal', { archived: true });
+  assert.equal(a.archived, true);
+  assert.equal(projects.cellOf('legal'), undefined);
+  assert.equal(projects.has('legal'), true, 'grants to an archived project are kept');
+  const b = projects.update('legal', { archived: false, name: 'Legal work' });
+  assert.equal(b.archived, undefined);
+  assert.equal(b.name, 'Legal work');
+  assert.ok(projects.cellOf('legal'));
+  assert.throws(() => projects.update('final-factory', { archived: true }), /hub's own/);
+  assert.throws(() => projects.update('nope', { archived: true }), /no project/);
+});
+
+test("w8913 S3: setMachine assigns a machine with its cap and reserve and unassigns it; assignedTo lists a machine's projects, an archived one left out; never Final Factory's", () => {
+  const dir = tmp();
+  const projects = new Projects(dir, () => 'Final Factory');
+  projects.add({ id: 'legal', name: 'Legal', by: 'ben' });
+  projects.add({ id: 'wingman', name: 'Wingman', by: 'ben' });
+  assert.deepEqual(projects.assignedTo('beast'), [], 'no assignment: nothing');
+  assert.deepEqual(projects.setMachine('legal', 'beast', { cap: 3, reserve: 1 }).machines, { beast: { cap: 3, reserve: 1 } });
+  projects.setMachine('wingman', 'beast', { cap: 2, reserve: 0 });
+  projects.setMachine('wingman', 'm5', { cap: 1, reserve: 1 });
+  assert.deepEqual(projects.assignedTo('beast'), [{ project: 'legal', cap: 3, reserve: 1 }, { project: 'wingman', cap: 2, reserve: 0 }]);
+  assert.deepEqual(projects.assignedTo('m5'), [{ project: 'wingman', cap: 1, reserve: 1 }]);
+  projects.update('legal', { archived: true });
+  assert.deepEqual(projects.assignedTo('beast'), [{ project: 'wingman', cap: 2, reserve: 0 }], 'an archived project has no running cell');
+  assert.equal(projects.setMachine('wingman', 'beast', null).machines?.beast, undefined);
+  assert.equal(projects.setMachine('wingman', 'm5', null).machines, undefined, 'the last one out takes the field with it');
+  assert.deepEqual(projects.assignedTo('m5'), []);
+  assert.throws(() => projects.setMachine('final-factory', 'beast', { cap: 2, reserve: 1 }), /every enrolled machine/);
+  assert.throws(() => projects.setMachine('nope', 'beast', { cap: 2, reserve: 1 }), /no project/);
+});
+
+test('add: the port range ends', () => {
+  const dir = tmp();
+  const all = [];
+  for (let port = CELL_PORTS.first; port <= CELL_PORTS.last; port++) all.push({ id: `p${port}`, name: 'P', cell: { port } });
+  fs.writeFileSync(path.join(dir, 'projects.json'), JSON.stringify({ projects: all }));
+  assert.throws(() => new Projects(dir, () => 'FF').add({ id: 'one-more', name: 'One more', by: 'ben' }), /no free cell port/);
+});
+
+test("cell requests: a request file per cell, 0600, replaced by a newer one; root's answers read once and removed", () => {
+  const dir = tmp();
+  const cells = new CellRequests(dir);
+  cells.request({ action: 'create', id: 'legal', name: 'Legal', port: 7412, publicUrl: 'https://hub.example/p/legal', by: 'ben', at: new Date('2026-12-08T00:00:00Z') });
+  const file = path.join(dir, 'cell-requests', 'legal.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 1, action: 'create', id: 'legal', name: 'Legal', port: 7412, publicUrl: 'https://hub.example/p/legal', by: 'ben', at: '2026-12-08T00:00:00.000Z' });
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(cells.states(), { legal: { pending: 'create' } });
+  cells.request({ action: 'archive', id: 'legal', name: 'Legal', port: 7412, publicUrl: 'https://hub.example/p/legal', by: 'ben' });
+  assert.deepEqual(cells.states(), { legal: { pending: 'archive' } }, 'the newer request replaces the older');
+  assert.throws(() => cells.request({ action: 'create', id: 'final-factory', name: 'FF', port: 7413, publicUrl: 'x', by: 'ben' }), /no cell/);
+  assert.throws(() => cells.request({ action: 'create', id: '../etc', name: 'x', port: 7413, publicUrl: 'x', by: 'ben' }), /no cell/);
+
+  // Root takes the request and answers.
+  fs.rmSync(file);
+  const res = path.join(dir, 'cell-results');
+  fs.mkdirSync(res);
+  fs.writeFileSync(path.join(res, 'legal.json'), JSON.stringify({ v: 1, action: 'archive', id: 'legal', ok: false, error: 'x'.repeat(500), at: '2026-12-08T00:01:00Z' }));
+  fs.writeFileSync(path.join(res, 'other.json'), JSON.stringify({ v: 1, action: 'create', id: 'not-other', ok: true }));
+  fs.writeFileSync(path.join(res, 'notes.txt'), 'ignored');
+  const got = cells.collect();
+  assert.equal(got.length, 1, 'a result naming another cell than its file is left out');
+  assert.equal(got[0].ok, false);
+  assert.equal(got[0].error?.length, 300, 'the reason is capped');
+  assert.deepEqual(fs.readdirSync(res).sort(), ['notes.txt'], 'both results are removed once read; other files are not touched');
+  assert.deepEqual(cells.collect(), []);
+  assert.equal(cells.states().legal.last?.ok, false, "root's last answer is kept for the admin's page");
+});

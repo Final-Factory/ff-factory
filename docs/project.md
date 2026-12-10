@@ -15,7 +15,8 @@ front office. Leave it unset and every brief is Final Factory's, byte for byte (
   "orchestratorBriefFile": "/srv/pack/orchestrator-brief.md",
   "workerBriefFile": "/srv/pack/worker-brief.md",
   "heading": "What should the office work on?",
-  "suggestions": ["Check benefits for tomorrow's appointments", "Send this week's recall messages"]
+  "suggestions": ["Check benefits for tomorrow's appointments", "Send this week's recall messages"],
+  "timerExample": "check tomorrow's schedule every morning at 7"
 }
 ```
 
@@ -24,7 +25,8 @@ front office. Leave it unset and every brief is Final Factory's, byte for byte (
 | `name`, `description` | Final Factory, "a Unity 6 DOTS space automation game …" | The first line of the dispatcher's and each personal orchestrator's brief, and "an isolated sandbox of the `<name>` repo" in the worker's. A name other than Final Factory also names the portal page: the sidebar, in place of the host name, and the tab title. It also names the product "Ryding Factory" on that portal (below). |
 | `unity` | true | false drops the worker brief's "Unity" section. |
 | `community` | true | false drops the worker brief's Discord rules (FFBox, Max, #bug-reports) and the page's Max and FFBox strip. |
-| `heading`, `suggestions` | "What should the factory work on?", Final Factory's chips | The orchestrator page's empty state: its heading and up to 6 suggestion chips. |
+| `heading` | "What should the factory work on?" | The heading of the orchestrator page's empty state. |
+| `suggestions`, `timerExample` | by the project's name (below) | The page's own first lines: up to 6 suggestion chips under that heading, and the standing job the Timers dialog gives as its example when an orchestrator has none. |
 | `integration` | `pull-request` | `local`: no pull requests and no CI. Drops "Waiting on CI" and "Your pull requests", and the Git section tells the worker to commit and land work as "This deployment" says (for example: a person approves a proposal on a card, then the worker merges to main). |
 | `worldBriefFile` | none | Replaces the orchestrators' "what there is" list (sandboxes, machines, standing agents, FFBox, Max, the intake) with the job's own; the "Your tools" line stays. |
 | `orchestratorBriefFile` | none | Appended to both orchestrators' briefs as "## This deployment". |
@@ -32,6 +34,20 @@ front office. Leave it unset and every brief is Final Factory's, byte for byte (
 
 Brief paths resolve against the app folder (absolute paths are fine). A file that cannot be read is logged once and
 leaves its brief as it was.
+
+**A project's home is its own** (w8938). Without `suggestions` and `timerExample`, what the page offers goes by the
+project's name, the same test as the product's name below (shared/projectHome.ts):
+
+| The project | Chips | Timers example |
+|---|---|---|
+| Final Factory (no `name`, or that name) | "What's running, and what needs me?", "Start work on spec 098", "Play the tutorial single-player and log the bugs", "Read the Discord forums and find bugs" | "check FFBox for new desync PRs every hour" |
+| Any other | "What's running, and what needs me?", "What changed since yesterday?", "What should I look at first?", "What can you do here?" | "tell me every morning at 9 what changed overnight" |
+
+A project the hub creates holds its name and nothing else (docs/multi-project.md), so it gets the second row until its
+owners write lines of its own. Each key wins by itself: chips with no `timerExample` keep the neutral example. The page
+applies the rule, not the server: one build of the page serves every project, a project's own server may be older than
+it, and a cell's tab whose state names no project still counts as "any other" (web/src/brand.ts `pageProject`). Tests:
+`server/project.test.ts`, `e2e/projectHome.spec.ts`.
 
 What it does not do yet: the shared rule blocks (processes, disk, shell steps, evidence) still speak of the game in
 places ("a game player left running", "a Steam branch"), and `read_rules` topics are Final Factory's. A job's

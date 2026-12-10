@@ -1,0 +1,363 @@
+// The project registry (w8913, docs/multi-project.md §3.1): the hub's own project (Final Factory, this process) and, from
+// stage S2, each project that runs as a cell. Kept in <dataDir>/projects.json; absent means the hub's project only.
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { HUB_PROJECT, PROJECT_ID, type Auth } from './auth.ts';
+import { checkObject, readJsonCached, readJsonDurable, statKey, writeJsonDurable } from './durable.ts';
+import type { UserRole } from '../shared/types.ts';
+
+/** Where a project's cell runs (§3.1): a local cell on a loopback port, or a remote one at a URL (§4.6). */
+export interface CellPlace {
+  /** The cell's folder on the VM (§4.7); not read by the proxy. */
+  dir?: string;
+  /** A local cell: its port on 127.0.0.1. */
+  port?: number;
+  /** A remote cell: http(s)://<tailnet address>:<port>. */
+  url?: string;
+  /**
+   * w8913 S5a: the enrolled machine a remote cell runs on (an instance put under the hub in place). Its daemon is sent the
+   * hub's secret of the cell (`cell_secret`, machine/cellSecrets.ts).
+   */
+  machine?: string;
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  /** The hub's own project: this process, its config.project. */
+  builtIn?: true;
+  /** Archived: no tab, no cell, its folder kept (S2). */
+  archived?: boolean;
+  cell?: CellPlace;
+  /** The GitHub login its workers push as, and the name of a vault entry in the project's own vault (§3.4); never a token. */
+  github?: { login: string; token?: string };
+  /** The computers that take its work, each with a cap and a reserve (§5, §7). */
+  machines?: Record<string, { cap?: number; reserve?: number }>;
+  createdBy?: string;
+  createdAt?: string;
+  /**
+   * w8913 S5a (§9.1 step 3): the hub still has to bring in the logins the instance had before it became this cell (their
+   * password hashes, GET /internal/logins). Cleared once they are in.
+   */
+  importLogins?: boolean;
+}
+
+/** S3 (§7): a machine's share for a project when the admin names none. */
+export const PROJECT_CAP = 2;
+export const PROJECT_RESERVE = 1;
+
+/** A project as one person's tab bar shows it. */
+export interface ProjectTab {
+  id: string;
+  name: string;
+  role: UserRole;
+  /** Where its page is: "/" for the hub's project, "/p/<id>/" for a cell. */
+  path: string;
+  /** w8913 S2c: how many things wait on this login there (its "Waiting on you"); absent when its cell has not said lately. */
+  waiting?: number;
+}
+
+/** Where the hub reaches a routable cell. */
+export interface CellTarget {
+  id: string;
+  protocol: 'http:' | 'https:';
+  host: string;
+  port: number;
+  /** A remote cell (cell.url), not one on this machine's loopback. */
+  remote: boolean;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const count = (v: unknown) => v === undefined || (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 1000);
+
+/** Why a cell.url is refused, or undefined: http or https, a host and a port, nothing else. */
+export function checkCellUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return 'cell.url is a string';
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return 'cell.url is not a URL';
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'cell.url is http or https only';
+  if (u.username || u.password || u.search || u.hash || (u.pathname !== '/' && u.pathname !== '')) return 'cell.url is a scheme, a host and a port, nothing more';
+  if (!u.hostname) return 'cell.url has no host';
+  return undefined;
+}
+
+/** Why a registry record is refused (it is then left out, fail closed), or undefined when it is good (§3.1). */
+export function checkProject(p: unknown): string | undefined {
+  if (!isObj(p)) return 'not an object';
+  if (typeof p.id !== 'string' || !PROJECT_ID.test(p.id)) return 'id is a slug: 2-32 lowercase letters, digits and -';
+  if (p.id === HUB_PROJECT) return `${HUB_PROJECT} is reserved for the hub`;
+  if (typeof p.name !== 'string' || !p.name.trim()) return 'name is a non-empty string';
+  if (p.archived !== undefined && typeof p.archived !== 'boolean') return 'archived is true or false';
+  if (p.builtIn !== undefined) return 'only the hub is builtIn';
+  if (p.cell !== undefined && p.cell !== null) {
+    if (!isObj(p.cell)) return 'cell is an object';
+    const c = p.cell;
+    if (c.dir !== undefined && c.dir !== null && (typeof c.dir !== 'string' || !path.isAbsolute(c.dir))) return 'cell.dir is an absolute path';
+    if (c.port !== undefined && c.port !== null && (!Number.isInteger(c.port) || (c.port as number) < 1024 || (c.port as number) > 65535)) return 'cell.port is a loopback port, 1024-65535';
+    if (c.url !== undefined && c.url !== null) {
+      const why = checkCellUrl(c.url);
+      if (why) return why;
+    }
+    if (c.port != null && c.url != null) return 'cell has a port (a local cell) or a url (a remote one), not both';
+    if (c.machine !== undefined && c.machine !== null && (typeof c.machine !== 'string' || !/^[\w-]{1,64}$/.test(c.machine))) return 'cell.machine is a machine id';
+    if (c.machine != null && c.url == null) return 'cell.machine is the machine of a remote cell (one with a url)';
+  }
+  if (p.importLogins !== undefined && typeof p.importLogins !== 'boolean') return 'importLogins is true or false';
+  if (p.github !== undefined && p.github !== null) {
+    if (!isObj(p.github) || typeof p.github.login !== 'string' || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(p.github.login)) return 'github.login is a GitHub login';
+    if (p.github.token !== undefined && (typeof p.github.token !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(p.github.token))) return 'github.token is the name of a vault entry';
+  }
+  if (p.machines !== undefined && p.machines !== null) {
+    if (!isObj(p.machines)) return 'machines is an object of machine id to { cap, reserve }';
+    for (const [id, m] of Object.entries(p.machines)) {
+      if (!/^[\w-]{1,64}$/.test(id) || !isObj(m) || !count(m.cap) || !count(m.reserve)) return `machines.${id.slice(0, 40)}: { cap, reserve }, each a whole number`;
+    }
+  }
+  if (p.createdBy !== undefined && typeof p.createdBy !== 'string') return 'createdBy is a login name';
+  if (p.createdAt !== undefined && (typeof p.createdAt !== 'string' || Number.isNaN(Date.parse(p.createdAt)))) return 'createdAt is a date';
+  return undefined;
+}
+
+export class Projects {
+  private readonly file: string;
+  private readonly hubName: () => string;
+  /** The refusals already logged, so a bad record warns once, not on every read. */
+  private readonly warned = new Set<string>();
+  constructor(dataDir: string, hubName: () => string) {
+    this.file = path.join(dataDir, 'projects.json');
+    this.hubName = hubName;
+  }
+
+  /** Every project, the hub's first; the hub's name is always its config.project's. A record that fails checkProject is left out. */
+  list(): ProjectRecord[] {
+    // Read for every request the hub proxies: parsed again only when the file changed (S2a review L7).
+    const raw = readJsonCached<{ projects?: unknown[] }>(this.file, { check: checkObject });
+    const rest: ProjectRecord[] = [];
+    const seen = new Set<string>();
+    for (const p of Array.isArray(raw?.projects) ? raw.projects : []) {
+      // S1 (before §3.1's fields) left a reserved or malformed id out quietly; it still does.
+      if (!isObj(p) || typeof p.id !== 'string' || !PROJECT_ID.test(p.id) || p.id === HUB_PROJECT || typeof p.name !== 'string') continue;
+      const why = checkProject(p);
+      if (why || seen.has(p.id)) {
+        const line = `projects.json: project "${p.id}" left out: ${why ?? 'its id is listed twice'}`;
+        if (!this.warned.has(line)) {
+          this.warned.add(line);
+          console.warn(line);
+        }
+        continue;
+      }
+      seen.add(p.id);
+      rest.push(p as unknown as ProjectRecord);
+    }
+    return [{ id: HUB_PROJECT, name: this.hubName(), builtIn: true }, ...rest];
+  }
+
+  /** The projects a login may enter, in the registry's order, without archived ones. */
+  tabsFor(auth: Auth, username: string): ProjectTab[] {
+    const out: ProjectTab[] = [];
+    for (const p of this.list()) {
+      if (p.archived) continue;
+      const role = auth.roleIn(username, p.id);
+      if (role) out.push({ id: p.id, name: p.name, role, path: p.builtIn ? '/' : `/p/${p.id}/` });
+    }
+    return out;
+  }
+
+  /** Whether a project id names a project (archived ones included: a grant to it is kept). */
+  has(id: string): boolean {
+    return this.list().some((p) => p.id === id);
+  }
+
+  /** Every project that has a cell the hub can reach now: not the hub, not archived, with a port or a url. */
+  cells(): CellTarget[] {
+    const out: CellTarget[] = [];
+    for (const p of this.list()) {
+      const t = cellTargetOf(p);
+      if (t) out.push(t);
+    }
+    return out;
+  }
+
+  /**
+   * S2c: add a project the admin made (§3.1, §4.7): a local cell on the VM, in /srv/fff/projects/<id>, on the lowest free
+   * port of CELL_PORTS. Refuses an id that exists (an archived one too: unarchive it instead) and a full port range.
+   * S5a (§4.6, §9.1): with `url` and `machine`, a portal already running on that machine becomes the project's remote cell,
+   * and the hub brings in its logins once it answers as one.
+   */
+  add(p: { id: string; name: string; by: string; now?: Date; url?: string; machine?: string }): ProjectRecord {
+    const name = p.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
+    const records = this.raw();
+    if (p.id === HUB_PROJECT || records.some((r) => isObj(r) && r.id === p.id)) throw new Error(`the project "${p.id}" exists already`);
+    const idWhy = cellIdProblem(p.id);
+    if (idWhy) throw new Error(idWhy);
+    if (p.url !== undefined || p.machine !== undefined) {
+      if (!p.url || !p.machine) throw new Error('a portal on another computer needs both its address and the machine it runs on');
+      const url = p.url.trim().replace(/\/+$/, '');
+      const taken = records.find((r) => isObj(r) && isObj(r.cell) && typeof r.cell.url === 'string' && r.cell.url.replace(/\/+$/, '') === url);
+      if (taken) throw new Error(`that address is the cell of "${String((taken as Record<string, unknown>).id)}" already`);
+      const rec: ProjectRecord = { id: p.id, name, cell: { url, machine: p.machine }, importLogins: true, createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
+      const why = checkProject(rec);
+      if (why) throw new Error(why);
+      this.write([...records, rec]);
+      return rec;
+    }
+    const used = new Set(records.map((r) => (isObj(r) && isObj(r.cell) ? r.cell.port : undefined)).filter((x) => typeof x === 'number'));
+    let port = CELL_PORTS.first;
+    while (used.has(port) && port <= CELL_PORTS.last) port++;
+    if (port > CELL_PORTS.last) throw new Error(`no free cell port in ${CELL_PORTS.first}-${CELL_PORTS.last}`);
+    const rec: ProjectRecord = { id: p.id, name, cell: { dir: `${CELL_ROOT}/${p.id}`, port }, createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
+    const why = checkProject(rec);
+    if (why) throw new Error(why);
+    this.write([...records, rec]);
+    return rec;
+  }
+
+  /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back. */
+  update(id: string, patch: { name?: string; archived?: boolean; importLogins?: boolean }): ProjectRecord {
+    if (id === HUB_PROJECT) throw new Error(`${HUB_PROJECT} is the hub's own project`);
+    const records = this.raw();
+    const i = records.findIndex((r) => isObj(r) && r.id === id);
+    if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
+    const rec = { ...(records[i] as Record<string, unknown>) };
+    if (patch.name !== undefined) rec.name = patch.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
+    if (patch.archived === true) rec.archived = true;
+    else if (patch.archived === false) delete rec.archived;
+    if (patch.importLogins === true) rec.importLogins = true;
+    else if (patch.importLogins === false) delete rec.importLogins;
+    const why = checkProject(rec);
+    if (why) throw new Error(why);
+    records[i] = rec;
+    this.write(records);
+    return rec as unknown as ProjectRecord;
+  }
+
+  /**
+   * S3 (§5, §7): assign a machine to a project with its cap and reserve, or unassign it (`null`). Never Final Factory's: its
+   * machines are every enrolled one, and its daemons are the parents.
+   */
+  setMachine(id: string, machine: string, share: { cap: number; reserve: number } | null): ProjectRecord {
+    if (id === HUB_PROJECT) throw new Error(`${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
+    const records = this.raw();
+    const i = records.findIndex((r) => isObj(r) && r.id === id);
+    if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
+    const rec = { ...(records[i] as Record<string, unknown>) };
+    const machines = { ...(isObj(rec.machines) ? (rec.machines as Record<string, unknown>) : {}) };
+    if (share) machines[machine] = { cap: share.cap, reserve: share.reserve };
+    else delete machines[machine];
+    if (Object.keys(machines).length) rec.machines = machines;
+    else delete rec.machines;
+    const why = checkProject(rec);
+    if (why) throw new Error(why);
+    records[i] = rec;
+    this.write(records);
+    return rec as unknown as ProjectRecord;
+  }
+
+  /** S3: the projects a machine is assigned to, each with its cap and reserve (archived ones left out: their cells are stopped). */
+  assignedTo(machine: string): { project: string; cap: number; reserve: number }[] {
+    const out: { project: string; cap: number; reserve: number }[] = [];
+    for (const p of this.list()) {
+      const m = p.machines?.[machine];
+      if (p.builtIn || p.archived || !m) continue;
+      out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE });
+    }
+    return out;
+  }
+
+  /** S5a: the remote cells a machine runs (cell.machine), archived ones left out. */
+  remoteOn(machine: string): ProjectRecord[] {
+    return this.list().filter((p) => !p.builtIn && !p.archived && p.cell?.url && p.cell.machine === machine);
+  }
+
+  /** The file's records as they are, the ones list() leaves out included: a write never drops what it cannot read. */
+  private raw(): unknown[] {
+    const raw = readJsonDurable<{ projects?: unknown[] }>(this.file, { check: checkObject });
+    return Array.isArray(raw?.projects) ? [...raw.projects] : [];
+  }
+
+  private write(projects: unknown[]) {
+    const raw = readJsonDurable<Record<string, unknown>>(this.file, { check: checkObject }) ?? {};
+    writeJsonDurable(this.file, { ...raw, projects }, { indent: 2, mode: 0o600 });
+  }
+
+  /** Where the cell of `id` is, or undefined when there is no such routable cell (§4.2's "no such project"). */
+  cellOf(id: string): CellTarget | undefined {
+    return this.cells().find((c) => c.id === id);
+  }
+}
+
+function cellTargetOf(p: ProjectRecord): CellTarget | undefined {
+  if (p.builtIn || p.archived || !p.cell) return undefined;
+  if (typeof p.cell.port === 'number') return { id: p.id, protocol: 'http:', host: '127.0.0.1', port: p.cell.port, remote: false };
+  if (typeof p.cell.url === 'string') {
+    const u = new URL(p.cell.url);
+    const port = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
+    // A bracketed IPv6 host is given to http.request without its brackets.
+    const host = u.hostname.replace(/^\[(.*)\]$/, '$1');
+    return { id: p.id, protocol: u.protocol as 'http:' | 'https:', host, port, remote: !(net.isIP(host) && /^(127\.|::1$)/.test(host)) };
+  }
+  return undefined;
+}
+
+/** S2c: where a local cell's folder is on the VM (§4.7), and the loopback ports the hub gives new cells. */
+export const CELL_ROOT = '/srv/fff/projects';
+export const CELL_PORTS = { first: 7411, last: 7499 } as const;
+/** The longest id a new cell takes: its VM account fff-<id>, and a later fff-<id>-agent, must fit useradd's 32. */
+export const CELL_ID_MAX = 22;
+/** Names the VM keeps for its own accounts and units (deploy/vm/guest/fff-cell id_problem): fff-<id> must not be one. */
+const VM_RESERVED = new Set(['agent', 'ops', 'build', 'portal', 'cell', 'cells', 'vault', 'backup', 'health', 'update']);
+
+/** Why a new project cannot have this id as a cell, or undefined: the same rules as fff-cell's id_problem. */
+export function cellIdProblem(id: string): string | undefined {
+  if (!PROJECT_ID.test(id)) return 'the id is a slug: 2-22 lowercase letters, digits and -';
+  if (id === HUB_PROJECT) return `${HUB_PROJECT} is reserved for the hub`;
+  if (id.length > CELL_ID_MAX) return `the id is at most ${CELL_ID_MAX} characters`;
+  if (VM_RESERVED.has(id) || id.endsWith('-agent')) return `"${id}" is a name the server keeps for itself`;
+  return undefined;
+}
+
+/** The cell secrets read, by file, with the file's statKey when read. */
+const secretReads = new Map<string, { key: string; value: string }>();
+
+/** A cell secret: 32 random bytes as 64 hex digits (§3.3). */
+export const CELL_SECRET = /^[0-9a-f]{64}$/;
+
+/**
+ * The hub's copy of a cell's secret (§3.3): `<secrets dir>/cells/<id>`, created on first use with 32 random bytes as hex,
+ * mode 0600, in a folder of mode 0700. A file that holds anything else is refused, not replaced.
+ */
+export function cellSecret(secretsDir: string, id: string): string {
+  if (!PROJECT_ID.test(id) || id === HUB_PROJECT) throw new Error(`no cell "${id.slice(0, 40)}"`);
+  const dir = path.join(secretsDir, 'cells');
+  const file = path.join(dir, id);
+  const read = () => {
+    // Read for every request the hub proxies: read again only when the file changed (S2a review L7).
+    const key = statKey(file);
+    const hit = secretReads.get(file);
+    if (hit && hit.key === key) return hit.value;
+    const s = fs.readFileSync(file, 'utf8').trim();
+    if (!CELL_SECRET.test(s)) throw new Error(`${file} is not a cell secret (64 hex digits)`);
+    if (statKey(file) === key) secretReads.set(file, { key, value: s });
+    return s;
+  };
+  try {
+    return read();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.writeFileSync(file, `${randomBytes(32).toString('hex')}\n`, { flag: 'wx', mode: 0o600 });
+    console.log(`w8913: made the hub's secret for the cell "${id}" (${file}, mode 0600)`);
+  } catch (e) {
+    // Another call made it first: read that one.
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+  }
+  return read();
+}

@@ -162,6 +162,8 @@ export const TOOL_MANIFEST = {
   // admin
   set_app_config: { group: 'admin', kinds: [D, P, R] },
   set_ffbox_config: { group: 'admin', kinds: [D, P] },
+  portal_action: { group: 'admin', kinds: [P] },
+  ask_project: { group: 'admin', kinds: [P] },
   request_app_update: { group: 'admin', kinds: [D, R] },
   republish_public: { group: 'admin', kinds: [D, R] },
   // standing

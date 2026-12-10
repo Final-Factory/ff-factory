@@ -211,6 +211,12 @@ export interface PoolView {
   nearReset?: boolean;
   /** `retired` by the token's own weekly cap (w2785): kept for its person, so no use-it-up pick (orchestrator, ops worker) takes it either. */
   capped?: boolean;
+  /**
+   * w8924: Claude refused the token itself (an auth or entitlement refusal, UsageTracker.markRefused). Its state is `exhausted`,
+   * so every role's pick (workers, orchestrators' use-it-up, the ops worker, the dispatcher) skips it and its agents move, but
+   * it is shown as `pool:refused` with the reason, and it has no reset: a person clears it.
+   */
+  refused?: boolean;
 }
 
 /** Whether running processes on a token in this view move off it at their next message (w1375): retired (the cap included) or used up. */
@@ -220,7 +226,7 @@ export const outOfPool = (v: PoolView): boolean => v.state === 'retired' || v.st
 export const usable = (v: PoolView): boolean => v.state === 'ok' || (v.state === 'one-at-a-time' && !v.slotTaken);
 
 /** The label under a pooled token (w979, lothsahn): `pool:ok`, `pool:one-at-a-time`, `pool:held` ..., then ` priority` for the one the picker would choose now. */
-export const poolLabel = (v: PoolView, priority = false): string => `pool:${v.state}${priority ? ' priority' : ''}`;
+export const poolLabel = (v: PoolView, priority = false): string => `pool:${v.refused ? 'refused' : v.state}${priority ? ' priority' : ''}`;
 
 /** The meters of a token: a plan with no 5-hour window counts 0% on it (w2709), a meter with no reading the 50% default. */
 export function metersOf(u: PlanUsage | undefined): { session: number; weekly: number; known: boolean; noSessionLimit: boolean; sessionResetsAt?: string; weeklyResetsAt?: string } {
@@ -256,6 +262,11 @@ export function judge(t: PoolToken, limits: PoolLimits, now: number = Date.now()
   const capText = cap !== undefined ? ` (cap ${cap}%)` : '';
   const numbers = `${m.noSessionLimit ? '' : `5-hour ${read(t.usage?.session, m.session)}, `}weekly ${read(t.usage?.weekly, m.weekly)}${capText}${t.usage?.reading ? ` [${t.usage.reading.kind} reading: ${t.usage.reading.why}]` : ''}`;
   const meters = m.known ? numbers : `no numbers yet: 5-hour and weekly unknown (counted as 50%, placed after every token with a reading)${capText}`;
+  // w8924: refused by Claude itself (organization disabled, subscription revoked, token revoked): unusable whatever the meters say.
+  if (t.usage?.refused) {
+    const why = `refused by Claude since ${t.usage.refused.at.slice(0, 16).replace('T', ' ')}Z (${t.usage.refused.why}): unusable for every job until a person clears it (clear_token_mark, Refresh usage) or rotates the token`;
+    return { ...base, state: 'exhausted', refused: true, why, shown: why };
+  }
   if (m.weekly >= 100 || m.session >= 100) {
     const until = m.weekly >= 100 ? m.weeklyResetsAt : m.sessionResetsAt;
     const why = `${numbers}: used up until ${clock(until)}`;

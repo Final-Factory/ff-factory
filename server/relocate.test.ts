@@ -138,8 +138,9 @@ test('relocate: which URL a daemon dials, which URLs it takes, and its daemon.js
   assert.deepEqual([0, 1, 2, 3].map((n) => dialUrl(cfg, n, at + 600_000, 600_000)), ['https://vm.example.ts.net', 'https://beast.example.ts.net', 'https://vm.example.ts.net', 'https://beast.example.ts.net'], 'then both, taking turns');
   assert.equal(dialUrl({ ...cfg, relocatedAt: 'garbage' }, 1, at + 600_000, 600_000), 'https://vm.example.ts.net', 'no valid time: the new one only');
 
-  for (const ok of ['https://beast.tailedfcad.ts.net', 'http://127.0.0.1:8790', 'https://fff.example.ts.net:443']) assert.equal(relocateProblem(ok), undefined, ok);
-  for (const bad of ['', 'beast', 'ws://beast', 'https://beast/x', 'https://beast?a=1', 'https://', 'http://a b']) assert.match(relocateProblem(bad) ?? '', /not a portal base URL|not a URL/, bad);
+  for (const ok of ['https://beast.tailedfcad.ts.net', 'http://127.0.0.1:8790', 'https://fff.example.ts.net:443', 'https://fff.example.ts.net/p/light-tree']) assert.equal(relocateProblem(ok), undefined, ok);
+  for (const bad of ['', 'beast', 'ws://beast', 'https://beast/x', 'https://beast?a=1', 'https://', 'http://a b', 'https://beast/p/', 'https://beast/p/Wingman', 'https://beast/p/wingman/', 'https://beast/p/wingman/x', 'https://beast/q/wingman'])
+    assert.match(relocateProblem(bad) ?? '', /not a portal base URL|not a URL/, bad);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-relocate-cfg-'));
   try {

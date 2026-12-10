@@ -1,22 +1,27 @@
 [Unit]
-Description=FF Factory agent: Claude Code as @AGENT_USER@ for the portal (w5598)
+Description=FF Factory agent: Claude Code as @AGENT_USER@ for the portal in @PORTAL_DIR@ (w5598)
 Documentation=https://github.com/Final-Factory/ff-factory/blob/main/docs/vault.md
-Requires=fff-agent-views.service
-After=fff-agent-views.service network-online.target
-# Never longer than its portal: fff-portal.service stops every instance at its stop and before its start (w5651).
+Requires=@AGENT_UNIT@-views.service
+After=@AGENT_UNIT@-views.service network-online.target
+# Never longer than its portal: fff-portal.service stops every instance at its stop and before its start (w5651), and a
+# project cell's fff-cell@<id>.service its own (w8913).
 
+# Rendered by install.sh as the hub's fff-agent@.service (its portal's folder the whole tree), and by fff-cell for each
+# project cell as fff-<id>-agent@.service (its portal's folder projects/<id>), whose name never matches fff-agent@*.service
+# (w8913 S2c, docs/multi-project.md 4.7).
 [Service]
 Type=simple
 User=@AGENT_USER@
 Group=@AGENT_USER@
-# One connection to fff-agent.socket: the portal's header, then Claude Code's stream on the same socket. Any failure before
-# the launcher's OK (this unit not starting included) and the portal starts that agent as fff, as before, and alerts.
+# One connection to @AGENT_UNIT@.socket: the portal's header, then Claude Code's stream on the same socket. Any failure
+# before the launcher's OK (this unit not starting included) and the hub's portal starts that agent as fff, as before, and
+# alerts; a cell's portal starts nothing and alerts (w8913, "no fallback").
 ExecStart=@FFF_LIB@/fff-agent-launch
-Environment=FFF_ROOT=@FFF_ROOT@ AGENT_ROOT=@AGENT_ROOT@
+Environment=FFF_ROOT=@FFF_ROOT@ AGENT_ROOT=@AGENT_ROOT@ PORTAL_DIR=@PORTAL_DIR@ AGENT_UNIT=@AGENT_UNIT@
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
-SyslogIdentifier=fff-agent
+SyslogIdentifier=@AGENT_UNIT@
 TimeoutStopSec=15
 WorkingDirectory=@AGENT_ROOT@
 UMask=0077
@@ -25,8 +30,8 @@ RestrictSUIDSGID=yes
 # Its own processes alone in /proc (ProtectProc=, PrivatePIDs=); the rest of the file system read-only.
 ProtectProc=invisible
 ProtectSystem=strict
-# Its own pid namespace too (systemd 257+; resolute has 259): ProtectProc=invisible hides no fff-agent instance from
-# another, both being @AGENT_USER@'s (w5841). fff-agent-launch is pid 1 there and passes systemd's TERM on.
+# Its own pid namespace too (systemd 257+; resolute has 259): ProtectProc=invisible hides no instance from another, all
+# being @AGENT_USER@'s (w5841). fff-agent-launch is pid 1 there and passes systemd's TERM on.
 PrivatePIDs=yes
 ProtectHome=yes
 PrivateTmp=yes
@@ -34,16 +39,17 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
-# The portal's tree is an empty folder here but for the views fff-agent-views mounted (idmapped: fff's files show as
-# @AGENT_USER@'s). Never the secrets folder, the portal's home beyond Claude Code's folder, nor /etc/fff (the vault key:
-# 0600 root, which @AGENT_USER@ cannot read anyway).
+# The portals' tree is an empty folder here but for the release and the views @AGENT_UNIT@-views mounted (idmapped: the
+# portal account's files show as @AGENT_USER@'s). Never the secrets folder, the portal's home beyond Claude Code's
+# folder, nor /etc/fff (the vault keys: 0600 root, which @AGENT_USER@ cannot read anyway); for a cell, nothing of the
+# hub's folders nor of another cell's.
 TemporaryFileSystem=@FFF_ROOT@:mode=0755
-BindReadOnlyPaths=/run/fff-agent-views/app:@FFF_ROOT@/app /run/fff-agent-views/base:@BASE_PATH@ /run/fff-agent-views/config:@FFF_ROOT@/config /run/fff-agent-views/data:@FFF_ROOT@/data
-BindPaths=/run/fff-agent-views/claude:@FFF_ROOT@/home/.claude /run/fff-agent-views/memory:@FFF_ROOT@/data/orchestrator-memory
+BindReadOnlyPaths=@AGENT_VIEWS@/app:@FFF_ROOT@/app @AGENT_VIEWS@/base:@BASE_PATH@ @AGENT_VIEWS@/config:@PORTAL_DIR@/config @AGENT_VIEWS@/data:@PORTAL_DIR@/data
+BindPaths=@AGENT_VIEWS@/claude:@PORTAL_DIR@/home/.claude @AGENT_VIEWS@/memory:@PORTAL_DIR@/data/orchestrator-memory
 # Inside the views, never a Claude login a person may have left in the portal's home (.credentials.json: the claude view
 # is read-write) nor the push private key (vapid.json, in the data view); "-": absent, nothing to hide (w5841).
 # fff-agent-launch's fence probe (fffctl fence-check) opens both from in here.
-InaccessiblePaths=-@FFF_ROOT@/home/.claude/.credentials.json -@FFF_ROOT@/data/vapid.json
-ReadWritePaths=@AGENT_ROOT@ @FFF_ROOT@/home/.claude @FFF_ROOT@/data/orchestrator-memory
+InaccessiblePaths=-@PORTAL_DIR@/home/.claude/.credentials.json -@PORTAL_DIR@/data/vapid.json
+ReadWritePaths=@AGENT_ROOT@ @PORTAL_DIR@/home/.claude @PORTAL_DIR@/data/orchestrator-memory
 TasksMax=512
 CPUWeight=80

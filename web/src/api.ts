@@ -1,3 +1,4 @@
+import { at, atOrHub, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
 import { SOCKET_PING_MS } from '../../shared/types';
 import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
 import type {
@@ -31,10 +32,12 @@ import type {
   StartSessionRequest,
   TranscriptEvent,
   VaultEntryMeta,
+  VaultLending,
   VaultView,
   AgySignInView,
   AgyAccountHealth,
   WorkPriority,
+  UserRole,
 } from '../../shared/types';
 import type { TranscribeRequest, TranscribeResult, VoiceStatus } from '../../shared/voice';
 import type { SpendReportReply, SpendRequestReply, SpendSummaryReply } from '../../shared/spend';
@@ -61,21 +64,79 @@ export function setUnauthorizedHandler(fn: () => void) {
 /** For requests made outside request() (the attachment uploader's XMLHttpRequest). */
 export const notifyUnauthorized = () => onUnauthorized();
 
+/** w8913: the portal's answer to a login with no grant to this page's project (server/index.ts, the /api gate). */
+export const NO_ACCESS = 'no access to this project';
+/** Called when a request comes back 403 NO_ACCESS: the login is good, but not for this project. */
+let onNoAccess: () => void = () => {};
+export function setNoAccessHandler(fn: () => void) {
+  onNoAccess = fn;
+}
+
+/** w8913: the hub's answer for a project that does not exist or that this login holds no grant to (§4.2, F15). */
+export const NO_PROJECT = 'no such project';
+/**
+ * w8913: called when this page's project does not answer: its cell is not running (the hub's 502, 503 or 504), or the
+ * hub holds no proxy for it yet. Only on a cell's page; Final Factory's page is the hub itself.
+ */
+let onProjectDown: (opening: boolean) => void = () => {};
+/** w8913: the hub's answer while a project's cell has not heard of this login yet: the page waits, it never signs in again. */
+export const GETTING_READY = 'project getting ready';
+export function setProjectDownHandler(fn: (opening: boolean) => void) {
+  onProjectDown = fn;
+}
+
+/** A promise that never settles: the answer to a read the page no longer wants (it moved to another project). */
+const never = <T>(): Promise<T> => new Promise<T>(() => {});
+
+/** w8913: aborted when the page moves to another project, so a megabyte state of the last one stops downloading. */
+let switchCtl = new AbortController();
+const switchSignal = () => switchCtl.signal;
+onBaseChange(() => {
+  switchCtl.abort();
+  switchCtl = new AbortController();
+});
+
+/** Either signal aborts; the timeout alone on a browser without AbortSignal.any (Safari before 17.4). */
+function oneSignal(a: AbortSignal | undefined, b: AbortSignal | undefined): AbortSignal | undefined {
+  if (!a || !b) return a ?? b;
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([a, b]) : a;
+}
+
+/** `path`: built with at() (this page's project) or hub() (the hub's own routes), web/src/base.ts. */
 async function request<T>(method: string, path: string, body?: unknown, opts: { keepalive?: boolean; timeoutMs?: number } = {}): Promise<T> {
-  const res = await fetch(path, {
-    method,
-    keepalive: opts.keepalive,
-    signal: opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined,
-    credentials: 'same-origin',
-    // Every write is JSON, even an empty one: the server refuses other content types (CSRF).
-    headers: method === 'GET' ? undefined : { 'Content-Type': 'application/json' },
-    body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
-  });
+  // A call to the hub's own routes from a cell's page says nothing about the cell: a refusal there does not close the page.
+  const mine = !BASE || path.startsWith(`${BASE}/`);
+  // w8913: a read of this project's that is still on its way when the page switches to another project is dropped: it
+  // never settles, so no caller lays one project's answer on the next one's page (a write still goes: it was sent).
+  const from = BASE;
+  const scoped = BASE ? mine : !isHubPath(path);
+  const switched = () => scoped && BASE !== from;
+  const signal = oneSignal(opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined, scoped && method === 'GET' ? switchSignal() : undefined);
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      keepalive: opts.keepalive,
+      signal,
+      credentials: 'same-origin',
+      // Every write is JSON, even an empty one: the server refuses other content types (CSRF).
+      headers: method === 'GET' ? undefined : { 'Content-Type': 'application/json' },
+      body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+    });
+  } catch (e) {
+    if (switched()) return never();
+    throw e;
+  }
+  if (switched()) return never();
   if (res.status === 401) {
-    if (path !== '/api/login') onUnauthorized();
+    if (path !== hub('/api/login')) onUnauthorized();
     throw new UnauthorizedError();
   }
-  const text = await res.text();
+  const text = await res.text().catch((e: unknown) => {
+    if (switched()) return '';
+    throw e;
+  });
+  if (switched()) return never();
   let data: unknown = undefined;
   if (text) {
     try {
@@ -87,6 +148,10 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
     if (data && typeof data === 'object' && 'error' in data) msg = String((data as { error: unknown }).error);
+    if (res.status === 403 && msg === NO_ACCESS) {
+      if (mine) onNoAccess();
+    } else if (BASE && mine && res.status === 404 && msg === NO_PROJECT) onNoAccess();
+    else if (BASE && mine && res.status >= 502 && res.status <= 504) onProjectDown(msg === GETTING_READY);
     else if (typeof data === 'string' && data) msg = data.slice(0, 300);
     throw new ApiError(res.status, msg);
   }
@@ -94,6 +159,17 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
 }
 
 const enc = encodeURIComponent;
+
+/** w8913: a project as one person's tab bar shows it (server/projects.ts ProjectTab). */
+export type ProjectTab = { id: string; name: string; role: UserRole; path: string; waiting?: number };
+/** Who this login is: role absent when it holds no grant to this page's project; projects, the ones it may enter. */
+export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
+/** A login with every grant (server/auth.ts AccountInfo). */
+export type Account = { userId: string; displayName: string; admin: boolean; projects: Record<string, UserRole> };
+export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number }> };
+/** w8913 S2c: a cell's request root has not taken yet, and root's last answer. */
+export type CellState = { pending?: 'create' | 'archive'; last?: { action: 'create' | 'archive'; ok: boolean; error?: string; at: string } };
+export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState> };
 
 /** One of a machine's sandboxes (the portal holds none itself, w510; a machine alone, its main clone, is refused, w536). */
 export type BranchTarget = { machine: string; sandbox?: string };
@@ -153,161 +229,168 @@ export interface DevicesView {
 
 export const api = {
   /** pending: the password was right, but this browser waits for an owner's approval (HTTP 202, no session). */
-  login: (username: string, password: string) => request<{ username?: string; pending?: boolean; error?: string }>('POST', '/api/login', { username, password }),
-  devices: () => request<DevicesView>('GET', '/api/devices'),
-  decideDevice: (id: string, action: 'approve' | 'deny' | 'revoke') => request<{ devices: DeviceInfo[] }>('POST', `/api/devices/${encodeURIComponent(id)}/${action}`),
-  logout: () => request<unknown>('POST', '/api/logout'),
+  login: (username: string, password: string) => request<{ username?: string; pending?: boolean; error?: string }>('POST', hub('/api/login'), { username, password }),
+  devices: () => request<DevicesView>('GET', hub('/api/devices')),
+  decideDevice: (id: string, action: 'approve' | 'deny' | 'revoke') => request<{ devices: DeviceInfo[] }>('POST', hub(`/api/devices/${encodeURIComponent(id)}/${action}`)),
+  logout: () => request<unknown>('POST', hub('/api/logout')),
   /** `timeoutMs`: give up after it (the socket's failure check, w5318); absent, wait as long as the browser does. */
-  state: (timeoutMs?: number) => request<AppState>('GET', '/api/state', undefined, { timeoutMs }),
+  state: (timeoutMs?: number) => request<AppState>('GET', at('/api/state'), undefined, { timeoutMs }),
   /** Who this login is (w6336: the socket's failure check once the page has a state; 401 when signed out). */
-  me: (timeoutMs?: number) => request<{ username?: string }>('GET', '/api/me', undefined, { timeoutMs }),
+  me: (timeoutMs?: number) => request<Me>('GET', at('/api/me'), undefined, { timeoutMs }),
+  /** The hub's own view of this login (w8913): the same from every tab, for a cell's page its cell cannot answer. */
+  hubMe: () => request<Me>('GET', hub('/api/me')),
+  /** The projects this login can open, for the tab bar (w8913, server/projects.ts tabsFor). */
+  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean }>('GET', hub('/api/projects')),
+  /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
+  people: () => request<PeopleView>('GET', hub('/api/admin/people')),
+  /** A new login with its grants; the answer carries a one-time link to set its password. */
+  addPerson: (p: { username: string; displayName?: string; admin?: boolean; projects: Record<string, UserRole> }) =>
+    request<{ person: Account; link: string; expires: number }>('POST', hub('/api/admin/people'), p),
+  updatePerson: (username: string, p: { displayName?: string; admin?: boolean; projects?: Record<string, UserRole> }) =>
+    request<{ person: Account }>('PUT', hub(`/api/admin/people/${enc(username)}`), p),
+  /** w8913 S2c: the admin adds a project (its cell is made on the VM), renames, archives or brings one back. */
+  addProject: (p: { id: string; name: string; url?: string; machine?: string }) => request<{ project: AdminProject; warning?: string }>('POST', hub('/api/admin/projects'), p),
+  /** w8913 S5a: bring in the logins a portal from another computer had (with their passwords), now. */
+  importLogins: (id: string) => request<{ import: { added: string[]; kept: { username: string; why: string }[]; refused: { username: string; why: string }[] } }>('POST', hub(`/api/admin/projects/${enc(id)}/import-logins`)),
+  updateProject: (id: string, p: { name?: string; archived?: boolean }) => request<{ project: AdminProject }>('PUT', hub(`/api/admin/projects/${enc(id)}`), p),
+  // w8913 S3: a machine assigned to a project (its child daemon starts there) with its cap and reserve, or unassigned.
+  assignMachine: (id: string, machine: string, share: { cap?: number; reserve?: number }) => request<{ project: AdminProject; warning?: string }>('PUT', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`), share),
+  unassignMachine: (id: string, machine: string) => request<{ project: AdminProject; warning?: string }>('DELETE', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`)),
+  personLink: (username: string) => request<{ link: string; expires: number }>('POST', hub(`/api/admin/people/${enc(username)}/link`)),
   /** w5907: sessions the page's state left out (older finished ones), by id; unknown ids are left out of the answer. */
-  sessions: (ids: string[]) => request<SessionInfo[]>('GET', `/api/sessions?ids=${ids.map(enc).join(',')}`),
+  sessions: (ids: string[]) => request<SessionInfo[]>('GET', at(`/api/sessions?ids=${ids.map(enc).join(',')}`)),
   // What work costs (w859, docs/spend.md): each request's cost, one request in full, and the analysis.
-  spendSummary: () => request<SpendSummaryReply>('GET', '/api/spend/summary'),
+  spendSummary: () => request<SpendSummaryReply>('GET', at('/api/spend/summary')),
   /** Reports (w2541, docs/reports.md): search them with every filter, and read one at a revision (the latest by default). */
   searchReports: (f: { q?: string; kind?: string; request?: string; person?: string; since?: string; until?: string; all?: string }) =>
-    request<ReportHit[]>('GET', `/api/reports/search?${new URLSearchParams(Object.entries(f).filter((e): e is [string, string] => !!e[1]))}`),
-  report: (id: string, rev?: number) => request<Report>('GET', `/api/reports/${encodeURIComponent(id)}${rev ? `?rev=${rev}` : ''}`),
-  spendRequest: (id: string) => request<SpendRequestReply>('GET', `/api/spend/request/${encodeURIComponent(id)}`),
-  spendReport: (days = 7, top = 10) => request<SpendReportReply>('GET', `/api/spend/report?days=${days}&top=${top}`),
+    request<ReportHit[]>('GET', at(`/api/reports/search?${new URLSearchParams(Object.entries(f).filter((e): e is [string, string] => !!e[1]))}`)),
+  report: (id: string, rev?: number) => request<Report>('GET', at(`/api/reports/${encodeURIComponent(id)}${rev ? `?rev=${rev}` : ''}`)),
+  spendRequest: (id: string) => request<SpendRequestReply>('GET', at(`/api/spend/request/${encodeURIComponent(id)}`)),
+  spendReport: (days = 7, top = 10) => request<SpendReportReply>('GET', at(`/api/spend/report?days=${days}&top=${top}`)),
   // FFBox, as its connector reported it (docs/ffbox-integration.md): newest first.
-  providerConversations: (limit = 100) => request<ProviderConversation[]>('GET', `/api/providers/ffbox/conversations?limit=${limit}`),
-  providerIntake: (limit = 200) => request<ProviderIntakeEvent[]>('GET', `/api/providers/ffbox/intake?limit=${limit}`),
-  providerConversation: (id: string, offset = 0) => request<ProviderConversationView>('GET', `/api/providers/ffbox/conversation/${encodeURIComponent(id)}?offset=${offset}&limit=10`),
-  providerSignatures: () => request<IntakeGroups>('GET', '/api/providers/ffbox/signatures'),
+  providerConversations: (limit = 100) => request<ProviderConversation[]>('GET', at(`/api/providers/ffbox/conversations?limit=${limit}`)),
+  providerIntake: (limit = 200) => request<ProviderIntakeEvent[]>('GET', at(`/api/providers/ffbox/intake?limit=${limit}`)),
+  providerConversation: (id: string, offset = 0) => request<ProviderConversationView>('GET', at(`/api/providers/ffbox/conversation/${encodeURIComponent(id)}?offset=${offset}&limit=10`)),
+  providerSignatures: () => request<IntakeGroups>('GET', at('/api/providers/ffbox/signatures')),
   // Max, the Discord bot (docs/max.md): what agents did as Max, and a read-only look at a few channels.
-  maxActivity: (limit = 200) => request<MaxEvent[]>('GET', `/api/max/activity?limit=${limit}`),
-  maxInbound: () => request<(MaxInboundChannel & { items: MaxInboundItem[] })[]>('GET', '/api/max/inbound'),
-  maxSeen: (alias: string) => request<{ ok: boolean }>('POST', `/api/max/inbound/${encodeURIComponent(alias)}/seen`),
-  refreshUsage: () => request<{ started: boolean; machines: number; cleared?: string[] }>('POST', '/api/usage/refresh'),
-  // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
-  vault: () => request<VaultView>('GET', '/api/vault'),
-  // w8013: sign a Google account in to the Antigravity CLI on the portal (server/agyAccounts.ts).
-  agySignInStart: (name: string, owner?: string) => request<{ signIn: AgySignInView }>('POST', '/api/vault-agy/start', { name, owner }),
-  agySignInCode: (id: string, code: string) => request<{ signIn: AgySignInView; health?: AgyAccountHealth; vault: VaultView }>('POST', `/api/vault-agy/${id}/code`, { code }),
-  agySignInCancel: () => request<VaultView>('POST', '/api/vault-agy/cancel', {}),
-  agyRecheck: () => request<VaultView>('POST', '/api/vault-agy/check', {}),
-  /** Probe every GitHub token and the portal's login again now (w904); ran false when the last one was under 30 s ago. */
-  githubRecheck: () => request<{ ran: boolean }>('POST', '/api/github/recheck'),
-  vaultAdd: (e: Pick<VaultEntryMeta, 'name' | 'kind' | 'share' | 'roles' | 'machines'> & { env?: string; owner?: string; email?: string; value: string; appId?: string; appOwners?: string[]; uninstallOthers?: boolean }) => request<VaultView>('POST', '/api/vault', e),
-  vaultRotate: (name: string, value: string) => request<VaultView>('POST', `/api/vault/${encodeURIComponent(name)}/rotate`, { value }),
-  vaultUpdate: (name: string, patch: Partial<Pick<VaultEntryMeta, 'owner' | 'share' | 'roles' | 'machines' | 'disabled' | 'email' | 'appId' | 'appOwners' | 'uninstallOthers'>>) => request<VaultView>('PATCH', `/api/vault/${encodeURIComponent(name)}`, patch),
-  vaultRemove: (name: string) => request<VaultView>('DELETE', `/api/vault/${encodeURIComponent(name)}`),
-  revokeMachineCredential: (id: string) => request<VaultView>('POST', `/api/machines/${encodeURIComponent(id)}/revoke-credential`),
-  maxRefresh: () => request<{ ok: boolean; note?: string }>('POST', '/api/max/refresh'),
+  maxActivity: (limit = 200) => request<MaxEvent[]>('GET', at(`/api/max/activity?limit=${limit}`)),
+  maxInbound: () => request<(MaxInboundChannel & { items: MaxInboundItem[] })[]>('GET', at('/api/max/inbound')),
+  maxSeen: (alias: string) => request<{ ok: boolean }>('POST', at(`/api/max/inbound/${encodeURIComponent(alias)}/seen`)),
+  refreshUsage: () => request<{ started: boolean; machines: number; cleared?: string[] }>('POST', at('/api/usage/refresh')),
+  ...vaultApi('page'),
+  maxRefresh: () => request<{ ok: boolean; note?: string }>('POST', at('/api/max/refresh')),
   events: (sessionId: string, limit = 500) =>
-    request<TranscriptEvent[]>('GET', `/api/sessions/${enc(sessionId)}/events?limit=${limit}`),
+    request<TranscriptEvent[]>('GET', at(`/api/sessions/${enc(sessionId)}/events?limit=${limit}`)),
   /** `note` is set for a standing agent: what the message did (started a run, joined one, waited). */
   /**
    * `clientId` names this send: the same id again (a retry after no answer) is the same message, which the server takes once (w893).
    * A text-only message goes with keepalive, so a page that reloads or closes right after sending does not cancel it.
    */
-  sendMessage: (sessionId: string, text: string, images?: ImageInput[], attachments?: string[], replyTo?: number, clientId?: string) =>
+  sendMessage: (sessionId: string, text: string, images?: ImageInput[], attachments?: string[], replyTo?: number, clientId?: string, voice?: boolean) =>
     request<{ note?: string }>(
       'POST',
-      `/api/sessions/${enc(sessionId)}/message`,
-      { text, ...(images?.length ? { images } : {}), ...(attachments?.length ? { attachments } : {}), ...(replyTo !== undefined ? { replyTo } : {}), ...(clientId ? { clientId } : {}) },
+      at(`/api/sessions/${enc(sessionId)}/message`),
+      { text, ...(images?.length ? { images } : {}), ...(attachments?.length ? { attachments } : {}), ...(replyTo !== undefined ? { replyTo } : {}), ...(clientId ? { clientId } : {}), ...(voice ? { voice: true } : {}) },
       { keepalive: !images?.length && text.length < 20_000 },
     ),
   /** Click option `choice` of a question with buttons (ask_person, w1397): sent as your own reply to it. Refused once it is answered. */
   answer: (sessionId: string, seq: number, choice: number, attachments?: string[]) =>
-    request<{ duplicate?: boolean }>('POST', `/api/sessions/${enc(sessionId)}/answer`, { seq, choice, ...(attachments?.length ? { attachments } : {}), clientId: crypto.randomUUID() }),
+    request<{ duplicate?: boolean }>('POST', at(`/api/sessions/${enc(sessionId)}/answer`), { seq, choice, ...(attachments?.length ? { attachments } : {}), clientId: crypto.randomUUID() }),
   /** React to a message of your orchestrator chat with an emoji (w866), or take the reaction back (on: false). */
-  react: (sessionId: string, seq: number, emoji: string, on = true) => request<{ changed: boolean }>('POST', `/api/sessions/${enc(sessionId)}/react`, { seq, emoji, on }),
+  react: (sessionId: string, seq: number, emoji: string, on = true) => request<{ changed: boolean }>('POST', at(`/api/sessions/${enc(sessionId)}/react`), { seq, emoji, on }),
   /** Compact an orchestrator's conversation now (w518): what `/compact [focus]` typed in its chat does. */
-  compact: (sessionId: string, instructions?: string) => request<{ note?: string }>('POST', `/api/sessions/${enc(sessionId)}/compact`, instructions ? { instructions } : {}),
+  compact: (sessionId: string, instructions?: string) => request<{ note?: string }>('POST', at(`/api/sessions/${enc(sessionId)}/compact`), instructions ? { instructions } : {}),
   // Attachments (docs/attachments.md): an upload starts here; web/src/upload.ts sends the chunks.
-  beginAttachment: (name: string, size: number) => request<{ uploadId: string; name: string; size: number; received: number; chunkBytes: number }>('POST', '/api/attachments', { name, size }),
-  attachmentUpload: (uploadId: string) => request<{ received: number; size: number }>('GET', `/api/attachments/uploads/${enc(uploadId)}`),
-  cancelAttachment: (uploadId: string) => request<unknown>('DELETE', `/api/attachments/uploads/${enc(uploadId)}`),
-  push: () => request<{ publicKey: string; subscriptions: { endpoint: string; device: string; prefs: NotifyPrefs }[] }>('GET', '/api/push'),
-  pushSubscribe: (subscription: PushSubscriptionJSON, prefs: NotifyPrefs) => request<{ prefs: NotifyPrefs }>('POST', '/api/push/subscribe', { subscription, prefs }),
-  pushPrefs: (endpoint: string, prefs: Partial<NotifyPrefs>) => request<{ prefs: NotifyPrefs }>('POST', '/api/push/prefs', { endpoint, prefs }),
-  pushUnsubscribe: (endpoint: string) => request<unknown>('POST', '/api/push/unsubscribe', { endpoint }),
-  pushTest: (endpoint?: string) => request<{ delivered: number }>('POST', '/api/push/test', { endpoint }),
+  beginAttachment: (name: string, size: number) => request<{ uploadId: string; name: string; size: number; received: number; chunkBytes: number }>('POST', at('/api/attachments'), { name, size }),
+  attachmentUpload: (uploadId: string) => request<{ received: number; size: number }>('GET', at(`/api/attachments/uploads/${enc(uploadId)}`)),
+  cancelAttachment: (uploadId: string) => request<unknown>('DELETE', at(`/api/attachments/uploads/${enc(uploadId)}`)),
+  push: () => request<{ publicKey: string; subscriptions: { endpoint: string; device: string; prefs: NotifyPrefs }[] }>('GET', hub('/api/push')),
+  pushSubscribe: (subscription: PushSubscriptionJSON, prefs: NotifyPrefs) => request<{ prefs: NotifyPrefs }>('POST', hub('/api/push/subscribe'), { subscription, prefs }),
+  pushPrefs: (endpoint: string, prefs: Partial<NotifyPrefs>) => request<{ prefs: NotifyPrefs }>('POST', hub('/api/push/prefs'), { endpoint, prefs }),
+  pushUnsubscribe: (endpoint: string) => request<unknown>('POST', hub('/api/push/unsubscribe'), { endpoint }),
+  pushTest: (endpoint?: string) => request<{ delivered: number }>('POST', hub('/api/push/test'), { endpoint }),
   switchBranch: (target: BranchTarget, branch: string, createFrom?: string) =>
     request<{ note: string }>(
       'POST',
-      `${target.sandbox ? `/api/machines/${enc(target.machine)}/sandboxes/${enc(target.sandbox)}` : `/api/machines/${enc(target.machine)}`}/switch-branch`,
+      at(`/api/machines/${enc(target.machine)}${target.sandbox ? `/sandboxes/${enc(target.sandbox)}` : ''}/switch-branch`),
       { branch, createFrom },
     ),
   /** Close a banner about these events for the signed-in person (shared/dismissals.ts). */
-  dismissEvents: (keys: string[]) => request<AppSettings>('POST', '/api/dismiss', { keys }),
-  setSettings: (patch: Partial<AppSettings>) => request<AppSettings>('POST', '/api/settings', patch),
+  dismissEvents: (keys: string[]) => request<AppSettings>('POST', at('/api/dismiss'), { keys }),
+  setSettings: (patch: Partial<AppSettings>) => request<AppSettings>('POST', at('/api/settings'), patch),
   /** Whose Claude pool the signed-in person's work runs on (w1717): a user id, or "self". */
-  setPool: (from: string) => request<AppSettings>('POST', '/api/settings', { pool: from }),
+  setPool: (from: string) => request<AppSettings>('POST', at('/api/settings'), { pool: from }),
   /** The signed-in person's default Claude model and Antigravity model (w8628): "auto" or a choice of server/modelPrefs.ts. */
-  setDefaultModel: (b: { model?: string; geminiModel?: string }) => request<AppSettings>('POST', '/api/settings', b),
+  setDefaultModel: (b: { model?: string; geminiModel?: string }) => request<AppSettings>('POST', at('/api/settings'), b),
   search: (q: { q: string; sandbox?: string; machine?: string; agent?: string; since?: string; until?: string }) =>
-    request<{ hits: SearchHit[]; scanned: number; ms: number }>('GET', `/api/search?${new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][])}`),
-  eventsFrom: (sessionId: string, seq: number) => request<TranscriptEvent[]>('GET', `/api/sessions/${enc(sessionId)}/events?from=${seq}`),
-  screenshots: (place: { sandbox: string } | { machine: string }) => request<ImageFile[]>('GET', `/api/screenshots?${new URLSearchParams(place)}`),
-  renameSession: (sessionId: string, title: string) => request<{ title: string }>('POST', `/api/sessions/${enc(sessionId)}/title`, { title }),
+    request<{ hits: SearchHit[]; scanned: number; ms: number }>('GET', at(`/api/search?${new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][])}`)),
+  eventsFrom: (sessionId: string, seq: number) => request<TranscriptEvent[]>('GET', at(`/api/sessions/${enc(sessionId)}/events?from=${seq}`)),
+  screenshots: (place: { sandbox: string } | { machine: string }) => request<ImageFile[]>('GET', at(`/api/screenshots?${new URLSearchParams(place)}`)),
+  renameSession: (sessionId: string, title: string) => request<{ title: string }>('POST', at(`/api/sessions/${enc(sessionId)}/title`), { title }),
   /** Mark messages from other people read in your own chat (w1546): these ids (never "all", which could take one that just came). */
-  readPersonMessages: (sessionId: string, ids: string[]) => request<{ cleared: number }>('POST', `/api/sessions/${enc(sessionId)}/person-messages/read`, { ids }),
+  readPersonMessages: (sessionId: string, ids: string[]) => request<{ cleared: number }>('POST', at(`/api/sessions/${enc(sessionId)}/person-messages/read`), { ids }),
   /** Answer one of them straight to its sender (w1831): sent as message_person sends, and shown in your chat as your message. */
   replyToPerson: (sessionId: string, id: string, text: string, clientId: string) =>
-    request<{ to?: string; duplicate?: true }>('POST', `/api/sessions/${enc(sessionId)}/person-messages/reply`, { id, text, clientId }),
-  interrupt: (sessionId: string) => request<unknown>('POST', `/api/sessions/${enc(sessionId)}/interrupt`),
+    request<{ to?: string; duplicate?: true }>('POST', at(`/api/sessions/${enc(sessionId)}/person-messages/reply`), { id, text, clientId }),
+  interrupt: (sessionId: string) => request<unknown>('POST', at(`/api/sessions/${enc(sessionId)}/interrupt`)),
   permission: (sessionId: string, requestId: string, allow: boolean, message?: string) =>
-    request<unknown>('POST', `/api/sessions/${enc(sessionId)}/permission`, { requestId, allow, message }),
+    request<unknown>('POST', at(`/api/sessions/${enc(sessionId)}/permission`), { requestId, allow, message }),
   setMode: (sessionId: string, mode: PermissionMode) =>
-    request<unknown>('POST', `/api/sessions/${enc(sessionId)}/mode`, { mode }),
-  startSession: (req: StartSessionRequest) => request<SessionInfo>('POST', '/api/sessions', req),
-  deleteSession: (sessionId: string) => request<unknown>('DELETE', `/api/sessions/${enc(sessionId)}`),
+    request<unknown>('POST', at(`/api/sessions/${enc(sessionId)}/mode`), { mode }),
+  startSession: (req: StartSessionRequest) => request<SessionInfo>('POST', at('/api/sessions'), req),
+  deleteSession: (sessionId: string) => request<unknown>('DELETE', at(`/api/sessions/${enc(sessionId)}`)),
   /** A fresh conversation: your own orchestrator's, or the dispatcher's (the owner only). */
-  resetOrchestrator: (which: 'mine' | 'dispatcher' = 'mine') => request<{ id: string }>('POST', '/api/orchestrator/reset', { which }),
+  resetOrchestrator: (which: 'mine' | 'dispatcher' = 'mine') => request<{ id: string }>('POST', at('/api/orchestrator/reset'), { which }),
   // An orchestrator's timers (docs/orchestrators.md "Timers"): your own orchestrator's, and the dispatcher's for owners.
-  timers: (sessionId: string) => request<TimersAnswer>('GET', `/api/timers/${encodeURIComponent(sessionId)}`),
+  timers: (sessionId: string) => request<TimersAnswer>('GET', at(`/api/timers/${encodeURIComponent(sessionId)}`)),
   timerAction: (sessionId: string, timerId: string, action: 'pause' | 'resume' | 'cancel') =>
-    request<TimersAnswer>('POST', `/api/timers/${encodeURIComponent(sessionId)}/${encodeURIComponent(timerId)}`, { action }),
+    request<TimersAnswer>('POST', at(`/api/timers/${encodeURIComponent(sessionId)}/${encodeURIComponent(timerId)}`), { action }),
   /** The intake (docs/intake.md): a person approves or declines a Discord or FFBox request. */
-  approveWork: (id: string) => request<{ id: string; status: string }>('POST', `/api/work/${encodeURIComponent(id)}/approve`, {}),
-  ledgerCleanup: () => request<{ summary: string }>('POST', '/api/ledger/cleanup', {}),
-  intakePoll: () => request<{ ok: boolean; note?: string }>('POST', '/api/intake/poll', {}),
+  approveWork: (id: string) => request<{ id: string; status: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/approve`), {}),
+  ledgerCleanup: () => request<{ summary: string }>('POST', at('/api/ledger/cleanup'), {}),
+  intakePoll: () => request<{ ok: boolean; note?: string }>('POST', at('/api/intake/poll'), {}),
   /** The Intake tab's nightly chips (w903): flip intake.nightly.enabled ("enabled") or the nightly run's enabled flag ("run"). */
-  toggleNightly: (which: 'enabled' | 'run' | 'review', on: boolean) => request<{ key: string; before: boolean; after: boolean }>('POST', '/api/intake/nightly/toggle', { which, on }),
+  toggleNightly: (which: 'enabled' | 'run' | 'review', on: boolean) => request<{ key: string; before: boolean; after: boolean }>('POST', at('/api/intake/nightly/toggle'), { which, on }),
   /** A request's priority (w2049): frantic (w4620, named release until w4710), urgent, high, normal or low. */
-  setWorkPriority: (id: string, priority: WorkPriority) => request<{ id: string; priority: WorkPriority }>('POST', `/api/work/${encodeURIComponent(id)}/priority`, { priority }),
+  setWorkPriority: (id: string, priority: WorkPriority) => request<{ id: string; priority: WorkPriority }>('POST', at(`/api/work/${encodeURIComponent(id)}/priority`), { priority }),
   /** w5577: a hand-up's card: file its follow-ups (through the viewer's own orchestrator) or drop them. */
-  fileHandUps: (id: string) => request<{ id: string; text: string; left: number }>('POST', `/api/work/${encodeURIComponent(id)}/handups/file`, {}),
-  dropHandUps: (id: string, note?: string) => request<{ id: string; status: string }>('POST', `/api/work/${encodeURIComponent(id)}/handups/drop`, { note }),
-  declineWork: (id: string, note?: string) => request<{ id: string; status: string }>('POST', `/api/work/${encodeURIComponent(id)}/decline`, { note }),
+  fileHandUps: (id: string) => request<{ id: string; text: string; left: number }>('POST', at(`/api/work/${encodeURIComponent(id)}/handups/file`), {}),
+  dropHandUps: (id: string, note?: string) => request<{ id: string; status: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/handups/drop`), { note }),
+  declineWork: (id: string, note?: string) => request<{ id: string; status: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/decline`), { note }),
   /** A sandbox on this host's own daemon (docs/beast-machine.md), which is making it; the portal holds none itself (w510). */
-  createSandbox: (req: CreateSandboxRequest) => request<{ machine: string; id: string; note: string }>('POST', '/api/sandboxes', req),
+  createSandbox: (req: CreateSandboxRequest) => request<{ machine: string; id: string; note: string }>('POST', at('/api/sandboxes'), req),
   addMachine: (req: { id: string; host?: string; portalUrl?: string; repoPath?: string; appDir?: string; unityEditorRoot?: string; unityPath?: string; tempDir?: string }) =>
-    request<Machine>('POST', '/api/machines', req),
+    request<Machine>('POST', at('/api/machines'), req),
   /** The tailnet device this browser is on (w1592), to name a PC added from its own browser. */
-  joinDevice: () => request<{ name?: string; machine?: string }>('GET', '/api/machines/join/device'),
-  createJoin: (req: { id: string; tailnetName?: string; maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; playOnly?: boolean }) => request<JoinAnswer>('POST', '/api/machines/join', req),
-  redeployMachine: (id: string, force = false) => request<Machine>('POST', `/api/machines/${enc(id)}/redeploy`, { force }),
-  machineDaemon: (id: string, action: 'start' | 'stop' | 'restart', force = false) => request<{ note: string }>('POST', `/api/machines/${enc(id)}/daemon`, { action, force }),
+  joinDevice: () => request<{ name?: string; machine?: string }>('GET', at('/api/machines/join/device')),
+  createJoin: (req: { id: string; tailnetName?: string; maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; playOnly?: boolean }) => request<JoinAnswer>('POST', at('/api/machines/join'), req),
+  redeployMachine: (id: string, force = false) => request<Machine>('POST', at(`/api/machines/${enc(id)}/redeploy`), { force }),
+  machineDaemon: (id: string, action: 'start' | 'stop' | 'restart', force = false) => request<{ note: string }>('POST', at(`/api/machines/${enc(id)}/daemon`), { action, force }),
   /** w3730: stop a worker's bench ticket there (the daemon's bench_revoke, in this person's name). */
-  stopBenchTicket: (id: string, ticket: string) => request<{ note: string }>('POST', `/api/machines/${enc(id)}/bench/${enc(ticket)}/stop`, {}),
+  stopBenchTicket: (id: string, ticket: string) => request<{ note: string }>('POST', at(`/api/machines/${enc(id)}/bench/${enc(ticket)}/stop`), {}),
   /** The machine's activity pause (w1574, config machines.activityPause): on or off, and its idle minutes. */
   setActivityPause: (id: string, body: { enabled?: boolean; idleMinutes?: number }) =>
-    request<{ enabled: boolean; idleMinutes: number }>('POST', `/api/machines/${enc(id)}/activity-pause`, body),
-  labelMachine: (id: string, purpose: string) => request<Machine>('POST', `/api/machines/${enc(id)}/label`, { purpose }),
-  removeMachine: (id: string) => request<{ note: string }>('DELETE', `/api/machines/${enc(id)}`),
+    request<{ enabled: boolean; idleMinutes: number }>('POST', at(`/api/machines/${enc(id)}/activity-pause`), body),
+  labelMachine: (id: string, purpose: string) => request<Machine>('POST', at(`/api/machines/${enc(id)}/label`), { purpose }),
+  removeMachine: (id: string) => request<{ note: string }>('DELETE', at(`/api/machines/${enc(id)}`)),
   machineSandboxUnity: (machine: string, sandbox: string, action: 'start' | 'stop') =>
-    request<{ note: string }>('POST', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity`, { action }),
+    request<{ note: string }>('POST', at(`/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity`), { action }),
   // w6993: a sandbox's every agent (the page's state names only those at work).
-  machineSandboxSessions: (machine: string, sandbox: string) => request<{ sessionIds: string[] }>('GET', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/sessions`),
+  machineSandboxSessions: (machine: string, sandbox: string) => request<{ sessionIds: string[] }>('GET', at(`/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/sessions`)),
   machineSandboxLog: (machine: string, sandbox: string, lines = 200) =>
-    request<{ lines: string[] }>('GET', `/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity-log?lines=${lines}`),
-  createStanding: (req: StandingAgentInput) => request<StandingAgent>('POST', '/api/standing', req),
-  updateStanding: (id: string, patch: Partial<StandingAgentInput>) => request<StandingAgent>('POST', `/api/standing/${enc(id)}`, patch),
-  deleteStanding: (id: string) => request<unknown>('DELETE', `/api/standing/${enc(id)}`),
-  runStanding: (id: string) => request<{ note: string }>('POST', `/api/standing/${enc(id)}/run`),
-  stopStanding: (id: string) => request<{ note: string }>('POST', `/api/standing/${enc(id)}/stop`),
-  pauseStanding: (id: string, pause: boolean) => request<StandingAgent>('POST', `/api/standing/${enc(id)}/${pause ? 'pause' : 'resume'}`),
-  voiceStatus: () => request<VoiceStatus>('GET', '/api/voice'),
+    request<{ lines: string[] }>('GET', at(`/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity-log?lines=${lines}`)),
+  createStanding: (req: StandingAgentInput) => request<StandingAgent>('POST', at('/api/standing'), req),
+  updateStanding: (id: string, patch: Partial<StandingAgentInput>) => request<StandingAgent>('POST', at(`/api/standing/${enc(id)}`), patch),
+  deleteStanding: (id: string) => request<unknown>('DELETE', at(`/api/standing/${enc(id)}`)),
+  runStanding: (id: string) => request<{ note: string }>('POST', at(`/api/standing/${enc(id)}/run`)),
+  stopStanding: (id: string) => request<{ note: string }>('POST', at(`/api/standing/${enc(id)}/stop`)),
+  pauseStanding: (id: string, pause: boolean) => request<StandingAgent>('POST', at(`/api/standing/${enc(id)}/${pause ? 'pause' : 'resume'}`)),
+  voiceStatus: () => request<VoiceStatus>('GET', at('/api/voice')),
   /** `tts`: voice mode is starting; load text-to-speech as well. */
-  voiceWarm: (tts = false) => request<VoiceStatus>('POST', '/api/voice/warm', { tts }),
+  voiceWarm: (tts = false) => request<VoiceStatus>('POST', at('/api/voice/warm'), { tts }),
   /** Text -> WAV bytes from local Kokoro. */
   voiceSpeak: async (text: string, voice?: string, speed?: number, signal?: AbortSignal): Promise<ArrayBuffer> => {
-    const res = await fetch('/api/voice/tts', {
+    const res = await fetch(at('/api/voice/tts'), {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -324,19 +407,19 @@ export const api = {
     }
     return res.arrayBuffer();
   },
-  voiceInstall: () => request<VoiceStatus>('POST', '/api/voice/install'),
+  voiceInstall: () => request<VoiceStatus>('POST', at('/api/voice/install')),
   /** `audio`: base64 of a 16 kHz mono 16-bit WAV. */
-  voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', '/api/voice/transcribe', { audio, ...opts }),
+  voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', at('/api/voice/transcribe'), { audio, ...opts }),
   decideDelegation: (id: string, approve: boolean, note?: string) =>
-    request<DelegationRequest>('POST', `/api/delegations/${enc(id)}/${approve ? 'approve' : 'reject'}`, { note }),
+    request<DelegationRequest>('POST', at(`/api/delegations/${enc(id)}/${approve ? 'approve' : 'reject'}`), { note }),
   /** "Start now" (w527): approves a pending one, and asks the dispatcher to start its ledger request ahead of the queue. */
-  bumpDelegation: (id: string) => request<DelegationRequest>('POST', `/api/delegations/${enc(id)}/bump`, {}),
+  bumpDelegation: (id: string) => request<DelegationRequest>('POST', at(`/api/delegations/${enc(id)}/bump`), {}),
   // The live view of a session's asset (docs/live-view.md): its materials' knobs, one knob move, a material's knobs put back.
-  liveKnobs: (sessionId: string) => request<LiveMaterialKnobs[]>('GET', `/api/live/${enc(sessionId)}/knobs`),
+  liveKnobs: (sessionId: string) => request<LiveMaterialKnobs[]>('GET', at(`/api/live/${enc(sessionId)}/knobs`)),
   /** `knob`: the knob as the game now holds it, when the answer carries it. */
-  liveKnob: (sessionId: string, req: LiveKnobRequest) => request<{ ok?: boolean; knob?: LiveKnob }>('POST', `/api/live/${enc(sessionId)}/knob`, req),
-  liveKeep: (sessionId: string, material: string) => request<{ ok?: boolean; kept: { name: string; path: string; change: string }[] }>('POST', `/api/live/${enc(sessionId)}/keep`, { material }),
-  liveReset: (sessionId: string, material?: string) => request<{ ok?: boolean }>('POST', `/api/live/${enc(sessionId)}/reset`, material ? { material } : {}),
+  liveKnob: (sessionId: string, req: LiveKnobRequest) => request<{ ok?: boolean; knob?: LiveKnob }>('POST', at(`/api/live/${enc(sessionId)}/knob`), req),
+  liveKeep: (sessionId: string, material: string) => request<{ ok?: boolean; kept: { name: string; path: string; change: string }[] }>('POST', at(`/api/live/${enc(sessionId)}/keep`), { material }),
+  liveReset: (sessionId: string, material?: string) => request<{ ok?: boolean }>('POST', at(`/api/live/${enc(sessionId)}/reset`), material ? { material } : {}),
 };
 
 export type WsStatus = 'connecting' | 'open' | 'closed';
@@ -403,7 +486,7 @@ export function connectSocket(h: SocketHandlers): () => void {
   let connectMs = SOCKET_CONNECT_TIMEOUT_MS;
   let spareMaxMs = SOCKET_SPARE_MAX_MS;
 
-  const base = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`;
+  const base = socketUrl('/ws');
   const url = () => {
     const q = new URLSearchParams({ why });
     if (lastCode !== undefined) q.set('code', String(lastCode));
@@ -634,5 +717,31 @@ export function connectSocket(h: SocketHandlers): () => void {
     ws?.close();
     if (spare) drop(spare);
     spare = null;
+  };
+}
+
+/**
+ * The token vault's routes (docs/vault.md) at `where`: 'page' is this page's project's own vault (a cell's, or the hub's on
+ * Final Factory's page), 'hub' the portal's, for the master settings in the All projects view (w8937).
+ */
+export function vaultApi(where: 'hub' | 'page') {
+  return {
+    // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
+    vault: () => request<VaultView>('GET', atOrHub(where, '/api/vault')),
+    // w8013: sign a Google account in to the Antigravity CLI on the portal (server/agyAccounts.ts).
+    agySignInStart: (name: string, owner?: string) => request<{ signIn: AgySignInView }>('POST', atOrHub(where, '/api/vault-agy/start'), { name, owner }),
+    agySignInCode: (id: string, code: string) => request<{ signIn: AgySignInView; health?: AgyAccountHealth; vault: VaultView }>('POST', atOrHub(where, `/api/vault-agy/${id}/code`), { code }),
+    agySignInCancel: () => request<VaultView>('POST', atOrHub(where, '/api/vault-agy/cancel'), {}),
+    agyRecheck: () => request<VaultView>('POST', atOrHub(where, '/api/vault-agy/check'), {}),
+    /** Probe every GitHub token and the portal's login again now (w904); ran false when the last one was under 30 s ago. */
+    githubRecheck: () => request<{ ran: boolean }>('POST', atOrHub(where, '/api/github/recheck')),
+    vaultAdd: (e: Pick<VaultEntryMeta, 'name' | 'kind' | 'share' | 'roles' | 'machines'> & { env?: string; owner?: string; email?: string; value: string; appId?: string; appOwners?: string[]; uninstallOthers?: boolean }) => request<VaultView>('POST', atOrHub(where, '/api/vault'), e),
+    vaultRotate: (name: string, value: string) => request<VaultView>('POST', atOrHub(where, `/api/vault/${encodeURIComponent(name)}/rotate`), { value }),
+    vaultUpdate: (name: string, patch: Partial<Pick<VaultEntryMeta, 'owner' | 'share' | 'roles' | 'machines' | 'disabled' | 'email' | 'appId' | 'appOwners' | 'uninstallOthers'>>) => request<VaultView>('PATCH', atOrHub(where, `/api/vault/${encodeURIComponent(name)}`), patch),
+    vaultRemove: (name: string) => request<VaultView>('DELETE', atOrHub(where, `/api/vault/${encodeURIComponent(name)}`)),
+    // w8926: lend the signed-in owner's Claude entries to their projects' cells (main portal only).
+    vaultLending: () => request<{ projects: VaultLending[] }>('GET', atOrHub(where, '/api/vault/lending')),
+    vaultLend: (project: string, on: boolean | null) => request<{ projects: VaultLending[] }>('PUT', atOrHub(where, '/api/vault/lending'), { project, on }),
+    revokeMachineCredential: (id: string) => request<VaultView>('POST', atOrHub(where, `/api/machines/${encodeURIComponent(id)}/revoke-credential`)),
   };
 }

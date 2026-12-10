@@ -70,6 +70,13 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     // w1864: the logins, and deleting a member login for the person whose job it is
     'fffctl user list',
     'fffctl user delete w1021-test --by lothsahn',
+    // w8913: Ben's login made the portal's admin (fff-ops-priv passes only this form)
+    'fffctl user admin ben --by ben',
+    // w8913: the per-role check (a throwaway member login of its own, deleted after)
+    'fffctl user probe --projects final-factory --by ben',
+    // w8913: the hub's projects, and a portal on an enrolled machine added as a remote cell (Ben's Settings form)
+    'fffctl project list',
+    'fffctl project add-remote audiology-demo --name "Audiology demo" --url http://100.86.157.116:8890 --machine beast --by ben',
     // w676: the portal's machine ssh tool, through fff-ops-priv (which takes only --check, --key and --pin)
     'fff-machine-ssh --check',
     'fff-machine-ssh --key',
@@ -123,7 +130,7 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     ['fffctl apikey', /a person's/],
     ['fffctl apikey export w1021-m3', /a person's/],
     ['fffctl user', /a person's/],
-    ['fffctl user add w1021-test', /a person's/],
+    ['fffctl user passwd w1021-test', /a person's/],
     ['fffctl migrate --cut-over', /a person's/],
     ['fffctl migrate --key', /a person's/],
     // w1537: a secret's key or a token as a value never reaches sudo's log.

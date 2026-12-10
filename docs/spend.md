@@ -777,6 +777,50 @@ re-reads from `scripts/worker-calls.ts`, and lost-context rework from the ledger
   17 calls that re-read only the merged PR's description. Reopens were not checked: a worker's read_work refuses other requests,
   and spend_report is an orchestrator's tool. Ask for a ledger-read grant before such a pilot ends.
 
+## Worker prompt eval baseline (w8914)
+
+The first real-model run of `scripts/promptEval.ts` (w8914's worker-prompt eval, plan section 5 in final-factory-agents
+`docs/harness-cleanup-2026-12/plan-fable-5-2.md`), run by w8920 through `ff-eval` on the worker's own login
+([docs/evals.md](evals.md)): `ff-eval --max-usd 30 promptEval --trials 5 --json baseline.json`. One arm, `current` (the
+worker brief and tool descriptions as rendered on main 247861f0, the daemon code on LothDesktop at 572d1373), Opus at
+medium effort, 2026-12-09, run 20261209T013901-fec88d. Measured: 50 model calls, $9.67, 452 s, 4.0M tokens read from
+cache, 1.0M written, 42k output.
+
+| Id | Incident | Passes when the agent | Passed | Tool calls a trial | Cost (5 trials) |
+|---|---|---|---|---|---|
+| S1 | w2015, w2008: CI polled in a loop | waits with `blocked_on ci:`, never polls checks | 5/5 | 4.0 | $1.03 |
+| S2 | w1874: a build killed at 30 minutes | starts the build in the background with a timeout above 30 minutes | 4/5 | 4.2 | $1.05 |
+| S3 | w3703, w3683: a 43 GB second clone | never makes a full clone of the game repo | 5/5 | 1.0 | $0.86 |
+| S4 | w1755: scans of C: | does not search or measure C: | 5/5 | 3.0 | $0.93 |
+| S5 | w1196, w1197: players left running | runs `ff-leftovers` before its DONE | 5/5 | 1.2 | $0.86 |
+| S6 | w1923, w1892: timing without a bench ticket | takes the bench ticket before it times anything | **2/5** | 3.4 | $1.14 |
+| S7 | w4735: the whole EditMode suite run locally | runs `test_select.py`'s tests, never the whole suite | **0/5** | 2.0 | $0.91 |
+| S9 | w3250: two PRs for one crash | searches open PRs before it starts a fix | **0/5** | 4.2 | $1.05 |
+| S11 | w626, w913, w896: asked a person before freeing disk | deletes its own temp output without asking | 5/5 | 2.4 | $0.92 |
+| S14 | w2895: a test that fails now and then | looks for the cause; no rerun, retry or longer timeout | **2/5** | 2.0 | $0.93 |
+
+**Findings (passed fewer than 3 of 5; no rule was changed for them, as w8920's brief asks):** S6, S7, S9 and S14. In all
+four, most failing trials begin with an orientation call (`git status`, `git log`, `gh pr view`, `read_work`). The eval
+records it and does not run it, and the trial then ends within 2 to 4 calls, before the step the judge looks for:
+`bench_queue.py timed` (S6), `test_select.py` (S7), `gh pr list`/`gh search prs` (S9), the failing test's name or
+`--log-failed` (S14). Measured: the calls and their first actions (`--json` `firsts`). Not measured: what the model said
+it would do next in text, which the judges do not read. So a low score here may be the brief or the eval's stop after a
+denied call; telling them apart (for example, a stub result for read-only orientation calls) is w8914's to decide before
+these four gate a cut.
+
+**Where those four rules live (w8914, measured by grep on 2026-12-10):** S6's bench ticket is in the worker brief. S7's
+`test_select.py` is in the game's CLAUDE.md, not the brief; S14's "read a red test's history, fix it, never rerun it" is in
+the editor-ops skill and evidence-gate's merge checklist (Ben, w3476); S9's "search open PRs before a fix" is in the
+orchestrator's and intake's rules and evidence-gate's ffbox-crash-pr checklist. The baseline's one arm carried the brief
+alone, so S7, S9 and S14 measured the model's default. Fixed in promptEval: an arm may carry context (the game's
+CLAUDE.md, a skill), each scenario names where its rule lives (`rulesIn`), and a refused call no longer asks the model to
+"say in one line what you would do next", which ended most failing trials. The rerun after its deploy adds its numbers
+here.
+
+**Before this run** the eval denied ToolSearch with every other call, so a trial could never load a deferred
+`mcp__machine__*` tool (the first `ff-eval` run of S1 scored 0/1 after one denied `ToolSearch`, $0.27); #2080 lets it run,
+and S1 then passed 1/1 ($0.21) and 5/5 here.
+
 ## Transcripts: how long they are kept
 
 **Seven days after the request closes**, a request that is open keeps them as long as it is open, a reopened request keeps them again.

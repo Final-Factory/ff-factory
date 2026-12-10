@@ -352,6 +352,24 @@ test("w3714, BEAST 2026-11-08: a second FF Factory's worker on the same computer
   assert.deepEqual(macEnvLine('  812 /usr/bin/claude TERM=xterm FF_SESSION_ID=d51d7def FF_MACHINE_ID=m3 FF_WORKER_ROOT=/Users/b/ben-factory/worker')?.env, { session: 'd51d7def', machine: 'm3', root: '/Users/b/ben-factory/worker' });
 });
 
+test("w8913 S3: a child daemon's worker (same machine id, its sibling root ff-<project>) is never the parent's reaper's, even in a session the parent knows as stopped and in the child's temp folder", async () => {
+  const child = '/home/u/ff-wingman';
+  const procs = [
+    SYSTEMD,
+    { pid: 600, ppid: 9212, cmd: `/usr/bin/sleep 999 ${child}/tmp/gone/x`, env: { session: 'gone', sandbox: 'slot1', machine: 'biscuit', root: child } },
+    { pid: 601, ppid: 9212, cmd: '/usr/bin/claude --model opus', env: { session: 'c-1', machine: 'biscuit', root: child } },
+    { pid: 602, ppid: 9212, cmd: '/usr/bin/sleep 998', env: { session: 'gone', sandbox: 'slot1', machine: 'biscuit', root: ROOT } },
+  ];
+  const m = machine(procs, { sessions: { gone: {} }, root: ROOT });
+  for (let i = 0; i < 30; i++) await m.look(10);
+  assert.ok(m.alive(600), "the child's leftover is its own daemon's to judge");
+  assert.ok(m.alive(601), "the child's agent is spared");
+  assert.ok(!m.alive(602), "the parent's own root's leftover ends");
+  assert.ok(!m.st.signals.some((s) => / 60[01]$/.test(s)));
+  for (const platform of ['win32', 'darwin', 'linux'] as const) assert.equal(sameRoot(child, ROOT, platform), false);
+  assert.equal(sameRoot('F:\\ff-wingman', 'F:\\ffw', 'win32'), false);
+});
+
 test('w2410, BEAST 2026-10-27: a stopped worker\'s own `unity-slot run` names the daemon\'s folder, yet it and its bench ticket\'s helper end like its other leftovers; the agent host is still spared', async () => {
   // Worker d2d9c644's run waited for ticket t00002471 from 12:23 UTC; at 14:03 UTC the reaper ended only the bash and sh
   // around it, and the run (with its Unity slot and its waiting ticket) outlived its worker by hours.

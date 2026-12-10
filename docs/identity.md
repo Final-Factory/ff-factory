@@ -11,6 +11,26 @@ worker then runs on that person's Claude account when FF Factory holds one for t
 - Each person has a login in `data/users.json`: a username, a scrypt hash, a display name and a role
   (`server/auth.ts`). The username is the **user id**. It never changes, and it is what FFBox maps to an
   account. The display name is what people and prompts see ("Lothsahn").
+- **Projects and grants** (w8913, [multi-project.md](multi-project.md)). A login holds the projects it may enter, each
+  with its role there (`projects` in its record, `server/auth.ts`); the portal's **admin** (`admin: true`, Ben) holds every
+  project as owner, creates logins and sets grants on Settings > Projects & People (the ops worker: `fffctl user add ID --projects IDS
+  --name NAME --by ben`, a member of projects other than Final Factory, and `fffctl user link ID --by ben`, its one-time
+  set-password link, printed for the admin who asked and sent on by them from their chat; or `node server/user.ts <login>
+  --admin` or `fffctl user admin <login> --by <login>` in the VM, `--projects "final-factory=owner,wingman=member"`). A login of Final Factory sits in `data/users.json`; a login
+  of other projects only sits in `data/people.json`, which code from before projects never reads, so rolling the portal
+  back past w8913 locks those logins out instead of letting them into Final Factory (review F5). A `users.json` record
+  without `projects` (written before projects) holds Final Factory with its role, and the portal writes every record's
+  grants out once at start; `people.json` never gives Final Factory or admin, whatever it says. A login without the Final
+  Factory grant is none of Final Factory's people: every `/api` route but `/api/me`, `/api/projects` and the admin's
+  answers 403 "no access to this project", the page socket is refused, no list, notice or orchestrator names it, and its
+  page lists its own projects. The top-level `role` follows the grants (Final Factory's role, or member), and an owner
+  sees and decides only the browsers of their own project's people; the admin decides every login's.
+- **A project cell** (w8913 S2a, `cellMode` in its config, [multi-project.md](multi-project.md) §4.2 and §4.5) has no
+  login of its own. Its people come from the hub (`PUT /internal/people`, written to its `users.json` with no password),
+  and every request reaches it through the hub's `/p/<id>/` proxy, signed with the cell's secret (HMAC over the user,
+  time, nonce, reach, method and path; `server/cellIdentity.ts`). A cell refuses an unsigned or replayed request, answers
+  its login, password, API-key, device and intake routes 404, and takes the hub's `x-ff-reach` in place of judging the
+  address itself. The hub signs only a person granted the project, and answers everyone else the same 401 or 404.
 - Failed logins are throttled per attempted username and per client address, never globally (w5521,
   `server/loginThrottle.ts`): an address (an IPv6 /64) is refused for 15 minutes after 5 failures; a username, from
   any address, after 10, with a backoff of 1 s that doubles on each further failure and stops at 60 s, so its owner
@@ -51,7 +71,11 @@ worker then runs on that person's Claude account when FF Factory holds one for t
   `<publicUrl>/set-password#t=<token>` to `data/password-link-<name>.txt` (0600, never printed). The page sets the
   password once, before its hours run out, logs that browser in and signs the login out everywhere else. Only the
   token's SHA-256 is kept (`data/password-links.json`), a newer link replaces the older one, and a wrong token counts as a
-  failed login (server/auth.ts `usePasswordLink`).
+  failed login (server/auth.ts `usePasswordLink`). A member login's link may pass through one chat since w8913: `fffctl
+  user link ID --by ben` (server/userCli.ts) prints it for the admin who asked, in their chat, and they send it on to its
+  person (Ben, 2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for
+  this stuff"). It refuses an owner's and the admin's login, whose passwords stay their own, and its log line names the
+  login, never the token.
   The file keeps the `publicUrl` of when the link was made, while the token works at any address that reaches the
   portal: when the address changes (Lens Scout's w7 moved `:8443` to the no-port Funnel address), hand on the link with
   the new address in front of `/set-password`, or set `publicUrl` before minting. A portal behind Tailscale Funnel also

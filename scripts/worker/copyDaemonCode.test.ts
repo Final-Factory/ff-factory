@@ -24,7 +24,7 @@ test('w6848: the daemon-code copy starts no git when the fence refuses, and a pl
   try {
     const src = path.join(root, 'src');
     const marker = path.join(root, 'smudge-ran');
-    for (const f of ['server/a.ts', 'shared/a.ts', 'machine/a.ts', 'scripts/unity-windows.ps1', 'package.json', 'package-lock.json']) {
+    for (const f of ['server/a.ts', 'shared/a.ts', 'machine/a.ts', 'scripts/unity-windows.ps1', 'scripts/evalToken.ts', 'scripts/promptEval.ts', 'scripts/promptEval.fixtures.ts', 'scripts/other.ts', 'package.json', 'package-lock.json']) {
       fs.mkdirSync(path.dirname(path.join(src, f)), { recursive: true });
       fs.writeFileSync(path.join(src, f), `${f}\n`);
     }
@@ -43,6 +43,9 @@ test('w6848: the daemon-code copy starts no git when the fence refuses, and a pl
     await copyDaemonCode(src, tarPath(ok));
     assert.equal(fs.readFileSync(path.join(ok, 'server', 'a.ts'), 'utf8').replace(/\r\n/g, '\n'), 'server/a.ts\n');
     assert.ok(!fs.existsSync(marker), 'the fence overrides the planted smudge');
+    // w8920: the eval scripts ff-eval runs ship with it (machine/evalRuns.ts runs them from here); other scripts do not.
+    for (const f of ['scripts/evalToken.ts', 'scripts/promptEval.ts', 'scripts/promptEval.fixtures.ts']) assert.ok(fs.existsSync(path.join(ok, f)), f);
+    assert.ok(!fs.existsSync(path.join(ok, 'scripts', 'other.ts')));
     // 5 MiB of a scanned key ahead of the plant (w6632's repro): the scan is cut short and the fence refuses.
     fs.appendFileSync(path.join(src, '.git', 'config'), `[remotes]\n\tpad = ${'x'.repeat(5 * 1024 * 1024)}\n`);
     const refused = path.join(root, 'refused');

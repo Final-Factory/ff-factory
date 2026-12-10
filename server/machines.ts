@@ -19,6 +19,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { DEFAULT_USAGE_POLL_MINUTES, ROOT, type Config } from './config.ts';
 import { emit, type Store } from './store.ts';
 import { COMPACTING, isMidTurn, type AutoCompaction, type SessionHandle, type SessionManager } from './sessions.ts';
+import { Occupancy } from './machineCensus.ts';
 import { CensusWatch, censusOf, placementCountMode, placementCountOf, type PlacementCount, type PortalCounted, type PortalSeen } from './agentCensus.ts';
 import type { CatalogTool, LaunchSpec, ToolHandler } from './launch.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
@@ -32,7 +33,7 @@ import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
 import { lightName } from '../machine/lightFolders.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
-import { ownersOf, resumableSessions, type SessionOwner } from './resumable.ts';
+import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
 import { liveLostNote, movedNote, savedNote } from './placeAgain.ts';
 import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
@@ -44,7 +45,7 @@ import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
 import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
-import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, WORK_OPEN } from '../shared/types.ts';
+import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { checkStringMap, readJsonDurable, writeJsonDurable } from './durable.ts';
@@ -182,9 +183,11 @@ export const RESUME_DELAY_MS = { value: 3000 };
 /**
  * The daemon's refusals of a start at an agent cap (machine/daemon.ts startRefusal, machine/sandboxes.ts totalAgentsRefusal):
  * the machine's sandboxes at max_sandbox_agents, a sandbox at max_agents_per_sandbox, the machine at its agent cap. A
- * capacity wait, queued again by the portal (w3597), never a failure.
+ * capacity wait, queued again by the portal (w3597), never a failure. w8913 S3: and any refusal of the machine's admission
+ * (machine/childAdmission.ts: its parent daemon's total, a project's cap or reserve, its pause or bench hold), a child's or
+ * its parent's, goes back to its dispatcher's queue with the reason.
  */
-export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(max_sandbox_agents \d+\)|agents mid-turn in sandbox \S+ \(max_agents_per_sandbox\)|agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap \d+\)/;
+export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(max_sandbox_agents \d+\)|agents mid-turn in sandbox \S+ \(max_agents_per_sandbox\)|agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap \d+\)|\(the machine's admission\)/;
 
 /**
  * w7656: the daemon's refusal of a start while its host guard grows the Dev Drive (machine/hostGuard.ts blockReason): a wait
@@ -722,6 +725,18 @@ export class MachineManager {
   /** Each online machine's load, as its daemon last reported it (protocol 4); kept in memory only. */
   private readonly stats = new Map<string, MachineStats>();
 
+  /**
+   * w8913 S4 (docs/multi-project.md §6): the other projects' agents on each machine. On the hub, from each parent daemon's
+   * beat (`projects` on `stats`); in a cell, from the hub's census (server/machineCensus.ts CellCensusStore), and then a
+   * beat says nothing of it (`occupancyFromBeats` false).
+   */
+  readonly occupancy = new Occupancy();
+  occupancyFromBeats = true;
+  /** Whether placement here counts the other projects' agents against a machine's cap: the hub's, never a cell's (its cap is its project's share). */
+  countOthers = true;
+  /** w8913 S4, a cell: list_machines' lines on the machines its project is not on (CellCensusStore.elsewhereLines). */
+  elsewhere?: () => string[];
+
   /** w8417: each machine's last report of its live agents a night runs under (machine/longRunHold.ts), and when it came. */
   private readonly longRuns = new Map<string, { holds: LongRunHold[]; at: number }>();
 
@@ -1039,6 +1054,17 @@ export class MachineManager {
    * orchestrator and a push). Without it a refused machine looks like any offline one, whose alert says to ask nobody.
    */
   linkRefusedAlert?: (machineId: string, title: string, text: string) => void;
+  /** w8913 S3: the projects a machine is assigned to (server/projects.ts assignedTo), sent as project_sync at each hello that offers childDaemons. Wired by index.ts on the hub. */
+  projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number }[];
+  /**
+   * w8913 S5a: the remote cells a machine runs (server/projects.ts remoteOn) with the hub's secret of each, sent as
+   * cell_secret at each hello that offers cellSecrets. Wired by index.ts on the hub.
+   */
+  cellSecretsFor?: (machineId: string) => { project: string; secret: string }[];
+  /** w8913 S5a: what each machine last said of a remote cell's secret (cell_secret_saved), by "<machine>/<project>". */
+  readonly cellSecretSaid = new Map<string, { ok: boolean; said: string }>();
+  /** w8913 S3: a parent daemon's word on one of its children (project_rollout): told to the admin. Wired by index.ts. */
+  childAlert?: (machineId: string, project: string, ok: boolean, why: string | undefined) => void;
   /** When linkRefusedAlert last told about each machine (once an hour per machine). */
   private linkRefusedAt = new Map<string, number>();
 
@@ -1703,7 +1729,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; childDaemons?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2242,9 +2268,15 @@ export class MachineManager {
 
   /** Why `m` is at its agent cap (agentCap), or undefined. */
   capFull(m: Machine): string | undefined {
-    const all = this.midTurnTotal(m.id);
+    const others = this.othersCounted(m.id);
+    const all = this.midTurnTotal(m.id) + others;
     const cap = agentCap(m);
-    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together (its agent cap ${cap})` : undefined;
+    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
+  }
+
+  /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */
+  othersCounted(id: string, now = Date.now()): number {
+    return this.countOthers ? this.occupancy.workersOn(id, now) : 0;
   }
 
   /** Re-attach a persisted session on boot. */
@@ -3040,37 +3072,48 @@ export class MachineManager {
     if (late.length) sessions = [...sessions, ...late.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqNow(sid) ?? 0 }))];
     // A worker root install (w513) whose record has no pool of its own yet keeps daemon.json's until its hello says it.
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
-    const resumable = this.resumableOf(m);
-    const wakes = this.wakesOf(m);
-    const owners = this.ownersOfMachine(m);
-    this.sentResumable.set(m.id, resumableKey(resumable, wakes, owners));
+    const { ids: resumable, wakes, owners, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
+    this.sentResumable.set(m.id, key);
     return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
   private readonly sentResumable = new Map<string, string>();
 
-  /** A machine's sessions that a request or a pending check-in still waits for: their temp folders survive a stop (server/resumable.ts, w1097, w2987). */
-  private resumableOf(m: Machine): string[] {
-    return resumableSessions(m.sessionIds.filter((sid) => this.store.sessions.has(sid)), this.store.work.values(), Date.now(), Object.keys(this.wakesOf(m)));
+  /**
+   * What a machine's daemon is told of its sessions: the resumable ones, their check-ins and their owners, with the key that
+   * says whether it was told the same before. `index` is one read of the ledger (server/resumable.ts resumableIndex), made by
+   * the caller for this call only and shared by every machine it asks for (w8938): nothing here is kept between two calls.
+   */
+  private resumableNow(m: Machine, index: ResumableIndex) {
+    const wakes = this.wakesOf(m, index);
+    const ids = this.resumableOf(m, index, wakes);
+    const owners = this.ownersOfMachine(m, index);
+    return { ids, wakes, owners, key: resumableKey(ids, wakes, owners) };
+  }
+
+  /** A machine's sessions that a request or a pending check-in (`wakes`, wakesOf) still waits for: their temp folders survive a stop (server/resumable.ts, w1097, w2987). */
+  private resumableOf(m: Machine, index: ResumableIndex, wakes: Record<string, string>): string[] {
+    return resumableIn(index, m.sessionIds.filter((sid) => this.store.sessions.has(sid)), Object.keys(wakes));
   }
 
   /** The machine's sessions with a request not yet closed, and the requests they are on (w1379): what `ff-leftovers folders` checks a delete against. */
-  private ownersOfMachine(m: Machine): Record<string, SessionOwner> {
+  private ownersOfMachine(m: Machine, index: ResumableIndex): Record<string, SessionOwner> {
     const sessions = m.sessionIds.flatMap((sid) => {
       const info = this.store.sessions.get(sid);
       return info ? [{ id: sid, machineSandbox: info.machineSandbox }] : [];
     });
-    return ownersOf(sessions, this.store.work.values());
+    return ownersIn(index, sessions);
   }
 
   /**
    * The pending wake_me check-ins of a machine's sessions (w1196): its daemon keeps what they left running until then. A
    * check-in a block holds on an open request (heldCheckIns, w829) counts too (w3120): it still says when the worker's own
    * job ends, and without it a stopped worker that is not its blocked request's newest counted as one no request waits
-   * for, so the sweep ended 738652d6's 24 h soak 2 min after w2895's block cancelled its check-in.
+   * for, so the sweep ended 738652d6's 24 h soak 2 min after w2895's block cancelled its check-in. The held ones come from
+   * the caller's read of the ledger (`index.held`: those of the requests that still wait, in ledger order).
    */
-  private wakesOf(m: Machine): Record<string, string> {
+  private wakesOf(m: Machine, index: ResumableIndex): Record<string, string> {
     const out: Record<string, string> = {};
     const mine = new Set(m.sessionIds);
     const later = (sid: string, at: string) => {
@@ -3082,22 +3125,22 @@ export class MachineManager {
       const at = this.store.sessions.get(sid)?.wakeAt;
       if (at) out[sid] = at;
     }
-    for (const w of this.store.work.values()) {
-      if (!w.heldCheckIns || w.status === 'merged' || !(WORK_OPEN.includes(w.status) || w.status === 'stalled')) continue;
-      for (const h of w.heldCheckIns) if (!h.resume && mine.has(h.session) && this.store.sessions.has(h.session)) later(h.session, h.at);
-    }
+    for (const h of index.held) if (mine.has(h.session) && this.store.sessions.has(h.session)) later(h.session, h.at);
     return out;
   }
 
-  /** Tell every connected daemon whose resumable set changed (a request closed, a worker linked; each heartbeat). */
+  /**
+   * Tell every connected daemon whose resumable set changed (a request closed, a worker linked; each heartbeat). w8938: the
+   * ledger is read once for all of them (resumableIndex), not four times for each: nothing in this loop changes a request, a
+   * session or a machine's record, so every computer gets what its own read would have said.
+   */
   private pushResumable() {
+    let index: ResumableIndex | undefined;
     for (const [id, link] of this.links) {
       const m = this.store.machines.get(id);
       if (!m) continue;
-      const ids = this.resumableOf(m);
-      const wakes = this.wakesOf(m);
-      const owners = this.ownersOfMachine(m);
-      const key = resumableKey(ids, wakes, owners);
+      index ??= resumableIndex(this.store.work.values());
+      const { ids, wakes, owners, key } = this.resumableNow(m, index);
       if (this.sentResumable.get(id) === key) continue;
       this.sentResumable.set(id, key);
       link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners } satisfies ToDaemon));
@@ -3222,6 +3265,7 @@ export class MachineManager {
       c.reject(new Error(`${id} went offline before it answered the runner adoption; ask again once it is back: a runner adopted already is answered "already"`));
     }
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
+    if (this.occupancyFromBeats) this.occupancy.clear(id);
     const m = this.store.machines.get(id);
     if (m) {
       Object.assign(m, { online: false, lastSeen: new Date().toISOString() });
@@ -3310,9 +3354,20 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
+        // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
+        // unassigned while the link was down stops.
+        if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
+        // w8913 S5a: the hub's secret of each remote cell this machine runs, at each link (its daemon writes it only when changed).
+        if (msg.cellSecrets && this.cellSecretsFor) {
+          try {
+            for (const c of this.cellSecretsFor(id)) this.links.get(id)?.ws.send(JSON.stringify({ type: 'cell_secret', project: c.project, secret: c.secret } satisfies ToDaemon));
+          } catch (e) {
+            console.warn(`w8913: could not send ${id} its remote cells' secrets: ${(e as Error).message}`);
+          }
+        }
         // w1946: a play-only machine's timed runs: what it holds now, so the portal sends again what a restart lost.
         if (msg.timedRuns) setImmediate(() => this.timedHello?.(id, Array.isArray(msg.timedActive) ? msg.timedActive.map(String) : [], typeof msg.bootedAt === 'string' ? msg.bootedAt : undefined));
         // w3939: a computer that holds the nightly lab's fixtures: the portal copies the ones it lacks (server/labFixtures.ts).
@@ -3604,6 +3659,18 @@ export class MachineManager {
       case 'worker_fence':
         this.takeFence(id, msg.fence);
         return;
+      case 'project_rollout':
+        // w8913 S3: a child daemon not linked to its cell in time, or an assignment its parent could not carry out.
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.childAlert?.(id, msg.project, msg.ok === true, typeof msg.why === 'string' ? msg.why.slice(0, 500) : undefined);
+        return;
+      case 'cell_secret_saved':
+        // w8913 S5a: whether the machine kept a remote cell's secret.
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) {
+          const said = msg.ok === true ? `kept in ${typeof msg.file === 'string' ? msg.file.slice(0, 300) : '?'}` : `not kept: ${typeof msg.why === 'string' ? msg.why.slice(0, 300) : 'no reason given'}`;
+          this.cellSecretSaid.set(`${id}/${msg.project}`, { ok: msg.ok === true, said });
+          console.log(`w8913: ${id}: the hub's secret for the remote cell ${msg.project}: ${said}`);
+        }
+        return;
       case 'machine_config': {
         // w7002: its report again, once its daemon checked who may have written the file; kept within bounds as the hello's.
         const machineConfig = sanitizeMachineConfigReport(msg.machineConfig);
@@ -3771,6 +3838,7 @@ export class MachineManager {
         if (was && !msg.personPlay) this.onPlayEnded?.(id);
         if (msg.bench) noteBench(this.playerSeen.get(id) ?? this.playerSeen.set(id, new Map()).get(id)!, msg.bench, Date.now());
         this.noteCpu(id, msg.stats.loadPct);
+        if (this.occupancyFromBeats) this.occupancy.note(id, msg.projects, Date.now());
         emit({ type: 'machine_stats', id, stats: pageStats(stats) });
         if (Array.isArray(msg.benchWarnings) && msg.benchWarnings.length) this.onBenchWarnings?.(id, msg.benchWarnings);
         this.noteCensus(id, msg.agents);
@@ -3831,6 +3899,13 @@ export class MachineManager {
       case 'bench_hours':
         this.benchHours?.(id, msg.rows);
         return;
+      case 'eval_cost': {
+        // w8920: an ff-eval run's spend, charged to the session's request; only a session of this machine.
+        const s = this.handle(String(msg.sessionId ?? ''));
+        if (!s || s.info.machineId !== id) return;
+        this.evalCost?.(s.info.id, msg);
+        return;
+      }
       case 'test_history': {
         // w4922: a sandbox's local test run for the per-test history; answered so the daemon deletes the file.
         const file = String(msg.file ?? '').slice(0, 80);
@@ -4079,6 +4154,8 @@ export class MachineManager {
   timedHello?: (machineId: string, active: string[], bootedAt?: string) => void;
   /** w1996: a daemon's exclusive-bench hours (server/benchHoursStore.ts validates them). */
   benchHours?: (machineId: string, rows: unknown) => void;
+  /** w8920: what an ff-eval run spent (machine/evalRuns.ts), for a session on that machine: charged to its request. */
+  evalCost?: (sessionId: string, msg: Extract<FromDaemon, { type: 'eval_cost' }>) => void;
   /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more). */
   testHistory?: (machineId: string, sandbox: string, file: string, record: string) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
   testHistoryStarted?: (machineId: string, sandbox: string, file: string) => void;
@@ -4309,6 +4386,34 @@ export class MachineManager {
     if (!this.canCompact(s.info.machineId!)) throw new Error(`${s.info.machineId}'s daemon cannot compact a conversation yet`);
     this.post(s.info.machineId!, { type: 'compact', sessionId: s.info.id, focus, auto }, false);
     return 'Compacting the conversation on its machine.';
+  }
+
+  /**
+   * w8913 S3: why the hub cannot assign this machine to a project now, or undefined: its daemon is online and its hello
+   * offered `childDaemons` (a worker root install from S3 on).
+   */
+  childDaemonsRefusal(machineId: string): string | undefined {
+    if (!this.store.machines.has(machineId)) return `no machine "${machineId}"`;
+    if (!this.isOnline(machineId)) return `machine ${machineId} is offline: its daemon takes an assignment over its link`;
+    if (!this.hellos.get(machineId)?.childDaemons) return `machine ${machineId}'s daemon does not run child daemons (a worker root install updated to S3 does)`;
+    return undefined;
+  }
+
+  /** w8913 S5a: whether a machine is enrolled here. */
+  hasMachine(machineId: string): boolean {
+    return this.store.machines.has(machineId);
+  }
+
+  /**
+   * w8913 S5a: send a remote cell's secret to the machine that runs it now; why not, or undefined when sent. At each later
+   * hello it is sent again (cellSecretsFor), so an offline machine gets it when it comes back.
+   */
+  sendCellSecret(machineId: string, project: string, secret: string): string | undefined {
+    if (!this.store.machines.has(machineId)) return `no machine "${machineId}"`;
+    if (!this.isOnline(machineId)) return `machine ${machineId} is offline: it gets the secret when its daemon links again`;
+    if (!this.hellos.get(machineId)?.cellSecrets) return `machine ${machineId}'s daemon does not keep cell secrets (a worker root install updated to S5a does)`;
+    this.links.get(machineId)?.ws.send(JSON.stringify({ type: 'cell_secret', project, secret } satisfies ToDaemon));
+    return undefined;
   }
 
   /** Whether a machine's daemon is online and saves a sandbox's uncommitted work (w656: its hello offered `saveWork`). */

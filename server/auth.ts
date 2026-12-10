@@ -3,8 +3,9 @@ import path from 'node:path';
 import type http from 'node:http';
 import { createHash, randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto';
 import type { UserInfo, UserRole } from '../shared/types.ts';
-import { checkArray, checkObject, isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { checkArray, checkObject, isObject, readJsonCached, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
 import { clientAddress } from './clientAddress.ts';
+import { isProbeLogin } from './probeChat.ts';
 import { FailureTable, LoginTimer, SWEEP_MS, addressKey, addressRefused, quoteForLog, userWaitMs } from './loginThrottle.ts';
 import { DeviceLog, Devices, deviceCookie, deviceId, newDeviceId, type DeviceApproval, type DeviceLogEntry, type DeviceRecord, type DeviceView, type OwnerDeviceApproval } from './devices.ts';
 
@@ -46,13 +47,86 @@ interface UserRecord {
   hash: string;
   /** Shown in transcripts and on agents ("Lothsahn"); default the username. */
   displayName?: string;
-  /** Absent in files written before roles: those logins were all the owner's, so they read as owner. */
+  /**
+   * Absent in files written before roles: those logins were all the owner's, so they read as owner. w8913: the login's
+   * own security (device approval) follows it; for a login of Final Factory it is also its role there, kept equal to
+   * projects["final-factory"] so code from before projects reads the same role (a rollback changes nobody's access).
+   */
   role?: UserRole;
+  /**
+   * w8913 (docs/multi-project.md): the portal's admin (Ben) creates projects and logins, sets grants and assigns machines,
+   * and holds every project as its owner.
+   */
+  admin?: boolean;
+  /**
+   * w8913: the projects this login may enter, each with its role there. A record in users.json without it was written
+   * before projects: Final Factory with `role`, as it always was (users() fills it in; the portal writes it out at start).
+   * A record in people.json without it may enter nothing.
+   */
+  projects?: Record<string, UserRole>;
 }
 
 export interface UserProfile {
   displayName?: string;
   role?: UserRole;
+  /** w8927: `fffctl user probe` making its throwaway login; any other caller is refused a probe-shaped name. Not stored. */
+  probe?: true;
+}
+
+/** w8913: the hub's own project, which every login held before projects existed. */
+export const HUB_PROJECT = 'final-factory';
+/** A project id: a lowercase slug that never changes (docs/multi-project.md §3.1). */
+export const PROJECT_ID = /^[a-z0-9][a-z0-9-]{1,31}$/;
+
+/** w8913: a login's role in a project, or undefined when it may not enter it (docs/multi-project.md §3.2). */
+export function projectRole(u: Pick<UserRecord, 'role' | 'admin' | 'projects'>, project: string): UserRole | undefined {
+  if (u.admin === true) return 'owner';
+  const r = u.projects?.[project];
+  return r === 'owner' || r === 'member' ? r : undefined;
+}
+
+/** A login as the admin's People page sees it: every project it holds, never its hash. */
+export interface AccountInfo {
+  userId: string;
+  displayName: string;
+  admin: boolean;
+  /** Project id -> role, as projectRole reads it (a login from before projects shows final-factory). */
+  projects: Record<string, UserRole>;
+}
+
+/** The grants an admin sets on a login (w8913). */
+export interface Grants {
+  admin?: boolean;
+  projects?: Record<string, UserRole>;
+}
+
+function checkGrants(g: Grants): Grants {
+  const out: Grants = {};
+  if (g.admin !== undefined) {
+    if (typeof g.admin !== 'boolean') throw new Error('admin is true or false');
+    out.admin = g.admin;
+  }
+  if (g.projects !== undefined) {
+    if (!isObject(g.projects)) throw new Error('projects: an object of project id to role');
+    const p: Record<string, UserRole> = {};
+    for (const [id, r] of Object.entries(g.projects)) {
+      if (!PROJECT_ID.test(id)) throw new Error(`project id "${id.slice(0, 40)}": 2-32 lowercase letters, digits and -`);
+      if (r !== 'owner' && r !== 'member') throw new Error(`project ${id}: role is owner or member`);
+      p[id] = r;
+    }
+    out.projects = p;
+  }
+  return out;
+}
+
+/**
+ * w8913: a login's top-level role follows its grants: the admin is an owner, a Final Factory login's role is its role
+ * there (what code from before projects reads), and a login of other projects only is a member account (device approval).
+ */
+function syncRole(u: UserRecord) {
+  if (u.admin === true) u.role = 'owner';
+  else if (u.projects?.[HUB_PROJECT]) u.role = u.projects[HUB_PROJECT];
+  else u.role = 'member';
 }
 
 const cleanName = (s: string) => s.replace(/\s+/g, ' ').trim();
@@ -94,6 +168,28 @@ async function verifyPassword(password: string, stored: string) {
   return key.length === expected.length && timingSafeEqual(key, expected);
 }
 
+/**
+ * w8913 S5a: why a password hash another portal kept is not taken here, or undefined: this portal's own scrypt parameters
+ * and lengths exactly (an instance runs the same code), so a hash from a remote cell (untrusted, §4.6) cannot ask this
+ * portal for more memory or time at a sign-in than its own do.
+ */
+export function importedHashProblem(hash: unknown): string | undefined {
+  if (typeof hash !== 'string') return 'no hash';
+  const [kind, n, r, p, salt, key, ...rest] = hash.split('$');
+  if (kind !== 'scrypt' || rest.length || Number(n) !== SCRYPT.N || Number(r) !== SCRYPT.r || Number(p) !== SCRYPT.p) return 'not a hash of this portal\'s kind (scrypt, its parameters)';
+  const b64 = /^[A-Za-z0-9+/]+={0,2}$/;
+  if (!salt || !key || !b64.test(salt) || !b64.test(key) || Buffer.from(salt, 'base64').length !== 16 || Buffer.from(key, 'base64').length !== KEYLEN) return 'not a hash of this portal\'s kind (its salt and key lengths)';
+  return undefined;
+}
+
+/** w8913 S5a: a login an instance had before it became a cell, as the cell gives it to the hub (GET /internal/logins). */
+export interface PreCellLogin {
+  username: string;
+  hash: string;
+  displayName: string;
+  role: UserRole;
+}
+
 /** The profile fields to store, checked. */
 function checkProfile(p: UserProfile): Partial<UserRecord> {
   const out: Partial<UserRecord> = {};
@@ -117,7 +213,7 @@ function checkProfile(p: UserProfile): Partial<UserRecord> {
 export type ApiKeyScope = 'nightly' | 'ffbox';
 export const API_KEY_SCOPES: readonly ApiKeyScope[] = ['nightly', 'ffbox'];
 
-/** users.json: a list of logins, each with a name and a password hash. */
+/** users.json (and people.json, w8913): a list of logins, each with a name and a password hash. */
 const checkUsers: Check = (v) => (Array.isArray(v) && v.every((u) => isObject(u) && typeof u.username === 'string' && typeof u.hash === 'string') ? undefined : 'not a list of logins');
 
 type LinkRecord = { sha256: string; username: string; expires: number };
@@ -128,7 +224,25 @@ type ApiKeyRecord = { name: string; sha256: string; createdAt: string; user?: st
 const THROTTLED = { ok: false, status: 429, error: 'Too many failed attempts. Try again later.' } as const;
 
 export class Auth {
+  /** w8913: the project this portal serves; userInfos() holds only the logins with a grant to it. */
+  readonly project: string;
+  /**
+   * w8913 cell mode (docs/multi-project.md §4.2): who the hub signed a request for (server/cellIdentity.ts). Set, the
+   * portal is a cell: user() reads only this, never a cookie, and API keys and logins are the hub's, so none open here.
+   * Unset (the hub, the CLIs), nothing changes.
+   */
+  private readonly signedUser?: (req: http.IncomingMessage) => string | undefined;
+  /**
+   * w8928: requests the portal_action tool builds in this process (server/portalAct.ts), each with the login whose own
+   * orchestrator runs it. No cookie, no socket: only a request object this process made reaches this map.
+   */
+  private readonly acting = new WeakMap<http.IncomingMessage, string>();
   private readonly usersFile: string;
+  /**
+   * w8913 (docs/multi-project.md §3.2, review F5): the logins with no grant to Final Factory. Code from before projects
+   * reads users.json only, so a rollback past S1 locks these logins out instead of reading them as Final Factory people.
+   */
+  private readonly peopleFile: string;
   private readonly sessionsFile: string;
   private readonly linksFile: string;
   private sessions = new Map<string, SessionRecord>();
@@ -162,8 +276,11 @@ export class Auth {
    * whether a request came over the tailnet rather than through Funnel (index.ts: remoteChat.ts tailnetOnly). Without them
    * (the CLIs) both approvals are off and no request is on the tailnet.
    */
-  constructor(dataDir: string, opts: { trustProxy: boolean | (() => boolean); deviceApproval?: () => DeviceApproval; ownerDeviceApproval?: () => OwnerDeviceApproval; onTailnet?: (req: http.IncomingMessage) => boolean; now?: () => number }) {
+  constructor(dataDir: string, opts: { trustProxy: boolean | (() => boolean); deviceApproval?: () => DeviceApproval; ownerDeviceApproval?: () => OwnerDeviceApproval; onTailnet?: (req: http.IncomingMessage) => boolean; now?: () => number; project?: string; signedUser?: (req: http.IncomingMessage) => string | undefined }) {
+    this.project = opts.project ?? HUB_PROJECT;
+    this.signedUser = opts.signedUser;
     this.usersFile = path.join(dataDir, 'users.json');
+    this.peopleFile = path.join(dataDir, 'people.json');
     this.sessionsFile = path.join(dataDir, 'auth-sessions.json');
     this.linksFile = path.join(dataDir, 'password-links.json');
     this.trustProxyOpt = opts.trustProxy;
@@ -203,8 +320,53 @@ export class Auth {
     return { addresses: this.addressFailures.size, users: this.userFailures.size, keys: this.keyFailures.size };
   }
 
+  /**
+   * Every login, each with its grants written out (w8913): a users.json record without projects holds Final Factory with
+   * its role; a people.json record holds no Final Factory grant and is never the admin, whatever it says; a name in both
+   * files is users.json's.
+   */
   users(): UserRecord[] {
-    return readJsonDurable<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? [];
+    // Read for every request the hub proxies, and by a cell for every request: parsed again only when a file changed (L7).
+    const hub = (readJsonCached<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? []).map((u) =>
+      u.projects && isObject(u.projects) ? u : { ...u, projects: u.admin === true ? {} : { [HUB_PROJECT]: u.role ?? 'owner' } },
+    );
+    const names = new Set(hub.map((u) => u.username));
+    const rest = (readJsonCached<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? [])
+      .filter((u) => !names.has(u.username))
+      .map(({ admin: _admin, ...u }) => {
+        const projects = Object.fromEntries(Object.entries(isObject(u.projects) ? u.projects : {}).filter(([k]) => k !== HUB_PROJECT));
+        return { ...u, projects };
+      });
+    return [...hub, ...rest];
+  }
+
+  /** w8913 (review F5): write every users.json record's grants out once, so a missing projects is never read again. */
+  writeExplicitGrants(): boolean {
+    const raw = readJsonDurable<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? [];
+    if (raw.every((u) => u.projects && isObject(u.projects))) return false;
+    this.writeUsers(
+      this.users().map((u) => {
+        const r = { ...u };
+        syncRole(r);
+        return r;
+      }),
+    );
+    return true;
+  }
+
+  /** w8913: the admins' login names (who decides a browser of a login with no Final Factory grant). */
+  admins(): string[] {
+    return this.users()
+      .filter((u) => u.admin === true)
+      .map((u) => u.username);
+  }
+
+  /**
+   * w8913 (review F4): whether `decider` may see and decide the browsers of `username`: the admin every login's, an owner
+   * of this project its own people's only.
+   */
+  decidesDevicesOf(decider: string | undefined, username: string): boolean {
+    return this.isAdmin(decider) || (this.userInfo(decider)?.role === 'owner' && !!this.userInfo(username));
   }
 
   hasUsers() {
@@ -212,8 +374,71 @@ export class Auth {
   }
 
   /** Every login as the rest of the app sees it (no hashes): user id = username, display name, role. */
+  /**
+   * Every login that may enter this portal's project, as the rest of the app sees it (no hashes): user id = username,
+   * display name, and its role in this project (w8913: a login without a grant to it is not one of this project's people,
+   * so no state, list, notice or orchestrator of this project ever names or reaches it).
+   */
   userInfos(): UserInfo[] {
-    return this.users().map((u) => ({ userId: u.username, displayName: u.displayName || u.username, role: u.role ?? 'owner' }));
+    const out: UserInfo[] = [];
+    for (const u of this.users()) {
+      const role = projectRole(u, this.project);
+      if (role) out.push({ userId: u.username, displayName: u.displayName || u.username, role });
+    }
+    return out;
+  }
+
+  /** w8913: every login of the portal with its grants, for the admin's People page and the CLIs. */
+  accounts(): AccountInfo[] {
+    return this.users().map((u) => ({
+      userId: u.username,
+      displayName: u.displayName || u.username,
+      admin: u.admin === true,
+      // The admin holds every project as owner; its map names at least the hub's project.
+      projects: u.admin === true ? { ...(u.projects ?? {}), [HUB_PROJECT]: 'owner' } : { ...(u.projects ?? {}) },
+    }));
+  }
+
+  account(username: string | undefined): AccountInfo | undefined {
+    return username ? this.accounts().find((a) => a.userId === username) : undefined;
+  }
+
+  /** w8913: whether a login is the portal's admin. */
+  isAdmin(username: string | undefined): boolean {
+    return !!username && this.users().some((u) => u.username === username && u.admin === true);
+  }
+
+  /** w8913: a login's role in a project, or undefined when it may not enter it. */
+  roleIn(username: string | undefined, project: string): UserRole | undefined {
+    const u = username ? this.users().find((x) => x.username === username) : undefined;
+    return u ? projectRole(u, project) : undefined;
+  }
+
+  /**
+   * w8913: set a login's admin flag and its projects (docs/multi-project.md §3.2). Refused when it would leave no admin
+   * (once there is one) or this project without an owner. Its sessions stay: what it may enter is read on every request.
+   */
+  setGrants(username: string, grants: Grants) {
+    const g = checkGrants(grants);
+    const all = this.users();
+    const old = all.find((u) => u.username === username);
+    if (!old) throw new Error(`no login "${username}"`);
+    const rec: UserRecord = { ...old };
+    if (g.admin !== undefined) {
+      if (g.admin) rec.admin = true;
+      else delete rec.admin;
+    }
+    if (g.projects !== undefined) rec.projects = g.projects;
+    syncRole(rec);
+    const next = all.map((u) => (u === old ? rec : u));
+    if (all.some((u) => u.admin === true) && !next.some((u) => u.admin === true)) throw new Error(`"${username}" is the last admin: make another login admin first`);
+    if (!next.some((u) => projectRole(u, this.project) === 'owner')) throw new Error(`that would leave ${this.project} without an owner`);
+    this.writeUsers(next);
+  }
+
+  /** The role a login's own security follows (device approval, owner device approval): admin is an owner. */
+  private accountRole(u: Pick<UserRecord, 'role' | 'admin'>): UserRole {
+    return u.admin === true ? 'owner' : (u.role ?? 'owner');
   }
 
   userInfo(username: string | undefined): UserInfo | undefined {
@@ -224,13 +449,27 @@ export class Auth {
    * Create a login or change its password. `profile` sets its display name and role; without it an existing
    * login keeps its own, and a new one is the owner when it is the first login, a member otherwise.
    */
-  async setUser(username: string, password: string, profile: UserProfile = {}) {
+  async setUser(username: string, password: string, profile: UserProfile = {}, grants?: Grants) {
     if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username)) throw new Error('username: 2-32 letters, digits, . _ -');
     if (password.length < 12) throw new Error('password must be at least 12 characters');
     const all = this.users();
+    // w8913: "hub" is the name the hub signs its own calls to a cell with (cellIdentity.ts HUB_USER); no new login takes it.
     const old = all.find((u) => u.username === username);
-    const rec: UserRecord = { ...old, username, hash: await hashPassword(password), ...checkProfile(profile) };
+    if (username.toLowerCase() === 'hub' && !old) throw new Error('username: "hub" is reserved');
+    // w8927: a probe-shaped name gets the probe's canned chat (server/probeChat.ts), so only the probe makes one.
+    if (isProbeLogin(username) && !old && !profile.probe) throw new Error('username: probe-<8 hex digits> is reserved for fffctl user probe');
+    const { probe: _probe, ...asked } = profile;
+    const p = checkProfile(asked);
+    const rec: UserRecord = { ...old, username, hash: await hashPassword(password), ...p };
     rec.role ??= old ? 'owner' : all.length ? 'member' : 'owner';
+    if (!old) {
+      // w8913: a new login holds what `grants` gives it (the admin's People page), else Final Factory with its role (the
+      // user CLI and member keys, as before projects), written in the same write: never a moment with more.
+      const g = grants ? checkGrants(grants) : {};
+      if (g.admin) rec.admin = true;
+      rec.projects = g.projects ?? (g.admin ? {} : { [HUB_PROJECT]: rec.role });
+    } else if (p.role && rec.projects?.[HUB_PROJECT]) rec.projects = { ...rec.projects, [HUB_PROJECT]: p.role };
+    syncRole(rec);
     this.writeUsers([...all.filter((u) => u.username !== username), rec]);
     // A password change logs that user out everywhere.
     for (const [id, s] of this.sessions) if (s.username === username) this.dropSession(id);
@@ -247,7 +486,11 @@ export class Auth {
     const old = all.find((u) => u.username === username);
     if (!old) throw new Error(`no login "${username}"`);
     const p = checkProfile(profile);
-    this.writeUsers(all.map((u) => (u === old ? { ...u, ...p } : u)));
+    // w8913: a role given here is the login's Final Factory role, when it holds Final Factory.
+    const rec: UserRecord = { ...old, ...p };
+    if (p.role && rec.projects?.[HUB_PROJECT]) rec.projects = { ...rec.projects, [HUB_PROJECT]: p.role };
+    syncRole(rec);
+    this.writeUsers(all.map((u) => (u === old ? rec : u)));
   }
 
   /**
@@ -259,7 +502,9 @@ export class Auth {
     const all = this.users();
     const old = all.find((u) => u.username === username);
     if (!old) throw new Error(`no login "${username}"`);
-    if ((old.role ?? 'owner') === 'owner' && all.filter((u) => (u.role ?? 'owner') === 'owner').length < 2) throw new Error(`"${username}" is the last owner login: make another login an owner first`);
+    const owns = (u: UserRecord) => projectRole(u, this.project) === 'owner';
+    if (owns(old) && all.filter(owns).length < 2) throw new Error(`"${username}" is the last owner login: make another login an owner first`);
+    if (old.admin === true && all.filter((u) => u.admin === true).length < 2) throw new Error(`"${username}" is the last admin: make another login admin first`);
     const keys = this.keys();
     const theirs = keys.filter((k) => k.user === username).map((k) => k.name);
     if (theirs.length) writeJsonDurable(this.keysFile, keys.filter((k) => k.user !== username), { indent: 2 });
@@ -273,8 +518,109 @@ export class Auth {
     return { keys: theirs, sessions, devices };
   }
 
+  /**
+   * w8913 cell mode (docs/multi-project.md §3.3, §4.5 PUT /internal/people): this cell's people become the list the hub
+   * sent, each with its role here and no password (the hash "!" never verifies). users.json is the copy the hub writes, so
+   * people.json is emptied. Returns the logins that were people here and are no longer; writes nothing when unchanged.
+   */
+  writeHubPeople(people: { userId: string; displayName: string; role: UserRole }[]): { removed: string[]; changed: boolean } {
+    if (!this.signedUser || this.project === HUB_PROJECT) throw new Error('only a cell takes its people from the hub');
+    this.keepPreCellLogins();
+    const before = this.users();
+    const recs: UserRecord[] = people.map((p) => ({ username: p.userId, hash: '!', displayName: p.displayName, role: p.role, projects: { [this.project]: p.role } }));
+    const removed = before.filter((u) => projectRole(u, this.project) && !people.some((p) => p.userId === u.username)).map((u) => u.username);
+    const raw = readJsonDurable<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? [];
+    const peopleLeft = (readJsonDurable<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? []).length > 0;
+    const changed = JSON.stringify(raw) !== JSON.stringify(recs) || peopleLeft;
+    if (changed) {
+      writeJsonDurable(this.usersFile, recs, { indent: 2 });
+      if (peopleLeft) writeJsonDurable(this.peopleFile, [], { indent: 2 });
+    }
+    return { removed, changed };
+  }
+
+  private get preCellFile() {
+    return path.join(path.dirname(this.usersFile), 'users.pre-cell.json');
+  }
+
+  /**
+   * w8913 S5a (§9.1): an instance put under the hub keeps its own logins, password hashes included, in users.pre-cell.json
+   * before the hub's people replace them, once: the hub brings them in from there (preCellLogins), and the undo
+   * (scripts/instance/to-cell.ts --undo) puts them back. Nothing is written when no login there has a password.
+   */
+  private keepPreCellLogins() {
+    if (fs.existsSync(this.preCellFile)) return;
+    const read = (file: string) => readJsonDurable<UserRecord[]>(file, { check: checkUsers }) ?? [];
+    const users = read(this.usersFile);
+    const people = read(this.peopleFile);
+    if (![...users, ...people].some((u) => u.hash !== '!')) return;
+    const dir = path.dirname(this.usersFile);
+    const tmp = path.join(dir, `users.pre-cell.json.${process.pid}.tmp`);
+    fs.writeFileSync(tmp, `${JSON.stringify({ users, people, at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, this.preCellFile);
+    console.log(`w8913: kept this portal's ${users.length + people.length} logins from before it became a cell in ${this.preCellFile}`);
+  }
+
+  /**
+   * w8913 S5a: the logins this portal had before it became a cell (users.pre-cell.json), each with its password hash and its
+   * role in its own project then (Final Factory's, an instance's own project; the admin an owner). A login with no grant
+   * there, no password or a name the hub keeps is left out.
+   */
+  preCellLogins(): PreCellLogin[] {
+    // Asked before the hub sent any people: the logins are still in users.json, so they are kept first.
+    if (this.signedUser && this.project !== HUB_PROJECT) this.keepPreCellLogins();
+    const raw = readJsonDurable<{ users?: unknown; people?: unknown }>(this.preCellFile, { check: checkObject });
+    const out: PreCellLogin[] = [];
+    for (const u of checkUsers(raw?.users) === undefined ? (raw!.users as UserRecord[]) : []) {
+      if (u.hash === '!' || !/^[a-zA-Z0-9._-]{2,32}$/.test(u.username) || u.username.toLowerCase() === 'hub') continue;
+      const own = isObject(u.projects) ? (u.projects as Record<string, unknown>)[HUB_PROJECT] : u.role ?? 'owner';
+      const role: UserRole | undefined = u.admin === true ? 'owner' : own === 'owner' || own === 'member' ? own : undefined;
+      if (role) out.push({ username: u.username, hash: u.hash, displayName: u.displayName || u.username, role });
+    }
+    return out;
+  }
+
+  /**
+   * w8913 S5a (§9.1 step 3): bring in a login of an instance that became the cell of `project`, with its password hash and
+   * that one project's role. A name the hub has already (in any case) is never changed by a cell: the hub treats a remote
+   * cell as untrusted (§4.6), so the admin grants such a login by hand on the People page. Returns what it did.
+   */
+  importLogin(login: PreCellLogin, project: string): { done: 'added' } | { done: 'kept' | 'refused'; why: string } {
+    if (!PROJECT_ID.test(project) || project === HUB_PROJECT) return { done: 'refused', why: 'not a cell\'s project' };
+    if (!/^[a-zA-Z0-9._-]{2,32}$/.test(login.username) || login.username.toLowerCase() === 'hub') return { done: 'refused', why: 'not a login name this portal takes' };
+    if (login.role !== 'owner' && login.role !== 'member') return { done: 'refused', why: 'its role is owner or member' };
+    const bad = importedHashProblem(login.hash);
+    if (bad) return { done: 'refused', why: bad };
+    let profile: Partial<UserRecord>;
+    try {
+      profile = checkProfile({ displayName: login.displayName });
+    } catch {
+      profile = {};
+    }
+    const all = this.users();
+    const same = all.find((u) => u.username.toLowerCase() === login.username.toLowerCase());
+    if (same) return { done: 'kept', why: `the hub has the login "${same.username}" already: grant it ${project} on the People page if it is the same person` };
+    const rec: UserRecord = { username: login.username, hash: login.hash, ...profile, projects: { [project]: login.role } };
+    syncRole(rec);
+    this.writeUsers([...all, rec]);
+    return { done: 'added' };
+  }
+
+  /**
+   * w8913 (review F5): the logins of Final Factory (and the admins) to users.json, the rest to people.json. A login that
+   * moves is written to its new file first, so no read between the two writes misses it (a name in both is users.json's).
+   */
   private writeUsers(users: UserRecord[]) {
-    writeJsonDurable(this.usersFile, users, { indent: 2 });
+    const hub = users.filter((u) => projectRole(u, HUB_PROJECT));
+    const rest = users.filter((u) => !projectRole(u, HUB_PROJECT)).map(({ admin: _admin, ...u }) => u);
+    const before = new Set((readJsonDurable<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? []).map((u) => u.username));
+    const peopleFirst = rest.some((u) => !before.has(u.username));
+    const writePeople = () => {
+      if (rest.length || fs.existsSync(this.peopleFile)) writeJsonDurable(this.peopleFile, rest, { indent: 2 });
+    };
+    if (peopleFirst) writePeople();
+    writeJsonDurable(this.usersFile, hub, { indent: 2 });
+    if (!peopleFirst) writePeople();
   }
 
   // ---- API keys, for machine clients such as a remote Claude Code's MCP connection ----
@@ -337,6 +683,8 @@ export class Auth {
    * are 256 random bits checked with one SHA-256, so the throttle is not what stops guessing.
    */
   bearer(req: http.IncomingMessage): { ok: true; name: string; user?: string; scope?: ApiKeyScope } | { ok: false; status: number } {
+    // A cell holds no API keys (§4.2): the hub checks its own and signs the request.
+    if (this.signedUser) return { ok: false, status: 401 };
     const ip = this.clientIp(req);
     const now = Date.now();
     const recent = (this.keyFailures.get(ip) ?? []).filter((t) => now - t < 15 * 60_000);
@@ -347,7 +695,7 @@ export class Auth {
       this.keyFailures.delete(ip);
       // w5533: a key bound to a login that no longer exists (users.json edited or restored) is refused, never read as
       // the owner's. It is not counted as a bad key: it is a real one, and its holder learns why from the log.
-      if (hit.user !== undefined && !this.userInfo(hit.user)) {
+      if (hit.user !== undefined && !this.users().some((u) => u.username === hit.user)) {
         console.warn(`API key "${hit.name}" from ${ip} refused: its login "${hit.user}" no longer exists`);
         return { ok: false, status: 401 };
       }
@@ -385,6 +733,8 @@ export class Auth {
    * wrong or right, or the attempt throttled: an outsider cannot tell a valid name or password by how long it took.
    */
   async login(req: http.IncomingMessage, username: string, password: string): Promise<LoginResult> {
+    // A cell's logins are the hub's (§3.3); index.ts refuses the route too.
+    if (this.signedUser) return { ok: false, status: 404, error: 'sign in on the hub' };
     const started = performance.now();
     try {
       const { result, hashed } = await this.loginUnpadded(req, username, password);
@@ -443,7 +793,7 @@ export class Auth {
       console.log(`login ok for "${username}" from ${quoteForLog(ip)} on approved device ${known.id}`);
       return { ok: true, cookie: this.newSession(req, username, sha(dev)) };
     }
-    if ((user.role ?? 'owner') === 'owner') {
+    if (this.accountRole(user) === 'owner') {
       // w5524/w7465: owner device approval. A setting that cannot be read is the default ("advisory"), and a tailnet test
       // that throws is "not the tailnet". An error in the check itself: in "advisory" (and over the tailnet in any mode)
       // the login goes on as with the setting off; in "enforce" from outside the tailnet it is refused, since letting in
@@ -543,6 +893,10 @@ export class Auth {
    */
   deviceDecisionRefusal(req: http.IncomingMessage): string | undefined {
     if (this.ownerMode() !== 'enforce' || this.isTailnet(req)) return undefined;
+    // w8928: the owner's own orchestrator, in a turn the owner started (portal_action holds device decisions to that).
+    // Under enforce the owner reaches their orchestrator only from an approved browser or the tailnet, so their message is
+    // the approved channel.
+    if (this.acting.has(req)) return undefined;
     const username = this.user(req);
     const dev = deviceId(req);
     try {
@@ -563,6 +917,9 @@ export class Auth {
     if (me?.role !== 'owner') return { status: 403, error: 'only an owner approves devices' };
     const refused = this.deviceDecisionRefusal(req);
     if (refused) return { status: 403, error: refused };
+    // w8913 (review F4): an owner decides only their own project's people's browsers; the admin decides every login's.
+    const target = this.devices.byId(id);
+    if (target && !this.decidesDevicesOf(me.userId, target.username)) return { status: 404, error: `no device ${id}` };
     try {
       return { status: 200, device: this.decideDevice(id, action, me.userId) };
     } catch (e) {
@@ -584,7 +941,7 @@ export class Auth {
 
   /** Whether `user`'s logins need an owner's approval for each new browser: config deviceApproval "members", and a member. */
   private needsApproval(user: UserRecord) {
-    return this.deviceApproval() === 'members' && (user.role ?? 'owner') === 'member';
+    return this.deviceApproval() === 'members' && this.accountRole(user) === 'member';
   }
 
   private view({ sha256: _, ...v }: DeviceRecord): DeviceView {
@@ -623,8 +980,8 @@ export class Auth {
     let n = 0;
     for (const [k, s] of this.sessions) {
       if (s.expires <= now || s.tailnet) continue;
-      const role = this.userInfo(s.username)?.role;
-      if (role !== 'owner') continue;
+      const acct = this.users().find((u) => u.username === s.username);
+      if (!acct || this.accountRole(acct) !== 'owner') continue;
       let approved = false;
       try {
         approved = this.ownerSessionApproved(s);
@@ -690,6 +1047,15 @@ export class Auth {
     return `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
   }
 
+  /**
+   * w8913 (S2a review L4): whether the session kept by `key` (sessionKey) still lets its login in: it is there, it has
+   * not expired, and its login still exists. The hub's sweep closes a cell socket whose session fails this.
+   */
+  sessionLive(key: string): boolean {
+    const s = this.sessions.get(key);
+    return !!s && s.expires >= Date.now() && this.users().some((u) => u.username === s.username);
+  }
+
   /** The key a request's session is kept by (sessions' SHA-256 of the cookie), for onSessionEnded; never log it. */
   sessionKey(req: http.IncomingMessage): string | undefined {
     const id = this.sessionId(req);
@@ -711,8 +1077,20 @@ export class Auth {
     return new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie ?? '')?.[1];
   }
 
+  /** w8928: `req` (built in this process by portal_action) is signed in as `username`, their own orchestrator acting. */
+  actAs(req: http.IncomingMessage, username: string): void {
+    this.acting.set(req, username);
+  }
+
   /** The logged-in username, or undefined; a session whose login no longer exists ends here (w5533). */
   user(req: http.IncomingMessage): string | undefined {
+    const acting = this.acting.get(req);
+    if (acting !== undefined) return this.users().some((u) => u.username === acting) ? acting : undefined;
+    // w8913 cell mode: the person the hub signed for, while they are in the people list the hub wrote; no cookie counts.
+    if (this.signedUser) {
+      const signed = this.signedUser(req);
+      return signed && this.users().some((u) => u.username === signed) ? signed : undefined;
+    }
     const id = this.sessionId(req);
     if (!id) return undefined;
     const key = sha(id);
@@ -723,7 +1101,9 @@ export class Auth {
       this.persistSessions();
       return undefined;
     }
-    const info = this.userInfo(s.username);
+    // w8913: the login itself, not its access to this project: a login without a grant here keeps its session (the
+    // routes it may still use, /api/me and /api/projects, and the projects it holds); the hub's gate refuses the rest.
+    const info = this.users().find((u) => u.username === s.username);
     if (!info) {
       console.warn(`session of "${s.username}" ended: that login no longer exists`);
       this.dropSession(key);
@@ -734,7 +1114,7 @@ export class Auth {
     // browser approved for the login. The start and set_app_config sweeps catch the owners of that moment; this catches a
     // member made an owner since (the user CLI writes users.json from a process of its own, read here live). Off and
     // advisory: nothing. A failed check refuses this request and keeps the session; the log has no name, id or cookie.
-    if (info.role === 'owner' && !s.tailnet && this.ownerMode() === 'enforce') {
+    if (this.accountRole(info) === 'owner' && !s.tailnet && this.ownerMode() === 'enforce') {
       let approved: boolean;
       try {
         approved = this.ownerSessionApproved(s);

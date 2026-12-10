@@ -192,6 +192,18 @@ export interface InstallLeftoverSettings {
    * used. 1 h freed 4.5 GB of 2049 units on ffu-lothdesktop-1 (w6291's measure, 2026-11-27), 6 h 0.51 GB.
    */
   runnerLowKeepHours: number;
+  /**
+   * w8942: what a pass above the critical line does to an ffu slot's target that no running or resumable worker holds. 'trim'
+   * (the default): a low pass sweeps its stale units with the window narrowing only until it fits ffuSlotTargetCapGB, and
+   * takes its idle debug/incremental, never the whole target; a target still over the cap after that goes whole unless it is
+   * the machine's most recently written ffu slot target, which stays (one warm target per machine). 'whole': the rule before
+   * w8942, the whole target on every low pass once settled, and whole over the cap. Below the critical line the whole target
+   * goes as before. Why: on m3 every low pass took a released target whole (15.0, 12.8 and 9.7 GB on 2026-12-07, daemon.log),
+   * so each next take built cold and wrote 12 to 22 GB within an hour, the disk falling about 10 GB in 8 to 16 min (w8725),
+   * while the same graph sweep keeps a 13.7 GB live set of a 15.7 GB target (m3 slot2, 2026-12-10). daemon.json
+   * `ffuSlotLowMode` ("whole") switches back with no code change at the next daemon start.
+   */
+  ffuSlotLowMode: 'trim' | 'whole';
 }
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
@@ -222,18 +234,20 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   runnerTargetCapGB: 24,
   runnerLowMode: 'prune',
   runnerLowKeepHours: 1,
+  ffuSlotLowMode: 'trim',
 };
 
 /**
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown }): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown }): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
     ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
+    ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
   });
 }
 
@@ -243,6 +257,14 @@ export function ffuFirstSweepModeLine(cfg: { ffuFirstSweepMode?: unknown }): str
   const mode = runnerFirstSettings(cfg).ffuFirstSweepMode;
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuFirstSweepMode)' : ` (daemon.json ffuFirstSweepMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `ffu slots' stale units and over-cap trims in the first step's second part: ${mode}${said} (w8522)`;
+}
+
+/** The daemon's start line for ffuSlotLowMode (w8942), so a person sees a daemon.json switch took. */
+export function ffuSlotLowModeLine(cfg: { ffuSlotLowMode?: unknown }): string {
+  const v = cfg.ffuSlotLowMode;
+  const mode = runnerFirstSettings(cfg).ffuSlotLowMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuSlotLowMode)' : ` (daemon.json ffuSlotLowMode ${JSON.stringify(v)} is not "trim" or "whole")`;
+  return `released ffu slot targets above the critical line: ${mode === 'trim' ? 'trimmed to the cap, the newest kept warm' : 'taken whole'}: ${mode}${said} (w8942)`;
 }
 
 /** The daemon's start line for runnerTargetMode (w8741, rule ffu-runner-target of w6291), so a person sees a daemon.json switch took. */
@@ -265,7 +287,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -294,6 +316,7 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     runnerTargetCapGB: n('runnerTargetCapGB', 0, 10_000),
     runnerLowMode: r.runnerLowMode === 'prune' || r.runnerLowMode === 'whole' ? r.runnerLowMode : d.runnerLowMode,
     runnerLowKeepHours: n('runnerLowKeepHours', 0, 24 * 365),
+    ffuSlotLowMode: r.ffuSlotLowMode === 'trim' || r.ffuSlotLowMode === 'whole' ? r.ffuSlotLowMode : d.ffuSlotLowMode,
   };
 }
 
@@ -1646,6 +1669,22 @@ export async function planInstallLeftovers(o: {
     const ffuBase = path.join(root, FFU_SLOTS_DIR);
     const ffuState = fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
     const holderUp = (holder: string | undefined) => ffuHolderUp(holder, o.guard);
+    // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
+    // whole only if it is the machine's most recently written slot target (read once, when first asked).
+    const trimMode = s.ffuSlotLowMode === 'trim' && !o.critical;
+    let warmestRead: Promise<string | undefined> | undefined;
+    const warmest = () =>
+      (warmestRead ??= (async () => {
+        let best: string | undefined;
+        let at = -Infinity;
+        for (const d of await children(ffuBase)) {
+          const t = path.join(ffuBase, d.name, 'target');
+          if (!d.isDirectory() || !/^slot\d+$/.test(d.name) || !isCargoTarget(t)) continue;
+          const w = await newestTopWrite(t);
+          if (w > at) [best, at] = [d.name, w];
+        }
+        return best;
+      })());
     // w6240: read once, on the first target judged.
     let placesRead: Promise<ProcPlace[] | undefined> | undefined;
     const places = () => (placesRead ??= Array.isArray(o.places) ? Promise.resolve(o.places) : (o.places ?? (() => procPlaces()))().catch(() => undefined));
@@ -1730,7 +1769,7 @@ export async function planInstallLeftovers(o: {
         const whose = holder ? `its holder ${holder} neither runs nor can resume` : 'no worker holds the slot';
         if (kept) {
           if (!firstSweep) continue;
-        } else if (o.low) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is low, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
+        } else if (o.low && !trimMode) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         if (!firstSweep || items.has(target)) continue;
       }
@@ -1776,7 +1815,8 @@ export async function planInstallLeftovers(o: {
           plan = await planCargoSweep(target, { keepHours: h, pinned: runners.map((r) => r.cmd), settleMs, now });
           hours = h;
           const after = bytes - plan.bytes - Math.max(0, incIdle - plan.incrementalBytes);
-          if (!o.low && !(cap && after > cap)) break;
+          // w8942: a released target on a low pass above the critical line narrows only until it fits the cap.
+          if ((!o.low || (trimMode && released)) && !(cap && after > cap)) break;
         }
         if (plan && plan.paths.length) {
           swept = plan;
@@ -1797,10 +1837,14 @@ export async function planInstallLeftovers(o: {
         if (cap && left - Math.max(0, incIdle - swept.incrementalBytes) > cap) await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units, ${recent}`);
       } else if (cap && left > cap) {
         if (left - incLeft <= cap || kept) trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units, with no cargo process and no write for ${settleMs / 60_000} min${kept ? ` (${kept})` : ''}`);
-        else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min`);
+        else if (trimMode && (await warmest()) === e.name) {
+          trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units; the rest is kept as the machine's one warm ffu target, its most recently written (w8942)`);
+          await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units and incremental cache, kept as the machine's one warm ffu target (w8942)`);
+        } else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest()}) is the machine's warm one (w8942)` : ''}`);
         if (kept && left - incLeft > cap) await keptBig(target, `an ffu slot's cargo target over the ${s.ffuSlotTargetCapGB} GB cap kept whole: ${kept}`);
       } else if (o.low) {
-        if (!kept) whole(`the disk is low, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
+        if (!kept && trimMode) trim(`the disk is low, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min; the rest, under the ${s.ffuSlotTargetCapGB} GB cap, stays warm (w8942)`);
+        else if (!kept) whole(`the disk is ${o.critical ? 'critically low' : 'low'}, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
         else trim(`the disk is low and nothing in it was written for ${settleMs / 60_000} min (${kept})`);
       }
       // w5499: ffu slots build with incremental off (machine/ffuSlots.ts writeSlotCargoConfig), so a slot's incremental cache is

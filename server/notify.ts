@@ -29,6 +29,8 @@ export interface Notice {
   url: string;
   /** Same tag = replaces the previous one (per session). */
   tag: string;
+  /** w8913: the project page it opens, `/p/<id>/` for a cell's notice the hub relays (web/public/sw.js); absent: `/`. */
+  path?: string;
 }
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
@@ -229,6 +231,24 @@ export class Notifier {
 
   // ---------------------------------------------------------------- delivery
 
+  /** w8913: whether a login may hear this portal's notices (index.ts: it holds a grant to this project). Default: all. */
+  mayHear: (user: string) => boolean = () => true;
+
+  /** w8913 S2c: a cell keeps every notice it fires for the hub to collect (server/cellNotices.ts); unset on the hub. */
+  fired?: (n: Notice, users?: string[]) => void;
+
+  /**
+   * w8913 S2c (§4.9, F8): a cell's notice, which the hub sends to the phones of the people `may` lets hear that project
+   * (a grant to it, checked now). `users`: who it is for; undefined: everyone `may` lets. The hub's own pages get no
+   * in-page copy: the project's own page shows its own.
+   */
+  relay(n: Notice, users: string[] | undefined, may: (user: string) => boolean) {
+    if (users && !users.length) return;
+    n = redactValue(n);
+    const only = users ? new Set(users.map((u) => u.toLowerCase())) : undefined;
+    for (const s of this.subs) if (s.prefs[n.kind] && (!only || only.has(s.user.toLowerCase())) && may(s.user)) void this.push(s, n);
+  }
+
   /** `users`: who it is for, by user id (the login a subscription belongs to); undefined: everyone; []: nobody. */
   private fire(n: Notice, users?: string[]) {
     if (users && !users.length) return;
@@ -237,7 +257,9 @@ export class Notifier {
     const only = users ? new Set(users.map((u) => u.toLowerCase())) : undefined;
     // Open pages without push show it themselves (in-page Notification) if their own settings say so.
     emit({ type: 'notify', notice: n, ...(users ? { users } : {}) });
-    for (const s of this.subs) if (s.prefs[n.kind] && (!only || only.has(s.user.toLowerCase()))) void this.push(s, n);
+    this.fired?.(n, users);
+    // w8913: a phone hears only from a project its login may still enter (a grant taken away stops its pushes at once).
+    for (const s of this.subs) if (s.prefs[n.kind] && (!only || only.has(s.user.toLowerCase())) && this.mayHear(s.user)) void this.push(s, n);
   }
 
   private async push(s: PushSub, n: Notice): Promise<boolean> {

@@ -182,6 +182,17 @@ export async function openSidebar(page: Page) {
   return page.locator('.sidebar');
 }
 
+/**
+ * w8937: the portal's own settings (the vault, people, devices), from the Settings at the end of the project tab bar,
+ * over the All projects view. Only who manages the portal sees that button (the admin and the hub project's owners).
+ */
+export async function openPortalSettings(page: Page) {
+  await page.getByTestId('portal-settings-open').click();
+  const sheet = page.getByTestId('portal-settings');
+  await expect(sheet).toBeVisible();
+  return sheet;
+}
+
 /** A sandbox's (or one of its agents') page ("pc/alpha" on a machine); on a wide desktop it sits beside the orchestrator. */
 export async function openSandbox(page: Page, sandboxId: string, sessionId?: string) {
   await go(page, sandboxHash(sandboxId, sessionId));

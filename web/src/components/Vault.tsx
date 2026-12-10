@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultView } from '../../../shared/types';
-import { ApiError, api } from '../api';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultLending, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
+import { ApiError, vaultApi } from '../api';
 import { toast, toastError } from '../store';
 
 /**
@@ -8,7 +8,23 @@ import { toast, toastError } from '../store';
  * A value is typed into a password field, sent once and never shown back: the list shows each entry's fingerprint and
  * last four characters.
  */
-export function VaultSettings() {
+/** w8937: whose vault the section shows: this page's project's ('page'), or the portal's (the master settings, 'hub'). */
+const VaultWhere = createContext<'hub' | 'page'>('page');
+const useVaultApi = () => {
+  const where = useContext(VaultWhere);
+  return useMemo(() => vaultApi(where), [where]);
+};
+
+export function VaultSettings({ where = 'page' }: { where?: 'hub' | 'page' }) {
+  return (
+    <VaultWhere.Provider value={where}>
+      <VaultBody />
+    </VaultWhere.Provider>
+  );
+}
+
+function VaultBody() {
+  const api = useVaultApi();
   const [view, setView] = useState<VaultView | null | undefined>(undefined);
   useEffect(() => {
     api
@@ -45,13 +61,14 @@ export function VaultSettings() {
       {view.entries.length ? (
         <ul className="vault-list">
           {view.entries.map((e) => (
-            <VaultRow key={e.id} e={e} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)} agy={view.antigravity?.find((g) => g.name === e.name)} onChange={act} />
+            <VaultRow key={e.id} e={e} claude={view.claude?.find((c) => c.fingerprint === e.fingerprint)} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)} agy={view.antigravity?.find((g) => g.name === e.name)} onChange={act} />
           ))}
         </ul>
       ) : (
         <p className="small dim">No entries yet.</p>
       )}
       <AddEntry view={view} onChange={act} />
+      <ClaudeLendingPanel />
       <AgySignInPanel view={view} setView={setView} />
       <p className="small dim">
         Every Claude process runs on a token from the vault: the portal's orchestrators, the dispatcher and the orchestration worker, and every machine's runs{view.machines.length ? ` (${view.machines.map((m) => m.id).join(', ')})` : ''}.{' '}
@@ -91,7 +108,8 @@ export function VaultSettings() {
 type Act = (p: Promise<VaultView>, done: string) => Promise<boolean>;
 const list = (v: string) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
-function VaultRow({ e, people, github, app, gemini, agy, onChange }: { e: VaultEntryMeta; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; agy?: AgyAccountHealth; onChange: Act }) {
+function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e: VaultEntryMeta; claude?: VaultClaudeState; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; agy?: AgyAccountHealth; onChange: Act }) {
+  const api = useVaultApi();
   const [rotating, setRotating] = useState(false);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
@@ -129,6 +147,11 @@ function VaultRow({ e, people, github, app, gemini, agy, onChange }: { e: VaultE
         {e.share === 'owner' ? `${owner}'s own work only` : `any run${owner ? ` (${owner}'s)` : ''}`}; {e.roles.join(', ')} on {e.machines.join(', ')}
         {e.disabled ? '; disabled' : ''}; {e.rotatedAt ? `rotated ${e.rotatedAt.slice(0, 10)}` : `added ${e.createdAt.slice(0, 10)}`}
       </div>
+      {e.kind === 'claude' && claude && (
+        <div className={`small ${claude.refused ? 'tone-red' : 'dim'}`} data-testid={`vault-state-${e.name}`}>
+          <span className="mono">{claude.label}</span> {claude.refused ? `Claude refuses this token (since ${claude.refused.at.slice(0, 16).replace('T', ' ')}Z): ${claude.refused.why}. No job starts on it until an owner clears the mark (Refresh usage) or the token is rotated.` : claude.text}
+        </div>
+      )}
       {e.kind === 'github' && <GithubHealth h={github} name={e.name} />}
       {e.kind === 'gemini' && <GeminiHealth h={gemini} />}
       {e.kind === 'antigravity' && <AgyHealth h={agy} />}
@@ -174,6 +197,11 @@ function VaultRow({ e, people, github, app, gemini, agy, onChange }: { e: VaultE
           </button>
         </div>
       )}
+      {e.fromHub ? (
+        <div className="small dim" data-testid={`vault-lent-${e.name}`}>
+          Lent by the main portal{e.fromHub.adopted ? ' (it took over the copy this project had)' : ''}: rotate, change or remove it on the main portal's Vault page, where its owner also chooses the projects it goes to.
+        </div>
+      ) : (
       <div className="vault-actions">
         <button className="btn btn-ghost btn-sm" onClick={() => setRotating((r) => !r)}>
           Rotate
@@ -188,11 +216,65 @@ function VaultRow({ e, people, github, app, gemini, agy, onChange }: { e: VaultE
           {sure ? 'Really remove?' : 'Remove'}
         </button>
       </div>
+      )}
     </li>
   );
 }
 
+/**
+ * w8926 (docs/vault.md §17): on the main portal, the signed-in owner's projects with a cell, each with a switch that lends
+ * their own Claude entries to it: one sign-in here serves their orchestrator and workers there, nothing pasted into the
+ * project's vault. Off takes them back. Shows nothing on a project's own page or to someone who owns no such project.
+ */
+function ClaudeLendingPanel() {
+  const api = useVaultApi();
+  const [list, setList] = useState<VaultLending[] | undefined>(undefined);
+  useEffect(() => {
+    api
+      .vaultLending()
+      .then((r) => setList(r.projects))
+      .catch(() => setList([]));
+  }, []);
+  if (!list?.length) return null;
+  const set = async (p: VaultLending, on: boolean | null) => {
+    try {
+      setList((await api.vaultLend(p.project, on)).projects);
+      toast(on === null ? `${p.name}: back to the default` : on ? `Your Claude sign-in now goes to ${p.name}` : `Your Claude sign-in no longer goes to ${p.name}`);
+    } catch (e) {
+      toastError(e);
+    }
+  };
+  return (
+    <div className="vault-add" data-testid="vault-lending">
+      <span className="small">Your Claude sign-in in your projects</span>
+      <p className="small dim">Your own Claude entries and Antigravity (Google) sign-ins here also run your orchestrator and workers in the projects you switch on, kept in step from here (a rotation, a grant or a removal reaches them within seconds). Off takes them back.</p>
+      <ul className="vault-list">
+        {list.map((p) => (
+          <li key={p.project} className="vault-row" data-testid={`vault-lending-${p.project}`}>
+            <label className="small">
+              <input type="checkbox" checked={p.on} onChange={(ev) => void set(p, ev.target.checked)} /> {p.name}
+            </label>{' '}
+            <span className="small dim">
+              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your Claude or Antigravity entries is granted to the machine it runs on') : 'not lent'}
+              {p.chosen ? '' : ' (the default)'}
+            </span>
+            {p.chosen && (
+              <>
+                {' '}
+                <button className="btn btn-ghost btn-sm" onClick={() => void set(p, null)}>
+                  Default
+                </button>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
+  const api = useVaultApi();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [kind, setKind] = useState<VaultKind>('claude');
@@ -280,6 +362,7 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
 }
 
 function MachineCredentials({ view, onChange }: { view: VaultView; onChange: Act }) {
+  const api = useVaultApi();
   const [sure, setSure] = useState('');
   if (!view.enrolled.length) return null;
   return (
@@ -397,6 +480,7 @@ function AgySignInPanel({
   view: VaultView;
   setView: (v: VaultView) => void;
 }) {
+  const api = useVaultApi();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("agy-");
   const [owner, setOwner] = useState("");
@@ -553,6 +637,7 @@ function AgySignInPanel({
 
 /** An Antigravity CLI sign-in's last check (w8013): what `agy usage` shows, and the model that answered at sign-in. */
 function AgyHealth({ h }: { h?: AgyAccountHealth }) {
+  const api = useVaultApi();
   if (!h?.checkedAt)
     return (
       <div className="small dim">

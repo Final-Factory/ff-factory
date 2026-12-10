@@ -1,0 +1,100 @@
+// w8912: a fake `agy acp` for server/agyQuery.test.ts: ACP over stdio, scripted by the prompt's text.
+//   "hello"      → two message chunks, a usage update, end_turn
+//   "tool"       → a tool call that asks permission; on allow it completes, on reject it fails
+//   "slow"       → a chunk, then waits for session/cancel and answers stopReason cancelled
+//   "mcp"        → starts the session's first stdio MCP server, lists its tools, and says their names
+//   "env"        → says whether FF_AGY_BUNDLE or CLAUDE_CODE_OAUTH_TOKEN reached it, and its --gemini-dir's sign-in file
+// Every request it gets is appended as a JSON line to $FAKE_ACP_LOG.
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+const log = (o) => process.env.FAKE_ACP_LOG && fs.appendFileSync(process.env.FAKE_ACP_LOG, JSON.stringify(o) + '\n');
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
+const gdir = process.argv[process.argv.indexOf('--gemini-dir') + 1];
+let next = 1000;
+const waiting = new Map();
+const ask = (method, params) => new Promise((r) => { const id = next++; waiting.set(id, r); send({ id, method, params }); });
+const update = (sessionId, u) => send({ method: 'session/update', params: { sessionId, update: u } });
+let cancel;
+let mcpServers = [];
+
+async function prompt(id, p) {
+  const sid = p.sessionId;
+  const text = p.prompt.map((b) => b.text ?? '').join('');
+  if (text === 'hello') {
+    update(sid, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi ' } });
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'there' } });
+    update(sid, { sessionUpdate: 'usage_update', used: 1234, size: 1000000, cost: { amount: 0, currency: 'USD' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text === 'tool') {
+    const call = { toolCallId: 't1', title: 'git status', kind: 'execute', status: 'pending', rawInput: { command: 'git status' } };
+    update(sid, { sessionUpdate: 'tool_call', ...call });
+    const r = await ask('session/request_permission', { sessionId: sid, toolCall: call, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
+    const ok = r.outcome?.optionId === 'a';
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: ok ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: ok ? 'clean' : 'rejected' } }] });
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ok ? 'ran it' : 'not allowed' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text === 'slow') {
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } });
+    await new Promise((r) => (cancel = r));
+    return send({ id, result: { stopReason: 'cancelled' } });
+  }
+  if (text === 'mcp') {
+    const s = mcpServers[0];
+    const env = { ...process.env };
+    for (const e of s.env ?? []) env[e.name] = e.value;
+    const child = spawn(s.command, s.args, { env, stdio: ['pipe', 'pipe', 'inherit'] });
+    let buf = '';
+    const answers = new Map();
+    child.stdout.on('data', (b) => {
+      buf += b;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const m = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        answers.get(m.id)?.(m);
+      }
+    });
+    const call = (cid, method, params) => new Promise((r) => { answers.set(cid, r); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: cid, method, params }) + '\n'); });
+    await call(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '1' } });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    const tools = await call(2, 'tools/list', {});
+    child.kill();
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `${s.name}: ${tools.result.tools.map((t) => t.name).join(',')}` } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text === 'env') {
+    const signedIn = fs.existsSync(path.join(gdir, 'antigravity-cli', 'oauth_token.json'));
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `bundle=${!!process.env.FF_AGY_BUNDLE} claude=${!!process.env.CLAUDE_CODE_OAUTH_TOKEN} signedIn=${signedIn}` } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  send({ id, result: { stopReason: 'refusal' } });
+}
+
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (s) => {
+  buf += s;
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const m = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (m.method) log({ method: m.method, params: m.params });
+    if (m.id !== undefined && !m.method) { waiting.get(m.id)?.(m.result); continue; }
+    if (m.method === 'initialize') send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } });
+    else if (m.method === 'session/new') { mcpServers = m.params.mcpServers; send({ id: m.id, result: { sessionId: 'acp-1' } }); }
+    else if (m.method === 'session/resume') {
+      mcpServers = m.params.mcpServers;
+      if (m.params.sessionId === 'gone') send({ id: m.id, error: { code: -32002, message: 'no such session' } });
+      else send({ id: m.id, result: {} });
+    } else if (m.method === 'session/set_model') send({ id: m.id, result: {} });
+    else if (m.method === 'session/prompt') void prompt(m.id, m.params);
+    else if (m.method === 'session/cancel') cancel?.();
+    else if (m.id !== undefined) send({ id: m.id, error: { code: -32601, message: 'nope' } });
+  }
+});
+process.stdin.on('end', () => process.exit(0));

@@ -17,9 +17,9 @@
 // The dispatcher stays on the token it is pinned to; the ops worker starts a fresh process for every job, so neither is resumed.
 
 import fs from 'node:fs';
-import { LIMIT_END } from './ledgerRules.ts';
+import { LIMIT_END, authRefused } from './ledgerRules.ts';
 import { readJsonDurable, writeJsonDurable, checkObject } from './durable.ts';
-import type { TokenOutMark } from './usage.ts';
+import type { TokenOutMark, TokenRefusal } from './usage.ts';
 import type { PlanUsage, SessionInfo } from '../shared/types.ts';
 
 /** How long an out mark lasts when neither Claude's answer nor the meters give the window's reset (a guess: the next polls decide after it). */
@@ -100,6 +100,16 @@ export interface TokenSwitchDeps {
   dispatcherId?: () => string | undefined;
   /** w5921: when the token's out mark ends (UsageTracker.outOf, epoch ms), the one time system_status shows; undefined: not out. */
   outUntil?: (account: string) => number | undefined;
+  /**
+   * w8924: mark the token refused by Claude itself (UsageTracker.markRefused): unusable for every job until a person clears it.
+   * True when newly marked. Absent: an auth refusal is not acted on.
+   */
+  markRefused?: (account: string, r: TokenRefusal, label: string) => boolean;
+  /**
+   * w8924: tell the token's owner's orchestrator, once per refusal mark (index.ts: Orchestrators.toPeople to the vault entry's
+   * owner). `line` names the token by vault name and last four only.
+   */
+  tellOwner?: (account: string, line: string) => void;
 }
 
 /**
@@ -252,6 +262,7 @@ export class TokenSwitch {
    * resumed on its pool's best token, or held when none has room. Call it once the session reads idle (not mid-turn).
    */
   turnEnded(s: SessionInfo) {
+    if (this.authEnded(s)) return;
     const account = s.account;
     const refusedOn = this.refused.get(s.id);
     this.refused.delete(s.id);
@@ -312,6 +323,57 @@ export class TokenSwitch {
   }
 
   /**
+   * w8924: a turn that ended on Claude refusing the token itself (ledgerRules authRefused: "Your organization has disabled
+   * Claude subscription access for Claude Code", a revoked token, a disabled account), never a rate or usage limit. The token
+   * is marked unusable with the reason (markRefused), its owner's orchestrator is told once (tellOwner), and the agent's turn
+   * runs again on the next token of its pool (resume: its process restarts on the pool's pick first, as after a limit), or its
+   * requests are held when no token there can serve it. True when it was such a turn.
+   */
+  private authEnded(s: SessionInfo): boolean {
+    const account = s.account;
+    const text = (s.lastResult ?? '').trim();
+    if (!account || !this.d.markRefused || !authRefused(text)) return false;
+    const label = this.d.label(account);
+    if (!label) return false;
+    const line = text.replace(/\s+/g, ' ').slice(0, 160);
+    const who = `${s.kind} ${s.id}`;
+    const fresh = this.d.markRefused(account, { at: this.now(), why: `"${line}" (${who}'s turn)` }, label);
+    if (fresh) {
+      const owner = `[token refused] Claude refuses your vault token ${label}: ${who}'s turn ended on "${line}". FF Factory marked it unusable (w8924): no job of any role starts on it, and the agents on it move to the next token of the pool. It stays unusable until the account works again and an owner clears the mark (clear_token_mark, or Refresh usage on the portal), or the token is rotated or removed from the vault. (system_status, "Token refused"; the Vault page)`;
+      try {
+        this.d.tellOwner?.(account, owner);
+      } catch (e) {
+        this.d.log(`token refused (w8924): could not tell ${label}'s owner: ${(e as Error).message}`);
+      }
+    }
+    if (MID_TURN.has(s.status)) return true;
+    if (s.kind === 'ops') {
+      this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses; the ops worker starts a fresh process for every job, so it is not resumed`);
+      return true;
+    }
+    const why = `Claude refused vault token ${label} ("${line}")`;
+    const again = this.resumed.get(s.id);
+    const stuck = !!again && again.account === account && this.now() - again.at < STUCK_MS;
+    if (!stuck && this.d.serves(s) === true) {
+      this.resumed.set(s.id, { account, at: this.now() });
+      this.moving(s, why);
+      this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses; its turn runs again on the next token of its pool`);
+      const same = s.kind === 'worker' ? 'your conversation, sandbox and requests are as you left them' : 'your conversation is as you left it';
+      this.d.resume(s, `[token refused] Your last turn did not run: ${why}. FF Factory marked that token unusable and moved you to the next Claude token of the same pool (w8924, docs/vault.md "When Claude refuses a token"); ${same}. Do now what the message before this one asked, from its start.`);
+      return true;
+    }
+    if (stuck) {
+      this.d.log(`token refused (w8924): ${who} stopped on ${label} again after its resume: its process is still there, so it moves at its next message`);
+      return true;
+    }
+    if (s.kind === 'worker') {
+      const blocked = this.d.hold(s, label, `Claude refuses ${label} and no other token in its pool has room`);
+      this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: ${blocked.length ? `${blocked.join(', ')} blocked on its usage limit` : 'nothing to block'}`);
+    } else this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: it waits`);
+    return true;
+  }
+
+  /**
    * w5921: the dispatcher is rate-limited now: its last turn ended on Claude's usage limit and the token's refused window has
    * not reset. "the dispatcher is rate-limited on vault-ben-2 …abcd until 2026-11-26 08:00Z", for the ledger's undecided and
    * stalled text (shared/workState.ts) and system_status; undefined when it is not.
@@ -368,7 +430,7 @@ export class TokenSwitch {
     const now = this.now();
     for (const s of sessions) {
       if (s.kind !== 'worker' || !s.account || MID_TURN.has(s.status) || s.status === 'stopped' || s.status === 'error' || s.backgroundTasks) continue;
-      if (!LIMIT_END.test((s.lastResult ?? '').trim())) continue;
+      if (!LIMIT_END.test((s.lastResult ?? '').trim()) && !authRefused(s.lastResult)) continue;
       const ended = Date.parse(s.lastResultAt ?? '');
       if (!Number.isFinite(ended) || now - ended < RETRY_STUCK_MS) continue;
       const label = this.d.label(s.account);
@@ -432,9 +494,13 @@ export class TokenSwitch {
   }
 
   /** system_status: the tokens out now, the moves waiting for a turn, and the last switches (24 hours). */
-  statusLines(outs: [string, TokenOutMark][], live: (account: string) => string[]): string[] {
+  statusLines(outs: [string, TokenOutMark][], live: (account: string) => string[], refused: [string, TokenRefusal][] = []): string[] {
     const now = this.now();
     const out: string[] = [];
+    for (const [key, r] of refused) {
+      const on = live(key);
+      out.push(`Token refused (w8924): ${this.d.label(key) ?? 'a vault token'}: Claude refuses it since ${hhmm(r.at)}: ${r.why}. Unusable for every job until an owner clears the mark (clear_token_mark, Refresh usage) or the token is rotated or removed. ${on.length ? `Still on it: ${on.join(', ')}; each moves at its next turn` : 'No agent runs on it'}.`);
+    }
     for (const [key, o] of outs) {
       const on = live(key);
       out.push(`Token out (w1745): ${this.d.label(key) ?? 'a vault token'}: ${o.why} (${hhmm(o.at)}); its ${o.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${hhmm(o.until)}. ${on.length ? `Still on it: ${on.join(', ')}; each moves to a token with room at its next turn, never mid-turn` : 'No agent runs on it'}.`);

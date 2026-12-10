@@ -10,7 +10,10 @@ import { Modal } from './ui';
 import { versionLabel } from '../util';
 import { VaultSettings } from './Vault';
 import { DeviceSettings } from './Devices';
+import { PeopleSettings } from './Projects';
 import { useProduct } from '../brand';
+import { PROJECT } from '../base';
+import { setPortalSettingsOpen } from '../master';
 
 /** This device's settings: notifications and voice input. */
 export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () => void }) {
@@ -91,8 +94,9 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
         <p className="dim small">These choices belong to this device; your phone and your desktop can differ. While the app is in front, nothing pops up.</p>
         <VoiceSettings />
         <PoolSettings />
-        <VaultSettings />
-        <DeviceSettings />
+        {/* w8937: a cell's own vault is its project's; the hub's is the portal's, in the portal's settings. */}
+        {PROJECT ? <VaultSettings /> : null}
+        <PortalSettingsLink onOpen={onClose} />
         {app && (
           <div className="field about" data-testid="about-version">
             <span>About</span>
@@ -106,6 +110,50 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
         )}
       </div>
     </Modal>
+  );
+}
+
+/**
+ * w8937 (docs/multi-project.md §8): the portal's own settings, the master settings, for who manages the portal (the admin
+ * and the owners of the hub's project). They open from the All projects view: the portal's vault with its lending and
+ * sign-ins, Projects & People (the admin's), and device approval. Each section shows only what its route answers the
+ * caller, so an owner of one project sees no other project's people (multi-project.md §3.2, F4).
+ */
+export function PortalSettingsModal({ onClose }: { onClose: () => void }) {
+  return (
+    <Modal title="Portal settings" onClose={onClose}>
+      <div className="form" data-testid="portal-settings">
+        <p className="dim small">Settings for the whole portal, every project. Each project’s own settings are in its tab.</p>
+        <VaultSettings where="hub" />
+        <PeopleSettings />
+        <DeviceSettings />
+      </div>
+    </Modal>
+  );
+}
+
+/** w8937: in a project's Settings, the way to the portal's own (for who may open them; nobody else sees the line). */
+function PortalSettingsLink({ onOpen }: { onOpen: () => void }) {
+  const portal = useStore((s) => !!s.tabsPortal);
+  if (!portal) return null;
+  return (
+    <div className="field" data-testid="portal-settings-link">
+      <span>Portal</span>
+      <p className="small dim">The vault, people and devices belong to the whole portal: their settings are in All projects.</p>
+      <div>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          data-testid="portal-settings-link-open"
+          onClick={() => {
+            onOpen();
+            setPortalSettingsOpen(true);
+          }}
+        >
+          Open portal settings
+        </button>
+      </div>
+    </div>
   );
 }
 

@@ -2,7 +2,7 @@
 // first (with its own daemon's sandboxes when it has one, as BEAST does; the portal itself holds none, w510), then each
 // machine, each with its sandboxes and the agents in them (every worker runs in a sandbox, w536). Pure, so the server's
 // tests can check it and the browser can run it.
-import type { AppState, BenchState, HostStats, LiveViewInfo, Machine, MachineSandbox, MachinePlatform, PlayerSeen, SandboxStatus, SessionInfo, UnitySlotsReport, UnityState, UserRole, WorkItem } from './types.ts';
+import type { AppState, BenchState, HostStats, LiveViewInfo, Machine, MachineSandbox, MachinePlatform, OtherProjectCount, PlayerSeen, SandboxStatus, SessionInfo, UnitySlotsReport, UnityState, UserRole, WorkItem } from './types.ts';
 import { AGENT_STATE_RANK, agentState, holdsSandbox, placeRank, sortAgents } from './agentState.ts';
 import { holdsOf, workLiveAll } from './workState.ts';
 import { newestFirst, onRequest } from './blockers.ts';
@@ -130,7 +130,8 @@ export interface FleetComputer {
   daemon?: Machine;
   platform?: MachinePlatform | string;
   online: boolean;
-  stats?: HostStats & { unity?: UnitySlotsReport };
+  /** `others` (w8913 S4): the other projects' agents there, as this page's person may see them. */
+  stats?: HostStats & { unity?: UnitySlotsReport; others?: OtherProjectCount[] };
   /** Its bench queue's mode, holders and waiters (w1835), from its daemon's stats; absent: no daemon, or one before it. */
   bench?: BenchState;
   sandboxes: FleetSandbox[];

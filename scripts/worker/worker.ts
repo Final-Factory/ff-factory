@@ -49,6 +49,7 @@ import { ensureAgentSccache, sccacheCacheDir } from '../../server/agentSccache.t
 import { ensureAgentAgy, ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
+import { NOT_FROM_HUB, cellRefusalNote } from '../../server/machineProtocol.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
 import { HEAL, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
 import { mainCloneWorktrees } from '../../machine/storeLock.ts';
@@ -67,7 +68,7 @@ import { ownerWalk } from './ownerWalk.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
 import { GAME_PORTS_FIRST, GAME_PORTS_LAST, LINUX_GAME_PORTS_DIR, LINUX_GAME_PORTS_TABLE, MAC_GAME_PORTS_ANCHOR, MAC_GAME_PORTS_DIR, MAC_GAME_PORTS_LABEL, TAILNET, gamePortsOutsideName, gamePortsRemover, gamePortsState, readGamePorts, runGamePortsStep } from './gamePorts.ts';
-import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
+import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineOldStatusWait, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, readOldStatusSeen, runBaselineStep, runnerFile, writeOldStatusSeen } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, readLogInstance, type ReadLogInstance } from '../../machine/readLogNames.ts';
@@ -515,7 +516,7 @@ async function must(what: string, cmd: string, args: string[], o: Parameters<typ
  */
 export async function copyDaemonCode(src: string, dir: string): Promise<void> {
   const what = 'copying the daemon code';
-  await must(what, 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 package.json package-lock.json | tar -xf - -C "$2"`, 'x', src, dir], { env: await gitFenceEnv(['-C', src, 'archive'], what) });
+  await must(what, 'bash', ['-c', `git -C "$1" archive --format=tar HEAD server shared machine scripts/unity-windows.ps1 'scripts/eval*.ts' 'scripts/*Eval*.ts' package.json package-lock.json | tar -xf - -C "$2"`, 'x', src, dir], { env: await gitFenceEnv(['-C', src, 'archive'], what) });
 }
 
 async function ps(what: string, script: string, timeoutMs = 5 * 60_000): Promise<string> {
@@ -558,11 +559,15 @@ export async function holdRedeploys(portalUrl: string, token: string, fetcher: t
   }
 }
 
-/** GET /machine/whoami (server/index.ts, w513). Exported for tests. */
-export async function whoami(portalUrl: string, token: string, fetcher: typeof fetch = fetch): Promise<{ ok: true; me: WhoAmI } | { ok: false; error: string }> {
+/**
+ * GET /machine/whoami (server/index.ts, w513). `cell`: the portal at portalUrl is a project's cell, which answers only the
+ * hub (w8913): this daemon's portalUrl is wrong, and no wait or other code changes that. Exported for tests.
+ */
+export async function whoami(portalUrl: string, token: string, fetcher: typeof fetch = fetch): Promise<{ ok: true; me: WhoAmI } | { ok: false; error: string; cell?: true }> {
   try {
     const r = await fetcher(`${portalUrl}/machine/whoami`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
     if (r.status === 401) return { ok: false, error: 'the portal does not accept this credential (no machine record has it: ask for a new one)' };
+    if (r.status === 403 && (await r.text().catch(() => '')).includes(NOT_FROM_HUB)) return { ok: false, error: cellRefusalNote(portalUrl), cell: true };
     if (r.status === 404) return { ok: false, error: 'the portal at that URL is too old to enroll a worker install (no /machine/whoami)' };
     if (!r.ok) return { ok: false, error: `the portal answered ${r.status}` };
     return { ok: true, me: (await r.json()) as WhoAmI };
@@ -650,7 +655,7 @@ export function preflightProblems(f: Facts, o: Pick<InstallOptions, 'root' | 'po
   // nothing into it and only replaces the daemon's code (w6936: LothDesktop refused with 17 GB free, twice), so there
   // it is a warning (preflightWarnings), never a refusal.
   if (f.freeGB !== undefined && f.freeGB < 20 && !keepsClone(f, o)) p.push(`only ${f.freeGB} GB free where the root goes; the clone alone needs about 11 GB and each sandbox 15-125 GB`);
-  if (!/^https?:\/\/[^/\s]+$/.test(o.portalUrl)) p.push(`the portal URL must look like https://<host> with no path (got "${o.portalUrl}")`);
+  if (!/^https?:\/\/[^/\s]+$/.test(o.portalUrl) && !CELL_URL.test(o.portalUrl)) p.push(`the portal URL must look like https://<host> with no path, or https://<hub>/p/<project> for a project behind the hub (got "${o.portalUrl}")`);
   else if (!f.portal.ok) p.push(f.portal.error);
   else if (f.credentialId && f.portal.me.id !== f.credentialId) p.push(`the portal says this credential is machine ${f.portal.me.id}, not ${f.credentialId}`);
   if (!f.credentialId) p.push('the credential is not a machine credential (it starts ffm_<machine id>_)');
@@ -2684,7 +2689,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
           // alone says started. Review w7364: it is still noted, or a runner that never writes its status (one stopped on
           // purpose) would be asked for at every update; the update's report clears the note once a sure read finds it running.
           const runnerSet = baseline && !new RegExp(`^${BASELINE_FAILED_LINE}$`, 'm').test(text);
-          const started = runnerSet && !!after?.length && after.every((d) => /^baselineRunner not-running /.test(d));
+          const started = runnerSet && !!after?.length && after.every((d) => /^baselineRunner (not-running|unread old-status) /.test(d));
           noteHealDeclined(l.root, note.length ? note : ['unread'], started ? "the administrator step ran and started the baseline runner, whose first status comes after it" : after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
         }
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
@@ -3479,10 +3484,17 @@ const FF_FACTORY = 'https://github.com/Final-Factory/ff-factory.git';
 const anonymousGit = ['-c', 'credential.helper=', '-c', 'core.askPass=', '-c', 'credential.interactive=never'];
 const anonymousEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' });
 
-/** The commit the portal runs (GET /api/health), or undefined. */
-async function portalSha(portalUrl: string, fetcher: typeof fetch = fetch): Promise<string | undefined> {
+/**
+ * A project's portal behind the hub (w8913): `<hub>/p/<project>`, the address its daemons dial once its instance is a
+ * cell. `/p/<project>/machine/*` reaches the cell; `/p/<project>/api/*` needs a person's login at the hub, so a daemon's
+ * update reads the commit from the hub's own `/api/health`: the cells run the hub's release (docs/multi-project.md §10).
+ */
+export const CELL_URL = /^(https?:\/\/[^/\s]+)\/p\/[a-z0-9][a-z0-9-]{1,31}$/;
+
+/** The commit the portal runs (GET /api/health), or undefined. A project behind the hub answers with the hub's. Exported for tests. */
+export async function portalSha(portalUrl: string, fetcher: typeof fetch = fetch): Promise<string | undefined> {
   try {
-    const r = await fetcher(`${portalUrl}/api/health`, { signal: AbortSignal.timeout(15_000) });
+    const r = await fetcher(`${CELL_URL.exec(portalUrl)?.[1] ?? portalUrl}/api/health`, { signal: AbortSignal.timeout(15_000) });
     const j = r.ok ? ((await r.json()) as { sha?: string; commit?: string }) : undefined;
     // w5516: the full commit when the portal says it (a portal from w5516 on), else its short sha.
     if (j?.commit && /^[0-9a-f]{40}$/i.test(j.commit)) return j.commit;
@@ -3561,8 +3573,13 @@ async function taskUser(service: string): Promise<{ owner: string; sid?: string 
 
 /** The portal's view of the daemon now: online, and the code it runs (a portal from before w613 does not say). */
 async function portalView(portalUrl: string, token: string) {
+  return (await portalLook(portalUrl, token)).view;
+}
+
+/** portalView, and why a cell refuses this daemon outright (w8913: whoami's `cell`), which no wait gets past. */
+async function portalLook(portalUrl: string, token: string): Promise<{ view?: WhoAmI; refused?: string }> {
   const w = await whoami(portalUrl, token);
-  return w.ok ? w.me : undefined;
+  return w.ok ? { view: w.me } : w.cell ? { refused: w.error } : {};
 }
 
 /**
@@ -3600,9 +3617,10 @@ export const sameCommit = (a: string | undefined, b: string | undefined) => !!a 
  * Whether an update succeeded (w629): only when the portal sees the daemon online, running the commit the update
  * installed, and not outdated. Anything else is a failure that says what the daemon runs. Exported for tests.
  */
-export function updateVerdict(target: string, installed: string | undefined, view: Pick<WhoAmI, 'online' | 'daemon' | 'outdated'> | undefined, machine: string): { ok: boolean; line: string } {
+export function updateVerdict(target: string, installed: string | undefined, view: Pick<WhoAmI, 'online' | 'daemon' | 'outdated'> | undefined, machine: string, refused?: string): { ok: boolean; line: string } {
   const t = target.slice(0, 12);
   if (!sameCommit(installed, target)) return { ok: false, line: `FAILED: the daemon's code on disk is ${installed ?? 'unknown'}, not ${t}: the new code was not installed` };
+  if (!view && refused) return { ok: false, line: `FAILED: nothing confirms ${machine} runs ${t}: ${refused}` };
   if (!view) return { ok: false, line: `FAILED: the portal did not answer, so nothing confirms ${machine} runs ${t}` };
   if (!view.online) return { ok: false, line: `FAILED: the portal does not see ${machine} online` };
   if (!view.daemon) return { ok: false, line: `FAILED: the portal does not say which commit ${machine}'s daemon runs (a portal from w613 on does), so nothing confirms it runs ${t}` };
@@ -3908,7 +3926,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     process.exitCode = 1;
     return false;
   }
-  const verdict = (v: Awaited<ReturnType<typeof portalView>>) => updateVerdict(code.commit, onDisk, v, m.machineId);
+  const verdict = (v: Awaited<ReturnType<typeof portalLook>>) => updateVerdict(code.commit, onDisk, v.view, m.machineId, v.refused);
   const restart = async () => {
     if (isWin) await ps('restarting the daemon', win.controlScript('restart', l.daemon, { task: o.service, only: true }));
     else if (isLinux) await bash('restarting the daemon', linuxControlScript('restart', o.service));
@@ -3927,11 +3945,14 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     restartedAt = Date.now();
   }
   const p = new Progress();
-  let view = await portalView(portalUrl, token);
+  let view = await portalLook(portalUrl, token);
   let saidBusy = false;
   while (!verdict(view).ok) {
     const waited = Date.now() - t0;
     if (waited >= wait.maxMs) break;
+    // w8913: a cell refuses this daemon whatever it runs (light-tree on BEAST, 2026-12-09: 40 min waited, then the code
+    // before put back, which the cell refused the same way): its portalUrl is wrong, so the wait ends here.
+    if (view.refused) break;
     if (busy()) {
       if (!saidBusy && waited >= wait.quietMs) {
         saidBusy = true;
@@ -3948,7 +3969,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     }
     p.update(`waiting for the portal to see daemon ${code.commit.slice(0, 12)} online (${Math.round(waited / 1000)}s)`);
     await new Promise((r) => setTimeout(r, 2000));
-    view = await portalView(portalUrl, token);
+    view = await portalLook(portalUrl, token);
   }
   p.done();
   const v = verdict(view);
@@ -3967,7 +3988,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
-  say(`${v.line}${view?.agents.length ? `; ${view.agents.length} live agent(s)` : ''}.`);
+  say(`${v.line}${view.view?.agents.length ? `; ${view.view.agents.length} live agent(s)` : ''}.`);
   if (!ok) say(`Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = ok ? 0 : 1;
   return ok;
@@ -4138,7 +4159,11 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
         // review w7364: a runner.conf or status that is there but cannot be read (any user may hold one open) is a sure entry;
         // review w7373: named locked, as no sure entry may hold " unread" (helperHealDecision and healNote take that for unread)
         try {
-          const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir, baselineReadPresent), name, foreign ? undefined : readBaselineStatus(dir, baselineReadPresent), Date.now(), foreign);
+          const st = foreign ? undefined : readBaselineStatus(dir, baselineReadPresent);
+          // w8941: an old status waits for the runner's next hour (a PC just back from days off), so it raises no prompt alone
+          const old = baselineOldStatusWait(st, readOldStatusSeen(l.root), Date.now());
+          writeOldStatusSeen(l.root, old.seen);
+          const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir, baselineReadPresent), name, st, Date.now(), foreign, old.wait);
           if (b) drift.push(b);
         } catch (e) {
           if (!(e instanceof BaselineUnreadable)) throw e;

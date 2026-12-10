@@ -1,0 +1,841 @@
+// The hub's proxy to its project cells (w8913, docs/multi-project.md §4.2, §4.5; review F2, F7, F15, F16).
+//
+// `/p/<id>/{api,ws,live,mcp,machine}` reach the cell of project <id>: the hub decides who may (its session cookie and a
+// grant, its API key, or the machine-link rule), strips every header a client could forge an identity with, signs who the
+// request is for (server/cellIdentity.ts), and owns every header of the answer. `/internal` and `/provider` are never
+// passed on. With no cells in projects.json nothing here ever answers a request: every route the hub had answers as before.
+import { createHash } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import type net from 'node:net';
+import type stream from 'node:stream';
+import type { Auth } from './auth.ts';
+import { HUB_USER, signHeaders, type Reach } from './cellIdentity.ts';
+import { clientAddress } from './clientAddress.ts';
+import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
+import type { Notice } from './notify.ts';
+import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
+import { cellSecret, type CellTarget, type Projects } from './projects.ts';
+import { tailnetOnly } from './remoteChat.ts';
+import type { LentClaude } from './vault.ts';
+import type { UserRole } from '../shared/types.ts';
+
+/** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
+export const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+
+/** The paths the hub passes on (§4.2); anything else under /p/<id>/ is the hub's own (the page, S2b). */
+const CELL_PATH = /^\/p\/([^/]+)\/(api|ws|live|mcp|machine)(\/.*)?$/;
+export type CellKind = 'api' | 'ws' | 'live' | 'mcp' | 'machine';
+
+/** A /p/<id>/<kind>... path split up, with the path the cell sees; undefined for every other path. */
+export function matchCellPath(pathname: string): { id: string; kind: CellKind; cellPath: string } | undefined {
+  const m = CELL_PATH.exec(pathname);
+  if (!m) return undefined;
+  return { id: m[1], kind: m[2] as CellKind, cellPath: `/${m[2]}${m[3] ?? ''}` };
+}
+
+/** Request headers never passed to a cell (§4.2 "Stripped", plus hop-by-hop): identity a client could forge, or the hub's own. */
+function strippedRequestHeader(name: string, upgrade: boolean, machine: boolean, value?: string | string[]): boolean {
+  if (name === 'cookie' || name === 'forwarded' || name === 'x-real-ip' || name === 'proxy-authorization' || name === 'proxy-connection' || name === 'keep-alive' || name === 'te' || name === 'trailer') return true;
+  // A machine's credential is the cell's to check (§4.2 "machine": "the cell checks the machine credential as today").
+  // Only the machine-token form: a cell answering 401 with a Basic prompt must never be sent a person's password (S2a review, H2).
+  if (name === 'authorization') return !machine || !MACHINE_AUTH.test(String(value ?? ''));
+  if (name.startsWith('x-ff-') || name.startsWith('x-forwarded-') || name.startsWith('tailscale-')) return true;
+  if (name === 'connection' || name === 'upgrade') return !upgrade;
+  return false;
+}
+
+/**
+ * The only response headers a cell's answer keeps (§4.2 "Responses", F2; the S2a review, H2 and M2): the body's own
+ * description and caching. Everything else is the hub's: a cookie, a policy, a redirect (`location`, `refresh`), a
+ * sign-in prompt (`www-authenticate`), reporting (`nel`, `report-to`), `strict-transport-security`, `alt-svc`,
+ * `permissions-policy`, `cross-origin-*`, `link`, `service-worker-allowed`, `clear-site-data`, and any header of its own.
+ * The web page reads no response header (web/src has no `headers.get`), so nothing it needs is lost.
+ */
+const KEPT_RESPONSE_HEADERS = new Set([
+  'content-type',
+  'content-length',
+  'content-encoding',
+  'content-disposition',
+  'content-range',
+  'content-language',
+  'accept-ranges',
+  'cache-control',
+  'etag',
+  'last-modified',
+  'expires',
+  'vary',
+  'date',
+  'retry-after',
+]);
+
+/**
+ * The content types a cell's answer may carry (the S2a review, M1): JSON and event streams for the app, plain text, and
+ * the media and documents its files are. Any other type, every script type among them (`text/livescript`, `text/jscript`,
+ * `application/wasm` ...), goes out as `application/octet-stream`, which no browser runs.
+ */
+const KEPT_TYPE = /^(?:application\/(?:json|pdf|zip|gzip|x-gzip|x-tar|octet-stream)|text\/(?:event-stream|plain|csv|markdown|html)|(?:image|audio|video|font)\/[a-z0-9][a-z0-9.+-]*)$/;
+
+/** The content type a cell's answer goes out with: its own when it is one the hub lets through, else octet-stream. */
+export function keptType(type: string): string {
+  const base = type.split(';')[0].trim().toLowerCase();
+  if (!base) return '';
+  if (!KEPT_TYPE.test(base) || /script|wasm/.test(base)) return 'application/octet-stream';
+  return type;
+}
+
+/** A cell's response headers as the browser gets them (§4.2): kept by name, retyped, and the hub's policy forced. */
+export function responseHeaders(h: http.IncomingHttpHeaders): Record<string, string | string[]> {
+  const out: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(h)) if (v !== undefined && KEPT_RESPONSE_HEADERS.has(k)) out[k] = v;
+  const type = keptType(typeof out['content-type'] === 'string' ? (out['content-type'] as string) : '');
+  if (type) out['content-type'] = type;
+  else delete out['content-type'];
+  const base = type.split(';')[0].trim().toLowerCase();
+  if (base !== 'application/json' && base !== 'text/event-stream') out['content-security-policy'] = FILE_CSP;
+  out['x-content-type-options'] = 'nosniff';
+  return out;
+}
+
+/**
+ * The status a cell's answer goes out with (the S2a review, H1 and L1): a redirect would send the browser, its method and
+ * body included, anywhere on the hub (the portal never redirects; webStatic's 304 is the one 3xx it sends), and a status
+ * outside 200..599 makes writeHead throw. Both become 502.
+ */
+export function keptStatus(status: number | undefined): number {
+  if (status === undefined || !Number.isInteger(status) || status < 200 || status > 599) return 502;
+  if (status >= 300 && status < 400 && status !== 304) return 502;
+  return status;
+}
+
+/** A machine's credential on /machine (§4.2 "machine"): only the machine-token form goes on (machines.ts), never a password. */
+const MACHINE_AUTH = /^Bearer\s+ffm_[a-z0-9-]+_[A-Za-z0-9_-]{40,}$/;
+
+/** How long the hub waits for a cell to connect and answer (its status and headers), and for a 101 (S2a review, M3). */
+const CELL_HEADERS_MS = 60_000;
+/** The most an /internal answer may hold, and the longest an /internal call may take (S2a review, H3). */
+const CALL_BODY_MAX = 64 * 1024;
+const CALL_DEADLINE_MS = 15_000;
+/**
+ * How long a person's request waits for the hub to tell the cell about them first (w8913, CellProxy.peopleFirst): a
+ * login made seconds ago from the command line (fffctl user add, user probe) is in no list the cell has had yet.
+ */
+const PEOPLE_FIRST_MS = 5_000;
+
+/** The headers of a 101 a cell sent, as the browser gets them: the WebSocket ones, never a cookie or a policy. */
+function upgradeHeadHeaders(raw: string[]): string {
+  let out = '';
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const k = raw[i].toLowerCase();
+    if (k === 'upgrade' || k === 'connection' || k.startsWith('sec-websocket-')) out += `${raw[i]}: ${raw[i + 1]}\r\n`;
+  }
+  return out;
+}
+
+/** The CSRF rule of the hub's own /api (index.ts), for a non-GET /p/<id>/api/* (§4.2 "Kept"): an answer, or undefined to go on. */
+export function csrfRefusal(method: string | undefined, cellPath: string, headers: http.IncomingHttpHeaders): { status: number; error: string } | undefined {
+  if (!cellPath.startsWith('/api/') || method === 'GET') return undefined;
+  const chunk = method === 'PUT' && cellPath.startsWith('/api/attachments/uploads/');
+  if (chunk) {
+    if (headers['x-ff-upload'] !== '1' || !String(headers['content-type'] ?? '').startsWith('application/octet-stream')) {
+      return { status: 415, error: 'an attachment chunk is application/octet-stream with x-ff-upload: 1' };
+    }
+  } else if (method !== 'DELETE' && !String(headers['content-type'] ?? '').startsWith('application/json')) {
+    return { status: 415, error: 'JSON only' };
+  }
+  return undefined;
+}
+
+/** How the hub judged where a request came from, signed to the cell as x-ff-reach. */
+export function reachOf(req: Pick<http.IncomingMessage, 'headers' | 'socket'>): Reach {
+  if (req.headers['tailscale-funnel-request'] !== undefined) return 'funnel';
+  return tailnetOnly(req) === undefined ? 'tailnet' : 'outside';
+}
+
+/** The answers §4.2 fixes, so a refusal says nothing about whether a project exists (F15). */
+export const NO_LOGIN = { status: 401, body: { error: 'login required' } } as const;
+export const NO_KEY = { status: 401, body: { error: 'API key required' } } as const;
+export const NO_PROJECT = { status: 404, body: { error: 'no such project' } } as const;
+/** What a cell answers a bad machine credential with (index.ts's /machine HTTP routes, machines.ts's upgrade). */
+export const NO_MACHINE = { status: 401, body: { error: 'a valid machine token is required' } } as const;
+/** A cell that does not answer, or answers what the hub will not pass on; it names no project (S2a review, L2). */
+const NOT_REACHABLE = { error: 'the project is not reachable' } as const;
+/**
+ * A project this login holds whose cell the hub cannot reach (none in projects.json yet, or not started): the page says
+ * "<name> is not running" (S2b). Only a login with the grant gets it; everyone else gets NO_PROJECT (F15).
+ */
+export const NOT_RUNNING = { status: 503, body: { error: 'project not running' } } as const;
+/**
+ * A project this login holds whose cell refused it (401) although the hub let it in: the cell has not heard of the login
+ * yet (CellProxy.notReady). The page waits as for NOT_RUNNING and says it is opening, never a login form (w8913).
+ */
+export const GETTING_READY = { status: 503, body: { error: 'project getting ready' } } as const;
+
+export interface CellProxyDeps {
+  auth: Auth;
+  projects: Projects;
+  /** The hub's secrets folder (configMigration.ts secretsDirOf); the cell secrets are in its cells/ folder. */
+  secretsDir: string;
+  machineLinkMode: () => MachineLinkMode;
+  /** The hub's publicUrl, for the cell's (§3.3: <hub URL>/p/<id>). */
+  publicUrl: () => string | undefined;
+  send(res: http.ServerResponse, status: number, body: unknown): void;
+  log?: (line: string) => void;
+  now?: () => number;
+  /** S2c: send a cell's notice to the phones of the people who hold a grant to project `id` (Notifier.relay). */
+  relay?: (id: string, n: Notice, users: string[] | undefined) => void;
+  /**
+   * w8926 (docs/vault.md §17): the Claude entries the hub lends the cell (server/claudeLending.ts lentFor), sent as PUT
+   * /internal/claude with the people and settings; an empty list takes back what was lent. Absent: nothing is sent.
+   */
+  claude?: (cell: CellTarget) => LentClaude[] | undefined;
+}
+
+interface Piped {
+  user: string;
+  project: string;
+  /** The hub session it opened with (Auth.sessionKey); never logged. */
+  session?: string;
+  client: stream.Duplex;
+  cell?: net.Socket;
+}
+
+/** How often the hub sends each cell its people and settings again even when nothing changed (a restarted cell). */
+const RESEND_MS = 10 * 60_000;
+
+export class CellProxy {
+  private readonly d: CellProxyDeps;
+  private readonly piped = new Set<Piped>();
+  /** The MCP calls proxied now, so the sweep can end one whose login or grant went (S2a review L4). */
+  private readonly calls = new Set<{ user: string; project: string; stop: () => void }>();
+  /** Per cell, what the hub last sent it over /internal (a SHA-256 of the body: a lent token is never kept here), and when. */
+  private readonly sent = new Map<string, { at: number; body: string }>();
+  /** The cells that answered PUT /internal/claude with a 404 (a cell older than w8926), logged once each. */
+  private readonly noClaudeRoute = new Set<string>();
+  /**
+   * The cells that answered the hub's `{probe: true}` with a 200 since it last saw them fail: only they are sent a token.
+   * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
+   */
+  private readonly claudeReady = new Set<string>();
+  /** The cells the hub sent no list because its own vault key could not open the entries, logged once each. */
+  private readonly claudeHeld = new Set<string>();
+  private readonly log: (line: string) => void;
+  private readonly now: () => number;
+  /** Per cell, the people named by the last /internal/people it took (peopleFirst). */
+  private readonly delivered = new Map<string, Set<string>>();
+  /** Per cell, when it last refused a login the hub let in (notReady). */
+  private readonly refusedAt = new Map<string, number>();
+
+  constructor(d: CellProxyDeps) {
+    this.d = d;
+    this.log = d.log ?? ((line) => console.log(line));
+    this.now = d.now ?? Date.now;
+  }
+
+  /**
+   * One sign-in for every tab (w8913, Ben: "if i click a tab i should already be signed in in virtue of even seeing the
+   * tab"). The hub signed this request for a login it let in, and the cell answered 401: its people list is behind (a
+   * grant or a login newer than the hub's last send), or the portal there is not a cell yet. A 401 makes the page show
+   * the login form, which a project tab never needs: the hub answers GETTING_READY instead (the page waits and opens by
+   * itself) and sends that cell its people again now, at most every 5 s per cell.
+   */
+  private notReady(cell: CellTarget, what: string): void {
+    const now = this.now();
+    if (now - (this.refusedAt.get(cell.id) ?? -Infinity) < 5_000) return;
+    this.refusedAt.set(cell.id, now);
+    this.log(`cell ${cell.id}: refused a login the hub let in (${what}): the page waits, no login form; the hub sends the cell its people again`);
+    void this.pushOne(cell, true);
+  }
+
+  /** The role `user` holds in the cell `id` now, with the cell; undefined when either is missing (one answer, F15). */
+  private granted(user: string, id: string): { cell: CellTarget; role: UserRole } | undefined {
+    const cell = this.d.projects.cellOf(id);
+    const role = cell ? this.d.auth.roleIn(user, id) : undefined;
+    return cell && role ? { cell, role } : undefined;
+  }
+
+  /** The refusal for a login with no way into `id` now: not running when it holds the project, else none (F15). */
+  private refusal(user: string, id: string): { status: number; body: unknown } {
+    const held = this.d.auth.roleIn(user, id) && this.d.projects.list().some((p) => p.id === id && !p.archived);
+    return held ? NOT_RUNNING : NO_PROJECT;
+  }
+
+  private secret(id: string): string {
+    return cellSecret(this.d.secretsDir, id);
+  }
+
+  /** The headers for the cell: the client's, stripped, then the signed ones. */
+  private headersFor(req: http.IncomingMessage, cell: CellTarget, user: string, cellPath: string, upgrade: boolean, machine: boolean, extra: Record<string, string> = {}): http.OutgoingHttpHeaders {
+    const out: http.OutgoingHttpHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !strippedRequestHeader(k, upgrade, machine, v)) out[k] = v;
+    // The client's address as the hub judges it goes along, signed (S2a review L3): the cell's own peer is the hub.
+    Object.assign(out, extra, signHeaders(this.secret(cell.id), cell.id, user, reachOf(req), req.method ?? 'GET', cellPath, this.now(), clientAddress(req)));
+    return out;
+  }
+
+  private request(cell: CellTarget, method: string, pathAndQuery: string, headers: http.OutgoingHttpHeaders): http.ClientRequest {
+    const mod = cell.protocol === 'https:' ? https : http;
+    return mod.request({ host: cell.host, port: cell.port, method, path: pathAndQuery, headers, agent: false });
+  }
+
+  /**
+   * An HTTP request: true when the path is a cell's (it is answered here), false to let the hub's own routes have it.
+   * `url` is the parsed request URL (its normalised path, never the raw request line).
+   */
+  async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean> {
+    const m = matchCellPath(url.pathname);
+    if (!m) return false;
+    const cellPath = m.cellPath + url.search;
+    const answer = (status: number, body: unknown) => {
+      this.d.send(res, status, body);
+      return true;
+    };
+    const say = (a: { status: number; body: unknown }) => answer(a.status, a.body);
+    if (m.kind === 'ws' || m.kind === 'live') {
+      // Only sockets: an HTTP request to them is what the hub's own /ws gives one, a 404 after the login check.
+      const who = this.d.auth.user(req);
+      if (!who) return say(NO_LOGIN);
+      return say(this.granted(who, m.id) ? NO_PROJECT : this.refusal(who, m.id));
+    }
+    let user: string;
+    let extra: Record<string, string> = {};
+    if (m.kind === 'api') {
+      const csrf = csrfRefusal(req.method, m.cellPath, req.headers);
+      if (csrf) return answer(csrf.status, { error: csrf.error });
+      const who = this.d.auth.user(req);
+      if (!who) return say(NO_LOGIN);
+      if (!this.granted(who, m.id)) return say(this.refusal(who, m.id));
+      user = who;
+      // The cell runs the CSRF rule again (§4.2): the chunk's own header goes on, after the hub checked it.
+      if (req.headers['x-ff-upload'] === '1') extra = { 'x-ff-upload': '1' };
+    } else if (m.kind === 'mcp') {
+      const outside = tailnetOnly(req, '/mcp');
+      if (outside) return answer(403, { error: `refused: ${outside}` });
+      const who = this.d.auth.bearer(req);
+      if (!who.ok) return answer(who.status, { error: who.status === 429 ? 'too many failures' : NO_KEY.body.error });
+      if (who.scope) return answer(403, { error: `this key is for ${who.scope} reports only` });
+      if (who.user === undefined) return answer(403, { error: 'this key is bound to no login; a project takes a key bound to its person' });
+      if (!this.d.auth.account(who.user)) return answer(401, { error: 'API key refused: its login no longer exists' });
+      if (!this.granted(who.user, m.id)) return say(this.refusal(who.user, m.id));
+      user = who.user;
+    } else {
+      const v = checkMachineLink(req, this.d.machineLinkMode(), `HTTP /p/${m.id.slice(0, 40)}/machine`);
+      if (v.refuse) return answer(403, { error: 'the daemon link is tailnet-only' });
+      // No login guards /machine, so an unknown project answers as a cell that is down does (S2a review, L2): one answer.
+      if (!this.d.projects.cellOf(m.id)) return answer(502, NOT_REACHABLE);
+      user = '';
+    }
+    const cell = this.d.projects.cellOf(m.id)!;
+    if (user) await this.peopleFirst(cell, user);
+    let headers: http.OutgoingHttpHeaders;
+    try {
+      headers = this.headersFor(req, cell, user, cellPath, false, m.kind === 'machine', extra);
+    } catch (e) {
+      this.log(`cell ${cell.id}: no hub secret: ${(e as Error).message}`);
+      return answer(502, NOT_REACHABLE);
+    }
+    await new Promise<void>((resolve0) => {
+      const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
+      // An MCP call can run for minutes: the sweep ends it when its login or its grant goes (S2a review L4).
+      const call = m.kind === 'mcp' ? { user, project: m.id, stop: () => (out.destroy(), res.destroy()) } : undefined;
+      if (call) this.calls.add(call);
+      const resolve = () => {
+        if (call) this.calls.delete(call);
+        resolve0();
+      };
+      // A cell that connects slowly or never answers holds no hub socket for ever (S2a review, M3); a body may stream on.
+      const slow = setTimeout(() => out.destroy(new Error('no answer in time')), CELL_HEADERS_MS);
+      slow.unref?.();
+      out.on('response', (cr) => {
+        clearTimeout(slow);
+        if (cr.statusCode === 401 && m.kind !== 'machine') {
+          cr.resume();
+          this.notReady(cell, `${req.method} ${m.cellPath.slice(0, 80)}`);
+          say(GETTING_READY);
+          resolve();
+          return;
+        }
+        const status = keptStatus(cr.statusCode);
+        if (status !== cr.statusCode) {
+          this.log(`cell ${cell.id}: ${req.method} ${m.cellPath.slice(0, 80)} answered ${cr.statusCode}; the hub sent 502`);
+          cr.resume();
+          this.d.send(res, 502, NOT_REACHABLE);
+          resolve();
+          return;
+        }
+        res.writeHead(status, responseHeaders(cr.headers));
+        cr.pipe(res);
+        cr.on('end', resolve);
+        cr.on('error', () => {
+          res.destroy();
+          resolve();
+        });
+        res.on('close', () => {
+          cr.destroy();
+          resolve();
+        });
+      });
+      out.on('error', (e) => {
+        clearTimeout(slow);
+        if (!res.headersSent) this.d.send(res, 502, NOT_REACHABLE);
+        else res.destroy();
+        this.log(`cell ${cell.id}: ${req.method} ${m.cellPath.slice(0, 80)} failed: ${e.message}`);
+        resolve();
+      });
+      res.on('close', () => {
+        if (!res.writableFinished) out.destroy();
+      });
+      req.pipe(out);
+    });
+    return true;
+  }
+
+  /** An upgrade: true when the path is a cell's (answered or piped here), false to let the hub's own upgrade routes have it. */
+  upgrade(req: http.IncomingMessage, socket: stream.Duplex, head: Buffer, url: URL | undefined): boolean {
+    const m = url ? matchCellPath(url.pathname) : undefined;
+    if (!m || !url) return false;
+    const refuse = (line: string) => {
+      socket.write(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return true;
+    };
+    const cellPath = m.cellPath + url.search;
+    let user = '';
+    let session: string | undefined;
+    if (m.kind === 'ws' || m.kind === 'live') {
+      // Cross-site WebSocket hijacking (F16): the page's own origin, and an upgrade with no Origin is refused here.
+      const origin = req.headers.origin;
+      const host = req.headers.host ?? '';
+      if (!origin || (origin !== `https://${host}` && origin !== `http://${host}`)) return refuse('401 Unauthorized');
+      const who = this.d.auth.user(req);
+      if (!who) return refuse('401 Unauthorized');
+      if (!this.granted(who, m.id)) return refuse(this.refusal(who, m.id) === NOT_RUNNING ? '503 Service Unavailable' : '404 Not Found');
+      user = who;
+      session = this.d.auth.sessionKey(req);
+    } else if (m.kind === 'machine') {
+      const v = checkMachineLink(req, this.d.machineLinkMode(), `link /p/${m.id.slice(0, 40)}/machine`);
+      if (v.refuse) return refuse('403 Forbidden');
+      if (!this.d.projects.cellOf(m.id)) return refuse('502 Bad Gateway');
+    } else return refuse('404 Not Found');
+    const cell = this.d.projects.cellOf(m.id)!;
+    let headers: http.OutgoingHttpHeaders;
+    try {
+      headers = this.headersFor(req, cell, user, cellPath, true, m.kind === 'machine');
+    } catch (e) {
+      this.log(`cell ${cell.id}: no hub secret: ${(e as Error).message}`);
+      return refuse('502 Bad Gateway');
+    }
+    const entry: Piped = { user, project: cell.id, session, client: socket };
+    if (user) this.piped.add(entry);
+    const drop = () => this.piped.delete(entry);
+    socket.on('error', () => undefined);
+    socket.on('close', drop);
+    const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
+    // No 101 in time, or the client gone before it: the request toward the cell ends too (S2a review, M3).
+    const slow = setTimeout(() => out.destroy(new Error('no answer in time')), CELL_HEADERS_MS);
+    slow.unref?.();
+    const early = () => {
+      if (!entry.cell) out.destroy();
+    };
+    socket.once('close', early);
+    out.on('upgrade', (cr, cellSocket, cellHead) => {
+      clearTimeout(slow);
+      if (socket.destroyed || (user && !this.piped.has(entry))) {
+        cellSocket.destroy();
+        return;
+      }
+      entry.cell = cellSocket;
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\n${upgradeHeadHeaders(cr.rawHeaders)}\r\n`);
+      if (cellHead?.length) socket.write(cellHead);
+      if (head?.length) cellSocket.write(head);
+      cellSocket.on('error', () => socket.destroy());
+      socket.on('error', () => cellSocket.destroy());
+      cellSocket.on('close', () => socket.destroy());
+      socket.on('close', () => cellSocket.destroy());
+      cellSocket.pipe(socket);
+      socket.pipe(cellSocket);
+    });
+    out.on('response', (cr) => {
+      // The cell refused the upgrade: its status and body, under the hub's header rules, then the socket closes.
+      clearTimeout(slow);
+      drop();
+      if (cr.statusCode === 401 && m.kind !== 'machine') {
+        cr.resume();
+        this.notReady(cell, `upgrade ${m.cellPath.slice(0, 80)}`);
+        refuse('503 Service Unavailable');
+        return;
+      }
+      const status = keptStatus(cr.statusCode);
+      if (status !== cr.statusCode) {
+        cr.resume();
+        refuse('502 Bad Gateway');
+        return;
+      }
+      const h = responseHeaders(cr.headers);
+      let text = `HTTP/1.1 ${status} ${http.STATUS_CODES[status] ?? ''}\r\n`;
+      for (const [k, v] of Object.entries(h)) for (const one of Array.isArray(v) ? v : [v]) text += `${k}: ${one}\r\n`;
+      socket.write(`${text}connection: close\r\n\r\n`);
+      cr.pipe(socket);
+      cr.on('error', () => socket.destroy());
+    });
+    out.on('error', (e) => {
+      clearTimeout(slow);
+      drop();
+      this.log(`cell ${cell.id}: upgrade ${m.cellPath.slice(0, 80)} failed: ${e.message}`);
+      if (!socket.destroyed) refuse('502 Bad Gateway');
+    });
+    out.end();
+    return true;
+  }
+
+  /** The proxied sockets open now (tests, status). */
+  openSockets(): { user: string; project: string }[] {
+    return [...this.piped].map((p) => ({ user: p.user, project: p.project }));
+  }
+
+  private close(p: Piped, why: string) {
+    this.piped.delete(p);
+    p.client.destroy();
+    p.cell?.destroy();
+    this.log(`cell ${p.project}: closed a proxied socket of ${p.user}: ${why}`);
+  }
+
+  /**
+   * Close every proxied socket whose person no longer holds a grant to its cell, whose cell is gone, or whose hub session
+   * expired (§4.2 item 6; S2a review L4), and end every MCP call in flight whose login or grant went.
+   */
+  sweep() {
+    for (const p of [...this.piped]) {
+      if (!this.d.auth.account(p.user)) this.close(p, 'the login is gone');
+      else if (!this.granted(p.user, p.project)) this.close(p, 'no grant to the project');
+      else if (p.session && this.d.auth.sessionLive && !this.d.auth.sessionLive(p.session)) this.close(p, 'its session expired');
+    }
+    for (const c of [...this.calls]) {
+      const why = !this.d.auth.account(c.user) ? 'the login is gone' : !this.granted(c.user, c.project) ? 'no grant to the project' : undefined;
+      if (!why) continue;
+      this.calls.delete(c);
+      c.stop();
+      this.log(`cell ${c.project}: ended an MCP call of ${c.user}: ${why}`);
+    }
+  }
+
+  /** A hub session ended (logout, a password change, a revoked browser): the sockets it opened close, as the hub's own do. */
+  sessionEnded(key: string) {
+    for (const p of [...this.piped]) if (p.session === key) this.close(p, 'session ended');
+  }
+
+  /** Grants changed (the admin's People page): close what lost its grant, and tell each cell its people now. */
+  peopleChanged() {
+    this.sweep();
+    void this.pushAll(true);
+  }
+
+  /**
+   * w8926: send `id`'s cell an empty list of lent Claude entries now, taking back what it holds (before the project is
+   * archived, after which it gets no pushes). Undefined when it took them back or never took any (404), else why not.
+   */
+  async takeBackClaude(id: string): Promise<string | undefined> {
+    const cell = this.d.projects.cells().find((c) => c.id === id);
+    if (!cell || !this.d.claude) return undefined;
+    const r = await this.call(cell, 'PUT', '/internal/claude', { entries: [] });
+    this.sent.delete(`${id} /internal/claude`);
+    return (r.status >= 200 && r.status < 300) || r.status === 404 ? undefined : String(r.status || 'unreachable');
+  }
+
+  /**
+   * Before a person's request goes to a cell: when the last people list the cell took does not name them, send it the
+   * people now and wait for that, up to PEOPLE_FIRST_MS (w8913). A login made seconds ago outside the portal (fffctl user
+   * add or user probe, which cannot call peopleChanged) otherwise reached the cell only on the next 15-second push, and
+   * its first request was refused as "not one of this project's people". A cell that is down costs each request the wait
+   * at most; the push itself runs once per cell (pushOne). A push that fails never fails the request: the cell then
+   * answers as it would have, and the 15-second push tries again.
+   */
+  async peopleFirst(cell: CellTarget, user: string): Promise<void> {
+    if (this.delivered.get(cell.id)?.has(user)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.pushOne(cell, false).catch(() => undefined),
+      new Promise<void>((r) => {
+        timer = setTimeout(r, PEOPLE_FIRST_MS);
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
+  /** The people with a grant to the cell `id`, with their role there and their display name (§3.3). */
+  peopleOf(id: string): { userId: string; displayName: string; role: UserRole }[] {
+    const out: { userId: string; displayName: string; role: UserRole }[] = [];
+    for (const a of this.d.auth.accounts()) {
+      const role = this.d.auth.roleIn(a.userId, id);
+      if (role) out.push({ userId: a.userId, displayName: a.displayName, role });
+    }
+    return out;
+  }
+
+  /** The settings the hub owns for the cell `id` (§3.3, §4.5 PUT /internal/project). */
+  settingsOf(id: string): { basePath: string; publicUrl?: string; github: { login: string; token?: string } | null } {
+    const p = this.d.projects.list().find((x) => x.id === id);
+    const base = this.d.publicUrl()?.replace(/\/+$/, '');
+    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null };
+  }
+
+  /**
+   * One /internal call to a cell, signed as the hub. Resolves to the status (0: unreachable) and the answer's first 500
+   * characters, or all of it (at most CALL_BODY_MAX bytes) when `whole`.
+   */
+  call(cell: CellTarget, method: string, p: string, body: unknown, whole = false): Promise<{ status: number; body: string }> {
+    return new Promise((resolve) => {
+      const json = JSON.stringify(body);
+      let headers: http.OutgoingHttpHeaders;
+      try {
+        headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(json), ...signHeaders(this.secret(cell.id), cell.id, HUB_USER, 'tailnet', method, p, this.now()) };
+      } catch (e) {
+        resolve({ status: 0, body: (e as Error).message });
+        return;
+      }
+      const out = this.request(cell, method, p, headers);
+      // A cell answers in time and in little, or the call fails (S2a review, H3): an endless or trickled answer must
+      // neither fill the hub's memory nor hold its pushes.
+      let done = false;
+      const finish = (r: { status: number; body: string }) => {
+        if (done) return;
+        done = true;
+        clearTimeout(deadline);
+        resolve(r);
+      };
+      const deadline = setTimeout(() => {
+        out.destroy(new Error('timed out'));
+        finish({ status: 0, body: 'timed out' });
+      }, CALL_DEADLINE_MS);
+      deadline.unref?.();
+      out.on('response', (r) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        r.on('data', (c: Buffer) => {
+          size += c.length;
+          if (size > CALL_BODY_MAX) {
+            r.destroy();
+            out.destroy();
+            finish({ status: 0, body: `an answer over ${CALL_BODY_MAX} bytes` });
+            return;
+          }
+          chunks.push(c);
+        });
+        r.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          finish({ status: r.statusCode ?? 0, body: whole ? text : text.slice(0, 500) });
+        });
+        r.on('error', () => finish({ status: 0, body: 'cut off' }));
+      });
+      out.on('error', (e) => finish({ status: 0, body: e.message }));
+      out.end(json);
+    });
+  }
+
+  /**
+   * Send every cell its people and its settings (§4.5): when they changed, when the last send failed, and every ten
+   * minutes regardless. `force` sends now whatever was sent before.
+   */
+  async pushAll(force = false): Promise<void> {
+    // Every cell at once, so a slow one holds up none of the others; one push per cell in flight, and a push asked for
+    // while one runs runs again after it, so a cell never keeps the older list (S2a review, H3 and L8).
+    await Promise.all(this.d.projects.cells().map((cell) => this.pushOne(cell, force)));
+  }
+
+  private readonly pushing = new Map<string, { again: boolean; force: boolean; done: Promise<void> }>();
+
+  private pushOne(cell: CellTarget, force: boolean): Promise<void> {
+    const running = this.pushing.get(cell.id);
+    if (running) {
+      running.again = true;
+      running.force ||= force;
+      return running.done;
+    }
+    const entry = { again: false, force: false, done: Promise.resolve() };
+    entry.done = (async () => {
+      try {
+        let f = force;
+        for (;;) {
+          await this.pushCell(cell, f);
+          if (!entry.again) break;
+          f = entry.force;
+          entry.again = false;
+          entry.force = false;
+        }
+      } finally {
+        this.pushing.delete(cell.id);
+      }
+    })();
+    this.pushing.set(cell.id, entry);
+    return entry.done;
+  }
+
+  private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
+    const now = this.now();
+    const bodies: [string, object][] = [
+      ['/internal/people', { people: this.peopleOf(cell.id) }],
+      ['/internal/project', this.settingsOf(cell.id)],
+    ];
+    // w8926: the lent Claude entries carry their tokens; only their hash is kept, and the body is never logged.
+    if (this.d.claude) {
+      const entries = this.d.claude(cell);
+      if (entries) {
+        this.claudeHeld.delete(cell.id);
+        bodies.push(['/internal/claude', { entries }]);
+      } else if (!this.claudeHeld.has(cell.id)) {
+        this.claudeHeld.add(cell.id);
+        this.log(`cell ${cell.id}: lent Claude entries held back: the hub's vault cannot open them now (its key); the cell keeps what it has`);
+      }
+    }
+    for (const [p, body] of bodies) {
+      const key = `${cell.id} ${p}`;
+      const text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+      const last = this.sent.get(key);
+      if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
+      if (p === '/internal/claude' && !this.claudeReady.has(cell.id)) {
+        // No token goes to a cell before it says it takes them: an older cell (404) or one with no vault key (503).
+        const q = await this.call(cell, 'PUT', p, { probe: true });
+        if (q.status === 404) {
+          this.sent.set(key, { at: now, body: text });
+          if (!this.noClaudeRoute.has(cell.id)) this.log(`cell ${cell.id}: takes no lent Claude entries yet (PUT /internal/claude answered 404; it runs code older than w8926)`);
+          this.noClaudeRoute.add(cell.id);
+          continue;
+        }
+        if (q.status < 200 || q.status >= 300) {
+          this.sent.set(key, { at: now, body: text });
+          this.log(`cell ${cell.id}: takes no lent Claude entries now (${q.status || 'unreachable'}): ${q.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+          continue;
+        }
+        this.noClaudeRoute.delete(cell.id);
+        this.claudeReady.add(cell.id);
+      }
+      const r = await this.call(cell, 'PUT', p, body);
+      if (r.status >= 200 && r.status < 300) {
+        this.sent.set(key, { at: now, body: text });
+        if ('people' in body) this.delivered.set(cell.id, new Set((body as { people: { userId: string }[] }).people.map((x) => x.userId)));
+        if (p === '/internal/claude') {
+          this.noClaudeRoute.delete(cell.id);
+          const s = (() => {
+            try {
+              return JSON.parse(r.body) as { added?: unknown[]; adopted?: unknown[]; rotated?: unknown[]; updated?: unknown[]; removed?: unknown[]; problems?: unknown[] };
+            } catch {
+              return {};
+            }
+          })();
+          const n = (a: unknown) => (Array.isArray(a) ? a.length : 0);
+          if (n(s.added) + n(s.adopted) + n(s.rotated) + n(s.updated) + n(s.removed) + n(s.problems))
+            this.log(`cell ${cell.id}: lent Claude entries: ${n(s.added)} added, ${n(s.adopted)} taken over, ${n(s.rotated)} rotated, ${n(s.updated)} regranted, ${n(s.removed)} taken back, ${n(s.problems)} refused`);
+        }
+      } else {
+        this.sent.delete(key);
+        // Asked again with a probe before the next token goes (a cell that lost its key, or went back to older code).
+        if (p === '/internal/claude') this.claudeReady.delete(cell.id);
+        // The cell's answer only (names, never a value): the body sent is never logged.
+        this.log(`cell ${cell.id}: PUT ${p} failed (${r.status || 'unreachable'}): ${r.body.replace(/\s+/g, ' ').slice(0, 200)}`);
+      }
+    }
+  }
+  // ---------------------------------------------------------------- S2c: a cell's notices and badge counts (§4.5, §4.9)
+
+  /** Per cell, where the hub stands in its notice log. */
+  private readonly noticeAt = new Map<string, { boot: string; seq: number }>();
+  /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
+  private readonly badges = new Map<string, { at: number; counts: Record<string, number> }>();
+  /** The polls in flight, one per cell and kind: a slow cell never has two. */
+  private readonly polling = new Set<string>();
+  /** The last failure logged per cell and kind: a cell that is down is logged once, not every few seconds. */
+  private readonly failing = new Map<string, string>();
+
+  private pollFailed(key: string, why: string | undefined) {
+    const was = this.failing.get(key);
+    if (why === was) return;
+    if (why === undefined) {
+      this.failing.delete(key);
+      this.log(`cell ${key}: answers again`);
+    } else {
+      this.failing.set(key, why);
+      this.log(`cell ${key}: ${why.replace(/\s+/g, ' ').slice(0, 200)}`);
+    }
+  }
+
+  private async poll(kind: 'notices' | 'badge' | 'census', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+    await Promise.all(
+      this.d.projects.cells().map(async (cell) => {
+        const key = `${cell.id} ${kind}`;
+        if (this.polling.has(key)) return;
+        this.polling.add(key);
+        try {
+          this.pollFailed(key, await each(cell));
+        } finally {
+          this.polling.delete(key);
+        }
+      }),
+    );
+  }
+
+  /**
+   * Ask every cell for the notices it fired since the last ask, and send them on (Notifier.relay through `relay`): with
+   * the project's name, its page, and only to people with a grant to it, checked as they are sent. A hub that just
+   * started learns where each log stands and sends none of what came before; a notice older than NOTICE_MAX_AGE_MS is
+   * not sent.
+   */
+  pollNotices(): Promise<void> {
+    return this.poll('notices', async (cell) => {
+      const at = this.noticeAt.get(cell.id);
+      const r = await this.call(cell, 'POST', '/internal/notices', at ? { boot: at.boot, after: at.seq } : {}, true);
+      if (r.status !== 200) return `POST /internal/notices failed (${r.status || 'unreachable'})`;
+      const a = checkNoticesAnswer(parsed(r.body));
+      if (typeof a === 'string') return `POST /internal/notices: a bad answer: ${a}`;
+      const name = this.d.projects.list().find((p) => p.id === cell.id)?.name ?? cell.id;
+      const now = this.now();
+      for (const n of a.notices) if (now - n.at < NOTICE_MAX_AGE_MS) this.d.relay?.(cell.id, relayedNotice(cell.id, name, n.notice), n.users);
+      this.noticeAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      return undefined;
+    });
+  }
+
+  /** Ask every cell for its people's "waiting on you" counts (the tab bar's badges). */
+  pollBadges(): Promise<void> {
+    return this.poll('badge', async (cell) => {
+      const r = await this.call(cell, 'POST', '/internal/badge', {}, true);
+      if (r.status !== 200) {
+        this.badges.delete(cell.id);
+        return `POST /internal/badge failed (${r.status || 'unreachable'})`;
+      }
+      const counts = checkBadgeAnswer(parsed(r.body));
+      if (typeof counts === 'string') return `POST /internal/badge: a bad answer: ${counts}`;
+      this.badges.set(cell.id, { at: this.now(), counts });
+      return undefined;
+    });
+  }
+
+  // ---------------------------------------------------------------- S4: the machine census (§6)
+
+  /**
+   * Send every cell the machine census (PUT /internal/census), built per cell by `bodyFor` from the logins of its own
+   * people: machine facts and every project's agent counts, with only those people's grants and project names. A cell
+   * that does not answer is logged once, as the polls are.
+   */
+  pushCensus(bodyFor: (cell: string, people: string[]) => unknown): Promise<void> {
+    return this.poll('census', async (cell) => {
+      const r = await this.call(cell, 'PUT', '/internal/census', bodyFor(cell.id, this.peopleOf(cell.id).map((p) => p.userId)));
+      return r.status >= 200 && r.status < 300 ? undefined : `PUT /internal/census failed (${r.status || 'unreachable'})`;
+    });
+  }
+
+  /** How many things wait on `user` in the cell `id`, as it last said; undefined when it has not said lately. */
+  badgeOf(id: string, user: string): number | undefined {
+    const b = this.badges.get(id);
+    if (!b || this.now() - b.at > BADGE_MAX_AGE_MS) return undefined;
+    return b.counts[user.toLowerCase()] ?? 0;
+  }
+}
+
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}

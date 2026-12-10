@@ -1,0 +1,651 @@
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
+import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
+import type { Ask } from '../../../shared/ask';
+import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
+import { atWork, type PendingSend } from '../../../shared/masterChat';
+import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
+import { aimSend, answerAsk, beginSend, decideIntake, dropSend, readAll, routeMessage, sendTo, setMasterOpen, setProjects, startPolling, useMaster, type MasterProject } from '../master';
+import { splitForYou } from '../../../shared/forYou';
+import { personMessageView } from '../../../shared/personMessage';
+import { startReply, switchProject, toast, useStore } from '../store';
+import { fmtClock, fmtDivider } from '../util';
+import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
+import { Markdown } from './Markdown';
+import { glance, useActionsHost } from './MessageActions';
+import { QuestionCard } from './QuestionCard';
+import { ForYouTag, JumpPill } from './Transcript';
+import { Toasts } from './Toasts';
+import { Dot, Icon } from './ui';
+
+/**
+ * w8925 (docs/master-view.md): the "All projects" view. One chat across every project the person holds: each line says
+ * its project, and a message goes, in the person's own words, to their own orchestrator in the project it is for (a reply,
+ * a chip, a name in it, or the hub's router; asked with buttons when unsure). Beside it one Waiting list: every project's
+ * cards, each answered through its own project's routes exactly as its own Waiting tab answers it.
+ */
+export function MasterView() {
+  const tabs = useStore((s) => s.tabs);
+  useEffect(() => {
+    if (tabs) setProjects(tabs);
+  }, [tabs]);
+  useEffect(() => startPolling(), []);
+  const projects = useMaster((s) => s.projects);
+  const [pane, setPane] = useState<'chat' | 'waiting'>('chat');
+  const cards = useMemo(() => mergedCards(projects), [projects]);
+  return (
+    <div className="master" data-testid="master-view">
+      <div className="master-switch" role="tablist" aria-label="Chat or Waiting">
+        <button type="button" role="tab" aria-selected={pane === 'chat'} className={pane === 'chat' ? 'on' : ''} onClick={() => setPane('chat')}>
+          Chat
+        </button>
+        <button type="button" role="tab" aria-selected={pane === 'waiting'} className={pane === 'waiting' ? 'on' : ''} onClick={() => setPane('waiting')} data-testid="master-waiting-switch">
+          Waiting on you{cards.length ? ` (${cards.length})` : ''}
+        </button>
+      </div>
+      <section className={`master-chat${pane === 'chat' ? ' shown' : ''}`} aria-label="Chat with every project">
+        <MasterChat projects={projects} />
+      </section>
+      <section className={`master-waiting${pane === 'waiting' ? ' shown' : ''}`} aria-label="Waiting on you in every project" data-testid="master-waiting">
+        <h2 className="master-head">Waiting on you</h2>
+        {cards.length === 0 ? <p className="small dim">{projects.some((p) => !p.loaded) ? 'Reading your projects…' : 'Nothing waits on you in any project.'}</p> : null}
+        {cards.map(({ p, c }) => (
+          <MasterCard key={`${p.id}:${c.key}`} p={p} c={c} />
+        ))}
+      </section>
+      {/* The project's page, with its own Toasts, is hidden under this view (ProjectTabs): without these a failed send
+          or a note said nothing here. */}
+      <Toasts />
+    </div>
+  );
+}
+
+function mergedCards(projects: readonly MasterProject[]) {
+  const all = projects.flatMap((p) => p.cards.map((c) => ({ p, c })));
+  // What holds a worker comes first, then the newest.
+  return all.sort((a, b) => Number(b.c.holds) - Number(a.c.holds) || (a.c.at < b.c.at ? 1 : a.c.at > b.c.at ? -1 : 0));
+}
+
+/** The chat's id for the shared composer (its draft and reply live under it, web/src/components/Composer.tsx). */
+const CHAT_ID = 'master';
+/** Where the plain box of w8925 kept its draft: carried into the composer once. */
+const OLD_DRAFT_KEY = 'ffsb.master.draft';
+const takeOldDraft = () => {
+  try {
+    const t = localStorage.getItem(OLD_DRAFT_KEY);
+    localStorage.removeItem(OLD_DRAFT_KEY);
+    return t || null;
+  } catch {
+    return null;
+  }
+};
+
+/** A line and the project it is of. The line object is the one the store holds, so a line drawn once is not drawn again (w8938). */
+type Line = { l: ForMeLine; p: MasterProject };
+/** A message the router was not sure of: it waits here, out of the box, until a project is picked. */
+type Held = { m: ComposerMessage; r: RouteAnswer };
+
+/** Pixels from the bottom that still count as at the latest line. */
+const NEAR_END = 80;
+/** How long the note of why a message went where it went stays over the box. */
+const SENT_NOTE_MS = 8000;
+
+const andList = (names: string[]) => (names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+
+/**
+ * w8929: the chat draws its lines with the project chat's own parts (the bubble, the For you tag, the jump pill of
+ * ./Transcript.tsx) and sends through the same composer as every chat (./Composer.tsx): replies, pasted images and the
+ * mic. Which project a message goes to is the "To" chip in the box; a reply goes to its line's project.
+ */
+function MasterChat({ projects }: { projects: MasterProject[] }) {
+  const lines = useMemo(() => projects.flatMap((p) => p.chat.map((l): Line => ({ l, p }))).sort((a, b) => (a.l.at < b.l.at ? -1 : a.l.at > b.l.at ? 1 : 0)), [projects]);
+  const [to, setTo] = useState<string>('');
+  const [held, setHeld] = useState<Held | undefined>();
+  const [sent, setSent] = useState<string>('');
+  // The person's messages on their way (w8938): each shows the moment it is sent, until its project's chat shows it.
+  const pending = useMaster((s) => s.pending);
+  const [prefill, setPrefill] = useState<string | null>(takeOldDraft);
+  const clearPrefill = useCallback(() => setPrefill(null), []);
+  const scroller = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(true);
+  const [jump, setJump] = useState<'none' | 'far' | 'new'>('none');
+  const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
+  const now = Date.now();
+  const live = projects.filter((p) => !p.error);
+  // Whose orchestrator is at work, said under the last line as the project chat says "Working" (w8938).
+  const working = projects.filter((p) => atWork(p) === 'working').map((p) => p.name);
+  const starting = projects.filter((p) => atWork(p) === 'starting').map((p) => p.name);
+  const atWorkText = [working.length ? `${andList(working)} ${working.length > 1 ? 'are' : 'is'} working` : '', starting.length ? `${andList(starting)} ${starting.length > 1 ? 'are' : 'is'} starting` : ''].filter(Boolean).join(' · ');
+
+  // Follow the end while it is in view, also as a line grows after it is drawn (a diagram, an image); else offer the pill.
+  const toEnd = useCallback(() => {
+    const el = scroller.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+  useLayoutEffect(() => {
+    if (atEnd.current) toEnd();
+    else if (lines.length) setJump('new');
+  }, [lines.length, toEnd]);
+  // A message of the person's own on its way is always shown: the chat goes to it.
+  useLayoutEffect(() => {
+    if (pending.length) ((atEnd.current = true), toEnd());
+  }, [pending.length, toEnd]);
+  // The note of why a message went where it went is news for a moment, not a fixture over the box.
+  useEffect(() => {
+    if (!sent) return;
+    const t = setTimeout(() => setSent(''), SENT_NOTE_MS);
+    return () => clearTimeout(t);
+  }, [sent]);
+  useEffect(() => {
+    const el = inner.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => atEnd.current && toEnd());
+    ro.observe(el);
+    // The list shrinks when the box grows (a long draft, a reply strip, the "Which project?" panel): keep the last line in view.
+    if (scroller.current) ro.observe(scroller.current);
+    return () => ro.disconnect();
+  }, [toEnd]);
+  const onScroll = () => {
+    const el = scroller.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_END;
+    atEnd.current = near;
+    setJump((j) => (near ? 'none' : j === 'new' ? 'new' : 'far'));
+  };
+
+  /** Shows `m` as on its way, before anything is asked of a server. */
+  const begin = (m: ComposerMessage) => beginSend({ text: m.text, images: m.images?.length ?? 0, voice: !!m.voiced, quote: m.reply?.excerpt });
+  const deliver = async (pid: string, ids: string[], m: ComposerMessage, why?: string) => {
+    aimSend(pid, ids);
+    const replyTo = m.reply?.key ? m.reply.seq : undefined;
+    for (const id of ids) {
+      const res = await sendTo(id, m.text, m.reply?.key === id ? replyTo : undefined, { images: m.images, clientId: m.clientId, voice: m.voiced, pending: pid });
+      if (res.note) toast(res.note);
+    }
+    // The line itself says where it went; only a project worked out for the person is worth a word on why.
+    setSent(why ? `Sent to ${andList(ids.map(nameOf))}: ${why}` : '');
+  };
+  const target = useMemo<ComposerTarget>(
+    () => ({
+      id: CHAT_ID,
+      hint: null,
+      showReply: (r) => {
+        const el = r.key ? scroller.current?.querySelector(`[data-line="${CSS.escape(`${r.key}:${r.seq}`)}"]`) : null;
+        el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      },
+      send: async (m) => {
+        setSent('');
+        setHeld(undefined);
+        const pid = begin(m);
+        try {
+          if (m.reply?.key) return await deliver(pid, [m.reply.key], m);
+          if (to) return await deliver(pid, [to], m);
+          const r = await routeMessage(m.text || '(an image)');
+          if (r.sure && r.projects.length) return await deliver(pid, r.projects, m, r.why);
+          // Not sure: the message waits over the box with a button per project (docs/master-view.md §3).
+          dropSend(pid);
+          setHeld({ m, r });
+        } catch (e) {
+          // The composer puts the message back in the box and says why.
+          dropSend(pid);
+          throw e;
+        }
+      },
+    }),
+    [to, projects],
+  );
+  const pick = async (id: string) => {
+    if (!held) return;
+    // The panel closes at once and the message shows as on its way; a send that fails brings the panel back.
+    const h = held;
+    setHeld(undefined);
+    const pid = begin(h.m);
+    try {
+      await deliver(pid, [id], h.m);
+    } catch (e) {
+      dropSend(pid);
+      setHeld(h);
+      toast(`Not sent: ${(e as Error).message}`, 'error');
+    }
+  };
+  const reply = useCallback((l: ForMeLine, pid: string, pname: string) => startReply(CHAT_ID, { seq: l.seq, from: `${pname}'s orchestrator`, excerpt: glance(splitForYou(l.text).text), key: pid }), []);
+
+  // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled.
+  const replyKey = useStore((s) => s.replying[CHAT_ID]?.key);
+  const shown = replyKey ?? to;
+  const toChip = (
+    <label className={`master-to${shown ? ' on' : ''}${replyKey ? ' locked' : ''}`} title={replyKey ? "A reply goes to its message's project" : 'Which project the message goes to; a reply goes to its message’s project'}>
+      <span className="master-to-label">To</span>
+      <select value={shown} onChange={(e) => setTo(e.target.value)} disabled={!!replyKey} aria-label="Send to" data-testid="master-to">
+        <option value="">Any project</option>
+        {projects.map((p) => (
+          <option key={p.id} value={p.id} disabled={!!p.error}>
+            {p.name}
+            {p.error ? ` (${p.error})` : ''}
+          </option>
+        ))}
+      </select>
+      <Icon name="chevron" size={12} />
+    </label>
+  );
+
+  return (
+    <>
+      <header className="orch-head master-chat-head">
+        <div className="orch-title">
+          <span className="orch-name">All projects</span>
+          <span className="master-head-projects" data-testid="master-projects">
+            {projects.map((p) => (
+              <span key={p.id} className={`master-head-project${p.error ? ' down' : ''}`} title={p.error ? `${p.name}: ${p.error}` : `${p.name}: your orchestrator ${p.orchestrator?.status ?? 'not started'}`} data-testid={`master-project-${p.id}`}>
+                <Dot tone={p.error ? "red" : p.loaded ? "green" : "grey"} />
+                {p.name}
+                {p.error ? ` · ${p.error}` : ''}
+              </span>
+            ))}
+          </span>
+        </div>
+      </header>
+      <div className="transcript transcript-large master-transcript">
+        <div className="transcript-scroll" ref={scroller} onScroll={onScroll}>
+          <div className="transcript-inner" ref={inner} data-testid="master-lines">
+            {lines.length === 0 && pending.length === 0 ? (
+              <div className="transcript-empty master-empty">
+                {projects.some((p) => !p.loaded) ? (
+                  <>
+                    <span className="spinner" /> Reading your projects…
+                  </>
+                ) : (
+                  <span>
+                    Write to any of your projects here. Pick one in <b>To</b>, reply to its message, or let it be worked out from what you say.
+                  </span>
+                )}
+              </div>
+            ) : null}
+            {lines.map(({ l, p }, i) => {
+              // Like the project chat (w8929 round 2): a time line after a quiet spell, and the project's name only
+              // where the speaker changes (or the line is marked for the person), not a tag on every line.
+              const prev = lines[i - 1];
+              const gap = !prev || Date.parse(l.at) - Date.parse(prev.l.at) > GAP_MS;
+              const head = gap || prev.l.from !== 'orchestrator' || prev.p.id !== p.id;
+              const k = `${p.id}:${l.seq}`;
+              return (
+                <Fragment key={k}>
+                  {gap && (
+                    <div className="tr-divider" role="separator">
+                      <span>{!prev || new Date(l.at).toDateString() !== new Date(prev.l.at).toDateString() ? fmtDivider(l.at, now) : fmtClock(l.at)}</span>
+                    </div>
+                  )}
+                  <MasterLine l={l} pid={p.id} pname={p.name} head={head} onReply={reply} />
+                </Fragment>
+              );
+            })}
+            {pending.map((m) => (
+              <PendingLine key={m.id} m={m} to={andList(m.legs.map((leg) => nameOf(leg.project)))} />
+            ))}
+            {atWorkText && (
+              <div className="working master-working" role="status" data-testid="master-working">
+                <span className="working-bars" aria-hidden>
+                  <i />
+                  <i />
+                  <i />
+                </span>
+                <span>{atWorkText}</span>
+              </div>
+            )}
+          </div>
+        </div>
+        {jump !== 'none' && <JumpPill fresh={jump === 'new'} label="New messages" onJump={() => ((atEnd.current = true), toEnd(), setJump('none'))} />}
+      </div>
+      <div className="orch-composer-wrap master-composer">
+        {held && (
+          <div className="master-ask" data-testid="master-ask">
+            <div className="master-ask-text">
+              <Icon name="folder" size={15} />
+              <span>
+                Which project is this for?{held.r.why ? <span className="dim"> ({held.r.why})</span> : null}
+                {/* w8936: the whole message, wrapped, so the point is never cut off. */}
+                <span className="master-ask-quote" data-testid="master-ask-quote">{held.m.text.trim() || '(an image)'}</span>
+              </span>
+            </div>
+            <div className="master-ask-choices">
+              {/* w8936 (ben: "you have UI bugs"): the portal is a choice of its own, recommended when the router leans that
+                  way; no project is ever the highlighted default. */}
+              {held.r.portal && (
+                <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
+                  All projects (the portal){portalLean(held.r) ? ' · recommended' : ''}
+                </button>
+              )}
+              {live.map((p) => (
+                <button key={p.id} type="button" className="btn btn-sm btn-outline" onClick={() => void pick(p.id)} data-testid={`master-ask-${p.id}`}>
+                  {p.name}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => {
+                  setPrefill(held.m.text);
+                  setHeld(undefined);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {sent && !held && (
+          <p className="master-sent" data-testid="master-sent">
+            <Icon name="check" size={12} /> {sent}
+          </p>
+        )}
+        <Composer target={target} size="large" placeholder="Message any of your projects" prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={toChip} />
+      </div>
+    </>
+  );
+}
+
+/** A quiet spell that starts a new time line, as in the project chat (Transcript's GAP_MS). */
+const GAP_MS = 15 * 60_000;
+/** How long a message a project took may go unshown before its line says it waits for the orchestrator. */
+const WAITS_AFTER_MS = 5000;
+
+/**
+ * A message of the person's own on its way (w8938), drawn as its line will be: it shows the moment it is sent, with where
+ * it stands under it, and gives way to its real line when its project's chat shows that. Before this the box emptied and
+ * the chat showed nothing until the router and the project had both answered (measured: 2.8 to 3.1 s).
+ */
+const PendingLine = memo(function PendingLine({ m, to }: { m: PendingSend; to: string }) {
+  const taken = m.legs.length > 0 && m.legs.every((leg) => leg.posted);
+  // A project took it and its chat still does not show it: its orchestrator has not started on it (no free slot, its
+  // machine or plan held). Said only after a moment, so the usual second between the two is not a flicker of words.
+  const [waits, setWaits] = useState(false);
+  useEffect(() => {
+    if (!taken) return setWaits(false);
+    const t = setTimeout(() => setWaits(true), WAITS_AFTER_MS);
+    return () => clearTimeout(t);
+  }, [taken]);
+  const words = m.text.trim();
+  const state = !m.legs.length ? 'Working out which project…' : !taken ? `Sending to ${to}…` : waits ? `Sent to ${to} · its orchestrator has not picked it up yet` : `Sent to ${to}`;
+  return (
+    <div className="msg msg-user master-msg-user master-pending" data-testid="master-pending">
+      <div className="msg-user-body">
+        {m.quote && (
+          <span className="reply-quote master-quote">
+            <Icon name="reply" size={12} />
+            <span className="reply-quote-text">{glance(m.quote)}</span>
+          </span>
+        )}
+        {words && (
+          <div className="bubble">
+            <div className="bubble-text">{words}</div>
+          </div>
+        )}
+        <span className="master-sent-to" role="status" data-testid="master-pending-state">
+          {m.voice && (
+            <span className="master-voice" title="Dictated with the mic">
+              <Icon name="mic" size={11} />
+            </span>
+          )}
+          {!taken && <span className="spinner" aria-hidden />}
+          {state}
+          {m.images > 0 ? ` · ${m.images} ${m.images === 1 ? 'image' : 'images'}` : ''}
+        </span>
+      </div>
+    </div>
+  );
+});
+
+const initials = (name: string) =>
+  name
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+
+/**
+ * One line of the chat, drawn like the project chat (w8929 round 2): the person's own as a bubble with the project it
+ * went to under it, an orchestrator's as prose under its project's name where the speaker changes, a notice as a quiet
+ * row. Reply floats at the corner on hover, or once the line is tapped on a touch screen, as in the project chat.
+ *
+ * Its props are the store's own line and plain words (w8938), so the memo holds: a poll that brings one new line draws
+ * that line, not the whole chat again.
+ */
+const MasterLine = memo(function MasterLine({ l, pid, pname, head, onReply }: { l: ForMeLine; pid: string; pname: string; head: boolean; onReply: (l: ForMeLine, pid: string, pname: string) => void }) {
+  const host = useActionsHost(l.from === 'orchestrator');
+  const time = (
+    <time dateTime={l.at} title={new Date(l.at).toLocaleString()}>
+      {fmtClock(l.at)}
+    </time>
+  );
+  const testId = `master-line-${pid}-${l.seq}`;
+  const where = `${pid}:${l.seq}`;
+  if (l.from === 'person') {
+    const v = personMessageView(l.text);
+    return (
+      <div className="msg msg-user master-msg-user" data-testid={testId} data-line={where}>
+        <div className="msg-user-body">
+          {v.quote && (
+            <span className="reply-quote master-quote">
+              <Icon name="reply" size={12} />
+              <span className="reply-quote-text">{glance(v.quote.excerpt)}</span>
+            </span>
+          )}
+          {v.words && (
+            <div className="bubble">
+              <div className="bubble-text">{v.words}</div>
+            </div>
+          )}
+          <span className="master-sent-to">
+            {v.voice && (
+              <span className="master-voice" title="Dictated with the mic" data-testid="msg-voice">
+                <Icon name="mic" size={11} />
+              </span>
+            )}
+            to <span className="master-project">{pname}</span> · {time}
+          </span>
+        </div>
+      </div>
+    );
+  }
+  if (l.from === 'notice') {
+    return (
+      <details className="master-notice" data-testid={testId} data-line={where}>
+        <summary>
+          <Icon name="info" size={13} />
+          <span className="master-project">{pname}</span>
+          <span className="master-notice-text">{glance(l.text)}</span>
+          {time}
+        </summary>
+        <div className="master-notice-body">
+          <Markdown text={l.text} />
+        </div>
+      </details>
+    );
+  }
+  // The server sends the mark as a flag (shared/forMe.ts); a line from an older hub may still carry it in its text.
+  const fy = splitForYou(l.text);
+  const forYou = !!l.forYou || fy.forYou;
+  return (
+    <div className={`msg msg-assistant master-msg${head || forYou ? ' master-run' : ''}${forYou ? ' for-you' : ''}${host.open ? ' actions-open' : ''}`} data-testid={testId} data-line={where} ref={host.ref} onClick={host.onClick}>
+      <div className="msg-actions" role="toolbar" aria-label="Message actions">
+        <button
+          type="button"
+          className="msg-action master-reply"
+          title={`Reply to ${pname}`}
+          aria-label={`Reply in ${pname}`}
+          onClick={() => {
+            host.close();
+            onReply(l, pid, pname);
+          }}
+        >
+          <Icon name="reply" size={16} />
+          <span className="master-reply-label">Reply</span>
+        </button>
+      </div>
+      {(head || forYou) && (
+        <div className="master-speaker">
+          <span className="master-avatar" aria-hidden>
+            {initials(pname)}
+          </span>
+          <span className="master-project">{pname}</span>
+          {time}
+          {forYou && <ForYouTag />}
+        </div>
+      )}
+      <Markdown text={fy.text} />
+    </div>
+  );
+});
+
+const APPROVE_ASK: Ask = {
+  question: 'Should this be worked on?',
+  options: [
+    { label: APPROVE_LABEL, description: 'The dispatcher picks it up and work starts.' },
+    { label: DECLINE_LABEL, description: 'Nothing is worked on it.' },
+  ],
+};
+
+function open(p: MasterProject) {
+  setMasterOpen(false);
+  switchProject(p.path);
+}
+
+/** One card of one project, answered through that project's own routes. */
+function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
+  const testId = `master-card-${p.id}-${c.key.replace(/[^\w-]/g, '-')}`;
+  const tag = <span className="master-project">{p.name}</span>;
+  const opener = (
+    <button type="button" className="btn btn-sm btn-outline" onClick={() => open(p)}>
+      Open in {p.name}
+    </button>
+  );
+  const fail = (e: unknown) => {
+    toast(`${p.name}: ${(e as Error).message}`, 'error');
+    return false;
+  };
+  if (c.kind === 'permission' || c.kind === 'delegation' || (c.kind === 'wait' && c.handUp)) {
+    const what = c.kind === 'permission' ? 'A worker waits for your OK on a tool.' : c.kind === 'delegation' ? 'A delegation waits for your answer.' : `${c.w.id} (${c.w.title}): follow-ups wait to be filed or dropped.`;
+    return (
+      <div className="master-card" data-testid={testId}>
+        <div className="master-line-head">{tag}</div>
+        <p>{what}</p>
+        {opener}
+      </div>
+    );
+  }
+  if (c.kind === 'ask') {
+    const a = c.a;
+    return (
+      <div className="master-card" data-testid={testId}>
+        <div className="master-line-head">
+          {tag}
+          {c.w ? <span className="small dim">{c.w.id}</span> : null}
+        </div>
+        <QuestionCard
+          id={`master.${p.id}.${c.key}`}
+          testId={`${testId}-q`}
+          title={c.w?.title ?? 'Your orchestrator asks'}
+          asks={[a.ask]}
+          question=""
+          previews={[]}
+          mine
+          onAnswer={async (text, answers) => {
+            const choice = a.ask.options.findIndex((o) => o.label === (answers[0] ?? text));
+            try {
+              if (choice >= 0) await answerAsk(p.id, c.sessionId, a.seq, choice);
+              else await sendTo(p.id, text, a.seq);
+              toast(`Sent to your orchestrator in ${p.name}.`);
+              return true;
+            } catch (e) {
+              return fail(e);
+            }
+          }}
+          details={a.after ? <p className="small">{a.after}</p> : null}
+          subject
+        />
+      </div>
+    );
+  }
+  const w = c.w;
+  if (c.ask === 'approve') {
+    return (
+      <div className="master-card" data-testid={testId}>
+        <div className="master-line-head">
+          {tag}
+          <span className="small dim">{w.id} · intake</span>
+        </div>
+        <QuestionCard
+          id={`master.${p.id}.approve.${w.id}`}
+          testId={`${testId}-q`}
+          title={w.title}
+          asks={[APPROVE_ASK]}
+          question=""
+          previews={[]}
+          mine={c.mine}
+          answeredBy={c.on.join(' or ') || 'A reviewer'}
+          freeLabel="Or decline with a reason"
+          onAnswer={async (text) => {
+            try {
+              await decideIntake(p.id, w.id, text === APPROVE_LABEL, text === APPROVE_LABEL || text === DECLINE_LABEL ? undefined : text.slice(0, 300));
+              toast(text === APPROVE_LABEL ? `${w.id} approved in ${p.name}.` : `${w.id} declined in ${p.name}.`);
+              return true;
+            } catch (e) {
+              return fail(e);
+            }
+          }}
+          details={<p className="small">{w.brief}</p>}
+          subject
+        />
+      </div>
+    );
+  }
+  const r = w.needsYou;
+  const answerable = c.mine && (c.ask === 'answer' || (c.ask === 'check' && !!r && !r.answered));
+  const cq = cardQuestions(w);
+  const question = cq.asks.length ? '' : cq.text || plainQuestion(c.text);
+  const own = c.part ? cq.asks[cq.index.indexOf(c.part.index)] : undefined;
+  const asks = own ? [own] : cq.asks.length ? cq.asks : (legacySteps(question) ?? []);
+  return (
+    <div className="master-card" data-testid={testId}>
+      <div className="master-line-head">
+        {tag}
+        <span className="small dim">
+          {w.id}
+          {c.part ? ` · question ${c.part.index + 1} of ${c.part.of}` : ''}
+        </span>
+      </div>
+      <QuestionCard
+        id={`master.${p.id}.${c.key}`}
+        testId={`${testId}-q`}
+        title={w.title}
+        asks={asks}
+        question={question}
+        previews={[]}
+        mine={answerable}
+        answeredBy={c.on.join(' or ')}
+        {...(answerable
+          ? {
+              onAnswer: async (_text: string, answers: string[]) => {
+                try {
+                  await sendTo(p.id, answerMessage(w, answersText(asks, answers), own ? c.part : undefined));
+                  toast(`Sent to your orchestrator in ${p.name}: it records the answer on ${w.id}.`);
+                  return true;
+                } catch (e) {
+                  return fail(e);
+                }
+              },
+            }
+          : {})}
+        extra={answerable ? undefined : opener}
+        details={<p className="small">{w.brief}</p>}
+        subject
+      />
+    </div>
+  );
+}
+
+/** Read every project again now (after a tab switch back to the view). */
+export const refreshMaster = () => void readAll();

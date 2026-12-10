@@ -14,6 +14,7 @@ import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
+import { portalWorkProblem } from '../shared/portalWork.ts';
 import {
   subjectKeys,
   STRONG,
@@ -514,7 +515,7 @@ export interface OrchestratorsDeps {
   /** w8685: the vault pool a usage gate's ref names, with its person and whether it can serve a worker now (usageGate.ts poolForRef). */
   usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
   /** w8737: the token-out marks (w1745) that hold now, and a clear of one or all (UsageTracker.outsList, clearOuts). */
-  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string }[] };
+  tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[] };
   /** w8685: whose Claude pool a person's work runs on now (their pool setting, w1717; Agents.poolOf). */
   poolOf?: (person: string) => string;
   /** w8685: keep a worker's parked messages parked after its usage gate is released quietly (SessionManager.keepParked). */
@@ -2782,6 +2783,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const title = input.title.replace(/\s+/g, ' ').trim();
     const brief = input.brief.trim();
     if (!title || !brief) throw new Error('give a title and a brief');
+    // w8931: portal-wide work (FF Factory itself) is the hub's, filed only for an owner of Final Factory or the admin.
+    const portal = portalWorkProblem({ repo: input.repo, title, brief, constraints: input.constraints }, { displayName: owner.displayName, role: this.d.identity.get(owner.userId)?.role, cell: !!this.d.cfg.cellMode }, this.d.cfg.repo?.url);
+    if (portal) throw new Error(portal);
     // w5507: theirs only as their own words: a turn they started that nothing relayed joined, or their words quoted.
     const mine = this.turnOwnWords(chat, input.words);
     const human = mine.own;
@@ -4183,7 +4187,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!owner || !this.isOwnerRole(owner.userId)) throw new Error("only an owner's own orchestrator clears a token-out mark (w8737)");
     const marks = this.d.tokenMarks;
     if (!marks) throw new Error('no usage tracker is wired here');
-    const line = (m: { label: string; field: 'session' | 'weekly'; until: number; why: string }) => `- ${m.label}: its ${m.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${new Date(m.until).toISOString()} (${m.why})`;
+    const line = (m: { label: string; field: 'session' | 'weekly'; until: number; why: string; refused?: true; at?: number }) =>
+      m.refused
+        ? `- ${m.label}: refused by Claude since ${new Date(m.at ?? m.until).toISOString()}, unusable for every job until cleared (w8924: ${m.why})`
+        : `- ${m.label}: its ${m.field === 'weekly' ? 'weekly' : '5-hour'} window counts as used up until ${new Date(m.until).toISOString()} (${m.why})`;
     const now = marks.list();
     const listed = now.length ? `Token-out marks now (w1745):\n${now.map(line).join('\n')}` : 'No token is marked out now.';
     const which = input.account?.trim();
@@ -8926,6 +8933,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const title = clip(f.title.replace(/\s+/g, ' ').trim(), 120);
     const brief = f.task.trim();
     if (!title || !brief) throw new Error('a delegation needs a title and a task');
+    // w8931: portal-wide work only for an owner of Final Factory or the admin, and never from a project cell.
+    const portal = portalWorkProblem({ title, brief }, { displayName: f.owner.displayName, role: this.d.identity.get(f.owner.userId)?.role, cell: !!this.d.cfg.cellMode }, this.d.cfg.repo?.url);
+    if (portal) throw new Error(portal);
     const lookbackMs = f.lookbackMs ?? DELEGATION_LOOKBACK_MS;
     const norm = normalizeTitle(title);
     const repeat = [...this.store.work.values()]

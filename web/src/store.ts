@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { AppState, ServerEvent, SessionInfo, TranscriptEvent } from '../../shared/types';
-import { api, connectSocket, setUnauthorizedHandler, UnauthorizedError, type WsStatus } from './api';
+import { api, connectSocket, setNoAccessHandler, setProjectDownHandler, setUnauthorizedHandler, UnauthorizedError, type Me, type ProjectTab, type WsStatus } from './api';
 import { noteServedBuild } from './freshness';
 import { initNotifications, onNotice } from './notify';
 import { noteMachineStats } from './util';
@@ -9,15 +9,32 @@ import { sessionsHave } from '../../shared/pageSessions';
 import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
-import { clearPageCache, readPageCache, writePageCache } from './pageCache';
+import { clearPageCache, forgetPageCaches, readPageCache, writePageCache } from './pageCache';
+import { BASE, baseOf, keyProject, onBaseChange, PAGE_PATH, PROJECT, SCOPED_NAMES, setBase } from './base';
 
 /** w6763: when this script began, in ms since the page began loading (the ready report says it). */
 const SCRIPT_AT = performance.now();
+/** When this project's page began: the script's start, or the tab switch that opened it (w8913), for the ready report. */
+let scriptAt = SCRIPT_AT;
 
-export type AuthState = 'unknown' | 'needed' | 'ok';
+/**
+ * elsewhere (w8913): signed in, but with no grant to this page's project; the page lists the projects it may enter.
+ * down (w8913): a cell's page whose project does not answer (not running); the page says so and keeps trying.
+ */
+export type AuthState = 'unknown' | 'needed' | 'ok' | 'elsewhere' | 'down';
 
 export interface StoreState {
   auth: AuthState;
+  /** w8913: 'down' because the project's cell is still taking this login in (the hub's GETTING_READY), not because it is off. */
+  opening?: boolean;
+  /** w8913: who this login is, when the page is 'elsewhere' (its projects). */
+  me?: Me;
+  /** w8913: the projects this login can open (the tab bar, two or more), from the hub's /api/projects. */
+  tabs?: ProjectTab[];
+  /** w8913 S2c: this login is the portal's admin (the tab bar's "+"). */
+  tabsAdmin?: boolean;
+  /** w8937: the login manages the portal itself (the All projects view's Settings): the admin or an owner of the hub's project. */
+  tabsPortal?: boolean;
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -74,6 +91,8 @@ export interface ReplyTarget {
   seq: number;
   from: string;
   excerpt: string;
+  /** Which chat of a composer target it is in (w8929: the All projects chat's project id). */
+  key?: string;
   /** Bumped by every Reply press, so the composer takes the focus again. */
   n: number;
 }
@@ -453,8 +472,8 @@ function startSocket() {
     },
     have: (gapMs) => sessionsHave(state.app ?? undefined, gapMs),
     parts: () => partsHave(state.app),
-    boot: () => (pageBoot ? bootQuery(pageBoot) : undefined),
-    timing: () => ({ script: SCRIPT_AT, ...(shellDrawnAt !== undefined ? { shell: shellDrawnAt } : {}) }),
+    boot: () => (pageBoot ? bootQuery(pageBoot, PROJECT) : undefined),
+    timing: () => ({ script: scriptAt, ...(shellDrawnAt !== undefined ? { shell: shellDrawnAt } : {}) }),
     onFailure: async () => {
       try {
         // Bounded: a path that hangs (w5318) must not hold the next attempt. w6336: a page whose state is fresh only asks
@@ -464,7 +483,11 @@ function startSocket() {
         // w7545: the whole state no longer holds the next attempt: over a slow path it took seconds (836 KB on
         // 2026-12-01) before the page even tried again. It is fetched beside the attempts; a 401 still signs the page
         // out (the unauthorized handler stops the socket). A state the socket delivered meanwhile is newer: it stays.
-        if (state.app && Date.now() - stateAt < SOCKET_STATE_REFRESH_MS) await api.me(SOCKET_FAILURE_CHECK_MS);
+        if (state.app && Date.now() - stateAt < SOCKET_STATE_REFRESH_MS) {
+          // w8913: signed in, but no longer in this project (its grant was taken away): the page shows its projects.
+          const me = await api.me(SOCKET_FAILURE_CHECK_MS);
+          if (me.username && !me.role) noAccess(me);
+        }
         else if (!state.app) gotState(await api.state(SOCKET_FAILURE_CHECK_MS));
         else if (!failureFetch) {
           const began = stateAt;
@@ -493,16 +516,91 @@ function stopSocket() {
 
 setUnauthorizedHandler(() => {
   stopSocket();
-  forgetPageCache();
+  forgetPageCache(true);
   set({ auth: 'needed', shell: null });
 });
+
+// w8913: a good login with no grant to this project (removed while the page was open, or never given): no socket, no state;
+// the page shows the projects it may enter. The socket's refusals carry no reason, so the first refused request decides.
+function noAccess(me?: Me) {
+  if (state.auth === 'elsewhere') return;
+  stopSocket();
+  forgetPageCache();
+  set({ auth: 'elsewhere', app: null, shell: null, transcripts: {}, loaded: {}, streaming: {}, ...(me ? { me } : {}) });
+  // On a cell's page the hub says who this is: the cell refused, or has no such project (w8913).
+  if (!me) void (BASE ? api.hubMe() : api.me()).then((m) => set({ me: m }), () => {});
+  loadTabs();
+}
+setNoAccessHandler(() => noAccess());
+
+// w8913: a cell's page whose project does not answer (not running, or no way to it yet). A page already showing its
+// project keeps it, as on any lost connection; one with nothing to show says so. The socket keeps trying either way, and
+// the project's first state opens the page.
+setProjectDownHandler((opening) => {
+  if (state.auth === 'down' && state.opening !== opening && !state.app) set({ opening });
+  if (state.auth === 'needed' || state.auth === 'elsewhere' || state.auth === 'down' || (state.app && state.shell === null)) return;
+  set({ auth: 'down', opening, app: null, shell: null });
+  loadTabs();
+});
+
+// ---------- the tab bar (w8913) ----------
+
+let tabsAsked = false;
+
+/**
+ * The projects this login can open, asked of the hub once the page knows who is signed in. The keys a page stores for
+ * a project no longer listed go (F9): its saved copy, kept boxes, drafts and meters choice. Final Factory's keys carry no
+ * project and never go.
+ */
+function loadTabs() {
+  if (tabsAsked) return;
+  tabsAsked = true;
+  refreshTabs();
+}
+
+/** w8913 S2c: ask again for the tab bar's counts (what waits on you in each project) every minute, and when the page comes back. */
+let tabsTimer: ReturnType<typeof setInterval> | undefined;
+function refreshTabsLater() {
+  if (tabsTimer) return;
+  tabsTimer = setInterval(() => document.visibilityState === 'visible' && refreshTabs(), 60_000);
+  window.addEventListener('focus', () => refreshTabs());
+}
+
+export function refreshTabs() {
+  refreshTabsLater();
+  void api.projects().then(
+    (r) => {
+      set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal });
+      forgetProjects(new Set(r.projects.map((p) => p.id)));
+    },
+    () => (tabsAsked = false),
+  );
+}
+
+function forgetProjects(listed: ReadonlySet<string>) {
+  forgetPageCaches(listed);
+  for (const store of [localStorage, sessionStorage]) {
+    try {
+      const gone: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        const p = k ? keyProject(k, SCOPED_NAMES) : undefined;
+        if (k && p && !listed.has(p)) gone.push(k);
+      }
+      for (const k of gone) store.removeItem(k);
+    } catch {
+      // Storage refused (a private window): nothing was kept.
+    }
+  }
+}
 
 /**
  * A whole state, from the socket or a fetch: the page is signed in. The first one starts its notifications. Not after a
  * logout: a state still on its way from the old socket does not sign the page back in.
  */
 function gotState(next: AppState) {
-  if (state.auth === 'needed') return;
+  if (state.auth === 'needed' || state.auth === 'elsewhere') return;
+  if (!tabsAsked) loadTabs();
   // w6336: the parts a reconnect left out as unchanged come from the page's own copy (shared/pageParts.ts); w5907: a
   // delta lays the changed sessions on the page's own, and the older ones views fetched stay. w6763: a first connect's
   // delta lands on the saved copy (shared/pageCache.ts), drawn or not.
@@ -556,12 +654,13 @@ function savePageNow() {
   writePageCache(rec);
 }
 
-function forgetPageCache() {
+/** `signedOut`: the login is gone, so every project's copy goes (w8913), not only this page's. */
+function forgetPageCache(signedOut = false) {
   pageBoot = undefined;
   unsaved = false;
   clearTimeout(saveTimer);
   saveTimer = undefined;
-  clearPageCache();
+  clearPageCache(signedOut);
 }
 
 // A tab being hidden or closed saves what it shows now (the next load then lays the least on it); one coming back saves as it changes.
@@ -619,6 +718,7 @@ export function wantSession(id: string | undefined) {
 export const BOOT_FETCH_AFTER_MS = 2500;
 
 export async function boot() {
+  const my = epoch;
   // w5861: the socket's first message is the whole state (megabytes at thousands of sessions), and the page used to
   // fetch /api/state first as well: two copies before the page was connected, 5-10 s over Funnel. Now the socket's is
   // the one. A failed attempt fetches the state (onFailure: signed out shows the login), and so does an attempt that
@@ -626,7 +726,10 @@ export async function boot() {
   // w6763: the saved copy first (tens of ms): drawn at once when it is this build's, and either way the first socket
   // sends its rev and hashes, so the first state is only what changed since it was saved.
   if (!state.app && state.auth === 'unknown') {
-    pageBoot = bootFrom(await readPageCache(PAGE_CACHE_READ_WAIT_MS), pageBuild, Date.now());
+    const saved = await readPageCache(PAGE_CACHE_READ_WAIT_MS);
+    // w8913: the page moved to another project meanwhile; that project's boot() reads its own copy.
+    if (my !== epoch) return;
+    pageBoot = bootFrom(saved, pageBuild, Date.now());
     if (pageBoot?.show && !state.app && state.auth === 'unknown') {
       set({ app: pageBoot.base, auth: 'ok', shell: pageBoot.savedAt });
       requestAnimationFrame(() => setTimeout(() => (shellDrawnAt ??= performance.now()), 0));
@@ -635,22 +738,110 @@ export async function boot() {
   stopSocket();
   startSocket();
   await new Promise((r) => setTimeout(r, BOOT_FETCH_AFTER_MS));
+  if (my !== epoch) return;
   if ((state.app && state.shell === null) || (state.auth !== 'unknown' && state.shell === null) || state.ws === 'open') return;
   try {
     const app = await api.state(SOCKET_FAILURE_CHECK_MS);
     if (!state.app || state.shell !== null) gotState(app);
   } catch (e) {
     // Signed out: the unauthorized handler showed the login. Unreachable: the socket loop keeps trying.
-    if (!(e instanceof UnauthorizedError)) toastError(e);
+    if (!(e instanceof UnauthorizedError) && state.auth !== 'elsewhere') toastError(e);
   }
+}
+
+// ---------- switching projects (w8913) ----------
+
+/** Bumped on each tab switch: a boot() of the project the page left stops at its next step. */
+let epoch = 0;
+/** Where each project's page was (its `#/...` route, by PAGE_PATH): a tab opens again where it was left. */
+const lastRoute = new Map<string, string>();
+lastRoute.set(PAGE_PATH, location.hash);
+addEventListener('hashchange', () => lastRoute.set(PAGE_PATH, location.hash));
+
+/**
+ * w8913 (ben, 2026-12-09: "when i click a tab the whole app seems to reload. it should be more like claude app and feel
+ * seamless switching between things"): move the page to the project at `path` (`/` or `/p/<id>/`, a tab's path) with no
+ * page load. The tab bar stays; the project's page draws its saved copy at once when it has one (w6763), and its socket's
+ * first state lays only what changed on it, as on a load. `replace`: no new history entry (a redirect, not a click).
+ *
+ * Any place a person moves between projects goes through here, so a later page that is no project's own (a view across
+ * projects) is one more path for the tab bar and this switch, not a second way to move.
+ */
+export function switchProject(path: string, replace = false) {
+  if (baseOf(path) === BASE) return;
+  const url = path + (lastRoute.get(path) ?? '');
+  if (replace) history.replaceState(null, '', url);
+  else history.pushState(null, '', url);
+  enterProject();
+}
+
+// The browser's back and forward between projects (a hash move within one is the page's own route).
+addEventListener('popstate', () => {
+  if (baseOf(location.pathname) !== BASE) enterProject();
+});
+
+/** The page's URL now names another project: leave this one (its copy saved) and open that one. */
+function enterProject() {
+  // Saved under the project being left: the key is read before the base moves.
+  savePageNow();
+  stopSocket();
+  if (!setBase(location.pathname)) return;
+  epoch++;
+  scriptAt = performance.now();
+  shellDrawnAt = undefined;
+  // What the last project's socket sent and the page has not applied yet is that project's.
+  cancelAnimationFrame(frame);
+  clearTimeout(timer);
+  timer = undefined;
+  queue.length = 0;
+  pageBoot = undefined;
+  unsaved = false;
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  savedAt = 0;
+  stateAt = 0;
+  failureFetch = undefined;
+  fetchedSessions.clear();
+  closedSessions.length = 0;
+  set({
+    auth: state.auth === 'needed' ? 'needed' : 'unknown',
+    opening: undefined,
+    app: null,
+    shell: null,
+    ws: 'closed',
+    transcripts: {},
+    streaming: {},
+    loaded: {},
+    focusRequestId: null,
+    focusWaitId: null,
+    focusEvent: null,
+    focusDetails: null,
+    lightbox: null,
+    drawer: false,
+    replying: {},
+    showLatest: {},
+    clearing: {},
+    sessionLookups: {},
+    answered: {},
+    waitOpen: null,
+  });
+  // The route hooks read the hash again (the new project's, or none).
+  dispatchEvent(new HashChangeEvent('hashchange'));
+  if (state.auth !== 'needed') void boot();
+}
+
+/** The project the page shows ('' for Final Factory): a component keyed on it starts afresh in each project. */
+export function useProject(): string {
+  return useSyncExternalStore(onBaseChange, () => PROJECT);
 }
 
 export async function logout() {
   try {
     await api.logout();
   } finally {
-    forgetPageCache();
-    set({ auth: 'needed', shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    forgetPageCache(true);
+    tabsAsked = false;
+    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 
@@ -658,7 +849,7 @@ export async function logout() {
 export async function login(username: string, password: string): Promise<{ pending?: string }> {
   const r = await api.login(username, password);
   if (r.pending) return { pending: r.error ?? 'This device waits for an owner to approve it.' };
-  set({ auth: 'unknown', transcripts: {}, loaded: {}, streaming: {} });
+  set({ auth: 'unknown', me: undefined, transcripts: {}, loaded: {}, streaming: {} });
   await boot();
   return {};
 }

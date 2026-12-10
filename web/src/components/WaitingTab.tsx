@@ -1,3 +1,4 @@
+import { at } from '../base';
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { Ask } from '../../../shared/ask';
 import { answerMessage, answersText, cardMedia, cardParts, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, partCardId, partTestId, plainQuestion, type CardPart } from '../../../shared/questionCard';
@@ -70,6 +71,18 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
     }
     focusWait(null);
   }, [focusId, items.length]);
+  // Nothing waits on anyone (w8938): one centred state, as the Waiting on you panel's, not a summary line, a heading with a
+  // zero and a second "nothing" line.
+  if (!onYou && !items.length && !list.others.length)
+    return (
+      <div className="wp-empty waiting-none" data-testid="waiting-tab" ref={root}>
+        <div className="wp-empty-icon">
+          <Icon name="check" size={22} />
+        </div>
+        <strong data-testid="waiting-summary">Nothing waits on input</strong>
+        <p className="dim small">Questions and approvals that wait on a person show here, yours first.</p>
+      </div>
+    );
   return (
     <div className="sa-scroll waiting-tab" data-testid="waiting-tab" ref={root}>
       <p className="dim small ledger-none" data-testid="waiting-summary">
@@ -165,7 +178,7 @@ function PrLink({ pr }: { pr: string }) {
  * Stills in Details text: a review still needs no session; any other path is read through the worker that waits (w2576:
  * without it every such still was refused with 400 and showed only its alt text).
  */
-export const detailsImage = (worker?: string) => (p: string) => `/api/image?${new URLSearchParams({ ...(worker ? { session: worker } : {}), path: p })}`;
+export const detailsImage = (worker?: string) => (p: string) => at(`/api/image?${new URLSearchParams({ ...(worker ? { session: worker } : {}), path: p })}`);
 
 /**
  * Everything a card does not ask (w1597, behind its Details link): who asked and when, the request, the worker's own words
