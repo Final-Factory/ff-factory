@@ -14,7 +14,7 @@ import { FFBOX_LAN_LABEL, ffboxConversationHref, isFfboxConversationId } from '.
 import { sessionRoute, useOnYou } from '../attention';
 import { attempt, focusWait, reloadTranscript, sessionsByIds, toast } from '../store';
 import { CostChip, RequestSpendBlock, SpendTab, useSpendSummary } from './Spend';
-import { contextGlance, dispatcherGlance, useWorkLive, fmtCost, fmtRelative, href, isBusy, isOpenWork, lsGet, lsSet, navigate, useNow, workLabel, workTone, type Tone } from '../util';
+import { contextGlance, dispatcherGlance, useWorkLive, fmtCost, fmtRelative, href, isBusy, isOpenWork, lsGet, lsSet, navigate, shownEl, useNow, workLabel, workTone, type Tone } from '../util';
 import { Markdown } from './Markdown';
 import { SessionView } from './SessionView';
 import { PermissionCard } from './Transcript';
@@ -349,7 +349,7 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe 
       setExpanded(id);
       setFlash(id);
       // Two frames: the extra row and the opened detail are drawn first, then scrolled to.
-      requestAnimationFrame(() => requestAnimationFrame(() => revealRow(document.getElementById(workRowId(id)))));
+      requestAnimationFrame(() => requestAnimationFrame(() => revealRow(shownEl(`[id="${CSS.escape(workRowId(id))}"]`))));
       window.setTimeout(() => setFlash((f) => (f === id ? undefined : f)), 2400);
     };
     if (focus) reveal(focus);

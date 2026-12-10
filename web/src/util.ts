@@ -579,6 +579,16 @@ export function parseRoute(hash: string): Route {
   return { view: 'home' };
 }
 
+/**
+ * w8989: the first element matching `selector` that is on screen. The pages of other projects kept mounted are hidden
+ * in the same document (App.tsx ProjectPage), so a lookup across the document can find theirs first (a request's row
+ * id, an open overlay).
+ */
+export function shownEl<T extends Element = HTMLElement>(selector: string): T | null {
+  for (const el of document.querySelectorAll<T>(selector)) if (el.getClientRects().length) return el;
+  return null;
+}
+
 export function href(r: Route): string {
   switch (r.view) {
     case 'home':

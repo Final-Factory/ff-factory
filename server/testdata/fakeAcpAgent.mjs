@@ -86,12 +86,20 @@ process.stdin.on('data', (s) => {
     if (m.method) log({ method: m.method, params: m.params });
     if (m.id !== undefined && !m.method) { waiting.get(m.id)?.(m.result); continue; }
     if (m.method === 'initialize') send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } });
-    else if (m.method === 'session/new') { mcpServers = m.params.mcpServers; send({ id: m.id, result: { sessionId: 'acp-1' } }); }
+    else if (m.method === 'session/new') {
+      mcpServers = m.params.mcpServers;
+      // w8946: a thought level as an ACP session config option, the shape agy offers (category thought_level)
+      const configOptions = [
+        { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+        { id: 'thinking', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: 'MEDIUM', options: [{ value: 'LOW', name: 'Low' }, { value: 'MEDIUM', name: 'Medium' }, { value: 'HIGH', name: 'High' }] },
+      ];
+      send({ id: m.id, result: { sessionId: 'acp-1', configOptions } });
+    }
     else if (m.method === 'session/resume') {
       mcpServers = m.params.mcpServers;
       if (m.params.sessionId === 'gone') send({ id: m.id, error: { code: -32002, message: 'no such session' } });
       else send({ id: m.id, result: {} });
-    } else if (m.method === 'session/set_model') send({ id: m.id, result: {} });
+    } else if (m.method === 'session/set_model' || m.method === 'session/set_config_option') send({ id: m.id, result: {} });
     else if (m.method === 'session/prompt') void prompt(m.id, m.params);
     else if (m.method === 'session/cancel') cancel?.();
     else if (m.id !== undefined) send({ id: m.id, error: { code: -32601, message: 'nope' } });

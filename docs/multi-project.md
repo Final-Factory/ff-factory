@@ -858,7 +858,24 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
       portal's `page socket ready` lines for that run's first loads had its render at 531-648 ms. *(measured: the probe's
       lines and the portal journal, 2026-12-10; that the draw is the rest is inferred.)* The tabs probe prints the
       page's own clock beside its own since then ("in the page, on screen N ms after the click").
-    - The tab bar stays mounted. The project's page (`App.tsx` `ProjectPage`) is keyed on the project, so no view
+    - The pages of the last projects opened stay mounted (w8989, `KEEP_MOUNTED`, 6), hidden in React's `<Activity>`
+      (`App.tsx` `ProjectPage`). The live tabs probe on 20050d8 still had Final Factory opened again on screen 160/168 ms
+      (desktop/phone) after its click, all of it the page drawn anew; Legal's small state drew in 75 ms. *(measured:
+      the probe's "in the page" lines, 2026-12-10.)* Now the tab left keeps its whole store state in memory
+      (`keptLive`), and each kept page reads its own through `useStore` (`PageBaseContext`). A tab opened again puts that
+      same state object back, so its page is only shown: nothing on it renders anew. Its socket starts and the first
+      state lays only what changed since it was left, as on a load (`pageBoot`), and each chat that opens fetches its
+      newest events again (`staleChats`).
+      - A hidden page's effects are ended (React ends them when an `<Activity>` hides), so its chats, timers and
+        listeners stop, and its store subscriptions with them. The page has one socket, the shown project's.
+      - The page longest unseen past `KEEP_MOUNTED` is unmounted; a page whose project was not signed in and up when
+        left (the sign-in card, "not running") is never kept. Those fall back to `keptPages` above.
+      - Signing out or in, and "signed in elsewhere", forget every kept page (`forgetKeptLive`).
+      - A lookup across the document finds the shown page's element (`util.ts` `shownEl`): request row ids and
+        overlays are in each kept page too.
+      - Each kept page holds its project's state and its DOM in memory. *(guess: the state is shared by reference with
+        what the page held, so the cost is mostly the DOM.)*
+    - The tab bar stays mounted. Each project's page is its own (`ProjectPage` mounts one per project), so no view
       keeps one project's scroll place, open card or draft box in the next.
     - A read of the old project still on its way never settles and is aborted (`web/src/api.ts` `request`), so its
       answer cannot land on the new page. A write already sent still goes.
@@ -1269,7 +1286,8 @@ cell until that repo has a home the VM reaches.
   `fffctl user probe --projects IDS --browser NAME --by LOGIN` (or `--like LOGIN --browser NAME`). While the probe
   login is still signed in, server/liveBrowser.ts runs the release's own `e2e/probe/NAME.spec.ts` (only a script of
   that folder: letters, digits and dashes) with its config `e2e/probe/playwright.config.ts`: headless Chromium at a
-  desktop size (1440 x 900) and a phone size (Pixel 7), one worker, no retries, against the portal over loopback. The
+  desktop size (1440 x 900) and an iPhone's size (390 x 664, touch, Safari's user agent, in Chromium: the VM has
+  no WebKit; a Pixel 7 before w8988), one worker, no retries, against the portal over loopback. The
   session cookie goes to the browser as a storage-state file only fff reads, removed after. Each test and size is one
   PASS or FAIL line beside the others. The stills the script saves go to the portal's attachment store through a
   hand-off like the login delete's (server/probeStills.ts: `data/probe-stills/<id>/`, plain PNG names, no links) and
@@ -1312,4 +1330,11 @@ cell until that repo has a home the VM reaches.
     project's first /for-me, the reload's layout shift), `speed-tabs` (each project tab to its page and chat up, back to
     All projects, Portal settings to its sheet with `--owner`) and `speed-chat` (All projects chat: Send to the message on
     screen, and to the probe's answer). A project that is down is named, not timed. Helpers: e2e/probe/speedMeasure.ts.
+  `look` (w8988, the live re-probe after w8938's fixes), run as a member or with `--owner` (who manages the portal: the
+    Settings gear): the All projects view 2 s after it opens, as it comes and with one project's read held back 8 s in
+    the browser (what answered shows, the late one is named); the tab bar at rest, after one tap on its arrow and on a
+    project's own page (each tab whole, partly or out of sight, the arrows, the gear); the notes after a send to two of
+    the probe's projects (the router's answer and one refusal are answered in the browser), and the "Which project is
+    this for?" panel (the quote, the reason, Cancel, the first choice). Each look prints `measured:` lines and stills;
+    its checks are soft, so a failing look leaves the stills of the rest.
   Tests: server/w8927ProbeBrowser.test.ts, e2e/masterProbe.spec.ts, deploy/vm/test/fff-ops.test.sh.

@@ -29,8 +29,8 @@ export function ExternalStrip({ app, route, onNavigate }: { app: AppState; route
   };
   const mg = m ? maxGlance(m, now) : undefined;
   const fs = f ? ffboxShort(f, now) : undefined;
-  const maxText = mg ? (mg.label === 'OK' ? 'ok' : mg.label.toLowerCase()) : '';
-  const lastPost = m?.lastPost ? fmtRelative(m.lastPost.at, now).replace(/ ago$/, '') : undefined;
+  // w8984 (the w8938 walk): a word, not "ok 77d"; when Max last posted is in the hover and on its page.
+  const maxText = mg ? mg.label : '';
   return (
     <div className="ext-foot" data-testid="external">
       <span className="ext-label">External</span>
@@ -44,7 +44,6 @@ export function ExternalStrip({ app, route, onNavigate }: { app: AppState; route
           <Dot tone={mg.tone} />
           <span className="ext-name">Max</span>
           <b className={`tone-${mg.tone}`}>{maxText}</b>
-          {lastPost && <span className="ext-detail">{lastPost}</span>}
         </button>
       )}
       {f && fs && (

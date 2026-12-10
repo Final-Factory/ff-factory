@@ -130,7 +130,7 @@ test('--browser takes only a script of the release (e2e/probe/NAME.spec.ts)', ()
   assert.equal(liveScript(root, 'master-view'), `${LIVE_DIR}/master-view.spec.ts`);
   for (const bad of ['../master-view', 'master-view.spec', 'Master', '', undefined, 'a/b']) assert.ok(liveScript(root, bad) instanceof Error, String(bad));
   const none = liveScript(root, 'no-such-check');
-  assert.ok(none instanceof Error && /there are: master-view/.test(none.message), String(none));
+  assert.ok(none instanceof Error && /there are: .*master-view/.test(none.message), String(none));
 });
 
 test("the browser gets the probe's session as a storage state, and each test of the report becomes a check", () => {

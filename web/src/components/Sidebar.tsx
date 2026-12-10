@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import type { AppState, SessionInfo } from '../../../shared/types';
 import type { FleetComputer } from '../../../shared/fleet';
 import { sessionIndex, useStore } from '../store';
+import { PAGE_PATH } from '../base';
 import { useAttention, type AttentionItem } from '../attention';
 import {
   contextGlance,
@@ -69,6 +70,8 @@ export function Sidebar({
   const fleet = fleetFor(app);
   // w8913: a cell's page reads as its project (its tab's name, once the tab bar has it).
   useStore((s) => s.tabs);
+  // w8984: this page's project by its tab's name, when the login has more than one.
+  const tabName = useStore((s) => ((s.tabs?.length ?? 0) > 1 ? s.tabs?.find((t) => t.path === PAGE_PATH)?.name : undefined));
   const project = pageProject(app.config?.project);
 
   const go = (r: Route) => {
@@ -89,7 +92,19 @@ export function Sidebar({
         {/* w15: another job's install reads "Ryding Factory" over "for <project>"; Final Factory's keeps its host name beside. */}
         <div className={`brand-text${project?.custom ? ' brand-stacked' : ''}`} title={brandOf(project)}>
           <span className="brand-name">{productOf(project)}</span>
-          {project?.custom ? <span className="brand-host">{project.product ? `for ${project.name}` : project.name}</span> : app.system?.hostname && <span className="brand-host">{app.system.hostname}</span>}
+          {project?.custom ? (
+            <span className="brand-host">{project.product ? `for ${project.name}` : project.name}</span>
+          ) : tabName ? (
+            // w8984 (the w8938 walk): with more than one project the drawer names the one it belongs to; the host is its hover.
+            <>
+              <span className="brand-host brand-project" title={app.system?.hostname ? `on ${app.system.hostname}` : undefined} data-testid="brand-project">
+                {tabName}
+              </span>
+              {app.system?.hostname && <span className="brand-host brand-host-wide">{app.system.hostname}</span>}
+            </>
+          ) : (
+            app.system?.hostname && <span className="brand-host">{app.system.hostname}</span>
+          )}
         </div>
         <button className="btn btn-ghost btn-icon side-icon" title="Search every conversation" aria-label="Search" onClick={() => go({ view: 'search' })}>
           <Icon name="search" size={17} />

@@ -772,6 +772,13 @@ test('w8912: a role on agy (config agentProvider) gets the person\'s Antigravity
   assert.equal(o.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
   // the orchestration worker stays on Claude here
   assert.equal(poolRunEnv({ role: 'ops', personId: 'ben', sessionId: 's3' }, ctx).env.CLAUDE_CODE_OAUTH_TOKEN, B1);
+  // w8946: a worker started on a Gemini model runs on agy at that model even where workers are on Claude
+  const claudeWorkers = { ...ctx, providerOf: () => 'claude' as const };
+  const g = machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: BEN, sessionId: 's5', geminiModel: 'gemini-4-neon' }, claudeWorkers);
+  assert.equal(g.env.FF_AGY_BUNDLE, bundle);
+  assert.equal(g.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.equal(g.env.FF_AGY_MODEL, 'gemini-4-neon');
+  assert.equal(machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: BEN, sessionId: 's6' }, claudeWorkers).env.CLAUDE_CODE_OAUTH_TOKEN, B1, 'a Claude-model worker stays on Claude');
   // lothsahn has no sign-in of his own and none is shared: his agy run does not start, with the reason
   assert.throws(() => machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: LOTH, sessionId: 's4' }, ctx), /no Antigravity sign-in of lothsahn's/);
 });

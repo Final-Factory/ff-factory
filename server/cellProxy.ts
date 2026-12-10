@@ -742,6 +742,8 @@ export class CellProxy {
   private readonly noticeAt = new Map<string, { boot: string; seq: number }>();
   /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
   private readonly badges = new Map<string, { at: number; counts: Record<string, number> }>();
+  /** w8984: when each cell last did not answer its badge poll at all (unreachable, or a 502 to 504 in front of it). */
+  private readonly downs = new Map<string, number>();
   /** The polls in flight, one per cell and kind: a slow cell never has two. */
   private readonly polling = new Set<string>();
   /** The last failure logged per cell and kind: a cell that is down is logged once, not every few seconds. */
@@ -799,6 +801,8 @@ export class CellProxy {
   pollBadges(): Promise<void> {
     return this.poll('badge', async (cell) => {
       const r = await this.call(cell, 'POST', '/internal/badge', {}, true);
+      if (r.status === 0 || (r.status >= 502 && r.status <= 504)) this.downs.set(cell.id, this.now());
+      else this.downs.delete(cell.id);
       if (r.status !== 200) {
         this.badges.delete(cell.id);
         return `POST /internal/badge failed (${r.status || 'unreachable'})`;
@@ -822,6 +826,12 @@ export class CellProxy {
       const r = await this.call(cell, 'PUT', '/internal/census', bodyFor(cell.id, this.peopleOf(cell.id).map((p) => p.userId)));
       return r.status >= 200 && r.status < 300 ? undefined : `PUT /internal/census failed (${r.status || 'unreachable'})`;
     });
+  }
+
+  /** w8984: whether the cell `id` did not answer its last badge poll, lately: its project is not running (its tab says so). */
+  downOf(id: string): boolean {
+    const at = this.downs.get(id);
+    return at !== undefined && this.now() - at <= BADGE_MAX_AGE_MS;
   }
 
   /** How many things wait on `user` in the cell `id`, as it last said; undefined when it has not said lately. */

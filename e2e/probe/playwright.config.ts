@@ -6,7 +6,7 @@ import { defineConfig, devices } from '@playwright/test';
  * comes from the environment liveBrowser.ts sets: the portal (FFF_LIVE_BASE), the signed-in storage state (FFF_LIVE_STATE),
  * where scratch goes (FFF_LIVE_TMP). One worker, no retries: the portal's VM has two cores and the ops worker's unit a cap on
  * tasks, and a live check that passes on its second try has not passed. Chromium only (the headless shell fff-update fetches),
- * at a desktop size and a phone size.
+ * at a desktop size and an iPhone's size.
  */
 const base = process.env.FFF_LIVE_BASE;
 const state = process.env.FFF_LIVE_STATE;
@@ -26,7 +26,8 @@ export default defineConfig({
   use: { baseURL: base, storageState: state, trace: 'off', video: 'off', screenshot: 'off' },
   projects: [
     { name: 'desktop', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 }, launchOptions } },
-    // Pixel 7: 412 px wide, Chrome on Android (Chromium; the VM has no WebKit).
-    { name: 'phone', use: { ...devices['Pixel 7'], launchOptions } },
+    // w8988: an iPhone's shape (390 px wide, touch, Safari's user agent) in Chromium: the VM has no WebKit, so this is the
+    // iPhone's layout and not its engine (CI's e2e runs the engine, mobile-safari). Was a Pixel 7, 412 px wide.
+    { name: 'phone', use: { ...devices['iPhone 13'], viewport: { width: 390, height: 664 }, defaultBrowserType: 'chromium', launchOptions } },
   ],
 });

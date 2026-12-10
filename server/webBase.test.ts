@@ -125,3 +125,35 @@ test('w8913: nothing in web/src copies the base into a module-level constant (a 
   }
   assert.deepEqual(bad, [], 'read the base at each call (a function), as pageCache.ts key() and keep.ts prefix() do');
 });
+
+// w8993: a project tab's voice is the hub's. A cell has no Whisper (voice.enabled off), so a voice call that went to
+// /p/<id>/api/voice answered "unavailable" and the mic fell back to the browser's recognition.
+test("w8993: a cell's voice status follows the hub's: every voice call in web/src goes to the hub, on every tab", () => {
+  for (const p of ['/api/voice', '/api/voice/warm', '/api/voice/transcribe', '/api/voice/tts', '/api/voice/install']) assert.ok(isHubPath(p), p);
+  assert.ok(!isHubPath('/api/voices'));
+  const calls: string[] = [];
+  // base.ts holds the HUB_PATHS list itself.
+  for (const f of sources(SRC).filter((f) => path.basename(f) !== 'base.ts')) {
+    const lines = fs.readFileSync(f, 'utf8').split('\n');
+    lines.forEach((line, i) => {
+      for (const m of line.matchAll(/(\w*\(?)\s*['"`]\/api\/voice\b/g)) calls.push(`${path.relative(SRC, f)}:${i + 1}: ${m[1]}`);
+    });
+  }
+  assert.ok(calls.length >= 5, `the voice calls were found: ${calls.join(', ')}`);
+  assert.deepEqual(calls.filter((c) => !c.endsWith(': hub(')), [], "voice calls take hub(), never at(): a cell's own voice is off");
+  setBase('/p/wingman/');
+  try {
+    assert.equal(base.hub('/api/voice/transcribe'), '/api/voice/transcribe');
+  } finally {
+    setBase('/');
+  }
+});
+
+test('w8993: the hub lets anyone signed in use its voice, with no Final Factory grant; a cell never opens its own', async () => {
+  const { voiceOpenWithoutProject } = await import('./hubVoice.ts');
+  for (const p of ['/api/voice', '/api/voice/warm', '/api/voice/transcribe', '/api/voice/tts', '/api/voice/install']) {
+    assert.ok(voiceOpenWithoutProject(p, false), p);
+    assert.ok(!voiceOpenWithoutProject(p, true), `cell: ${p}`);
+  }
+  for (const p of ['/api/voices', '/api/voice/other', '/api/state']) assert.ok(!voiceOpenWithoutProject(p, false), p);
+});

@@ -140,6 +140,7 @@ import { clientAddress, configureClientAddress, directAddress, useSignedPeer } f
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
+import { voiceOpenWithoutProject } from './hubVoice.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
@@ -748,7 +749,7 @@ const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*|master\/route)$/;
 const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck)$/;
 /** w8913/w8944: whether `username`, holding no grant to this project, may still reach `path`. */
 const openWithoutProject = (username: string, path: string) =>
-  OPEN_WITHOUT_PROJECT.test(path) || (!cfg.cellMode && PORTAL_ROUTES.test(path) && auth.ownsPortal(username));
+  OPEN_WITHOUT_PROJECT.test(path) || voiceOpenWithoutProject(path, !!cfg.cellMode) || (!cfg.cellMode && PORTAL_ROUTES.test(path) && auth.ownsPortal(username));
 /** w8913: a cell's own routes under `/p/<id>`, which the hub proxies to it (§4.2); anything else there is its page. */
 const CELL_ROUTE = /^\/(api|ws|live|mcp|machine)(\/|$)/;
 
@@ -1102,8 +1103,9 @@ function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
 function tabsWithCounts(user: string) {
   return projects.tabsFor(auth, user).map((t) => {
     const waiting = t.id === HUB_PROJECT && !cfg.cellMode ? waitingCounts([user])[user] : cellProxy?.badgeOf(t.id, user);
-    // w8987: a project the hub has no way to (ProjectTab.down): the All projects view does not read it.
-    const down = !cfg.cellMode && t.id !== HUB_PROJECT && !projects.cellOf(t.id);
+    // A project the hub has no way to (w8987), or whose cell has not answered lately (w8984): its tab says it is not running,
+    // and the All projects view does not read it.
+    const down = !cfg.cellMode && t.id !== HUB_PROJECT && (!projects.cellOf(t.id) || !!cellProxy?.downOf(t.id));
     return { ...t, ...(waiting === undefined ? {} : { waiting }), ...(down ? { down: true as const } : {}) };
   });
 }
