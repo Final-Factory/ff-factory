@@ -97,7 +97,23 @@ test("a project's tab opens its own page, which says when the project is not run
     }).observe(document.body, { childList: true, subtree: true });
   });
   const refetched = page.waitForRequest((r) => /\/api\/sessions\/[^/]+\/events\?limit=/.test(r.url()));
-  await page.getByTestId('project-tab-final-factory').click();
+  // And its page is drawn in the same task as the click, from what the page kept of it: the live probe on 3c0d870 showed
+  // it up 330-400 ms after the click, the boot's wait for its saved copy in IndexedDB. IndexedDB is stalled here, so only
+  // the kept state can draw it that soon.
+  const drawnAtOnce = await page.evaluate(async () => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function () {
+      return { onsuccess: null, onerror: null } as unknown as IDBRequest;
+    };
+    try {
+      document.querySelector<HTMLElement>('[data-testid="project-tab-final-factory"]')!.click();
+      await new Promise((r) => setTimeout(r, 0));
+      return !!document.querySelector('.sidebar') && !document.querySelector('[data-testid="project-down"]');
+    } finally {
+      IDBObjectStore.prototype.get = get;
+    }
+  });
+  expect(drawnAtOnce, "Final Factory's page drawn at once from what the page kept").toBe(true);
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator('.sidebar')).toBeAttached();
   await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');

@@ -4,6 +4,13 @@
 
 import { namesPortal } from './portalWork.ts';
 
+/**
+ * w8945 (docs/multi-project.md §8.1 H3): the portal's own entry in the All projects view: its ledger and each portal
+ * owner's portal orchestrator, at the hub. Not a project: no project may take this id (server/projects.ts).
+ */
+export const PORTAL_ENTRY = 'portal';
+export const PORTAL_ENTRY_NAME = 'FF Factory';
+
 /** One project the person holds, as the router sees it. */
 export interface RouteProject {
   id: string;
@@ -11,8 +18,8 @@ export interface RouteProject {
   /** Titles of the person's newest open requests there (`GET /api/for-me` recent): what they are working on. */
   recent: string[];
   /**
-   * w8931: portal-wide work (FF Factory itself: its web app, the hub, cells, logins, machines) is filed here. Set only on the
-   * hub's project, and only for a caller who is an owner there or the admin, who alone may file it.
+   * w8931: portal-wide work (FF Factory itself: its web app, the hub, cells, logins, machines) is filed here. w8945: set
+   * only on the portal's own entry (PORTAL_ENTRY), and only for a caller who holds the portal grant.
    */
   portal?: boolean;
 }
@@ -27,7 +34,7 @@ export interface RouteAnswer {
   by: 'only' | 'named' | 'portal' | 'model' | 'none';
   /**
    * w8936: the project that stands for the portal itself (the hub's, for an owner there or the admin), so the "Which
-   * project?" panel offers "All projects (the portal)" as a choice of its own. Absent for anyone else.
+   * project?" panel offers "FF Factory (the portal)" as a choice of its own. Absent for anyone else.
    */
   portal?: string;
 }

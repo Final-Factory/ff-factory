@@ -31,8 +31,8 @@ setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
 const BEN: Requester = { userId: 'ben', displayName: 'Ben' };
 const LOTH: Requester = { userId: 'lothsahn', displayName: 'Lothsahn' };
 const PEOPLE: UserInfo[] = [
-  { ...BEN, role: 'owner' },
-  { ...LOTH, role: 'owner' },
+  { ...BEN, role: 'owner', portal: true },
+  { ...LOTH, role: 'owner', portal: true },
 ];
 const GUILD = '530867164866150410';
 const BUGS = '1069745561672106015';

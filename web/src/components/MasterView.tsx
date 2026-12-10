@@ -20,7 +20,7 @@ import { ImageStrip, MentionedImages } from './Images';
 import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
-import { ForYouTag, JumpPill, NOTICE_ICON } from './Transcript';
+import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 
@@ -32,16 +32,18 @@ import { Dot, Icon } from './ui';
  */
 export function MasterView() {
   const tabs = useStore((s) => s.tabs);
+  const portal = useStore((s) => !!s.tabsPortal);
   useEffect(() => {
-    if (tabs) setProjects(tabs);
-  }, [tabs]);
+    if (tabs) setProjects(tabs, portal);
+  }, [tabs, portal]);
   useEffect(() => startPolling(), []);
   const projects = useMaster((s) => s.projects);
   const [pane, setPane] = useState<'chat' | 'waiting'>('chat');
   const cards = useMemo(() => mergedCards(projects), [projects]);
   // w8938: the person's list of projects has landed and is the one read here (a list of none is a list too).
-  const known = !!tabs && tabs.length === projects.length;
-  const nothing = useMemo(() => waitingNone(projects, known), [projects, known]);
+  const known = !!tabs && tabs.length + (portal ? 1 : 0) === projects.length;
+  // w8945: FF Factory's own entry is no project of the person's: with only it, they still have none.
+  const nothing = useMemo(() => waitingNone(projects.some((p) => !p.ledger) ? projects : [], known), [projects, known]);
   const unread = useMemo(() => unreadNote(projects), [projects]);
   return (
     <div className="master" data-testid="master-view">
@@ -152,16 +154,19 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const [jump, setJump] = useState<'none' | 'far' | 'new'>('none');
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
   const now = Date.now();
-  const live = projects.filter((p) => !p.error);
+  // w8945: the portal's own entry is offered by its own button below, not again among the projects.
+  const live = projects.filter((p) => !p.error && !p.ledger);
+  // The projects themselves: the portal's entry is no project of the person's, so the first screens, the box and To count without it.
+  const own = useMemo(() => projects.filter((p) => !p.ledger), [projects]);
   // w8938: the chat with nothing in it offers first messages to the projects that answer, and a phone (which has no
   // head over the chat) is told of the ones that do not.
-  const starters = useMemo(() => masterStarters(projects.filter((p) => !p.error).map((p) => p.name)), [projects]);
-  const down = useMemo(() => unreadSentence(projects), [projects]);
-  const stuck = useMemo(() => noneAnswers(projects), [projects]);
+  const starters = useMemo(() => masterStarters(own.filter((p) => !p.error).map((p) => p.name)), [projects]);
+  const down = useMemo(() => unreadSentence(own), [own]);
+  const stuck = useMemo(() => noneAnswers(own), [own]);
   const mayAdd = useStore((s) => !!s.tabsAdmin);
-  const placeholder = useMemo(() => masterPlaceholder(projects), [projects]);
+  const placeholder = useMemo(() => masterPlaceholder(own), [own]);
   // A login with no project has nobody to write to: the first screen says how to get one, and no box asks for a message.
-  const nobody = known && projects.length === 0;
+  const nobody = known && own.length === 0;
   // Where the "new project" form is open: in this page ('page') or under the bar's + ('bar'). The screen's own button
   // shows for neither.
   const adding = useAddingProject();
@@ -201,6 +206,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
+    markFoot(el);
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_END;
     atEnd.current = near;
     setJump((j) => (near ? 'none' : j === 'new' ? 'new' : 'far'));
@@ -331,12 +337,12 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
                       <h1>{stuck.title}</h1>
                       <p>{stuck.note}</p>
                     </>
-                  ) : projects.length ? (
+                  ) : own.length ? (
                     <>
                       {/* A short name stays on one line ("Final / Factory" read as two things on a phone). */}
-                      <h1>{projects.length === 1 ? <>What should <span className={projects[0].name.length <= 24 ? 'nowrap' : undefined}>{projects[0].name}</span> work on?</> : 'What should your projects work on?'}</h1>
-                      {projects.length === 1 ? (
-                        <p>Say it in plain words. Your orchestrator in {projects[0].name} takes it and reports back here.</p>
+                      <h1>{own.length === 1 ? <>What should <span className={own[0].name.length <= 24 ? 'nowrap' : undefined}>{own[0].name}</span> work on?</> : 'What should your projects work on?'}</h1>
+                      {own.length === 1 ? (
+                        <p>Say it in plain words. Your orchestrator in {own[0].name} takes it and reports back here.</p>
                       ) : (
                         <p>
                           Say it in plain words. Name the project or pick it under <b>To</b>, and your orchestrator there takes it. Every project reports back here.
@@ -427,7 +433,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
                   way; no project is ever the highlighted default. */}
               {held.r.portal && (
                 <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
-                  All projects (the portal){portalLean(held.r) ? ' · recommended' : ''}
+                  FF Factory (the portal){portalLean(held.r) ? ' · recommended' : ''}
                 </button>
               )}
               {live.map((p) => (
@@ -453,7 +459,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
             <Icon name="check" size={12} /> {sent}
           </p>
         )}
-        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={projects.length > 1 ? toChip : undefined} />}
+        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={own.length > 1 ? toChip : undefined} />}
       </div>
     </>
   );

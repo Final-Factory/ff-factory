@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { HUB_PROJECT, PROJECT_ID, type Auth } from './auth.ts';
+import { PORTAL_ENTRY } from '../shared/masterRoute.ts';
 import { checkObject, readJsonCached, readJsonDurable, statKey, writeJsonDurable } from './durable.ts';
 import type { UserRole } from '../shared/types.ts';
 
@@ -97,6 +98,7 @@ export function checkProject(p: unknown): string | undefined {
   if (!isObj(p)) return 'not an object';
   if (typeof p.id !== 'string' || !PROJECT_ID.test(p.id)) return 'id is a slug: 2-32 lowercase letters, digits and -';
   if (p.id === HUB_PROJECT) return `${HUB_PROJECT} is reserved for the hub`;
+  if (p.id === PORTAL_ENTRY) return `${PORTAL_ENTRY} is reserved for the portal's own entry (w8945)`;
   if (typeof p.name !== 'string' || !p.name.trim()) return 'name is a non-empty string';
   if (p.archived !== undefined && typeof p.archived !== 'boolean') return 'archived is true or false';
   if (p.builtIn !== undefined) return 'only the hub is builtIn';
