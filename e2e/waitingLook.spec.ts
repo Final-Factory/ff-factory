@@ -88,9 +88,11 @@ const top = async (l: Locator) => (await l.boundingBox())!.y;
 
 /** w8983 item 1: the question, its pictures, the answers, your own answer, then what it is about and Details. */
 async function expectOrder(card: Locator, parts: string[]) {
-  const ys: number[] = [];
-  for (const id of parts) ys.push(await top(card.getByTestId(id).first()));
-  expect(ys, parts.join(' < ')).toEqual([...ys].sort((a, b) => a - b));
+  // A clip comes a moment after its card (its project's state round), and one that cannot play leaves it again: read every
+  // part's top in one go, until they settle.
+  for (const id of parts) await expect(card.getByTestId(id).first()).toBeVisible();
+  const tops = () => card.evaluate((el, ids) => ids.map((id) => el.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect().top ?? NaN), parts);
+  await expect.poll(async () => { const ys = await tops(); return ys.every((y, k) => k === 0 || y > ys[k - 1]); }, { message: parts.join(' < ') }).toBe(true);
 }
 
 /** The card's corner and its answers' are one radius; its border one colour, whoever answers it. */
@@ -132,13 +134,22 @@ test('w8983: the All projects Waiting list', async ({ page }) => {
   const [mine, theirs] = [await look(w112), await look(w118)];
   expect(mine.opt).toBe(mine.radius);
   expect(theirs.border).toBe(mine.border);
+  // 3: the amber edge moves no text: a held card's question starts where the next card's does.
+  const ff = list.getByTestId('master-card-final-factory-ask-ff-orch-41-q');
+  expect(Math.round((await w112.getByTestId('qc-question').boundingBox())!.x)).toBe(Math.round((await ff.getByTestId('qc-question').boundingBox())!.x));
   // 3: the one mark a card does carry, the amber edge of one a worker waits on, says so on the card.
   await expect(w112.getByTestId('qc-holds')).toHaveText('A worker waits on this');
   await expect(w118.getByTestId('qc-holds')).toHaveCount(0);
-  // 4: who answers it stands where the answer would, not under Details; the pane's inset is the project panel's 16 px.
+  // 4: who answers it stands where the answer would, not under Details; the cards stand as far in as the chat's lines
+  // beside them (24 px; 16 on a phone).
   await expectOrder(w118, ['qc-question', 'qc-option', 'qc-others', 'qc-context', 'qc-details']);
   const inset = (await w112.boundingBox())!.x - (await list.boundingBox())!.x;
-  expect(Math.round(inset)).toBe(16);
+  const chatInset = await page.locator('.master-transcript .transcript-inner').evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft));
+  expect(Math.round(inset)).toBe(chatInset);
+  expect(chatInset).toBe(isMobile(page) ? 16 : 24);
+  // 2: every corner on a card is the card's: its answers', its stills', its answer box's.
+  const corners = await w112.evaluate((el) => ['.qc-thumb', '.qc-free'].map((q) => getComputedStyle(el.querySelector(q)!).borderTopRightRadius));
+  expect(corners).toEqual([mine.radius, mine.radius]);
   // 4: a quote's last paragraph adds no gap of its own.
   expect(
     await page.evaluate(() => {
@@ -211,6 +222,10 @@ test('w8983: a project’s own Waiting page', async ({ page }) => {
   expect(Math.round(inset)).toBe(16);
   await shot(page, 'project-waiting');
   await page.goto('/#/dispatcher/waiting');
-  await expect(page.getByTestId('waiting-tab').locator('.qc').first()).toBeVisible();
+  const first = page.getByTestId('waiting-tab').locator('.qc').first();
+  await expect(first).toBeVisible();
+  // The first card is w1797's (waitingCards.ts), its clip right under its question. (Playwright's WebKit on Windows plays no
+  // webm, and a card drops a clip that cannot play (PreviewVideo's onBroken): the clip is checked in Chromium.)
+  await expectOrder(first, ['qc-question', ...(isMobile(page) ? [] : ['qc-clip']), 'qc-send', 'qc-context']);
   await shot(page, 'dispatcher-waiting');
 });

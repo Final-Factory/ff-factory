@@ -8177,6 +8177,8 @@ a.wc-pr:hover {
 /* A card whose answer lets a worker go on (w2856): marked down its left edge, to be seen while scanning the list. */
 .qc.qc-holding {
   border-left: 3px solid var(--amber);
+  /* w8983: the 2 px the edge adds come off the padding, so its text lines up with the cards under it. */
+  padding-left: 12px;
 }
 
 .qc-holds {
@@ -8184,7 +8186,8 @@ a.wc-pr:hover {
   vertical-align: 1px;
 }
 
-.qc-meta .qc-id {
+.qc-meta .qc-id,
+.master-req .qc-id {
   color: inherit;
 }
 
@@ -8269,7 +8272,8 @@ a.wc-pr:hover {
   display: block;
   padding: 0;
   border: 1px solid var(--border-2);
-  border-radius: var(--radius-sm);
+  /* w8983: one corner on a card, its stills' as its answers'. */
+  border-radius: var(--radius);
   overflow: hidden;
   background: var(--bg-2);
   cursor: zoom-in;
@@ -8407,7 +8411,8 @@ a.wc-pr:hover {
   max-width: none;
   margin: 0;
   padding: 6px 6px 6px var(--s-3);
-  border-radius: 16px;
+  /* w8983: the card's and its answers' corner (it was 16 px, the chat box's, inside a 10 px card). */
+  border-radius: var(--radius);
 }
 
 .qc-free-text {
@@ -9212,8 +9217,10 @@ a.wc-pr:hover {
 
 /* w8983: the project's own Waiting panel's inset (.wp-scroll, 16 px), so a card sits alike in both. */
 .master-waiting {
+  /* w8983: the cards stand as far in as the chat's lines beside them (.transcript-large, 24 px; 16 px on a phone). */
+  --pad: var(--s-6);
   overflow-y: auto;
-  padding: 0 var(--s-4) var(--s-4);
+  padding: 0 var(--pad) var(--s-4);
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
@@ -9221,9 +9228,9 @@ a.wc-pr:hover {
 
 /* The Waiting column's title sits on the same 56 px line as the chat's (.orch-head). */
 .master-head {
-  margin: 0 calc(-1 * var(--s-4));
+  margin: 0 calc(-1 * var(--pad));
   /* On the cards' own left edge (w8938: it stood 4 px to their right). */
-  padding: 0 var(--s-4);
+  padding: 0 var(--pad);
   height: 56px;
   flex: none;
   /* w8983: the title and its count stay in view while the cards scroll under it, as the project's panel's header does. */
@@ -9916,6 +9923,7 @@ a.wc-pr:hover {
   }
 
   .master-waiting {
+    --pad: var(--s-4);
     padding-top: var(--s-3);
   }
 
