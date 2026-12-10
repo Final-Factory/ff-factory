@@ -1,6 +1,7 @@
 // The All projects view's poll (GET /api/for-me, docs/master-view.md §4), kept cheap while nothing changes (w8938). The view
-// asks every project every 4 s per open page, and each ask read the last CHAT_TAIL lines of the person's orchestrator's
-// transcript (megabytes, with its tool results) and sorted the whole ledger for the router's titles, to answer "nothing new".
+// asks every project every 4 s per open page (about every second while its orchestrator works), and each ask read the last
+// CHAT_TAIL lines of the person's orchestrator's transcript (megabytes, with its tool results) and sorted the whole ledger
+// for the router's titles, to answer "nothing new".
 // Apart from server/index.ts so `node --test` loads it: the route itself is covered by e2e/master.spec.ts only.
 import { CHAT_TAIL, cardsOf, chatLines, recentTitles, type ForMe, type ForMeLine } from '../shared/forMe.ts';
 import { onYou, type OnYou, type OnYouInput } from '../shared/waiting.ts';

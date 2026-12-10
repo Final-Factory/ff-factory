@@ -2,7 +2,8 @@
  * The All projects view's poll (w8938), measured on a synthetic portal of a real one's size: what one GET /api/for-me costs
  * when nothing is new, as the route ran it before (server/index.ts at 6d212765: the tail of the person's orchestrator's
  * transcript read and parsed, onYou, and the page's work list sorted once more) and as it runs now (server/forMePoll.ts),
- * and what it costs when one line is new. Each pair of answers is compared: a difference ends the run.
+ * and what it costs when one line is new or the orchestrator is at work. Each pair of answers is compared: a difference
+ * ends the run.
  * Local only: CI runs no timing tests (CONTRIBUTING.md "Performance").
  *
  *   node --import ./scripts/testEnv.ts scripts/bench-for-me.ts [--sessions 977] [--work 6400] [--machines 6] [--sandboxes 8]
@@ -13,8 +14,10 @@
  * The ledger: --work requests, the last --openWork of them open, shared between --people people; the one who asks has six
  * questions waiting. The sizes are a guess at a busy portal's, not read from one.
  *
- * The page asks every 4 s and the waiting inputs are kept 5 s, so one open page reads them again on every other poll: the
- * "inputs kept" and "inputs read again" rows are those two polls, and "one page, on average" is their mean.
+ * At the calm pace the page asks every 4 s and the waiting inputs are kept 5 s, so one open page reads them again on every
+ * other poll: the "inputs kept" and "inputs read again" rows are those two polls, and "one page every 4 s" is their mean.
+ * At the quick pace (about every second while the orchestrator works, docs/master-view.md §4) the transcript grows between
+ * polls with lines the chat leaves out: the last rows time that poll, which reads the tail as every poll did before.
  *
  * The portal VM's two shared vCPUs are slower than a workstation: read the numbers as a ratio.
  */
@@ -292,32 +295,47 @@ const keptNow = nothing('  now, inputs kept', now);
 const againBefore = nothing('  before, inputs read again', before, () => (clock += 6000));
 const againNow = nothing('  now, inputs read again', now, () => (clock += 6000));
 same('nothing new, later', before(cursor), now(cursor));
-console.log(`${'  one page, on average (every other poll reads the inputs)'.padEnd(64)} before ${show((keptBefore + againBefore) / 2)} ms  now ${show((keptNow + againNow) / 2)} ms  (${((keptBefore + againBefore) / (keptNow + againNow)).toFixed(1)}x)`);
+console.log(`${'  one page every 4 s, on average (every other reads the inputs)'.padEnd(64)} before ${show((keptBefore + againBefore) / 2)} ms  now ${show((keptNow + againNow) / 2)} ms  (${((keptBefore + againBefore) / (keptNow + againNow)).toFixed(1)}x)`);
+
+// One poll as it ran before and one as it runs now, right after `write` put lines on file. Both must answer `expected`
+// new chat lines, which the page then holds.
+const withNewLines = (what: string, expected: number, write: (r: number) => void) => {
+  const ms = { before: [] as number[], now: [] as number[] };
+  for (let r = 0; r < ROUNDS; r++) {
+    write(r);
+    let t0 = performance.now();
+    const a = before(cursor);
+    ms.before.push(performance.now() - t0);
+    t0 = performance.now();
+    const b = now(cursor);
+    ms.now.push(performance.now() - t0);
+    same(what, a, b);
+    if (a.chat.length !== expected) {
+      console.error(`${what}: ${a.chat.length} lines answered`);
+      process.exit(1);
+    }
+    cursor = a.chat.at(-1)?.seq ?? cursor;
+    // The next poll, with what was new held: nothing new again, and no read.
+    same(`after ${what}`, before(cursor), now(cursor));
+  }
+  for (const k of ['before', 'now'] as const) {
+    ms[k].sort((x, y) => x - y);
+    console.log(`${`  ${k}, inputs kept`.padEnd(64)} median ${show(ms[k][ms[k].length >> 1])} ms  max ${show(ms[k].at(-1)!)} ms`);
+  }
+};
 
 console.log('\none call when one line is new (a reply and its turn\'s result line):');
-const ms = { before: [] as number[], now: [] as number[] };
-for (let r = 0; r < ROUNDS; r++) {
+withNewLines('one new line', 1, (r) => {
   store.append(mine.id, { kind: 'assistant', text: para(r, 700) });
   store.append(mine.id, { kind: 'result', ok: true, text: para(r + 1, 200), costUsd: 0.21, turns: 4, durationMs: 41_000 });
-  let t0 = performance.now();
-  const a = before(cursor);
-  ms.before.push(performance.now() - t0);
-  t0 = performance.now();
-  const b = now(cursor);
-  ms.now.push(performance.now() - t0);
-  same('one new line', a, b);
-  if (a.chat.length !== 1) {
-    console.error(`one new line: ${a.chat.length} lines answered`);
-    process.exit(1);
-  }
-  cursor = a.chat[0].seq;
-  // The next poll, with the new line held: nothing new again, and no read.
-  same('after the new line', before(cursor), now(cursor));
-}
-for (const k of ['before', 'now'] as const) {
-  ms[k].sort((x, y) => x - y);
-  console.log(`${`  ${k}, inputs kept`.padEnd(64)} median ${show(ms[k][ms[k].length >> 1])} ms  max ${show(ms[k].at(-1)!)} ms`);
-}
+});
+
+console.log('\none call while the orchestrator works (a tool call and its result are new, no chat line):');
+withNewLines('a tool call', 0, (r) => {
+  const toolUseId = `toolu_work_${r}`;
+  store.append(mine.id, { kind: 'tool_use', toolUseId, name: 'mcp__portal__read_work', input: { id: `w${7000 + r}`, note: para(r, 300) } });
+  store.append(mine.id, { kind: 'tool_result', toolUseId, isError: false, text: para(r + 2, 1500 + ((r * 131) % 3000)) });
+});
 
 agents.orchestrators.close();
 agents.close();
