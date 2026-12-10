@@ -6702,6 +6702,11 @@ body {
   opacity: 0.7;
 }
 
+/* In words ("Unity off") it is read, not only seen: full strength (w8938). */
+.fl-unity-words.tone-grey {
+  opacity: 1;
+}
+
 .fl-branch {
   font-size: var(--fs-xs);
 }
@@ -6938,6 +6943,46 @@ button.board-head-link:hover {
   padding-left: 0;
   margin-left: 0;
   border-left: none;
+}
+
+/* A computer's own page (w8938): its sandboxes and their agents, the Overview's rows at the page's width. */
+.machine-places {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--s-3) var(--s-3) var(--s-6);
+}
+
+.machine-places-head {
+  margin: 0;
+  /* A long line of facts wraps under the heading on a narrow phone. */
+  height: auto;
+  min-height: 28px;
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+/* On a wide page a row's state stays near its name. */
+.machine-places > * {
+  max-width: 760px;
+}
+
+/* "2/4 sandboxes · 1/2 editors": a fact beside the heading, in plain letters. */
+.machine-places-cap {
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.machine-places .fl-places {
+  padding-left: 0;
+  margin-left: 0;
+  border-left: none;
+}
+
+/* The header's second line: the label gives way first, the branch after it keeps its width. */
+.ph-facts-fixed {
+  flex: none;
 }
 
 .fl-free-line {

@@ -6,7 +6,7 @@ import type { AppState, HostHealth, Provider, SessionInfo, UserInfo } from '../.
 import { benchGlance } from '../../../shared/benchGlance';
 import { BenchStopButtons } from './BenchStop';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
-import { capacityHint, capacityLine, fleetOf, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
+import { capacityHint, capacityLine, fleetOf, placesLine, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
 import { liveReady } from '../../../shared/liveReady';
 import { useAttention } from '../attention';
 import { sessionIndex } from '../store';
@@ -292,7 +292,7 @@ function CallButton({ call, onGo }: { call: SlotCall; onGo: () => void }) {
 }
 
 /** A place row: the state dot, the label (with a FREE badge or the Unity mark), and a line under it. */
-function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, onClick, testId }: { glance: Glance; title: string; unused: boolean; free?: boolean; unity?: { tone: Tone; label: string }; sub: ReactNode; active: boolean; hint: string; onClick: () => void; testId: string }) {
+function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, onClick, testId }: { glance: Glance; title: string; unused: boolean; free?: boolean; unity?: { tone: Tone; label: string; /** Say the state in words ("Unity off"), on a free row too. */ words?: boolean }; sub: ReactNode; active: boolean; hint: string; onClick: () => void; testId: string }) {
   return (
     <button className={`row place fl-place${active ? ' active' : ''}${g.attention ? ' has-attn' : ''}`} onClick={onClick} title={`${title}\n${hint}`} aria-current={active ? 'page' : undefined} data-testid={testId}>
       <span className="row-icon">
@@ -302,9 +302,9 @@ function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, o
         <span className="fl-place-title">
           <span className={`row-title${unused ? ' is-unused' : ''}`}>{title}</span>
           {free && <span className="fl-free">FREE</span>}
-          {unity && !free && (
-            <span className={`fl-unity tone-${unity.tone}`} title={unity.label}>
-              Unity
+          {unity && (unity.words || !free) && (
+            <span className={`fl-unity${unity.words ? ' fl-unity-words' : ''} tone-${unity.tone}`} title={unity.label}>
+              {unity.words ? unity.label : 'Unity'}
             </span>
           )}
         </span>
@@ -328,6 +328,12 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: Fleet
   const calls = call && call.kind !== 'watch'; // w1599: a view you may watch calls nobody
   const g: Glance = calls && placeGlance.tone !== 'red' && placeGlance.tone !== 'amber' ? { ...placeGlance, tone: 'grey', label: 'Asked you', progress: false } : placeGlance;
   const unityAbout = /^Unity/.test(g.label);
+  // The Overview and a computer's page say the editor's state in words at the row's end, where a phone never cuts it; the
+  // narrow sidebar keeps its one-word mark, its colour the state (w8938: a fresh critic could not tell what a grey "UNITY"
+  // claimed beside "Unity off", and a phone cut those words off the line under it). A row whose own state says it
+  // ("Unity blocked") carries no second mark.
+  const board = variant === 'board';
+  const unity = sb.status === 'ready' && !light && !(board && unityAbout) ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity], words: board } : undefined;
   const free = sb.free && !calls;
   // The label is the sandbox's name (w575); what it is doing is its live agents' titles, Working first.
   const title = sb.id;
@@ -339,7 +345,7 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: Fleet
       title={title}
       unused={free}
       free={free}
-      unity={sb.status === 'ready' && !light ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity] } : undefined}
+      unity={unity}
       sub={
         <>
           {!free && (
@@ -358,7 +364,6 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: Fleet
           )}
           {/* w6993: a light agent folder has no branch and no editor: no empty field between two dots, no "Unity off". */}
           {sb.branch && <span className="mono fl-branch">{sb.branch}</span>}
-          {variant === 'board' && sb.status === 'ready' && !unityAbout && !light && <span className={`tone-${unityTone(sb.unity)}`}>{sb.branch || !free ? ' · ' : ''}{unityLabel[sb.unity]}</span>}
         </>
       }
       active={sel.sandbox === sb.key && !sel.sessionId}
@@ -389,11 +394,11 @@ interface Viewer {
 const viewerOf = (app: AppState): Viewer => ({ me: app.me, views: app.config.live?.enabled ? app.live : undefined });
 
 /** A computer's places: its sandboxes (free ones last). On the board, free sandboxes are one line of chips. */
-function Places({ c, viewer, now, sel, variant, go, onNewSandbox }: { c: FleetComputer; viewer: Viewer; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; onNewSandbox?: () => void }) {
+function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: FleetComputer; viewer: Viewer; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; onNewSandbox?: () => void; /** The board's look with every sandbox a row, free ones too (a computer's own page). */ rows?: boolean }) {
   // A free slot where a worker waits on the viewer stays a row, so its call shows (w1430).
   // w1838: the badge reads the view with its sandbox's editor (shared/liveReady.ts), so it says "go" only when it can be used.
   const callOf = (sb: FleetSandbox) => slotCall(sb.agents, viewer.views, viewer.me, (v, s) => liveReady(v, { sandbox: sb.machineSandbox, session: s }));
-  const free = variant === 'board' ? c.sandboxes.filter((s) => s.free && !callOf(s)) : [];
+  const free = variant === 'board' && !rows ? c.sandboxes.filter((s) => s.free && !callOf(s)) : [];
   const shown = variant === 'board' ? c.sandboxes.filter((s) => !free.includes(s)) : c.sandboxes;
   return (
     <div className="fl-places">
@@ -450,6 +455,28 @@ export function fleetFor(app: AppState): FleetComputer[] {
   const key = [app.sessions, app.machines, app.system, app.machineStats, app.work];
   if (!lastFleet || key.some((k, i) => k !== lastFleet!.key[i])) lastFleet = { key, fleet: fleetOf(app, sessionIndex(app.sessions)) };
   return lastFleet.fleet;
+}
+
+/**
+ * One computer's sandboxes and their agents, each a link to its own page: the body of the computer's page (w8938: it
+ * said "Workers run in this machine's sandboxes, each with its own page" and linked none of them). The Overview's rows,
+ * with every sandbox a row, the free ones too: this page is about the one computer. `empty` shows when it has none.
+ */
+export function ComputerPlaces({ app, machineId, empty }: { app: AppState; machineId: string; empty: ReactNode }) {
+  const now = useNow(15_000);
+  const c = fleetFor(app).find((x) => (x.machine ?? x.daemon)?.id === machineId);
+  if (!c || c.sandboxes.length + (c.lights?.length ?? 0) === 0) return <>{empty}</>;
+  return (
+    <section className="machine-places" data-testid="machine-places" aria-label="Sandboxes">
+      <h3 className="section-head machine-places-head">
+        <span>Sandboxes</span>
+        <span className="machine-places-cap" title={capacityHint(c)} data-testid="machine-capacity">
+          {placesLine(c)}
+        </span>
+      </h3>
+      <Places c={c} viewer={viewerOf(app)} now={now} sel={{}} variant="board" go={navigate} rows />
+    </section>
+  );
 }
 
 // ---------------------------------------------------------------- the sidebar's groups
