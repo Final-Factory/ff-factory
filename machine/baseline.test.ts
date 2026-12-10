@@ -7,7 +7,7 @@ import { agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, to
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
-import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, rustToolchainFolder } from '../server/rustPin.ts';
 import { pinnedRust } from './sharedCaches.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
@@ -183,6 +183,9 @@ test("w7004: every pin is the version the repo places: node, python, git, and th
     assert.ok(ROOT_TOOLS[os].includes('uv') && ROOT_TOOLS[os].includes('gh'), os);
     assert.equal(pins.gh, PINNED_GH.version, os);
     assert.equal(pins.agy, PINNED_AGY.version, os);
+    assert.equal(pins.shellcheck, PINNED_SHELLCHECK.version, os);
+    assert.equal(pins.gitleaks, PINNED_GITLEAKS.version, os);
+    assert.ok(ROOT_TOOLS[os].includes('shellcheck') && ROOT_TOOLS[os].includes('gitleaks') && BASELINE_TOOLS.includes('shellcheck') && BASELINE_TOOLS.includes('gitleaks'), os);
     assert.equal(pins.uv, PINNED_UV.version, os);
     assert.equal(pins.rustc, PINNED_RUST.toolchain, os);
     assert.equal(pins.cargo, PINNED_RUST.toolchain, os);
@@ -322,6 +325,12 @@ test("w7004 step 6 (w7110 review): the baseline's agentPython line uses the daem
   assert.ok(!seen.some((p) => /python\.json$/.test(p)), 'no stamp read');
   const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
   assert.equal(src.split('agentPython: this.agentPythonDir() ?? null').length - 1, 2, 'both daemon probes pass it');
+});
+
+test('w8987: versionOf reads shellcheck\'s `version:` line (its first line is its name) and gitleaks\' bare number', () => {
+  assert.equal(versionOf('ShellCheck - shell script analysis tool\nversion: 0.11.0\nlicense: GNU General Public License, version 3\nwebsite: https://www.shellcheck.net\n'), '0.11.0');
+  assert.equal(versionOf('gitleaks version 8.30.1\n'), '8.30.1');
+  assert.equal(versionOf('8.30.1\n'), '8.30.1');
 });
 
 test('w7004: versionOf reads the version from rustc and cargo, past the commit and date', () => {

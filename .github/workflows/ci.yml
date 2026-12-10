@@ -75,13 +75,15 @@ jobs:
     # deals the files out in turn. Each shard writes its coverage as lcov; the coverage job adds them up.
     # Three shards since w8173: the two had grown to 7-9.8 min each (2026-12-04, 776 files, measured on 60 jobs), and a
     # slow runner (about 20% slower all through) crossed the 10 min watchdog on either shard, 8 times from 12-02 to 12-04.
-    name: Unit tests (Linux, ${{ matrix.shard }}/3)
+    # Four since w8987: the three took 6-9.4 min each by 2026-12-10, and shard 2 on a slow runner crossed the watchdog
+    # again (run 48576066813, no test failing; the same shard of the same branch took 8.3 min an hour before).
+    name: Unit tests (Linux, ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -112,7 +114,7 @@ jobs:
           set -o pipefail
           # npm run test:coverage, with TEST_FLAGS: node takes options only before the files. PowerShell 7 (pwsh, on
           # the runner) runs the scripts' tests that need no Windows (server/testPowershell.ts).
-          node scripts/test-watchdog.ts --minutes 10 -- node --test $TEST_FLAGS --test-shard=${{ matrix.shard }}/3 --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov" --experimental-test-coverage --test-coverage-exclude='**/*.test.ts' --test-coverage-exclude='e2e/**' --test-coverage-exclude='node_modules/**' server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts 2>&1 | tee coverage.txt
+          node scripts/test-watchdog.ts --minutes 10 -- node --test $TEST_FLAGS --test-shard=${{ matrix.shard }}/4 --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov" --experimental-test-coverage --test-coverage-exclude='**/*.test.ts' --test-coverage-exclude='e2e/**' --test-coverage-exclude='node_modules/**' server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts 2>&1 | tee coverage.txt
       - name: Test files' time (a file whose process outlives its tests, or one over 150 s, fails here)
         if: always()
         shell: bash
@@ -127,7 +129,7 @@ jobs:
         shell: bash
         run: |
           {
-            echo '### Unit tests, shard ${{ matrix.shard }}/3'
+            echo '### Unit tests, shard ${{ matrix.shard }}/4'
             grep -E '^ℹ (tests|pass|fail|skipped) ' coverage.txt | sed 's/^ℹ /- /'
             # The failing tests by name (w7063): node prints them under a coverage table thousands of lines long, so the
             # job page said only exit code 1 and a failed run read as a crashed runner. The in-flight reporter also

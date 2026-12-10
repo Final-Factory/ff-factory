@@ -5,7 +5,8 @@
 #
 #   ff_tools ROOT    -> sets FF_NODE (the node to run the installer with: ROOT's pinned one, else the computer's own)
 #                       and places ROOT's pinned Python (the daemon finds it itself, machine/evidenceGate.ts), git-lfs
-#                       (put first on PATH), and uv, gh and rustup with its Rust toolchain (put nowhere on PATH; the daemon runs the uv, w7004 step 3b)
+#                       (put first on PATH), and uv, gh and rustup with its Rust toolchain (put nowhere on PATH; the daemon runs the uv, w7004 step 3b),
+#                       agy (w8014), shellcheck and gitleaks (w8987; the daemon puts their folders on agents' PATH)
 #   ff_place_pinned ROOT -> places every pinned tool and never fails (worker.ts runs it on every install and update, w6923)
 #
 # - node: nodejs.org's own build of the pinned version (the same version the Windows install pins, server/agentNodePin.ts
@@ -28,6 +29,11 @@
 #   machine/sharedCaches.ts pinnedUv) once both programs are there, decided once per daemon start, and falls back to the
 #   computer's uv until then; the gh shim still uses the computer's gh. A failed placement only prints a WARNING and never
 #   changes the return code.
+# - shellcheck and gitleaks (w8987, `npm run prepush`'s two checks): koalaman's and gitleaks' own release builds of the pinned
+#   versions (server/uvGhPin.ts PINNED_SHELLCHECK, PINNED_GITLEAKS), at <root>/daemon/shellcheck-<version>/bin/shellcheck and
+#   <root>/daemon/gitleaks-<version>/bin/gitleaks, placed and kept the same way (a tar.gz each, so no xz is needed). The daemon
+#   puts their bin folders on agents' PATH (machine/sharedCaches.ts pinnedShellcheck, pinnedGitleaks), never on its own; a failed
+#   placement only prints a WARNING and never changes the return code.
 # - rustup and Rust (w7004): rustup-init 1.29.3 from static.rust-lang.org (server/rustPin.ts PINNED_RUSTUP), put at
 #   <root>/daemon/rust-<toolchain>/bin/rustup and never run in its installer mode; `rustup toolchain install` puts the one pinned
 #   toolchain (PINNED_RUST: 1.94.0, profile minimal, clippy and rustfmt) in <root>/daemon/rust-<toolchain>/rustup, with a
@@ -42,7 +48,7 @@
 # into a folder of other files, which worker.ts refuses). Tests: FF_TOOLS_NODE_BASE is a local folder holding the tarball
 # instead of https://nodejs.org/dist/<version>, and FF_TOOLS_NODE_ASSET="<tarball> <sha256>" replaces the pin;
 # FF_TOOLS_PYTHON_BASE and FF_TOOLS_PYTHON_ASSET the same for Python, FF_TOOLS_LFS_BASE and FF_TOOLS_LFS_ASSET for git-lfs,
-# FF_TOOLS_UV_BASE and FF_TOOLS_UV_ASSET for uv, FF_TOOLS_GH_BASE and FF_TOOLS_GH_ASSET for gh, FF_TOOLS_AGY_BASE and FF_TOOLS_AGY_ASSET for agy (w8014), FF_TOOLS_RUSTUP_BASE (a local
+# FF_TOOLS_UV_BASE and FF_TOOLS_UV_ASSET for uv, FF_TOOLS_GH_BASE and FF_TOOLS_GH_ASSET for gh, FF_TOOLS_AGY_BASE and FF_TOOLS_AGY_ASSET for agy (w8014), FF_TOOLS_SHELLCHECK_BASE and FF_TOOLS_SHELLCHECK_ASSET, FF_TOOLS_GITLEAKS_BASE and FF_TOOLS_GITLEAKS_ASSET for shellcheck and gitleaks (w8987), FF_TOOLS_RUSTUP_BASE (a local
 # folder holding <triple>/rustup-init) and FF_TOOLS_RUSTUP_ASSET="<triple> <sha256>" for rustup.
 
 FF_NODE_VERSION=v24.22.1
@@ -136,6 +142,39 @@ ff_agy_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer w
   esac
 }
 ff_agy_dir() { printf '%s/daemon/agy-%s' "${1%/}" "$FF_AGY_VERSION"; }
+FF_SHELLCHECK_VERSION=0.11.0
+# ShellCheck 0.11.0 matches CI's apt shellcheck on ubuntu-26.04 (vm-scripts.yml; w8987) and should move with it.
+# Its release archives (github.com/koalaman/shellcheck/releases/download/v0.11.0; server/uvGhPin.ts
+# PINNED_SHELLCHECK), each digest GitHub's own for the asset (the project publishes no checksum file), read and checked against
+# downloads 2026-12-10 (w8987). The tar.gz, not the tar.xz, so the unpack needs no xz. Each unpacks to shellcheck-v<version>/
+# holding shellcheck; it is placed as bin/shellcheck. Override: FF_TOOLS_SHELLCHECK_ASSET="<archive> <sha256>" (tests).
+ff_shellcheck_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer with no pinned build
+  local os=${1:-$(uname -s)} arch=${2:-$(uname -m)}
+  if [ -n "${FF_TOOLS_SHELLCHECK_ASSET:-}" ]; then echo "$FF_TOOLS_SHELLCHECK_ASSET"; return 0; fi
+  case "$os/$arch" in
+    Darwin/arm64) echo "shellcheck-v$FF_SHELLCHECK_VERSION.darwin.aarch64.tar.gz 339b930feb1ea764467013cc1f72d09cd6b869ebf1013296ba9055ab2ffbd26f" ;;
+    Darwin/x86_64) echo "shellcheck-v$FF_SHELLCHECK_VERSION.darwin.x86_64.tar.gz c2c15e08df0e8fbc374c335b230a7ee958c313fa5714817a59aa59f1aa594f51" ;;
+    Linux/x86_64) echo "shellcheck-v$FF_SHELLCHECK_VERSION.linux.x86_64.tar.gz b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6" ;;
+    Linux/aarch64 | Linux/arm64) echo "shellcheck-v$FF_SHELLCHECK_VERSION.linux.aarch64.tar.gz 68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc" ;;
+  esac
+}
+ff_shellcheck_dir() { printf '%s/daemon/shellcheck-%s' "${1%/}" "$FF_SHELLCHECK_VERSION"; }
+FF_GITLEAKS_VERSION=8.30.1
+# gitleaks 8.30.1's release archives (github.com/gitleaks/gitleaks/releases/download/v8.30.1; server/uvGhPin.ts PINNED_GITLEAKS),
+# each digest checked against the release's gitleaks_8.30.1_checksums.txt and the archive downloaded and matched 2026-12-10
+# (w8987). Each holds gitleaks at its top (with LICENSE and README.md); it is placed as bin/gitleaks. Override:
+# FF_TOOLS_GITLEAKS_ASSET="<archive> <sha256>" (tests).
+ff_gitleaks_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer with no pinned build
+  local os=${1:-$(uname -s)} arch=${2:-$(uname -m)} v=$FF_GITLEAKS_VERSION
+  if [ -n "${FF_TOOLS_GITLEAKS_ASSET:-}" ]; then echo "$FF_TOOLS_GITLEAKS_ASSET"; return 0; fi
+  case "$os/$arch" in
+    Darwin/arm64) echo "gitleaks_${v}_darwin_arm64.tar.gz b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5" ;;
+    Darwin/x86_64) echo "gitleaks_${v}_darwin_x64.tar.gz dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709" ;;
+    Linux/x86_64) echo "gitleaks_${v}_linux_x64.tar.gz 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" ;;
+    Linux/aarch64 | Linux/arm64) echo "gitleaks_${v}_linux_arm64.tar.gz e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080" ;;
+  esac
+}
+ff_gitleaks_dir() { printf '%s/daemon/gitleaks-%s' "${1%/}" "$FF_GITLEAKS_VERSION"; }
 FF_RUSTUP_VERSION=1.29.3
 FF_RUST_TOOLCHAIN=1.94.0
 # rustup-init 1.29.3 (static.rust-lang.org/rustup/archive/1.29.3/<triple>/rustup-init; server/rustPin.ts PINNED_RUSTUP, the same
@@ -447,6 +486,44 @@ ff_place_agy() { # root
   base=${FF_TOOLS_AGY_BASE:-https://github.com/google-antigravity/antigravity-cli/releases/download/$FF_AGY_VERSION}
   ff_place_pinned_tool 'Pinned agy' "$(ff_agy_dir "$root")" "$root/daemon/agy-package" "$archive" "$sha" "$base/$archive" '' ff_check_agy "$FF_AGY_VERSION" ff_arrange_agy
 }
+ff_check_shellcheck() { # dir -> prints its version; 0 if it is the pinned one
+  local v
+  v=$("$1/bin/shellcheck" --version 2>/dev/null | sed -n 's|^version: \([0-9][0-9.]*\).*|\1|p' | head -n 1) || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_SHELLCHECK_VERSION" ]
+}
+ff_arrange_shellcheck() { # unpacked -> its shellcheck moved to bin/shellcheck
+  [ -f "$1/shellcheck" ] && mkdir -p "$1/bin" && mv "$1/shellcheck" "$1/bin/shellcheck" && chmod 755 "$1/bin/shellcheck"
+}
+# The pinned ShellCheck in ROOT (w8987): 0 with it at <dir>/bin/shellcheck, 1 when it is not there. The daemon puts <dir>/bin on
+# agents' PATH (machine/sharedCaches.ts pinnedShellcheck), where `npm run prepush` finds it.
+ff_place_shellcheck() { # root
+  local root=${1%/} asset archive sha base
+  asset=$(ff_shellcheck_asset)
+  [ -n "$asset" ] || { ff_say "Pinned shellcheck: none for $(uname -s) $(uname -m); none is placed."; return 1; }
+  archive=${asset% *} sha=${asset#* }
+  base=${FF_TOOLS_SHELLCHECK_BASE:-https://github.com/koalaman/shellcheck/releases/download/v$FF_SHELLCHECK_VERSION}
+  ff_place_pinned_tool 'Pinned shellcheck' "$(ff_shellcheck_dir "$root")" "$root/daemon/shellcheck-package" "$archive" "$sha" "$base/$archive" "shellcheck-v$FF_SHELLCHECK_VERSION" ff_check_shellcheck "$FF_SHELLCHECK_VERSION" ff_arrange_shellcheck
+}
+
+ff_check_gitleaks() { # dir -> prints its version; 0 if it is the pinned one
+  local v
+  v=$("$1/bin/gitleaks" version 2>/dev/null | sed -n 's|^\([0-9][0-9.]*\)$|\1|p' | head -n 1) || v=''
+  printf '%s' "$v"
+  [ "$v" = "$FF_GITLEAKS_VERSION" ]
+}
+ff_arrange_gitleaks() { # unpacked -> its gitleaks moved to bin/gitleaks
+  [ -f "$1/gitleaks" ] && mkdir -p "$1/bin" && mv "$1/gitleaks" "$1/bin/gitleaks" && chmod 755 "$1/bin/gitleaks"
+}
+# The pinned gitleaks in ROOT (w8987): 0 with it at <dir>/bin/gitleaks, 1 when it is not there. On agents' PATH, as shellcheck.
+ff_place_gitleaks() { # root
+  local root=${1%/} asset archive sha base
+  asset=$(ff_gitleaks_asset)
+  [ -n "$asset" ] || { ff_say "Pinned gitleaks: none for $(uname -s) $(uname -m); none is placed."; return 1; }
+  archive=${asset% *} sha=${asset#* }
+  base=${FF_TOOLS_GITLEAKS_BASE:-https://github.com/gitleaks/gitleaks/releases/download/v$FF_GITLEAKS_VERSION}
+  ff_place_pinned_tool 'Pinned gitleaks' "$(ff_gitleaks_dir "$root")" "$root/daemon/gitleaks-package" "$archive" "$sha" "$base/$archive" '' ff_check_gitleaks "$FF_GITLEAKS_VERSION" ff_arrange_gitleaks
+}
 
 ff_check_agent_python() { # dir -> prints its version; 0 if it is the pinned one with ssl, sqlite3 and uv's EXTERNALLY-MANAGED
   local v
@@ -602,6 +679,8 @@ ff_place_pinned() { # root
   ff_place_uv "$1" || true
   ff_place_gh "$1" || true
   ff_place_agy "$1" || true
+  ff_place_shellcheck "$1" || true
+  ff_place_gitleaks "$1" || true
   ff_place_agent_python "$1" || true
   ff_place_rust "$1" || true
 }
@@ -653,6 +732,9 @@ ff_tools() { # root
   ff_place_gh "$root" || true
   # Google's Antigravity CLI (w8014): placed, on agents' PATH by the daemon, never on the daemon's; a failure only warns.
   ff_place_agy "$root" || true
+  # ShellCheck and gitleaks (w8987), `npm run prepush`'s two checks: placed the same way, on agents' PATH by the daemon; a failure only warns.
+  ff_place_shellcheck "$root" || true
+  ff_place_gitleaks "$root" || true
   # The agents' python (w7004 step 6), through the pinned uv just placed: on agents' PATH, never the daemon's; a failure only warns.
   ff_place_agent_python "$root" || true
   # rustup and the Rust toolchain (w7004): placed on every machine, on no PATH; the baseline reads its rustc and cargo. A failure only warns.
