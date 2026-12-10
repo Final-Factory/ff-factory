@@ -7,8 +7,6 @@
   projects"), as a page's own tab row does; a press scrolls on and stops at a tab's edge. The Settings gear stays in
   sight at the bar's end while the tabs scroll under it. A phone showed "W" for Wingman with nothing to say the bar
   scrolls, and the gear was scrolled out of sight. Where the bar fits, nothing moved.
-- The Settings icon is a cog (it was a circle with rays, which read as a brightness switch): on the tab bar's Settings
-  button and on the Live view's "Knobs" button.
 - "Which project is this for?" shows your own message as text, at the question's size, with a rule on its left, and
   the reason on a line of its own under it, small and dim. Your message was the reason's grey and smaller than it.
   Cancel stands at the end of its row in every such panel.

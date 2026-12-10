@@ -3,6 +3,17 @@ import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHea
 import { ApiError, vaultApi } from '../api';
 import { toast, toastError } from '../store';
 
+
+/** w8986: a vault role in a person's words (the walk read "workers, standing" as jargon). */
+/** w8986: the vault key's state as a person reads it ("Key loaded" said nothing to one). */
+const KEY_WORDS: Record<string, string> = {
+  loaded: 'Unlocked: the portal can hand out what is saved here',
+  missing: 'Locked: the portal has no key to open the saved values',
+  unreadable: 'Locked: the portal cannot read its key file',
+  wrong: 'Locked: the key the portal has did not seal these values',
+};
+
+const ROLE_WORDS: Record<VaultRole, string> = { workers: 'worker runs', standing: "the portal's own agents", releases: 'release builds' };
 /**
  * The token vault (docs/vault.md, w512), in the settings dialog: an owner's only (anyone else gets a 403 and sees nothing).
  * A value is typed into a password field, sent once and never shown back: the list shows each entry's fingerprint and
@@ -50,12 +61,17 @@ function VaultBody() {
   return (
     <div className="field vault" data-testid="vault">
       <span>Token vault</span>
+      <div className="settings-intro">
       <p className="small dim">
-        The secrets worker runs get from the portal (docs/vault.md): Claude tokens, picked per run by plan headroom on machines set to take them, and the other
-        tokens granted to a machine. Values are never shown back. On the VM, <span className="mono">sudo fffctl vault</span> does the same.
+        The keys the portal&apos;s work signs in with: Claude tokens, and the other tokens a computer is given. A saved value is never shown again.
       </p>
+      <details className="small dim" data-testid="vault-how">
+        <summary>How it works</summary>
+        Each run takes a Claude token with room left on its plan, on the computers set to take it (docs/vault.md). On the portal&apos;s server, <span className="mono">sudo fffctl vault</span> does the same as this page.
+      </details>
+      </div>
       <p className={`small ${s.key === 'loaded' ? 'tone-green' : 'tone-amber'}`} data-testid="vault-key">
-        Key {s.key}
+        {KEY_WORDS[s.key] ?? `Key ${s.key}`}
         {s.why ? `: ${s.why}` : ''}
       </p>
       {view.entries.length ? (
@@ -144,12 +160,12 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
         )}
       </div>
       <div className="small dim">
-        {e.share === 'owner' ? `${owner}'s own work only` : `any run${owner ? ` (${owner}'s)` : ''}`}; {e.roles.join(', ')} on {e.machines.join(', ')}
-        {e.disabled ? '; disabled' : ''}; {e.rotatedAt ? `rotated ${e.rotatedAt.slice(0, 10)}` : `added ${e.createdAt.slice(0, 10)}`}
+        {e.share === 'owner' ? `${owner}'s own work only` : `any run${owner ? ` (${owner}'s)` : ''}`} · for {e.roles.map((r) => ROLE_WORDS[r] ?? r).join(' and ')} · on {e.machines.includes('*') ? 'every computer' : e.machines.join(', ')}
+        {e.disabled ? ' · disabled' : ''} · {e.rotatedAt ? `rotated ${e.rotatedAt.slice(0, 10)}` : `added ${e.createdAt.slice(0, 10)}`}
       </div>
       {e.kind === 'claude' && claude && (
-        <div className={`small ${claude.refused ? 'tone-red' : 'dim'}`} data-testid={`vault-state-${e.name}`}>
-          <span className="mono">{claude.label}</span> {claude.refused ? `Claude refuses this token (since ${claude.refused.at.slice(0, 16).replace('T', ' ')}Z): ${claude.refused.why}. No job starts on it until an owner clears the mark (Refresh usage) or the token is rotated.` : claude.text}
+        <div className={`small ${claude.refused ? 'tone-red' : 'dim'}`} data-testid={`vault-state-${e.name}`} title={claude.label}>
+          {claude.refused ? `Claude refuses this token (since ${claude.refused.at.slice(0, 16).replace('T', ' ')}Z): ${claude.refused.why}. No job starts on it until an owner clears the mark (Refresh usage) or the token is rotated.` : claude.text}
         </div>
       )}
       {e.kind === 'github' && <GithubHealth h={github} name={e.name} />}
@@ -212,8 +228,9 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
         <button className="btn btn-ghost btn-sm" onClick={() => void onChange(api.vaultUpdate(e.name, { disabled: !e.disabled }), `${e.disabled ? 'enabled' : 'disabled'} ${e.name}`)}>
           {e.disabled ? 'Enable' : 'Disable'}
         </button>
-        <button className="btn btn-ghost btn-sm danger-hover" onClick={() => (sure ? void onChange(api.vaultRemove(e.name), `removed ${e.name}`) : setSure(true))}>
-          {sure ? 'Really remove?' : 'Remove'}
+        {/* w8986: the one action that cannot be undone is set apart and red, not one more grey word beside Rotate. */}
+        <button className="btn btn-sm btn-danger-quiet vault-remove" data-testid={`vault-remove-${e.name}`} onClick={() => (sure ? void onChange(api.vaultRemove(e.name), `removed ${e.name}`) : setSure(true))}>
+          {sure ? 'Really remove? It cannot be undone' : 'Remove'}
         </button>
       </div>
       )}

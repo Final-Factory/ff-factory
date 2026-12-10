@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { NOTIFY_KINDS, type AppVersion } from '../../../shared/types';
 import { disablePush, enableInTab, enablePush, pushMode, setPref, testNotification, usePush } from '../notify';
 import { api } from '../api';
@@ -113,6 +113,12 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
   );
 }
 
+const PORTAL_SECTIONS = [
+  { id: 'vault', name: 'Token vault' },
+  { id: 'people-admin', name: 'Projects & People' },
+  { id: 'devices', name: 'Devices' },
+];
+
 /**
  * w8937 (docs/multi-project.md §8): the portal's own settings, the master settings, for who manages the portal (the admin
  * and, w8944, who holds the portal grant). They open from the All projects view: the portal's vault with its lending and
@@ -120,10 +126,35 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
  * caller, so an owner of one project sees no other project's people (multi-project.md §3.2, F4).
  */
 export function PortalSettingsModal({ onClose }: { onClose: () => void }) {
+  // w8986: the sheet is long; a row of its sections at the top jumps to each. A section the caller is not answered never
+  // draws, so the row lists only the ones that did (watched as they load).
+  const sheet = useRef<HTMLDivElement>(null);
+  const [shown, setShown] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    const el = sheet.current;
+    if (!el) return;
+    const read = () => {
+      const next = PORTAL_SECTIONS.filter((x) => el.querySelector(`[data-testid="${x.id}"]`));
+      setShown((old) => (old.length === next.length && old.every((x, i) => x.id === next[i].id) ? old : next));
+    };
+    read();
+    const watch = new MutationObserver(read);
+    watch.observe(el, { childList: true, subtree: true });
+    return () => watch.disconnect();
+  }, []);
   return (
     <Modal title="Portal settings" onClose={onClose} wide>
-      <div className="form portal-settings" data-testid="portal-settings">
+      <div className="form portal-settings" data-testid="portal-settings" ref={sheet}>
         <p className="dim small">Settings for the whole portal, every project. Each project’s own settings are in its tab.</p>
+        {shown.length > 1 ? (
+          <nav className="settings-nav" aria-label="Sections" data-testid="portal-settings-nav">
+            {shown.map((x) => (
+              <button key={x.id} type="button" className="btn btn-sm btn-ghost" onClick={() => sheet.current?.querySelector(`[data-testid="${x.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+                {x.name}
+              </button>
+            ))}
+          </nav>
+        ) : null}
         <VaultSettings where="hub" />
         <PeopleSettings />
         <DeviceSettings />

@@ -40,6 +40,27 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
       });
       w.loadingWatch.observe(document.body, { childList: true, subtree: true });
     });
+  // The page's own clock, apart from the probe's round trips and checks (w8913: the live probe on 080b8ae measured a tab
+  // opened again up ~300 ms after its click, with its kept page drawn in the click's own task): from the click to the next
+  // frame after the project's page is up (its tab lit, its sidebar, not "not running", no sign-in card).
+  const watchDrawn = async (p: string) =>
+    await page.evaluate((p) => {
+      const w = window as unknown as { tabClicked?: number; tabDrawn?: number; drawnWatch?: MutationObserver };
+      w.tabClicked = w.tabDrawn = undefined;
+      w.drawnWatch?.disconnect();
+      addEventListener('click', () => (w.tabClicked = performance.now()), { capture: true, once: true });
+      const up = () =>
+        !!document.querySelector(`[data-testid="project-tab-${p}"][aria-current="page"]`) &&
+        !!document.querySelector('.sidebar') &&
+        !document.querySelector('[data-testid="project-down"]') &&
+        !document.querySelector('.login-card');
+      const watch = (w.drawnWatch = new MutationObserver(() => {
+        if (w.tabClicked === undefined || !up()) return;
+        watch.disconnect();
+        requestAnimationFrame(() => (w.tabDrawn = performance.now()));
+      }));
+      watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current'] });
+    }, p);
   const sawLoading = async () =>
     await page.evaluate(() => {
       const w = window as unknown as { sawLoading?: boolean; loadingWatch?: MutationObserver };
@@ -60,13 +81,19 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
       const again = i === projects.length - 1;
       // Back on a tab it had open: its chat is drawn from what the page kept, never "Loading the conversation…" again.
       if (again) await watchLoading();
+      await watchDrawn(p);
       const t0 = Date.now();
       await page.getByTestId(`project-tab-${p}`).click();
       await expect(page).toHaveURL(urlOf(p));
       await signedIn(p);
       const shown = Date.now() - t0;
       await chatShown(p);
-      console.log(`measured: ${p}${again ? ' again' : ''}: its page up ${shown} ms and its chat ${Date.now() - t0} ms after its tab was clicked`);
+      const chat = Date.now() - t0;
+      const inPage = await page.evaluate(() => {
+        const w = window as unknown as { tabClicked?: number; tabDrawn?: number };
+        return w.tabClicked !== undefined && w.tabDrawn !== undefined ? Math.round(w.tabDrawn - w.tabClicked) : undefined;
+      });
+      console.log(`measured: ${p}${again ? ' again' : ''}: its page up ${shown} ms and its chat ${chat} ms after its tab was clicked; in the page, on screen ${inPage ?? '?'} ms after the click`);
       if (again) expect(await sawLoading(), `${p}: its chat drawn at once, no "Loading the conversation…"`).toBe(false);
       await still(`tab-${p}`);
     }

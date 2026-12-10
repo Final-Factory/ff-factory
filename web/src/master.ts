@@ -294,6 +294,11 @@ const project = (id: string) => {
 };
 
 /** The person's words, unchanged, to their own orchestrator in that project (its /message, as its own chat box sends). */
+/** w8983: the whole text of a chat line the poll sent cut at LINE_MAX, read from its own project. */
+export async function readWholeLine(base: string, seq: number): Promise<string> {
+  return (await call<{ text: string }>('GET', projectApi(base, `/for-me/line?seq=${seq}`))).text;
+}
+
 export async function sendTo(
   id: string,
   text: string,
@@ -327,6 +332,16 @@ export async function answerAsk(id: string, sessionId: string, seq: number, choi
   const p = project(id);
   await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/answer`), { seq, choice, clientId: crypto.randomUUID() });
   heat(id);
+  void readOne(id, true);
+}
+
+/**
+ * A worker's permission prompt allowed or denied in its project (w8979), through that project's own route, as its own
+ * Waiting tab's Allow and Deny answer it (w8913: never another project's route).
+ */
+export async function decidePermission(id: string, sessionId: string, requestId: string, allow: boolean): Promise<void> {
+  const p = project(id);
+  await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/permission`), { requestId, allow });
   void readOne(id, true);
 }
 

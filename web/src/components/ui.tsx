@@ -63,13 +63,11 @@ const PATHS: Record<IconName, ReactNode> = {
   tools: <path d="M14.7 6.3a4 4 0 0 0-5.4 5.1L4.5 16.2a1.8 1.8 0 0 0 2.5 2.5l4.8-4.8a4 4 0 0 0 5.1-5.4l-2.4 2.4-2.1-.4-.4-2.1z" />,
   arrowDown: <path d="M12 5v14M6.5 13.5L12 19l5.5-5.5" />,
   bulb: <path d="M9.5 18h5M10.5 21h3M12 3.5a5.5 5.5 0 0 0-3.3 9.9c.6.5.9 1.1.9 1.9V16h4.8v-.7c0-.8.3-1.4.9-1.9A5.5 5.5 0 0 0 12 3.5z" />,
-  // w8938: a cog, a ring of six teeth round a hole. The glyph before it (a ring with eight loose rays) read as a sun or
-  // a brightness switch at 16 px, and on a phone it is all the Portal settings button shows. Six teeth, not eight: at
-  // 14 and 16 px on a 1x screen eight run together into a second ring.
   settings: (
     <>
-      <path d="M9.9 5.8l.2-2.9h3.8l.2 2.9a6.6 6.6 0 0 1 2.2 1.2l2.6-1.2 1.9 3.3-2.3 1.6a6.6 6.6 0 0 1 0 2.6l2.3 1.6-1.9 3.3-2.6-1.2a6.6 6.6 0 0 1-2.2 1.2l-.2 2.9h-3.8l-.2-2.9a6.6 6.6 0 0 1-2.2-1.2l-2.6 1.2-1.9-3.3 2.3-1.6a6.6 6.6 0 0 1 0-2.6L3.2 9.1l1.9-3.3L7.7 7a6.6 6.6 0 0 1 2.2-1.2z" />
-      <circle cx="12" cy="12" r="2.8" />
+      {/* w8986: a gear (Lucide's "settings", ISC); the rays read as a sun, a light/dark switch (w8938). */}
+      <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+      <circle cx="12" cy="12" r="3" />
     </>
   ),
   monitor: (
