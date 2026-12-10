@@ -236,8 +236,8 @@ test('noneAnswers: the empty chat asks for no message while no project can take 
   assert.equal(noneAnswers([up('Final Factory'), stopped('Wingman')]), null);
   assert.equal(noneAnswers([{ name: 'Wingman', loaded: false }]), null);
   assert.equal(noneAnswers([]), null);
-  assert.deepEqual(noneAnswers([stopped('Final Factory'), stopped('Wingman')]), { title: 'None of your projects is answering', note: 'Final Factory and Wingman are not running. This page keeps trying. A message sent before one of them answers comes back to the box.' });
-  assert.deepEqual(noneAnswers([silent('Wingman')]), { title: 'Wingman is not answering', note: 'Wingman did not answer. This page keeps trying. A message sent before it answers comes back to the box.' });
+  assert.deepEqual(noneAnswers([stopped('Final Factory'), stopped('Wingman')]), { title: 'None of your projects is answering', note: "Final Factory and Wingman are not running. This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once one of them answers." });
+  assert.deepEqual(noneAnswers([silent('Wingman')]), { title: 'Wingman is not answering', note: "Wingman did not answer. This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once it answers." });
 });
 
 test('waitingNone: "nothing waits on you" is said only of projects that answered', () => {
@@ -252,7 +252,7 @@ test('waitingNone: "nothing waits on you" is said only of projects that answered
   assert.equal(clear.note, 'Questions, approvals and permission prompts from every project land here the moment an agent asks.');
   assert.equal(waitingNone([up('Wingman')]).note, 'Questions, approvals and permission prompts from Wingman land here the moment an agent asks.');
   // No project: nothing waits, and no project is said to be watched (the plain check, not the green one).
-  assert.deepEqual(waitingNone([]), { tone: 'partial', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' });
+  assert.deepEqual(waitingNone([]), { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' });
   // One answered, one did not: the claim names the one that answered, and the other is named with what happens next.
   const partial = waitingNone([up('Final Factory'), stopped('Wingman')]);
   assert.deepEqual(partial, { tone: 'partial', title: 'Nothing waits on you in Final Factory', note: 'Wingman is not running. What waits on you there shows once it answers.' });

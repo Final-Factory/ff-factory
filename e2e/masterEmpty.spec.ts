@@ -123,7 +123,7 @@ test.describe('the All projects view with nothing in it', () => {
     // the chat would say the same again), and what a message sent now does.
     const start = page.getByTestId('master-empty');
     await expect(start.getByRole('heading', { name: 'None of your projects is answering' })).toBeVisible();
-    await expect(start.locator('p')).toHaveText('Final Factory and Wingman are not running. This page keeps trying. A message sent before one of them answers comes back to the box.');
+    await expect(start.locator('p')).toHaveText("Final Factory and Wingman are not running. This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once one of them answers.");
     await expect(start.locator('.suggest')).toHaveCount(0);
     await expect(page.getByTestId('master-down')).toHaveCount(0);
     // The box stays (a draft is never taken away), and its grey words no longer promise a project.

@@ -124,7 +124,13 @@ export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: 
         </>
       )}
       <p className="small dim">
-        Its page: <span className="mono">/p/{slug || '…'}/</span>. Only you see it until you give people a role in it (Settings, Projects &amp; People).
+        {/* Before an id is typed "/p/…/" said nothing (w8938's critic): the address shows once there is one. */}
+        {slug ? (
+          <>
+            Its page: <span className="mono">/p/{slug}/</span>.{' '}
+          </>
+        ) : null}
+        Only you see it until you give people a role in it (Settings, Projects &amp; People).
       </p>
       <div className="project-new-actions">
         <button type="submit" className="btn btn-sm btn-primary" disabled={busy || !name.trim() || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(slug) || !remoteOk}>

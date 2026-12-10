@@ -14,6 +14,9 @@
 - A login that holds no project reads "No project yet". Who may add one gets an "Add a project" button, and the form
   opens right where it was pressed; nobody gets a message box that goes nowhere. With one project the box reads
   "Message Final Factory", and the "To" pill, which had nothing to pick then, is gone.
+- The "To" pill in the box is as wide as the name it shows. On a phone it was 190 px wide for "To Any project", and
+  wider still when a project read "(not running)". A login with no project sees a folder over "Nothing waits on you",
+  not a tick, and the add form on the page is headed "New project" like the one under the bar's +.
 - A question waiting on you shows its count in the project's amber badge on the "Waiting on you" title, and on a phone
   on the switch, where a grey "(1)" was the only sign of it.
 - The new project form: its example names read "e.g. Legal" (they looked like values already filled in), the name

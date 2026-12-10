@@ -64,7 +64,7 @@ export function MasterView() {
         {/* w8938: the project's own "Nothing waits on you" (WaitingPanel), said only of the projects that answered. */}
         {cards.length === 0 ? (
           <div className={`wp-empty master-none ${nothing.tone}`} data-testid="master-none">
-            <div className="wp-empty-icon">{nothing.tone === 'reading' ? <span className="spinner" /> : <Icon name={nothing.tone === 'unread' ? 'alert' : 'check'} size={22} />}</div>
+            <div className="wp-empty-icon">{nothing.tone === 'reading' ? <span className="spinner" /> : <Icon name={nothing.tone === 'unread' ? 'alert' : nothing.tone === 'empty' ? 'folder' : 'check'} size={22} />}</div>
             <strong>{nothing.title}</strong>
             {nothing.note ? <p className="dim small">{nothing.note}</p> : null}
           </div>
@@ -254,6 +254,10 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const toChip = (
     <label className={`master-to${shown ? ' on' : ''}${replyKey ? ' locked' : ''}`} title={replyKey ? "A reply goes to its message's project" : 'Which project the message goes to; a reply goes to its message’s project'}>
       <span className="master-to-label">To</span>
+      {/* The pill is as wide as the name it shows: the select lies over it, unseen, and a phone still gets its own picker. */}
+      <span className="master-to-value" aria-hidden>
+        {shown ? (projects.find((p) => p.id === shown)?.name ?? shown) : 'Any project'}
+      </span>
       <select value={shown} onChange={(e) => setTo(e.target.value)} disabled={!!replyKey} aria-label="Send to" data-testid="master-to">
         <option value="">Any project</option>
         {projects.map((p) => (
@@ -338,6 +342,8 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
                           get on, or look for the form under it at the other end of the page. */}
                       {mayAdd && adding === 'page' ? (
                         <div className="master-add" role="group" aria-label="Add a project" data-testid="master-add-form">
+                          {/* The same title as under the bar's +: one form, one look. */}
+                          <h3>New project</h3>
                           <NewProjectForm
                             autoFocus
                             onCancel={() => setAddingProject(false)}

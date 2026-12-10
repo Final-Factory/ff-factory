@@ -195,7 +195,7 @@ export function unreadNote(projects: readonly ReadProject[]): string {
 export function noneAnswers(projects: readonly ReadProject[]): { title: string; note: string } | null {
   if (!projects.length || projects.some((p) => !p.error)) return null;
   const one = projects.length === 1;
-  return { title: one ? `${projects[0].name} is not answering` : 'None of your projects is answering', note: `${unreadSentence(projects)} This page keeps trying. A message sent before ${one ? 'it answers' : 'one of them answers'} comes back to the box.` };
+  return { title: one ? `${projects[0].name} is not answering` : 'None of your projects is answering', note: `${unreadSentence(projects)} This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once ${one ? 'it answers' : 'one of them answers'}.` };
 }
 
 /**
@@ -213,7 +213,7 @@ export function masterPlaceholder(projects: readonly ReadProject[]): string {
  * nothing waits in those. unread: none answered, so nothing is known.
  */
 export interface WaitingNone {
-  tone: 'reading' | 'clear' | 'partial' | 'unread';
+  tone: 'reading' | 'clear' | 'partial' | 'unread' | 'empty';
   title: string;
   note: string;
 }
@@ -226,7 +226,7 @@ export function waitingNone(projects: readonly ReadProject[], known = true): Wai
   if (!known || projects.some((p) => !p.loaded)) return { tone: 'reading', title: 'Reading your projects…', note: '' };
   // No project: nothing waits, and no project is said to be watched. The plain check: the green one is for projects
   // that answered.
-  if (!projects.length) return { tone: 'partial', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };
+  if (!projects.length) return { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };
   const down = unreadSentence(projects);
   if (!down) return { tone: 'clear', title: 'Nothing waits on you', note: `Questions, approvals and permission prompts from ${projects.length === 1 ? projects[0].name : 'every project'} land here the moment an agent asks.` };
   const read = projects.filter((p) => !p.error).map((p) => p.name);

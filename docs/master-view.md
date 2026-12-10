@@ -240,8 +240,10 @@ it.
   it was pressed (`master-add-form`; `setAddingProject` in web/src/master.ts keeps it and the bar's + from both being
   open). With one project the box names it and the To pill, with nothing to pick, is not shown. The Waiting list with
   no card is `waitingNone`: "Nothing waits on you" is said only of projects whose read answered (reading, clear,
-  partial, unread): the green check when all did, a plain check when some did or there is no project, amber when none
-  did. The count of cards stands on the title and on the phone's switch in the project's own amber badge (`wp-count`). `unreadNote` stands under the cards when another project could not be read. On a
+  partial, unread, empty): the green check when all did, a plain check when some did, amber when none did, and a folder
+  with no tick for a login that holds no project (nothing was checked, so nothing is all clear). The To pill
+  (`master-to`) shows the chosen name in `master-to-value` and is as wide as it; its select lies over the pill unseen,
+  so a tap anywhere on it opens the browser's own picker, and the pill no longer grows with its longest option. The count of cards stands on the title and on the phone's switch in the project's own amber badge (`wp-count`). `unreadNote` stands under the cards when another project could not be read. On a
   phone, where the chat's head is hidden, `master-down` names the project that does not answer, and the pane's own
   "Waiting on you" title is kept for a screen reader only, since the switch over it says the same.
   e2e/masterEmpty.spec.ts.
