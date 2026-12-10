@@ -241,7 +241,7 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
                 );
               const words = rowWords(app, it);
               return (
-                <button key={it.key} className="wp-row" data-key={it.key} data-testid={`wp-row-${it.key}`} onClick={() => openWait(it.key)}>
+                <button key={it.key} className={`wp-row${it.holds ? ' wp-row-holding' : ''}`} data-key={it.key} data-testid={`wp-row-${it.key}`} onClick={() => openWait(it.key)}>
                   <span className="wp-row-body">
                     <span className="wp-row-q">{words.question}</span>
                     <span className="wp-row-meta small">

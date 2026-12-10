@@ -213,10 +213,19 @@ test('w8983: a project’s own Waiting page', async ({ page }) => {
   await page.goto('/#/waiting');
   const panel = page.getByTestId('waiting-panel');
   await expect(panel.getByTestId('waiting-panel-count')).not.toHaveText('0');
+  // Item 3 (the critic's round 2): amber down the left edge means "a worker waits", shut or open, and never only "open".
+  const edges = (sel: string) =>
+    panel.locator(sel).evaluateAll((els) => els.map((e) => [e.textContent!.includes('A worker waits'), getComputedStyle(e).borderLeftWidth]));
+  await expect(panel.locator('[data-testid^="wp-row-"]').first()).toBeVisible();
+  const rows = await edges('[data-testid^="wp-row-"]');
+  expect(rows.some(([holds]) => holds)).toBe(true);
+  for (const [holds, width] of rows) expect(width).toBe(holds ? '3px' : '1px');
   const row = panel.locator('[data-testid^="wp-row-"]').first();
   await row.click();
   const card = panel.locator('[data-testid^="wp-open-"] .qc');
   await expect(card).toBeVisible();
+  const [[holds, width]] = await edges('[data-testid^="wp-open-"] .qc');
+  expect(width).toBe(holds ? '3px' : '1px');
   await expectOrder(card, ['qc-question', 'qc-send', 'qc-context', 'qc-details']);
   const inset = (await card.boundingBox())!.x - (await panel.locator('.wp-scroll').boundingBox())!.x;
   expect(Math.round(inset)).toBe(16);

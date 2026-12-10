@@ -8697,10 +8697,16 @@ a.wc-pr:hover {
   scroll-margin-top: var(--s-2);
 }
 
-/* The open card: an amber bar down its left edge. */
+/* The open card. Amber down the left edge means a worker waits on it (w8983 item 3), as in All projects, so the open
+   card has it only when one does (QuestionCard's .qc-holding), not for being open. */
 .wp-open > * {
   margin: 0;
-  border-left: 3px solid var(--amber) !important;
+}
+
+/* A shut row a worker waits on: the same amber edge as its open card, the 2 px it adds taken off the padding. */
+.wp-row.wp-row-holding {
+  border-left: 3px solid var(--amber);
+  padding-left: calc(var(--s-3) - 2px);
 }
 
 .wp-deleg {
