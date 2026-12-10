@@ -225,7 +225,7 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
               .map((m) => (
                 <option key={m.id} value={m.id} disabled={!!m.refusal} title={m.refusal}>
                   {m.id}
-                  {m.refusal ? (m.refusal.includes('offline') ? ' (offline)' : m.refusal.startsWith('no machine') ? ' (not enrolled)' : ' (its daemon cannot run a project yet)') : ''}
+                  {m.refusal ? (m.refusal.includes('offline') ? ' (offline)' : m.refusal.startsWith('no machine') ? ' (not enrolled)' : ' (cannot take one yet)') : ''}
                 </option>
               ))}
           </select>

@@ -7415,7 +7415,21 @@ a.wc-pr:hover {
 .vault-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 /* w8986: Remove cannot be undone: red, and set apart at the row's end from the routine actions. */
 .vault-actions .vault-remove { margin-left: auto; }
-.settings-nav { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+/* w8986: the sheet's row of sections stays at its top while it scrolls, set off from the sections' own buttons. */
+.settings-nav {
+  position: sticky;
+  top: -4px;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: 0 -18px;
+  padding: var(--s-2) 18px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 -24px 0 var(--panel);
+}
+.settings-nav .btn { color: var(--accent); }
 .settings-intro { display: flex; flex-direction: column; gap: 4px; }
 .settings-intro > p { margin: 0; }
 .btn-danger-quiet { background: transparent; color: var(--red); border-color: rgba(255, 95, 95, 0.45); }
@@ -8927,6 +8941,7 @@ a.wc-pr:hover {
   flex: 1 1 130px;
   width: auto;
   min-width: 0;
+  max-width: 100%;
 }
 .project-machine-new label {
   display: inline-flex;

@@ -177,4 +177,10 @@ test('Portal settings (w8986): a row of sections, a computer picker, plain vault
   if (enrolled.length) await expect(form.locator('select option').first()).toHaveText('Pick a computer…');
   else await expect(form.locator('input[placeholder^="a computer\'s id"]')).toBeVisible();
   await expect(form.getByRole('button', { name: 'Assign' })).toHaveClass(/btn-primary/);
+  // The picker stays inside the sheet, on a phone too (the first cut ran it to the sheet's edge).
+  await form.scrollIntoViewIfNeeded();
+  const [f, admin] = [await form.boundingBox(), await sheet.getByTestId('people-admin').boundingBox()];
+  expect(f!.x + f!.width).toBeLessThanOrEqual(admin!.x + admin!.width + 1);
+  // The row of sections stays at the sheet's top while it scrolls.
+  await expect(nav).toBeInViewport();
 });
