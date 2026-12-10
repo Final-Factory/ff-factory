@@ -1,4 +1,4 @@
-import { type CSSProperties, Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
 import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
@@ -101,7 +101,6 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
   const [jump, setJump] = useState<'none' | 'far' | 'new'>('none');
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
   // Each project speaks in its own colour, kept by its place in the tab bar.
-  const hues = useMemo(() => new Map(projects.map((p, i) => [p.id, HUES[i % HUES.length]])), [projects]);
   const now = Date.now();
   const live = projects.filter((p) => !p.error);
 
@@ -238,7 +237,7 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
                       <span>{!prev || new Date(l.at).toDateString() !== new Date(prev.at).toDateString() ? fmtDivider(l.at, now) : fmtClock(l.at)}</span>
                     </div>
                   )}
-                  <MasterLine l={l} head={head} hue={hues.get(l.p.id) ?? HUES[0]} onReply={reply} />
+                  <MasterLine l={l} head={head} onReply={reply} />
                 </Fragment>
               );
             })}
@@ -287,7 +286,6 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
 }
 
 /** A project's colour in the chat: its name, its initials and the line under your message to it. */
-const HUES = ['var(--blue)', 'var(--green)', 'var(--violet)', '#4fd1c5', '#f472b6', 'var(--accent-2)'];
 /** A quiet spell that starts a new time line, as in the project chat (Transcript's GAP_MS). */
 const GAP_MS = 15 * 60_000;
 
@@ -305,7 +303,7 @@ const initials = (name: string) =>
  * went to under it, an orchestrator's as prose under its project's name where the speaker changes, a notice as a quiet
  * row. Reply floats at the corner on hover, or once the line is tapped on a touch screen, as in the project chat.
  */
-const MasterLine = memo(function MasterLine({ l, head, hue, onReply }: { l: Line; head: boolean; hue: string; onReply: (l: Line) => void }) {
+const MasterLine = memo(function MasterLine({ l, head, onReply }: { l: Line; head: boolean; onReply: (l: Line) => void }) {
   const host = useActionsHost(l.from === 'orchestrator');
   const time = (
     <time dateTime={l.at} title={new Date(l.at).toLocaleString()}>
@@ -314,11 +312,10 @@ const MasterLine = memo(function MasterLine({ l, head, hue, onReply }: { l: Line
   );
   const testId = `master-line-${l.p.id}-${l.seq}`;
   const where = `${l.p.id}:${l.seq}`;
-  const style = { '--pc': hue } as CSSProperties;
   if (l.from === 'person') {
     const v = personMessageView(l.text);
     return (
-      <div className="msg msg-user master-msg-user" style={style} data-testid={testId} data-line={where}>
+      <div className="msg msg-user master-msg-user" data-testid={testId} data-line={where}>
         <div className="msg-user-body">
           {v.quote && (
             <span className="reply-quote master-quote">
@@ -345,7 +342,7 @@ const MasterLine = memo(function MasterLine({ l, head, hue, onReply }: { l: Line
   }
   if (l.from === 'notice') {
     return (
-      <details className="master-notice" style={style} data-testid={testId} data-line={where}>
+      <details className="master-notice" data-testid={testId} data-line={where}>
         <summary>
           <Icon name="info" size={13} />
           <span className="master-project">{l.p.name}</span>
@@ -362,7 +359,7 @@ const MasterLine = memo(function MasterLine({ l, head, hue, onReply }: { l: Line
   const fy = splitForYou(l.text);
   const forYou = !!l.forYou || fy.forYou;
   return (
-    <div className={`msg msg-assistant master-msg${head || forYou ? ' master-run' : ''}${forYou ? ' for-you' : ''}${host.open ? ' actions-open' : ''}`} style={style} data-testid={testId} data-line={where} ref={host.ref} onClick={host.onClick}>
+    <div className={`msg msg-assistant master-msg${head || forYou ? ' master-run' : ''}${forYou ? ' for-you' : ''}${host.open ? ' actions-open' : ''}`} data-testid={testId} data-line={where} ref={host.ref} onClick={host.onClick}>
       <div className="msg-actions" role="toolbar" aria-label="Message actions">
         <button
           type="button"

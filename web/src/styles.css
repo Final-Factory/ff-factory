@@ -8977,11 +8977,11 @@ a.wc-pr:hover {
   line-height: 1.6;
 }
 
-/* The project of a line: the same small pill on every line, the person's and the orchestrators'. */
-/* A project's name in its own colour (--pc, MasterView's HUES): over its orchestrator's run, under your message to it. */
+/* A project's name, plain like a sender in the project chat (critic r2: one colour per project clashed with the portal's
+   orange and with the project's pill elsewhere): over its orchestrator's run, under your message to it. */
 .master-project {
   font-weight: 650;
-  color: var(--pc, var(--text-2));
+  color: var(--text);
   white-space: nowrap;
 }
 
@@ -9008,7 +9008,7 @@ a.wc-pr:hover {
 /* The message you hover or tap is lit, and its Reply sits inside its own corner (critic r2: a button floating between two
    messages could belong to either). */
 .master-msg.msg-assistant {
-  padding: var(--s-1) var(--s-2);
+  padding: var(--s-2);
   margin-inline: calc(-1 * var(--s-2));
   border-radius: var(--radius);
 }
@@ -9028,11 +9028,18 @@ a.wc-pr:hover {
   right: var(--s-1);
 }
 
-/* A phone's 44 px button would cover the first line inside the message: it sits on the lit message's top edge instead. */
+/* A phone's 44 px button would cover the first line: on a tap it is a row at the foot of the lit message, inside it. */
 @media (hover: none) {
+  .master-msg.actions-open {
+    display: flex;
+    flex-direction: column;
+  }
+
   .master-msg > .msg-actions {
-    top: -26px;
-    right: var(--s-2);
+    position: static;
+    order: 9;
+    align-self: flex-end;
+    margin-top: var(--s-1);
   }
 }
 
@@ -9043,8 +9050,9 @@ a.wc-pr:hover {
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--pc) 20%, transparent);
-  color: var(--pc);
+  background: var(--panel-3);
+  border: 1px solid var(--border-2);
+  color: var(--text-2);
   font-size: 11px;
   font-weight: 750;
   letter-spacing: 0.02em;
