@@ -388,12 +388,12 @@ export const api = {
   runStanding: (id: string) => request<{ note: string }>('POST', at(`/api/standing/${enc(id)}/run`)),
   stopStanding: (id: string) => request<{ note: string }>('POST', at(`/api/standing/${enc(id)}/stop`)),
   pauseStanding: (id: string, pause: boolean) => request<StandingAgent>('POST', at(`/api/standing/${enc(id)}/${pause ? 'pause' : 'resume'}`)),
-  voiceStatus: () => request<VoiceStatus>('GET', at('/api/voice')),
+  voiceStatus: () => request<VoiceStatus>('GET', hub('/api/voice')),
   /** `tts`: voice mode is starting; load text-to-speech as well. */
-  voiceWarm: (tts = false) => request<VoiceStatus>('POST', at('/api/voice/warm'), { tts }),
+  voiceWarm: (tts = false) => request<VoiceStatus>('POST', hub('/api/voice/warm'), { tts }),
   /** Text -> WAV bytes from local Kokoro. */
   voiceSpeak: async (text: string, voice?: string, speed?: number, signal?: AbortSignal): Promise<ArrayBuffer> => {
-    const res = await fetch(at('/api/voice/tts'), {
+    const res = await fetch(hub('/api/voice/tts'), {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -410,9 +410,9 @@ export const api = {
     }
     return res.arrayBuffer();
   },
-  voiceInstall: () => request<VoiceStatus>('POST', at('/api/voice/install')),
+  voiceInstall: () => request<VoiceStatus>('POST', hub('/api/voice/install')),
   /** `audio`: base64 of a 16 kHz mono 16-bit WAV. */
-  voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', at('/api/voice/transcribe'), { audio, ...opts }),
+  voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', hub('/api/voice/transcribe'), { audio, ...opts }),
   decideDelegation: (id: string, approve: boolean, note?: string) =>
     request<DelegationRequest>('POST', at(`/api/delegations/${enc(id)}/${approve ? 'approve' : 'reject'}`), { note }),
   /** "Start now" (w527): approves a pending one, and asks the dispatcher to start its ledger request ahead of the queue. */
