@@ -649,11 +649,16 @@ clean-up pass could act. So before `takeLocked` hands a slot over (before any re
   build cold again; a take that was refused records nothing), less the machine's warning line
   (cleanup-facts.json `warnFreeGB`, the pool's `diskWarnGB`, else 15 GB).
 
-A slot the worker already holds is never judged. With several free slots, the first that fits is handed over (a full target
+A slot the worker already holds is never judged. When it switches to another branch (or its checkout is made again), its
+take is dated anew, so the others' sums count its build for an hour from the switch, and the record of the need its last
+hand-over was judged goes, since the switch was not judged (w8948). A slot a sweep freed and gives back is judged like any
+hand-over and dated anew. With several free slots, the first that fits is handed over (a full target
 of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMode` (every OS):
 - `warn` (the default): refuses nothing. Every judged hand-over writes one line to `ffu-sandboxes/take-sweep.log`
   (`<iso> ffu-slot w8726 admission (warn): fits|would wait|warm, nothing to check: needs N GB, M GB free (...) for <session>`),
-  and a would-wait one is said to the taker too.
+  and a would-wait one is said to the taker too. GB are printed with one decimal, rounded the verdict's way (a refusal shows
+  free disk and the room rounded down and the need rounded up, a fit the other way round), so a line never reads "needs 14,
+  14 left" beside "would wait" as m3's whole numbers did on 2026-12-07 when the room was 13.5 to 14 GB (w8782, w8948).
 - `on`: a take that does not fit first asks the daemon for the ffu first clean-up step (the released slots' targets,
   w6044/w8603; `CleanupRunner.firstForTake`, at most every 5 min, only with the stale-output step on, never beside a pass
   still in its own first step, nor during a timed run's hold above its floor, and only for a session that slots.json shows
