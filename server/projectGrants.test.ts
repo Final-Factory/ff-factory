@@ -194,7 +194,8 @@ test('the hub gate: a login without the Final Factory grant reaches only its own
   assert.ok(routes.length > 15, `found ${routes.length} plain GET routes`);
   const leaks: string[] = [];
   for (const r of routes) {
-    if (/^\/api\/(me|projects|health)$/.test(r) || r.startsWith('/api/admin/')) continue;
+    // w8936: GET /api/master/route answers from the caller's own projects, as its POST does (every login routes its own).
+    if (/^\/api\/(me|projects|health|master\/route)$/.test(r) || r.startsWith('/api/admin/')) continue;
     const s = (await get(scott, r)).status;
     if (s !== 403) leaks.push(`${r} -> ${s}`);
   }

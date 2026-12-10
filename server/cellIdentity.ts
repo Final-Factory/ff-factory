@@ -297,6 +297,12 @@ export interface CellInternalDeps {
    * checkLentBody, Vault.syncFromHub). The answer names entries, never a value.
    */
   claude?: (body: unknown) => { status: number; body: unknown };
+  /**
+   * w8936 (shared/projectAsk.ts): POST /internal/ask, a question from a person's orchestrator at the hub for the same
+   * person's own orchestrator here; POST /internal/ask-answer, that orchestrator's reply so far.
+   */
+  ask?: (body: unknown) => { status: number; body: unknown };
+  askAnswer?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
@@ -339,6 +345,14 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/claude' && req.method === 'PUT' && d.claude) {
     const r = d.claude(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/ask' && req.method === 'POST' && d.ask) {
+    const r = d.ask(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/ask-answer' && req.method === 'POST' && d.askAnswer) {
+    const r = d.askAnswer(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

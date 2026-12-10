@@ -129,3 +129,57 @@ test('the All projects chat names a speaker once per run, shows For you, and rep
   await expectNoHorizontalOverflow(page);
 });
 });
+
+// The portal's admin of e2e/server.ts: holds every project, the hub's as owner, so it gets the portal choice.
+const ADMIN = 'boss';
+const ADMIN_PASSWORD = 'e2e-password-975';
+/** The message Ben got a "Which project?" panel for, live (w8936). */
+const BENS = "I'd like the agents to use my Google Ultra subscription instead of the Antigravity API, so we stop paying for the API key and they sign in with my account the way the Claude ones do.";
+
+/**
+ * w8936 (ben: "you have UI bugs"): a message about setting up the portal goes to the hub with no panel; when the panel does
+ * ask, the portal is a choice of its own, recommended when the router leans that way, no project is the highlighted default,
+ * and the reason and the whole message show, wrapped. Nothing is sent: the panel is cancelled.
+ */
+test.describe('w8936 panel', () => {
+// The router's answer is stubbed in the page; a service worker would answer around the stub in WebKit.
+test.use({ serviceWorkers: 'block' });
+test('a portal message goes to the hub; the panel offers the portal and shows the whole message', async ({ page }, testInfo) => {
+  await signIn(page, ADMIN, ADMIN_PASSWORD);
+  const r = await page.request.post('/api/master/route', { data: { text: BENS, recent: {} } });
+  expect(r.status()).toBe(200);
+  const a = (await r.json()) as { projects: string[]; sure: boolean; by: string; portal?: string };
+  expect(a).toMatchObject({ projects: ['final-factory'], sure: true, by: 'portal', portal: 'final-factory' });
+  // The read-only check an orchestrator runs as its person (portal_action GET) answers the same.
+  const g = await page.request.get(`/api/master/route?text=${encodeURIComponent(BENS)}`);
+  expect(((await g.json()) as { quick: { projects: string[] } }).quick.projects).toEqual(['final-factory']);
+
+  // A message the router is not sure of, leaning to the portal: the panel.
+  await page.route('**/api/master/route', (route) =>
+    route.fulfill({ json: { projects: [], sure: false, why: 'Sounds like portal-wide agent setup, or it could be for Wingman.', by: 'model', portal: 'final-factory' } }),
+  );
+  await page.goto('/');
+  await page.getByTestId('project-tab-all').click();
+  const composer = page.locator('.master-composer');
+  await composer.locator('.composer-input').fill(BENS);
+  await composer.getByRole('button', { name: 'Send', exact: true }).click();
+  const ask = page.getByTestId('master-ask');
+  await expect(ask).toBeVisible();
+  const portal = page.getByTestId('master-ask-portal');
+  await expect(portal).toHaveText(/All projects \(the portal\)/);
+  await expect(portal).toHaveClass(/btn-primary/);
+  const projects = ask.locator('[data-testid^="master-ask-"]:not([data-testid="master-ask-portal"]):not([data-testid="master-ask-quote"])');
+  // Wingman's cell does not run in e2e, so the panel offers Final Factory only: still a plain choice, never the default.
+  expect(await projects.count()).toBeGreaterThan(0);
+  for (const b of await projects.all()) await expect(b).not.toHaveClass(/btn-primary/);
+  // The whole message, not a glance cut with "…".
+  await expect(page.getByTestId('master-ask-quote')).toHaveText(BENS);
+  await expect(ask).toContainText('Sounds like portal-wide agent setup, or it could be for Wingman.');
+  await expectNoHorizontalOverflow(page);
+  const still = await ask.screenshot();
+  await testInfo.attach('w8936-panel', { body: still, contentType: 'image/png' });
+  await page.screenshot({ path: testInfo.outputPath('w8936-panel-page.png') });
+  await ask.getByRole('button', { name: 'Cancel' }).click();
+  await expect(ask).toHaveCount(0);
+});
+});

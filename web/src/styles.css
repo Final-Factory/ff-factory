@@ -9248,9 +9248,11 @@ a.wc-pr:hover {
   margin-top: 2px;
   color: var(--text-3);
   font-size: var(--fs-sm);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* w8936: the whole message, wrapped; a long one scrolls in its own box instead of being cut off. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 9em;
+  overflow-y: auto;
 }
 
 .master-ask-choices {

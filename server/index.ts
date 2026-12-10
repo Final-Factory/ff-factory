@@ -139,9 +139,13 @@ import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineL
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
+import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import { NoticeLog } from './cellNotices.ts';
 import { onYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
+import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
+import { accessView } from '../shared/portalAccess.ts';
+import { ProjectAsks } from './projectAsk.ts';
 import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
@@ -1847,9 +1851,21 @@ route('POST', '/api/master/route', async (req) => {
   const body = await readJson<{ text?: unknown; recent?: unknown }>(req, 64 * 1024);
   const text = typeof body?.text === 'string' ? body.text.slice(0, 8000) : '';
   if (!text.trim()) throw new HttpError(400, 'text required');
-  // w8931: the hub's project is where portal-wide work is filed, for an owner there (an admin is one) only.
-  const held = projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name, ...(t.id === HUB_PROJECT && t.role === 'owner' ? { portal: true } : {}) }));
-  return masterRouter.route(username, text, held, body?.recent);
+  return masterRouter.route(username, text, routeHeld(username), body?.recent);
+});
+// w8931: the hub's project is where portal-wide work is filed, for an owner there (an admin is one) only.
+function routeHeld(username: string): RouteProject[] {
+  return projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name, recent: [], ...(t.id === HUB_PROJECT && t.role === 'owner' ? { portal: true } : {}) }));
+}
+// w8936: where the All projects chat would send `text` for the caller by its rules alone (no model, nothing sent): a read,
+// so an orchestrator checks the live routing as its person with portal_action GET. `quick: null` means the model decides.
+route('GET', '/api/master/route', async (req, _p, url) => {
+  if (cfg.cellMode) throw new HttpError(404, 'not found');
+  const username = auth.user(req);
+  if (!username) throw new HttpError(401, 'login required');
+  const text = (url.searchParams.get('text') ?? '').slice(0, 8000);
+  if (!text.trim()) throw new HttpError(400, 'text required');
+  return { quick: quickRoute(text, routeHeld(username)) ?? null };
 });
 route('GET', '/api/projects', async (req) => {
   const username = auth.user(req)!;
@@ -1880,6 +1896,14 @@ function grantsFrom(body: Record<string, unknown>): Grants {
 route('GET', '/api/admin/people', async (req) => {
   adminOf(req);
   return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {} };
+});
+// w8936: who may open which project, for "can lothsahn log in to Wingman?" answered from the records (portal_action GET).
+// The admin sees every login and project; anyone else only their own projects and the logins that hold one (w8913).
+route('GET', '/api/access', async (req, _p, url) => {
+  const username = auth.user(req);
+  if (!username) throw new HttpError(401, 'login required');
+  if (cfg.cellMode) throw new HttpError(404, 'logins and their projects are on the hub (Final Factory): ask there');
+  return accessView(username, auth.accounts(), projects.list(), url.searchParams.get('login') ?? undefined);
 });
 route('POST', '/api/admin/people', async (req) => {
   const by = adminOf(req);
@@ -3461,6 +3485,26 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           }
         },
         // w8913 S4: the hub's machine census (server/machineCensus.ts).
+        // w8936 (shared/projectAsk.ts): a question from a person's orchestrator at the hub, for the same person's own
+        // orchestrator here, delivered as a harness line (never their words); and its reply so far.
+        ask: (body) => {
+          const b = checkAskBody(body);
+          if (typeof b === 'string') return { status: 400, body: { error: b } };
+          const me = auth.userInfo(b.person);
+          if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
+          const mine = agents.orchestrators.personalFor(me);
+          sessions.send(mine.info.id, askLine({ id: b.id, displayName: me.displayName, question: b.question }), 'system');
+          console.log(`w8936: question ${b.id} from ${me.userId}'s orchestrator at the hub, to their orchestrator ${mine.info.id}`);
+          return { status: 200, body: { ok: true } };
+        },
+        askAnswer: (body) => {
+          const b = checkAskBody(body, false);
+          if (typeof b === 'string') return { status: 400, body: { error: b } };
+          const me = auth.userInfo(b.person);
+          const mine = me && agents.orchestrators.personalOf(me.userId);
+          if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
+          return { status: 200, body: replyTo(store.readTranscript(mine.info.id, CHAT_TAIL), b.id) };
+        },
         census: (body) => {
           const c = checkCensus(body);
           if (typeof c === 'string') return { status: 400, body: { error: c } };
@@ -4458,6 +4502,26 @@ agents.portalAct = async (username, method, path, body) => {
   }
 };
 agents.portalActConsts = { PROJECT_PATH, DEVICE_DECISION_PATH };
+// w8936: ask_project, at the hub only: a person's orchestrator here asks their own orchestrator in one of their cells.
+if (cellProxy) {
+  const proxy = cellProxy;
+  const asks = new ProjectAsks({
+    tabs: (u) => projects.tabsFor(auth, u),
+    call: async (project, p, body) => {
+      const cell = projects.cellOf(project);
+      return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
+    },
+    send: (session, text) => {
+      try {
+        sessions.send(session, text, 'system');
+      } catch (e) {
+        console.warn(`w8936: could not hand a project answer to ${session}: ${(e as Error).message}`);
+      }
+    },
+    log: (line) => console.log(line),
+  });
+  agents.askProject = (a) => asks.ask(a);
+}
 // w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
 agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');
 // usagePollMinutes changed (set_app_config): this host's next poll moves, and the daemons hear the new interval.
