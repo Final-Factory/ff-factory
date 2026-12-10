@@ -256,6 +256,25 @@ it.
   head on a desktop and a sixth of a phone's chat, so it went. The hub's approval card says each answer once: its two
   options carried a second line that repeated the label. The project chat's own notices, dividers and button are as
   they were.
+- **What a probe of the live portal found (w8938).** Three small things, each with one answer; `e2e/masterLiveFindings.spec.ts`
+  has the tests. (1) On a phone a toast lay over the message box. Up to 899 px, the width at which this view is one
+  pane, toasts show at the top: under the tab bar, and in this view under its Chat / Waiting switch too
+  (`body:has(.master-switch) .toasts`), and a tap goes through one. A toast may lie over a page's first line for its few
+  seconds, never over the message box or the bars. There a stack is one note, not cards laid over the chat: the toasts
+  are joined (no gap, square corners where two meet, one hairline between them); the note is `--border-2` with a
+  `--grey` edge, lighter than a card and than the person's own bubble (the first try's fill was 1 apart from the
+  bubble's in each channel); and the stack has a dark rim and a short shadow (on the near-black page a shadow shows only
+  over what is lighter than the page, and a longer one greyed the chat's line under the note as if it were switched
+  off). An error keeps its red edge on all four sides. This holds on every page of the portal; a desktop keeps its
+  toasts at the foot, each a card of its own. The older phone rule, which lifted them 80 px off the foot, cleared a
+  one-line box and no taller one, and is gone. (2) The tab bar cut "Wingman" to "W" with no sign of more:
+  multi-project.md, "The tab bar", has the strip's arrows and the pinned gear. (3) In "Which project is this for?" the
+  person's message was the reason's grey and smaller than it. The panel is three lines: the question (`.master-ask-q`),
+  the message as a quote in the text's colour at the question's size with a rule on its left (`master-ask-quote`), then
+  the router's reason, small and dim, with no parentheses (`.master-ask-why`; it carries no test id, since
+  `master-ask-<id>` are the buttons). Cancel stands at the trailing end of whichever row of buttons it lands on
+  (`.master-ask-cancel`): it stood beside the last project in one panel and alone at a row's start in the next. (The
+  probe's fourth point, the first load's wait, is w8980's: the cap on the first read.)
 - **A notice leads to its answer (w8979, ben).** A notice that stands for something waiting on the person is matched
   to that project's card (`noticeLink`, shared/masterChat.ts): a needs-you notice to the wait or ask card of its
   request (any such card for a digest), a permission notice to the permission card of the same worker session made no

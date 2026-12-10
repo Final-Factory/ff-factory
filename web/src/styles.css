@@ -5505,6 +5505,67 @@ button.react-chip:hover {
   color: #ffc4c4;
 }
 
+/* w8938: on a phone a toast at the foot lay over the message box (a live probe's still: two "Sent to your orchestrator
+   in …" over the box's first line). Up to the width at which the All projects view is one pane, toasts show at the top:
+   under the project tab bar (38 px) when there is one, and in the All projects view under its Chat / Waiting switch too
+   (48 px: e2e/masterLiveFindings.spec.ts measures both). A tap goes through one. It may lie over the first line of a
+   page for its few seconds, never over what a person types in or the bars they steer with. This replaces the phone rule
+   that lifted them 80 px off the foot: that cleared a one-line message box and no taller one.
+
+   There they lie over a page's own text, so a stack reads as one floating note, not as cards of the page: the toasts are
+   joined (no gap for the page to show through, square corners and one hairline where two meet), the note is a lighter
+   slate than the page's cards and the person's own bubble with a light edge, and it has a dark rim and a short shadow:
+   on the near-black page a shadow shows only over what is lighter than the page, and a longer one greyed the line of
+   chat under the note as if it were switched off. The shadow is the stack's, so it is drawn only while there is a
+   toast. An error keeps its red edge whole. */
+@media (max-width: 899px) {
+  .toasts {
+    top: calc(env(safe-area-inset-top, 0px) + var(--s-2));
+    bottom: auto;
+    left: var(--s-3);
+    right: var(--s-3);
+    max-width: none;
+    pointer-events: none;
+    gap: 0;
+    border-radius: var(--radius);
+  }
+
+  .toasts:not(:empty) {
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5), 0 4px 10px rgba(0, 0, 0, 0.55);
+  }
+
+  .toast {
+    pointer-events: none;
+    background: var(--border-2);
+    border-color: var(--grey);
+    box-shadow: none;
+  }
+
+  .toast:not(:first-child) {
+    margin-top: -1px;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  .toast:not(:last-child) {
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .toast-error {
+    position: relative;
+    border-color: rgba(255, 95, 95, 0.6);
+  }
+
+  body:has(.project-tabs) .toasts {
+    top: calc(env(safe-area-inset-top, 0px) + 38px + var(--s-2));
+  }
+
+  body:has(.master-switch) .toasts {
+    top: calc(env(safe-area-inset-top, 0px) + 38px + 48px + var(--s-2));
+  }
+}
+
 /* ---------- voice input (components/Mic.tsx) ---------- */
 
 .btn-mic {
@@ -6063,12 +6124,6 @@ button.react-chip:hover {
 
   .tool-nested {
     margin-left: var(--s-2);
-  }
-
-  .toasts {
-    left: var(--s-4);
-    right: var(--s-4);
-    bottom: calc(80px + env(safe-area-inset-bottom));
   }
 }
 
@@ -9213,6 +9268,78 @@ a.wc-pr:hover {
   display: none;
 }
 
+/* w8938: the strip scrolls sideways with no scrollbar, so on a phone a tab cut at the screen's edge ("W" for Wingman, a
+   live probe's still) was the only sign of more. An end with tabs out of sight shows an arrow (ProjectTabs.tsx measures
+   it), as the portal's other tab rows do (.tab-row).
+
+   A cap stands at each end of the strip and stays in sight while the tabs scroll under it (`position: sticky`). It takes
+   no room in the row: it has no width, and its margin takes back the row's gap, so the tabs stand where they do with no
+   cap, and an arrow, which lies over the tabs from its cap, moves none when it shows or goes. A sticky box stops at the
+   bar's content edge, its padding short of the screen's (measured in Chromium and WebKit), so each arrow reaches over
+   that padding. The caps are elements of the real bar only: the empty bar that keeps its place before the tabs are
+   known (w8980) has neither. */
+.project-tabs-cap {
+  position: sticky;
+  z-index: 1;
+  flex: none;
+  align-self: stretch;
+  display: flex;
+  align-items: flex-end;
+}
+
+.project-tabs-cap-start {
+  left: 0;
+  margin-right: -2px;
+}
+
+.project-tabs-cap-end {
+  right: 0;
+  margin-left: -2px;
+}
+
+/* The arrow: the bar's colour behind it, with a short fade on the side the tabs come from. 32 px for a pointer; a phone's
+   is narrower below, since there the strip itself swipes and the arrow is a cue first. The width is a variable because
+   ProjectTabs.tsx reads it, to bring the current tab clear of an arrow. The padding at the top is the room above the
+   tabs (the bar is 38 px, a tab 31): the sign stands level with the tabs' names. */
+.project-tabs {
+  --project-tabs-arrow: 32px;
+}
+
+.project-tabs-arrow {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--project-tabs-arrow);
+  padding: 6px 0 0;
+  border: 0;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.project-tabs-arrow:hover {
+  color: var(--text);
+}
+
+.project-tabs-arrow:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: -2px;
+}
+
+.project-tabs-earlier {
+  left: calc(-1 * max(var(--s-2), env(safe-area-inset-left)));
+  padding-right: 14px;
+  background: linear-gradient(to left, transparent, var(--bg-2) 14px);
+}
+
+.project-tabs-more {
+  right: calc(-1 * var(--s-2));
+  padding-left: 14px;
+  background: linear-gradient(to right, transparent, var(--bg-2) 14px);
+}
+
 .project-tab {
   display: inline-flex;
   align-items: center;
@@ -10002,11 +10129,14 @@ a.wc-pr:hover {
   color: var(--accent);
 }
 
+/* w8938: the person's own words are what the panel is about, so they read as text at the question's size, set off by a
+   rule on their left; they were the reason's grey and smaller than it (a live probe's still). */
 .master-ask-quote {
   display: block;
-  margin-top: 2px;
-  color: var(--text-3);
-  font-size: var(--fs-sm);
+  margin-top: 6px;
+  padding-left: var(--s-2);
+  border-left: 2px solid var(--accent-line);
+  color: var(--text);
   /* w8936: the whole message, wrapped; a long one scrolls in its own box instead of being cut off. */
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -10014,11 +10144,25 @@ a.wc-pr:hover {
   overflow-y: auto;
 }
 
+/* Why the panel asks, on a line of its own under the message: the aside. */
+.master-ask-why {
+  display: block;
+  margin-top: 6px;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
 .master-ask-choices {
   display: flex;
   flex-wrap: wrap;
   gap: var(--s-2);
   padding-left: 23px;
+}
+
+/* w8938: Cancel has one place, the trailing end of the row it lands on: it stood beside the last project in one panel and
+   alone at the start of a row of its own in the next. */
+.master-ask-cancel {
+  margin-left: auto;
 }
 
 .master-sent {
@@ -10314,12 +10458,32 @@ a.wc-pr:hover {
   }
 }
 
+/* w8938: after an arrow's press the tab that slid under the still pointer keeps its resting look, as .tab-row's does: lit,
+   it read as the tab the press had picked. The strip's own tabs only: the gear in the end cap keeps its ground. */
+.project-tabs.quiet > .project-tab:hover:not(.current) {
+  background: none;
+  color: var(--text-3);
+}
+
 /* w8937: the portal's settings, at the bar's far end for who manages the portal. */
 .project-tab-settings {
-  margin-left: auto;
-  background: none;
+  background: var(--bg-2);
   cursor: pointer;
   font-family: inherit;
+}
+
+/* w8938: the gear stands in the strip's end cap, so it stays at the bar's end while the strip scrolls: on a phone it was
+   scrolled out of sight with nothing to say so. The cap has the gear's width, at the far right when the row fits. Tabs
+   pass under it, and under the bar's own padding to its right, which the shadow paints over. The arrow stands on the
+   gear's left. */
+.project-tabs-cap-gear {
+  margin-left: auto;
+  background: var(--bg-2);
+  box-shadow: var(--s-2) 0 0 var(--bg-2);
+}
+
+.project-tabs-cap-gear .project-tabs-more {
+  right: 100%;
 }
 
 /* w8925: "All projects" is a button in the bar (no page of its own to link to). */
@@ -10329,10 +10493,17 @@ a.wc-pr:hover {
   font-family: inherit;
 }
 
-/* w8937: on a phone the tab row fits: Portal settings is its gear (its aria-label names it). */
+/* w8937: on a phone Portal settings is its gear alone (its aria-label names it). w8938: the tabs stand closer (8 px a
+   side, 12 px before), so a 390 px phone shows three names whole, then the arrow and the gear; "+" keeps its width,
+   which is all there is to tap. The arrow is 28 px there, its fade 8 px: the next tab's name starts 8.6 px into the
+   arrow (measured), and a longer fade let its first stroke through as a stray mark. */
 @media (max-width: 640px) {
-  .project-tab { padding: 0 var(--s-3); }
+  .project-tabs { --project-tabs-arrow: 28px; }
+  .project-tab { padding: 0 var(--s-2); }
+  .project-tab-add { padding: 0 var(--s-3); }
   .project-tab-settings .project-tab-name { display: none; }
+  .project-tabs-earlier { padding-right: 8px; background: linear-gradient(to left, transparent, var(--bg-2) 8px); }
+  .project-tabs-more { padding-left: 8px; background: linear-gradient(to right, transparent, var(--bg-2) 8px); }
 }
 
 /* w8937: Portal settings' sections (the vault, people, devices) are headed above their own cards' titles. */

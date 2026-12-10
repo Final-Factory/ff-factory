@@ -869,6 +869,37 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
     - A later page that is no one project's (a view across projects) is one more path for the tab bar and this
       switch, not a second way to move.
   - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), asked again every minute.
+  - **On a narrow screen the strip scrolls sideways, and an arrow says so** (w8938: a phone showed "W" for Wingman
+    and nothing said the bar goes on). Names stay whole. `ProjectTabs.tsx` measures the strip (a passive scroll
+    listener and a ResizeObserver; state is set only when a flag flips): more at the start once the first tab is cut
+    there, more at the end while a tab or the "+" is cut or hidden there, and what lies under the pinned gear counts as
+    hidden. An end with more shows a button, "More projects" (`project-tabs-more`) or "Earlier projects"
+    (`project-tabs-earlier`), as `TabRow` does for a page's own tabs. A press scrolls on to a tab's edge: the first
+    tab that was cut stands whole beside the arrow, or the strip stops at its end, where the last tab rests at the
+    bar's padding from the edge (a tab's gap from the gear) and that arrow goes.
+    - **The arrows take no room.** Each end of the scroller has a sticky cap (`.project-tabs-cap`, always in the row;
+      an empty one takes its 2 px gap back with a margin), and an arrow is absolutely placed on its cap, over the tabs,
+      with the bar's colour behind it and a short fade on its inner side (14 px, 8 px on a phone). So no tab moves when
+      one comes or goes, and the strip's scroll width is the tabs' own. A first try faded the strip's edge with no
+      button (a sticky `::after` and 22 px of margin before the gear): on a 390 px phone the fade fell on a whole name,
+      so nothing said the bar goes on, and the bar's end stood 48 px short of the edge.
+    - **The Settings gear** is in the end cap, pinned at the bar's end with the bar's colour behind it, so the tabs
+      scroll under it; where the row fits it stands at the far right as before (`margin-left: auto`) and no arrow
+      shows. A sticky box stops at the bar's content edge, its 8 px padding short of the screen's (measured in Chromium
+      and WebKit), so the cap paints that padding too. On a phone the button is its icon alone, a gear since w8986 (the
+      circle with rays it was read as a brightness switch).
+    - **On a phone** (up to 640 px) an arrow is 28 px wide (32 px above that), a tab's side padding is 8 px and the
+      gear shows its icon alone: an iPhone's 390 px then holds "All projects", "Final Factory" and "Lens Scout" whole
+      before the arrow and the gear (measured in Windows' font; the page uses the system's, so a wider one puts the
+      third name's end under the arrow).
+    - **No `scroll-padding`.** With one, focus on a sticky arrow or on the gear scrolled the strip by itself (160 px
+      and 191 px, measured in WebKit and in Chromium), so one press ran to the bar's end. The current tab is brought
+      clear of the arrows in code instead (`reveal`: when the page or the tabs change, and when a tab takes the
+      keyboard's focus).
+    - After an arrow's press the tab that slid under the still pointer is not lit till the pointer moves (`.quiet`,
+      as `.tab-row` does): lit, it read as the tab the press had picked.
+    - While the tabs are not known yet, the bar's reserved place (`project-tabs-reserved`, w8980) stays an empty bar:
+      no cap, no arrow, no gear, nothing to focus.
   - **The bar is drawn with the page's first paint** (w8938). It used to be asked for once the page's state had
     landed, so on every load it arrived one round trip after the page and pushed it down by its own height (38 px,
     measured), and a reload on All projects showed a project's page first. The page now keeps the hub's last answer in
