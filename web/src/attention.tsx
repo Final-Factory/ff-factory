@@ -28,7 +28,7 @@ export interface AttentionItem {
  */
 export function sessionRoute(s: SessionInfo, app: Pick<AppState, 'orchestratorId'>): Route {
   if (s.id === app.orchestratorId) return { view: 'home' };
-  if (s.kind === 'orchestrator' && s.orchestratorRole === 'personal' && s.requestedBy) return { view: 'chat', userId: s.requestedBy.userId };
+  if (s.kind === 'orchestrator' && s.orchestratorRole === 'personal' && !s.portal && s.requestedBy) return { view: 'chat', userId: s.requestedBy.userId };
   if (s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher') return { view: 'dispatcher', tab: 'conversation' };
   if (s.standingId) return { view: 'agent', agentId: s.standingId, tab: 'conversation' };
   if (s.machineId && s.machineSandbox) return { view: 'msandbox', machineId: s.machineId, sandboxId: s.machineSandbox, sessionId: s.id };

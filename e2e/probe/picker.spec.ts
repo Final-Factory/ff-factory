@@ -12,7 +12,7 @@ test('the Which project panel, as an owner of the hub', async ({ page }, info) =
     if (out) await page.screenshot({ path: path.join(out, `${info.project.name}-${String(++n).padStart(2, '0')}-${name}.png`), animations: 'disabled' });
   };
   try {
-    await pickerCheck(page, { hub: 'Final Factory', still });
+    await pickerCheck(page, { hub: 'FF Factory', still });
   } catch (e) {
     await still('failed').catch(() => undefined); // what the page showed when it failed
     throw e;

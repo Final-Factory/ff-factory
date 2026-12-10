@@ -9,7 +9,7 @@ import { sessionsHave } from '../../shared/pageSessions';
 import { afterLogin } from '../../shared/afterLogin';
 import { readTabsCopy, TABS_COPY_KEY, tabsCopy } from '../../shared/tabsCopy';
 import { partsHave } from '../../shared/pageParts';
-import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
+import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot, type PageCacheRecord } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
 import { clearPageCache, forgetPageCaches, readPageCache, writePageCache } from './pageCache';
 import { BASE, baseOf, keyProject, onBaseChange, PAGE_PATH, PROJECT, SCOPED_NAMES, setBase } from './base';
@@ -583,6 +583,7 @@ export function refreshTabs() {
       if (my !== tabsEpoch || state.auth === 'needed') return;
       set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal });
       saveTabs(r.user);
+      if (r.user) readAhead(r.projects, r.user);
       forgetProjects(new Set(r.projects.map((p) => p.id)));
     },
     () => (tabsAsked = false),
@@ -794,7 +795,10 @@ export async function boot() {
   // w6763: the saved copy first (tens of ms): drawn at once when it is this build's, and either way the first socket
   // sends its rev and hashes, so the first state is only what changed since it was saved.
   if (!state.app && state.auth === 'unknown') {
-    const saved = await readPageCache(PAGE_CACHE_READ_WAIT_MS);
+    // w8913: a tab opened again draws what the page kept of it, in the same task as the click; else the saved copy.
+    const kept = keptPages.get(BASE);
+    keptPages.delete(BASE);
+    const saved = kept ?? (await readPageCache(PAGE_CACHE_READ_WAIT_MS));
     // w8913: the page moved to another project meanwhile; that project's boot() reads its own copy.
     if (my !== epoch) return;
     pageBoot = bootFrom(saved, pageBuild, Date.now());
@@ -864,6 +868,38 @@ const staleChats = new Set<string>();
 function forgetKeptChats() {
   keptChats.clear();
   staleChats.clear();
+  keptPages.clear();
+  readAheadFor = undefined;
+}
+
+/**
+ * w8913 (the live tabs probe on 3c0d870: a tab opened again was up 330-400 ms after its click, the 400 ms the boot waits
+ * for IndexedDB): each project's last state, by base, kept in memory while another tab is up, so boot() draws it with no
+ * wait. A tab left puts its live state here; the other tabs' saved copies are read in ahead once the bar is known
+ * (readAhead), so a tab's first open in this page draws at once too when this browser saved one before.
+ */
+const keptPages = new Map<string, PageCacheRecord>();
+/** Whose copies were read ahead: once per login on this page. */
+let readAheadFor: string | undefined;
+
+function keepPage(base: string) {
+  const rec = state.auth === 'ok' && state.shell === null && state.app ? cacheRecord(state.app, pageBuild, Date.now()) : undefined;
+  if (rec) keptPages.set(base, rec);
+}
+
+function readAhead(tabs: readonly ProjectTab[], user: string) {
+  if (readAheadFor === user) return;
+  readAheadFor = user;
+  for (const t of tabs) {
+    const base = baseOf(t.path);
+    if (base === BASE || keptPages.has(base)) continue;
+    void readPageCache(5_000, base.slice(3)).then((raw) => {
+      const r = raw as PageCacheRecord | undefined;
+      // A copy of this login only, and never over what a tab left meanwhile (newer).
+      if (readAheadFor !== user || r?.user !== user || base === BASE || keptPages.has(base) || !bootFrom(r, pageBuild, Date.now())?.show) return;
+      keptPages.set(base, r);
+    });
+  }
 }
 
 function keepChats(base: string) {
@@ -886,7 +922,9 @@ function enterProject() {
   savePageNow();
   stopSocket();
   const leaving = BASE;
-  if (!setBase(location.pathname)) return;
+  if (baseOf(location.pathname) === BASE) return;
+  keepPage(leaving);
+  setBase(location.pathname);
   keepChats(leaving);
   const back = keptChats.get(BASE);
   keptChats.delete(BASE);

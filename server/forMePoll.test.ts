@@ -332,3 +332,13 @@ test('forMe: the route\'s answer, as it was put together before', (t) => {
   assert.deepEqual(other.recent, ['The title of w2']);
   assert.equal(f.reads(), 1);
 });
+
+test("w8945: the portal's entry answers its own ledger's requests, the project's the rest", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const p = project();
+  p.state.work.find((w) => w.id === 'w3')!.ledger = 'portal';
+  const sources = { project: 'a-project', chat: new ChatRead(f.store), waiting: p.waiting, orchestratorOf: () => undefined };
+  assert.deepEqual(forMe({ ...sources, portal: true }, ME, 0).recent, ['The title of w3']);
+  assert.deepEqual(forMe(sources, ME, 0).recent, ['The title of w1']);
+});
