@@ -1908,10 +1908,13 @@ select.input {
   transition: background 0.15s, color 0.15s, border-color 0.15s;
 }
 
-.suggest:hover {
-  border-color: var(--text-3);
-  color: var(--text);
-  background: var(--hover);
+/* Only where a pointer hovers (w8982): a tap left a starter lit after its words went into the box, as if still picked. */
+@media (hover: hover) {
+  .suggest:hover {
+    border-color: var(--text-3);
+    color: var(--text);
+    background: var(--hover);
+  }
 }
 
 /* ---------- transcript ---------- */
@@ -9104,6 +9107,12 @@ a.wc-pr:hover {
   .project-add-pop .project-new {
     max-width: none;
   }
+
+  /* Each name over its input, as wide as the form (w8982: beside it, the inputs got two thirds of a phone's form). */
+  .project-new label:not(.check) {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
 }
 
 .project-add-pop h3 {
@@ -9543,7 +9552,8 @@ a.wc-pr:hover {
 /* One line while shut (two on a phone), cut with an ellipsis: the rest is a tap away. A notice with nothing to open
    shows all of its sentence, and so does an open one. */
 .master-notice-line {
-  flex: 0 1 auto; /* the fold mark follows the sentence, and stands at the row's end only when the sentence is cut */
+  flex: 1 1 auto; /* the fold mark stands at the row's end, on a desktop and a phone alike (w8982: it followed a short
+                     sentence on a desktop and stood at the edge on a phone, where two lines fill the row) */
   min-width: 0;
   padding: 2px 0;
   line-height: 20px;
@@ -9908,10 +9918,16 @@ a.wc-pr:hover {
     gap: var(--s-2);
     flex: none;
     margin: 0;
-    padding: var(--s-2) var(--s-3);
+    padding: var(--s-2) var(--s-4);
     border-bottom: 1px solid var(--border);
     color: var(--text-2);
     font-size: var(--fs-sm);
+  }
+
+  /* In the chat's column (w8982): the dot centred where the avatars are (24 px from the 16 px edge), the words where
+     the names start. */
+  .master-down > .dot {
+    margin-inline: 8px;
   }
 
   .master-waiting {
