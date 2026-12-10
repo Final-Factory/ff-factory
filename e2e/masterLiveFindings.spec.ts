@@ -1,5 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
-import { expect, isMobile, signIn, test } from './fixtures.ts';
+import { cellsUp, expect, isMobile, signIn, test } from './fixtures.ts';
 
 // w8938: what a live probe's stills of the All projects view showed on Ben's portal: on a phone a toast lay over the
 // message box and the tab strip cut "Wingman" to "W" with no sign of more; and in the "Which project is this for?" panel
@@ -23,7 +23,10 @@ const projectOf = (url: string) => {
   return path.includes('/p/wingman/') ? 'wingman' : path.includes('/p/lens-scout/') ? 'lens-scout' : 'final-factory';
 };
 
-/** Every project's read answers an idle orchestrator and nothing else. */
+/**
+ * Every project's read answers an idle orchestrator and nothing else. The e2e server runs no Wingman cell (w8987), and
+ * the view does not read a project whose tab says `down`: a test calls `cellsUp` or `tabsOf` before it opens the view.
+ */
 const reads = (page: Page) =>
   page.route(/\/api\/for-me/, async (route) => {
     const project = projectOf(route.request().url());
@@ -36,15 +39,21 @@ const MANY = [
   ['paper-kite', 'Paper Kite'],
 ] as const;
 
-/** The tab bar as Ben's reads: All projects, Final Factory, Lens Scout, Wingman, two of them with a count; `many` adds three more. */
+/**
+ * The tab bar as Ben's reads: All projects, Final Factory, Lens Scout, Wingman, two of them with a count; `many` adds three
+ * more. Every project's cell is up, as `cellsUp` has it (this route answers /api/projects itself, so that one would not run).
+ */
 const tabsOf = (page: Page, { many = false } = {}) =>
   page.route('**/api/projects', async (route) => {
     const res = await route.fetch();
-    const j = (await res.json()) as { projects: { id: string; name: string; role: string; path: string; waiting?: number }[] };
+    const j = (await res.json()) as { projects: { id: string; name: string; role: string; path: string; waiting?: number; down?: boolean }[] };
     const i = j.projects.findIndex((p) => p.id === 'wingman');
     j.projects.splice(i < 0 ? j.projects.length : i, 0, { id: 'lens-scout', name: 'Lens Scout', role: 'member', path: '/p/lens-scout/' });
     if (many) for (const [id, name] of MANY) j.projects.push({ id, name, role: 'member', path: `/p/${id}/` });
-    for (const p of j.projects) p.waiting = p.id === 'final-factory' ? 3 : p.id === 'wingman' ? 2 : 0;
+    for (const p of j.projects) {
+      delete p.down;
+      p.waiting = p.id === 'final-factory' ? 3 : p.id === 'wingman' ? 2 : 0;
+    }
     await route.fulfill({ response: res, json: j });
   });
 
@@ -79,6 +88,7 @@ test.describe('the All projects view: what the live probe found', () => {
 
   test('a toast on a phone covers neither the message box nor the bars; on a desktop it stays at the foot', async ({ page }) => {
     await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+    await cellsUp(page);
     await reads(page);
     await page.route('**/api/master/route', (route) => route.fulfill({ json: { projects: ['final-factory', 'wingman'], sure: true, why: '', by: 'model' } }));
     await page.route(/\/api\/sessions\/o\/message/, (route) =>
@@ -159,6 +169,7 @@ test.describe('the All projects view: what the live probe found', () => {
   test("an error on a phone keeps its red edge in the joined note", async ({ page }) => {
     test.skip(!isMobile(page), 'the joined note is the phone\'s; a desktop toast is a card of its own');
     await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+    await cellsUp(page);
     await reads(page);
     await page.route('**/api/master/route', (route) => route.fulfill({ json: { projects: ['final-factory', 'wingman'], sure: true, why: '', by: 'model' } }));
     await page.route(/\/api\/sessions\/o\/message/, (route) =>
@@ -378,6 +389,7 @@ test.describe('the All projects view: what the live probe found', () => {
   test("the picker shows the person's message as text and the reason as an aside under it", async ({ page }) => {
     const why = 'It could be about the landing page or the game.';
     await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+    await cellsUp(page);
     await reads(page);
     await page.route('**/api/master/route', (route) => route.fulfill({ json: { projects: [], sure: false, why, by: 'model' } }));
     await openHub(page);
