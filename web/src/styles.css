@@ -2459,6 +2459,8 @@ button.react-chip:hover {
 }
 
 .composer-reply-text {
+  /* text-2, not the strip's text-3: on the strip's amber tint text-3 measured 4.25:1, under the 4.5:1 of body text (w8982). */
+  color: var(--text-2);
   font-size: var(--fs-sm);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -9833,8 +9835,14 @@ a.wc-pr:hover {
   cursor: default;
 }
 
+/* A reply's chip is not a choice: no chevron, and the pill hugs the name (w8982: a hidden chevron left 26 px of
+   blank room after it). */
+.master-to.locked {
+  padding-right: 12px;
+}
+
 .master-to.locked > .icon {
-  visibility: hidden;
+  display: none;
 }
 
 .master-to-label {

@@ -202,8 +202,10 @@ export function noneAnswers(projects: readonly ReadProject[]): { title: string; 
  * The message box's grey words: whom a message reaches right now. The box stays while no project answers (a draft is
  * never taken from under the person, and a send then comes back with the reason), so its words say that nobody answers.
  */
-export function masterPlaceholder(projects: readonly ReadProject[]): string {
+export function masterPlaceholder(projects: readonly ReadProject[], to?: { name: string; reply?: boolean }): string {
   if (noneAnswers(projects)) return projects.length === 1 ? `${projects[0].name} is not answering yet` : 'No project is answering yet';
+  // A message aimed at one project, or a reply (which goes to its message's project), says whom it reaches (w8982).
+  if (to) return `${to.reply ? 'Reply to' : 'Message'} ${to.name}`;
   return projects.length === 1 ? `Message ${projects[0].name}` : 'Message any of your projects';
 }
 
