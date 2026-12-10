@@ -558,6 +558,7 @@ to turn off.
 | Ops worker (root tools on the VM; its people `lothsahn` and `ben` are fixed) | agents.ts:1329, opsWorker.ts:50-55 | off |
 | AutoDeploy | index.ts:4019-4021 (`systemdSupervised()`) | off |
 | Machine rollout | server/machineRollout.ts | off: the parent daemon restarts children (§5) |
+| Its own daemon installs: add_machine (ssh or `local`) and the offline redeploy | machines.ts `cellDeployRefusal` | off (w8913, 2026-12-10): a cell's own install is the default FFFactoryDaemon task in `%USERPROFILE%\.ff-factory`, the hub's task name on every computer. The Wingman cell's add_machine of its own host BEAST re-pointed BEAST's FFFactoryDaemon task every 30 minutes, and BEAST's daemon update refused from then on. A computer comes to a cell from the hub (`PUT /api/admin/projects/<id>/machines/<machine>`); a worker_install record is still made. On Windows the install also refuses a task that runs another folder, and the uninstall leaves it (machineDeployWin.ts `TASK_OWNER_FN`) |
 | FFBox provider (`/provider`) and Max | index.ts:364-366 | off, and not proxied |
 | Intake (nightly, FFBox, Discord), bug threads, lab fixtures | index.ts:732, :1103-1143 | off |
 | Outside watch, host health, path health, unit watchdog | index.ts:538, :965, :1042, :1067 | off: they watch the host |

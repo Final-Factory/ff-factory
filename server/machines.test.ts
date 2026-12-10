@@ -2321,3 +2321,32 @@ test('machine: one offline with only a daemon left behind beside a working one, 
   await mm.watchOffline(t0 + 31 * 60_000, unreachable);
   assert.equal(alerts.length, 0, 'told when it was left behind; offline with nothing waiting is the ordinary case');
 });
+
+test('w8913: a project cell installs no daemon of its own (the Wingman cell re-pointed BEAST\'s FFFactoryDaemon task, 2026-12-10)', async (t) => {
+  const tmp = tmpDir('ffsb-celldeploy-', t);
+  const cfg = { dataDir: tmp, limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' }, cellMode: { project: 'wingman', hubPeer: 'loopback', secretFile: path.join(tmp, 's') } } as unknown as Config;
+  const store = new Store(tmp);
+  // The record the Wingman cell's add_machine made of its own host: local, not a worker root install, never connected.
+  store.putMachine({ id: 'beast', host: 'localhost', local: true, purpose: 'unused', status: 'error', online: false, repoPath: 'F:\r', home: 'C:\Users\rydin', portalUrl: 'http://127.0.0.1:8894', sessionIds: [], createdAt: '' } as never);
+  const mm = new MachineManager(cfg, store, new SessionManager(cfg, store));
+  const reports: string[] = [];
+  mm.report = (text) => reports.push(text);
+  for (const local of [true, false]) {
+    assert.throws(() => mm.deployMachine({ id: 'beast', local }), /cell of the project "wingman": it installs no daemon on beast itself.*PUT \/api\/admin\/projects\/wingman\/machines\/beast/);
+    assert.throws(() => mm.deployMachine({ id: 'm3', local }), /installs no daemon on m3 itself/);
+  }
+  // A record a worker installer fills is still made, and nothing is installed by it.
+  assert.equal(mm.deployMachine({ id: 'm7', workerInstall: true, portalUrl: 'https://hub.example.ts.net' }).id, 'm7');
+  // The offline watch, which redeployed it every 30 minutes, leaves it alone and says nothing of a failed redeploy.
+  const t0 = Date.now();
+  for (const at of [t0, t0 + 2 * 60_000, t0 + 32 * 60_000, t0 + 62 * 60_000]) assert.deepEqual(await mm.watchOffline(at, async () => true), []);
+  assert.deepEqual(reports.filter((r) => /redeploy/.test(r)), []);
+});
+
+test('w8913: on the hub a local add_machine is not refused by the cell rule', () => {
+  const tmp = tmpDir('ffsb-hubdeploy-');
+  const cfg = { dataDir: tmp, limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' } } as unknown as Config;
+  const store = new Store(tmp);
+  const mm = new MachineManager(cfg, store, new SessionManager(cfg, store));
+  assert.equal(mm.cellDeployRefusal('beast'), undefined);
+});
