@@ -89,6 +89,12 @@ GET /api/for-me?after=<seq>
 - **Polling.** The page asks each project every 4 s while the view is open and visible, and every 60 s otherwise (as the
   tab badges do). With 6 projects that is 1.5 small requests a second. A project that does not answer is shown as
   "not answering" in the list; one that answers 404 runs an older release ("needs an update").
+- **What a poll reads (w8938, server/forMePoll.ts).** While nothing is new, no transcript: the page asks from the seq of
+  the last chat line it holds, and what the last read found ("no chat line above this seq") is kept until the transcript's
+  last seq moves or a line already on file is rewritten (`Store.transcriptRewrites`). The cards and `recent` come from the
+  waiting inputs every tab bar's count shares, read at most once every 5 s for everyone, so `recent` is as old as the cards
+  beside it and the ledger is not sorted once more per poll. `node --import ./scripts/testEnv.ts scripts/bench-for-me.ts`
+  times a poll before and after on a synthetic portal.
 
 How cell projects behind the hub are reached: the page calls `/p/<id>/api/for-me` (Final Factory's is `/api/for-me`),
 through the hub's existing proxy (multi-project.md §4.2). The proxy checks the hub session and the grant, signs the
