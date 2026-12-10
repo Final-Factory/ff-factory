@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# fff-migrate-h4 (w8946, H4 PR 7): root VM wrapper for the Final Factory -> /p/final-factory/ cell migration.
+# Exposed via `fffctl migrate-h4 <dry-run|apply|rollback> [options]`.
+#
+#   fff-migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory]
+#       Safe on a live portal: snapshots /srv/fff/{config,data,secrets,home} into /var/tmp/fff-h4-dryrun, runs
+#       h4FinalFactoryCell.ts --apply --on-copy, runs vaultCli.ts verify on BOTH vaults against $FFF_VAULT_KEY,
+#       runs --join round-trip verification, and removes the scratch directory. Touches zero live files.
+#   fff-migrate-h4 apply --port N [--public-url URL] [--agy-owner hub|final-factory]
+#       Requires fff-portal.service stopped. Provisions final-factory cell (--copy-vault-key --memory-max 1.5G --no-start),
+#       splits data via h4FinalFactoryCell.ts --apply, sets ownership, verifies both vaults and fff-agent-views.
+#   fff-migrate-h4 rollback [--restore-backup DIR]
+#       Requires both fff-portal.service and fff-cell@final-factory.service stopped. Archives final-factory cell,
+#       runs h4FinalFactoryCell.ts --join (or restores backup DIR), restores fff:fff ownership, verifies hub vault.
+set -o errexit -o nounset -o pipefail
+# shellcheck source=lib.sh
+. "${FFF_LIB:-/usr/local/lib/fff}/lib.sh"
+need_root
+load_conf
+
+FF_CELL_ID=final-factory
+FF_CELL_ROOT=$FFF_ROOT/projects/$FF_CELL_ID
+
+usage() { sed -n '2,/^set -o/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; }
+
+cmd_dry_run() {
+  local port=7411 agy_owner=hub scratch=/var/tmp/fff-h4-dryrun
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) port=${2:-}; shift ;;
+      --agy-owner) agy_owner=${2:-}; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  rm -rf "$scratch"
+  trap 'rm -rf "$scratch"' EXIT
+  install -d -m 0700 "$scratch" "$scratch/hub" "$scratch/ff-cell"
+  log "dry-run: snapshotting live $FFF_ROOT/{config,data,secrets,home} into $scratch/hub"
+  for d in config data secrets; do
+    [ ! -e "$FFF_ROOT/$d" ] || cp -a "$FFF_ROOT/$d" "$scratch/hub/$d"
+  done
+  if [ -d "$FFF_ROOT/home/.claude/projects" ]; then
+    mkdir -p "$scratch/hub/home/.claude"
+    cp -a "$FFF_ROOT/home/.claude/projects" "$scratch/hub/home/.claude/projects"
+  fi
+  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$scratch/hub" "$scratch/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner")
+  log "dry-run: verifying hub vault and final-factory cell vault against $FFF_VAULT_KEY"
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$scratch/hub/config/config.json node server/vaultCli.ts verify --file "$scratch/hub/data/vault.json")
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$scratch/ff-cell/config/config.json node server/vaultCli.ts verify --file "$scratch/ff-cell/data/vault.json")
+  log "dry-run: verifying --join round-trip"
+  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join "$scratch/hub" "$scratch/ff-cell")
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$scratch/hub/config/config.json node server/vaultCli.ts verify --file "$scratch/hub/data/vault.json")
+  log "dry-run: ALL CHECKS PASSED (live data untouched)"
+}
+
+cmd_apply() {
+  local port=7411 public_url="" agy_owner=hub
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) port=${2:-}; shift ;;
+      --public-url) public_url=${2:-}; shift ;;
+      --agy-owner) agy_owner=${2:-}; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before running fff-migrate-h4 apply"
+  if [ -z "$public_url" ]; then
+    local hub_pub
+    hub_pub=$(jq -r '.publicUrl // empty' "$FFF_ROOT/config/config.json" 2>/dev/null || true)
+    [ -n "$hub_pub" ] || die "--public-url is required (hub config.json has no publicUrl)"
+    public_url="${hub_pub%/}/p/$FF_CELL_ID"
+  fi
+  # Ensure hub secret for final-factory exists
+  local sec=$FFF_ROOT/secrets/cells/$FF_CELL_ID
+  if [ ! -s "$sec" ]; then
+    as_fff mkdir -p -m 0700 "$FFF_ROOT/secrets/cells"
+    # shellcheck disable=SC2016 # $1 expands in the inner sh as fff
+    as_fff sh -c 'umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d " \n" >"$1" && printf "\n" >>"$1"' _ "$sec"
+    log "created hub secret $sec"
+  fi
+  "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$port" --name "Final Factory" --public-url "$public_url" --copy-vault-key --memory-max 1.5G --no-start
+  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner")
+  chown -R "fff-$FF_CELL_ID:fff-$FF_CELL_ID" "$FF_CELL_ROOT"
+  chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data"
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$FFF_ROOT/config/config.json node server/vaultCli.ts verify --file "$FFF_ROOT/data/vault.json")
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_CELLS_ETC/$FF_CELL_ID/vault.key FFSB_CONFIG=$FF_CELL_ROOT/config/config.json node server/vaultCli.ts verify --file "$FF_CELL_ROOT/data/vault.json")
+  "$FFF_LIB/fff-agent-views" check "$FF_CELL_ID"
+  log "apply: H4 migration complete; start fff-cell@$FF_CELL_ID.service then fff-portal.service"
+}
+
+cmd_rollback() {
+  local backup_dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --restore-backup) backup_dir=${2:-}; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before rollback"
+  ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
+  if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
+    "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"
+  fi
+  if [ -n "$backup_dir" ]; then
+    [ -d "$backup_dir/data" ] || die "backup directory $backup_dir/data not found"
+    cp -a "$backup_dir/data/." "$FFF_ROOT/data/"
+    [ ! -f "$backup_dir/config/config.json" ] || cp -a "$backup_dir/config/config.json" "$FFF_ROOT/config/config.json"
+    rm -f "$FFF_ROOT/data/h4-final-factory-cell.md"
+  else
+    (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join "$FFF_ROOT" "$FF_CELL_ROOT")
+  fi
+  chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data" "$FFF_ROOT/home" "$FFF_ROOT/secrets"
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$FFF_ROOT/config/config.json node server/vaultCli.ts verify --file "$FFF_ROOT/data/vault.json")
+  log "rollback: hub restored; start fff-portal.service"
+}
+
+case "${1:-help}" in
+  dry-run) shift; cmd_dry_run "$@" ;;
+  apply) shift; cmd_apply "$@" ;;
+  rollback) shift; cmd_rollback "$@" ;;
+  -h | --help | help) usage ;;
+  *) die "unknown command $1 (fff-migrate-h4 help)" ;;
+esac
