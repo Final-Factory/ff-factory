@@ -158,6 +158,14 @@ export function ProjectDown() {
   const name = useStore((s) => s.tabs?.find((t) => t.id === PROJECT)?.name) ?? PROJECT;
   // w8913: one sign-in covers every tab; a cell still taking this login in opens by itself in a few seconds.
   const opening = useStore((s) => s.opening);
+  const tabs = useStore((s) => s.tabs);
+  const admin = useStore((s) => !!s.tabsAdmin);
+  const portal = useStore((s) => !!s.tabsPortal);
+  // w8984: a way on from here, never a dead end. Who has All projects goes back to it; the admin, who can see why the project
+  // is down and start it, gets Portal settings (its Projects list says the server's state); a one-project login can only
+  // wait or sign out.
+  const all = !!tabs && (tabs.length >= 2 || portal);
+  const fix = admin && portal;
   return (
     <div className="login" data-testid="project-down">
       <div className="login-card">
@@ -167,9 +175,28 @@ export function ProjectDown() {
             ? 'You are signed in. This takes a few seconds and opens by itself.'
             : 'Its page opens by itself as soon as it starts. Nothing here needs you meanwhile.'}
         </p>
-        <button type="button" onClick={() => void logout()}>
-          Sign out
-        </button>
+        {!opening && (
+          <p className="small dim project-down-text" data-testid="project-down-why">
+            {fix ? `Portal settings, under Projects, says why ${name} is down and which computers run its work.` : `The portal's admin can start it.`}
+          </p>
+        )}
+        <div className="project-down-actions">
+          {all && (
+            <button type="button" className="btn btn-outline" data-testid="project-down-all" onClick={() => setMasterOpen(true)}>
+              Back to All projects
+            </button>
+          )}
+          {fix && !opening && (
+            <button type="button" className="btn btn-outline" data-testid="project-down-settings" onClick={() => setPortalSettingsOpen(true)}>
+              Open portal settings
+            </button>
+          )}
+          {!all && (
+            <button type="button" className="btn btn-outline" data-testid="project-down-signout" onClick={() => void logout()}>
+              Sign out
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

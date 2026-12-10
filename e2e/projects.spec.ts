@@ -64,6 +64,12 @@ test('a login with one project sees no tab bar', async ({ page }) => {
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
   await expect(page.getByTestId('project-down')).toBeVisible();
   await expect.poll(async () => (await (await page.request.get('/api/projects')).json()).projects.length).toBe(1);
+  // w8984: its one way on is the app's own button, never the browser's; no All projects or Portal settings to go to.
+  const down = page.getByTestId('project-down');
+  await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-outline/);
+  await expect(down.getByTestId('project-down-all')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-settings')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-why')).toHaveText("The portal's admin can start it.");
   await expect(page.getByTestId('project-tabs')).toHaveCount(0);
   await still(page, 'member-one');
 });
@@ -87,6 +93,18 @@ test("a project's tab opens its own page, which says when the project is not run
   await expect(page.getByTestId('project-tab-wingman')).toHaveAttribute('aria-current', 'page');
   await expect(page).toHaveTitle('Ryding Factory for Wingman');
   await still(page, 'admin-wingman');
+  // w8984: never a dead end. The admin goes back to All projects, or to Portal settings, which says why the project is down.
+  await expect(down.getByTestId('project-down-signout')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-why')).toContainText('Portal settings, under Projects');
+  await down.getByTestId('project-down-settings').click();
+  await expect(page.getByTestId('portal-settings')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('portal-settings')).toHaveCount(0);
+  // Portal settings open over All projects (web/src/master.ts); the tab leads back to the card.
+  await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
+  await page.getByTestId('project-tab-wingman').click();
+  await down.getByTestId('project-down-all').click();
+  await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
   // Back to Final Factory by its tab: its chat is drawn at once from what the page kept, never "Loading the conversation…"
   // again (stills of the live tabs probe on 0e5c88a showed it on every return), and its newest events are fetched behind it.
   await page.evaluate(() => {

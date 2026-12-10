@@ -9194,6 +9194,24 @@ a.wc-pr:hover {
   text-align: center;
 }
 
+/* w8984: the not-running page's ways on, the app's own buttons, at a finger's size on a phone. */
+.project-down-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--s-2);
+}
+
+.project-down-actions .btn {
+  min-height: 40px;
+}
+
+@media (max-width: 860px) {
+  .project-down-actions .btn {
+    min-height: 44px;
+  }
+}
+
 /* w8925 (docs/master-view.md): "All projects", one chat and one Waiting list across a person's projects. */
 .master {
   height: 100%;
