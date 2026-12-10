@@ -46,7 +46,7 @@ import { publishAgentTools } from '../../server/agentTools.ts';
 import { agentGitDir, ensureAgentGit } from '../../server/agentGit.ts';
 import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentSccache, sccacheCacheDir } from '../../server/agentSccache.ts';
-import { ensureAgentAgy, ensureAgentGh, ensureAgentUv } from '../../server/agentUvGh.ts';
+import { ensureAgentAgy, ensureAgentGh, ensureAgentGitleaks, ensureAgentShellcheck, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
 import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { NOT_FROM_HUB, cellRefusalNote } from '../../server/machineProtocol.ts';
@@ -4064,8 +4064,8 @@ export async function tools(root: string, ownerFlag?: string): Promise<number> {
   if ((await ensureAgentGit(l.root, { exec, say, platform: process.platform })) === 'installed' && owner) {
     await giveTo(owner, [agentGitDir(l.root)]).catch((e) => say(`WARNING: could not give ${agentGitDir(l.root)} to ${owner}: ${(e as Error).message}`));
   }
-  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), w8014: Google's Antigravity CLI (agy) the same way, and the pinned rustup with its Rust toolchain (server/agentRust.ts, only the baseline reports it); a WARNING when one cannot be placed.
-  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform }), await ensureAgentAgy(l.root, { exec, say, platform: process.platform }), await ensureAgentRust(l.root, { exec, say, platform: process.platform })]) {
+  // w7004 step 2: the pinned uv and gh (server/agentUvGh.ts), w8014: Google's Antigravity CLI (agy) the same way, w8987: ShellCheck and gitleaks (`npm run prepush`'s two checks), and the pinned rustup with its Rust toolchain (server/agentRust.ts, only the baseline reports it); a WARNING when one cannot be placed.
+  for (const placed of [await ensureAgentUv(l.root, { exec, say, platform: process.platform }), await ensureAgentGh(l.root, { exec, say, platform: process.platform }), await ensureAgentAgy(l.root, { exec, say, platform: process.platform }), await ensureAgentShellcheck(l.root, { exec, say, platform: process.platform }), await ensureAgentGitleaks(l.root, { exec, say, platform: process.platform }), await ensureAgentRust(l.root, { exec, say, platform: process.platform })]) {
     if (placed?.status === 'installed' && owner) await giveTo(owner, [placed.dir]).catch((e) => say(`WARNING: could not give ${placed.dir} to ${owner}: ${(e as Error).message}`));
   }
   // w7864: the pinned sccache (server/agentSccache.ts, every OS) and its local cache folder, for the ffu builds' shared compile cache; a WARNING when it cannot be placed, and builds run without the cache.

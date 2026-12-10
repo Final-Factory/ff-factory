@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { agentRustToolchainBin, pinnedRustReady } from '../server/agentRust.ts';
-import { agentAgyDir, agentGhDir, agentUvDir, pinnedAgyReady, pinnedGhReady, pinnedUvReady } from '../server/agentUvGh.ts';
+import { agentAgyDir, agentGhDir, agentGitleaksDir, agentShellcheckDir, agentUvDir, pinnedAgyReady, pinnedGhReady, pinnedGitleaksReady, pinnedShellcheckReady, pinnedUvReady } from '../server/agentUvGh.ts';
 import { MEDIUM_CACHE_CHILD } from '../server/claudeHome.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from '../server/rustPin.ts';
-import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { isExplicitMedium } from './lowIntegrity.ts';
 import { FF_LANDLOCK } from './writeLock.ts';
@@ -398,6 +398,50 @@ export function pinnedAgy(
   const agy = path.join(appDir, DAEMON_AGY_FOLDER, 'bin', 'agy');
   return isFile(agy) ? agy : no(`no file at ${agy}`);
 }
+
+type PinnedBinDeps = { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void };
+
+/** What pinnedAgy does, for a tool whose one program is `<folder>/bin/<name>` (`.exe` on Windows, in `<root>\tools\<name>`). */
+function pinnedBin(
+  t: { name: string; version: string; winDir: (root: string) => string; ready: (root: string) => { ok: boolean; why: string }; folder: string },
+  root: string | undefined,
+  appDir: string,
+  platform: NodeJS.Platform,
+  d: PinnedBinDeps,
+): string | undefined {
+  const no = (why: string) => {
+    d.why?.(why);
+    return undefined;
+  };
+  if (platform === 'win32') {
+    if (!root) return no('no worker root');
+    const r = (d.ready ?? t.ready)(root);
+    return r.ok ? path.win32.join(t.winDir(root), 'bin', `${t.name}.exe`) : no(r.why);
+  }
+  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned ${t.name} ${t.version} for ${platform}`);
+  const isFile = d.isFile ?? ((p: string) => {
+    try {
+      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+  const exe = path.join(appDir, t.folder, 'bin', t.name);
+  return isFile(exe) ? exe : no(`no file at ${exe}`);
+}
+
+/**
+ * w8987: the pinned ShellCheck, whose folder the daemon puts on agents' PATH (`npm run prepush` finds it there), as pinnedAgy:
+ * Windows `<root>\tools\shellcheck\bin\shellcheck.exe` only when pinnedShellcheckReady's whole-tree stamp checks, Mac and Linux
+ * `<daemon folder>/shellcheck-<version>/bin/shellcheck` (tools.sh ff_shellcheck_dir) when it is a file; else undefined, and
+ * `why` says why. The daemon never runs it. Never throws.
+ */
+export const pinnedShellcheck = (root: string | undefined, appDir: string, platform: NodeJS.Platform = process.platform, d: PinnedBinDeps = {}): string | undefined =>
+  pinnedBin({ name: 'shellcheck', version: PINNED_SHELLCHECK.version, winDir: agentShellcheckDir, ready: pinnedShellcheckReady, folder: DAEMON_SHELLCHECK_FOLDER }, root, appDir, platform, d);
+
+/** w8987: the pinned gitleaks, the same way (`<root>\tools\gitleaks\bin\gitleaks.exe`, `<daemon folder>/gitleaks-<version>/bin/gitleaks`; tools.sh ff_gitleaks_dir). */
+export const pinnedGitleaks = (root: string | undefined, appDir: string, platform: NodeJS.Platform = process.platform, d: PinnedBinDeps = {}): string | undefined =>
+  pinnedBin({ name: 'gitleaks', version: PINNED_GITLEAKS.version, winDir: agentGitleaksDir, ready: pinnedGitleaksReady, folder: DAEMON_GITLEAKS_FOLDER }, root, appDir, platform, d);
 
 /**
  * w7004: the rustc and cargo of the pinned Rust toolchain (server/rustPin.ts) the baseline probe runs, as pinnedGh: Windows
