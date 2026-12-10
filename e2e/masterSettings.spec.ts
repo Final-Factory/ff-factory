@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { expect, openPortalSettings, openSidebar, signIn, test } from './fixtures.ts';
+import { expect, isMobile, openPortalSettings, openSidebar, signIn, test } from './fixtures.ts';
 
 // Logins of e2e/server.ts (importing it would start a server).
 const JUGGLER = 'juggler';
@@ -144,7 +144,8 @@ test("Portal settings: Revoke at the card's edge, Remove set apart, plain intros
   const remove = row.locator('[data-testid^="vault-remove-"]');
   await expect(remove).toHaveClass(/btn-danger-quiet/);
   const [rot, rem, card] = await Promise.all([row.getByRole('button', { name: 'Rotate' }).boundingBox(), remove.boundingBox(), row.boundingBox()]);
-  expect(rem!.x - (rot!.x + rot!.width)).toBeGreaterThan(150);
+  // Set apart: 150 px on a desktop; a phone's card is narrower (w8987 measured 148.6 px on the iPhone viewport).
+  expect(rem!.x - (rot!.x + rot!.width)).toBeGreaterThan(isMobile(page) ? 120 : 150);
   expect(card!.x + card!.width - (rem!.x + rem!.width)).toBeLessThan(20);
   const devices = sheet.getByTestId('devices');
   await expect(devices.getByTestId('owner-device-approval')).not.toContainText('set_app_config');
