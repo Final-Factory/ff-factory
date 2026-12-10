@@ -25,12 +25,13 @@ test('a tab says when its project is not running, and a phone tab is 44 px tall'
   await expect(bar.getByRole('link', { name: 'Wingman not running' })).toBeVisible();
   await expect(bar.getByTestId('project-tab-down-wingman')).toHaveText('not running');
   if (isMobile(page)) {
-    // Each target, the gap above it included, is 44 px or more each way, and the bar still ends at Settings on screen.
+    // Each target, the gap above it included, is 44 px or more tall; a project's tab is 44 px or more wide, and "+" and the
+    // gear keep w8938's widths (its arrows are laid out against them), past WCAG's 24 px. The gear stays on screen.
     const vw = page.viewportSize()!.width;
     for (const id of ['project-tab-final-factory', 'project-tab-wingman', 'project-tab-add', 'portal-settings-open']) {
       const tab = bar.getByTestId(id);
       const box = (await tab.boundingBox())!;
-      expect(box.width, id).toBeGreaterThanOrEqual(44);
+      expect(box.width, id).toBeGreaterThanOrEqual(id.startsWith('project-tab-') && id !== 'project-tab-add' ? 44 : 24);
       const top = await tab.evaluate((el) => {
         const r = el.getBoundingClientRect();
         const hit = document.elementFromPoint(r.left + r.width / 2, r.top - 7);

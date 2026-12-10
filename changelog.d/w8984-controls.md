@@ -1,5 +1,5 @@
 - A project that is not running says so on its tab: "not running" on a wide screen, a red dot on a phone, as the All projects view marks it (w8984).
-- On a phone, the project tabs, "+" and Settings are finger-size targets (46 px tall with the gap above them, 44 px wide), and look as before (w8984).
+- On a phone, the project tabs, "+" and Settings are finger-size targets (46 px tall with the gap above them), and look as before (w8984).
 - On a phone with two or more projects, the drawer's header names the project it belongs to; the computer's name is in its hover (w8984).
 - The drawer's External strip reads "Max OK" in plain type, not "ok 77d"; when Max last posted is in its hover and on its page (w8984).
 - The Default model choices are short names ("Opus 5.5"), with a line under the choice saying what it means, so a phone no longer cuts them (w8984).
