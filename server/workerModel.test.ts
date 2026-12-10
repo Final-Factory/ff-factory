@@ -55,7 +55,7 @@ test('w5: a full model id of a listed family is taken by its id; another family,
   // w8946: a Gemini model is allowed (the worker runs on the Antigravity CLI); a made-up name is not
   assert.equal(modelAllowed(['opus'], 'gemini-4-neon'), true);
   assert.equal(modelAllowed(['opus'], 'gemini 4 neon'), false);
-  assert.match(modelChoices(withFable), /^One of opus, sonnet, haiku, fable or their full ids, or a Gemini model \(gemini-4-neon: .*\)\. Omit it: .*else Auto \(opus\)/);
+  assert.match(modelChoices(withFable), /^One of opus, sonnet, haiku, fable or their full ids, or gemini-4-neon \(runs on agy\)\. Omit it: .*else Auto \(opus\)/);
 });
 
 test('w5: Fable 5.2 is offered by its id with nothing configured', () => {

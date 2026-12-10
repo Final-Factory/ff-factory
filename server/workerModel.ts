@@ -35,7 +35,7 @@ export const autoWorkerModel = (cfg: { defaultModel: string }): string => {
 
 /** What a model parameter's description says it takes. */
 export const modelChoices = (cfg: { models: string[]; defaultModel: string }) =>
-  `One of ${cfg.models.join(', ')} or their full ids, or a Gemini model (gemini-4-neon: the worker runs on the Antigravity CLI with its person's Google sign-in, docs/agy-runtime.md). Omit it: the person's default (Settings, read live), else Auto (${autoWorkerModel(cfg)}).`;
+  `One of ${cfg.models.join(', ')} or their full ids, or gemini-4-neon (runs on agy). Omit it: the person's default (Settings, read live), else Auto (${autoWorkerModel(cfg)}).`;
 
 /** Families a "small: <why>" reason may pick under Auto (w2010: a task the dispatcher is sure is small). */
 const SMALL_MODELS: ReadonlySet<string> = new Set(['sonnet', 'haiku']);
