@@ -75,8 +75,8 @@ describe('w8946 PR 5: Machine child isolation, fences across shared root, and co
     clock = now + 5 * 60_000;
     await reaper.tick();
 
-    // Only hub-scoped pid 1002 is reaped; final-factory pid 1001 and spared env-less pid 1003 are untouched!
-    assert.deepEqual(ended, [1002]);
+    // Only hub-scoped pid 1002 is reaped (SIGTERM + SIGKILL); final-factory pid 1001 and spared env-less pid 1003 are untouched!
+    assert.deepEqual([...new Set(ended)], [1002]);
   });
 
   it('SelfUpdater with disabled: true never offers selfUpdate and refuses self_update / daemon_control', async () => {
