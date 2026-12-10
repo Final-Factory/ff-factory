@@ -11,20 +11,23 @@ export type LedgerScope = 'portal' | 'project';
 export const PORTAL_ROUTE = 'portal';
 
 /** Which of the All projects views a route's parts (`portal/dispatcher/w12` → `['portal','dispatcher','w12']`) name. */
-export type PortalView = { view: 'dispatcher'; tab?: string } | { view: 'workers' };
+export type PortalView = { view: 'dispatcher'; tab?: string } | { view: 'workers' } | { view: 'computers' };
 
 /** The All projects view a hash's parts name, or undefined when they name none (a project page's own route). */
 export function portalViewOf(parts: readonly string[]): PortalView | undefined {
   if (parts[0] !== PORTAL_ROUTE) return undefined;
   if (parts[1] === 'dispatcher') return { view: 'dispatcher', tab: parts[2] };
   if (parts[1] === 'workers') return { view: 'workers' };
+  if (parts[1] === 'computers' || parts[1] === 'machines' || parts[1] === 'overview') return { view: 'computers' };
   // `#/portal` alone, or a part this build does not know: the Dispatcher, the first of the views.
   return { view: 'dispatcher' };
 }
 
 /** The hash of an All projects view. */
 export function portalHash(v: PortalView): string {
-  return v.view === 'workers' ? `#/${PORTAL_ROUTE}/workers` : `#/${PORTAL_ROUTE}/dispatcher${v.tab ? '/' + encodeURIComponent(v.tab) : ''}`;
+  if (v.view === 'workers') return `#/${PORTAL_ROUTE}/workers`;
+  if (v.view === 'computers') return `#/${PORTAL_ROUTE}/computers`;
+  return `#/${PORTAL_ROUTE}/dispatcher${v.tab ? '/' + encodeURIComponent(v.tab) : ''}`;
 }
 
 /** Whether a hash is one of the All projects views (the tab bar lights All projects for it, not the project's tab). */

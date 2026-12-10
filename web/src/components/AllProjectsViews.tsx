@@ -18,18 +18,19 @@ export function openAllProjects(view: AllProjectsView) {
   switchProject('/', false, portalHash({ view }));
 }
 
-const LABEL: Record<AllProjectsView, string> = { chat: 'Chat', dispatcher: 'Dispatcher', workers: 'Workers' };
+const LABEL: Record<AllProjectsView, string> = { chat: 'Chat', dispatcher: 'Dispatcher', workers: 'Workers', computers: 'Computers' };
 const HINT: Record<AllProjectsView, string> = {
   chat: 'One chat and one Waiting list across every project',
   dispatcher: 'FF Factory’s own requests (the portal’s ledger) and what the dispatcher decided',
   workers: 'The workers on FF Factory’s own requests',
+  computers: 'Enrolled computers and fleet overview',
 };
 
 /** The switch, with `current` lit. */
 export function AllProjectsViews({ current }: { current: AllProjectsView }) {
   return (
     <nav className="all-views" aria-label="All projects views" data-testid="all-views">
-      {(['chat', 'dispatcher', 'workers'] as const).map((v) => (
+      {(['chat', 'dispatcher', 'workers', 'computers'] as const).map((v) => (
         <button
           key={v}
           type="button"

@@ -1,7 +1,7 @@
 {
   "name": "FF Factory",
   "short_name": "FF Factory",
-  "description": "The user's control room for Final Factory agents: sandboxes, machines and standing agents.",
+  "description": "Control room for your projects and agents.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

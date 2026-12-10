@@ -113,7 +113,7 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
       {backlog.length > 0 && (
         <>
           <h3 className="intake-h">Orchestrators' backlog · {backlog.length}</h3>
-          <p className="dim small ledger-none">Follow-up requests a worker handed up for its requester's orchestrator to file. Nobody needs to answer them: FF Factory files any still unfiled 12 h after the hand-up at low priority, drops those that other work covers, and closes the request.</p>
+          <p className="dim small ledger-none">Follow-up requests a worker handed up for its requester's orchestrator to file. Nobody needs to answer them: {currentProduct()} files any still unfiled 12 h after the hand-up at low priority, drops those that other work covers, and closes the request.</p>
           <div className="wait-list" data-testid="waiting-backlog">
             {backlogCards.map((c) => c.el)}
           </div>

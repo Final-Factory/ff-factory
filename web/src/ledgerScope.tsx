@@ -17,8 +17,9 @@ export function usePortalViews(): boolean {
   return base === '' && portal;
 }
 
-/** The ledger a route's Dispatcher or Workers lists. */
-export const scopeOf = (route: Route): LedgerScope => ((route.view === 'dispatcher' || route.view === 'workers') && route.portal ? 'portal' : 'project');
+/** The ledger a route's Dispatcher, Workers or Computers lists. */
+export const scopeOf = (route: Route): LedgerScope =>
+  ((route.view === 'dispatcher' || route.view === 'workers' || route.view === 'computers') && route.portal ? 'portal' : 'project');
 
 /** The Dispatcher's route in this scope: a tab or a request (`tab`), on All projects' page for the portal's ledger. */
 export const dispatcherIn = (scope: LedgerScope, tab?: string): Route => ({ view: 'dispatcher', ...(tab ? { tab } : {}), ...(scope === 'portal' ? { portal: true as const } : {}) });

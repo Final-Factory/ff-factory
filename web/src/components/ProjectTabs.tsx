@@ -3,6 +3,8 @@ import type { ProjectTab } from '../api';
 import { BASE, PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { NewProjectForm } from './Projects';
+import { DeviceRequests } from './DeviceRequests';
+import { NewVersionBanner } from '../App';
 import { Lightbox } from './Images';
 import { MasterView } from './MasterView';
 import { setAddingProject, setMasterOpen, setPortalSettingsOpen, useAddingProject, useMasterOpen, usePortalSettingsOpen } from '../master';
@@ -204,6 +206,10 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
           />
         </div>
       )}
+      <div className="gbars portal-gbars" data-testid="portal-gbars">
+        <NewVersionBanner />
+        <DeviceRequests active={portal} />
+      </div>
       <div className="tabs-body">
         {master && <MasterView />}
         {/* The project's own page stays as it was under the view, so going back to it is instant. */}
