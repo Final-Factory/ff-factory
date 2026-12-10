@@ -801,6 +801,51 @@ test('review w7827: a TERM before the watchdog has recorded its sleep still ends
   }
 });
 
+test('w8999: the trap ends a sleep that does not die on TERM (dash\'s child before its exec), so no sleep outlives its run', { skip: process.platform === 'win32' ? 'no process group on Windows: nothing is armed there' : false }, async (t) => {
+  const shells = ['/bin/sh', '/bin/dash', '/usr/bin/dash', '/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s));
+  // dash's forked child catches a TERM with dash's own handler until it resets its traps, then execs `sleep` and the TERM is
+  // lost (w8999: 12 left in 1,600 TERMs on biscuit). Stand that in for good: a sleep that ignores TERM from its start.
+  const deaf = RUN_WATCHDOG_SCRIPT.replace('sleep "$1" &', `(trap '' TERM; exec sleep "$1") &`);
+  assert.notEqual(deaf, RUN_WATCHDOG_SCRIPT, 'the script still starts its sleep with `sleep "$1" &`');
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const sh of shells) {
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { detached: true, stdio: 'ignore' });
+    const w = spawn(sh, ['-c', deaf, 'ffu-slot-watchdog', '30', String(bystander.pid)], { stdio: 'ignore' });
+    const wGone = new Promise<void>((res) => w.once('exit', () => res()));
+    let sleeper = 0;
+    // The subshell execs `sleep`: wait for the exec, so the TERM below finds the sleep itself ignoring it.
+    for (let i = 0; i < 200 && !sleeper; i++) {
+      await new Promise((res) => setTimeout(res, 25));
+      const kid = Number(String(spawnSync('pgrep', ['-P', String(w.pid)], { encoding: 'utf8' }).stdout).trim().split('\n')[0]) || 0;
+      if (kid && /^sleep\b/.test(String(spawnSync('ps', ['-o', 'args=', '-p', String(kid)], { encoding: 'utf8' }).stdout).trim())) sleeper = kid;
+    }
+    t.after(() => {
+      for (const p of [sleeper, w.pid!, bystander.pid!]) {
+        try {
+          if (p) process.kill(p, 'SIGKILL');
+        } catch {
+          // gone
+        }
+      }
+    });
+    assert.ok(sleeper > 0, `${sh}: the watchdog's sleep was seen`);
+    w.kill('SIGTERM');
+    await Promise.race([wGone, new Promise((res) => setTimeout(res, 5_000))]);
+    const until = Date.now() + 5_000;
+    while (alive(sleeper) && Date.now() < until) await new Promise((res) => setTimeout(res, 50));
+    assert.notEqual(w.exitCode ?? w.signalCode, null, `${sh}: the watchdog ended on TERM`);
+    assert.equal(alive(sleeper), false, `${sh}: the sleep went though it ignores TERM (the trap kills it with KILL)`);
+    assert.equal(alive(bystander.pid!), true, `${sh}: a TERM kills no group`);
+  }
+});
+
 test('review w7801 2a: the daemon sets the run\'s own limit a minute past its own timeout, and passes on none it did not set', async (t) => {
   const dir = tmp(t, 'rvL');
   const out = path.join(dir, 'limit.txt');
