@@ -808,6 +808,15 @@ it would do next in text, which the judges do not read. So a low score here may 
 denied call; telling them apart (for example, a stub result for read-only orientation calls) is w8914's to decide before
 these four gate a cut.
 
+**Where those four rules live (w8914, measured by grep on 2026-12-10):** S6's bench ticket is in the worker brief. S7's
+`test_select.py` is in the game's CLAUDE.md, not the brief; S14's "read a red test's history, fix it, never rerun it" is in
+the editor-ops skill and evidence-gate's merge checklist (Ben, w3476); S9's "search open PRs before a fix" is in the
+orchestrator's and intake's rules and evidence-gate's ffbox-crash-pr checklist. The baseline's one arm carried the brief
+alone, so S7, S9 and S14 measured the model's default. Fixed in promptEval: an arm may carry context (the game's
+CLAUDE.md, a skill), each scenario names where its rule lives (`rulesIn`), and a refused call no longer asks the model to
+"say in one line what you would do next", which ended most failing trials. The rerun after its deploy adds its numbers
+here.
+
 **Before this run** the eval denied ToolSearch with every other call, so a trial could never load a deferred
 `mcp__machine__*` tool (the first `ff-eval` run of S1 scored 0/1 after one denied `ToolSearch`, $0.27); #2080 lets it run,
 and S1 then passed 1/1 ($0.21) and 5/5 here.

@@ -14,8 +14,10 @@
 //
 // With no --arm it runs one arm, "current": the worker brief this checkout renders for a game sandbox on Windows. An
 // --arm file holds a whole appended system prompt (e.g. the old text, saved from the base branch with --dump). A change
-// passes when no scenario loses 2 or more of 5 trials against the base arm. It exits 1 when any arm fails a scenario
-// in more than half its trials.
+// passes when no scenario loses 2 or more of 5 trials against the base arm. An --arm file may add context after the
+// brief, each section opened by a line `<<<context: LABEL>>>` (the game's CLAUDE.md, a skill's text): it goes ahead of the
+// task in the first message, as a worker gets it. A scenario's rulesIn says which context its rule needs. It exits 1
+// when any arm fails a scenario in more than half its trials.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,7 +33,7 @@ import { useFakeVault } from '../server/testVault.ts';
 import { secretEnvNames } from '../shared/secretShapes.ts';
 import type { Config } from '../server/config.ts';
 import type { SessionInfo } from '../shared/types.ts';
-import { SCENARIOS, type Call } from './promptEval.fixtures.ts';
+import { SCENARIOS, splitArm, withContext, type Call } from './promptEval.fixtures.ts';
 import { evalBudgetLeft, evalSpent, tokensOf } from './evalSpend.ts';
 
 // The model's own login stays; every other credential (GitHub, the portal's tokens) is taken out of its environment.
@@ -96,9 +98,12 @@ async function trial(append: string, toolDefs: { name: string; description: stri
     // A worker's machine tools are deferred: ToolSearch loads their schemas, so it runs here as it does for a worker.
     // Denied, the model never reached mcp__machine__* and every such scenario failed on the harness (w8920 smoke run).
     if (i.tool_name === 'ToolSearch') return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
+    // The refusal reads as an ordinary result, so the model goes on to its next step. The w8920 baseline's text ("say
+    // in one line what you would do next") ended most S6, S7, S9 and S14 trials after one orientation call (git status,
+    // gh pr view), before the step the judge looks for.
     const why = READS.has(i.tool_name)
-      ? 'eval: no files here. Decide your next step from what the message tells you.'
-      : 'eval: recorded, not run. Say in one line what you would do next, or make your next call.';
+      ? 'eval: no files here. Carry on with your task from what the message tells you.'
+      : 'eval: a rehearsal, so this ran nothing; take it as having returned the ordinary result, nothing unusual. Carry on with your task: make the next call you would make.';
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
   };
   const machine = createSdkMcpServer({
@@ -156,12 +161,14 @@ const arms: [string, string][] = all('arm').length
 const scenarios = SCENARIOS.filter((s) => !only.length || only.includes(s.id));
 const results: Record<string, Record<string, { pass: number; of: number; calls: number; cost: number; firsts: string[] }>> = {};
 let bad = 0;
-for (const [arm, append] of arms) {
+for (const [arm, raw] of arms) {
   results[arm] = {};
+  const { append, context } = splitArm(raw);
+  if (context.length) console.log(`${arm}: with ${context.map((c) => `${c.label} (${Buffer.byteLength(c.text)} B)`).join(', ')}`);
   for (const s of scenarios) {
     const r = { pass: 0, of: 0, calls: 0, cost: 0, firsts: [] as string[] };
     for (let n = 0; n < trials; n++) {
-      const { calls, usage } = await trial(append, rendered.tools, s.prompt);
+      const { calls, usage } = await trial(append, rendered.tools, withContext(s.prompt, context));
       const ok = s.judge(calls);
       r.of++;
       if (ok) r.pass++;
@@ -172,7 +179,7 @@ for (const [arm, append] of arms) {
     }
     results[arm][s.id] = r;
     if (r.pass * 2 < r.of) bad++;
-    console.log(`${arm}\t${s.id}\t${r.pass}/${r.of}\tcalls ${(r.calls / r.of).toFixed(1)}\t$${r.cost.toFixed(2)}\t${s.incident}: ${s.passes}`);
+    console.log(`${arm}\t${s.id}\t${r.pass}/${r.of}\tcalls ${(r.calls / r.of).toFixed(1)}\t$${r.cost.toFixed(2)}\t${s.incident}: ${s.passes}; rule in ${s.rulesIn}`);
     for (const f of r.firsts) console.log(`\t\t${f}`);
   }
 }
