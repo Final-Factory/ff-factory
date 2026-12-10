@@ -263,6 +263,17 @@ so it asked a worker.
 - **Brief**: one line in the personal brief tells the orchestrator to answer these questions itself and never to file work
   or message a worker for them. The owner's brief cap moved to its measured 30,325 characters.
 
+- **Portal setup goes to the hub too** (`aboutPortalSetup`). Ben's voice message about using his Google Ultra subscription
+  instead of the Antigravity API got a "Which project is this for?" panel. Its reason said "portal-wide", but it offered
+  only project buttons, with Final Factory highlighted, and it cut the text off. Since that report, a message about setting
+  up the portal is the hub's with no panel, asked or told, whenever it names no other project. That covers accounts,
+  subscriptions, the vault, tokens and API keys, sign-ins, settings, billing, the model providers (Claude, Codex, Gemini,
+  Antigravity, OpenAI), machines and people. Bare "model", "plan" or "agent" are left out on purpose: those words come up in
+  project work too. When the model router's one pick is the portal's own project, it counts as sure.
+- **The panel** (`web/src/components/MasterView.tsx`). When the router still asks, a person who holds the portal project
+  gets an **All projects (the portal)** choice first. It is marked recommended whenever the router leans to the portal (its
+  pick, or "portal" in its reason; `portalLean`). No project button is highlighted as the default, and Final Factory is just
+  one of them. The reason and the quoted message wrap in full, scrolling past 9 lines, with no ellipsis.
 - **A routing check: `GET /api/master/route?text=<message>`** answers where the All projects chat would send that message
   for the caller by its rules alone (`{quick: RouteAnswer | null}`; `null` means the model decides). It sends nothing and
   calls no model, so an orchestrator checks the live routing as its person with `portal_action` GET.

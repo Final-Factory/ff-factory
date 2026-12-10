@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { accessView, type AccessAccount, type AccessProject } from '../shared/portalAccess.ts';
-import { asksAboutAccess, quickRoute, ROUTE_SYSTEM, type RouteProject } from '../shared/masterRoute.ts';
+import { aboutPortalSetup, asksAboutAccess, parseRoute, portalLean, quickRoute, ROUTE_SYSTEM, type RouteProject } from '../shared/masterRoute.ts';
+import { MasterRouter } from './masterRouter.ts';
 import { answerLine, askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
 import type { TranscriptEvent } from '../shared/types.ts';
 import { ProjectAsks, ASKS_IN_FLIGHT } from './projectAsk.ts';
@@ -200,4 +201,41 @@ test("w8936: the person's own orchestrator has ask_project, runs it as its perso
   assert.match(brief, /Portal questions \(w8936/);
   assert.match(brief, /answer them yourself from portal_action GET \/api\/access\?login=<name>/);
   assert.match(brief, /filing no work and messaging no worker; another project's own facts: ask_project/);
+});
+
+test("w8936 (ben: \"you have UI bugs\"): portal setup goes to the hub with no panel, and the panel offers the portal itself", async () => {
+  // The message Ben got a "Which project?" panel for, live, and its kin: they name no project and are about the portal.
+  for (const q of [
+    "[voice] I'd like to use my Google Ultra subscription instead of the Antigravity API.",
+    'Can the agents use my Google Ultra subscription instead of the Antigravity API?',
+    'add my new Claude Max account to the vault',
+    'set the default model to opus for everyone',
+    'the BEAST machine is offline again',
+    'my sign in keeps timing out',
+  ]) {
+    assert.equal(aboutPortalSetup(q), true, q);
+    assert.deepEqual(quickRoute(q, OWNER)?.projects, ['final-factory'], q);
+    assert.equal(quickRoute(q, OWNER)?.by, 'portal', q);
+  }
+  // A project's own work still goes where it names, and a member's portal words decide nothing.
+  assert.deepEqual(quickRoute('Wingman settings screen is cut off', OWNER)?.projects, ['wingman']);
+  assert.equal(quickRoute('make the ship model shinier', OWNER), undefined, 'a 3D model is no portal setup: the model router decides');
+  assert.equal(quickRoute('add my new Claude Max account to the vault', MEMBER), undefined);
+  assert.match(ROUTE_SYSTEM, /setting up the portal: accounts, subscriptions/);
+
+  // The model's one pick is the portal's project: sure, so it is sent without a panel.
+  assert.equal(parseRoute('{"projects":["final-factory"],"sure":false,"why":"sounds like portal-wide agent setup"}', OWNER).sure, true);
+  assert.equal(parseRoute('{"projects":["wingman"],"sure":false,"why":"maybe"}', OWNER).sure, false);
+  assert.equal(parseRoute('{"projects":["final-factory"],"sure":false,"why":"x"}', MEMBER).sure, false, "a member's hub is a project like any");
+
+  // Every answer names the portal's project for whoever holds it, so the panel can offer it; nobody else gets it.
+  const router = new MasterRouter(async () => '{"projects":[],"sure":false,"why":"could be portal-wide or Wingman"}', () => {});
+  const held = [{ id: 'final-factory', name: 'Final Factory', portal: true }, { id: 'wingman', name: 'Wingman' }];
+  const r = await router.route('ben', 'hello there', held, {});
+  assert.equal(r.portal, 'final-factory');
+  assert.equal(portalLean(r), true, 'its reason says portal-wide: "All projects (the portal)" is the recommended choice');
+  assert.equal((await router.route('cara', 'hello there', held.map(({ portal: _p, ...h }) => h), {})).portal, undefined);
+  assert.equal(portalLean({ projects: ['wingman'], sure: false, why: 'about the map', by: 'model', portal: 'final-factory' }), false);
+  assert.equal(portalLean({ projects: ['final-factory'], sure: false, why: 'x', by: 'model', portal: 'final-factory' }), true);
+  assert.equal(portalLean({ projects: [], sure: false, why: 'portal-wide', by: 'model' }), false, 'no portal choice, nothing to recommend');
 });

@@ -3,7 +3,7 @@ import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion }
 import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
-import type { RouteAnswer } from '../../../shared/masterRoute';
+import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { answerAsk, decideIntake, readAll, routeMessage, sendTo, setMasterOpen, setProjects, startPolling, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
@@ -252,12 +252,20 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
               <Icon name="folder" size={15} />
               <span>
                 Which project is this for?{held.r.why ? <span className="dim"> ({held.r.why})</span> : null}
-                <span className="master-ask-quote">{glance(held.m.text) || '(an image)'}</span>
+                {/* w8936: the whole message, wrapped, so the point is never cut off. */}
+                <span className="master-ask-quote" data-testid="master-ask-quote">{held.m.text.trim() || '(an image)'}</span>
               </span>
             </div>
             <div className="master-ask-choices">
+              {/* w8936 (ben: "you have UI bugs"): the portal is a choice of its own, recommended when the router leans that
+                  way; no project is ever the highlighted default. */}
+              {held.r.portal && (
+                <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} disabled={busy} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
+                  All projects (the portal){portalLean(held.r) ? ' · recommended' : ''}
+                </button>
+              )}
               {live.map((p) => (
-                <button key={p.id} type="button" className={`btn btn-sm ${held.r.projects.length === 1 && held.r.projects[0] === p.id ? 'btn-primary' : 'btn-outline'}`} disabled={busy} onClick={() => void pick(p.id)} data-testid={`master-ask-${p.id}`}>
+                <button key={p.id} type="button" className="btn btn-sm btn-outline" disabled={busy} onClick={() => void pick(p.id)} data-testid={`master-ask-${p.id}`}>
                   {p.name}
                 </button>
               ))}

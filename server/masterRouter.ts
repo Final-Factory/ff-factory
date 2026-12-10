@@ -72,14 +72,17 @@ export class MasterRouter {
       const list = Object.hasOwn(r, p.id) ? r[p.id] : undefined;
       return { id: p.id, name: p.name, ...(p.portal ? { portal: true } : {}), recent: Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string').slice(0, 5).map((s) => s.slice(0, 140)) : [] };
     });
+    // w8936: the panel offers the portal as a choice of its own, for whoever holds it.
+    const hub = projects.find((p) => p.portal)?.id;
+    const withPortal = (a: RouteAnswer): RouteAnswer => (hub ? { ...a, portal: hub } : a);
     const quick = quickRoute(text, projects);
-    if (quick) return quick;
-    if (!this.allow(login)) return { projects: [], sure: false, why: 'Too many messages to route this minute: pick the project.', by: 'none' };
+    if (quick) return withPortal(quick);
+    if (!this.allow(login)) return withPortal({ projects: [], sure: false, why: 'Too many messages to route this minute: pick the project.', by: 'none' });
     try {
-      return parseRoute(await this.model(routePrompt(text, projects), login), projects);
+      return withPortal(parseRoute(await this.model(routePrompt(text, projects), login), projects));
     } catch (e) {
       this.log(`master router for ${login}: ${(e as Error).message}`);
-      return { projects: [], sure: false, why: 'The router could not tell: pick the project.', by: 'none' };
+      return withPortal({ projects: [], sure: false, why: 'The router could not tell: pick the project.', by: 'none' });
     }
   }
 
