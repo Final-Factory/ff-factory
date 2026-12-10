@@ -1,4 +1,4 @@
-import { expect, signIn, test } from './fixtures.ts';
+import { cellsUp, expect, signIn, test } from './fixtures.ts';
 
 // Logins of e2e/server.ts (importing it would start a server).
 const JUGGLER = 'juggler';
@@ -22,6 +22,7 @@ test('a project slow to answer its first read does not hold All projects, and it
   const WG = [{ seq: 1, at: at(1), from: 'orchestrator', text: 'Wingman, read late.' }];
   let release!: () => void;
   const held = new Promise<void>((r) => (release = r));
+  await cellsUp(page); // w8987: the e2e server runs no Wingman cell, so its tab says down unless a test answers for it
   await page.route(/\/api\/for-me/, async (route) => {
     const u = new URL(route.request().url());
     const after = Number(u.searchParams.get('after') ?? 0);
@@ -69,6 +70,7 @@ test('a project slow to answer its first read does not hold All projects, and it
  * answered (a 0.026 layout shift, w8938 measured 0.0303). The bar's place is now kept from the first frame.
  */
 test('a reload of All projects does not shift the page', async ({ page }) => {
+  await cellsUp(page);
   await page.route(/\/api\/for-me/, (route) => {
     const wg = new URL(route.request().url()).pathname.includes('/p/wingman/');
     return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: 'o', status: 'idle' }, chat: [], cards: [], recent: [] } });
