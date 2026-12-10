@@ -30,7 +30,7 @@ test("a request's address the ledger does not hold says it was not found, once t
 test("a computer's address that names no computer says the name is not known", async ({ authed: page }) => {
   await go(page, '#/machine/nope');
   const missing = page.getByTestId('not-found');
-  await expect(missing).toContainText('There is no computer called “nope” here.');
+  await expect(missing).toContainText('The portal does not know a computer called “nope”.');
   await expect(missing).not.toContainText('no longer exists');
   await missing.getByRole('button', { name: 'Back to the orchestrator' }).click();
   await expect(page).not.toHaveURL(/#\/machine\//);

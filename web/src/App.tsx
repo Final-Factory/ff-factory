@@ -567,7 +567,7 @@ function MissingSession({ id }: { id: string }) {
 function Missing({ what, name }: { what: string; name?: string }) {
   return (
     <div className="panel-empty" data-testid="not-found">
-      <p>{name ? <>There is no {what} called “{name}” here.</> : <>That {what} no longer exists.</>}</p>
+      <p>{name ? <>The portal does not know a {what} called “{name}”.</> : <>That {what} no longer exists.</>}</p>
       <button className="btn btn-outline" onClick={() => navigate({ view: 'home' })}>
         Back to the orchestrator
       </button>
