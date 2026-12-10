@@ -161,7 +161,7 @@ test("w8996: a coordinator on agy reads its memory folder's index in its brief",
 test("w8998: every coordinator's own portal tools are in its allowedTools, so on agy they run unasked like on Claude; nothing else is", async () => {
   await withCoordinators((agents, kinds) => {
     for (const [kind, info] of kinds) {
-      const o = agents.orchestratorOptions(info) as { allowedTools: string[]; permissionMode?: string; mcpServers: Record<string, unknown> };
+      const o = agents.orchestratorOptions(info) as Parameters<typeof permissionRule>[1] & { allowedTools: string[]; mcpServers: Record<string, unknown> };
       assert.ok(o.allowedTools.includes('mcp__sandboxes'), `${kind}: its portal tools are allowed`);
       assert.deepEqual(Object.keys(o.mcpServers), ['sandboxes'], `${kind}: the one portal server`);
       assert.notEqual(o.permissionMode, 'bypassPermissions', `${kind}: not every tool`);
