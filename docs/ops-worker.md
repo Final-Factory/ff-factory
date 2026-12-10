@@ -346,6 +346,15 @@ fffctl user delete w1021-test --by lothsahn    # --by: the person whose job this
   `users.json` as the portal's account, and the running portal reads it on the next request: no restart. The last admin
   is never taken off.
 
+## The page's actions: the person's orchestrator first (w8928)
+
+What the portal's page does (adding a login, a set-password link, a project's grants, a machine assigned to a project,
+vault lending, device decisions) a person's own orchestrator does itself with `portal_action`, as its person, through
+the page's own route (docs/orchestrators.md "Doing what the page does"). It needs no ops job. The ops worker's `fffctl`
+commands stay for what the page cannot do: the VM, root, the portal's own files, and the times the portal does not
+answer (`fffctl user delete`, `user admin`, `user link`, `project add-remote`, each with `--by` and the person's words).
+An ops brief that is only a click on the page goes back to the person's orchestrator as a `portal_action`.
+
 ## Windows machines: PowerShell over ssh and a wedged WSL (w6010)
 
 Learned on BEAST, 2026-11-26:
