@@ -151,10 +151,19 @@ const project = (id: string) => {
 };
 
 /** The person's words, unchanged, to their own orchestrator in that project (its /message, as its own chat box sends). */
-export async function sendTo(id: string, text: string, replyTo?: number): Promise<void> {
+export async function sendTo(id: string, text: string, replyTo?: number, more: { images?: { mediaType: string; data: string }[]; clientId?: string; voice?: boolean } = {}): Promise<void> {
   const p = project(id);
   const sid = await orchestratorOf(p);
-  await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sid)}/message`), { text, clientId: crypto.randomUUID(), ...(replyTo !== undefined ? { replyTo } : {}) });
+  // The project's own message route, as its chat's composer sends (images inline, the voice mark of w8923); one clientId per
+  // project, so a message sent to two projects is two messages and a retry of either is taken once.
+  const clientId = more.clientId ? `${more.clientId}:${id}` : crypto.randomUUID();
+  await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sid)}/message`), {
+    text,
+    clientId,
+    ...(replyTo !== undefined ? { replyTo } : {}),
+    ...(more.images?.length ? { images: more.images } : {}),
+    ...(more.voice ? { voice: true } : {}),
+  });
   void readOne(id);
 }
 

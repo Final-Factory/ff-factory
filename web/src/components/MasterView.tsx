@@ -1,13 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
 import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
 import type { RouteAnswer } from '../../../shared/masterRoute';
 import { answerAsk, decideIntake, readAll, routeMessage, sendTo, setMasterOpen, setProjects, startPolling, useMaster, type MasterProject } from '../master';
-import { switchProject, toast, useStore } from '../store';
+import { splitForYou } from '../../../shared/forYou';
+import { personMessageView } from '../../../shared/personMessage';
+import { startReply, switchProject, toast, useStore } from '../store';
+import { fmtClock } from '../util';
+import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { Markdown } from './Markdown';
+import { glance } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
+import { ForYouTag, JumpPill } from './Transcript';
+import { Dot, Icon } from './ui';
 
 /**
  * w8925 (docs/master-view.md): the "All projects" view. One chat across every project the person holds: each line says
@@ -54,161 +61,282 @@ function mergedCards(projects: readonly MasterProject[]) {
   return all.sort((a, b) => Number(b.c.holds) - Number(a.c.holds) || (a.c.at < b.c.at ? 1 : a.c.at > b.c.at ? -1 : 0));
 }
 
-const DRAFT_KEY = 'ffsb.master.draft';
-const readDraft = () => {
+/** The chat's id for the shared composer (its draft and reply live under it, web/src/components/Composer.tsx). */
+const CHAT_ID = 'master';
+/** Where the plain box of w8925 kept its draft: carried into the composer once. */
+const OLD_DRAFT_KEY = 'ffsb.master.draft';
+const takeOldDraft = () => {
   try {
-    return localStorage.getItem(DRAFT_KEY) ?? '';
+    const t = localStorage.getItem(OLD_DRAFT_KEY);
+    localStorage.removeItem(OLD_DRAFT_KEY);
+    return t || null;
   } catch {
-    return '';
+    return null;
   }
 };
 
 type Line = ForMeLine & { p: MasterProject };
+/** A message the router was not sure of: it waits here, out of the box, until a project is picked. */
+type Held = { m: ComposerMessage; r: RouteAnswer };
 
+/** Pixels from the bottom that still count as at the latest line. */
+const NEAR_END = 80;
+
+/**
+ * w8929: the chat draws its lines with the project chat's own parts (the bubble, the For you tag, the jump pill of
+ * ./Transcript.tsx) and sends through the same composer as every chat (./Composer.tsx): replies, pasted images and the
+ * mic. Which project a message goes to is the "To" chip in the box; a reply goes to its line's project.
+ */
 function MasterChat({ projects }: { projects: MasterProject[] }) {
   const lines = useMemo(() => projects.flatMap((p) => p.chat.map((l): Line => ({ ...l, p }))).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)), [projects]);
-  const [text, setText] = useState(readDraft);
-  const [target, setTarget] = useState<string>('');
-  const [reply, setReply] = useState<Line | undefined>();
-  const [ask, setAsk] = useState<{ text: string; r: RouteAnswer } | undefined>();
+  const [to, setTo] = useState<string>('');
+  const [held, setHeld] = useState<Held | undefined>();
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState<string>('');
-  const end = useRef<HTMLDivElement>(null);
-  const box = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => {
-    try {
-      if (text) localStorage.setItem(DRAFT_KEY, text);
-      else localStorage.removeItem(DRAFT_KEY);
-    } catch {
-      // Storage refused: the draft lives as long as the page.
-    }
-  }, [text]);
-  const last = lines.at(-1);
-  // In braces: Chromium's scroll methods now return a promise, which React would take for a clean-up and call.
-  useEffect(() => {
-    end.current?.scrollIntoView({ block: 'end' });
-  }, [last?.p.id, last?.seq]);
+  const [prefill, setPrefill] = useState<string | null>(takeOldDraft);
+  const clearPrefill = useCallback(() => setPrefill(null), []);
+  const scroller = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(true);
+  const [jump, setJump] = useState<'none' | 'far' | 'new'>('none');
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
+  const live = projects.filter((p) => !p.error);
 
-  const deliver = async (ids: string[], words: string, why?: string) => {
-    for (const id of ids) await sendTo(id, words, reply && reply.p.id === id ? reply.seq : undefined);
+  // Follow the end while it is in view, also as a line grows after it is drawn (a diagram, an image); else offer the pill.
+  const toEnd = useCallback(() => {
+    const el = scroller.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+  useLayoutEffect(() => {
+    if (atEnd.current) toEnd();
+    else if (lines.length) setJump('new');
+  }, [lines.length, toEnd]);
+  useEffect(() => {
+    const el = inner.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => atEnd.current && toEnd());
+    ro.observe(el);
+    // The list shrinks when the box grows (a long draft, a reply strip, the "Which project?" panel): keep the last line in view.
+    if (scroller.current) ro.observe(scroller.current);
+    return () => ro.disconnect();
+  }, [toEnd]);
+  const onScroll = () => {
+    const el = scroller.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_END;
+    atEnd.current = near;
+    setJump((j) => (near ? 'none' : j === 'new' ? 'new' : 'far'));
+  };
+
+  const deliver = async (ids: string[], m: ComposerMessage, why?: string) => {
+    const replyTo = m.reply?.key ? m.reply.seq : undefined;
+    for (const id of ids) await sendTo(id, m.text, m.reply?.key === id ? replyTo : undefined, { images: m.images, clientId: m.clientId, voice: m.voiced });
     setSent(`Sent to ${ids.map(nameOf).join(' and ')}${why ? `: ${why}` : ''}`);
-    setText('');
-    setReply(undefined);
-    setAsk(undefined);
+    atEnd.current = true;
+    toEnd();
   };
-  const send = async () => {
-    const words = text.trim();
-    if (!words || busy) return;
-    setBusy(true);
-    setSent('');
-    try {
-      if (reply) await deliver([reply.p.id], words);
-      else if (target) await deliver([target], words);
-      else {
-        const r = await routeMessage(words);
-        if (r.sure && r.projects.length) await deliver(r.projects, words, r.why);
-        else setAsk({ text: words, r });
-      }
-    } catch (e) {
-      toast(`Not sent: ${(e as Error).message}`, 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
+  const target = useMemo<ComposerTarget>(
+    () => ({
+      id: CHAT_ID,
+      hint: null,
+      showReply: (r) => {
+        const el = r.key ? scroller.current?.querySelector(`[data-line="${CSS.escape(`${r.key}:${r.seq}`)}"]`) : null;
+        el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      },
+      send: async (m) => {
+        setSent('');
+        setHeld(undefined);
+        if (m.reply?.key) return deliver([m.reply.key], m);
+        if (to) return deliver([to], m);
+        const r = await routeMessage(m.text || '(an image)');
+        if (r.sure && r.projects.length) return deliver(r.projects, m, r.why);
+        // Not sure: the message waits over the box with a button per project (docs/master-view.md §3).
+        setHeld({ m, r });
+      },
+    }),
+    [to, projects],
+  );
   const pick = async (id: string) => {
-    if (!ask) return;
+    if (!held) return;
     setBusy(true);
     try {
-      await deliver([id], ask.text);
+      await deliver([id], held.m);
+      setHeld(undefined);
     } catch (e) {
       toast(`Not sent: ${(e as Error).message}`, 'error');
     } finally {
       setBusy(false);
     }
   };
-  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !matchMedia('(pointer: coarse)').matches) {
-      e.preventDefault();
-      void send();
-    }
-  };
+  const reply = (l: Line) => startReply(CHAT_ID, { seq: l.seq, from: `${l.p.name}'s orchestrator`, excerpt: glance(splitForYou(l.text).text), key: l.p.id });
+
+  // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled.
+  const replyKey = useStore((s) => s.replying[CHAT_ID]?.key);
+  const shown = replyKey ?? to;
+  const toChip = (
+    <label className={`master-to${shown ? ' on' : ''}${replyKey ? ' locked' : ''}`} title={replyKey ? "A reply goes to its message's project" : 'Which project the message goes to; a reply goes to its message’s project'}>
+      <span className="master-to-label">To</span>
+      <select value={shown} onChange={(e) => setTo(e.target.value)} disabled={!!replyKey} aria-label="Send to" data-testid="master-to">
+        <option value="">Any project</option>
+        {projects.map((p) => (
+          <option key={p.id} value={p.id} disabled={!!p.error}>
+            {p.name}
+            {p.error ? ` (${p.error})` : ''}
+          </option>
+        ))}
+      </select>
+      <Icon name="chevron" size={12} />
+    </label>
+  );
 
   return (
     <>
-      <div className="master-lines" data-testid="master-lines">
-        {lines.length === 0 ? <p className="small dim master-empty">{projects.some((p) => !p.loaded) ? 'Reading your projects…' : 'Write to any of your projects here. Name one, pick it below, or let it be worked out from what you say.'}</p> : null}
-        {lines.map((l) => (
-          <div key={`${l.p.id}:${l.seq}`} className={`master-line from-${l.from}${l.forYou ? ' for-you' : ''}`} data-testid={`master-line-${l.p.id}-${l.seq}`}>
-            <div className="master-line-head">
-              <span className="master-project">{l.p.name}</span>
-              <span className="small dim">{l.from === 'person' ? 'You' : l.from === 'notice' ? 'Notice' : 'Orchestrator'} · {new Date(l.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-              {l.from !== 'person' && (
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => (setReply(l), box.current?.focus())}>
-                  Reply
-                </button>
-              )}
-            </div>
-            <div className="master-line-text">
-              <Markdown text={l.text} />
-            </div>
-          </div>
-        ))}
-        <div ref={end} />
-      </div>
-      {ask && (
-        <div className="master-ask" data-testid="master-ask">
-          <p className="small">Which project is this for?{ask.r.why ? ` ${ask.r.why}` : ''}</p>
-          <div className="master-chips">
+      <header className="orch-head master-chat-head">
+        <div className="orch-title">
+          <span className="orch-name">All projects</span>
+          <span className="master-head-projects" data-testid="master-projects">
             {projects.map((p) => (
-              <button key={p.id} type="button" className={`master-chip${ask.r.projects.includes(p.id) ? ' likely' : ''}`} disabled={busy} onClick={() => void pick(p.id)} data-testid={`master-ask-${p.id}`}>
+              <span key={p.id} className={`master-head-project${p.error ? ' down' : ''}`} title={p.error ? `${p.name}: ${p.error}` : `${p.name}: your orchestrator ${p.orchestrator?.status ?? 'not started'}`} data-testid={`master-project-${p.id}`}>
+                <Dot tone={p.error ? "red" : p.loaded ? "green" : "grey"} />
                 {p.name}
-              </button>
+                {p.error ? ` · ${p.error}` : ''}
+              </span>
             ))}
-            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setAsk(undefined)}>
-              Cancel
-            </button>
+          </span>
+        </div>
+      </header>
+      <div className="transcript transcript-large master-transcript">
+        <div className="transcript-scroll" ref={scroller} onScroll={onScroll}>
+          <div className="transcript-inner" ref={inner} data-testid="master-lines">
+            {lines.length === 0 ? (
+              <div className="transcript-empty master-empty">
+                {projects.some((p) => !p.loaded) ? (
+                  <>
+                    <span className="spinner" /> Reading your projects…
+                  </>
+                ) : (
+                  <span>
+                    Write to any of your projects here. Pick one in <b>To</b>, reply to its message, or let it be worked out from what you say.
+                  </span>
+                )}
+              </div>
+            ) : null}
+            {lines.map((l) => (
+              <MasterLine key={`${l.p.id}:${l.seq}`} l={l} onReply={reply} />
+            ))}
           </div>
         </div>
-      )}
-      <div className="master-compose">
-        <div className="master-chips" role="radiogroup" aria-label="Send to">
-          {reply ? (
-            <span className="small">
-              Replying in <b>{reply.p.name}</b>{' '}
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setReply(undefined)}>
-                Cancel
-              </button>
-            </span>
-          ) : (
-            <>
-              <button type="button" role="radio" aria-checked={!target} className={`master-chip${!target ? ' on' : ''}`} onClick={() => setTarget('')} title="Worked out from what you write" data-testid="master-target-auto">
-                Any project
-              </button>
-              {projects.map((p) => (
-                <button key={p.id} type="button" role="radio" aria-checked={target === p.id} className={`master-chip${target === p.id ? ' on' : ''}`} onClick={() => setTarget(p.id)} title={p.error ? `${p.name}: ${p.error}` : p.name} data-testid={`master-target-${p.id}`}>
+        {jump !== 'none' && <JumpPill fresh={jump === 'new'} label="New messages" onJump={() => ((atEnd.current = true), toEnd(), setJump('none'))} />}
+      </div>
+      <div className="orch-composer-wrap master-composer">
+        {held && (
+          <div className="master-ask" data-testid="master-ask">
+            <div className="master-ask-text">
+              <Icon name="folder" size={15} />
+              <span>
+                Which project is this for?{held.r.why ? <span className="dim"> ({held.r.why})</span> : null}
+                <span className="master-ask-quote">{glance(held.m.text) || '(an image)'}</span>
+              </span>
+            </div>
+            <div className="master-ask-choices">
+              {live.map((p) => (
+                <button key={p.id} type="button" className={`btn btn-sm ${held.r.projects.length === 1 && held.r.projects[0] === p.id ? 'btn-primary' : 'btn-outline'}`} disabled={busy} onClick={() => void pick(p.id)} data-testid={`master-ask-${p.id}`}>
                   {p.name}
-                  {p.error ? ' ⚠' : ''}
                 </button>
               ))}
-            </>
-          )}
-        </div>
-        <div className="master-input-row">
-          <textarea ref={box} rows={2} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={onKey} placeholder="Message any of your projects…" aria-label="Message" autoComplete="off" data-testid="master-input" />
-          <button type="button" className="btn btn-primary" disabled={busy || !text.trim()} onClick={() => void send()} data-testid="master-send">
-            {busy ? 'Sending…' : 'Send'}
-          </button>
-        </div>
-        {sent && (
-          <p className="small dim" data-testid="master-sent">
-            {sent}
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => {
+                  setPrefill(held.m.text);
+                  setHeld(undefined);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {sent && !held && (
+          <p className="master-sent" data-testid="master-sent">
+            <Icon name="check" size={12} /> {sent}
           </p>
         )}
+        <Composer target={target} size="large" placeholder="Message any of your projects" prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={toChip} />
       </div>
     </>
   );
 }
+
+/** One line of the chat: the person's own as a bubble, an orchestrator's as prose with its project, a notice as a row. */
+const MasterLine = memo(function MasterLine({ l, onReply }: { l: Line; onReply: (l: Line) => void }) {
+  const tag = <span className="master-project">{l.p.name}</span>;
+  const time = (
+    <time dateTime={l.at} title={new Date(l.at).toLocaleString()}>
+      {fmtClock(l.at)}
+    </time>
+  );
+  const testId = `master-line-${l.p.id}-${l.seq}`;
+  const where = `${l.p.id}:${l.seq}`;
+  if (l.from === 'person') {
+    const v = personMessageView(l.text);
+    return (
+      <div className="msg msg-user master-msg-user" data-testid={testId} data-line={where}>
+        <div className="msg-user-body">
+          <span className="master-msg-meta">
+            {tag}
+            {time}
+          </span>
+          {v.quote && (
+            <span className="reply-quote master-quote">
+              <Icon name="reply" size={12} />
+              <span className="reply-quote-text">{glance(v.quote.excerpt)}</span>
+            </span>
+          )}
+          {v.words && (
+            <div className="bubble">
+              <div className="bubble-text">{v.words}</div>
+            </div>
+          )}
+          {v.voice && (
+            <span className="msg-via msg-sent" title="Dictated with the mic" data-testid="msg-voice">
+              <Icon name="mic" size={11} /> voice
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+  const fy = splitForYou(l.text);
+  if (l.from === 'notice') {
+    return (
+      <details className="master-notice" data-testid={testId} data-line={where}>
+        <summary>
+          <Icon name="info" size={14} />
+          {tag}
+          <span className="master-notice-text">{glance(l.text)}</span>
+          {time}
+        </summary>
+        <div className="master-notice-body">
+          <Markdown text={l.text} />
+        </div>
+      </details>
+    );
+  }
+  return (
+    <div className={`msg msg-assistant master-msg${fy.forYou ? ' for-you' : ''}`} data-testid={testId} data-line={where}>
+      <div className="master-msg-meta">
+        {tag}
+        {fy.forYou && <ForYouTag />}
+        {time}
+        <button type="button" className="btn btn-ghost btn-sm master-reply" onClick={() => onReply(l)} title={`Reply in ${l.p.name}`} aria-label={`Reply in ${l.p.name}`}>
+          <Icon name="reply" size={14} /> Reply
+        </button>
+      </div>
+      <Markdown text={fy.text} />
+    </div>
+  );
+});
 
 const APPROVE_ASK: Ask = {
   question: 'Should this be worked on?',

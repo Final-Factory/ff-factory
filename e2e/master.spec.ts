@@ -1,4 +1,5 @@
-import { expect, signIn, test } from './fixtures.ts';
+import { BOX, boxText, expect, expectNoHorizontalOverflow, signIn, test } from './fixtures.ts';
+import { fakeVoice } from './voice.ts';
 
 // Logins of e2e/server.ts (importing it would start a server).
 const OUTSIDER = 'outsider';
@@ -25,12 +26,16 @@ test('a login of two projects opens All projects, sends to one, and goes back wi
   await expect(view).toBeVisible();
   await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
   await expect(page.getByTestId('project-tab-final-factory')).not.toHaveAttribute('aria-current', 'page');
-  await expect(page.getByTestId('master-target-wingman')).toContainText('⚠');
+  await expect(page.getByTestId('master-project-wingman')).toHaveClass(/down/);
+  // w8929: the box is the shared composer (the mic, images, replies), with a "To" chip for the project.
+  const composer = page.locator('.master-composer');
+  await expect(composer.getByRole('button', { name: 'Dictate' })).toBeVisible();
+  await expect(page.getByTestId('master-to').locator('option[value="wingman"]')).toHaveAttribute('disabled', '');
 
   const words = `master view e2e ${Date.now()}`;
-  await page.getByTestId('master-target-final-factory').click();
-  await page.getByTestId('master-input').fill(words);
-  await page.getByTestId('master-send').click();
+  await page.getByTestId('master-to').selectOption('final-factory');
+  await composer.locator('.composer-input').fill(words);
+  await composer.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByTestId('master-sent')).toContainText('Final Factory');
   // The words come back as the person's own line in that project's chat, labelled with it.
   const line = page.getByTestId('master-lines').locator('[data-testid^="master-line-final-factory-"]', { hasText: words });
@@ -57,4 +62,27 @@ test('a login of one project sees no All projects, and its router names only tha
   expect(a.by).toBe('only');
   // Final Factory's for-me is not theirs to read.
   expect((await page.request.get('/api/for-me')).status()).toBe(403);
+});
+
+/**
+ * w8929: the master chat's box is the shared composer, so its mic dictates like every chat's: the recording bar opens and
+ * the words land in the box for review (the browser engine, scripted by e2e/voice.ts). No sideways scroll at any width.
+ */
+test('the All projects box dictates with the chat mic', async ({ page, browserName }) => {
+  await page.addInitScript(fakeVoice, { fakeAudio: browserName === 'webkit' });
+  await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+  await page.goto('/');
+  await page.getByTestId('project-tab-all').click();
+  const composer = page.locator('.master-composer');
+  const mic = composer.getByRole('button', { name: 'Dictate' });
+  await mic.click();
+  const bar = composer.locator('.dictation-bar');
+  await expect(bar).toBeVisible();
+  await expect(composer.getByRole('button', { name: 'Stop dictation' })).toHaveAttribute('aria-pressed', 'true');
+  const words = `renew the domain ${Date.now()}`;
+  await page.evaluate((t) => (window as unknown as { __speech: { say(t: string, f: boolean): void } }).__speech.say(t, true), words);
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(bar).toBeHidden();
+  await expect.poll(() => boxText(composer.locator(BOX))).toContain(words);
+  await expectNoHorizontalOverflow(page);
 });

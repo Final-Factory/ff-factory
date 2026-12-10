@@ -129,8 +129,8 @@ it.
   drops any project not in the login's grants before the call and refuses an answer naming one.
 - **A grant removed** stops the project's answers at once (the proxy's 404), and the next `/api/projects` takes its
   tab and its cards off the view.
-- **Saved state.** The master view's draft is stored under `storeKey('ffsb.draft', 'master')`, cleared at sign-out like
-  every other key.
+- **Saved state.** The master view's draft is the shared composer's, stored under `${storeKey('ffsb.draft')}.master`,
+  cleared at sign-out like every other key (a draft left under w8925's old `ffsb.master.draft` is carried in once).
 
 ## 8. Stages
 
@@ -158,4 +158,13 @@ it.
   own route through the hub's proxy: the message to the person's own orchestrator, an ask card's button (`/answer`), a
   wait card's answer (`/message`, as the Waiting tab sends it), an intake approve or decline. Permission, delegation and
   hand-up cards open in their project. On a phone (under 900 px) a Chat / Waiting switch; on a desktop both side by side.
+- **The chat (w8929).** The lines are drawn with the project chat's own parts: the person's messages as bubbles, an
+  orchestrator's as Markdown prose with its project's tag, the For you tag and a Reply button on each, notices as a
+  folded row, and the shared jump-to-latest pill. The box is the shared composer (web/src/components/Composer.tsx, its
+  `target` prop): the same rounded box, mic and dictation, reply strip, pasted or dropped images (other files go in the
+  project's own chat) and draft as every chat. A "To" pill inside the box picks the project ("Any project" asks the
+  router); while a reply is in progress the pill shows and locks to the reply's project, since a reply goes there. Three
+  layouts were mocked (a tag per line, a header per project, flat rows); a tag per line was picked because a reply goes
+  to that line's project. Stills and the critic: the review folder w8929-orchestrator-input. Mermaid diagrams in every
+  chat use the portal's palette (web/src/components/Mermaid.tsx).
 - e2e/master.spec.ts, with the login `juggler` (Final Factory and Wingman, with a token) in e2e/server.ts.

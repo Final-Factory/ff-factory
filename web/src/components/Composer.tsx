@@ -1,10 +1,10 @@
-import { memo, type ChangeEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, type ChangeEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SessionInfo } from '../../../shared/types';
 import { api, ApiError, UnauthorizedError } from '../api';
 import { holdReload } from '../freshness';
 import { takeFocus } from '../keep';
 import type { ImageInput } from '../../../shared/types';
-import { attempt, clearReply, focusEvent, showLatest, startReply, toast, useStore } from '../store';
+import { attempt, clearReply, focusEvent, showLatest, startReply, toast, useStore, type ReplyTarget } from '../store';
 import { ATTACH_DEFAULTS, attachProblem, clearPending, restorePending, startUpload, usePendingFiles, type PendingFile } from '../upload';
 import { PendingFileChips } from './PendingFiles';
 import { enterAction } from '../../../shared/keys';
@@ -53,16 +53,47 @@ const PICKERS = {
   files: { multiple: true },
 } as const;
 
+/** One message as the composer hands it to a target that is not a single session (`ComposerTarget.send`). */
+export interface ComposerMessage {
+  text: string;
+  images: ImageInput[];
+  /** The message it replies to, with the key its target gave it (startReply). */
+  reply?: ReplyTarget;
+  /** The same id for a message sent again after a failure: the server takes it once. */
+  clientId: string;
+  /** Dictated with the page's mic, even in part (w8923). */
+  voiced: boolean;
+}
+
+/**
+ * Where a composer sends when it is not one session's (w8929: the All projects chat, which sends to the person's own
+ * orchestrator in one of their projects). The box, its draft, replies, pasted images and the mic are the same component.
+ */
+export interface ComposerTarget {
+  /** Its draft and reply are kept under this id (not a session id). */
+  id: string;
+  /** Throws to refuse: the message goes back in the box, as a failed session send does. */
+  send: (m: ComposerMessage) => Promise<{ note?: string } | void>;
+  /** A line over the box (as a stopped session's hint). */
+  hint?: string | null;
+  /** Pressing the reply strip goes to the message. */
+  showReply?: (r: ReplyTarget) => void;
+}
+
 export const Composer = memo(function Composer({
   session,
+  target,
   size = 'normal',
   placeholder,
   prefill,
   onPrefillUsed,
   autoFocus,
   onCommand,
+  tools,
 }: {
-  session: SessionInfo;
+  /** The session it sends to; or `target`. */
+  session?: SessionInfo;
+  target?: ComposerTarget;
   size?: 'normal' | 'large';
   placeholder?: string;
   /** Text pushed in from outside (e.g. a suggestion chip). */
@@ -72,9 +103,13 @@ export const Composer = memo(function Composer({
   autoFocus?: boolean;
   /** A text-only message the page handles itself instead of sending (w518: `/clear`): true when it did. */
   onCommand?: (text: string) => boolean;
+  /** More controls in the box's bottom row, after the paperclip (w8929: the All projects chat's "To" chip). */
+  tools?: ReactNode;
 }) {
+  // A target takes text, pasted images and the mic; files are uploaded to one project's session, so only a session takes them.
+  const chatId = session?.id ?? target!.id;
   // w8913 (F9): per project, since session ids (the dispatcher, an orchestrator's) repeat across projects.
-  const key = `${storeKey('ffsb.draft')}.${session.id}`;
+  const key = `${storeKey('ffsb.draft')}.${chatId}`;
   const [text, setText] = useState(() => lsGet(key) ?? '');
   // Messages sent and not yet answered. The box empties when a message is sent (w893), not when the server answers.
   const [inFlight, setInFlight] = useState(0);
@@ -85,11 +120,11 @@ export const Composer = memo(function Composer({
   const [stopping, setStopping] = useState(false);
   const [images, setImages] = useState<(ImageInput & { key: number })[]>([]);
   // Files upload outside the composer (web/src/upload.ts), so they go on while this chat is closed.
-  const files = usePendingFiles(session.id);
+  const files = usePendingFiles(chatId);
   const limits = useStore((s) => s.app?.config.attachments) ?? ATTACH_DEFAULTS;
   const [dragging, setDragging] = useState(false);
   // The message this one replies to (w866): an orchestrator chat's Reply action sets it; sending carries it.
-  const reply = useStore((s) => s.replying[session.id]);
+  const reply = useStore((s) => s.replying[chatId]);
   const replyNow = useRef(reply);
   replyNow.current = reply;
   const [reading, setReading] = useState(0);
@@ -98,12 +133,14 @@ export const Composer = memo(function Composer({
   const picker = useRef<HTMLInputElement>(null);
   const photoPicker = useRef<HTMLInputElement>(null);
   const cameraPicker = useRef<HTMLInputElement>(null);
-  const busy = isBusy(session);
+  const busy = !!session && isBusy(session);
   // Phones and tablets: with their on-screen keyboard (no Shift to hand) Enter inserts a new line and the
   // button sends; with a hardware keyboard (an iPad's) Enter sends, as on a desktop (onScreenKeyboard).
   const touch = useMediaQuery('(pointer: coarse)');
   // Standing agents take text only (their runs are budgeted text turns); everyone else takes images and files.
-  const canAttach = session.kind !== 'standing';
+  const canAttach = !!session && session.kind !== 'standing';
+  // Pasted or dropped images go inline to any target; files only to a session.
+  const canImage = canAttach || !!target;
   const uploading = files.some((f) => !f.ref && !f.error);
   const failed = files.some((f) => f.error);
 
@@ -114,7 +151,7 @@ export const Composer = memo(function Composer({
       toast(why, 'error');
       return false;
     }
-    startUpload(session.id, f);
+    startUpload(chatId, f);
     return true;
   };
 
@@ -123,7 +160,8 @@ export const Composer = memo(function Composer({
     const all = [...incoming];
     const list = all.filter((f) => IMAGE_INPUT.test(f.type));
     let pending = files.length;
-    for (const f of all) if (!IMAGE_INPUT.test(f.type) && attachFile(f, pending)) pending++;
+    if (!canAttach && all.some((f) => !IMAGE_INPUT.test(f.type))) toast('Only images go from here: attach files in the project’s own chat', 'error');
+    for (const f of all) if (canAttach && !IMAGE_INPUT.test(f.type) && attachFile(f, pending)) pending++;
     if (!list.length) return;
     if (images.length + list.length > 8) return toast('At most 8 images per message', 'error');
     setReading((n) => n + list.length);
@@ -132,7 +170,7 @@ export const Composer = memo(function Composer({
         const img = await shrinkImage(f);
         setImages((xs) => [...xs, { ...img, key: Math.random() }]);
       } catch {
-        if (attachFile(f, pending)) pending++;
+        if (canAttach && attachFile(f, pending)) pending++;
       } finally {
         setReading((n) => n - 1);
       }
@@ -154,17 +192,17 @@ export const Composer = memo(function Composer({
 
   // A reload that waits for the answer to a message keeps that message from being cancelled midway (an image's body is too big for keepalive).
   useEffect(() => {
-    const hold = `composer-send:${session.id}`;
+    const hold = `composer-send:${chatId}`;
     holdReload(hold, inFlight > 0);
     return () => holdReload(hold, false);
-  }, [session.id, inFlight > 0]);
+  }, [chatId, inFlight > 0]);
 
   // Pictures pasted into a message live only in this page: a new version's reload waits for them to be sent or removed.
   useEffect(() => {
-    const hold = `composer-images:${session.id}`;
+    const hold = `composer-images:${chatId}`;
     holdReload(hold, images.length > 0);
     return () => holdReload(hold, false);
-  }, [session.id, images.length]);
+  }, [chatId, images.length]);
 
   // The draft is saved a moment after typing stops (not on every key), and at once when the chat closes or the page goes.
   const draft = useRef(text);
@@ -233,7 +271,7 @@ export const Composer = memo(function Composer({
     if (!el || !autoFocus || touch || document.querySelector('.overlay')) return;
     el.focus({ preventScroll: true });
     setCaret(el, readText(el).length);
-  }, [autoFocus, touch, session.id]);
+  }, [autoFocus, touch, chatId]);
 
   // No bold or italics (Cmd+B, the iOS text menu) in the fallback where the box is fully editable.
   useEffect(() => {
@@ -277,7 +315,7 @@ export const Composer = memo(function Composer({
    * chat is closed by now, in its draft (w893).
    */
   const putBack = (t: string, sentImages: typeof images, sentFiles: PendingFile[], sentReply: typeof reply) => {
-    restorePending(session.id, sentFiles);
+    restorePending(chatId, sentFiles);
     if (!alive.current) {
       const cur = lsGet(key);
       lsSet(key, cur ? `${t}
@@ -287,7 +325,7 @@ ${cur}` : t);
     setText((cur) => (cur.trim() ? `${t}
 ${cur}` : t));
     if (sentImages.length) setImages((xs) => [...sentImages, ...xs]);
-    if (sentReply && !replyNow.current) startReply(session.id, sentReply);
+    if (sentReply && !replyNow.current) startReply(chatId, sentReply);
   };
 
   /**
@@ -313,21 +351,16 @@ ${cur}` : t));
     draft.current = '';
     lsSet(key, null);
     setImages([]);
-    clearPending(session.id, sentFiles);
-    if (sentReply) clearReply(session.id);
-    showLatest(session.id);
+    clearPending(chatId, sentFiles);
+    if (sentReply) clearReply(chatId);
+    showLatest(chatId);
     setInFlight((n) => n + 1);
     void (async () => {
       try {
-        const res = await api.sendMessage(
-          session.id,
-          t,
-          sentImages.map(({ mediaType, data }) => ({ mediaType, data })),
-          sentFiles.map((f) => f.ref!.id),
-          sentReply?.seq,
-          id,
-          voiced,
-        );
+        const plain = sentImages.map(({ mediaType, data }) => ({ mediaType, data }));
+        const res = session
+          ? await api.sendMessage(session.id, t, plain, sentFiles.map((f) => f.ref!.id), sentReply?.seq, id, voiced)
+          : await target!.send({ text: t, images: plain, reply: sentReply, clientId: id, voiced });
         failedSend.current = null;
         if (res?.note) toast(res.note);
       } catch (e) {
@@ -355,13 +388,15 @@ ${cur}` : t));
   const stop = async () => {
     setStopping(true);
     // A standing agent's Stop ends its run (and books it), rather than leaving the process idle mid-run.
+    if (!session) return;
     const ok = await attempt(session.standingId ? api.stopStanding(session.standingId) : api.interrupt(session.id));
     if (ok === undefined) setStopping(false);
   };
 
-  const hintText = busy && !session.standingId ? 'Add a follow-up…' : (placeholder ?? 'Message…');
-  const hint =
-    session.kind === 'standing'
+  const hintText = busy && !session?.standingId ? 'Add a follow-up…' : (placeholder ?? 'Message…');
+  const hint = !session
+    ? (target?.hint ?? null)
+    : session.kind === 'standing'
       ? session.status === 'stopped' || session.status === 'error'
         ? 'Asleep between runs. A message starts a run, with the same budget and agent limit.'
         : null
@@ -373,20 +408,20 @@ ${cur}` : t));
 
   return (
     <div className={`composer composer-${size}`}>
-      {voiceMode.view && <VoiceModeOverlay title={session.kind === 'orchestrator' ? 'Orchestrator' : session.title} view={voiceMode.view} level={voiceMode.level} onEnd={voiceMode.end} bargeIn={bargeIn} />}
+      {voiceMode.view && session && <VoiceModeOverlay title={session.kind === 'orchestrator' ? 'Orchestrator' : session.title} view={voiceMode.view} level={voiceMode.level} onEnd={voiceMode.end} bargeIn={bargeIn} />}
       {hint && <div className="composer-hint">{hint}</div>}
       <div
         ref={boxRef}
         className={`composer-box${dragging ? ' dragging' : ''}`}
         onDragOver={(e) => {
-          if (!canAttach || !e.dataTransfer.types.includes('Files')) return;
+          if (!canImage || !e.dataTransfer.types.includes('Files')) return;
           e.preventDefault();
           setDragging(true);
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={(e) => {
           setDragging(false);
-          if (!canAttach || !e.dataTransfer.files.length) return;
+          if (!canImage || !e.dataTransfer.files.length) return;
           e.preventDefault();
           void addFiles(e.dataTransfer.files);
         }}
@@ -394,16 +429,16 @@ ${cur}` : t));
         {reply && (
           <div className="composer-reply" data-testid="composer-reply">
             <Icon name="reply" size={14} />
-            <button type="button" className="composer-reply-body" title="Go to the message" onClick={() => focusEvent(session.id, reply.seq)}>
+            <button type="button" className="composer-reply-body" title="Go to the message" onClick={() => (session ? focusEvent(session.id, reply.seq) : target?.showReply?.(reply))}>
               <span className="composer-reply-to">Replying to {reply.from}</span>
               <span className="composer-reply-text">{glance(reply.excerpt) || '(no text)'}</span>
             </button>
-            <button type="button" className="composer-file-btn" title="Cancel the reply" aria-label="Cancel the reply" onClick={() => clearReply(session.id)}>
+            <button type="button" className="composer-file-btn" title="Cancel the reply" aria-label="Cancel the reply" onClick={() => clearReply(chatId)}>
               <Icon name="x" size={12} />
             </button>
           </div>
         )}
-        <PendingFileChips ownerId={session.id} files={files} />
+        <PendingFileChips ownerId={chatId} files={files} />
         {(images.length > 0 || reading > 0) && (
           <div className="composer-images">
             {images.map((img) => (
@@ -448,7 +483,7 @@ ${cur}` : t));
           }}
           onPaste={(e) => {
             // Pasted files (a screenshot, or files copied in Finder or Explorer): images inline, the rest uploaded.
-            const pasted = canAttach ? [...e.clipboardData.files] : [];
+            const pasted = canImage ? [...e.clipboardData.files] : [];
             if (pasted.length) {
               e.preventDefault();
               void addFiles(pasted);
@@ -526,6 +561,16 @@ ${cur}` : t));
               )}
             </>
           )}
+          {!canAttach && canImage && (
+            <>
+              {/* A target that is not one session takes images only (ComposerTarget): files go in the project's own chat. */}
+              <button className="btn btn-ghost btn-icon composer-attach" onClick={() => picker.current?.click()} title="Attach images (or paste / drop them); other files go in the project's own chat" aria-label="Attach images">
+                <Icon name="paperclip" size={16} />
+              </button>
+              <input ref={picker} type="file" data-picker="images" accept="image/*" multiple hidden onChange={picked} />
+            </>
+          )}
+          {tools}
           <span className="composer-spacer" />
           {busy && hasContent && (
             <button className="btn btn-ghost btn-icon btn-stop-mini" onClick={stop} disabled={stopping} title="Stop the current turn" aria-label="Stop">
@@ -535,7 +580,7 @@ ${cur}` : t));
           {busy && !hasContent && !sending && <VoiceModeButton onStart={voiceMode.start} ghost />}
           <MicButton d={voice.d} />
           {/* One primary slot, as in the ChatGPT and Claude apps: Send when there is something to send, Stop while a turn runs, else voice mode. */}
-          {hasContent || sending ? (
+          {hasContent || sending || !session ? (
             <button
               className="btn btn-primary btn-icon btn-send"
               onClick={() => send()}
@@ -543,7 +588,7 @@ ${cur}` : t));
               title={uploading ? 'Waiting for the attachments to upload' : touch ? 'Send' : busy ? 'Send (it waits for the current turn)' : 'Send (Enter; Shift+Enter for a new line)'}
               aria-label="Send"
             >
-              {hasContent ? <Icon name="send" size={18} /> : <span className="spinner spinner-dark" />}
+              {hasContent || !sending ? <Icon name="send" size={18} /> : <span className="spinner spinner-dark" />}
             </button>
           ) : busy ? (
             <button className="btn btn-icon btn-stop-main" onClick={stop} disabled={stopping} title={stopping ? 'Stopping…' : 'Stop the current turn'} aria-label="Stop">
