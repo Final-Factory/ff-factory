@@ -13,7 +13,7 @@ import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { refreshTabs, startReply, switchProject, toast, useStore } from '../store';
 import { NewProjectForm } from './Projects';
-import { fmtClock, fmtDay } from '../util';
+import { fmtClock, fmtDay, href } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { ImageStrip, MentionedImages } from './Images';
@@ -713,9 +713,36 @@ const APPROVE_ASK: Ask = {
   ],
 };
 
-function open(p: MasterProject) {
+function open(p: MasterProject, hash?: string) {
   setMasterOpen(false);
-  switchProject(p.path);
+  switchProject(p.path, false, hash);
+}
+
+/**
+ * w8983: the request a card is of, said as one ("Request w112") and a link to it in its own project, where a bare "w112"
+ * stood beside the project's name with nothing to say what it was.
+ */
+function RequestLink({ p, id, extra }: { p: MasterProject; id: string; extra?: string }) {
+  const to = href({ view: 'dispatcher', tab: id });
+  return (
+    <span className="small dim master-req">
+      Request{' '}
+      <a
+        className="mono qc-id"
+        href={`${p.path}${to}`}
+        title={`Open ${id} in ${p.name}`}
+        data-testid={`master-req-${id}`}
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+          e.preventDefault();
+          open(p, to);
+        }}
+      >
+        {id}
+      </a>
+      {extra}
+    </span>
+  );
 }
 
 /** One card of one project, answered through that project's own routes. */
@@ -747,7 +774,7 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
       <div className="master-card" data-testid={testId}>
         <div className="master-line-head">
           {tag}
-          {c.w ? <span className="small dim">{c.w.id}</span> : null}
+          {c.w ? <RequestLink p={p} id={c.w.id} /> : null}
         </div>
         <QuestionCard
           id={`master.${p.id}.${c.key}`}
@@ -758,6 +785,7 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
           previews={[]}
           mediaSession={c.sessionId}
           mediaBase={p.base}
+          holds={c.holds}
           mine
           onAnswer={async (text, answers) => {
             const choice = a.ask.options.findIndex((o) => o.label === (answers[0] ?? text));
@@ -771,7 +799,6 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
             }
           }}
           details={a.after ? <p className="small">{a.after}</p> : null}
-          subject
         />
       </div>
     );
@@ -782,7 +809,7 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
       <div className="master-card" data-testid={testId}>
         <div className="master-line-head">
           {tag}
-          <span className="small dim">{w.id} · intake</span>
+          <RequestLink p={p} id={w.id} extra=" · intake" />
         </div>
         <QuestionCard
           id={`master.${p.id}.approve.${w.id}`}
@@ -792,6 +819,7 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
           question=""
           previews={[]}
           mediaBase={p.base}
+          holds={c.holds}
           mine={c.mine}
           answeredBy={c.on.join(' or ') || 'A reviewer'}
           freeLabel="Or decline with a reason"
@@ -805,7 +833,6 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
             }
           }}
           details={<p className="small">{w.brief}</p>}
-          subject
         />
       </div>
     );
@@ -820,10 +847,7 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
     <div className="master-card" data-testid={testId}>
       <div className="master-line-head">
         {tag}
-        <span className="small dim">
-          {w.id}
-          {c.part ? ` · question ${c.part.index + 1} of ${c.part.of}` : ''}
-        </span>
+        <RequestLink p={p} id={w.id} {...(c.part ? { extra: ` · question ${c.part.index + 1} of ${c.part.of}` } : {})} />
       </div>
       <QuestionCard
         id={`master.${p.id}.${c.key}`}
@@ -834,6 +858,7 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
         previews={r && !r.answered ? r.previews : []}
         {...(r?.worker ? { mediaSession: r.worker } : {})}
         mediaBase={p.base}
+        holds={c.holds}
         mine={answerable}
         answeredBy={c.on.join(' or ')}
         {...(answerable
@@ -851,7 +876,6 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
           : {})}
         extra={answerable ? undefined : opener}
         details={<p className="small">{w.brief}</p>}
-        subject
       />
     </div>
   );

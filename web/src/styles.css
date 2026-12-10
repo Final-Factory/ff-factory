@@ -2241,7 +2241,7 @@ button.react-chip:hover {
   overflow-wrap: anywhere;
 }
 
-/* What the request is and why it is asked now (w7369): under the question, above the buttons; the Waiting tab's .qc-subject look. */
+/* What the request is and why it is asked now (w7369): under the question, above the buttons. */
 .ask-about {
   margin: 0;
   font-size: var(--fs-base);
@@ -3164,6 +3164,11 @@ button.react-chip:hover {
   border-left: 3px solid var(--border-2);
   padding-left: var(--s-3);
   color: var(--text-2);
+}
+
+/* w8983: a quote's last paragraph kept its own gap inside the quote's, so a quoted answer ended on a double gap. */
+.md blockquote > :last-child {
+  margin-bottom: 0;
 }
 
 .md hr {
@@ -8108,10 +8113,6 @@ a.wc-pr:hover {
   background: var(--panel);
 }
 
-.qc.mine {
-  border-color: var(--accent-line);
-}
-
 .qc p {
   margin: 0;
 }
@@ -8135,13 +8136,6 @@ a.wc-pr:hover {
 .qc-what {
   font-size: var(--fs-sm);
   font-weight: 500;
-  color: var(--text-2);
-  overflow-wrap: anywhere;
-}
-
-/* The thing an intake question's "this" means, right under the question (w2856). */
-.qc-subject {
-  font-size: var(--fs-base);
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
@@ -8332,7 +8326,8 @@ a.wc-pr:hover {
   min-height: 40px;
   padding: 8px 12px;
   border: 1px solid var(--border-2);
-  border-radius: var(--radius-sm);
+  /* The card's own corner (w8983): a smaller one inside it read as a different kind of box. */
+  border-radius: var(--radius);
   background: transparent;
   color: var(--text);
   text-align: left;
@@ -9215,9 +9210,10 @@ a.wc-pr:hover {
   border-right: 1px solid var(--border);
 }
 
+/* w8983: the project's own Waiting panel's inset (.wp-scroll, 16 px), so a card sits alike in both. */
 .master-waiting {
   overflow-y: auto;
-  padding: 0 var(--s-3) var(--s-3);
+  padding: 0 var(--s-4) var(--s-4);
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
@@ -9225,11 +9221,16 @@ a.wc-pr:hover {
 
 /* The Waiting column's title sits on the same 56 px line as the chat's (.orch-head). */
 .master-head {
-  margin: 0 calc(-1 * var(--s-3));
+  margin: 0 calc(-1 * var(--s-4));
   /* On the cards' own left edge (w8938: it stood 4 px to their right). */
-  padding: 0 var(--s-3);
+  padding: 0 var(--s-4);
   height: 56px;
   flex: none;
+  /* w8983: the title and its count stay in view while the cards scroll under it, as the project's panel's header does. */
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
   display: flex;
   align-items: center;
   gap: var(--s-2);
