@@ -5461,6 +5461,14 @@ button.react-chip:hover {
 .login-err {
   color: var(--red);
   font-size: var(--fs-md);
+  /* One line kept while empty (w8984), so the card does not jump when an error appears. */
+  min-height: 1.5em;
+  line-height: 1.5;
+}
+
+.login-forgot {
+  margin: 0;
+  text-align: center;
 }
 
 .login-pending {
