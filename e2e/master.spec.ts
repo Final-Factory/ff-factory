@@ -86,3 +86,46 @@ test('the All projects box dictates with the chat mic', async ({ page, browserNa
   await expect.poll(() => boxText(composer.locator(BOX))).toContain(words);
   await expectNoHorizontalOverflow(page);
 });
+
+/**
+ * w8929 round 2: the chat reads like the project chat. A project's name heads its run of messages, not every line; the
+ * hub's For you flag (shared/forMe.ts strips the mark from the text) shows as the tag; Reply floats on the message, as
+ * in the project chat, and locks the box's "To" to that project.
+ */
+test.describe('the All projects chat (routed for-me)', () => {
+  // The service worker answers /api/for-me before page.route sees it on WebKit.
+  test.use({ serviceWorkers: 'block' });
+test('the All projects chat names a speaker once per run, shows For you, and replies to the project', async ({ page }) => {
+  const t0 = Date.parse('2026-12-09T19:40:00Z');
+  const at = (min: number) => new Date(t0 + min * 60_000).toISOString();
+  const FF = [
+    { seq: 1, at: at(0), from: 'orchestrator', text: 'First from Final Factory.' },
+    { seq: 2, at: at(1), from: 'orchestrator', text: 'Second from Final Factory, same run.' },
+    { seq: 3, at: at(3), from: 'orchestrator', forYou: true, text: 'Shall I renew the domain?' },
+  ];
+  await page.route(/\/api\/for-me/, (route) => {
+    const u = new URL(route.request().url());
+    const after = Number(u.searchParams.get('after') ?? 0);
+    const wg = u.pathname.includes('/p/wingman/');
+    return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: 'o', status: 'idle' }, chat: wg ? [] : FF.filter((l) => l.seq > after), cards: [], recent: [] } });
+  });
+  await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+  await page.goto('/');
+  await page.getByTestId('project-tab-all').click();
+  const first = page.getByTestId('master-line-final-factory-1');
+  const second = page.getByTestId('master-line-final-factory-2');
+  const third = page.getByTestId('master-line-final-factory-3');
+  await expect(third).toBeVisible();
+  await expect(first.locator('.master-speaker')).toContainText('Final Factory');
+  await expect(second.locator('.master-speaker')).toHaveCount(0);
+  await expect(third.getByTestId('for-you-tag')).toHaveText('For you');
+  await expect(first.getByTestId('for-you-tag')).toHaveCount(0);
+
+  await third.hover();
+  if (await third.getByRole('button', { name: 'Reply in Final Factory' }).isHidden()) await third.locator('.md').click();
+  await third.getByRole('button', { name: 'Reply in Final Factory' }).click();
+  await expect(page.getByTestId('master-to')).toBeDisabled();
+  await expect(page.getByTestId('master-to')).toHaveValue('final-factory');
+  await expectNoHorizontalOverflow(page);
+});
+});
