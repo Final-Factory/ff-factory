@@ -1967,6 +1967,16 @@ wants one name removes the pasted copy. A copy switched off in the cell is never
 never touched. When the owner stops lending (or removes the entry on the
 hub), an adopted entry goes with the rest: the owner took it back.
 
+**Checking a cell runs on a lent sign-in** (w8926, measured on Wingman, 2026-12-10). A throwaway member login does not test
+it: lent entries keep the hub's `share` (`owner` for vault-ben-1 and -3), so only their owner's orchestrator, or someone
+billed to the owner's pool, runs on them. Read the cell's own files on its machine instead, read-only and with no values:
+each orchestrator in its `data/state.json` names its `account` as `token:<12 hex>`, which is the `fingerprint` of the
+`data/vault.json` entry it ran on, and an entry from the hub carries `fromHub`. Then check that the `lastResultAt` of the
+owner's personal orchestrator and the dispatcher is after the cell's `w8926: the hub's Claude entries: added …` line, and that
+no "has no Claude token" line follows it in the cell's log. On Wingman, both ran a turn at 00:44Z on vault-ben-3, three
+minutes after the push. The cell's own notices (a ledger re-offer or its update restart) start them, so no test message is
+needed.
+
 **Review.** A fresh adversarial reviewer (an `ff-agents:deep-thinker` agent, given the code and this threat model, not the
 author's conclusions) reviewed the first version: the default, name matching, a hub key problem, archiving, owner relabels,
 disabled copies and tokens sent to cells that cannot take them were fixed as above. Left as they were: the hub's signature
