@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { ProjectTab } from '../api';
-import { PAGE_PATH, PROJECT } from '../base';
+import { BASE, PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { NewProjectForm } from './Projects';
 import { Lightbox } from './Images';
@@ -8,6 +8,8 @@ import { MasterView } from './MasterView';
 import { setAddingProject, setMasterOpen, setPortalSettingsOpen, useAddingProject, useMasterOpen, usePortalSettingsOpen } from '../master';
 import { PortalSettingsModal } from './Settings';
 import { Icon } from './ui';
+import { useRoute } from '../util';
+import { scopeOf } from '../ledgerScope';
 
 /**
  * w8913 (docs/multi-project.md §8, S2b): one tab per project this login can open, along the top of the page, the current
@@ -37,6 +39,11 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   // w8925 (docs/master-view.md): "All projects", one chat and one Waiting list across them, for a login of two or more.
   const hasAll = bar && (tabs.length >= 2 || portal);
   const master = hasAll && masterOpen;
+  // w8997: the All projects view's Dispatcher and Workers are the hub's page at its portal routes (shared/ledgerScope.ts):
+  // the bar lights All projects for them, not Final Factory.
+  const route = useRoute();
+  const allViews = hasAll && portal && BASE === '' && scopeOf(route) === 'portal';
+  const allLit = master || allViews;
   const waitingAll = (tabs ?? []).reduce((n, t) => n + (t.waiting ?? 0), 0);
   // w8937: on a phone the strip scrolls; the Settings button at its end scrolls the current tab out of view, so bring it
   // back whenever the current tab or the Portal settings sheet changes.
@@ -44,7 +51,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   useEffect(() => {
     const current = nav.current?.querySelector(':scope > .project-tab.current');
     if (nav.current && current) reveal(nav.current, current);
-  }, [master, settingsOpen, tabs?.length]);
+  }, [allLit, settingsOpen, tabs?.length]);
   // w8938: the strip has no scrollbar, so an end with tabs out of sight shows an arrow, as the portal's other tab rows do
   // (TabRow, ui.tsx). By the tabs, not scrollWidth: a tab under the pinned gear is out of sight, one that only stands in
   // the bar's own padding is not. The state is set only when a flag flips, so a scroll draws nothing new meanwhile.
@@ -123,9 +130,9 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
           {hasAll && (
             <button
               type="button"
-              className={`project-tab project-tab-all${master ? ' current' : ''}`}
+              className={`project-tab project-tab-all${allLit ? ' current' : ''}`}
               onClick={() => setMasterOpen(true)}
-              aria-current={master ? 'page' : undefined}
+              aria-current={allLit ? 'page' : undefined}
               title="Every project: one chat and one Waiting list"
               data-testid="project-tab-all"
             >
@@ -138,7 +145,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
             </button>
           )}
           {(tabs ?? []).map((t) => (
-            <Tab key={t.id} tab={t} current={!master && t.path === PAGE_PATH} />
+            <Tab key={t.id} tab={t} current={!allLit && t.path === PAGE_PATH} />
           ))}
           {admin && (
             <button

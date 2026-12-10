@@ -10675,3 +10675,60 @@ a.wc-pr:hover {
 .model-pick-note {
   flex-basis: 100%;
 }
+
+/* w8997: the All projects view's Chat, Dispatcher and Workers (AllProjectsViews), the same row at the top of each. */
+.all-views {
+  display: flex;
+  gap: var(--s-1, 4px);
+  padding: 0 var(--s-3, 12px);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  flex: none;
+}
+
+.all-view {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 10px 12px 8px;
+  min-height: 40px;
+  color: var(--text-3);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.all-view:hover {
+  color: var(--text);
+}
+
+.all-view.on {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+  cursor: default;
+}
+
+.master.with-views {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.master.with-views > .all-views {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 899px) {
+  .master.with-views {
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 860px) {
+  .all-views {
+    padding: 0 var(--s-2, 8px);
+  }
+
+  .all-view {
+    flex: 1;
+    min-height: 44px;
+  }
+}

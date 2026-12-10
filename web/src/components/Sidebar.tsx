@@ -29,6 +29,8 @@ import { SystemFooter } from './SystemMeters';
 import { ExternalStrip } from './External';
 import { FleetGroups, fleetFor, type FleetSelection } from './Fleet';
 import { brandOf, pageProject, productOf } from '../brand';
+import { scopeWork } from '../../../shared/ledgerScope';
+import { usePortalViews } from '../ledgerScope';
 
 export function Sidebar({
   app,
@@ -63,7 +65,9 @@ export function Sidebar({
   const ops = app.sessions.find((s) => s.kind === 'ops');
   // The same live states the Dispatcher page counts (w1089): one workLiveAll map, so the row and the page always agree.
   const live = useWorkLive(app, app.work ?? [], now);
-  const ledger = dispatcherGlance(dispatcher, (app.work ?? []).filter(isOpenWork), live, app.me?.userId);
+  // w8997: the project's own requests; the portal's are the All projects view's Dispatcher's (shared/ledgerScope.ts).
+  const portalViews = usePortalViews();
+  const ledger = dispatcherGlance(dispatcher, (portalViews ? scopeWork(app.work, 'project') : (app.work ?? [])).filter(isOpenWork), live, app.me?.userId);
   // Something waits on this person at the dispatcher (w1228): its row opens the page that clears it.
   const waitsOnMe = attention.some((i) => i.kind === 'wait');
   const selection = selectionOf(route, sessionsById);
@@ -151,7 +155,7 @@ export function Sidebar({
         })}
         {dispatcher && (
           <Row
-            active={route.view === 'dispatcher'}
+            active={route.view === 'dispatcher' && !route.portal}
             icon="inbox"
             tone={ledger.tone}
             pulse={isBusy(dispatcher)}

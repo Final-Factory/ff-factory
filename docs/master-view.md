@@ -410,3 +410,28 @@ so it asked a worker.
   calls no model, so an orchestrator checks the live routing as its person with `portal_action` GET.
 
 Logs: `w8936: ask_project <id>: ...` at the hub and `w8936: question <id> from ...` in the cell.
+
+## 13. The All projects Dispatcher and Workers (w8997)
+
+Ben (w8997): "ok also to clarify i want the "all projects" to have a dispatcher and workers view too, its jsut the master
+one". All projects has three views, switched by one row at its top (desktop and phone): **Chat** (the chat and Waiting
+list of §1 to §12), **Dispatcher** and **Workers**. Dispatcher and Workers list the portal's ledger only (FF Factory's own
+work, `ledger: 'portal'`, w8945); the Final Factory tab's Dispatcher and Workers list that project's ledger only.
+
+- **The same components, no copy.** They are the hub page's own Dispatcher (DispatcherPanel) and worker board
+  (WorkerBoard) on routes of their own, `#/portal/dispatcher[/<tab or wN>]` and `#/portal/workers`
+  (shared/ledgerScope.ts), on the hub's page. The hub's `/api/state` already holds both ledgers' requests and every
+  worker, so scoping is a filter in the page, not a new endpoint, and the kept-page behaviour of w8989 holds unchanged.
+  The tab bar lights All projects, not Final Factory, on these routes; the Final Factory tab goes back to its own last
+  route.
+- **Scoping.** A request is in the portal's ledger when `ledger === 'portal'` (`inLedger`, `scopeWork`). A worker card is
+  the portal's when its current request is a portal-ledger request; every other card (no request now, a request the
+  page does not hold) is the project's (`scopeCards`). Every request and card is in exactly one of the two.
+- **Links.** A link to a request in the other ledger (`#/dispatcher/wN` for a portal request, or the other way round)
+  opens it where it lives, so ids from the chat or another page never show an empty page.
+- **The Dispatcher's tabs** in All projects: Requests and Conversation (the one hub dispatcher's log; both ledgers have
+  the same dispatcher). Waiting, Intake, Reports and Spend stay on the project tabs.
+- **Who sees them:** a login that holds the portal (w8944's grant, `tabsPortal`) on the hub's page. Others see All
+  projects as before, and `#/portal/...` is a missing page for them. A login without the portal still sees the hub's
+  Dispatcher unscoped, as before.
+- Tests: `server/ledgerScope.test.ts` (routes, scoping both ways), `e2e/allProjectsViews.spec.ts` (desktop and phone).

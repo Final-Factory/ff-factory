@@ -24,6 +24,8 @@ import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 import { NothingWaits } from './NothingWaits';
+import { AllProjectsViews } from './AllProjectsViews';
+import { portalHash } from '../../../shared/ledgerScope';
 
 /**
  * w8925 (docs/master-view.md): the "All projects" view. One chat across every project the person holds: each line says
@@ -69,7 +71,9 @@ export function MasterView() {
     return () => clearTimeout(t);
   }, [marked]);
   return (
-    <div className="master" data-testid="master-view">
+    <div className={`master${portal ? ' with-views' : ''}`} data-testid="master-view">
+      {/* w8997: FF Factory's own Dispatcher and Workers, for who holds the portal (AllProjectsViews). */}
+      {portal && <AllProjectsViews current="chat" />}
       <div className="master-switch" role="tablist" aria-label="Chat or Waiting">
         <button type="button" role="tab" aria-selected={pane === 'chat'} className={pane === 'chat' ? 'on' : ''} onClick={() => setPane('chat')}>
           Chat
@@ -927,7 +931,8 @@ const APPROVE_ASK: Ask = {
 
 function open(p: MasterProject, hash?: string) {
   setMasterOpen(false);
-  switchProject(p.path, false, hash);
+  // w8997: FF Factory's own entry has no project page of its own: its place is the All projects view's Dispatcher.
+  switchProject(p.path, false, hash ?? (p.ledger === 'portal' ? portalHash({ view: 'dispatcher' }) : undefined));
 }
 
 /**
@@ -935,14 +940,15 @@ function open(p: MasterProject, hash?: string) {
  * stood beside the project's name with nothing to say what it was.
  */
 function RequestLink({ p, id, extra }: { p: MasterProject; id: string; extra?: string }) {
-  const to = href({ view: 'dispatcher', tab: id });
+  // w8997: FF Factory's own request opens in the All projects view's Dispatcher (the hub's page at its portal route).
+  const to = href({ view: 'dispatcher', tab: id, ...(p.ledger === 'portal' ? { portal: true as const } : {}) });
   return (
     <span className="small dim master-req">
       Request{' '}
       <a
         className="mono qc-id"
         href={`${p.path}${to}`}
-        title={`Open ${id} in ${p.name}`}
+        title={p.ledger === 'portal' ? `Open ${id} in All projects' Dispatcher` : `Open ${id} in ${p.name}`}
         data-testid={`master-req-${id}`}
         onClick={(e) => {
           if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;

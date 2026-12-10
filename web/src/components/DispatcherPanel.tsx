@@ -26,6 +26,9 @@ import { ownerAnswersFor } from '../../../shared/waiting';
 import { useKeepScroll } from '../scrollKeep';
 import { linkedExtra, REVEAL_REQUEST_EVENT, workRowId } from '../../../shared/ledgerLink';
 import { ReportPage, ReportsTab, WorkReports } from './Reports';
+import { inLedger, scopeWork, type LedgerScope } from '../../../shared/ledgerScope';
+import { dispatcherIn, usePortalViews } from '../ledgerScope';
+import { AllProjectsViews } from './AllProjectsViews';
 
 type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'conversation';
 
@@ -95,20 +98,34 @@ function revealRow(row: HTMLElement | null) {
   row.scrollIntoView({ block: 'nearest' });
 }
 
-export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: string; onClose?: () => void }) {
+export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app: AppState; tab?: string; onClose?: () => void; scope?: LedgerScope }) {
   const now = useNow(15_000);
   const [confirmReset, setConfirmReset] = useState(false);
   const session = app.sessions.find((s) => s.id === app.dispatcherId);
+  const portalViews = usePortalViews();
+  const portal = scope === 'portal';
+  // w8997: a request named in the address is listed in its own ledger's Dispatcher: the All projects one for a portal
+  // request, the project's for the others. A login without All projects' views sees a portal request in the project's.
+  const named = tab && /^w\d+$/.test(tab) ? app.work?.find((w) => w.id === tab) : undefined;
+  const elsewhere = !!named && !inLedger(named, scope) && (portal || portalViews);
+  useEffect(() => {
+    if (elsewhere && named) navigate(dispatcherIn(portal ? 'project' : 'portal', named.id), true);
+  }, [elsewhere, named, portal]);
   // Open requests first (questions, new, queued, active), then the closed ones; the viewer's own first within each (shared/workOrder.ts).
-  const work = ledgerOrder(app.work ?? [], app.me?.userId);
+  // w8997: only this scope's ledger (shared/ledgerScope.ts), with the one request the address names when it has no other place.
+  const scoped = portalViews || portal ? scopeWork(app.work, scope) : (app.work ?? []);
+  const work = ledgerOrder(named && !scoped.includes(named) && !elsewhere ? [...scoped, named] : scoped, app.me?.userId);
   const open = work.filter(isOpenWork);
   const stalled = work.filter((w) => w.status === 'stalled');
   const closed = work.filter((w) => !isOpenWork(w) && w.status !== 'stalled');
   // A report's page (w2541) is "rN", under the Reports tab.
   const reportId = tab && /^r\d+$/.test(tab) ? tab : undefined;
-  const current: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : 'requests';
-  const focus = tab && /^w\d+$/.test(tab) ? tab : undefined;
-  const setTab = (t: Tab) => navigate({ view: 'dispatcher', tab: t === 'requests' ? undefined : t }, true);
+  const picked: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : 'requests';
+  // w8997: the All projects Dispatcher lists the portal's requests and the dispatcher's own conversation (its log); the
+  // tabs of the whole page (everyone's waits, intake, reports, spend) stay on the project's.
+  const current: Tab = portal && picked !== 'conversation' ? 'requests' : picked;
+  const focus = tab && /^w\d+$/.test(tab) && !elsewhere ? tab : undefined;
+  const setTab = (t: Tab) => navigate(dispatcherIn(scope, t === 'requests' ? undefined : t), true);
   const owner = app.me?.role === 'owner';
   const live = useWorkLive(app, work, now);
   const glance = dispatcherGlance(session, open, live, app.me?.userId);
@@ -123,7 +140,8 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
   const waiting = work.filter((w) => w.source && pendingApproval(w)).length;
 
   return (
-    <section className="sb-panel sa-panel dispatcher-panel">
+    <section className={`sb-panel sa-panel dispatcher-panel${portal ? ' dispatcher-portal' : ''}`} data-testid={portal ? 'dispatcher-portal' : 'dispatcher-project'}>
+      {portal && <AllProjectsViews current="dispatcher" />}
       <header className="sb-head">
         <div className="sb-head-top">
           {onClose && (
@@ -132,7 +150,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
             </button>
           )}
           <Dot tone={glance.tone} pulse={isBusy(session)} />
-          <h2 className="ellipsis pane-title">Dispatcher</h2>
+          <h2 className="ellipsis pane-title">{portal ? 'FF Factory dispatcher' : 'Dispatcher'}</h2>
           <div className="spacer" />
           {session && <ModelChip session={session} />}
           {ctx && (
@@ -182,7 +200,15 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
         </div>
         {/* A phone reads the short form on one line (w8938): there the long one took two of the few lines above the list. */}
         <p className="sb-head-purpose">
-          Everyone’s requests<span className="hide-phone"> for work, what was decided,</span> and who is on them.
+          {portal ? (
+            <>
+              FF Factory’s own requests<span className="hide-phone"> (the portal’s ledger), what was decided,</span> and who is on them.
+            </>
+          ) : (
+            <>
+              Everyone’s requests<span className="hide-phone"> for work, what was decided,</span> and who is on them.
+            </>
+          )}
         </p>
       </header>
 
@@ -190,6 +216,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
         <button role="tab" aria-selected={current === 'requests'} className={`tab${current === 'requests' ? ' active' : ''}`} onClick={() => setTab('requests')}>
           Requests <span className="dim">{open.length}</span>
         </button>
+        {!portal && (
         <button role="tab" aria-selected={current === 'waiting'} className={`tab${current === 'waiting' ? ' active' : ''}`} onClick={() => setTab('waiting')} data-testid="tab-waiting" title="Waiting on input">
           {/* A narrow row shows "Waiting" alone (TabRow's .tab-tail): beside the chat the six tabs then fit (w8938). The
               label is one element: the tab is a flex row, and a tail put straight in it would hold a gap open. */}
@@ -202,24 +229,29 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
             </span>
           )}
         </button>
-        {app.intake && (
+        )}
+        {app.intake && !portal && (
           <button role="tab" aria-selected={current === 'intake'} className={`tab${current === 'intake' ? ' active' : ''}`} onClick={() => setTab('intake')}>
             Intake {waiting > 0 && <span className="tone-amber" title="Needs a human">{waiting}</span>}
           </button>
         )}
-        <button role="tab" aria-selected={current === 'reports'} className={`tab${current === 'reports' ? ' active' : ''}`} onClick={() => setTab('reports')} data-testid="tab-reports">
-          Reports {app.reports?.length ? <span className="dim">{app.reports.length}</span> : null}
-        </button>
-        <button role="tab" aria-selected={current === 'spend'} className={`tab${current === 'spend' ? ' active' : ''}`} onClick={() => setTab('spend')}>
-          Spend
-        </button>
+        {!portal && (
+          <>
+            <button role="tab" aria-selected={current === 'reports'} className={`tab${current === 'reports' ? ' active' : ''}`} onClick={() => setTab('reports')} data-testid="tab-reports">
+              Reports {app.reports?.length ? <span className="dim">{app.reports.length}</span> : null}
+            </button>
+            <button role="tab" aria-selected={current === 'spend'} className={`tab${current === 'spend' ? ' active' : ''}`} onClick={() => setTab('spend')}>
+              Spend
+            </button>
+          </>
+        )}
         <button role="tab" aria-selected={current === 'conversation'} className={`tab${current === 'conversation' ? ' active' : ''}`} onClick={() => setTab('conversation')}>
           Conversation
         </button>
       </TabRow>
 
-      {current === 'requests' && focus && <RequestNotFound work={app.work} id={focus} />}
-      {current === 'requests' && <Requests app={app} work={work} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={totals.total} onMe={onMe} />}
+      {current === 'requests' && focus && <RequestNotFound work={app.work} id={focus} scope={scope} />}
+      {current === 'requests' && <Requests app={app} work={work} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={portal ? 0 : totals.total} onMe={onMe} scope={scope} />}
       {current === 'waiting' && <WaitingTab app={app} now={now} />}
       {current === 'intake' && app.intake && <IntakeTab app={app} intake={app.intake} work={work} now={now} />}
       {current === 'reports' && (reportId ? <ReportPage key={reportId} app={app} id={reportId} now={now} /> : <ReportsTab app={app} now={now} />)}
@@ -301,7 +333,7 @@ const pickedLabel = (picked: ReadonlySet<WorkLiveState>) => WORK_LIVE_STATES.fil
  * than showing the list as if the link had worked. The page holds every open request and those closed in the last 3 days
  * (AppState.work), so an older closed one is "not here", and only a number past the newest is "no such request".
  */
-function RequestNotFound({ work, id }: { work?: WorkItem[]; id: string }) {
+function RequestNotFound({ work, id, scope }: { work?: WorkItem[]; id: string; scope: LedgerScope }) {
   if (!work || work.some((w) => w.id === id)) return null;
   const n = Number(id.slice(1));
   const newest = work.reduce((m, w) => Math.max(m, Number(w.id.slice(1)) || 0), 0);
@@ -320,19 +352,19 @@ function RequestNotFound({ work, id }: { work?: WorkItem[]; id: string }) {
           </>
         )}
       </p>
-      <button type="button" className="btn btn-sm btn-outline" onClick={() => navigate({ view: 'dispatcher' }, true)}>
+      <button type="button" className="btn btn-sm btn-outline" onClick={() => navigate(dispatcherIn(scope), true)}>
         Show all requests
       </button>
     </div>
   );
 }
 
-function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe }: { app: AppState; work: WorkItem[]; open: WorkItem[]; stalled: WorkItem[]; closed: WorkItem[]; focus?: string; now: number; waiting: number; onMe: number }) {
+function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe, scope }: { app: AppState; work: WorkItem[]; open: WorkItem[]; stalled: WorkItem[]; closed: WorkItem[]; focus?: string; now: number; waiting: number; onMe: number; scope: LedgerScope }) {
   // Opened from a link, the list goes to the request, not back to where it was last scrolled (w7954): the kept place
   // was put back for 1.5 s as rows drew, undoing the scroll to the row.
-  const keep = useKeepScroll('dispatcher:requests', !focus);
+  const keep = useKeepScroll(scope === 'portal' ? 'dispatcher:portal' : 'dispatcher:requests', !focus);
   const live = useWorkLive(app, work, now);
-  const [picked, setPicked] = usePickedStates('requests');
+  const [picked, setPicked] = usePickedStates(scope === 'portal' ? 'portal' : 'requests');
   const only = picked.size > 0;
   const [expanded, setExpanded] = useState<string | null>(focus ?? null);
   const [showClosed, setShowClosed] = useState(false);
@@ -368,7 +400,11 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe 
       <div className="panel-empty">
         <Icon name="inbox" size={28} />
         <p>No requests yet.</p>
-        <p className="dim small">When someone asks their orchestrator for work, the request shows here with what the dispatcher decided.</p>
+        <p className="dim small">
+          {scope === 'portal'
+            ? 'When you ask the All projects chat for work on FF Factory itself, the request shows here with what the dispatcher decided.'
+            : 'When someone asks their orchestrator for work, the request shows here with what the dispatcher decided.'}
+        </p>
       </div>
     );
   }
@@ -688,6 +724,7 @@ function deliveryLine(w: WorkItem): string {
 function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = false }: { app: AppState; w: WorkItem; live?: WorkLive; open: boolean; onToggle: () => void; now: number; flash?: boolean; fromLink?: boolean }) {
   const workers = sessionsByIds(app.sessions, w.sessionIds);
   const spend = useSpendSummary();
+  const portalViews = usePortalViews();
   const tone = live ? LIVE_TONE[live.state] : w.approval?.state === 'pending' && isOpenWork(w) ? 'amber' : workTone(w.status);
   const s = w.source;
   const delivery = deliveryLine(w);
@@ -909,7 +946,7 @@ function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = 
             </p>
           )}
           {w.mergedInto && (
-            <button className="link-btn small" onClick={() => navigate({ view: 'dispatcher', tab: w.mergedInto })}>
+            <button className="link-btn small" onClick={() => navigate(dispatcherIn(w.ledger === 'portal' && portalViews ? 'portal' : 'project', w.mergedInto))}>
               Continues as {w.mergedInto}
             </button>
           )}
