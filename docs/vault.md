@@ -1889,6 +1889,38 @@ secret; at most 8 files of 16 KB), seals them as one entry (`{"v":1,"files":{pat
 HOME and checks it at once. One sign-in runs at a time; it expires after 15 minutes. Only an owner can start one. The code and
 the files are never logged or shown; agy's output is masked before it is kept.
 
+**Started by the person's orchestrator, finished on one page** (w8013; ben, 2026-12-09: "I want to use, like, my ultra
+subscription, just like we use the ultra subscription for Anthropic. So, please make sure there's a way to do that easily,
+and ideally agentically, so I don't have to use the UI"). `portal_action` `POST /api/vault-agy/start` with `{name, owner}`
+starts the sign-in, as the owner's click does, and answers `page`: `<publicUrl>/agy-sign-in/<id>`, a page of the portal's
+own (`server/agySignInPage.ts`, no app bundle). The orchestrator hands the person that one link; it holds no secret (the
+page reads the sign-in through the owner-only `GET /api/vault-agy/<id>` with the person's own portal cookie). On the page
+the person presses "Sign in with Google", signs in, and pastes back what Google's page shows: the code, or that page's whole
+address (`codeFromPaste` takes the `code` from it and refuses an address whose `state` is another sign-in's). The code
+goes from their browser to the portal only, never through a chat, a ledger or a log; pasting it stays the person's
+(`portal_action` refuses the code route). The page then shows the account, the model that answered and `agy usage`.
+
+**Why one paste is left** (2026-12-09): the sign-in link's redirect is `https://antigravity.google/oauth-callback`, a page of
+Google's, fixed by agy's Google client (measured on m5, 2026-12-05). Google sends the code to that page, in the person's
+browser, and nowhere the portal can listen; the PKCE verifier that turns the code into tokens stays inside agy. That page
+shows the code with a "Copy to clipboard" button and "Paste this code into your application to complete authentication"
+(sourced: https://antigravity.google/oauth-callback). Google documents the same paste for a CLI on a remote machine, and no
+device-code flow, loopback flag or token import (sourced: https://antigravity.google/docs/install/?tab=cli; a token import
+was only proposed by a user, https://github.com/google-antigravity/antigravity-cli/issues/78). `AGY_ADC_AUTH` with gcloud
+credentials is documented "for headless enterprise environments", a Google Cloud project, so a guess is that it bills the
+project and not the Ultra plan: not used.
+
+**Plan quota, not API billing** (2026-12-09). A Google OAuth sign-in runs on the Google AI plan's Antigravity quota: Ultra
+has "The highest, most generous quota, refreshed every five hours", and a Gemini API key instead bills "directly at Gemini
+Developer API pricing"; Workspace plans include none (sourced: https://antigravity.google/docs/plans?app=cli). Past the
+quota, Pro and Ultra may spend bought AI credits, but only when the CLI's `useG1Credits` setting (or "Use AI Credits" in
+`/config`) is on (sourced: https://antigravity.google/docs/cli/credits; agy's changelog: "a new `UseG1Credits` setting to
+enable automatic credit usage"). The portal's HOMEs hold no agy settings, so it stays off (a guess that off is the default
+from that wording; not measured). `agy usage` prints one row per quota limit, with the model group, limit, remaining and reset
+time (sourced: https://antigravity.google/docs/cli/commands/usage, from 1.5.22); the docs do not say it names the plan, so
+whether "Ultra" shows is measured at Ben's first sign-in. The section 15 API-key kind is left out of anything a person is asked
+to do.
+
 The portal runs the pinned agy 1.5.23 build (the one w8014 put on machines), downloaded into its data folder and checked by
 SHA-256.
 

@@ -55,6 +55,7 @@ import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
 import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type ProjectRecord } from './projects.ts';
 import { CellRequests } from './cellRequests.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
+import { AGY_PAGE_PATH, agySignInPage } from './agySignInPage.ts';
 import { Identity, asRequester } from './identity.ts';
 import { routeMcp } from './mcp.ts';
 import { IMAGE_TYPES, SOCKET_PING_MS, WORK_PRIORITIES, asWorkPriority, priorityIndex, type WorkPriority, type ImageInput, type NotifyPrefs, type AnswerRequest, type ReactRequest, type SendMessageRequest } from '../shared/types.ts';
@@ -2335,7 +2336,17 @@ route('POST', '/api/vault-agy/start', async (req) => {
   requireOwner(req);
   const b = await readJson<{ name?: unknown; owner?: unknown }>(req, 4 * 1024);
   const owner = typeof b.owner === 'string' && b.owner.trim() ? b.owner.trim() : undefined;
-  return { signIn: await agySignIn.start(String(b.name ?? '').trim(), owner) };
+  const signIn = await agySignIn.start(String(b.name ?? '').trim(), owner);
+  // The page the person opens (server/agySignInPage.ts): a link an orchestrator can hand them, holding no secret.
+  const base = (cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '');
+  return { signIn, page: `${base}/agy-sign-in/${signIn.id}` };
+});
+// The sign-in the page shows (owner-only; the link is no secret, the code it gives back needs agy's own verifier).
+route('GET', '/api/vault-agy/([0-9a-f]{12})', async (req, [id]) => {
+  requireOwner(req);
+  const v = agySignIn.view();
+  if (!v || v.id !== id) throw new HttpError(404, 'no sign-in under this link; ask for a new one');
+  return { signIn: v, ...(v.state === 'done' ? { health: agyAccounts.list().find((h) => h.name === v.name) } : {}) };
 });
 route('POST', '/api/vault-agy/([0-9a-f]{12})/code', async (req, [id]) => {
   requireOwner(req);
@@ -3692,6 +3703,12 @@ const server = http.createServer(async (req, res) => {
     // A one-time set-password link (w3714, `node server/user.ts <name> --link`): the page, then the token and the new password.
     if (url.pathname === '/set-password' && req.method === 'GET') {
       const { nonce, html } = setPasswordPage();
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'` });
+      return res.end(html);
+    }
+    // An Antigravity CLI sign-in's page (w8013): no secret in it; its fetches carry the person's own portal cookie.
+    if (AGY_PAGE_PATH.test(url.pathname) && req.method === 'GET') {
+      const { nonce, html } = agySignInPage();
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'` });
       return res.end(html);
     }

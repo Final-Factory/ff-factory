@@ -15,6 +15,7 @@ import {
   AgyAccounts,
   AgySignIn,
   agyEnv,
+  codeFromPaste,
   collectBundle,
   maskSecrets,
   probeAnswers,
@@ -324,7 +325,9 @@ process.stdin.on("data", (b) => { buf += b; const i = buf.indexOf("\\n"); if (i 
   assert.equal(env.USERPROFILE, env.HOME, "agy finds its home through USERPROFILE on Windows");
   assert.match(env.PATH, /System32/);
   assert.ok(env.APPDATA.startsWith(env.HOME) && env.TEMP.startsWith(env.HOME), "nothing lands outside the private home");
-  const got = await s.code(view.id, "4/0AbCdEfGhIj");
+  // The page takes the whole address of the page Google lands on, too (w8013): the portal hands agy only its code.
+  const state = new URL(view.url!).searchParams.get("state");
+  const got = await s.code(view.id, `https://antigravity.google/oauth-callback?code=4%2F0AbCdEfGhIj&state=${state}`);
   assert.equal(got.view.state, "done", got.view.error ?? "");
   assert.deepEqual(Object.keys(JSON.parse(v.agySignIns()[0].token).files), [
     ".gemini/antigravity-cli/antigravity-oauth-token",
@@ -420,4 +423,13 @@ test("agy: the daily check takes refreshed files into the vault, and a signed-ou
   v.remove("agy-ben");
   await b.tick();
   assert.deepEqual(b.statusLines(), []);
+});
+
+test("agy: a pasted code, or the whole address Google lands on, gives agy the code; another sign-in's address is refused (w8013)", () => {
+  const link = "https://accounts.google.com/o/oauth2/auth?client_id=x&state=abc123";
+  assert.equal(codeFromPaste("  4/0AbCdEfGhIj \n", link), "4/0AbCdEfGhIj");
+  assert.equal(codeFromPaste("https://antigravity.google/oauth-callback?code=4%2F0AbCdEfGhIj&state=abc123&scope=x", link), "4/0AbCdEfGhIj");
+  assert.equal(codeFromPaste("https://antigravity.google/oauth-callback?code=4%2F0AbCdEfGhIj", link), "4/0AbCdEfGhIj");
+  assert.throws(() => codeFromPaste("https://antigravity.google/oauth-callback?code=4%2F0X&state=other", link), /another sign-in/);
+  assert.throws(() => codeFromPaste("https://antigravity.google/oauth-callback?error=access_denied", link), /no code/);
 });

@@ -91,6 +91,28 @@ export function signInLink(raw: string): string | undefined {
   return url && /[?&]state=/.test(url) ? url : undefined;
 }
 
+/**
+ * What the person pasted, as the code agy reads (w8013): the code Google's page shows, or that page's whole address
+ * (`https://antigravity.google/oauth-callback?code=…&state=…`), from which the code is taken. A pasted address whose state
+ * is not this sign-in's is refused: it belongs to another sign-in.
+ */
+export function codeFromPaste(paste: string, link?: string): string {
+  const s = paste.trim();
+  if (!/^https?:\/\//i.test(s)) return s;
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new Error("that address is not a whole web address; copy the code Google shows, or the page's whole address");
+  }
+  const code = u.searchParams.get("code");
+  if (!code) throw new Error("that address carries no code; copy the code Google shows, or the address of the page Google sent you to");
+  const want = link ? new URL(link).searchParams.get("state") : null;
+  const got = u.searchParams.get("state");
+  if (want && got && want !== got) throw new Error("that address is from another sign-in; open this sign-in's own Google link");
+  return code;
+}
+
 /** Answers to the terminal probes agy sends at start (it waits for them; measured): device attributes, cursor, colours, size. */
 export function probeAnswers(chunk: string): string {
   let out = "";
@@ -719,7 +741,7 @@ export class AgySignIn {
     const c = this.cur;
     if (!c || c.view.id !== id || c.view.state !== "link" || !c.proc)
       throw new Error("no sign-in is waiting for a code; start again");
-    const trimmed = code.trim();
+    const trimmed = codeFromPaste(code, c.view.url);
     if (!/^[A-Za-z0-9/_.~%+-]{8,1024}$/.test(trimmed))
       throw new Error(
         "that does not look like the code Google showed (copy it whole from the page)",
