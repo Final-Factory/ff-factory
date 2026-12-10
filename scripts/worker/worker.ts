@@ -68,7 +68,7 @@ import { ownerWalk } from './ownerWalk.ts';
 import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { elevatedFromFile, runElevatedSteps, BASELINE_FAILED_LINE, READ_LOG_FAILED_EXIT, READ_LOG_FAILED_LINE } from './elevatedRun.ts';
 import { GAME_PORTS_FIRST, GAME_PORTS_LAST, LINUX_GAME_PORTS_DIR, LINUX_GAME_PORTS_TABLE, MAC_GAME_PORTS_ANCHOR, MAC_GAME_PORTS_DIR, MAC_GAME_PORTS_LABEL, TAILNET, gamePortsOutsideName, gamePortsRemover, gamePortsState, readGamePorts, runGamePortsStep } from './gamePorts.ts';
-import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, runBaselineStep, runnerFile } from './baselineRunner.ts';
+import { BASELINE_TASK, LINUX_BASELINE_TIMER, MAC_BASELINE_LABEL, MACHINE_RE, BaselineUnreadable, baselineDir, baselineDirWin, baselineFolderPs, baselineReadPresent, baselineFolderVerdict, baselineLine, baselineOldStatusWait, baselineRunnerDrift, baselineRunnerState, localRunnerMode, readBaselineStatus, readOldStatusSeen, runBaselineStep, runnerFile, writeOldStatusSeen } from './baselineRunner.ts';
 import { elevatedPlan, readElevatedLogs, REFUSED_EXIT as ELEVATED_REFUSED, routeMode, sidFromWhoami } from './elevatedRoute.ts';
 import { clearHealRecord, clearHelperAsk, healNote, helperAskDecision, helperHealDecision, helperReadFlags, noteHealDeclined, reportClearsHealRecord, noteHelperDeclined, readHelperAsks, warnHoldsFirewall } from './helperAsks.ts';
 import { LINUX_READ_LOG_HELPER_DIR, readLogInstance, type ReadLogInstance } from '../../machine/readLogNames.ts';
@@ -2689,7 +2689,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
           // alone says started. Review w7364: it is still noted, or a runner that never writes its status (one stopped on
           // purpose) would be asked for at every update; the update's report clears the note once a sure read finds it running.
           const runnerSet = baseline && !new RegExp(`^${BASELINE_FAILED_LINE}$`, 'm').test(text);
-          const started = runnerSet && !!after?.length && after.every((d) => /^baselineRunner not-running /.test(d));
+          const started = runnerSet && !!after?.length && after.every((d) => /^baselineRunner (not-running|unread old-status) /.test(d));
           noteHealDeclined(l.root, note.length ? note : ['unread'], started ? "the administrator step ran and started the baseline runner, whose first status comes after it" : after ? 'the administrator step ran, and these are still off after it' : 'the administrator step ran, and the machine could not be read after it');
         }
         const existed = /^key-existed=(true|false)$/m.exec(text)?.[1];
@@ -4159,7 +4159,11 @@ async function helperDriftNow(l: Layout, m: Manifest, keyPlaced = false, readLog
         // review w7364: a runner.conf or status that is there but cannot be read (any user may hold one open) is a sure entry;
         // review w7373: named locked, as no sure entry may hold " unread" (helperHealDecision and healNote take that for unread)
         try {
-          const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir, baselineReadPresent), name, foreign ? undefined : readBaselineStatus(dir, baselineReadPresent), Date.now(), foreign);
+          const st = foreign ? undefined : readBaselineStatus(dir, baselineReadPresent);
+          // w8941: an old status waits for the runner's next hour (a PC just back from days off), so it raises no prompt alone
+          const old = baselineOldStatusWait(st, readOldStatusSeen(l.root), Date.now());
+          writeOldStatusSeen(l.root, old.seen);
+          const b = baselineRunnerDrift(baselineRunnerState('win32', dir), foreign ? undefined : localRunnerMode(dir, baselineReadPresent), name, st, Date.now(), foreign, old.wait);
           if (b) drift.push(b);
         } catch (e) {
           if (!(e instanceof BaselineUnreadable)) throw e;
