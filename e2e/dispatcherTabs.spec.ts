@@ -228,7 +228,7 @@ test('the Spend tab says so in one line where a section has nothing to show, and
   single = true;
   await period.selectOption('7');
   await expect(under('By model')).toHaveClass(/spend-all/);
-  await expect(under('By model')).toContainText('All of it: opus-5-5');
+  await expect(under('By model')).toContainText('All of it: Opus 5.5');
   await expect(under('By model').locator('.spend-bar')).toHaveCount(0);
 });
 
