@@ -38,3 +38,84 @@ export function mergeRead<T extends HeldProject>(q: T, r: ForMe, keep: number): 
 export function failedRead<T extends HeldProject>(q: T, error: string): T {
   return q.loaded && q.error === error ? q : { ...q, loaded: true, error };
 }
+
+// ---- a message on its way (w8938): shown the moment it is sent, until its project's chat shows it.
+
+/** One project a message goes to. */
+export interface PendingLeg {
+  project: string;
+  /** The orchestrator and the last line held of it when the message was sent: its line is a new one after that. */
+  orchestrator: string | null;
+  floor: number;
+  /** The project took the message (its POST answered). */
+  posted: boolean;
+}
+
+/** A message the person sent that its project's chat does not show yet. `legs` is empty while its project is worked out. */
+export interface PendingSend {
+  id: string;
+  at: string;
+  text: string;
+  images: number;
+  voice: boolean;
+  /** The words it replies to. */
+  quote?: string;
+  legs: PendingLeg[];
+}
+
+/** A leg for `project` as its chat stands now. */
+export const legFor = (project: string, held: HeldProject | undefined): PendingLeg => ({ project, orchestrator: held?.orchestrator?.id ?? null, floor: held?.chat.at(-1)?.seq ?? 0, posted: false });
+
+/**
+ * `pending` without the legs their projects' chats now show, and without the messages left with none.
+ *
+ * A leg is shown by the next line of the person's own in its project after the one held when it was sent; each line shows
+ * one leg, oldest message first. (A line written from another device in the same second can stand in for it: the message
+ * then leaves this list one read early, and its own line follows.) A new orchestrator starts its numbers again, so every
+ * line of it counts as new. Nothing to drop answers `pending` itself.
+ */
+export function settle(pending: readonly PendingSend[], projectOf: (id: string) => HeldProject | undefined): readonly PendingSend[] {
+  const claimed = new Map<string, Set<number>>();
+  let changed = false;
+  const next: PendingSend[] = [];
+  for (const m of pending) {
+    const legs = m.legs.filter((leg) => {
+      const p = projectOf(leg.project);
+      if (!p) return true;
+      const floor = (p.orchestrator?.id ?? null) === leg.orchestrator ? leg.floor : 0;
+      const taken = claimed.get(leg.project) ?? new Set<number>();
+      claimed.set(leg.project, taken);
+      const line = p.chat.find((l) => l.from === 'person' && l.seq > floor && !taken.has(l.seq));
+      if (!line) return true;
+      taken.add(line.seq);
+      return false;
+    });
+    if (legs.length === m.legs.length) next.push(m);
+    else {
+      changed = true;
+      if (legs.length) next.push({ ...m, legs });
+    }
+  }
+  return changed ? next : pending;
+}
+
+/** Statuses in which an orchestrator is at work on its turn (a held permission is a card in Waiting, not work). */
+const AT_WORK: Record<string, 'working' | 'starting'> = { running: 'working', starting: 'starting' };
+export const atWork = (p: HeldProject): 'working' | 'starting' | undefined => (p.error ? undefined : AT_WORK[p.orchestrator?.status ?? '']);
+
+/**
+ * How long to wait before the next read of a project that is hot (its orchestrator is at work, or the person just wrote to
+ * it): a second, or four times what its last read took when that is more, and never slower than the calm pace. A portal
+ * that answers slowly is so asked less, not more.
+ */
+export const hotWait = (lastReadMs: number, calmMs: number, hotMs = 1000): number => Math.min(calmMs, Math.max(hotMs, Math.round(lastReadMs * 4)));
+
+/**
+ * How long until a project is read again. The quick pace is for a person who is there: `seen` is the page being visible,
+ * `there` that they touched it lately (a view left open overnight is read at the calm pace, as before w8938), `busy` that
+ * the project's orchestrator is at work or they just wrote to it.
+ */
+export function readPace(q: { seen: boolean; there: boolean; busy: boolean; lastReadMs: number }, calmMs: number, awayMs: number): number {
+  if (!q.seen) return awayMs;
+  return q.there && q.busy ? hotWait(q.lastReadMs, calmMs) : calmMs;
+}

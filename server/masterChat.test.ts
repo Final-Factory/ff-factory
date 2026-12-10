@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { failedRead, mergeRead, type HeldProject } from '../shared/masterChat.ts';
+import { atWork, failedRead, hotWait, legFor, mergeRead, readPace, settle, type HeldProject, type PendingSend } from '../shared/masterChat.ts';
 import type { ForMe, ForMeCard, ForMeLine } from '../shared/forMe.ts';
 
 // w8938: how a project's read joins what the All projects view holds. A read that changes nothing must answer the object
@@ -77,4 +77,84 @@ test('mergeRead: keeps the newest lines only, and a read after a failure clears 
   const back = mergeRead(down, read({ cards: [card('d1')], recent: ['A request'] }), 200);
   assert.equal(back.error, undefined);
   assert.equal(back.chat, q.chat);
+});
+
+// ---- a message on its way: shown at once, until its project's chat shows it.
+const sending = (id: string, legs: PendingSend['legs']): PendingSend => ({ id, at: T, text: `message ${id}`, images: 0, voice: false, legs });
+const lookup = (projects: Record<string, HeldProject>) => (id: string) => projects[id];
+
+test('legFor: the floor is the last line held, and a project not read yet starts at nothing', () => {
+  assert.deepEqual(legFor('ff', held()), { project: 'ff', orchestrator: 'o1', floor: 2, posted: false });
+  assert.deepEqual(legFor('ff', held({ orchestrator: null, chat: [] })), { project: 'ff', orchestrator: null, floor: 0, posted: false });
+  assert.deepEqual(legFor('gone', undefined), { project: 'gone', orchestrator: null, floor: 0, posted: false });
+});
+
+test('settle: a message stays until a new line of the person shows in its project, and nothing to drop answers the same list', () => {
+  const q = held();
+  const pending = [sending('a', [legFor('ff', q)])];
+  assert.equal(settle(pending, lookup({ ff: q })), pending, 'no new line: the same list');
+  // The orchestrator speaking is not the person's line.
+  const spoke = held({ chat: [...q.chat, line(3)] });
+  assert.equal(settle(pending, lookup({ ff: spoke })), pending);
+  const shown = held({ chat: [...q.chat, line(3), line(4, 'message a', 'person')] });
+  assert.deepEqual(settle(pending, lookup({ ff: shown })), []);
+  // While its project is worked out it has no leg, and waits.
+  const routing = [sending('r', [])];
+  assert.equal(settle(routing, lookup({ ff: shown })), routing);
+});
+
+test('settle: each new line shows one message, oldest first; a line held before the send shows none', () => {
+  const q = held({ chat: [line(1, 'earlier', 'person'), line(2)] });
+  const pending = [sending('a', [legFor('ff', q)]), sending('b', [legFor('ff', q)])];
+  assert.equal(settle(pending, lookup({ ff: q })), pending, "the person's earlier line is under the floor");
+  const one = held({ chat: [...q.chat, line(3, 'message a', 'person')] });
+  assert.deepEqual(
+    settle(pending, lookup({ ff: one })).map((m) => m.id),
+    ['b'],
+  );
+  const both = held({ chat: [...one.chat, line(4, 'message b', 'person')] });
+  assert.deepEqual(settle(pending, lookup({ ff: both })), []);
+});
+
+test('settle: a message to two projects waits for each, and a new orchestrator counts every line as new', () => {
+  const ff = held();
+  const wm = held({ orchestrator: { id: 'w1', status: 'idle' }, chat: [line(7)] });
+  const pending = [sending('a', [legFor('ff', ff), legFor('wm', wm)])];
+  const ffShown = held({ chat: [...ff.chat, line(3, 'message a', 'person')] });
+  const half = settle(pending, lookup({ ff: ffShown, wm }));
+  assert.deepEqual(
+    half.map((m) => m.legs.map((l) => l.project)),
+    [['wm']],
+  );
+  // Wingman's orchestrator was made again: its numbers start at 1, under the floor of 7.
+  const again = held({ orchestrator: { id: 'w2', status: 'running' }, chat: [line(1, 'message a', 'person')] });
+  assert.deepEqual(settle(half, lookup({ ff: ffShown, wm: again })), []);
+  // A project that left the tab bar keeps its message in the list (the send's own failure drops it).
+  assert.equal(settle(pending, lookup({})), pending);
+});
+
+test('atWork: running and starting, not a held permission, a stopped one or a project that does not answer', () => {
+  assert.equal(atWork(held({ orchestrator: { id: 'o1', status: 'running' } })), 'working');
+  assert.equal(atWork(held({ orchestrator: { id: 'o1', status: 'starting' } })), 'starting');
+  assert.equal(atWork(held({ orchestrator: { id: 'o1', status: 'waiting_permission' } })), undefined);
+  assert.equal(atWork(held()), undefined);
+  assert.equal(atWork(held({ orchestrator: null })), undefined);
+  assert.equal(atWork(held({ orchestrator: { id: 'o1', status: 'running' }, error: 'not running' })), undefined);
+});
+
+test('hotWait: a second, four times a slow read, and never slower than the calm pace', () => {
+  assert.equal(hotWait(0, 4000), 1000);
+  assert.equal(hotWait(40, 4000), 1000);
+  assert.equal(hotWait(600, 4000), 2400);
+  assert.equal(hotWait(5000, 4000), 4000);
+});
+
+test('readPace: quick only for a person who is there and a project that is busy; a minute while the page is not seen', () => {
+  const q = { seen: true, there: true, busy: true, lastReadMs: 40 };
+  assert.equal(readPace(q, 4000, 60_000), 1000);
+  assert.equal(readPace({ ...q, lastReadMs: 600 }, 4000, 60_000), 2400);
+  assert.equal(readPace({ ...q, busy: false }, 4000, 60_000), 4000);
+  // A view left open with nobody at it: the calm pace, however long its orchestrators work.
+  assert.equal(readPace({ ...q, there: false }, 4000, 60_000), 4000);
+  assert.equal(readPace({ ...q, seen: false }, 4000, 60_000), 60_000);
 });
