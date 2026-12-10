@@ -9108,11 +9108,6 @@ a.wc-pr:hover {
     max-width: none;
   }
 
-  /* Each name over its input, as wide as the form (w8982: beside it, the inputs got two thirds of a phone's form). */
-  .project-new label:not(.check) {
-    grid-template-columns: 1fr;
-    gap: 4px;
-  }
 }
 
 .project-add-pop h3 {
@@ -9138,6 +9133,15 @@ a.wc-pr:hover {
 
 .project-new label:not(.check) .input {
   min-width: 0;
+}
+
+/* On a phone, each name over its input, as wide as the form (w8982: beside it, the inputs got two thirds of a phone's
+   form). After the rule above, which it overrides. */
+@media (max-width: 480px) {
+  .project-new label:not(.check) {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
 }
 
 .project-new p {
