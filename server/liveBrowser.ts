@@ -43,8 +43,13 @@ export function storageState(base: string, cookie: string) {
   return { cookies, origins: [] };
 }
 
+interface JsonAnnotation {
+  type?: string;
+  description?: string;
+}
 interface JsonResult {
   status?: string;
+  annotations?: JsonAnnotation[];
   /** What the script printed: a `measured: ...` line is shown with the checks (w8913: a tab switch's time). */
   stdout?: { text?: string }[];
   error?: { message?: string };
@@ -53,6 +58,7 @@ interface JsonResult {
 interface JsonTest {
   projectName?: string;
   status?: string;
+  annotations?: JsonAnnotation[];
   results?: JsonResult[];
 }
 interface JsonSpec {
@@ -81,8 +87,11 @@ export function reportChecks(report: JsonReport): ProbeCheck[] {
       for (const t of spec.tests ?? []) {
         const last = t.results?.[t.results.length - 1];
         const status = last?.status ?? 'not run';
-        const why = firstLine(last?.error?.message ?? last?.errors?.[0]?.message);
-        const ok = status === 'passed' || status === 'skipped';
+        // w8993: a skipped test checked nothing, so it is no pass: its line fails with the skip's reason. A script leaves out
+        // a test that does not apply to a size (a tag the config's grepInvert drops), not test.skip() it.
+        const skip = [...(last?.annotations ?? []), ...(t.annotations ?? [])].find((a) => a.type === 'skip')?.description;
+        const why = status === 'skipped' ? firstLine(skip) || 'no reason given' : firstLine(last?.error?.message ?? last?.errors?.[0]?.message);
+        const ok = status === 'passed';
         out.push({ what: `browser, ${t.projectName ?? '?'}: ${spec.title ?? '?'}`, want: 'passed', got: `${status}${!ok && why ? `: ${why}` : ''}`, ok });
         for (const line of (last?.stdout ?? []).flatMap((o) => (o.text ?? '').split('\n'))) {
           const m = /^measured: (.+)$/.exec(line.replace(ANSI, '').trim());

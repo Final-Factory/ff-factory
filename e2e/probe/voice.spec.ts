@@ -33,6 +33,14 @@ test(`Settings' voice line says Whisper is there, in the tabs of ${projects.join
   const close = async () => {
     await page.keyboard.press('Escape');
     await expect(page.locator('.modal:visible')).toHaveCount(0);
+    // On a phone, Settings opened from the drawer, which stays open behind it, and its scrim covers the tab bar: close it as a
+    // person does, with a tap on the scrim right of the drawer (w8993: the first phone run waited on the next tab's click).
+    const scrim = page.locator('.shell.drawer-open > .scrim:visible');
+    if (await scrim.count()) {
+      const box = page.viewportSize();
+      await scrim.first().click({ position: { x: (box?.width ?? 390) - 10, y: (box?.height ?? 664) / 2 } });
+      await expect(page.locator('.shell.drawer-open:visible')).toHaveCount(0);
+    }
   };
   // A project tab's Settings, as a person opens it: the sidebar's Settings button; on a phone the sidebar is a drawer, opened
   // by the Menu button of the page's top bar (web/src/components/Sidebar.tsx, ShellButtons.tsx). The pages of the tabs
@@ -121,9 +129,9 @@ function clipAsMic(wav: string) {
   else Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
 }
 
-test(`a recorded clip dictated into the chat box of ${projects[1] ?? 'the second project'} comes back as words`, async ({ page }, info) => {
+// @desktop-only: the phone's run leaves it out (playwright.config.ts): one size is enough, the phone differs in layout only.
+test(`a recorded clip dictated into the chat box of ${projects[1] ?? 'the second project'} comes back as words`, { tag: '@desktop-only' }, async ({ page }, info) => {
   test.skip(projects.length < 2, 'needs a project that is not Final Factory (--projects final-factory,B)');
-  test.skip(info.project.name !== 'desktop', 'one size is enough: the phone differs in layout only');
   test.setTimeout(150_000);
   const p = projects[1];
   const still = stillOf(page, info.project.name);
