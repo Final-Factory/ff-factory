@@ -179,19 +179,40 @@ prepare() {
   as_build_in "$dir" npm --prefix web run build --silent >&2 || { end_build_processes; die "the web build failed"; }
   # The headless Chromium of the release's own Playwright (w8927, `fffctl user probe --browser`): the probe runs under the
   # ops worker, which reaches no internet, so the browser is fetched here. The build account fetches it into $BROWSERS,
-  # its own folder that everyone reads; a version already there is kept (seconds). A failed fetch fails only the browser
-  # probe, never the release.
+  # its own folder that everyone reads; a version already there is kept (seconds). Its zip holds no folder entries, so
+  # Playwright makes the folders with the fetching process's umask: under runuser's 077 they were 0700, the build
+  # account's, and fff's probe saw "Executable doesn't exist" (w8927, measured on bb90026). So it fetches under umask
+  # 022, and every folder and file of it is made readable by all again, which also mends a version already there.
   install -d -m 0755 -o "$BUILD_AS" -g "$BUILD_AS" "$BROWSERS" && chown -h "$BUILD_AS:$BUILD_AS" "$BROWSERS"
-  as_build_in "$dir" env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node node_modules/@playwright/test/cli.js install --only-shell chromium >&2 ||
-    warn "building ${sha:0:12}: the probe's headless Chromium was not fetched (fffctl user probe --browser fails until a release fetches it)"
+  # shellcheck disable=SC2016 # $@ is the inner sh's
+  as_build_in "$dir" sh -c 'umask 022 && exec "$@"' _ env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" \
+    node node_modules/@playwright/test/cli.js install --only-shell chromium >&2 || { end_build_processes; die "building ${sha:0:12}: the probe's headless Chromium could not be fetched"; }
+  chmod -R a+rX,go-w "$BROWSERS"
   end_build_processes
   harden_release "$dir" "$sha" >&2 || die "release ${sha:0:12} could not be made root's and read-only"
+  # The release's own Playwright launches that Chromium as fff, as `fffctl user probe --browser` does; a release whose
+  # probe would only print "Executable doesn't exist" is not deployed, and is built again on the next try (no .ready).
+  local why
+  if ! why=$(browser_check "$dir" 2>&1); then
+    rm -f "$dir.ready"
+    log "building ${sha:0:12}: $(namei -l "$BROWSERS"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell 2>&1 | tr '\n' ';')"
+    die "release ${sha:0:12}: fff cannot launch the probe's headless Chromium: ${why:0:400}"
+  fi
   # Who built it, root's like .ready: deps_from reuses only node_modules the build account built (w5523).
   printf '%s\n' "$BUILD_AS" >"$dir.builder.new"
   chmod 0644 "$dir.builder.new"
   mv -f "$dir.builder.new" "$dir.builder"
   log "release ${sha:0:12} built in $(($(date +%s) - t)) s, as $BUILD_AS"
   echo "$dir"
+}
+
+# browser_check DIR: release DIR's Playwright launches its headless Chromium from $BROWSERS as fff and closes it (w8927),
+# what `fffctl user probe --browser` launches; prints the first line of why not, and fails.
+browser_check() {
+  # shellcheck disable=SC2016 # node's, not the shell's
+  as_fff_in "$1" timeout 90 env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node -e '
+    require("playwright-core").chromium.launch().then((b) => b.close())
+      .catch((e) => { console.error(String(e && e.message).split("\n")[0]); process.exit(1); });'
 }
 
 # Keep current, previous, the prepared one and RELEASES_KEEP_EXTRA more (newest first).
