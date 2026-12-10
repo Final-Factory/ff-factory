@@ -86,8 +86,21 @@ test("a project's tab opens its own page, which says when the project is not run
   await page.evaluate(() => ((window as unknown as { stayed: number }).stayed = 1));
   const loads: string[] = [];
   page.on('load', () => loads.push(page.url()));
+  // w8989: Final Factory's page stays mounted, hidden, while another tab is up: the very same sidebar comes back.
+  await page.evaluate(() => ((document.querySelector('.sidebar') as unknown as { kept: number }).kept = 1));
+  // And a hidden page's socket is closed: one socket open at a time.
+  const sockets = new Set<string>();
+  let most = 0;
+  page.on('websocket', (ws) => {
+    sockets.add(ws.url() + Math.random());
+    const key = [...sockets].at(-1)!;
+    most = Math.max(most, sockets.size);
+    ws.on('close', () => sockets.delete(key));
+  });
   await page.getByTestId('project-tab-wingman').click();
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
+  await expect(page.locator('.project-page[data-project="final-factory"] .sidebar'), "Final Factory's page kept, hidden").toBeHidden();
+  await expect(page.locator('.project-page[data-project="final-factory"] .sidebar')).toHaveCount(1);
   const down = page.getByTestId('project-down');
   await expect(down).toBeVisible();
   await expect(down.locator('h1')).toHaveText('Wingman is not running', { useInnerText: true });
@@ -134,6 +147,10 @@ test("a project's tab opens its own page, which says when the project is not run
     }
   });
   expect(drawnAtOnce, "Final Factory's page drawn at once from what the page kept").toBe(true);
+  expect(
+    await page.evaluate(() => (document.querySelector('.project-page[data-project="final-factory"] .sidebar') as unknown as { kept?: number } | null)?.kept),
+    "Final Factory's own page shown again, not drawn anew",
+  ).toBe(1);
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator('.sidebar')).toBeAttached();
   await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
@@ -148,6 +165,25 @@ test("a project's tab opens its own page, which says when the project is not run
   await expect(page.locator('.sidebar')).toBeAttached();
   expect(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed)).toBe(1);
   expect(loads, 'no page load on a tab switch').toEqual([]);
+  expect(most, "one socket open at a time: a hidden project's is closed").toBeLessThanOrEqual(1);
+});
+
+// w8989: the pages kept mounted are this login's: signing out leaves only the login card, none of them hidden behind it.
+test('signing out forgets the project pages kept mounted', async ({ page }) => {
+  // A session of its own: signIn's is shared with the other tests, and this one ends it.
+  await expect(async () => {
+    const r = await page.request.post('/api/login', { data: { username: ADMIN, password: ADMIN_PASSWORD } });
+    expect(r.ok(), await r.text()).toBeTruthy();
+  }).toPass({ intervals: [100, 200, 400, 800], timeout: 15_000 });
+  await page.goto('/');
+  await expect(page.locator('.sidebar')).toBeAttached();
+  await page.getByTestId('project-tab-wingman').click();
+  await expect(page.getByTestId('project-down')).toBeVisible();
+  await expect(page.locator('.project-page')).toHaveCount(2);
+  await page.getByTestId('project-down-signout').click();
+  await expect(page.locator('.login-card')).toBeVisible();
+  await expect(page.locator('.project-page')).toHaveCount(1);
+  await expect(page.locator('.sidebar')).toHaveCount(0);
 });
 
 // w8913 S2c: the admin's "+" adds a project. Off the VM nothing makes its cell, so its page says it is not running and its

@@ -858,7 +858,24 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
       portal's `page socket ready` lines for that run's first loads had its render at 531-648 ms. *(measured: the probe's
       lines and the portal journal, 2026-12-10; that the draw is the rest is inferred.)* The tabs probe prints the
       page's own clock beside its own since then ("in the page, on screen N ms after the click").
-    - The tab bar stays mounted. The project's page (`App.tsx` `ProjectPage`) is keyed on the project, so no view
+    - The pages of the last projects opened stay mounted (w8989, `KEEP_MOUNTED`, 6), hidden in React's `<Activity>`
+      (`App.tsx` `ProjectPage`). The live tabs probe on 20050d8 still had Final Factory opened again on screen 160/168 ms
+      (desktop/phone) after its click, all of it the page drawn anew; Legal's small state drew in 75 ms. *(measured:
+      the probe's "in the page" lines, 2026-12-10.)* Now the tab left keeps its whole store state in memory
+      (`keptLive`), and each kept page reads its own through `useStore` (`PageBaseContext`). A tab opened again puts that
+      same state object back, so its page is only shown: nothing on it renders anew. Its socket starts and the first
+      state lays only what changed since it was left, as on a load (`pageBoot`), and each chat that opens fetches its
+      newest events again (`staleChats`).
+      - A hidden page's effects are ended (React ends them when an `<Activity>` hides), so its chats, timers and
+        listeners stop, and its store subscriptions with them. The page has one socket, the shown project's.
+      - The page longest unseen past `KEEP_MOUNTED` is unmounted; a page whose project was not signed in and up when
+        left (the sign-in card, "not running") is never kept. Those fall back to `keptPages` above.
+      - Signing out or in, and "signed in elsewhere", forget every kept page (`forgetKeptLive`).
+      - A lookup across the document finds the shown page's element (`util.ts` `shownEl`): request row ids and
+        overlays are in each kept page too.
+      - Each kept page holds its project's state and its DOM in memory. *(guess: the state is shared by reference with
+        what the page held, so the cost is mostly the DOM.)*
+    - The tab bar stays mounted. Each project's page is its own (`ProjectPage` mounts one per project), so no view
       keeps one project's scroll place, open card or draft box in the next.
     - A read of the old project still on its way never settles and is aborted (`web/src/api.ts` `request`), so its
       answer cannot land on the new page. A write already sent still goes.

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Activity, memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import { dismissedUserKey, undismissed, unitEventKey } from '../../shared/dismissals';
 import type { AppState, HostStatus } from '../../shared/types';
 import { OnYouProvider, useAttention } from './attention';
@@ -25,7 +25,7 @@ import { OverviewBoard } from './components/Fleet';
 import { Toasts } from './components/Toasts';
 import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
-import { getState, setDrawer, toast, toastError, useProject, useStore, wantSession } from './store';
+import { getState, PageBaseContext, setDrawer, toast, toastError, useMountedPages, useProject, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
 import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRoute, type Route } from './util';
 import { brandOf, productOf, useProduct } from './brand';
@@ -40,18 +40,37 @@ export function App() {
 }
 
 /**
- * w8913: the page of the project the tab bar has open. A tab switch (store.ts switchProject) keeps the bar and starts
- * this afresh, so nothing a view held for one project (a scroll place, an open card, a draft's box) shows in the next.
+ * w8913: the page of the project the tab bar has open. A tab switch (store.ts switchProject) keeps the bar and shows
+ * that project's own page, so nothing a view held for one project (a scroll place, an open card, a draft's box) shows in
+ * the next. w8989: the pages of the last projects opened stay mounted, hidden (store.ts KEEP_MOUNTED), so a tab opened
+ * again only shows its page as it was left, with nothing drawn anew; a hidden page's effects are ended until then.
  */
 function ProjectPage() {
   const project = useProject();
+  const pages = useMountedPages();
   // The browser tab's title until the project's state names it (BrowserTitle): the server set it for the page it served.
   const first = useRef(project);
   useEffect(() => {
     if (project !== first.current && !getState().app) document.title = brandOf(undefined);
   }, [project]);
-  return <Page key={project} />;
+  const base = project ? `/p/${project}` : '';
+  return pages.map((b) => (
+    <Activity key={b} mode={b === base ? 'visible' : 'hidden'}>
+      <KeptPage base={b} />
+    </Activity>
+  ));
 }
+
+/** One project's page, reading that project's state (store.ts useStore): its own while hidden, the page's once shown. */
+const KeptPage = memo(function KeptPage({ base }: { base: string }) {
+  return (
+    <PageBaseContext.Provider value={base}>
+      <div className="project-page" data-project={base.slice(3) || 'final-factory'}>
+        <Page />
+      </div>
+    </PageBaseContext.Provider>
+  );
+});
 
 function Page() {
   const auth = useStore((s) => s.auth);
