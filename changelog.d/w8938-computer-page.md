@@ -1,0 +1,7 @@
+- A computer's page is titled with the computer's name. It was titled with the computer's label, so a computer with no
+  label read "Unused" and its name was nowhere on a phone. The label now stands beside the state ("Working · Spec 075
+  nightly e2e").
+- A computer's page lists its sandboxes, each a link to the sandbox's own page, with the agents at work in it and the
+  free ones too. The page was one sentence, "Workers run in this machine's sandboxes, each with its own page", with a
+  link to none of them.
+- A computer with no sandboxes says so by its name ("m3 has no sandboxes, so it takes no workers.").

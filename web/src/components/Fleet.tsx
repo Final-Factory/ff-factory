@@ -389,11 +389,11 @@ interface Viewer {
 const viewerOf = (app: AppState): Viewer => ({ me: app.me, views: app.config.live?.enabled ? app.live : undefined });
 
 /** A computer's places: its sandboxes (free ones last). On the board, free sandboxes are one line of chips. */
-function Places({ c, viewer, now, sel, variant, go, onNewSandbox }: { c: FleetComputer; viewer: Viewer; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; onNewSandbox?: () => void }) {
+function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: FleetComputer; viewer: Viewer; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; onNewSandbox?: () => void; /** The board's look with every sandbox a row, free ones too (a computer's own page). */ rows?: boolean }) {
   // A free slot where a worker waits on the viewer stays a row, so its call shows (w1430).
   // w1838: the badge reads the view with its sandbox's editor (shared/liveReady.ts), so it says "go" only when it can be used.
   const callOf = (sb: FleetSandbox) => slotCall(sb.agents, viewer.views, viewer.me, (v, s) => liveReady(v, { sandbox: sb.machineSandbox, session: s }));
-  const free = variant === 'board' ? c.sandboxes.filter((s) => s.free && !callOf(s)) : [];
+  const free = variant === 'board' && !rows ? c.sandboxes.filter((s) => s.free && !callOf(s)) : [];
   const shown = variant === 'board' ? c.sandboxes.filter((s) => !free.includes(s)) : c.sandboxes;
   return (
     <div className="fl-places">
@@ -450,6 +450,28 @@ export function fleetFor(app: AppState): FleetComputer[] {
   const key = [app.sessions, app.machines, app.system, app.machineStats, app.work];
   if (!lastFleet || key.some((k, i) => k !== lastFleet!.key[i])) lastFleet = { key, fleet: fleetOf(app, sessionIndex(app.sessions)) };
   return lastFleet.fleet;
+}
+
+/**
+ * One computer's sandboxes and their agents, each a link to its own page: the body of the computer's page (w8938: it
+ * said "Workers run in this machine's sandboxes, each with its own page" and linked none of them). The Overview's rows,
+ * with every sandbox a row, the free ones too: this page is about the one computer. `empty` shows when it has none.
+ */
+export function ComputerPlaces({ app, machineId, empty }: { app: AppState; machineId: string; empty: ReactNode }) {
+  const now = useNow(15_000);
+  const c = fleetFor(app).find((x) => (x.machine ?? x.daemon)?.id === machineId);
+  if (!c || c.sandboxes.length + (c.lights?.length ?? 0) === 0) return <>{empty}</>;
+  return (
+    <section className="machine-places" data-testid="machine-places" aria-label="Sandboxes">
+      <h3 className="section-head machine-places-head">
+        <span>Sandboxes</span>
+        <span className="machine-places-cap" title={capacityHint(c)} data-testid="machine-capacity">
+          {capacityLine(c)}
+        </span>
+      </h3>
+      <Places c={c} viewer={viewerOf(app)} now={now} sel={{}} variant="board" go={navigate} rows />
+    </section>
+  );
 }
 
 // ---------------------------------------------------------------- the sidebar's groups

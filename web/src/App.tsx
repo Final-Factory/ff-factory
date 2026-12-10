@@ -404,7 +404,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
     if (wide) {
       return {
         layout: 'split',
-        title: displayName(m),
+        title: m.name ?? m.id,
         node: (
           <>
             <OrchestratorView session={orch} compact />
@@ -413,7 +413,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
         ),
       };
     }
-    return { layout: 'single', title: displayName(m), node: panel };
+    return { layout: 'single', title: m.name ?? m.id, node: panel };
   }
   if (route.view === 'msandbox') {
     const m = app.machines.find((x) => x.id === route.machineId);
