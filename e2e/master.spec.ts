@@ -433,14 +433,15 @@ test('a portal message goes to the hub; the panel offers the portal and shows th
   const r = await page.request.post('/api/master/route', { data: { text: BENS, recent: {} } });
   expect(r.status()).toBe(200);
   const a = (await r.json()) as { projects: string[]; sure: boolean; by: string; portal?: string };
-  expect(a).toMatchObject({ projects: ['final-factory'], sure: true, by: 'portal', portal: 'final-factory' });
+  // w8945: the portal's own entry, no longer the hub's project.
+  expect(a).toMatchObject({ projects: ['portal'], sure: true, by: 'portal', portal: 'portal' });
   // The read-only check an orchestrator runs as its person (portal_action GET) answers the same.
   const g = await page.request.get(`/api/master/route?text=${encodeURIComponent(BENS)}`);
-  expect(((await g.json()) as { quick: { projects: string[] } }).quick.projects).toEqual(['final-factory']);
+  expect(((await g.json()) as { quick: { projects: string[] } }).quick.projects).toEqual(['portal']);
 
   // A message the router is not sure of, leaning to the portal: the panel.
   await page.route('**/api/master/route', (route) =>
-    route.fulfill({ json: { projects: [], sure: false, why: 'Sounds like portal-wide agent setup, or it could be for Wingman.', by: 'model', portal: 'final-factory' } }),
+    route.fulfill({ json: { projects: [], sure: false, why: 'Sounds like portal-wide agent setup, or it could be for Wingman.', by: 'model', portal: 'portal' } }),
   );
   await page.goto('/');
   await page.getByTestId('project-tab-all').click();
@@ -450,7 +451,7 @@ test('a portal message goes to the hub; the panel offers the portal and shows th
   const ask = page.getByTestId('master-ask');
   await expect(ask).toBeVisible();
   const portal = page.getByTestId('master-ask-portal');
-  await expect(portal).toHaveText(/All projects \(the portal\)/);
+  await expect(portal).toHaveText(/FF Factory \(the portal\)/);
   await expect(portal).toHaveClass(/btn-primary/);
   const projects = ask.locator('[data-testid^="master-ask-"]:not([data-testid="master-ask-portal"]):not([data-testid="master-ask-quote"])');
   // Wingman's cell does not run in e2e, so the panel offers Final Factory only: still a plain choice, never the default.
@@ -522,4 +523,39 @@ test('a pick closes the panel at once, and a send that fails brings it back', as
   await expect(page.getByTestId('master-sent')).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 });
+});
+
+/**
+ * w8945 (docs/multi-project.md §8.1 H3): a portal owner's All projects view has the portal's own entry, "FF Factory": its
+ * reads are the hub's portal ledger and the person's FF Factory chat there, a chat apart from their Final Factory one. A
+ * login without the portal grant has no such entry, and its routes refuse them.
+ */
+test.describe('w8945 portal entry', () => {
+  test.use({ serviceWorkers: 'block' });
+  test("a portal owner has FF Factory's own entry and chat; a member has neither", async ({ page, browser }) => {
+    await signIn(page, ADMIN, ADMIN_PASSWORD);
+    const own = await page.request.post('/api/for-me/orchestrator', { data: {} });
+    const portal = await page.request.post('/api/for-me/orchestrator?ledger=portal', { data: {} });
+    expect(own.status()).toBe(200);
+    expect(portal.status()).toBe(200);
+    expect(((await portal.json()) as { id: string }).id).not.toBe(((await own.json()) as { id: string }).id);
+    const read = await page.request.get('/api/for-me?after=0&ledger=portal');
+    expect(read.status()).toBe(200);
+    expect(((await read.json()) as { project: string }).project).toBe('portal');
+    await page.goto('/');
+    await page.getByTestId('project-tab-all').click();
+    await expect(page.getByTestId('master-project-portal')).toContainText('FF Factory');
+    await expect(page.getByTestId('master-project-final-factory')).toBeVisible();
+
+    const ctx = await browser.newContext();
+    const member = await ctx.newPage();
+    await signIn(member, JUGGLER, JUGGLER_PASSWORD);
+    expect((await member.request.get('/api/for-me?after=0&ledger=portal')).status()).toBe(403);
+    expect((await member.request.post('/api/for-me/orchestrator?ledger=portal', { data: {} })).status()).toBe(403);
+    await member.goto('/');
+    await member.getByTestId('project-tab-all').click();
+    await expect(member.getByTestId('master-project-final-factory')).toBeVisible();
+    await expect(member.getByTestId('master-project-portal')).toHaveCount(0);
+    await ctx.close();
+  });
 });

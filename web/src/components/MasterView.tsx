@@ -32,15 +32,16 @@ import { Dot, Icon } from './ui';
  */
 export function MasterView() {
   const tabs = useStore((s) => s.tabs);
+  const portal = useStore((s) => !!s.tabsPortal);
   useEffect(() => {
-    if (tabs) setProjects(tabs);
-  }, [tabs]);
+    if (tabs) setProjects(tabs, portal);
+  }, [tabs, portal]);
   useEffect(() => startPolling(), []);
   const projects = useMaster((s) => s.projects);
   const [pane, setPane] = useState<'chat' | 'waiting'>('chat');
   const cards = useMemo(() => mergedCards(projects), [projects]);
   // w8938: the person's list of projects has landed and is the one read here (a list of none is a list too).
-  const known = !!tabs && tabs.length === projects.length;
+  const known = !!tabs && tabs.length + (portal ? 1 : 0) === projects.length;
   const nothing = useMemo(() => waitingNone(projects, known), [projects, known]);
   const unread = useMemo(() => unreadNote(projects), [projects]);
   return (
@@ -136,7 +137,8 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const [jump, setJump] = useState<'none' | 'far' | 'new'>('none');
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
   const now = Date.now();
-  const live = projects.filter((p) => !p.error);
+  // w8945: the portal's own entry is offered by its own button below, not again among the projects.
+  const live = projects.filter((p) => !p.error && !p.ledger);
   // w8938: the chat with nothing in it offers first messages to the projects that answer, and a phone (which has no
   // head over the chat) is told of the ones that do not.
   const starters = useMemo(() => masterStarters(projects.filter((p) => !p.error).map((p) => p.name)), [projects]);
@@ -415,7 +417,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
                   way; no project is ever the highlighted default. */}
               {held.r.portal && (
                 <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
-                  All projects (the portal){portalLean(held.r) ? ' · recommended' : ''}
+                  FF Factory (the portal){portalLean(held.r) ? ' · recommended' : ''}
                 </button>
               )}
               {live.map((p) => (

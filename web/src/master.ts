@@ -7,7 +7,7 @@ import { hub, projectApi } from './base';
 import type { ProjectTab } from './api';
 import type { ForMe, ForMeCard, ForMeLine } from '../../shared/forMe';
 import { atWork, failedRead, legFor, mergeRead, opensAtLoad, readPace, settle, type PendingSend } from '../../shared/masterChat';
-import type { RouteAnswer } from '../../shared/masterRoute';
+import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, type RouteAnswer } from '../../shared/masterRoute';
 
 /** What the view holds of one project. */
 export interface MasterProject {
@@ -17,6 +17,11 @@ export interface MasterProject {
   base: string;
   /** The tab's path, for "Open in <project>". */
   path: string;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): the portal's own entry, "FF Factory", for a portal owner: the hub's portal
+   * ledger and the person's portal orchestrator there (`?ledger=portal` on its reads), not a project.
+   */
+  ledger?: 'portal';
   orchestrator: { id: string; status: string } | null;
   chat: ForMeLine[];
   cards: ForMeCard[];
@@ -64,14 +69,18 @@ function patch(id: string, f: (p: MasterProject) => MasterProject) {
   emit({ projects, pending: settle(state.pending, (pid) => projects.find((p) => p.id === pid)) });
 }
 
-/** The tab bar's projects as the view's: a tab whose path is `/` is the hub's own. */
-export function setProjects(tabs: readonly ProjectTab[]) {
+/**
+ * The tab bar's projects as the view's: a tab whose path is `/` is the hub's own. w8945: a portal owner (`portal`) has the
+ * portal's own entry too, last, at the hub.
+ */
+export function setProjects(tabs: readonly ProjectTab[], portal = false) {
   const old = new Map(state.projects.map((p) => [p.id, p]));
   const next = tabs.map((t): MasterProject => {
     const base = t.path === '/' ? '' : t.path.replace(/\/$/, '');
     const was = old.get(t.id);
     return was && was.base === base ? { ...was, name: t.name, path: t.path } : { id: t.id, name: t.name, base, path: t.path, orchestrator: null, chat: [], cards: [], recent: [], loaded: false };
   });
+  if (portal) next.push(old.get(PORTAL_ENTRY) ?? { id: PORTAL_ENTRY, name: PORTAL_ENTRY_NAME, base: '', path: '/', ledger: 'portal', orchestrator: null, chat: [], cards: [], recent: [], loaded: false });
   if (next.length === state.projects.length && next.every((p, i) => p === state.projects[i])) return;
   emit({ projects: next });
   replan();
@@ -107,6 +116,9 @@ async function call<T>(method: 'GET' | 'POST', url: string, body?: unknown): Pro
 
 const errorText = (e: unknown) => (e instanceof MasterHttpError && (e.status === 502 || e.status === 503 || e.status === 504) ? 'not running' : (e as Error)?.message || 'no answer');
 
+/** A project's own route; the portal's entry (w8945) names its ledger on the reads that are per ledger. */
+const apiOf = (p: MasterProject, route: string) => projectApi(p.base, p.ledger ? `${route}${route.includes('?') ? '&' : '?'}ledger=${p.ledger}` : route);
+
 /** The read of each project that is under way, and what each project's last read took. */
 const reading = new Map<string, Promise<void>>();
 const lastReadMs = new Map<string, number>();
@@ -117,7 +129,7 @@ async function read(id: string) {
   const after = p.chat.at(-1)?.seq ?? 0;
   const t0 = performance.now();
   try {
-    const r = await call<ForMe>('GET', projectApi(p.base, `/for-me?after=${after}`));
+    const r = await call<ForMe>('GET', apiOf(p, `/for-me?after=${after}`));
     // A read that brings nothing new changes nothing here, so the page draws nothing for it (shared/masterChat.ts).
     patch(id, (q) => mergeRead(q, r, KEEP_LINES));
   } catch (e) {
@@ -251,7 +263,7 @@ function legTaken(id: string, project: string, line: boolean) {
 /** The person's own orchestrator in a project, made on first use as opening its chat makes it. */
 async function orchestratorOf(p: MasterProject): Promise<string> {
   if (p.orchestrator) return p.orchestrator.id;
-  const o = await call<{ id: string; status: string }>('POST', projectApi(p.base, '/for-me/orchestrator'));
+  const o = await call<{ id: string; status: string }>('POST', apiOf(p, '/for-me/orchestrator'));
   patch(p.id, (q) => ({ ...q, orchestrator: o }));
   return o.id;
 }
