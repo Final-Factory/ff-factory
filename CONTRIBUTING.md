@@ -269,7 +269,8 @@ npm --prefix web run build
 node web/perf/bench.ts                                   # 7,000 stopped agents, an 8,000-event chat, live traffic
 node web/perf/bench.ts --route '#/machine/beast/sandbox/agent-mcp'# the chat beside the sandbox holding most past agents
 node web/perf/bench.ts --cpu 4 --memory 60               # a 4x slower CPU; the JS heap over an hour
-node web/perf/bench.ts --check --live 0                  # the budgets (npm run perf: both pages, after a build)
+node web/perf/bench.ts --master --live 0 --idle 13      # All projects: 300 lines over two projects (w8987)
+node web/perf/bench.ts --check --live 0                  # the budgets (npm run perf: all three, after a build)
 ```
 
 `web/perf/bench.ts` runs the built page against the mock backend (`web/mock/`) at a real portal's scale
@@ -285,8 +286,9 @@ FFBox's shared runners (docs/ci-placement.md): another job on the host took the 
 and failed 4 of 72 runs in two days, against none of 276 on GitHub's runners before. **Run `npm run perf` before you
 push a change to the web UI's hot paths**: what renders per key typed or per live event (the composer, a transcript,
 the sidebar and its lists, the Overview board, the Requests list), the state store and its updates, or anything that
-adds DOM to a page of thousands of agents. It builds the page and runs `--check` on the orchestrator and beside the
-busiest sandbox; run it on a machine that is otherwise quiet, and put its result in your pull request.
+adds DOM to a page of thousands of agents. It builds the page and runs `--check` on the orchestrator, beside the busiest
+sandbox and on All projects (`--master`: polls that bring nothing, a line arriving, a notice opening, typing; its own
+budgets, w8987); run it on a machine that is otherwise quiet, and put its result in your pull request.
 
 **The server's event loop: nothing blocks it for more than about a second** (w2026, 2026-10-24: three auto-deploys rolled back
 and every machine dropped for two hours). A blocked loop misses `/api/health` (the deploy check gives a new start 300 s for one
