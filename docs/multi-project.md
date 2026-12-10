@@ -1129,4 +1129,10 @@ cell until that repo has a home the VM reaches.
     (w8925), sends one message to each project, sees it come back with the probe's reply, then answers each project's
     card from Waiting on you and sees it go; with one project it checks there is no All projects tab. CI runs the
     same check against its own portal (e2e/masterProbe.spec.ts), so a change that breaks it fails there first.
+  - `tabs` (w8913, Ben: "it should be more like claude app and feel seamless switching between things"; "if i click a
+    tab i should already be signed in in virtue of even seeing the tab"): with two or more projects it opens the first,
+    clicks each other project's tab and back, then the browser's back and forward. Each tab must open signed in (no
+    sign-in card, not "not running", the project's own page up) and the page must never load again (a mark set on the
+    window at the start survives, no load event). It prints how long each tab took to show and saves a still per step.
+    CI checks the same no-reload switch against its own portal (e2e/projects.spec.ts).
   Tests: server/w8927ProbeBrowser.test.ts, e2e/masterProbe.spec.ts, deploy/vm/test/fff-ops.test.sh.
