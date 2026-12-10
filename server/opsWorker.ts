@@ -178,9 +178,9 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   // Logins (w1864): list shows ids, roles and names; delete removes a member login and everything of its own, in the portal.
   user: {
     allowed: ['list'],
-    changes: ['delete', 'admin', 'probe', 'add'],
-    ops: ['delete', 'admin', 'probe', 'add'],
-    grant: "delete: member logins only, for the person whose job it is (--by ben or lothsahn): never an owner's, never ben's or lothsahn's (server/loginDelete.ts); admin: only `user admin ben --by ben` (w8913); probe: `user probe --projects IDS|none --by ben|lothsahn` or `user probe --like LOGIN --by ben|lothsahn`, the per-role check, which makes and deletes a member login of its own (w8913); add: `user add ID --projects IDS [--name NAME] --by ben`, a new member login of those projects (never final-factory), its password random and kept by nobody (w8913)",
+    changes: ['delete', 'admin', 'probe', 'add', 'link'],
+    ops: ['delete', 'admin', 'probe', 'add', 'link'],
+    grant: "delete: member logins only, for the person whose job it is (--by ben or lothsahn): never an owner's, never ben's or lothsahn's (server/loginDelete.ts); admin: only `user admin ben --by ben` (w8913); probe: `user probe --projects IDS|none --by ben|lothsahn` or `user probe --like LOGIN --by ben|lothsahn`, the per-role check, which makes and deletes a member login of its own (w8913); add: `user add ID --projects IDS [--name NAME] --by ben`, a new member login of those projects (never final-factory), its password random and kept by nobody (w8913); link: `user link ID [--hours N] --by ben`, a member login's one-time set-password link, printed for Ben, who asked for it: it goes to him in his chat, never anywhere else (w8913)",
   },
   // w8913: the hub's projects; add-remote is Ben's Settings form for a portal on an enrolled machine ("Can't you just do this?").
   project: {

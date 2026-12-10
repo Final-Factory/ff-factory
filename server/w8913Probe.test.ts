@@ -153,8 +153,9 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
     );
   }, 200);
   t.after(() => clearInterval(deletes));
+  const runEnv: NodeJS.ProcessEnv = {};
   const run = async (...args: string[]) => {
-    const p = spawn(process.execPath, [path.join(import.meta.dirname, 'userCli.ts'), ...args], { cwd: path.join(import.meta.dirname, '..'), env: { ...env, FFF_PROBE_BASE: `http://127.0.0.1:${port}`, FFF_PROBE_READY_SEC: '20' } });
+    const p = spawn(process.execPath, [path.join(import.meta.dirname, 'userCli.ts'), ...args], { cwd: path.join(import.meta.dirname, '..'), env: { ...env, ...runEnv, FFF_PROBE_BASE: `http://127.0.0.1:${port}`, FFF_PROBE_READY_SEC: '20' } });
     let out = '';
     p.stdout.on('data', (d) => (out += d));
     p.stderr.on('data', (d) => (out += d));
@@ -204,7 +205,7 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
   const added = await run('add', 'kyle-test', '--projects', 'gizmo', '--name', 'Kyle Test', '--by', 'ben');
   assert.equal(added.code, 0, added.out);
   assert.match(added.out, /^kyle-test \("Kyle Test"\) added, projects gizmo=member \(asked by ben\)$/m);
-  assert.match(added.out, /one-time link the admin makes on Settings > Projects & People/);
+  assert.match(added.out, /one-time link for the admin to send on \(fffctl user link kyle-test --by ben, or Settings > Projects & People/);
   assert.deepEqual(new Auth(data, { trustProxy: false }).account('kyle-test'), { userId: 'kyle-test', displayName: 'Kyle Test', admin: false, projects: { gizmo: 'member' } });
   for (const [args, why] of [
     [['add', 'Kyle-Test', '--projects', 'gizmo', '--by', 'ben'], /exists already/],
@@ -220,6 +221,41 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
     assert.match(r.out, why, args.join(' '));
   }
   assert.ok(!new Auth(data, { trustProxy: false }).account('kyle-2'), 'nothing made by a refused add');
+  // `fffctl user link` (Ben: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for
+  // this stuff"): a member login's one-time link, printed for the admin who asked, which sets its password once.
+  const noUrl = await run('link', 'kyle-test', '--by', 'ben');
+  assert.equal(noUrl.code, 2, noUrl.out);
+  assert.match(noUrl.out, /no publicUrl/);
+  const linkConfig = path.join(base, 'config-link.json');
+  fs.writeFileSync(linkConfig, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), publicUrl: `http://127.0.0.1:${port}/` }));
+  runEnv.FFSB_CONFIG = linkConfig;
+  for (const [args, why] of [
+    [['link', 'ben', '--by', 'ben'], /an admin's or an owner's login/],
+    [['link', 'kyle-test', '--by', 'kyle-test'], /not the portal's admin/],
+    [['link', 'kyle-test', '--by', 'nobody'], /--by nobody: no such login/],
+    [['link', 'nobody', '--by', 'ben'], /no login "nobody"/],
+    [['link', 'kyle-test', '--hours', '200', '--by', 'ben'], /--hours: more than 0, at most 168/],
+    [['link', 'kyle-test', '--projects', 'gizmo', '--by', 'ben'], /link ID \[--hours N\] --by LOGIN/],
+  ] as const) {
+    const r = await run(...args);
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.out}`);
+    assert.match(r.out, why, args.join(' '));
+  }
+  const first = await run('link', 'kyle-test', '--by', 'ben');
+  const linked = await run('link', 'kyle-test', '--hours', '2', '--by', 'ben');
+  assert.equal(linked.code, 0, linked.out);
+  assert.match(linked.out, /^ben made a set-password link for kyle-test \("Kyle Test"\), open once, until \S+Z; it replaces any earlier one$/m);
+  const token = new RegExp(`^http://127\\.0\\.0\\.1:${port}/set-password#t=([A-Za-z0-9_-]{43})$`, 'm').exec(linked.out)?.[1];
+  assert.ok(token, linked.out);
+  assert.equal(linked.out.split(token).length, 2, 'the token is printed once, in the link');
+  const setPw = (t: string) => fetch(`http://127.0.0.1:${port}/api/set-password`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: t, password: 'kyle-test-own-password-1' }) });
+  const earlier = /#t=([A-Za-z0-9_-]{43})$/m.exec(first.out)![1];
+  assert.equal((await setPw(earlier)).status >= 400, true, 'a newer link replaces the earlier one');
+  const used = await setPw(token);
+  assert.equal(used.status, 200);
+  assert.deepEqual(await used.json(), { username: 'kyle-test' });
+  assert.equal((await setPw(token)).status >= 400, true, 'a link opens once');
+  delete runEnv.FFSB_CONFIG;
   const like = await run('probe', '--like', 'kyle-test', '--by', 'ben');
   assert.equal(like.code, 0, like.out);
   assert.match(like.out, /^as kyle-test holds: gizmo$/m);

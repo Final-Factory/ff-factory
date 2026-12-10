@@ -463,7 +463,10 @@ EOF
     'user add a;b --projects light-tree --by ben' 'user add kyled --projects light-tree --by ben extra' 'user add kyled --name Kyle --projects light-tree --by ben' \
     'user add kyled --projects light-tree --name $x --by ben' 'user probe --like kyled --by carol' 'user probe --like a;b --by ben' 'user probe --like kyled --projects x' \
     'user admin' 'user admin ben' 'user admin lothsahn --by ben' 'user admin ben --by lothsahn' 'user admin ben --by ben --off' \
-    'user admin w1021-test --by ben' 'user admin Ben --by ben' 'user admin ben --by ben extra'; do
+    'user admin w1021-test --by ben' 'user admin Ben --by ben' 'user admin ben --by ben extra' \
+    'user link' 'user link kyled' 'user link kyled --by lothsahn' 'user link kyled --by carol' 'user link ben --by ben' 'user link Lothsahn --by ben' \
+    'user link a;b --by ben' 'user link kyled --hours 2x --by ben' 'user link kyled --hours 1000 --by ben' 'user link kyled --by ben extra' \
+    'user link kyled --by ben --hours 2' 'user link kyled --projects light-tree --by ben'; do
     clear_logs
     rc=0
     # shellcheck disable=SC2086 # the words are the arguments
@@ -478,6 +481,8 @@ EOF
   kpriv user add kyled --projects light-tree --name 'Kyle Daling' --by ben >/dev/null || fail "priv: user add failed"
   kpriv user add kyled --projects light-tree --by ben >/dev/null || fail "priv: user add without a name failed"
   kpriv user probe --like kyled --by ben >/dev/null || fail "priv: user probe --like failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben')" ] || fail "priv: user list, delete, admin, add and probe --like: $(cat "$klib/fffctl.log")"
-  echo "ok: fff-ops-priv user passes list, delete only for a member login, --by ben or lothsahn, with --members-only, and admin only as 'admin ben --by ben'; it refuses every other word"
+  kpriv user link kyled --by ben >/dev/null || fail "priv: user link failed"
+  kpriv user link kyled --hours 48 --by ben >/dev/null || fail "priv: user link --hours failed"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben\nuser link kyled --by ben\nuser link kyled --hours 48 --by ben')" ] || fail "priv: user list, delete, admin, add, probe --like and link: $(cat "$klib/fffctl.log")"
+  echo "ok: fff-ops-priv user passes list, delete only for a member login, --by ben or lothsahn, with --members-only, admin only as 'admin ben --by ben', and add, probe and link (--by ben, never ben's or lothsahn's login); it refuses every other word"
 fi
