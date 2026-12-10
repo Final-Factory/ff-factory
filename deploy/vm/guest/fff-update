@@ -183,12 +183,16 @@ prepare() {
   # Playwright makes the folders with the fetching process's umask: under runuser's 077 they were 0700, the build
   # account's, and fff's probe saw "Executable doesn't exist" (w8927, measured on bb90026). So it fetches under umask
   # 022, and every folder and file of it is made readable by all again, which also mends a version already there.
-  install -d -m 0755 -o "$BUILD_AS" -g "$BUILD_AS" "$BROWSERS" && chown -h "$BUILD_AS:$BUILD_AS" "$BROWSERS"
+  # Then it is made root's: own_app removes whatever in $APP root does not own, and every update's system setup runs
+  # it (install.sh, fff-update init) after this build, so a folder left the build account's was gone before any probe
+  # ran (w8927, measured on 27e5433 and 6d21276). The build account gets it back for the fetch, which writes .links.
+  install -d -m 0755 -o "$BUILD_AS" -g "$BUILD_AS" "$BROWSERS" && chown -R -h "$BUILD_AS:$BUILD_AS" "$BROWSERS"
   # shellcheck disable=SC2016 # $@ is the inner sh's
   as_build_in "$dir" sh -c 'umask 022 && exec "$@"' _ env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" \
     node node_modules/@playwright/test/cli.js install --only-shell chromium >&2 || { end_build_processes; die "building ${sha:0:12}: the probe's headless Chromium could not be fetched"; }
-  chmod -R a+rX,go-w "$BROWSERS"
   end_build_processes
+  chown -R -h root:root "$BROWSERS"
+  chmod -R a+rX,go-w "$BROWSERS"
   harden_release "$dir" "$sha" >&2 || die "release ${sha:0:12} could not be made root's and read-only"
   # The release's own Playwright launches that Chromium as fff, as `fffctl user probe --browser` does; a release whose
   # probe would only print "Executable doesn't exist" is not deployed, and is built again on the next try (no .ready).
@@ -335,6 +339,13 @@ cmd_request() {
   # The release's system setup, before anything restarts: a failure leaves the running version as it is.
   if ! system_setup "$dir" 2>&1 | tee -a "$buildlog" >&2; then
     not_done "the system setup of ${sha:0:9} (its guest install.sh) failed"
+  fi
+  # The probe's Chromium once more, after the system setup (its own_app removed it before, w8927): what
+  # `fffctl user probe --browser` will launch, from the same $BROWSERS, as fff.
+  local why
+  if ! why=$(browser_check "$dir" 2>&1); then
+    log "building ${sha:0:12}: $(namei -l "$BROWSERS"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell 2>&1 | tr '\n' ';')" 2>&1 | tee -a "$buildlog" >&2
+    not_done "after the system setup of ${sha:0:9}, fff cannot launch the probe's headless Chromium: ${why:0:400}"
   fi
   if [ "$sha" = "$cur_sha" ]; then
     log "already at ${sha:0:12}; nothing to restart"

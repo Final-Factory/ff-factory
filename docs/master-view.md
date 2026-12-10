@@ -88,7 +88,10 @@ GET /api/for-me?after=<seq>
   Tool calls, tool results and routine turns are left out.
 - **Polling.** The page asks each project every 4 s while the view is open and visible, and every 60 s otherwise (as the
   tab badges do). With 6 projects that is 1.5 small requests a second. A project that does not answer is shown as
-  "not answering" in the list; one that answers 404 runs an older release ("needs an update").
+  "not answering" in the list; one that answers 404 runs an older release ("needs an update"). A read that brings
+  nothing new changes nothing on the page: `mergeRead` (shared/masterChat.ts) answers the object it was given, and a part
+  that did not change keeps its array, so no line is drawn again (w8938: a round of polls over a chat of 300 lines took
+  32 ms of the page's main thread before, 6 ms after; measured in Chromium on a Mac).
 - **What a poll reads (w8938, server/forMePoll.ts).** While nothing is new, no transcript: the page asks from the seq of
   the last chat line it holds, and what the last read found ("no chat line above this seq") is kept until the transcript's
   last seq moves or a line already on file is rewritten (`Store.transcriptRewrites`). The cards and `recent` come from the
@@ -164,6 +167,8 @@ it.
   own route through the hub's proxy: the message to the person's own orchestrator, an ask card's button (`/answer`), a
   wait card's answer (`/message`, as the Waiting tab sends it), an intake approve or decline. Permission, delegation and
   hand-up cards open in their project. On a phone (under 900 px) a Chat / Waiting switch; on a desktop both side by side.
+- Portal settings (w8937, [multi-project.md §8.1](multi-project.md)): *Settings* at the end of the tab bar opens the
+  portal's vault, people and devices over this view, for the admin and the hub project's owners.
 - **The chat (w8929).** The lines are drawn with the project chat's own parts: the person's messages as bubbles, an
   orchestrator's as Markdown prose with its project's tag, the For you tag and a Reply button on each, notices as a
   folded row, and the shared jump-to-latest pill. The box is the shared composer (web/src/components/Composer.tsx, its

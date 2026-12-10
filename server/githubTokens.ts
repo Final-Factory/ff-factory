@@ -658,7 +658,7 @@ export function githubBannerText(h: GithubTokenHealth): string {
     : h.bad
       ? `Make a new token on github.com with the settings of docs/vault.md 13.2 and put it in the host's people/${h.owner ?? '<person>'}/github-token, then sudo fff-vm vault-sync`
       : `Edit the token on github.com (Settings, Developer settings, Fine-grained tokens): Repository access and Permissions. Its value stays, so nothing changes in the vault`;
-  return `${tokenName(h)}${h.login ? ` (GitHub ${h.login})` : ''} lacks: ${(h.problems ?? []).join('; ')}. ${fix}; the probe reads it again within 6 hours, or at once with Re-check now on Settings, Token vault. Not checked (they cannot be read without writing): ${GITHUB_UNPROBED}.`;
+  return `${tokenName(h)}${h.login ? ` (GitHub ${h.login})` : ''} lacks: ${(h.problems ?? []).join('; ')}. ${fix}; the probe reads it again within 6 hours, or at once with Re-check now in the portal's Settings (All projects), Token vault. Not checked (they cannot be read without writing): ${GITHUB_UNPROBED}.`;
 }
 
 const clockUtc = (iso: string) => `${iso.slice(11, 16)}Z`;

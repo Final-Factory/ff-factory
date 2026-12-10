@@ -9455,6 +9455,14 @@ a.wc-pr:hover {
   }
 }
 
+/* w8937: the portal's settings, at the bar's far end for who manages the portal. */
+.project-tab-settings {
+  margin-left: auto;
+  background: none;
+  cursor: pointer;
+  font-family: inherit;
+}
+
 /* w8925: "All projects" is a button in the bar (no page of its own to link to). */
 .project-tab-all {
   background: none;

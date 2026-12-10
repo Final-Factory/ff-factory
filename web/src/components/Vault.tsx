@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultLending, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
-import { ApiError, api } from '../api';
+import { ApiError, vaultApi } from '../api';
 import { toast, toastError } from '../store';
 
 /**
@@ -8,7 +8,23 @@ import { toast, toastError } from '../store';
  * A value is typed into a password field, sent once and never shown back: the list shows each entry's fingerprint and
  * last four characters.
  */
-export function VaultSettings() {
+/** w8937: whose vault the section shows: this page's project's ('page'), or the portal's (the master settings, 'hub'). */
+const VaultWhere = createContext<'hub' | 'page'>('page');
+const useVaultApi = () => {
+  const where = useContext(VaultWhere);
+  return useMemo(() => vaultApi(where), [where]);
+};
+
+export function VaultSettings({ where = 'page' }: { where?: 'hub' | 'page' }) {
+  return (
+    <VaultWhere.Provider value={where}>
+      <VaultBody />
+    </VaultWhere.Provider>
+  );
+}
+
+function VaultBody() {
+  const api = useVaultApi();
   const [view, setView] = useState<VaultView | null | undefined>(undefined);
   useEffect(() => {
     api
@@ -93,6 +109,7 @@ type Act = (p: Promise<VaultView>, done: string) => Promise<boolean>;
 const list = (v: string) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
 function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e: VaultEntryMeta; claude?: VaultClaudeState; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; agy?: AgyAccountHealth; onChange: Act }) {
+  const api = useVaultApi();
   const [rotating, setRotating] = useState(false);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
@@ -210,6 +227,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
  * project's vault. Off takes them back. Shows nothing on a project's own page or to someone who owns no such project.
  */
 function ClaudeLendingPanel() {
+  const api = useVaultApi();
   const [list, setList] = useState<VaultLending[] | undefined>(undefined);
   useEffect(() => {
     api
@@ -256,6 +274,7 @@ function ClaudeLendingPanel() {
 }
 
 function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
+  const api = useVaultApi();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [kind, setKind] = useState<VaultKind>('claude');
@@ -343,6 +362,7 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
 }
 
 function MachineCredentials({ view, onChange }: { view: VaultView; onChange: Act }) {
+  const api = useVaultApi();
   const [sure, setSure] = useState('');
   if (!view.enrolled.length) return null;
   return (
@@ -460,6 +480,7 @@ function AgySignInPanel({
   view: VaultView;
   setView: (v: VaultView) => void;
 }) {
+  const api = useVaultApi();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("agy-");
   const [owner, setOwner] = useState("");
@@ -616,6 +637,7 @@ function AgySignInPanel({
 
 /** An Antigravity CLI sign-in's last check (w8013): what `agy usage` shows, and the model that answered at sign-in. */
 function AgyHealth({ h }: { h?: AgyAccountHealth }) {
+  const api = useVaultApi();
   if (!h?.checkedAt)
     return (
       <div className="small dim">
