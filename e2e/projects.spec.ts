@@ -47,7 +47,8 @@ test('a login with two or more projects sees the tab bar, the current project li
   await expect(bar).toBeVisible();
   // The first two: the test that adds a project may run beside this one in another browser.
   await expect(bar.locator('a.project-tab').nth(0)).toHaveText('Final Factory', { useInnerText: true });
-  await expect(bar.locator('a.project-tab').nth(1)).toHaveText('Wingman', { useInnerText: true });
+  // w8984: Wingman has no cell in e2e, so its tab also says "not running".
+  await expect(bar.locator('a.project-tab').nth(1).locator('.project-tab-name')).toHaveText('Wingman');
   await expect(bar.getByTestId('project-tab-add')).toBeVisible();
   await expect(bar.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
   await expect(bar.getByTestId('project-tab-final-factory')).toHaveAttribute('href', '/');

@@ -10116,14 +10116,22 @@ a.wc-pr:hover {
 /* w8984: a project that is not running: a hollow grey dot before its name, and the name dimmer. */
 .project-tab-down {
   flex: none;
-  width: 8px;
-  height: 8px;
-  border: 1.5px solid var(--text-3);
-  border-radius: 50%;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
 }
 
-.project-tab.down .project-tab-name {
-  color: var(--text-3);
+/* w8984: the drawer's project name is for a phone, where the tab bar is under the drawer; a wide screen shows the host. */
+.brand-host-wide {
+  display: none;
+}
+@media (min-width: 861px) {
+  .brand-project {
+    display: none;
+  }
+  .brand-host-wide {
+    display: inline;
+  }
 }
 
 /* w8984 (the w8938 walk): on a phone each tab is a 44 px tap target, the "+" and the gear as wide as they are tall. */

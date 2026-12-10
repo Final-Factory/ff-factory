@@ -96,9 +96,12 @@ export function Sidebar({
             <span className="brand-host">{project.product ? `for ${project.name}` : project.name}</span>
           ) : tabName ? (
             // w8984 (the w8938 walk): with more than one project the drawer names the one it belongs to; the host is its hover.
-            <span className="brand-host brand-project" title={app.system?.hostname ? `on ${app.system.hostname}` : undefined} data-testid="brand-project">
-              {tabName}
-            </span>
+            <>
+              <span className="brand-host brand-project" title={app.system?.hostname ? `on ${app.system.hostname}` : undefined} data-testid="brand-project">
+                {tabName}
+              </span>
+              {app.system?.hostname && <span className="brand-host brand-host-wide">{app.system.hostname}</span>}
+            </>
           ) : (
             app.system?.hostname && <span className="brand-host">{app.system.hostname}</span>
           )}

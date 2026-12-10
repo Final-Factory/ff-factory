@@ -22,9 +22,8 @@ test('a tab says when its project is not running, and a phone tab is 44 px tall'
   await expect(bar.getByTestId('project-tab-down-wingman')).toBeVisible();
   await expect(bar.getByTestId('project-tab-down-final-factory')).toHaveCount(0);
   await expect(bar.getByTestId('project-tab-wingman')).toHaveAttribute('title', 'Wingman: not running');
-  await expect(bar.getByRole('link', { name: 'Wingman (not running)' })).toBeVisible();
-  // The tab's own words stay its name (projects.spec reads them).
-  await expect(bar.getByTestId('project-tab-wingman')).toHaveText('Wingman', { useInnerText: true });
+  await expect(bar.getByRole('link', { name: 'Wingman not running' })).toBeVisible();
+  await expect(bar.getByTestId('project-tab-down-wingman')).toHaveText('not running');
   if (isMobile(page)) {
     for (const id of ['project-tab-final-factory', 'project-tab-wingman', 'project-tab-add', 'portal-settings-open']) {
       const box = await bar.getByTestId(id).boundingBox();
@@ -32,10 +31,15 @@ test('a tab says when its project is not running, and a phone tab is 44 px tall'
       expect(box!.width, id).toBeGreaterThanOrEqual(44);
     }
   }
-  // The drawer names the project it belongs to, the computer in its hover.
+  // A phone's drawer names the project it belongs to, the computer in its hover; a wide screen keeps the computer's name.
   const sidebar = await openSidebar(page);
-  await expect(sidebar.getByTestId('brand-project')).toHaveText('Final Factory');
-  await expect(sidebar.getByTestId('brand-project')).toHaveAttribute('title', /^on /);
+  if (isMobile(page)) {
+    await expect(sidebar.getByTestId('brand-project')).toHaveText('Final Factory');
+    await expect(sidebar.getByTestId('brand-project')).toHaveAttribute('title', /^on /);
+  } else {
+    await expect(sidebar.getByTestId('brand-project')).toBeHidden();
+    await expect(sidebar.locator('.brand-host-wide')).toBeVisible();
+  }
 });
 
 test('the Default model: model names, and a line on what each is for', async ({ authed: page }) => {

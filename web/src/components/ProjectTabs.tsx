@@ -137,12 +137,15 @@ function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
       onClick={(e) => inPage(e, tab.path)}
       aria-current={current ? 'page' : undefined}
       title={tab.down ? `${tab.name}: not running` : tab.name}
-      aria-label={tab.down ? `${tab.name} (not running)` : undefined}
       data-testid={`project-tab-${tab.id}`}
     >
-      {/* w8984: a project that is not running says so on its tab, as its page and the All projects view do. */}
-      {tab.down && <span className="project-tab-down" aria-hidden data-testid={`project-tab-down-${tab.id}`} />}
       <span className="project-tab-name">{tab.name}</span>
+      {/* w8984: a project that is not running says so on its tab, as its page and the All projects view do. */}
+      {tab.down && (
+        <span className="project-tab-down" data-testid={`project-tab-down-${tab.id}`}>
+          not running
+        </span>
+      )}
       {tab.waiting ? (
         <span className="project-tab-badge" title={`${tab.waiting} waiting on you`} data-testid={`project-tab-waiting-${tab.id}`}>
           {tab.waiting > 99 ? '99+' : tab.waiting}
