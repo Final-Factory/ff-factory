@@ -9618,8 +9618,8 @@ a.wc-pr:hover {
    view (data-off-end, set by markFoot), the list fades out at its foot: the words AND the bubbles under it go
    transparent onto the page (a mask, not a strip of the page's colour drawn over them: that left a faded bubble's navy
    fill as a blank slab), so a line the edge cuts fades instead of losing the lower half of its letters. 16 px, about
-   half a line, when no jump button shows; with the button (scrolled up), the words are down to 10% by the button's top
-   edge (36 px tall, 8 px up) and gone under it, so it never sits on readable text, on a phone either (a first try that
+   half a line, when no jump button shows; with the button (scrolled up), the words are gone just above the button's top
+   edge (36 px tall, 8 px up), so it never sits on readable text, on a phone either (a first try that
    reached 15% only halfway down the button left letters readable beside it on a phone).
    The scrollbar's strip on the right is left out of the mask. */
 .transcript-scroll[data-off-end] {
@@ -9630,7 +9630,7 @@ a.wc-pr:hover {
 }
 
 .transcript.is-up .transcript-scroll[data-off-end] {
-  --foot: linear-gradient(to bottom, #000 calc(100% - 84px), rgb(0 0 0 / 0.1) calc(100% - 46px), transparent calc(100% - 20px));
+  --foot: linear-gradient(to bottom, #000 calc(100% - 92px), rgb(0 0 0 / 0.1) calc(100% - 60px), transparent calc(100% - 46px));
 }
 
 /* A still in it is a thumbnail, and stills on lines of their own sit in a row (w8938): the card beside the chat carries
