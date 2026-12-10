@@ -9678,3 +9678,9 @@ a.wc-pr:hover {
   cursor: pointer;
   font-family: inherit;
 }
+
+/* w8937: on a phone the tab row fits: Portal settings is its gear (its aria-label names it). */
+@media (max-width: 640px) {
+  .project-tab { padding: 0 var(--s-3); }
+  .project-tab-settings .project-tab-name { display: none; }
+}

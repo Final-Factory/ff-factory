@@ -121,7 +121,7 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
  */
 export function PortalSettingsModal({ onClose }: { onClose: () => void }) {
   return (
-    <Modal title="Portal settings" onClose={onClose}>
+    <Modal title="Portal settings" onClose={onClose} wide>
       <div className="form" data-testid="portal-settings">
         <p className="dim small">Settings for the whole portal, every project. Each project’s own settings are in its tab.</p>
         <VaultSettings where="hub" />
