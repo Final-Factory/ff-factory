@@ -51,6 +51,11 @@ export interface RescueTarget {
    */
   commonDir?: string;
   /**
+   * w5616 (lease stage 2): the object folders this checkout may borrow from (objects/info/alternates), when they are not the
+   * game repo's (MoveRescueDeps objectStores): an ffu slot's clone borrows the shared ffu clone's (ffuSlots.ts slotStores).
+   */
+  stores?: string[];
+  /**
    * w7160: a game sandbox's own checkout, whose repository earlier workers used too: when this worker was first placed in it
    * (unix seconds, the daemon's placement record). Its other branches and stashes then count only when they moved since
    * (surveyCheckout placedAt). Unset: every one counts.
@@ -470,8 +475,9 @@ export async function surveyCheckout(git: MoveRescueDeps['git'], dir: string, op
   if (rl.code !== 0) return { ...at, dirty, unpushed: 0, error: `not read: git rev-list: ${short(rl.err) || `exit ${rl.code}`}` };
   const unpushed = Number(rl.out.trim()) || 0;
   // The ninth review of PR #1673, H-1: only a checkout with a repository of its own has other branches and stashes that are
-  // its worker's. An ffu slot is a worktree of the shared bare clone, whose refs/heads and refs/stash are every slot's (and
-  // the clone's own copy of origin's branches): the slot's work is its HEAD and its files.
+  // its worker's. An ffu slot's refs/heads and refs/stash are every worker's who held it (w5616: a clone of its own that
+  // slot after slot reuses; a worktree of the shared bare clone before, whose refs were every slot's): its work is its HEAD
+  // and its files.
   if (opts.others === false) return { ...at, dirty, unpushed };
   // w7160 (Low 1): a game sandbox's repository is reused worker after worker, so there only what moved since this worker
   // was placed counts as its own. The anchor is the daemon's placement record alone. The w7163 review (P2): not the switch
@@ -801,7 +807,7 @@ export function placedAt(appDir: string, session: string, sandbox: string): numb
 
 /** Read one checkout and, with `save`, keep its work on a rescue branch (pushed, else as a published bundle). */
 export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promise<MoveRescueCheckout> {
-  const pin = pinCheckout(t, d.objectStores);
+  const pin = pinCheckout(t, t.stores ?? d.objectStores);
   // The handover says what the rescue did not read, in its own words ("not read: ...").
   if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error.replace(/^not pinned: /, 'not read: ') };
   // Every call in the checkout is pinned to its own git folder and work tree (S-1).
@@ -864,7 +870,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     const found = await remoteFor(dp, t.dir);
     const remote = 'url' in found ? await privateOnly(d, found) : found;
     // The LFS objects of every tip origin lacks, for the push's pre-push and, if it goes to a bundle, for its archive (M-1).
-    const lfsSources = [path.join(pin.commonDir, 'lfs', 'objects'), ...(d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))];
+    const lfsSources = [path.join(pin.commonDir, 'lfs', 'objects'), ...(t.stores ?? d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))];
     await seedLfs(d, dp.git, t.dir, tips.map((x) => x.sha), lfs, lfsSources, objects);
     // By the name `origin`, which git-lfs scans against (its refs/remotes/origin/*): the scratch repository's own remote, set on
     // the command line to the URL just checked, with no config of the checkout's. --atomic: every tip lands, or none does.

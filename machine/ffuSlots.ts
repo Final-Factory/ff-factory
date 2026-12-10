@@ -4,7 +4,8 @@
  * different folder?"). The layout, under the worker install folder (FF_WORKER_ROOT):
  *
  *   ffu-sandboxes/repo        one bare clone of ffu, fetched under the lock
- *   ffu-sandboxes/slot<N>/ffu a worktree of it, the worker's checkout
+ *   ffu-sandboxes/slot<N>/ffu the worker's checkout: a clone of its own that borrows the shared clone's objects (w5616,
+ *                             lease stage 2; a worktree of it before, converted in place at its next reset)
  *   ffu-sandboxes/slot<N>/target  the slot's CARGO_TARGET_DIR, kept between workers (outside the worktree, so a reset and
  *                             a clean of the checkout never touch it)
  *   ffu-sandboxes/slots.json  who holds which slot (the session), and what it last built
@@ -51,8 +52,9 @@ import { WORK_OPEN, priorityRank, type FfuSlotsReport, type FfuSlotView } from '
 import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
 import { workerCargoHome } from './sharedCaches.ts';
 import { guardRemoteSync } from '../server/remoteGuard.ts';
-import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
+import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinCheckout, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
+import { COPIED_KEYS, configText, finishConversion, gitPathForm, isWorktree, worktreeRecordOf } from './slotRepo.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { type SlotCacheEnv, type SlotServerAddr, FFU_CACHE_SHARE_VAR, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
@@ -330,6 +332,8 @@ export function ffuServerExes(root: string, max: number = FFU_SLOTS_DEFAULT_MAX)
 
 const stateFile = (root: string) => path.join(slotsBase(root), 'slots.json');
 const repoDir = (root: string) => path.join(slotsBase(root), 'repo');
+/** w5616 (lease stage 2): the object folders a slot's own clone may borrow (checkoutPin's stores): the shared clone's alone. */
+export const slotStores = (root: string) => [path.join(repoDir(root), 'objects')];
 
 export function readSlotState(root: string): FfuSlotState {
   try {
@@ -748,7 +752,7 @@ export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
   if (!fs.existsSync(wt)) return undefined;
   // --no-optional-locks: a plain status rewrites the index, which slotLastUsed reads as the holder's own use (w5885)
   // w7089: in its own work tree and git folder, not one its config names (server/checkoutPin.ts).
-  const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) });
+  const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root));
   const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, pin);
   if (st.code !== 0) return `its checkout cannot be read (git status: ${st.err.trim().slice(0, 160)})`;
   if (st.out.trim()) return `its checkout has ${st.out.trim().split('\n').length} uncommitted change(s)`;
@@ -766,7 +770,8 @@ export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
 export function uncommitted(d: FfuSlotDeps, id: string): string | undefined {
   const wt = slotCheckout(d.root, id);
   if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
-  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }));
+  dropLeftoverPointer(wt);
+  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)));
   if (st.code !== 0) return `its checkout cannot be read (git status: ${st.err.trim().slice(0, 160)})`;
   return st.out.trim() ? `its checkout has ${st.out.trim().split('\n').length} uncommitted change(s)` : undefined;
 }
@@ -779,7 +784,8 @@ export function uncommitted(d: FfuSlotDeps, id: string): string | undefined {
 export function editedAt(d: FfuSlotDeps, id: string): number {
   const wt = slotCheckout(d.root, id);
   if (!fs.existsSync(path.join(wt, '.git'))) return 0;
-  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }));
+  dropLeftoverPointer(wt);
+  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)));
   if (st.code !== 0) return 0;
   const parts = st.out.split('\0');
   let newest = 0;
@@ -808,8 +814,10 @@ export function slotLastUsed(d: FfuSlotDeps, s: FfuSlot): number {
     if (st && st.mtimeMs > t) t = st.mtimeMs;
   };
   // git names a worktree's folder in the shared clone after the checkout's folder ("ffu", then "ffu1", ...): read its .git file
-  const dotGit = fs.existsSync(path.join(slotCheckout(d.root, s.id), '.git')) ? fs.readFileSync(path.join(slotCheckout(d.root, s.id), '.git'), 'utf8') : '';
-  const gd = /^gitdir:\s*(.+?)\s*$/m.exec(dotGit)?.[1];
+  // w5616: a slot clone's git folder is its .git folder itself
+  const dot = path.join(slotCheckout(d.root, s.id), '.git');
+  const dotSt = fs.statSync(dot, { throwIfNoEntry: false });
+  const gd = dotSt?.isDirectory() ? dot : dotSt?.isFile() ? /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dot, 'utf8'))?.[1] : undefined;
   if (gd) for (const f of ['index', 'HEAD', path.join('logs', 'HEAD')]) m(path.resolve(slotCheckout(d.root, s.id), gd, f));
   const tgt = slotTarget(d.root, s.id);
   // w8597: build/ (build scripts' output) and incremental/ too, which a build adds to without touching deps/ at first
@@ -967,7 +975,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
     const j = verdict.get(s)!;
     const used = slotLastUsed(d, s);
     // w7100 (w7099's L4): pinned like every other read of a slot's checkout.
-    const head = fs.existsSync(slotCheckout(d.root, s.id)) ? d.git(['rev-parse', '--short=12', 'HEAD'], slotCheckout(d.root, s.id), readPinEnv({ dir: slotCheckout(d.root, s.id), commonDir: repoDir(d.root) })) : undefined;
+    const head = fs.existsSync(slotCheckout(d.root, s.id)) ? d.git(['rev-parse', '--short=12', 'HEAD'], slotCheckout(d.root, s.id), readPinEnv({ dir: slotCheckout(d.root, s.id), commonDir: repoDir(d.root) }, slotStores(d.root))) : undefined;
     const holderIs = !s.holder ? undefined : !fresh ? 'unknown' : f!.live.includes(s.holder) ? 'live' : f!.resumable.includes(s.holder) ? 'stopped' : 'gone';
     return {
       id: s.id,
@@ -1010,10 +1018,11 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot): FfuRescue {
   const wt = slotCheckout(d.root, s.id);
   const repo = repoDir(d.root);
   const holder = s.holder ?? s.freedFrom ?? 'unknown';
+  dropLeftoverPointer(wt);
   // w7089: every call in the checkout runs in its own work tree (and, on a normal layout, its own git folder), never in one its
   // config or `.git` names (server/checkoutPin.ts). The warn stage: a layout it does not know is said, and the rescue goes on.
   // w7100, enforce: refused before any git call, so the take fails (or the sweep skips the slot) and the checkout keeps its work.
-  const pin = checkoutPin({ dir: wt, commonDir: repo });
+  const pin = checkoutPin({ dir: wt, commonDir: repo }, slotStores(d.root));
   if (pin.warning && d.pinMode === 'enforce') throw new Error(`${s.id}: ${pinRefusal(pin.warning, `${holder}'s work there was not rescued, and the slot was not reset`)}`);
   if (pin.warning) d.say(`ffu-slot: ${s.id}: ${pin.warning}\n`);
   const inWt = (args: string[]) => d.git(args, wt, pin.env);
@@ -1024,13 +1033,25 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot): FfuRescue {
   }
   const sha = must(inWt(['rev-parse', 'HEAD']), 'git rev-parse').trim();
   const branch = `rescue/ffu-slot/${s.id}-${holder.slice(0, 8)}-${sha.slice(0, 8)}`;
-  must(d.git(['branch', '-f', branch, sha], repo), 'git branch');
+  // w5616: a slot clone's commits are in its own objects, not the shared clone's: the branch is made there and fetched into
+  // the shared clone, where pushRescue pushes it from and fetch --prune never drops it.
+  const clone = !isWorktree(wt);
+  if (clone) {
+    must(inWt(['branch', '-f', branch, sha]), 'git branch');
+    must(d.git(['fetch', '--quiet', '--no-tags', wt, `+refs/heads/${branch}:refs/heads/${branch}`], repo), 'git fetch (the rescue into the shared clone)');
+  } else must(d.git(['branch', '-f', branch, sha], repo), 'git branch');
   // The work now lives on the rescue branch only: the holder's own branch goes back to origin's (or away, if origin has
   // none), so the next worker on it starts from what was pushed, not from what another worker left.
   if (from) {
     must(inWt(['checkout', '--quiet', '--detach']), 'git checkout');
     const onOrigin = d.git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${from}`], repo).code === 0;
-    must(d.git(onOrigin ? ['branch', '-f', from, `refs/remotes/origin/${from}`] : ['branch', '-D', from], repo), 'git branch');
+    const back = onOrigin ? ['branch', '-f', from, `refs/remotes/origin/${from}`] : ['branch', '-D', from];
+    if (clone) {
+      // the slot's origin refs may be older than the shared clone's: origin's tip is in the shared objects either way
+      must(inWt(onOrigin ? ['branch', '-f', from, must(d.git(['rev-parse', `refs/remotes/origin/${from}`], repo), 'git rev-parse').trim()] : back), 'git branch');
+      // a branch the shared clone still holds from the worktree layout goes back too: a slot without it fetches it from there
+      if (d.git(['rev-parse', '--verify', '--quiet', `refs/heads/${from}`], repo).code === 0) must(d.git(back, repo), 'git branch');
+    } else must(d.git(back, repo), 'git branch');
   }
   const r: FfuRescue = { holder, slot: s.id, branch, sha, ...(from ? { from } : {}), pushed: false, at: new Date(d.now()).toISOString() };
   pushRescue(d, r);
@@ -1194,6 +1215,7 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
     must(d.git(['fetch', '--prune', '--quiet', 'origin'], repo), 'git fetch');
     d.git(['worktree', 'prune'], repo);
   }
+  dropConvertedRecords(repo);
   // w8459: slots check out what is committed (LF), as CI's runners do, so a workspace crate's sources hash as CI's do in the
   // compile cache. PortableGit's system gitconfig sets core.autocrlf=true, which wrote CRLF copies of every text file; the
   // shared clone's own value wins for every worktree of it, the worker's own git in a slot included. `input` (not `false`)
@@ -1202,6 +1224,11 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
   // w6038: the slots' own git runs FF Factory's slot hooks. --local: gitSpawnSync's command-scope core.hooksPath would answer.
   const hooks = fwd(slotHooksDir(d));
   if (d.git(['config', '--local', '--get', 'core.hooksPath'], repo).out.trim() !== hooks) must(d.git(['config', '--local', 'core.hooksPath', hooks], repo), 'git config');
+  // w5616 (lease stage 2): every slot clone borrows this clone's objects (objects/info/alternates), and a commit a slot once
+  // fetched from here may be reachable from no ref here any more (a branch reset, a pruned origin branch). With `never`, gc
+  // keeps unreachable objects (it repacks with -a, never pruning), so no slot loses one it borrows. Forced, not only set
+  // once (slotRepo.ts guardStorePrune leaves a person's value): workers write this config (w6099).
+  if (d.git(['config', '--local', '--get', 'gc.pruneExpire'], repo).out.trim() !== 'never') must(d.git(['config', '--local', 'gc.pruneExpire', 'never'], repo), 'git config');
   return !fresh;
 }
 
@@ -1300,7 +1327,7 @@ function pinBarred(d: FfuSlotDeps, id: string): string | undefined {
   if (d.pinMode !== 'enforce') return undefined;
   const wt = slotCheckout(d.root, id);
   if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
-  const { warning } = checkoutPin({ dir: wt, commonDir: repoDir(d.root) });
+  const { warning } = checkoutPin({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root));
   return warning ? pinRefusal(warning, 'it was skipped, its checkout neither rescued nor reset') : undefined;
 }
 
@@ -1333,7 +1360,7 @@ export function crlfCopies(eolOut: string): string[] {
  */
 function lfCheckout(d: FfuSlotDeps, id: string): number {
   const wt = slotCheckout(d.root, id);
-  const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) });
+  const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root));
   const ls = d.git(['ls-files', '--eol', '-z'], wt, pin);
   if (ls.code !== 0) return 0;
   const files = crlfCopies(ls.out);
@@ -1341,6 +1368,157 @@ function lfCheckout(d: FfuSlotDeps, id: string): number {
   for (const f of files) fs.rmSync(path.join(wt, f), { force: true });
   must(d.git(['checkout', '--quiet', '--', '.'], wt, pin), 'git checkout');
   return files.length;
+}
+
+/** w5616: origin's branches as the shared clone holds them; a slot clone gets a copy of these refs (the objects are borrowed). */
+const ORIGIN_REFS = '+refs/remotes/origin/*:refs/remotes/origin/*';
+
+/** A git config file's entries as `git config --list -z` gives them: [key, value] (a bare key's value 'true'). */
+function readGitConfig(d: FfuSlotDeps, file: string): [string, string][] {
+  return must(d.git(['config', '--file', file, '--list', '-z']), `reading ${fwd(file)}`)
+    .split('\0')
+    .filter(Boolean)
+    .map((e) => {
+      const i = e.indexOf('\n');
+      return i < 0 ? [e, 'true'] : [e.slice(0, i), e.slice(i + 1)];
+    });
+}
+
+/**
+ * w5616 (lease stage 2): a fresh slot clone's git folder at `gd`, as slotRepo.ts's initGitDir makes the game repo's: the shared
+ * clone's COPIED_KEYS (origin's url, the LFS filter, who commits) and `branch`'s upstream, origin's fetch refspec, the slots'
+ * hooks and LF checkouts (w6038, w8459), and alternates to the shared clone's objects. Sync, as the take is.
+ */
+function initSlotGitDir(d: FfuSlotDeps, gd: string, branch: string | undefined, extra: [string, string][]): void {
+  const repo = repoDir(d.root);
+  fs.rmSync(gd, { recursive: true, force: true });
+  must(d.git(['init', '--quiet', '--bare', gd]), 'git init');
+  const cfg = readGitConfig(d, path.join(repo, 'config'));
+  const last = (k: string) => cfg.filter(([key]) => key.toLowerCase() === k.toLowerCase()).slice(-1);
+  const entries: [string, string][] = [
+    ['core.repositoryformatversion', '0'],
+    ['core.bare', 'false'],
+    ['core.logallrefupdates', 'true'],
+    ...COPIED_KEYS.filter((k) => k !== 'core.autocrlf').flatMap(last),
+    ['core.autocrlf', 'input'],
+    ['core.hooksPath', fwd(slotHooksDir(d))],
+    ['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'],
+    ...(branch ? [`branch.${branch}.remote`, `branch.${branch}.merge`].flatMap(last) : []),
+    ...extra,
+  ];
+  fs.writeFileSync(path.join(gd, 'config'), configText(entries));
+  fs.writeFileSync(path.join(gd, 'objects', 'info', 'alternates'), `${gitPathForm(path.join(repo, 'objects'))}\n`);
+}
+
+/**
+ * w5616: make a slot's checkout a clone of its own at origin/<base>, detached: built and checked out in `.git.new`, and moved
+ * into place last, so a `.git` is only ever a whole clone with its files out (review of #2066, F2: a rename before the reset
+ * left a `.git` with no index, every file "deleted", which the next take rescued as the holder's work). A make cut off before
+ * its rename leaves a `.git.new` with no `worktree-pointer`, which the next take removes and makes again (dropHalfMade, F1).
+ * The folder held no `.git`, so nothing in it is anyone's work.
+ */
+function makeSlotClone(d: FfuSlotDeps, wt: string, base: string): void {
+  const repo = repoDir(d.root);
+  fs.rmSync(wt, { recursive: true, force: true });
+  fs.mkdirSync(wt, { recursive: true });
+  const gd = path.join(wt, '.git.new');
+  initSlotGitDir(d, gd, undefined, []);
+  must(d.git(['--git-dir', gd, 'fetch', '--quiet', '--no-tags', repo, ORIGIN_REFS]), 'git fetch (origin refs from the shared clone)');
+  const sha = must(d.git(['--git-dir', gd, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}^{commit}`]), `finding origin/${base}`).trim();
+  fs.writeFileSync(path.join(gd, 'HEAD'), `${sha}\n`);
+  must(d.git(['reset', '--hard', '--quiet'], wt, { GIT_DIR: gd, GIT_WORK_TREE: wt }), 'git reset');
+  fs.renameSync(gd, path.join(wt, '.git'));
+}
+
+/**
+ * w5616 (review of #2066, F2): a conversion cut off after its clone's folder moved in may leave the worktree's old pointer file,
+ * `.git.worktree`, beside the `.git` folder. It is not work: removed before any look at the checkout's changes (uncommitted,
+ * editedAt, rescueWork), so no rescue commits it as what a holder left.
+ */
+function dropLeftoverPointer(wt: string): void {
+  if (fs.statSync(path.join(wt, '.git'), { throwIfNoEntry: false })?.isDirectory()) fs.rmSync(path.join(wt, '.git.worktree'), { force: true });
+}
+
+/**
+ * w5616 (review of #2066, F1): a make cut off before its rename leaves `.git.new` and no `.git`. `git init` writes its HEAD
+ * at once, so finishConversion would move a folder with no config, alternates or index into place, a slot the holder's own
+ * git cannot use. A make has no work to keep: only a conversion writes `worktree-pointer` (before its renames), so a
+ * `.git.new` without one is removed here and the take makes the clone again. Returns whether it removed one.
+ */
+function dropHalfMade(wt: string): boolean {
+  const gd = path.join(wt, '.git.new');
+  if (!fs.existsSync(gd) || fs.existsSync(path.join(wt, '.git')) || fs.existsSync(path.join(gd, 'worktree-pointer'))) return false;
+  fs.rmSync(gd, { recursive: true, force: true });
+  return true;
+}
+
+/**
+ * w5616: turn a slot's worktree of the shared clone into a clone of its own, in place: its HEAD, index and branch come along,
+ * so no file in it changes. The worktree's record in the shared clone goes last, so its branch is no longer "checked out"
+ * there. Runs on a pinned, clean checkout (prepareCheckout's look and dirty check came first). What it did, in words.
+ */
+function convertSlotWorktree(d: FfuSlotDeps, wt: string): string {
+  const repo = repoDir(d.root);
+  const pin = pinCheckout({ dir: wt, commonDir: repo }, slotStores(d.root));
+  if ('error' in pin) throw new Error(`${fwd(wt)} was not made a clone of its own: ${pin.error}`);
+  const own = pin.gitDir;
+  const branch = /^ref: refs\/heads\/(.+?)\s*$/m.exec(fs.readFileSync(path.join(own, 'HEAD'), 'utf8'))?.[1];
+  const gd = path.join(wt, '.git.new');
+  const cfgWt = path.join(own, 'config.worktree');
+  initSlotGitDir(d, gd, branch, fs.existsSync(cfgWt) ? readGitConfig(d, cfgWt) : []);
+  const refs = [ORIGIN_REFS, ...(branch && d.git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo).code === 0 ? [`+refs/heads/${branch}:refs/heads/${branch}`] : [])];
+  must(d.git(['--git-dir', gd, 'fetch', '--quiet', '--no-tags', '--update-head-ok', repo, ...refs]), 'git fetch (refs from the shared clone)');
+  for (const f of ['HEAD', 'index', 'ORIG_HEAD', 'MERGE_HEAD', 'FETCH_HEAD']) if (fs.existsSync(path.join(own, f))) fs.copyFileSync(path.join(own, f), path.join(gd, f));
+  const exclude = path.join(repo, 'info', 'exclude');
+  if (fs.existsSync(exclude)) fs.copyFileSync(exclude, path.join(gd, 'info', 'exclude'));
+  const pointer = fs.readFileSync(path.join(wt, '.git'), 'utf8');
+  fs.writeFileSync(path.join(gd, 'worktree-pointer'), pointer);
+  // The pointer file goes (its text is kept in worktree-pointer), then the clone's folder moves in: a cut between them leaves
+  // .git missing and .git.new whole, which finishConversion completes. No .git.worktree is left behind for a later take to
+  // see as untracked work (review of #2066, F2).
+  fs.rmSync(path.join(wt, '.git'), { force: true });
+  fs.renameSync(gd, path.join(wt, '.git'));
+  const rec = worktreeRecordOf(pointer, wt, repo);
+  try {
+    if (rec) fs.rmSync(rec, { recursive: true, force: true });
+  } catch (e) {
+    d.say(`ffu-slot: could not remove ${fwd(rec!)} (${(e as Error).message}); the next take that can, does (dropConvertedRecords)\n`);
+  }
+  return `made a clone of its own (it was a worktree of the shared clone) on ${branch ?? 'a detached HEAD'}`;
+}
+
+/**
+ * w5616: the shared clone's worktree records whose checkout became a clone of its own (the record's `gitdir` names a `.git`
+ * that is a folder now). A conversion removes its record last; one it could not remove would keep the branch "checked out"
+ * here, and `git worktree prune` keeps a record whose path exists. Best effort, at every take.
+ */
+function dropConvertedRecords(repo: string): void {
+  const trees = path.join(repo, 'worktrees');
+  let names: string[];
+  try {
+    names = fs.readdirSync(trees);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    try {
+      const dot = path.resolve(trees, n, fs.readFileSync(path.join(trees, n, 'gitdir'), 'utf8').trim());
+      if (path.basename(dot) === '.git' && fs.statSync(dot).isDirectory()) fs.rmSync(path.join(trees, n), { recursive: true, force: true });
+    } catch {
+      // not readable or not there: git worktree prune's to judge
+    }
+  }
+}
+
+/** w5616: the other slot whose checkout is on `branch` (a clone's HEAD, or a worktree's), if any. */
+function slotOnBranch(d: FfuSlotDeps, id: string, branch: string): string | undefined {
+  let ids: string[];
+  try {
+    ids = fs.readdirSync(slotsBase(d.root)).filter((n) => n !== id && /^slot\d+$/.test(n));
+  } catch {
+    return undefined;
+  }
+  return ids.sort().find((o) => checkoutBranch(slotCheckout(d.root, o)) === branch);
 }
 
 function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined, base: string): void {
@@ -1353,46 +1531,81 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
   const still = slotRunnerProblem(d.root, id);
   if (still) d.say(`ffu-slot: WARNING: ${still}; cargo test there fails until it is rewritten (w7946)\n`);
   else if (stale) d.say(`ffu-slot: ${stale}; rewrote it ${slotRunnerNode(d.root) ? "to the workers' node" : "without a runner until the workers' node is in place"} (w7946)\n`);
+  // w5616 (lease stage 2): each slot's checkout is a clone of its own that borrows the shared clone's objects, so a worker's
+  // git in its slot writes only that slot's folder (the fence's per-slot write set). A cut-off conversion is finished first.
+  if (dropHalfMade(wt)) d.say(`ffu-slot: ${id}: removed a clone a cut-off take had half made; making it again (w5616)\n`);
+  dropLeftoverPointer(wt);
+  if (finishConversion(wt)) d.say(`ffu-slot: ${id}: finished making its checkout a clone of its own (w5616)\n`);
   if (!fs.existsSync(path.join(wt, '.git'))) {
-    fs.rmSync(wt, { recursive: true, force: true });
-    must(d.git(['worktree', 'add', '--detach', '--quiet', wt, `origin/${base}`], repo), 'git worktree add');
+    makeSlotClone(d, wt, base);
   } else {
     // w7089: a reset and a clean in a work tree the checkout's config names would overwrite and delete files there.
     // w7100 (w7099's L2): the same look as a rescue's, said in warn and refused under enforce before the reset.
-    const look = checkoutPin({ dir: wt, commonDir: repo });
+    const look = checkoutPin({ dir: wt, commonDir: repo }, slotStores(d.root));
     if (look.warning && d.pinMode === 'enforce') throw new Error(`${id}: ${pinRefusal(look.warning, 'its checkout was not reset')}`);
     if (look.warning) d.say(`ffu-slot: ${id}: ${look.warning}\n`);
-    const old = readPinEnv({ dir: wt, commonDir: repo });
     // w7295: never reset or clean a tree that holds uncommitted or untracked changes: takeSlot saves them first (keepDirtyWork),
     // and anything still there (or a status that cannot be read) refuses the take with the checkout as it was.
     const dirty = uncommitted(d, id);
     if (dirty) throw new Error(`${id}: refused to reset its checkout: ${dirty}, not saved. Commit it there (git add -A && git commit -m WIP), then take again`);
+    // w5616: a worktree (the layout before) becomes a clone of its own here, on a clean tree, before the reset.
+    if (isWorktree(wt) && !look.warning) d.say(`ffu-slot: ${id}: ${convertSlotWorktree(d, wt)} (w5616)\n`);
+    const old = readPinEnv({ dir: wt, commonDir: repo }, slotStores(d.root));
     must(d.git(['reset', '--hard', '--quiet'], wt, old), 'git reset');
     must(d.git(['clean', '-fdq'], wt, old), 'git clean');
   }
-  const pin = readPinEnv({ dir: wt, commonDir: repo });
+  const pin = readPinEnv({ dir: wt, commonDir: repo }, slotStores(d.root));
+  const inWt = (args: string[]) => d.git(args, wt, pin);
+  const clone = !isWorktree(wt);
+  if (clone) {
+    // origin's branches as this take fetched them, and the slots' own config kept as FF Factory sets it (a worker may change it)
+    must(inWt(['fetch', '--quiet', '--no-tags', '--prune', repo, ORIGIN_REFS]), 'git fetch (origin refs from the shared clone)');
+    const hooks = fwd(slotHooksDir(d));
+    for (const [k, v] of [['core.hooksPath', hooks], ['core.autocrlf', 'input']] as const) if (inWt(['config', '--local', '--get', k]).out.trim() !== v) must(inWt(['config', '--local', k, v]), 'git config');
+  }
   if (!branch) {
-    must(d.git(['checkout', '--quiet', '--detach', `origin/${base}`], wt, pin), 'git checkout');
+    must(inWt(['checkout', '--quiet', '--detach', `origin/${base}`]), 'git checkout');
     return;
   }
-  const has = (ref: string) => d.git(['rev-parse', '--verify', '--quiet', ref], repo).code === 0;
-  const local = has(`refs/heads/${branch}`);
+  // In a clone the branch is the slot's own; the git folder that holds the branches is the shared clone for a worktree.
+  const at = clone ? wt : repo;
+  const atEnv = clone ? pin : undefined;
+  const has = (ref: string) => d.git(['rev-parse', '--verify', '--quiet', ref], at, atEnv).code === 0;
+  let local = has(`refs/heads/${branch}`);
   const remote = has(`refs/remotes/origin/${branch}`);
+  if (clone && !local && d.git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo).code === 0) {
+    // w5616: a branch the shared clone holds from the worktree layout (a stopped holder's commits) comes into the slot as it is
+    must(inWt(['fetch', '--quiet', '--no-tags', repo, `refs/heads/${branch}:refs/heads/${branch}`]), 'git fetch (the branch from the shared clone)');
+    if (remote) inWt(['branch', '--quiet', '--set-upstream-to', `origin/${branch}`, branch]);
+    local = true;
+  }
   // A local branch with commits origin lacks is kept as it is (a stopped holder's work); otherwise it follows origin.
-  const localAhead = local && remote && d.git(['merge-base', '--is-ancestor', `refs/heads/${branch}`, `refs/remotes/origin/${branch}`], repo).code !== 0;
-  // git checks a branch out in one worktree only: a branch another slot has gets a detached checkout of its tip here.
-  const elsewhere = d
-    .git(['worktree', 'list', '--porcelain'], repo)
-    .out.split(/\r?\n\r?\n/)
-    .some((b) => b.includes(`\nbranch refs/heads/${branch}`) && !path.resolve(b.split(/\r?\n/)[0].replace(/^worktree /, '')).startsWith(path.resolve(wt)));
-  if (elsewhere) {
-    const tip = localAhead || !remote ? `refs/heads/${branch}` : `refs/remotes/origin/${branch}`;
-    must(d.git(['checkout', '--quiet', '--detach', tip], wt, pin), 'git checkout');
-    d.say(`ffu-slot: ${branch} is checked out in another slot: this one is detached at its tip (push with git push origin HEAD:${branch})\n`);
+  const localAhead = local && remote && d.git(['merge-base', '--is-ancestor', `refs/heads/${branch}`, `refs/remotes/origin/${branch}`], at, atEnv).code !== 0;
+  // A branch another slot is on gets a detached checkout of its tip here (git checks a branch out in one worktree only, and
+  // two clones on one branch would each move it their own way).
+  const peer = clone
+    ? slotOnBranch(d, id, branch)
+    : d
+        .git(['worktree', 'list', '--porcelain'], repo)
+        .out.split(/\r?\n\r?\n/)
+        .some((b) => b.includes(`\nbranch refs/heads/${branch}`) && !path.resolve(b.split(/\r?\n/)[0].replace(/^worktree /, '')).startsWith(path.resolve(wt)))
+      ? 'another slot'
+      : undefined;
+  if (peer) {
+    let tip: string | undefined;
+    // w5616: the peer's commits are in its own clone: its tip is fetched from there (origin's when that already holds it)
+    if (clone && inWt(['fetch', '--quiet', '--no-tags', slotCheckout(d.root, peer), `refs/heads/${branch}`]).code === 0) {
+      const sha = must(inWt(['rev-parse', 'FETCH_HEAD']), 'git rev-parse').trim();
+      tip = remote && inWt(['merge-base', '--is-ancestor', sha, `refs/remotes/origin/${branch}`]).code === 0 ? `refs/remotes/origin/${branch}` : sha;
+    } else if (local && (localAhead || !remote)) tip = `refs/heads/${branch}`;
+    else if (remote) tip = `refs/remotes/origin/${branch}`;
+    if (!tip) throw new Error(`${id}: ${branch} is checked out in ${peer}, whose tip could not be read here`);
+    must(inWt(['checkout', '--quiet', '--detach', tip]), 'git checkout');
+    d.say(`ffu-slot: ${branch} is checked out in ${peer}: this one is detached at its tip (push with git push origin HEAD:${branch})\n`);
     return;
   }
   const args = localAhead || (local && !remote) ? ['checkout', '--quiet', branch] : ['checkout', '--quiet', '-B', branch, remote ? `origin/${branch}` : `origin/${base}`];
-  must(d.git(args, wt, pin), 'git checkout');
+  must(inWt(args), 'git checkout');
   if (!remote) d.say(`ffu-slot: ${branch} is new: made from origin/${base}\n`);
 }
 
