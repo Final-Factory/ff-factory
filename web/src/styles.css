@@ -8309,7 +8309,7 @@ a.wc-pr:hover {
   max-width: none;
   margin: 0;
   padding: 6px 6px 6px var(--s-3);
-  border-radius: 24px;
+  border-radius: 16px;
 }
 
 .qc-free-text {
