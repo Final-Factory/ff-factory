@@ -66,11 +66,11 @@ export class MasterRouter {
    * Route `text` for `login` among `held` (their grants: id and name), with `recent` titles per project from the body
    * (only ids they hold are read; the rest is ignored). Never throws for the model: a failure is "not sure".
    */
-  async route(login: string, text: string, held: readonly { id: string; name: string }[], recent: unknown): Promise<RouteAnswer> {
+  async route(login: string, text: string, held: readonly { id: string; name: string; portal?: boolean }[], recent: unknown): Promise<RouteAnswer> {
     const r = recent && typeof recent === 'object' ? (recent as Record<string, unknown>) : {};
     const projects: RouteProject[] = held.map((p) => {
       const list = Object.hasOwn(r, p.id) ? r[p.id] : undefined;
-      return { id: p.id, name: p.name, recent: Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string').slice(0, 5).map((s) => s.slice(0, 140)) : [] };
+      return { id: p.id, name: p.name, ...(p.portal ? { portal: true } : {}), recent: Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string').slice(0, 5).map((s) => s.slice(0, 140)) : [] };
     });
     const quick = quickRoute(text, projects);
     if (quick) return quick;

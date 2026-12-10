@@ -61,3 +61,19 @@ test('MasterRouter: only held projects reach the model; a failure or the rate li
   assert.equal((await busy.route('ben', 'something', held, {})).by, 'none');
   assert.equal(n, ROUTES_PER_MINUTE);
 });
+
+test('w8931: FF Factory named goes to the project marked portal (an owner of the hub); unmarked, the name decides nothing', async () => {
+  const owner = [{ ...P[0], portal: true }, P[1]];
+  assert.deepEqual(quickRoute('the FF Factory chat updates look wrong', owner)?.projects, ['final-factory']);
+  assert.deepEqual(namedIn('@ff-factory tidy the hub tabs', owner), ['final-factory']);
+  assert.equal(quickRoute('the FF Factory chat updates look wrong', P), undefined, "a member's hub is not marked: the model or the person picks");
+  assert.ok(routePrompt('x', owner).includes('name: Final Factory; portal-wide work goes here'));
+  assert.ok(!routePrompt('x', P).includes('portal-wide work goes here'));
+  // MasterRouter keeps the mark only from the caller's held list (the route sets it from the grants), never from the body.
+  let prompt = '';
+  const r = new MasterRouter(async (p) => ((prompt = p), '{"projects":["final-factory"],"sure":true,"why":"portal"}'), () => {});
+  await r.route('ben', 'make the chat input nicer', [{ id: 'final-factory', name: 'Final Factory', portal: true }, held[1]], {});
+  assert.ok(prompt.includes('portal-wide work goes here'));
+  await r.route('juggler', 'make the chat input nicer', held, { 'final-factory': ['x'], portal: true });
+  assert.ok(!prompt.includes('portal-wide work goes here'));
+});

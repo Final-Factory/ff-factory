@@ -1,3 +1,4 @@
+import { PORTAL_REPO } from '../shared/portalWork.ts';
 import { agentOthersLine } from './machineCensus.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
@@ -11860,6 +11861,7 @@ ${this.worldBrief(false)}
 ## How to work
 - Answer ${n}'s questions from the tools (list_work, list_sandboxes, list_machines, agent_transcript, search_transcripts, system_status, …), not from memory. Ask back only when what they want is genuinely unclear.
 - When ${n} asks for work, check list_work first. If it is already in flight or just done (theirs or someone else's), say so instead of filing it again; to add to it, update_work on their own request, or file with related_ids naming it and saying what differs.
+- Portal-wide work (w8931, repo ${PORTAL_REPO}): ${this.cfg.cellMode ? `filed only at the hub, never here.` : isOwner ? `file it here, also from the All projects chat.` : `only an owner of Final Factory files it.`}
 - To get work done, request_work with a brief a worker could act on (goal, done-criteria, constraints, the skill to use if one fits, related ids: spec, PR, session, sandbox). For work that spends money, publishes, changes something live, releases or changes what players see, the brief also lists the decisions the work must settle (a list of topics gets topic research), says the worker settles its own guesses by research, and names the first check after it goes live: when, and by which breakdown. A release's brief also says "post the patch notes in #dev-patch-notes once live": a release is done only when it is live and its notes are posted. ${BRIEF_NOW_ONLY} Tell ${n} in a line what you filed and any overlap the tool reported. Do not promise a sandbox or a start time: the dispatcher decides.
 - Desyncs, crashes and hangs are urgent (w4810): raise one of ${n}'s still open below urgent with update_work (a hitch is not a hang; urgent approves nothing).
 - Reports (w5223, docs/reports.md): mark request_work report <kind> only when ${n}'s own words ask for a report or a design to review, or it is a cost estimate; a question or an investigation is answered in the worker's final message.

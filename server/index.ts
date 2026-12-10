@@ -1835,7 +1835,8 @@ route('POST', '/api/master/route', async (req) => {
   const body = await readJson<{ text?: unknown; recent?: unknown }>(req, 64 * 1024);
   const text = typeof body?.text === 'string' ? body.text.slice(0, 8000) : '';
   if (!text.trim()) throw new HttpError(400, 'text required');
-  const held = projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name }));
+  // w8931: the hub's project is where portal-wide work is filed, for an owner there (an admin is one) only.
+  const held = projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name, ...(t.id === HUB_PROJECT && t.role === 'owner' ? { portal: true } : {}) }));
   return masterRouter.route(username, text, held, body?.recent);
 });
 route('GET', '/api/projects', async (req) => {
@@ -2994,13 +2995,35 @@ route('POST', '/api/sandboxes', async (req) => {
 
 // ---- standing agents (docs/standing-agents.md)
 
+/**
+ * w8931: a standing agent's delegations are filed as its owner's requests (w527), so naming another person as its owner
+ * is an owner's act: a member naming an owner would file work (portal-wide work included) as that owner.
+ */
+function standingOwnerCheck(req: http.IncomingMessage, owner: unknown) {
+  if (owner === undefined) return;
+  const me = requesterOf(req);
+  const named = owner && typeof owner === 'object' ? (owner as { userId?: unknown }).userId : undefined;
+  if (typeof named === 'string' && named.toLowerCase() === me.userId.toLowerCase()) return;
+  if (auth.userInfo(auth.user(req))?.role !== 'owner') throw new HttpError(403, "only an owner makes another person a standing agent's owner");
+}
+
 route('POST', '/api/standing', async (req) => {
   const body = await readJson<StandingAgentInput>(req);
-  // Its delegations are filed as its owner's requests (w527): the person who made it, unless the body names another.
+  // Its delegations are filed as its owner's requests (w527): the person who made it, unless an owner names another.
+  standingOwnerCheck(req, body.owner);
   return agents.standing.create({ ...body, owner: body.owner ?? requesterOf(req) });
 });
 
-route('POST', '/api/standing/([\\w-]+)', async (req, [id]) => agents.standing.update(id, await readJson<Partial<StandingAgentInput>>(req)));
+route('POST', '/api/standing/([\\w-]+)', async (req, [id]) => {
+  const patch = await readJson<Partial<StandingAgentInput>>(req);
+  standingOwnerCheck(req, patch.owner);
+  // w8931: its task and rules decide what is filed as its owner's: only that owner, or an owner, changes them. One with no
+  // owner files for the system payer, so it is an owner's to change.
+  const a = agents.standing.require(id);
+  if (a.owner?.userId.toLowerCase() !== requesterOf(req).userId.toLowerCase() && auth.userInfo(auth.user(req))?.role !== 'owner')
+    throw new HttpError(403, `only ${a.owner?.displayName ?? 'an owner'} or an owner changes this standing agent`);
+  return agents.standing.update(id, patch);
+});
 
 route('DELETE', '/api/standing/([\\w-]+)', async (_r, [id]) => {
   agents.standing.remove(id);
