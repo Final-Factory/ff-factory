@@ -289,3 +289,22 @@ export function needsYouForPerson(body: string): string {
   // How to answer it is the message's last paragraph, and only there: a question may itself say "To answer: …".
   return needsYouBlock(text.replace(/\n\nTo answer: [^\n]*$/, '')) ?? text;
 }
+
+/** The person's parts of a question that open with a label (NEEDS_YOU_FOR_THE_PERSON). */
+const PERSON_LABEL = /^(What it is|After the answer|Pull requests|Look at|The end of its last report):(?: |\n|$)/;
+
+/**
+ * w8979: needsYouForPerson's Markdown with each part's label ("What it is", "After the answer", "Pull requests", …) on a
+ * line of its own, as a small heading (`######`) the page styles as a label: run into their text, they read as part of it.
+ */
+export function labelParts(md: string): string {
+  return md
+    .split(/\n{2,}/)
+    .map((para) => {
+      const m = PERSON_LABEL.exec(para);
+      if (!m) return para;
+      const rest = para.slice(m[0].length).trim();
+      return `###### ${m[1]}${rest ? `\n\n${rest}` : ''}`;
+    })
+    .join('\n\n');
+}
