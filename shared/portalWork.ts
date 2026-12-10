@@ -1,7 +1,7 @@
 // Portal-wide work (w8931, docs/master-view.md §11): work on FF Factory itself (its repository, the web app, the hub, the
-// project cells, logins and machines). It lives in the hub's own ledger and is placed by the hub's dispatcher, the same
-// place FF Factory requests have always gone; only an owner of the hub's project (Final Factory) or the portal's admin
-// files it, and never from inside a project cell. Pure parts here, so `node --test` loads them.
+// project cells, logins and machines). It lives in the portal's own ledger at the hub (w8945: WorkItem.ledger 'portal',
+// docs/multi-project.md §8.1 H3) and is placed by the hub's dispatcher; only a portal owner (w8944's portal grant, the
+// portal's admin among them) files it, and never from inside a project cell. Pure parts here, so `node --test` loads them.
 
 /** FF Factory's own repository: what makes a request portal-wide. */
 export const PORTAL_REPO = 'Final-Factory/ff-factory';
@@ -53,20 +53,25 @@ export function isPortalWork(o: { repo?: string; title: string; brief: string; c
 }
 
 /**
- * Why a person may not file this portal-wide request here, or undefined when they may. `role` is their role in this
- * portal's project (an admin is always an owner), `cell` whether this portal is a project cell behind the hub, `gameRepo`
- * the game's repository (config repo.url).
+ * Why a person may not file this request here, or undefined when they may. `role` is whether they hold the portal grant
+ * ('owner': w8944's portal owner, the admin always one), `cell` whether this portal is a project cell behind the hub,
+ * `gameRepo` the game's repository (config repo.url), `portalChat` (w8945) whether it is filed from their portal
+ * orchestrator, whose every request is the portal's and goes to the portal's ledger.
  */
 export function portalWorkProblem(
   o: { repo?: string; title: string; brief: string; constraints?: string },
   who: { displayName: string; role?: 'owner' | 'member'; cell: boolean },
   gameRepo?: string,
+  portalChat = false,
 ): string | undefined {
-  if (!isPortalWork(o, gameRepo)) return undefined;
+  const slug = repoSlugOf(o.repo);
+  if (portalChat && slug && slug !== PORTAL_REPO.toLowerCase() && (slug.startsWith('final-factory/') || slug === repoSlugOf(gameRepo)))
+    return `This chat is the portal's (FF Factory's own work, w8945), and ${o.repo} is a project's repository, not FF Factory's. Tell ${who.displayName}: a project's work is sent from that project's own chat (its tab, or its entry in the All projects view). If it is FF Factory's own work, file it again with repo ${PORTAL_REPO}.`;
+  if (!portalChat && !isPortalWork(o, gameRepo)) return undefined;
   const what = `portal-wide work (FF Factory itself: ${PORTAL_REPO}, its web app, the hub, project cells, logins and machines)`;
   if (who.cell)
-    return `This is ${what}, and that is filed only at the hub, in the Final Factory project's ledger, never from a project cell (w8931). Tell ${who.displayName}: an owner of Final Factory sends it from the All projects chat or the Final Factory tab. If it is this project's own work, file it again with repo set to this project's repository.`;
+    return `This is ${what}, and that is filed only at the hub, in the portal's own ledger, never from a project cell (w8931, w8945). Tell ${who.displayName}: a portal owner sends it from the All projects chat (its FF Factory entry). If it is this project's own work, file it again with repo set to this project's repository.`;
   if (who.role !== 'owner')
-    return `This is ${what}, and only an owner of Final Factory or the portal's admin files that (w8931); ${who.displayName} is a member here. Tell ${who.displayName} so, and that an owner can file it. If it is game work, file it again with repo set to the game's repository.`;
+    return `This is ${what}, and only a portal owner (the portal grant, or the portal's admin) files that (w8931, w8945); ${who.displayName} holds no portal grant. Tell ${who.displayName} so, and that a portal owner can file it. If it is game work, file it again with repo set to the game's repository.`;
   return undefined;
 }

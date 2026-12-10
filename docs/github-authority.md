@@ -8,8 +8,9 @@ started with a raw session (POST /api/sessions) or through `portal_action`. Work
 ## The rule
 
 A worker may change FF Factory's own repository (`OWNER_ONLY_REPOS` in [server/githubAuthority.ts](../server/githubAuthority.ts))
-only when it runs at the hub, never in a project cell, and every person it acts for holds the owner role in Final Factory,
-the hub's project. The portal's admin always counts as an owner. Those people are:
+only when it runs at the hub, never in a project cell, and every person it acts for holds the portal grant (w8945:
+before it, the owner role in Final Factory, the hub's project; docs/multi-project.md §8.1 H2 and H3). The portal's admin always
+counts as an owner. Those people are:
 
 - the session's requester;
 - the last person who messaged it;

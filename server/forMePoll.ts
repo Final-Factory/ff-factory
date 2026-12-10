@@ -102,12 +102,19 @@ export interface ForMeSources {
   waiting: WaitingRead;
   /** The person's own orchestrator here, if they have one yet: a read makes none. */
   orchestratorOf(userId: string): { id: string; status: string } | undefined;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): the portal's own entry (its ledger and the person's portal orchestrator), not
+   * the hub's project's. Each holds only its own ledger's requests.
+   */
+  portal?: boolean;
 }
 
 /** What GET /api/for-me answers `me`: their chat lines after seq `after`, what waits on them, and their newest requests' titles. */
 export function forMe(d: ForMeSources, me: ForMeViewer, after: number): ForMe {
   const mine = d.orchestratorOf(me.userId);
-  const inputs = d.waiting.inputs();
+  const all = d.waiting.inputs();
+  // w8945: the portal's ledger answers at the portal's entry, the rest at the project's.
+  const inputs = { ...all, work: all.work.filter((w) => (w.ledger === 'portal') === !!d.portal) };
   return {
     project: d.project,
     orchestrator: mine ? { id: mine.id, status: mine.status } : null,

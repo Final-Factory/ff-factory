@@ -48,8 +48,8 @@ test('isPortalRepo and isPortalWork: the repo decides when given; without one, F
 test('portalWorkProblem: an owner at the hub may; a member may not; nobody in a cell', () => {
   const w = { title: 'FF Factory: nicer chat box', brief: 'x', repo: 'Final-Factory/ff-factory' };
   assert.equal(portalWorkProblem(w, { displayName: 'Ben', role: 'owner', cell: false }), undefined);
-  assert.match(portalWorkProblem(w, { displayName: 'Juggler', role: 'member', cell: false })!, /only an owner of Final Factory or the portal's admin/);
-  assert.match(portalWorkProblem(w, { displayName: 'Nobody', role: undefined, cell: false })!, /only an owner/);
+  assert.match(portalWorkProblem(w, { displayName: 'Juggler', role: 'member', cell: false })!, /only a portal owner \(the portal grant, or the portal's admin\)/);
+  assert.match(portalWorkProblem(w, { displayName: 'Nobody', role: undefined, cell: false })!, /only a portal owner/);
   assert.match(portalWorkProblem(w, { displayName: 'Ben', role: 'owner', cell: true })!, /only at the hub/);
   assert.equal(portalWorkProblem({ title: 'Fix a crash', brief: 'x' }, { displayName: 'Juggler', role: 'member', cell: true }), undefined);
 });
@@ -57,7 +57,7 @@ test('portalWorkProblem: an owner at the hub may; a member may not; nobody in a 
 const BEN: Requester = { userId: 'ben', displayName: 'Ben' };
 const JUGGLER: Requester = { userId: 'juggler', displayName: 'Juggler' };
 const PEOPLE: UserInfo[] = [
-  { ...BEN, role: 'owner' },
+  { ...BEN, role: 'owner', portal: true },
   { ...JUGGLER, role: 'member' },
 ];
 
@@ -125,7 +125,7 @@ test("request_work: an owner's portal-wide request is filed at the hub; a member
   ]) {
     const r = await call(juggler, 'request_work', args);
     assert.ok(r.isError, `refused: ${JSON.stringify(args)}`);
-    assert.match(r.text, /only an owner of Final Factory or the portal's admin/);
+    assert.match(r.text, /only a portal owner \(the portal grant, or the portal's admin\)/);
   }
   assert.equal(store.work.size, before, 'nothing filed for the member');
   // The member's game work still files.
@@ -145,8 +145,8 @@ test('request_work in a project cell refuses portal-wide work even for an owner'
 test("the orchestrator's brief tells an owner to file portal-wide work and a member that they cannot", (t) => {
   const { agents } = setup(t);
   const brief = (r: Requester) => (agents as unknown as { personalBrief: (o: Requester) => string }).personalBrief(r);
-  assert.match(brief(BEN), /Portal-wide work \(w8931, repo Final-Factory\/ff-factory\): file it here, also from the All projects chat/);
-  assert.match(brief(JUGGLER), /Portal-wide work \(w8931, repo Final-Factory\/ff-factory\): only an owner of Final Factory files it/);
+  assert.match(brief(BEN), /Portal-wide work \(w8931, repo Final-Factory\/ff-factory\): it goes to the portal's own ledger \(w8945\), whose news reaches Ben's FF Factory chat/);
+  assert.match(brief(JUGGLER), /Portal-wide work \(w8931, repo Final-Factory\/ff-factory\): only a portal owner files it/);
 });
 
 test("a standing agent's delegation of portal-wide work files only for an owner, and never in a cell", (t) => {
@@ -154,7 +154,7 @@ test("a standing agent's delegation of portal-wide work files only for an owner,
   const o = agents.orchestrators;
   const d = (owner: Requester, n: number): DelegationFiling => ({ delegationId: `d${n}`, agentId: `a${n}`, agentName: 'Auditor', title: `Tidy the FF Factory hub tabs ${n}`, task: 'In ff-factory, tidy the tabs.', owner });
   assert.equal(o.fileDelegation(d(BEN, 1)).item.requestedBy.userId, 'ben');
-  assert.throws(() => o.fileDelegation(d(JUGGLER, 2)), /only an owner of Final Factory/);
+  assert.throws(() => o.fileDelegation(d(JUGGLER, 2)), /only a portal owner/);
   (cfg as { cellMode?: unknown }).cellMode = { project: 'wingman', hubPeer: 'loopback', secretFile: '/x' };
   assert.throws(() => o.fileDelegation(d(BEN, 3)), /only at the hub/);
   assert.equal([...store.work.values()].length, 1);

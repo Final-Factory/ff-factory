@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { andList, atWork, failedRead, hotWait, legFor, masterPlaceholder, masterStarters, mergeRead, noneAnswers, opensAtLoad, readPace, settle, unreadNote, unreadSentence, waitingNone, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
+import { andList, atWork, failedRead, hotWait, legFor, linePhase, stillReading, stillWaiting, masterPlaceholder, masterStarters, mergeRead, noneAnswers, opensAtLoad, readPace, settle, unreadNote, unreadSentence, waitingNone, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
 import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import type { ForMe, ForMeCard, ForMeLine } from '../shared/forMe.ts';
 
@@ -261,4 +261,29 @@ test('waitingNone: "nothing waits on you" is said only of projects that answered
   // None answered: nothing is known, and the page says it keeps trying.
   const unread = waitingNone([stopped('Wingman')]);
   assert.deepEqual(unread, { tone: 'unread', title: "Can't tell what waits on you", note: 'Wingman is not running. This page keeps trying, and what waits on you shows once it answers.' });
+});
+
+test('the first-read cap: after it, what answered shows, and the rest is "still reading" (w8980)', () => {
+  const out = (name: string) => ({ name, loaded: false });
+  // Before the cap a read still out holds the view on "Reading your projects…"; so does an unknown list, cap or not.
+  assert.equal(stillWaiting([up('Final Factory'), out('Wingman')], true, false), true);
+  assert.equal(stillWaiting([], false, true), true);
+  // After it, one answer is enough, but none is not.
+  assert.equal(stillWaiting([up('Final Factory'), out('Wingman')], true, true), false);
+  assert.equal(stillWaiting([out('Final Factory'), out('Wingman')], true, true), true);
+  assert.equal(stillWaiting([up('Final Factory'), up('Wingman')], true, false), false);
+  assert.equal(stillReading([up('A'), out('Wingman'), out('Legal')]), 'Still reading Wingman and Legal…');
+  assert.equal(stillReading([up('A')]), '');
+  // The Waiting list claims nothing of the project still out, and names it on the quiet row.
+  assert.deepEqual(waitingNone([up('Final Factory'), out('Wingman')], true, true), { tone: 'partial', title: 'Nothing waits on you in Final Factory', note: '', still: 'Still reading Wingman…' });
+  assert.equal(waitingNone([up('Final Factory'), out('Wingman')], true, false).tone, 'reading');
+  assert.deepEqual(waitingNone([up('Final Factory'), stopped('Lens'), out('Wingman')], true, true), { tone: 'partial', title: 'Nothing waits on you in Final Factory', note: 'Lens is not running. What waits on you there shows once it answers.', still: 'Still reading Wingman…' });
+  assert.equal(waitingNone([up('A'), up('B'), up('C'), up('D'), out('E')], true, true).title, 'Nothing waits on you in the 4 projects read');
+  // Lines: before the cap, time order; after it, the late project's earlier lines after the others', and new ones last.
+  const cap = '2026-12-10T10:00:02.000Z';
+  assert.equal(linePhase('2026-12-10T09:00:00.000Z', true, undefined), 0);
+  assert.equal(linePhase('2026-12-10T09:00:00.000Z', false, cap), 0);
+  assert.equal(linePhase('2026-12-10T08:00:00.000Z', true, cap), 1);
+  assert.equal(linePhase('2026-12-10T10:00:03.000Z', false, cap), 2);
+  assert.equal(linePhase('2026-12-10T10:00:03.000Z', true, cap), 2);
 });
