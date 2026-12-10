@@ -13,6 +13,14 @@ export function displayName(x: { purpose?: string }): string {
   return isUnused(x.purpose) ? 'Unused' : x.purpose!.trim();
 }
 
+/**
+ * A computer's name: its own (LothDesktop), else its id; never its label, which can read "Unused" (w8985). The label
+ * says what it is doing, so it goes beside the name, not in its place.
+ */
+export function computerName(m: { id: string; name?: string }): string {
+  return m.name?.trim() || m.id;
+}
+
 /** "Belt splitter fix (slot agent-mcp)": for one-line texts such as notifications and tool output. */
 export function nameWithSlot(x: { id: string; purpose?: string }): string {
   return `${displayName(x)} (slot ${x.id})`;

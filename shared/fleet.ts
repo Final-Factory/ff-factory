@@ -339,11 +339,12 @@ export function capacityLine(c: FleetComputer): string {
   if (c.host && !c.daemon) return 'orchestrators only';
   // A machine without a sandbox root takes no workers (w536): it gets one through the worker installer (w513).
   if (!c.host && c.sandboxLimit === undefined) return 'no sandboxes';
-  // "1/3 sandboxes" counts against the limit, so it stays plural; "1 sandbox" without one does not.
-  const n = (count: number, limit: number | undefined, one: string, many: string) => (limit !== undefined ? `${count}/${limit} ${many}` : `${count} ${count === 1 ? one : many}`);
+  // "1 of 3 sandboxes taken" says what the 1 counts (w8985: "1/3 sandboxes" read as "1 of 3 exist"); "1 sandbox taken"
+  // without a limit. A sandbox an idle agent holds is taken, not free, and not "in use" beside its "Idle".
+  const n = (count: number, limit: number | undefined, one: string, many: string, what = '') => `${count}${limit !== undefined ? ` of ${limit} ${many}` : ` ${count === 1 ? one : many}`}${what}`;
   // w5924: its light agent folders, when it has any, said apart: they are no game sandboxes.
   const lights = c.lights?.length ? ` · ${c.lights.length} light` : '';
-  return `${n(sandboxesInUse(c), c.sandboxLimit, 'sandbox', 'sandboxes')} · ${n(c.editors, c.editorLimit, 'editor', 'editors')}${lights}`;
+  return `${n(sandboxesInUse(c), c.sandboxLimit, 'sandbox', 'sandboxes', ' taken')} · ${n(c.editors, c.editorLimit, 'editor', 'editors')}${lights}`;
 }
 
 /**
@@ -355,7 +356,7 @@ export function capacityHint(c: FleetComputer): string | undefined {
   const inUse = sandboxesInUse(c);
   const made = c.sandboxes.length;
   const lights = c.lights?.length ? `. Light agent folders (agent-only work, no editor): ${c.lights.length}` : '';
-  return `Sandboxes: ${inUse} in use, ${made - inUse} free${made < c.sandboxLimit ? `; ${made} of ${c.sandboxLimit} made` : ''}${lights}`;
+  return `Sandboxes: ${inUse} taken, ${made - inUse} free${made < c.sandboxLimit ? `; ${made} of ${c.sandboxLimit} made` : ''}${lights}`;
 }
 
 /**
@@ -372,15 +373,15 @@ export function heldNotStarted(r: Pick<UnitySlotsReport, 'used' | 'interactive' 
 
 /**
  * A computer's capacity as it stands over the list of its sandboxes on the computer's own page (w8938). The short line
- * ("1/3 sandboxes") counts sandboxes in use against the limit, and over two rows it read as a wrong count of the list (a
- * fresh critic). So this says what the rows show ("1 in use, 1 free"), the room left under the limit, the light agent
+ * ("1 of 3 sandboxes taken") counts sandboxes taken against the limit, and over two rows it read as a wrong count of the
+ * list (a fresh critic). So this says what the rows show ("1 taken, 1 free"), the room left under the limit, the light agent
  * folders, and the Unity editors by their name.
  */
 export function placesLine(c: FleetComputer): string {
   const inUse = sandboxesInUse(c);
   const made = c.sandboxes.length;
   const parts: string[] = [];
-  if (made) parts.push(`${inUse} in use, ${made - inUse} free`);
+  if (made) parts.push(`${inUse} taken, ${made - inUse} free`);
   if (c.sandboxLimit !== undefined && made < c.sandboxLimit) parts.push(made ? `room for ${c.sandboxLimit - made} more` : `room for ${c.sandboxLimit}`);
   if (c.lights?.length) parts.push(`${c.lights.length} light agent ${c.lights.length === 1 ? 'folder' : 'folders'}`);
   if (c.editorLimit !== undefined) parts.push(`${c.editors} of ${c.editorLimit} Unity editors`);

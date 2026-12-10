@@ -4161,6 +4161,8 @@ export interface CreateSandboxRequest {
   /** Copy the warm Library seed into the worktree (needed for a fast Unity start). Default true. */
   seedLibrary?: boolean;
   startUnity?: boolean;
+  /** The computer to make it on (w8985: a computer's page offers one there). Defaults to this host's own daemon. */
+  machine?: string;
 }
 
 export interface StartSessionRequest {

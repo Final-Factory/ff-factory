@@ -117,8 +117,8 @@ export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: 
             <input className="input input-sm mono" placeholder="http://100.x.y.z:8894" aria-label="Portal address" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
           </label>
           <label>
-            <span>On machine</span>
-            <input className="input input-sm mono" placeholder="beast" aria-label="Machine it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+            <span>On computer</span>
+            <input className="input input-sm mono" placeholder="beast" aria-label="Computer it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
           </label>
           <p className="small dim">Its people and their passwords come in once it runs as this project's server (the ops worker switches it over).</p>
         </>
@@ -207,7 +207,7 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           ))}
         </ul>
       ) : (
-        <p className="small dim">No machine runs its work yet.</p>
+        <p className="small dim">No computer runs its work yet.</p>
       )}
       <form
         className="project-machine-new"
@@ -216,7 +216,7 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           void act(() => api.assignMachine(p.id, id, { cap, reserve }), `Assigned ${id} to ${p.name}: its daemon there starts`);
         }}
       >
-        <input className="input input-sm mono" placeholder="Machine id" aria-label={`Machine to assign to ${p.name}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+        <input className="input input-sm mono" placeholder="Computer id" aria-label={`Computer to assign to ${p.name}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
         <label>
           <span>Cap</span>
           <input className="input input-sm" type="number" inputMode="numeric" min={1} max={64} aria-label="Cap" value={cap} onChange={(e) => setCap(Math.max(1, Math.trunc(Number(e.target.value)) || 1))} />

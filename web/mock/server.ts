@@ -475,10 +475,11 @@ const server = http.createServer(async (req, res) => {
     seqs[id] = 0;
     return json(200, { id });
   }
-  // Creating a sandbox: on the local machine (BEAST's own daemon), as the portal's route does.
+  // Creating a sandbox: on the computer it names, else the local machine (BEAST's own daemon), as the portal's route does.
   if (url.pathname === '/api/sandboxes' && method === 'POST') {
     const id = String(data.name);
-    const host = localOrNew();
+    const named = data.machine ? state.machines.find((m) => m.id === String(data.machine)) : undefined;
+    const host = named ?? localOrNew();
     if (host.sandboxes?.some((x) => x.id === id)) return json(409, { error: `sandbox "${id}" already exists on ${host.id}` });
     const root = host.sandboxRoot ?? 'F:/ffsb';
     const sbx: MachineSandbox = {

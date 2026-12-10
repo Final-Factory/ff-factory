@@ -259,7 +259,7 @@ export function SpendTab() {
           </p>
         </>
       ) : (
-        <p className="small dim spend-none">No context readings in this window yet: they come from agents running this version (a machine’s daemon, once updated).</p>
+        <p className="small dim spend-none">No context readings in this window yet: they come from agents running this version (a computer’s daemon, once updated).</p>
       )}
       {p.buckets.length > 0 && (
         <>

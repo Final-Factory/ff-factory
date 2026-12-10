@@ -6664,6 +6664,18 @@ body {
   min-height: 44px;
 }
 
+/* w8985: a row on a computer's page opens the sandbox's page: a chevron at its end says so. */
+.fl-place-go {
+  flex: none;
+  align-self: center;
+  display: flex;
+  color: var(--text-3);
+}
+
+.row.fl-place:hover .fl-place-go {
+  color: var(--text);
+}
+
 .fl-place-title {
   display: flex;
   align-items: center;
@@ -6702,11 +6714,6 @@ body {
   opacity: 0.7;
 }
 
-/* In words ("Unity off") it is read, not only seen: full strength (w8938). */
-.fl-unity-words.tone-grey {
-  opacity: 1;
-}
-
 .fl-branch {
   font-size: var(--fs-xs);
 }
@@ -6714,7 +6721,8 @@ body {
 .fl-agents {
   display: flex;
   flex-direction: column;
-  margin: 0 0 4px 16px;
+  /* w8985: an agent's dot lines up under its sandbox's name, not 5 px left of it. */
+  margin: 0 0 4px 21px;
 }
 
 .fl-agent {
@@ -6754,6 +6762,14 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.fl-agent-for {
+  /* w8985: on every board row, so the names stand in one column. */
+  min-width: 56px;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fl-agent-for,
@@ -6931,6 +6947,11 @@ body {
   text-align: left;
 }
 
+.board-head {
+  /* w8985: the link takes the card's width, so the agent count stands at the row's end, not mid-row. */
+  display: flex;
+}
+
 button.board-head-link:hover {
   background: var(--hover);
 }
@@ -6967,7 +6988,29 @@ button.board-head-link:hover {
   max-width: 760px;
 }
 
-/* "2/4 sandboxes · 1/2 editors": a fact beside the heading, in plain letters. */
+/* w8985: what the computer is, as the sidebar's card has it: OS, CPU, RAM, GPU and disk, then the live meters. */
+.machine-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: var(--s-2) var(--s-3) 0;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.machine-facts .fl-meters {
+  flex: 1 1 280px;
+  max-width: 420px;
+}
+
+.machine-places-add {
+  margin-left: auto;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* "1 taken, 1 free · room for 1 more": a fact beside the heading, in plain letters. */
 .machine-places-cap {
   font-weight: 500;
   letter-spacing: 0;
@@ -9986,4 +10029,11 @@ a.wc-pr:hover {
 .portal-settings > .field > span {
   font-size: var(--fs-lg);
   color: var(--text);
+}
+
+/* w8985: on a phone the Overview's Machines/Workers switch kept 4 px from the screen's edge: the page's own margin. */
+@media (max-width: 860px) {
+  .overview > .page-head {
+    padding-right: max(var(--s-3), env(safe-area-inset-right));
+  }
 }

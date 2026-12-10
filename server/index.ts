@@ -3036,11 +3036,12 @@ route('POST', '/api/orchestrator/reset', async (req) => {
   return { id };
 });
 
-// The New sandbox form: made on this host's own daemon (docs/beast-machine.md); the portal holds none itself (w510).
+// The New sandbox form: made on the computer it names, else this host's own daemon (docs/beast-machine.md); the portal holds none itself (w510).
 route('POST', '/api/sandboxes', async (req) => {
   const b = await readJson<CreateSandboxRequest>(req);
   need(b.name, 'name');
-  const on = agents.defaultSandboxMachine();
+  // w8985: a computer's page names its computer; the sidebar's form makes it on this host's own daemon.
+  const on = b.machine?.trim() || agents.defaultSandboxMachine();
   if (!on) throw new HttpError(400, "this portal holds no sandboxes of its own and this host has no machine daemon with a sandbox root: ask the orchestrator for one on a machine (create_sandbox with machine)");
   const note = await machines.createSandbox(on, b);
   return { machine: on, id: slugify(b.name), note };

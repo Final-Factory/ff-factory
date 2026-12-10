@@ -111,7 +111,7 @@ function Filters({ cards, f, set }: { cards: WorkerCard[]; f: CardFilter; set: (
   const toggle = (g: CardGroup) => set({ ...f, groups: f.groups.includes(g) ? f.groups.filter((x) => x !== g) : [...f.groups, g] });
   const any = f.groups.length > 0 || !!f.person || !!f.machine;
   return (
-    <div className="wc-bar" role="toolbar" aria-label="Show workers by status, person or machine" data-testid="wc-filters">
+    <div className="wc-bar" role="toolbar" aria-label="Show workers by status, person or computer" data-testid="wc-filters">
       <div className="wc-chips">
         <button className={`ledger-state${f.groups.length === 0 ? ' on' : ''}`} aria-pressed={f.groups.length === 0} onClick={() => set({ ...f, groups: [] })} data-testid="wc-group-all">
           All <span className="mono">{total}</span>
@@ -132,8 +132,8 @@ function Filters({ cards, f, set }: { cards: WorkerCard[]; f: CardFilter; set: (
             </option>
           ))}
         </select>
-        <select className="input input-sm wc-select" value={f.machine ?? ''} onChange={(e) => set({ ...f, machine: e.target.value || undefined })} aria-label="Which machine" data-testid="wc-machine">
-          <option value="">All machines</option>
+        <select className="input input-sm wc-select" value={f.machine ?? ''} onChange={(e) => set({ ...f, machine: e.target.value || undefined })} aria-label="Which computer" data-testid="wc-machine">
+          <option value="">All computers</option>
           {f.machine && !machines.some((m) => m.id === f.machine) && <option value={f.machine}>{f.machine}</option>}
           {machines.map((m) => (
             <option key={m.id} value={m.id}>

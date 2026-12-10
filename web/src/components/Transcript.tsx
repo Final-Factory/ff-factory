@@ -12,7 +12,7 @@ import { keptMap, useKeptState } from '../keep';
 import { api } from '../api';
 import { sessionRoute } from '../attention';
 import { attempt, clearFocusEvent, focusEvent, focusPermission, sessionIndex, useStore } from '../store';
-import { displayName, fmtClock, fmtCost, fmtDivider, fmtDuration, FREE_TEXT, navigate, sameTitle, useNow, type Route } from '../util';
+import { computerName, fmtClock, fmtCost, fmtDivider, fmtDuration, FREE_TEXT, navigate, sameTitle, useNow, type Route } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { LocalImages, Markdown } from './Markdown';
 import { fileUrl, ImageStrip, MentionedImages, uploadUrl } from './Images';
@@ -864,7 +864,7 @@ function useNoticeRefs(n: Notice): NoticeRefs {
 /** A notice's line with today's names (a session's title, a sandbox's label), and where it points. */
 function describeNotice(n: Notice, { s, m, standing, orchestratorId }: NoticeRefs): { text: string; route?: Route; where?: string } {
   const agent = s?.title ?? n.agentTitle;
-  const placeName = m ? displayName(m) : (n.sandboxId ?? n.machineId);
+  const placeName = m ? computerName(m) : (n.sandboxId ?? n.machineId);
   const where = placeName && !(agent && sameTitle(agent, placeName)) ? placeName : undefined;
   const route: Route | undefined = s && orchestratorId !== undefined ? sessionRoute(s, { orchestratorId }) : m ? { view: 'machine', machineId: m.id } : undefined;
   switch (n.kind) {
