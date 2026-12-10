@@ -4,11 +4,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Projects } from './projects.ts';
 import { addRemoteProject, PROJECT_ADD_DIR, ProjectAddRefused, serveProjectAdds, type ProjectAddDeps } from './projectAdd.ts';
+import { tmpDir } from './testTmp.ts';
 
 function deps(dir: string, over: Partial<ProjectAddDeps> = {}) {
   const projects = new Projects(dir, () => 'Final Factory');
@@ -32,7 +32,7 @@ function deps(dir: string, over: Partial<ProjectAddDeps> = {}) {
 const REQ = { id: 'audiology-demo', name: 'Audiology demo', url: 'http://100.86.157.116:8890', machine: 'beast', by: 'ben' };
 
 test('add-remote: adds the cell, sends its secret, checks the reach; again it adds nothing', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-padd-'));
+  const dir = tmpDir('w8913-padd-');
   const t = deps(dir);
   const r = await addRemoteProject(t.d, REQ);
   assert.equal(r.reached, true);
@@ -53,7 +53,7 @@ test('add-remote: adds the cell, sends its secret, checks the reach; again it ad
 });
 
 test('add-remote: refusals touch nothing; a cell the hub cannot reach is said', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-padd-'));
+  const dir = tmpDir('w8913-padd-');
   const t = deps(dir);
   const refused = async (r: typeof REQ, re: RegExp) => {
     await assert.rejects(addRemoteProject(t.d, r), (e: Error) => e instanceof ProjectAddRefused && re.test(e.message));
@@ -69,7 +69,7 @@ test('add-remote: refusals touch nothing; a cell the hub cannot reach is said', 
   await addRemoteProject(t.d, REQ);
   await refused({ ...REQ, url: 'http://100.86.157.116:8891' }, /exists already as the portal at http:\/\/100\.86\.157\.116:8890 on beast/);
   await refused({ ...REQ, id: 'other' }, /cell of "audiology-demo" already/);
-  const far = deps(fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-padd-')), { health: async () => ({ status: 0, body: 'connect ETIMEDOUT' }), sendSecret: () => 'beast is not connected' });
+  const far = deps(tmpDir('w8913-padd-'), { health: async () => ({ status: 0, body: 'connect ETIMEDOUT' }), sendSecret: () => 'beast is not connected' });
   const r = await addRemoteProject(far.d, REQ);
   assert.equal(r.reached, false);
   assert.match(r.lines.join('\n'), /secret is NOT on beast yet: beast is not connected/);
@@ -77,7 +77,7 @@ test('add-remote: refusals touch nothing; a cell the hub cannot reach is said', 
 });
 
 test('fffctl project add-remote: the CLI hands the running hub the request and prints its answer', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-padd-cli-'));
+  const dir = tmpDir('w8913-padd-cli-');
   const data = path.join(dir, 'data');
   fs.mkdirSync(data);
   const config = path.join(dir, 'config.json');

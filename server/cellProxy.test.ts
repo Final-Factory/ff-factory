@@ -5,7 +5,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -15,8 +14,9 @@ import { CellIdentity, CHANNEL_HEADER, checkCellSettings, signHeaders } from './
 import { CellProxy, csrfRefusal, FILE_CSP, keptStatus, keptType, matchCellPath, responseHeaders } from './cellProxy.ts';
 import { checkCellMode } from './config.ts';
 import { cellSecret, checkProject, Projects } from './projects.ts';
+import { tmpDir } from './testTmp.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-s2a-'));
+const tmp = () => tmpDir('w8913-s2a-');
 const PW = 'correct horse battery staple';
 const hex = (n: number) => randomBytes(n).toString('hex');
 
@@ -332,7 +332,10 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
 
   // The real cell "gizmo": a portal in cell mode. It holds no people until the hub sends them.
   const cell = await startPortal(t, cellBase, { cellMode: { project: 'gizmo', hubPeer: 'loopback', secretFile: path.join(secrets, 'gizmo') } });
-  const off = /cell mode \(gizmo\): off: (.*)/.exec(cell.log())?.[1] ?? '';
+  // The line comes just after the "on http://" one startPortal waits for, and may arrive in a later chunk of the child's
+  // stdout (once on the Windows runner, run 48520748743, w8971): wait for the whole line before reading it.
+  for (const end = Date.now() + 10_000; !/cell mode \(gizmo\): off: .*\n/.test(cell.log()) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
+  const off = /cell mode \(gizmo\): off: (.*?)\r?\n/.exec(cell.log())?.[1] ?? '';
   for (const name of ['Max', 'FFBox provider', 'outside watch', 'lab fixtures', 'path health', 'unit watchdog', 'intake', 'bug threads', 'host health', 'ops worker', 'machine rollout', 'AutoDeploy', 'batch reverts', 'master batch watch', 'ffu post-merge watch', 'CI test history', 'gate tuning', 'voice auto-install', 'logins, passwords, API keys and device approval']) {
     assert.ok(off.split('; ').includes(name), `§4.8: ${name} is off in a cell (${off})`);
   }
