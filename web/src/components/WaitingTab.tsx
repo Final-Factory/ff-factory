@@ -347,7 +347,6 @@ export function ApproveCard({ app, w, mine, reviewers, details, testId, summary 
       details={details}
       {...(summary ? { summary } : {})}
       {...(w.source?.digest ? { lead: <DigestLead d={w.source.digest} /> } : digestMissing(w) ? { lead: <DigestMissingLead text={digestMissing(w)!} /> } : {})}
-      subject
     />
   );
 }
@@ -383,7 +382,6 @@ function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: 
       freeLabel="Or drop them with a reason"
       details={details}
       {...(summary ? { summary } : {})}
-      subject
     />
   );
 }
@@ -484,7 +482,6 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
       details={details}
       summary={summary}
       holds={!!holds}
-      subject
     />
   );
 }
@@ -548,7 +545,6 @@ export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: As
       details={details}
       summary={summary}
       holds={!!holds}
-      subject
     />
   );
 }

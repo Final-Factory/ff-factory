@@ -839,9 +839,13 @@ addEventListener('hashchange', () => lastRoute.set(PAGE_PATH, location.hash));
  * Any place a person moves between projects goes through here, so a later page that is no project's own (a view across
  * projects) is one more path for the tab bar and this switch, not a second way to move.
  */
-export function switchProject(path: string, replace = false) {
-  if (baseOf(path) === BASE) return;
-  const url = path + (lastRoute.get(path) ?? '');
+export function switchProject(path: string, replace = false, hash?: string) {
+  if (baseOf(path) === BASE) {
+    // The page's own project: only the route moves (a card's request link in the All projects view, w8983).
+    if (hash) location.hash = hash;
+    return;
+  }
+  const url = path + (hash ?? lastRoute.get(path) ?? '');
   if (replace) history.replaceState(null, '', url);
   else history.pushState(null, '', url);
   enterProject();

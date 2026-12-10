@@ -120,6 +120,17 @@ GET /api/for-me?after=<seq>
   a message the person placed needs none. The view draws its own toasts: the project's page, with the app's, is hidden
   under it, so before this a failed send said nothing here.
 
+- **The first read is capped (w8980).** The view draws nothing of the projects ("Reading your projects…") until every
+  project's first /for-me has answered, or 2 s have passed and at least one has (`FIRST_READ_CAP_MS`, `stillWaiting` in
+  shared/masterChat.ts). Then it shows what answered: the chat's lines, or its first screen only once every project has
+  answered (never the empty first screen and then a full chat), and "Nothing waits on you in <the projects read>". A
+  project still out gets a quiet "Still reading <name>…" row in the chat and in Waiting. When it lands, its lines and
+  cards go after what is shown, where the row stood (`linePhase`: before the cap, the projects read in time, then the
+  ones read late, then every line since in time order), and the chat keeps its place with its "New messages" pill
+  instead of scrolling what the person reads away. The late set and the cap's time are held in the page
+  (web/src/master.ts `late`, `capAt`), never on the device. A reload of All projects keeps the project bar's place from
+  the first frame (web/src/components/ProjectTabs.tsx), so the bar's arrival no longer pushes the page down (a 0.026
+  layout shift before). Tests: server/masterChat.test.ts, e2e/masterCap.spec.ts (one project's /for-me held back).
 How cell projects behind the hub are reached: the page calls `/p/<id>/api/for-me` (Final Factory's is `/api/for-me`),
 through the hub's existing proxy (multi-project.md §4.2). The proxy checks the hub session and the grant, signs the
 person's identity, and the cell answers for that person. Remote cells on BEAST are reached the same way; the hub adds

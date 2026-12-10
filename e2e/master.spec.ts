@@ -353,8 +353,8 @@ test('a notice in the All projects chat reads as a sentence, and opens to the pe
 });
 
 /**
- * w8938: the jump-to-latest button was a dark disc with no edge on message text. It wears a ring of the page's colour,
- * and the chat's foot fades out in a short strip while the chat is scrolled up; at the chat's end nothing is dimmed.
+ * w8938, w8982: the jump-to-latest button was a dark disc on message text. The chat's foot now fades out (the text and the
+ * bubbles' fill) whenever the chat is not at its very end, steeper around the button; at the chat's end nothing is dimmed.
  */
 test('the All projects chat fades out at its foot, under the jump button, and never dims its last line', async ({ page }) => {
   const t0 = Date.parse('2026-12-09T19:40:00Z');
@@ -376,30 +376,42 @@ test('the All projects chat fades out at its foot, under the jump button, and ne
   const chat = page.locator('.master-transcript');
   const last = page.getByTestId('master-line-final-factory-40');
   await expect(last).toBeInViewport();
-  const fade = () => chat.evaluate((e: HTMLElement) => parseFloat(getComputedStyle(e, '::after').height));
+  const scroller = chat.locator('.transcript-scroll');
+  const mask = () => scroller.evaluate((e: HTMLElement) => getComputedStyle(e).webkitMaskImage || getComputedStyle(e).maskImage);
 
   // At its end: no button and no fade, so the newest line is never dimmed.
   await expect(chat).not.toHaveClass(/is-up/);
   await expect(chat.locator('.jump-pill')).toHaveCount(0);
-  expect(await chat.evaluate((e: HTMLElement) => getComputedStyle(e, '::after').content)).toMatch(/^(none|normal)$/);
+  await expect(scroller).not.toHaveAttribute('data-off-end');
+  expect(await mask()).toMatch(/^(none|)$/);
 
-  // Scrolled up: the button, ringed in the page's colour so it reads as floating, inside a strip of at most 32 px at
-  // the chat's foot, so it covers no line above the strip (a second critic: a 76 px band under the button hid a
-  // speaker's head, and a sixth of a phone's chat).
-  await chat.locator('.transcript-scroll').evaluate((e: HTMLElement) => (e.scrollTop = 0));
+  // w8982: a little above the end, no button, but a short fade, so the scroll edge never cuts a line in half.
+  // (a pointer down marks a reader, or the chat takes the move for layout and keeps to its end)
+  await scroller.evaluate((e: HTMLElement) => {
+    e.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    e.scrollTop = e.scrollHeight - e.clientHeight - 30;
+  });
+  await expect(scroller).toHaveAttribute('data-off-end', '');
+  expect(await mask()).toContain('gradient');
+
+  // Scrolled up: the button, 36 px, a few px above the chat's foot, inside a faded foot (the words beside it fade out, and
+  // a bubble's fill with them, so it never sits on readable text or a dark slab), the same in a project's chat.
+  await scroller.evaluate((e: HTMLElement) => (e.scrollTop = 0));
   const pill = chat.locator('.jump-pill');
   await expect(pill).toBeVisible();
   await expect(chat).toHaveClass(/is-up/);
-  expect(await fade()).toBeGreaterThan(0);
-  expect(await fade()).toBeLessThanOrEqual(32);
-  const [foot, disc] = [(await chat.boundingBox())!, (await pill.boundingBox())!];
-  expect(disc.y, 'the button stands inside the strip').toBeGreaterThanOrEqual(foot.y + foot.height - (await fade()) - 1);
-  expect(await pill.evaluate((e: HTMLElement) => getComputedStyle(e).boxShadow)).toMatch(/0px 0px 0px 4px/);
+  await expect(scroller).toHaveAttribute('data-off-end', '');
+  const [foot, disc] = [(await scroller.boundingBox())!, (await pill.boundingBox())!];
+  expect(Math.round(disc.height)).toBe(36);
+  const gap = foot.y + foot.height - (disc.y + disc.height);
+  expect(gap, 'the button stands a few px above the foot, inside the fade').toBeGreaterThanOrEqual(4);
+  expect(gap).toBeLessThanOrEqual(12);
 
-  // The button brings the end back, and the strip goes.
+  // The button brings the end back, and the fade goes.
   await pill.click();
   await expect(last).toBeInViewport();
   await expect(chat).not.toHaveClass(/is-up/);
+  await expect(scroller).not.toHaveAttribute('data-off-end');
 });
 
 /**

@@ -128,8 +128,6 @@ export interface QuestionCardProps {
   busy?: boolean;
   /** What it is, who acts and since when, and what follows the answer (w1868): shown under the answers, in place of the title. */
   summary?: CardSummary;
-  /** What it is about goes right under the question, above the answers, not down with the rest (an intake approval, w7369: every card). */
-  subject?: boolean;
   /** Answering it lets a worker go on (w2856): said beside who acts. */
   holds?: boolean;
   /**
@@ -386,29 +384,35 @@ export function QuestionCard(p: QuestionCardProps) {
       <div className="qc-details-body">{p.details}</div>
     </details>
   );
-  const others = !p.mine && <p className="small dim">{p.answeredBy ? `${p.answeredBy} answers this.` : 'Someone else answers this.'}</p>;
+  // w8983: who answers it, where the answer box would be (its buttons are off), not under Details where it looked like a note.
+  const others = !p.mine && (
+    <p className="small dim qc-others" data-testid="qc-others">
+      {p.answeredBy ? `${p.answeredBy} answers this.` : 'Someone else answers this.'}
+    </p>
+  );
   // The question's own stills and clips first, then the review files the wait names (w1868: a clip that sat only in Details
   // was never seen), then each answer's own under the answers.
   const media = cardMedia(ask, p.previews);
   const optionMedia = options.map((o) => ({ label: o.label, media: cardMedia(undefined, splitMedia(o.description ?? '').media.map((m) => m.url)) })).filter((x) => x.media.length);
   const sum = p.summary;
+  const holdsChip = p.holds && (
+    <span className="chip chip-amber qc-holds" data-testid="qc-holds">
+      A worker waits on this
+    </span>
+  );
   // w2856 (lothsahn: "have it have the question at the top so it's easy to answer"): the question first, whatever the wait;
   // one with no words of its own leads with its one step, else with what it is.
   const top = q || sum?.step || sum?.what || p.title;
   const stepOnTop = !q && !!sum?.step;
-  // w7369: what it is goes right under the question, above the answers, on every card that says it (it once sat below them).
-  const subject = p.subject && sum && top !== sum.what ? sum.what : undefined;
-  const whatBelow = sum && !subject && top !== sum.what ? sum.what : undefined;
+  // w8983 (ben): one order on every card, in the All projects view and a project's own Waiting: the question, its pictures, the
+  // answers, your own answer, then what it is about and Details. What it is about stood between the question and its
+  // answers here (w7369) and under them there, so the action sat lower on one than on the other.
+  const whatBelow = sum && top !== sum.what ? sum.what : undefined;
   return (
     <article className={`qc${p.mine ? ' mine' : ''}${p.holds ? ' qc-holding' : ''}`} data-testid={p.testId}>
       {progress}
       {p.lead}
       <QuestionText q={top} legacy={!ask && !stepOnTop && !!q} />
-      {subject && (
-        <p className="qc-subject" data-testid="qc-what">
-          {subject}
-        </p>
-      )}
       {sum?.stale && (
         <p className="small dim qc-stale" data-testid="qc-stale">
           <span className="tone-amber">May be out of date:</span> {sum.stale}
@@ -447,6 +451,7 @@ export function QuestionCard(p: QuestionCardProps) {
           ))}
           {p.extra}
           {free}
+          {others}
         </>
       )}
       {p.done && p.extra}
@@ -464,18 +469,17 @@ export function QuestionCard(p: QuestionCardProps) {
         )}
         {sum ? (
           <span className="small dim qc-meta" data-testid="qc-meta">
-            {p.holds && (
-              <span className="chip chip-amber qc-holds" data-testid="qc-holds">
-                A worker waits on this
-              </span>
-            )}
+            {holdsChip}
             {sum.meta}
           </span>
         ) : (
-          <span className="qc-title">{p.title}</span>
+          <>
+            <span className="qc-title">{p.title}</span>
+            {/* w8983: the amber edge says why on a card with no summary too (the All projects view's). */}
+            {holdsChip && <span className="small dim qc-meta">{holdsChip}</span>}
+          </>
         )}
       </footer>
-      {others}
       {details}
     </article>
   );
