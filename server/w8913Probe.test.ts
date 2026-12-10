@@ -80,6 +80,12 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
     stub.close();
   });
   const stubPort = (stub.address() as { port: number }).port;
+  // "dud" is a cell that is not answering: a loopback port nothing listens on refuses at once. A tailnet address no runner
+  // reaches waited out the TCP connect timeout twice (130 s of this file's 139 s; CI's limit is 150 s, w7031).
+  const closed = http.createServer();
+  await new Promise<void>((r) => closed.listen(0, '127.0.0.1', r));
+  const dudPort = (closed.address() as { port: number }).port;
+  await new Promise<void>((r) => closed.close(() => r()));
   const data = path.join(base, 'data');
   fs.mkdirSync(data, { recursive: true });
   const auth = new Auth(data, { trustProxy: false });
@@ -90,7 +96,7 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
     JSON.stringify({
       projects: [
         { id: 'gizmo', name: 'Gizmo', cell: { url: `http://127.0.0.1:${stubPort}`, machine: 'beast' }, createdBy: 'ben', createdAt: '2026-12-09T00:00:00Z' },
-        { id: 'dud', name: 'Dud', cell: { url: 'http://100.64.0.9:8894', machine: 'beast' }, createdBy: 'ben', createdAt: '2026-12-09T00:00:00Z' },
+        { id: 'dud', name: 'Dud', cell: { url: `http://127.0.0.1:${dudPort}`, machine: 'beast' }, createdBy: 'ben', createdAt: '2026-12-09T00:00:00Z' },
       ],
     }),
   );
