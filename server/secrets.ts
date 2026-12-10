@@ -395,10 +395,13 @@ export function runsOnAgy(role: string, ctx: VaultContext | undefined = vaultCon
  * sign-in from the vault (their own, else one shared with anyone) as FF_AGY_BUNDLE, their Gemini model pick, and on the
  * portal the agy it runs. No Claude token: the session never starts Claude Code. None: the start fails with the reason.
  */
-export function agySessionEnv(person: string | undefined, what: string, ctx: VaultContext, portal: boolean, runModel?: string): { env: Record<string, string>; account: string } {
-  const got = ctx.vault.agyFor(person);
+export function agySessionEnv(person: string | undefined, what: string, ctx: VaultContext, portal: boolean, runModel?: string, pool: string | undefined = person): { env: Record<string, string>; account: string } {
+  // the sign-in of the pool the person's pool setting names (w1717), as the Claude token is: Scott's runs on Ben's when his
+  // setting names Ben's pool (ben, 2026-12-10: "scott can make requests through his orchestrator into my machines, thats the whole point")
+  const got = ctx.vault.agyFor(pool);
   if (!got) {
-    const why = `${what} runs on the Antigravity CLI (config agentProvider), and the vault holds no Antigravity sign-in of ${person ?? 'its person'}'s or shared with anyone: sign one in on the vault page (docs/vault.md section 16)`;
+    const whose = pool && person && !isSamePerson(pool, person) ? `${pool}'s (${person}'s pool setting names it)` : `${pool ?? 'its person'}'s`;
+    const why = `${what} runs on the Antigravity CLI (config agentProvider), and the vault holds no Antigravity sign-in of ${whose} or shared with anyone: sign one in on the vault page (docs/vault.md section 16)`;
     ctx.onProblem?.(why);
     throw new PoolHeldError(why);
   }
@@ -411,7 +414,7 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
     if (!agy) throw new PoolHeldError(`${what} runs on the Antigravity CLI, and this portal's copy of it is not in place yet (it downloads at the start); try again in a minute`, new Date(Date.now() + 60_000).toISOString());
     env.FF_AGY_PATH = agy;
   }
-  return { env, account: `Antigravity sign-in ${got.entry.name} (${got.entry.owner ?? 'shared'}'s Google account, docs/vault.md section 16)` };
+  return { env, account: `Antigravity sign-in ${got.entry.name} (${got.entry.owner ?? 'shared'}'s Google account${pool && person && !isSamePerson(pool, person) ? `, ${person}'s pool setting names ${pool}'s` : ''}, docs/vault.md section 16)` };
 }
 
 export interface MachineRunEnv {
@@ -470,8 +473,8 @@ export function machineRunEnv(
   const apps = s.github ? ctx.vault.githubAppsFor({ machineId: refId(machine), role: run.role, userId: person }).map((e) => e.name) : [];
   if (apps.length) s.env.FF_GH_APP_NAMES = apps.join(',');
   if (agy) {
-    // w8912: an agy run: the person's Antigravity sign-in instead of a Claude token (never another person's: their own or shared)
-    const a = agySessionEnv(person, `a ${run.role} run on ${refId(machine)}`, ctx, false, run.geminiModel);
+    // w8912: an agy run: the Antigravity sign-in of the pool the person's setting names (their own unless they picked another's), else one shared, instead of a Claude token
+    const a = agySessionEnv(person, `a ${run.role} run on ${refId(machine)}`, ctx, false, run.geminiModel, pool);
     return { env: { ...s.env, ...a.env }, login: true, account: a.account, secretEnv: [...Object.keys(s.env), 'FF_AGY_BUNDLE'], ...github, ...(person ? { person } : {}) };
   }
   if (s.claude) return { env: { ...s.env, CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, login: true, account: poolAccount(s.claude, pool, other ? person : undefined), secretEnv, ...github, ...(person ? { person } : {}), ...(other ? { pool } : {}) };
@@ -497,7 +500,8 @@ export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string
   if (!ctx) throw new PoolHeldError(NO_VAULT);
   // w8912: on agy the person's (or the system payer's, for the dispatcher) Google sign-in replaces the pool token
   if (runsOnAgy(run.dispatcher || run.ownPool ? 'dispatcher' : run.role, ctx)) {
-    const a = agySessionEnv(run.personId, run.dispatcher || run.ownPool ? 'the dispatcher' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator', ctx, true);
+    const agyPool = run.ownPool || !run.personId ? run.personId : (ctx.poolOf?.(run.personId) ?? run.personId);
+    const a = agySessionEnv(run.personId, run.dispatcher || run.ownPool ? 'the dispatcher' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator', ctx, true, undefined, agyPool);
     return { env: { ...hostBaseEnv(), ...a.env }, account: a.account };
   }
   const what = run.ownPool ? 'the dispatcher (claudeAccounts.dispatcher names this pool)' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator';

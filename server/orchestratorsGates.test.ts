@@ -1562,7 +1562,7 @@ test('w3906: a not-mergeable refusal is told apart from the other refusals, whic
 test("w2153: w2146 as it happened: two legs each wait on their own PR's CI with merge on green; the second leg's blocked_on keeps the first's gate, the first leg is not stopped as idle when the second merges and says DONE, and it is merged when its own CI is green", async (t) => {
   const own = ownPrs((ref) => (ref.endsWith('#2524') ? 'aaaa1111bbbb' : 'cccc2222dddd'));
   const env = await setupOnMachine(t);
-  const { store, agents, o } = env;
+  const { store, agents, o, sessions } = env;
   agentsRoom(agents, ['pc']);
   putRequests(store, [{ id: 'w1' }, { id: 'w1x' }]);
   mergeOnGreenArm(o, (id) => id === 'w1');
@@ -1575,7 +1575,7 @@ test("w2153: w2146 as it happened: two legs each wait on their own PR's CI with 
     [client, running(client)],
   ]);
   const merges: string[] = [];
-  const watch = new BlockerWatch({ store, orchestrators: o, prHealth: own, ci: async (ref) => checks.get(ref), merge: async (ref) => void merges.push(ref) });
+  const watch = new BlockerWatch({ store, orchestrators: o, prHealth: own, ci: async (ref) => checks.get(ref), merge: async (ref) => void merges.push(ref), pr: async (ref) => ({ state: 'open' as const, text: `${ref} is open` }) });
   const tick = async () => {
     (watch as unknown as { ciSeen: Map<string, unknown> }).ciSeen.clear();
     return watch.tick();
@@ -1589,9 +1589,18 @@ test("w2153: w2146 as it happened: two legs each wait on their own PR's CI with 
   assert.deepEqual(gateRefs(store.work.get('w1')!), [`worker ${a.id}: ci ${host}`, `worker ${b.id}: ci ${client}`].sort(), "the client leg's wait does not drop the host leg's");
   assert.equal(agents.workOver(a.info), undefined, 'the host leg is still with its request');
   // #2525 is green first: FF Factory merges it and files the client leg's DONE for its part.
+  // w8912: with no model turn: the client leg is sent nothing (a "part recorded" notice started its turn, and the CI read below
+  // then saw it Working, 1 run in a Linux CI shard).
+  const toB: string[] = [];
+  const send = sessions.send.bind(sessions);
+  sessions.send = ((id: string, text: string, ...rest: unknown[]) => {
+    if (id === b.id) toB.push(text);
+    return (send as (...x: unknown[]) => unknown)(id, text, ...rest);
+  }) as typeof sessions.send;
   checks.set(client, green(client));
   await tick();
   assert.deepEqual(merges, [client]);
+  assert.deepEqual(toB, [], 'the client leg is not messaged: the merge on green saves its turn');
   let w = store.work.get('w1')!;
   assert.ok(w.done?.[b.id], `the client leg's report is filed: ${w.log.slice(-3).join(' | ')}`);
   assert.equal(w.status, 'blocked', w.log.slice(-3).join(' | '));

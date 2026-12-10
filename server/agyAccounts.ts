@@ -53,6 +53,8 @@ export interface AgyDeps {
   geminiModelFor?: (owner: string | undefined) => string | undefined;
   /** Tests: the platform whose pinned agy is downloaded. */
   platform?: NodeJS.Platform;
+  /** Tests: the release to download instead of the pinned one (server/uvGhPin.ts PINNED_AGY). */
+  pinned?: typeof PINNED_AGY;
   now?: () => number;
   log?: (line: string) => void;
   fetch?: (url: string) => Promise<{
@@ -255,19 +257,20 @@ export class AgyRunner {
   /** The pinned agy for this host, downloaded and checked against its SHA-256 the first time (server/uvGhPin.ts PINNED_AGY). */
   async agy(): Promise<string> {
     if (this.d.agyPath) return this.d.agyPath;
+    const pinned = this.d.pinned ?? PINNED_AGY;
     const key =
       `${this.d.platform ?? process.platform}-${process.arch}` as keyof typeof PINNED_AGY.assets;
-    const asset = PINNED_AGY.assets[key];
+    const asset = pinned.assets[key];
     if (!asset)
       throw new Error(`no pinned Antigravity CLI for ${key}`);
     const win = key.startsWith("win32");
-    const dir = path.join(this.d.dataDir, "tools", `agy-${PINNED_AGY.version}`);
+    const dir = path.join(this.d.dataDir, "tools", `agy-${pinned.version}`);
     const bin = path.join(dir, "bin", win ? "agy.exe" : "agy");
     if (fs.existsSync(bin)) return bin;
     const f =
       this.d.fetch ??
       (globalThis.fetch as unknown as NonNullable<AgyDeps["fetch"]>);
-    const res = await f(`${PINNED_AGY.base}/${asset.file}`);
+    const res = await f(`${pinned.base}/${asset.file}`);
     if (!res.ok)
       throw new Error(`downloading the Antigravity CLI: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
@@ -276,6 +279,8 @@ export class AgyRunner {
       throw new Error(
         `the Antigravity CLI download's SHA-256 is ${sum.slice(0, 12)}…, not the pinned ${asset.sha256.slice(0, 12)}…`,
       );
+    // w8912: a portal that has downloaded no tool yet has no data/tools (the Wingman cell: ENOENT at mkdtemp, measured)
+    fs.mkdirSync(path.join(this.d.dataDir, "tools"), { recursive: true });
     const stage = fs.mkdtempSync(
       path.join(this.d.dataDir, "tools", `.agy-stage-`),
     );
