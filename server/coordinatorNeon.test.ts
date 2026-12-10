@@ -1,0 +1,157 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from './store.ts';
+import { SessionManager } from './sessions.ts';
+import { MachineManager } from './machines.ts';
+import { AGY_FALLBACK_MS, Agents, agyMemoryIndex } from './agents.ts';
+import { Identity } from './identity.ts';
+import { Vault, newKeyText, setVaultContext, type VaultContext } from './vault.ts';
+import { poolLimits } from './tokenPool.ts';
+import type { Config } from './config.ts';
+import type { Requester, SessionInfo, UserInfo } from '../shared/types.ts';
+
+/**
+ * w8996: every coordinator (each person's orchestrator, the hub's, a project cell's, the dispatcher) runs on Gemini through
+ * the Antigravity CLI when config orchestrator.gemini names a model, on the one sign-in orchestrator.agySignIn names; when
+ * agy cannot start it answers on Claude and the chat says so (docs/agy-runtime.md "Coordinators on Neon").
+ */
+
+const BEN: Requester = { userId: 'ben', displayName: 'Ben' };
+const LOTH: Requester = { userId: 'lothsahn', displayName: 'Lothsahn' };
+const PEOPLE: UserInfo[] = [
+  { ...BEN, role: 'owner', portal: true },
+  { ...LOTH, role: 'owner', portal: true },
+];
+const B1 = `sk-ant-oat01-${'b'.repeat(48)}`;
+const L1 = `sk-ant-oat01-${'d'.repeat(48)}`;
+const BUNDLE = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{}').toString('base64') } });
+
+function setup(t: { after: (fn: () => void) => void }, orchestrator: Record<string, unknown>, agyPath: string | null = '/opt/agy') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-neon-'));
+  const keyFile = path.join(dir, 'vault.key');
+  fs.writeFileSync(keyFile, newKeyText(), { mode: 0o600 });
+  fs.chmodSync(keyFile, 0o600);
+  const v = new Vault({ file: path.join(dir, 'vault.json'), key: () => ({ file: keyFile }) });
+  v.add({ name: 'vault-ben-1', kind: 'claude', value: B1, owner: 'ben', share: 'owner' });
+  v.add({ name: 'vault-lothsahn-1', kind: 'claude', value: L1, owner: 'lothsahn', share: 'owner' });
+  v.add({ name: 'agy-ben', kind: 'antigravity', value: BUNDLE, owner: 'ben', share: 'owner' });
+  const ctx: VaultContext = { vault: v, payer: () => 'ben', onProblem: () => {}, onGithubMissing: () => {}, limits: () => poolLimits(undefined), agyPath: () => agyPath ?? undefined };
+  setVaultContext(ctx);
+  const cfg = {
+    dataDir: dir,
+    sandboxRoot: dir,
+    standingRoot: path.join(dir, '_agents'),
+    repo: { url: path.join(dir, 'base'), basePath: path.join(dir, 'base') },
+    defaultBase: 'develop',
+    models: ['opus', 'sonnet'],
+    defaultModel: 'opus',
+    protectedPaths: [],
+    limits: { maxSessions: 30, maxUnity: 2, maxSandboxes: 4, minFreeGB: 0, minFreeRamGB: 0 },
+    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true, ...orchestrator },
+    worker: { permissionMode: 'bypassPermissions', effort: 'low' },
+    unity: {},
+  } as unknown as Config;
+  const store = new Store(dir);
+  const sessions = new SessionManager(cfg, store);
+  const machines = new MachineManager(cfg, store, sessions);
+  const agents = new Agents(cfg, store, sessions, machines, new Identity(cfg, () => PEOPLE));
+  t.after(() => {
+    agents.close();
+    setVaultContext(undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { agents, store, dir };
+}
+
+test('w8996: with orchestrator.gemini set, every coordinator runs on agy on the one named sign-in, whoever it is for', (t) => {
+  const { agents, dir } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' });
+  for (const [owner, id] of [[BEN, 'ben-chat'], [LOTH, 'loth-chat'], [undefined, 'dispatcher']] as const) {
+    const env = agents.orchestratorEnv(owner, id);
+    assert.equal(env.FF_AGY_BUNDLE, BUNDLE, `${id}: Ben's Google sign-in, no ownership split`);
+    assert.equal(env.FF_AGY_MODEL, 'gemini-4-neon');
+    assert.equal(env.FF_AGY_PATH, '/opt/agy');
+    assert.equal(env.FF_AGY_HOME, path.join(dir, 'agy-home', id), `${id}: a home of its own that outlives a turn (resume)`);
+    assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined, `${id}: no Claude token`);
+    assert.equal(agents.coordinatorOnAgy(id), true);
+  }
+});
+
+test('w8996: no orchestrator.gemini, or off: coordinators stay on Claude as before', (t) => {
+  const { agents } = setup(t, { gemini: 'off', agySignIn: 'agy-ben' });
+  assert.equal(agents.orchestratorEnv(LOTH, 'loth-chat').CLAUDE_CODE_OAUTH_TOKEN, L1);
+  assert.equal(agents.orchestratorEnv(LOTH, 'loth-chat').FF_AGY_BUNDLE, undefined);
+  assert.equal(agents.coordinatorOnAgy('loth-chat'), false);
+});
+
+test('w8996: a sign-in agy cannot use falls back to Claude for the fall-back window, and the chat says so', (t) => {
+  const { agents, store } = setup(t, { gemini: 'neon', agySignIn: 'agy-nobody' });
+  const env = agents.orchestratorEnv(BEN, 'ben-chat');
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, B1, 'answers on Claude');
+  assert.equal(env.FF_AGY_BUNDLE, undefined);
+  const lines = store.readTranscript('ben-chat').filter((e) => e.kind === 'system').map((e) => (e as { text: string }).text);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /gemini-4-neon \(the Antigravity CLI\) failed for this chat: .*agy-nobody.*answers on Claude \(opus\) for now and tries gemini-4-neon again after \d\d:\d\d UTC \(w8996\)/);
+  assert.equal(agents.coordinatorOnAgy('ben-chat'), false);
+  // the next start inside the window stays on Claude without another line
+  assert.equal(agents.orchestratorEnv(BEN, 'ben-chat').CLAUDE_CODE_OAUTH_TOKEN, B1);
+  assert.equal(store.readTranscript('ben-chat').filter((e) => e.kind === 'system').length, 1);
+  // once the window ends it tries Gemini again
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + AGY_FALLBACK_MS + 1000);
+  assert.equal(agents.coordinatorOnAgy('ben-chat'), true);
+});
+
+test('w8996: a turn agy failed in falls back too (sessions.agyFailed), the other coordinators stay on Gemini', (t) => {
+  const { agents } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' });
+  const line = agents.agyFellBack('dispatcher', 'RESOURCE_EXHAUSTED: quota');
+  assert.match(line, /RESOURCE_EXHAUSTED: quota\. It answers on Claude \(opus\)/);
+  assert.equal(agents.orchestratorEnv(undefined, 'dispatcher').CLAUDE_CODE_OAUTH_TOKEN, B1, 'the dispatcher never goes dead: Claude');
+  assert.equal(agents.orchestratorEnv(BEN, 'ben-chat').FF_AGY_MODEL, 'gemini-4-neon');
+  // a reason that names its retry time is kept to it
+  const soon = new Date(Date.now() + 5 * 60_000).toISOString();
+  agents.agyFellBack('ben-chat', 'quota', soon);
+  assert.equal(agents.coordinatorOnAgy('ben-chat'), false);
+  t.mock.method(Date, 'now', () => Date.parse(soon) + 1);
+  assert.equal(agents.coordinatorOnAgy('ben-chat'), true);
+});
+
+test("w8996: just after a start the portal's agy may still be downloading: the start waits rather than fall back", (t) => {
+  const { agents, store } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' }, null);
+  assert.throws(() => agents.orchestratorEnv(BEN, 'ben-chat'), /Antigravity CLI is not in place yet/);
+  assert.equal(store.readTranscript('ben-chat').length, 0, 'no fall-back line');
+});
+
+test('w8996: moving between Claude and agy keeps each runtime its own conversation to resume', (t) => {
+  const { agents } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' });
+  const settle = (info: SessionInfo, agy: boolean) => (agents as unknown as { settleRuntime: (i: SessionInfo, a: boolean) => void }).settleRuntime(info, agy);
+  const info = { id: 'ben-chat', sdkSessionId: 'claude-1', model: 'opus' } as SessionInfo;
+  settle(info, true);
+  assert.equal(info.runtime, 'agy');
+  assert.equal(info.sdkSessionId, undefined, 'agy starts a conversation of its own');
+  assert.equal(info.otherRuntimeSession, 'claude-1');
+  info.sdkSessionId = 'acp-7';
+  info.model = 'gemini-4-neon';
+  settle(info, true);
+  assert.equal(info.sdkSessionId, 'acp-7', 'no move, no swap');
+  settle(info, false);
+  assert.equal(info.runtime, undefined);
+  assert.equal(info.sdkSessionId, 'claude-1', 'back on Claude it resumes its Claude conversation');
+  assert.equal(info.otherRuntimeSession, 'acp-7');
+  assert.equal(info.model, undefined, 'a Gemini model is no Claude model');
+  settle(info, true);
+  assert.equal(info.sdkSessionId, 'acp-7');
+});
+
+test("w8996: a coordinator on agy reads its memory folder's index in its brief", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-neon-mem-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.match(agyMemoryIndex(dir), /empty: no memories saved yet/);
+  fs.writeFileSync(path.join(dir, 'MEMORY.md'), Array.from({ length: 250 }, (_, i) => `- line ${i}`).join('\n'));
+  const idx = agyMemoryIndex(dir);
+  assert.match(idx, /- line 0\n/);
+  assert.match(idx, /- line 199/);
+  assert.doesNotMatch(idx, /- line 200/);
+});

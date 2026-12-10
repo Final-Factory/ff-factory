@@ -417,6 +417,24 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
   return { env, account: `Antigravity sign-in ${got.entry.name} (${got.entry.owner ?? 'shared'}'s Google account${pool && person && !isSamePerson(pool, person) ? `, ${person}'s pool setting names ${pool}'s` : ''}, docs/vault.md section 16)` };
 }
 
+/**
+ * w8996: the environment of a coordinator (a person's orchestrator, a portal chat, the dispatcher) on Gemini through agy, for
+ * config orchestrator.gemini: the one sign-in orchestrator.agySignIn names (else the system payer's own), whoever it is for,
+ * that model, the portal's agy, and `home`, the folder its agy conversations are kept in across processes. Throws
+ * PoolHeldError with the reason when it cannot (no such sign-in, agy not in place): the caller then runs it on Claude.
+ */
+export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; payer?: string; home: string }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
+  if (!ctx) throw new PoolHeldError(NO_VAULT);
+  const got = run.signIn ? ctx.vault.agyByName(run.signIn) : ctx.vault.agyFor(run.payer);
+  if (!got) throw new PoolHeldError(run.signIn ? `the vault has no usable Antigravity sign-in named ${run.signIn} (config orchestrator.agySignIn)` : `the vault holds no Antigravity sign-in of ${run.payer ?? 'the system payer'}'s (set config orchestrator.agySignIn to one)`);
+  const agy = ctx.agyPath?.();
+  if (!agy) throw new PoolHeldError("this portal's Antigravity CLI is not in place yet (it downloads at the start)", new Date(Date.now() + 60_000).toISOString());
+  return {
+    env: { ...hostBaseEnv(), FF_AGY_BUNDLE: got.token, FF_AGY_MODEL: run.model, FF_AGY_PATH: agy, FF_AGY_HOME: run.home },
+    account: `Antigravity sign-in ${got.entry.name} (${got.entry.owner ?? 'shared'}'s Google account, config orchestrator.gemini, docs/agy-runtime.md)`,
+  };
+}
+
 export interface MachineRunEnv {
   env: Record<string, string>;
   /** Always true since w1078: the daemon drops its own credentials, so the vault token is the run's only one. */

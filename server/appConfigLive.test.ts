@@ -124,6 +124,8 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'orchestrator.quietChat': { ben: true },
   'orchestrator.routineModel': 'sonnet',
   'orchestrator.routineAfterMinutes': 30,
+  'orchestrator.gemini': 'neon',
+  'orchestrator.agySignIn': 'agy-ben',
 };
 
 /** Keys that take a machine id (they are kept per machine). */

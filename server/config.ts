@@ -838,6 +838,16 @@ export interface Config {
     routineModel?: string | null;
     /** Minutes after a turn on `model` during which routine turns stay on `model` too (w1158), default 60: switching back and forth rewrites the conversation into each model's cache. */
     routineAfterMinutes?: number;
+    /**
+     * w8996 (ben, 2026-12-10: "I want Neon to be our orchestrator agent for everything"): every coordinator of this portal (each
+     * person's orchestrator, the portal's own chats and the dispatcher) runs on Gemini through the Antigravity CLI: "neon"
+     * (gemini-4-neon), "neon-xhigh", or a gemini-* model id. Absent or "off": on Claude (`model`). The sign-in is
+     * `agySignIn`'s, whoever the coordinator is for. When agy cannot start or its quota or sign-in is refused, the coordinator
+     * answers on `model` for an hour, and its chat says so (docs/agy-runtime.md "Coordinators on Neon").
+     */
+    gemini?: string | null;
+    /** w8996: the vault's Antigravity sign-in (its entry name, e.g. "agy-ben") every coordinator on `gemini` runs on; absent: the system payer's own. */
+    agySignIn?: string | null;
   };
   worker: {
     permissionMode: PermissionMode;

@@ -292,3 +292,80 @@ test("the Claude plugin marketplaces' Antigravity plugin lists reach agy's globa
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inherits.length, 1, 'no duplicate on a second write');
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test("w8996: the portal's /compact on agy: a summary turn the chat never sees, a new session seeded with it, and Claude Code's compaction messages", async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('hello');
+  await r.until(isResult);
+  const before = r.seen.length;
+  r.input.push('/compact the open requests');
+  const init = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'init');
+  assert.equal((init as { session_id: string }).session_id, 'acp-2');
+  const boundary = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'compact_boundary');
+  const meta = (boundary as { compact_metadata: { trigger: string; pre_tokens: number; post_tokens: number } }).compact_metadata;
+  assert.deepEqual([meta.trigger, meta.pre_tokens, meta.post_tokens], ['manual', 1234, 300]);
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  assert.deepEqual((res as { user_message_uuids: string[] }).user_message_uuids, ['u-/compact the open requests']);
+  // nothing of the summary turns reached the chat
+  assert.ok(!r.seen.slice(before).some((m) => m.type === 'assistant' || m.type === 'stream_event'));
+  const prompts = r.sent().filter((m) => m.method === 'session/prompt').map((m) => m.params as { sessionId: string; prompt: { text: string }[] });
+  const ask = prompts.find((p) => p.prompt[0].text.startsWith('The portal is compacting'))!;
+  assert.equal(ask.sessionId, 'acp-1');
+  assert.match(ask.prompt[0].text, /Focus the summary on: the open requests$/);
+  const seed = prompts.find((p) => p.prompt[0].text.startsWith('This conversation continues'))!;
+  assert.equal(seed.sessionId, 'acp-2');
+  assert.match(seed.prompt[0].text, /SUMMARY of acp-1/);
+  // the next turn runs in the new session
+  r.input.push('hello');
+  assert.equal(textOf(await r.until(isResult)), 'Hi there');
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').at(-1)!.params.sessionId, 'acp-2');
+  r.q.close();
+});
+
+test('w8996: a /compact that gets no summary fails as Claude Code says it, and the conversation stays the old one', async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('/compact nothing');
+  const status = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'status');
+  assert.equal((status as { compact_result: string }).compact_result, 'failed');
+  assert.match((status as { compact_error: string }).compact_error, /no summary/);
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, true);
+  assert.equal((res as { session_id: string }).session_id, 'acp-1');
+  assert.equal(r.sent().filter((m) => m.method === 'session/new').length, 1);
+  r.q.close();
+});
+
+test("w8996: a coordinator's agy home (FF_AGY_HOME) keeps its conversations after the process, never the sign-in", async () => {
+  const home = path.join(tmpDir('agyhome-'), 'coord');
+  const r = run({ env: { FF_AGY_BUNDLE: BUNDLE, FF_AGY_HOME: home, PATH: process.env.PATH ?? '' } });
+  await r.until((m) => m.type === 'system');
+  r.input.push('home');
+  assert.equal(textOf(await r.until(isResult)), 'saved');
+  r.q.close();
+  assert.ok(fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'conversations', 'acp-1.pb')));
+  assert.ok(!fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'oauth_token.json')));
+  assert.ok(!fs.existsSync(path.join(home, '.config', 'antigravity', 'credential-user-scope')));
+});
+
+test("w8996: a session limited to some tools (a coordinator's) gets none of agy's others: its shell is refused before canUseTool", async () => {
+  const asked: string[] = [];
+  const r = run({
+    tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'ToolSearch'],
+    canUseTool: async (name, input) => {
+      asked.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, []);
+  assert.ok(r.seen.some((m) => m.type === 'user' && JSON.stringify(m).includes("Bash is not among this session's tools")));
+  r.input.push('mcptool');
+  assert.equal(textOf(await r.until(isResult)), 'ran it');
+  assert.deepEqual(asked, ['mcp__machine__read_work']);
+  r.q.close();
+});

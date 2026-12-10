@@ -122,6 +122,10 @@ Sonnet for workers. A coordinator's turn that no person's own message started ru
 (default `claude-sonnet-5-5`); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
 standing agents and the ops worker are never switched (`server/turnModel.ts` returns nothing for them).
 
+With `orchestrator.gemini` set (w8996), every coordinator runs on that Gemini model through the Antigravity CLI and this
+per-turn switch is not applied; when agy fails it answers on `orchestrator.model` for a while and the chat says so
+(docs/agy-runtime.md "Coordinators on Neon").
+
 - **A person's turn**: any message sent as `human`: the person's chat, their words matched by FFBox
   (`[via FFBox: …]`, w831), a remote session (`[via …]`), voice. One that arrives mid-turn moves the rest of that turn
   to `orchestrator.model` at once.

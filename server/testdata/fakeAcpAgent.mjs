@@ -3,6 +3,8 @@
 //   "tool"       → a tool call that asks permission; on allow it completes, on reject it fails
 //   "slow"       → a chunk, then waits for session/cancel and answers stopReason cancelled
 //   "mcp"        → starts the session's first stdio MCP server, lists its tools, and says their names
+//   compaction (w8996): the portal's summary ask → a summary (none when its focus is "nothing"); the seed of the new
+//                session → OK; "home" → writes a conversation file into its --gemini-dir and says so
 //   "env"        → says whether FF_AGY_BUNDLE or CLAUDE_CODE_OAUTH_TOKEN reached it, and its --gemini-dir's sign-in file
 // Every request it gets is appended as a JSON line to $FAKE_ACP_LOG.
 import fs from 'node:fs';
@@ -24,6 +26,7 @@ const ask = (method, params) => new Promise((r) => { const id = next++; waiting.
 const update = (sessionId, u) => send({ method: 'session/update', params: { sessionId, update: u } });
 let cancel;
 let mcpServers = [];
+let sessions = 0;
 
 async function prompt(id, p) {
   const sid = p.sessionId;
@@ -76,6 +79,22 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `${s.name}: ${tools.result.tools.map((t) => t.name).join(',')}` } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
+  if (text.startsWith('The portal is compacting this conversation.')) {
+    if (!text.endsWith('Focus the summary on: nothing')) update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `SUMMARY of ${sid}` } });
+    update(sid, { sessionUpdate: 'usage_update', used: 5000, size: 1000000 });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text.startsWith('This conversation continues an earlier one')) {
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } });
+    update(sid, { sessionUpdate: 'usage_update', used: 300, size: 1000000 });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text === 'home') {
+    fs.mkdirSync(path.join(gdir, 'antigravity-cli', 'conversations'), { recursive: true });
+    fs.writeFileSync(path.join(gdir, 'antigravity-cli', 'conversations', `${sid}.pb`), 'kept');
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'saved' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (text === 'env') {
     const signedIn = fs.existsSync(path.join(gdir, 'antigravity-cli', 'oauth_token.json'));
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `bundle=${!!process.env.FF_AGY_BUNDLE} claude=${!!process.env.CLAUDE_CODE_OAUTH_TOKEN} signedIn=${signedIn}` } });
@@ -102,7 +121,7 @@ process.stdin.on('data', (s) => {
         { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
         { id: 'thinking', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: 'MEDIUM', options: [{ value: 'LOW', name: 'Low' }, { value: 'MEDIUM', name: 'Medium' }, { value: 'HIGH', name: 'High' }] },
       ];
-      send({ id: m.id, result: { sessionId: 'acp-1', configOptions } });
+      send({ id: m.id, result: { sessionId: `acp-${++sessions}`, configOptions } });
     }
     else if (m.method === 'session/resume') {
       mcpServers = m.params.mcpServers;

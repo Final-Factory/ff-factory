@@ -626,6 +626,11 @@ export function seedSdkCost(sessions: Iterable<SessionInfo>, lastCostOf: (sessio
  * The model for a message about to be sent to a session (w1158, server/turnModel.ts): undefined leaves it as it is.
  * `opens`: the message starts a turn rather than joining one.
  */
+/**
+ * w8996: a coordinator's agy process failed (it did not start, its sign-in or quota was refused, it exited): the chat line
+ * that says it falls back to Claude for now, when it does (the next start's options then name Claude), else undefined.
+ */
+export type AgyFailed = (info: SessionInfo, why: string) => string | undefined;
 export type TurnModelPick = (info: SessionInfo, from: 'human' | 'orchestrator' | 'system', text: string, opens: boolean) => { model: string; kind: string } | undefined;
 
 /**
@@ -731,12 +736,17 @@ export class AgentSession implements SessionHandle {
   /** w5563: this process's conversation and its transcript's running hash (SealGen). */
   private sealGen?: SealGen;
 
-  constructor(info: SessionInfo, store: SessionSink, makeOptions: OptionsFactory, events: EventEmitter, pickModel?: TurnModelPick) {
+  /** w8996: what a failed agy process of this session does (AgyFailed); this process runs on agy (agyRun). */
+  private readonly agyFailed?: AgyFailed;
+  private agyRun = false;
+
+  constructor(info: SessionInfo, store: SessionSink, makeOptions: OptionsFactory, events: EventEmitter, pickModel?: TurnModelPick, agyFailed?: AgyFailed) {
     this.info = info;
     this.store = store;
     this.makeOptions = makeOptions;
     this.events = events;
     this.pickModel = pickModel;
+    this.agyFailed = agyFailed;
     // A turn left open by a restart is measured from here, not from zero (w1161: the whole session's spend read as one turn).
     this.costAtTurnOpen = info.costUsd;
   }
@@ -829,7 +839,8 @@ export class AgentSession implements SessionHandle {
     // A coordinator's turn runs on its own model or the routine one (w1158): chosen before its message reaches the process.
     const pick = this.pickModel?.(this.info, from, text, opensTurn);
     if (!this.q) this.start(pick?.model);
-    else if (pick && pick.model !== this.liveModel) this.switchModel(pick.model, pick.kind);
+    // w8996: a process on agy answers on its Gemini model: the Claude per-turn models are not its
+    else if (pick && pick.model !== this.liveModel && !this.agyRun) this.switchModel(pick.model, pick.kind);
     // The message that opens a turn decides whose it is (w607); one sent while it runs joins it without changing that.
     if (opensTurn) this.turnStarter = { uuid, from };
     // w5507: a third party's text relayed (an FFBox hand-over, another person's message_person) joining a turn they started
@@ -996,7 +1007,8 @@ export class AgentSession implements SessionHandle {
     // from Claude Code's transcript when it was not (w1556). From here on the transcript's new lines say what the stream does not.
     const sid = this.info.sdkSessionId;
     const cwd = typeof options.cwd === 'string' ? options.cwd : process.cwd();
-    if (isAgyEnv(options.env as Record<string, string | undefined>)) {
+    this.agyRun = isAgyEnv(options.env as Record<string, string | undefined>);
+    if (this.agyRun) {
       // w8912: on agy (server/agyQuery.ts) there is no Claude Code transcript to tail or seal: agy keeps its own conversation,
       // resumed over ACP by the id its init gave (sdkSessionId).
       this.cli = undefined;
@@ -1031,6 +1043,7 @@ export class AgentSession implements SessionHandle {
   /** `abort` is this query's own: a stop and a quick restart (a fresh job) replace this.abort before this one ends. */
   private async consume(q: Query, abort: AbortController) {
     let crashed: string | undefined;
+    let fellBack: string | undefined;
     try {
       for await (const m of q) {
         // After stop() this query is no longer the session's: a buffered state event must not mark a stopped session idle.
@@ -1046,13 +1059,16 @@ export class AgentSession implements SessionHandle {
       if (!aborted) this.store.append(this.info.id, { kind: 'error', text: msg });
       if (this.q === q) this.update({ status: aborted ? 'stopped' : 'error', statusDetail: aborted ? undefined : clip(msg, 300) });
       if (!aborted) crashed = msg;
+      // w8996: a coordinator on agy that failed answers on Claude for now, the turn it failed in included, and the chat says so
+      if (!aborted && this.agyRun) fellBack = this.agyFailed?.(this.info, msg);
+      if (fellBack) this.store.append(this.info.id, { kind: 'system', text: fellBack });
     } finally {
       if (this.resumeClock?.q === q) this.resumeDone('ended');
       if (this.q === q) {
         // w5563: the transcript is sealed once the process has exited (final), or as it is when it has not after 30 s.
         void this.sealAtExit(this.sealGen);
         // w4067: the messages it took behind the turn it crashed in were never read; they go again in a new process.
-        const unread = crashed === undefined ? [] : this.unreadBehindCrash();
+        const unread = crashed === undefined ? [] : this.unreadBehindCrash(!!fellBack);
         // what came after its last call (tool results it had read) is in the conversation the next process resumes
         this.saveMeter();
         this.q = undefined;
@@ -1061,7 +1077,7 @@ export class AgentSession implements SessionHandle {
         this.compactFailed('the agent process ended first');
         this.keepMarksBriefly();
         this.events.emit('ended', this);
-        if (unread.length) this.sendAgainAfterCrash(unread, crashed!);
+        if (unread.length) this.sendAgainAfterCrash(unread, crashed!, !!fellBack);
         // w5931: what was held for the turn it ended in goes to a new process, as it would have to this one.
         if (this.held.length && !this.stoppedOnPurpose) {
           this.info.turnOpenSince = undefined;
@@ -1077,8 +1093,9 @@ export class AgentSession implements SessionHandle {
    * the CLI until the turn ends, so a crash loses it: w4048's brief, sent to worker 055030a2 the minute its Claude Code
    * exited with 0xC0000409, never reached the model, and the request showed active, then Stalled, for 3 h.
    */
-  private unreadBehindCrash(): [string, Unanswered & { attachments?: DeliveredAttachment[] }][] {
-    const starter = this.turnStarter?.uuid;
+  private unreadBehindCrash(withStarter = false): [string, Unanswered & { attachments?: DeliveredAttachment[] }][] {
+    // w8996: after an agy failure the turn it failed in goes again too, on Claude
+    const starter = withStarter ? undefined : this.turnStarter?.uuid;
     const out = [...this.outstanding].filter(([uuid]) => uuid !== starter && !this.sentAgain.has(uuid));
     for (const [uuid] of out) this.outstanding.delete(uuid);
     return out;
@@ -1087,8 +1104,10 @@ export class AgentSession implements SessionHandle {
   /** Messages sent again after a crash (w4067), by their new uuid: sent again once, never twice. */
   private readonly sentAgain = new Set<string>();
 
-  private sendAgainAfterCrash(unread: [string, Unanswered & { attachments?: DeliveredAttachment[] }][], why: string) {
-    const note = `\n\n[FF Factory] This message reached you once before, just as your agent process ended (${clip(why, 160)}), and you never read it: it is sent again (w4067).`;
+  private sendAgainAfterCrash(unread: [string, Unanswered & { attachments?: DeliveredAttachment[] }][], why: string, fellBack = false) {
+    const note = fellBack
+      ? `\n\n[FF Factory] This message reached you on Gemini (agy), which failed (${clip(why, 160)}) before it was answered: it is sent again, now on Claude (w8996). Check what you had already done for it before you repeat a step.`
+      : `\n\n[FF Factory] This message reached you once before, just as your agent process ended (${clip(why, 160)}), and you never read it: it is sent again (w4067).`;
     // The crashed turn is over: the first message sent again opens a turn of its own (its sender, its budget, its cost).
     this.turnStarter = undefined;
     this.info.turnOpenSince = undefined;
@@ -1102,7 +1121,7 @@ export class AgentSession implements SessionHandle {
         return;
       }
     }
-    this.store.append(this.info.id, { kind: 'system', text: `${unread.length === 1 ? 'A message' : `${unread.length} messages`} sent while the turn that crashed was running ${unread.length === 1 ? 'was' : 'were'} never read: sent again in a new process (w4067).` });
+    if (!fellBack) this.store.append(this.info.id, { kind: 'system', text: `${unread.length === 1 ? 'A message' : `${unread.length} messages`} sent while the turn that crashed was running ${unread.length === 1 ? 'was' : 'were'} never read: sent again in a new process (w4067).` });
   }
 
   private handle(m: SDKMessage) {
@@ -1797,6 +1816,9 @@ export class AgentSession implements SessionHandle {
 export class SessionManager {
   /** The coordinators' per-turn model (w1158, server/turnModel.ts), set by Agents at boot; nothing else is switched. */
   turnModel?: TurnModelPick;
+  /** w8996: set by Agents: a coordinator's failed agy process falls back to Claude (AgyFailed). */
+  agyFailed?: AgyFailed;
+  private readonly agyFailedHook: AgyFailed = (info, why) => this.agyFailed?.(info, why);
   private readonly pickModel: TurnModelPick = (info, from, text, opens) => this.turnModel?.(info, from, text, opens);
   readonly sessions = new Map<string, SessionHandle>();
   /**
@@ -1980,7 +2002,7 @@ export class SessionManager {
         cutOff.push({ ...info });
       }
       if (info.status !== 'stopped') info.status = 'stopped';
-      this.sessions.set(info.id, new AgentSession(info, this.store, f, this.events, this.pickModel));
+      this.sessions.set(info.id, new AgentSession(info, this.store, f, this.events, this.pickModel, this.agyFailedHook));
       this.store.putSession(info);
     }
     return cutOff;
@@ -2007,7 +2029,7 @@ export class SessionManager {
       ...(opts.orchestratorRole ? { orchestratorRole: opts.orchestratorRole } : {}),
       ...(opts.portal ? { portal: true as const } : {}),
     };
-    const s = new AgentSession(info, this.store, opts.options, this.events, this.pickModel);
+    const s = new AgentSession(info, this.store, opts.options, this.events, this.pickModel, this.agyFailedHook);
     this.sessions.set(info.id, s);
     this.store.putSession(info);
     return s;
