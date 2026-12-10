@@ -6765,11 +6765,14 @@ body {
 }
 
 .fl-agent-for {
-  /* w8985: on every board row, so the names stand in one column. */
-  min-width: 56px;
+  /* w8985: on every board row, so the names stand in one column; an empty one gives its width to the title. */
   max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.fl-agent-for:empty {
+  display: none;
 }
 
 .fl-agent-for,
@@ -6994,14 +6997,17 @@ button.board-head-link:hover {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 14px;
-  padding: var(--s-2) var(--s-3) 0;
+  /* The sandboxes' heading's inset: the list's 12 px and the heading's own 12 px. */
+  padding: var(--s-2) var(--s-3) 0 calc(var(--s-3) * 2);
   font-size: var(--fs-xs);
   color: var(--text-2);
 }
 
+/* Packed as the cards pack them, not spread over the page's width. */
 .machine-facts .fl-meters {
-  flex: 1 1 280px;
-  max-width: 420px;
+  flex: none;
+  justify-content: start;
+  gap: 12px;
 }
 
 .machine-places-add {

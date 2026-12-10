@@ -255,7 +255,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           <div className="panel-empty" data-testid="machine-no-places">
             <Icon name="bot" size={28} />
             <p>{m.sandboxRoot ? `${name} has no sandbox yet.` : `${name} has no sandboxes, so it takes no workers.`}</p>
-            <p className="dim small">{m.online ? "Workers run in a computer's sandboxes, each with its own page." : `It is offline: nothing starts on ${name} until it connects again.`}</p>
+            <p className="dim small">{m.online ? "Workers run in a computer's sandboxes, each with its own page." : `Nothing starts on ${name} until it connects again.`}</p>
           </div>
         }
       />

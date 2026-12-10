@@ -235,10 +235,10 @@ function AgentLine({ s, wait, me, now, active, variant, onOpen }: { s: SessionIn
     >
       <Dot tone={st.tone} pulse={s.status === 'running'} />
       <span className="fl-agent-title">{s.title}</span>
-      {/* w8985: every board row has the column, so the names line up and a row without one says so. */}
+      {/* w8985: every board row has the column, so the names line up; empty where no person is named. */}
       {variant === 'board' && (
-        <span className={`fl-agent-for${s.requestedBy ? '' : ' dim'}`} title={s.requestedBy ? `for ${s.requestedBy.displayName}` : 'No person named: started by the portal or an orchestrator of its own'}>
-          {s.requestedBy?.displayName ?? '—'}
+        <span className="fl-agent-for" title={s.requestedBy ? `for ${s.requestedBy.displayName}` : undefined}>
+          {s.requestedBy?.displayName}
         </span>
       )}
       <span className={`fl-agent-state tone-${st.tone}`}>{st.word}</span>
@@ -349,10 +349,10 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light, page }: { sb:
   // The label is the sandbox's name (w575); what it is doing is its live agents' titles, Working first.
   const title = sb.id;
   const titles = calls && !sb.doing.includes(call.session.title) ? [call.session.title, ...sb.doing] : sb.doing;
-  // On a computer's page the agent rows under it name every agent at work: the line under the name does not say them again
-  // (w8985: it repeated the titles of the rows right below it).
-  const rest = page ? titles.filter((t) => !sb.agents.shown.some((s) => s.title === t)) : titles;
-  const doing = rest.length ? `${rest[0]}${rest.length > 1 ? ` (+${rest.length - 1})` : ''}` : '';
+  // w8985: the agent rows under it name the agents they list, so the line under the name does not say them again (it
+  // repeated the row right below it); it counts the ones without a row. With no rows, it names the first at work.
+  const rest = titles.filter((t) => !sb.agents.shown.some((s) => s.title === t));
+  const doing = !rest.length ? '' : sb.agents.shown.length ? `${rest.length} more ${rest.length === 1 ? 'agent' : 'agents'}` : `${rest[0]}${rest.length > 1 ? ` (+${rest.length - 1})` : ''}`;
   const head = (
     <PlaceHead
       glance={g}
