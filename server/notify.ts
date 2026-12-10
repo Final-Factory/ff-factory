@@ -132,7 +132,7 @@ export class Notifier {
 
   /** A member's login from a new browser waits for an owner's approval (device approval, docs/identity.md). */
   device(who: string, label: string, owners: string[]) {
-    this.fire({ kind: 'permission', title: `${who} asks to sign in from a new device`, body: `${label}: approve or deny it in FF Factory.`, url: '#/', tag: `device-${who}` }, owners);
+    this.fire({ kind: 'permission', title: `${who} asks to sign in from a new device`, body: `${label}: approve or deny it in Ryding Factory.`, url: '#/', tag: `device-${who}` }, owners);
   }
 
   /** A host-health step (disk guard, sandbox drive recovery): server/hostHealth.ts. */
@@ -221,7 +221,7 @@ export class Notifier {
   /** A test notification to one device (or all of this user's). Resolves to how many were delivered. */
   async test(user: string, endpoint?: string) {
     const targets = this.subs.filter((s) => s.user === user && (!endpoint || s.endpoint === endpoint));
-    const results = await Promise.all(targets.map((s) => this.push(s, { kind: 'turnEnd', title: 'FF Factory', body: 'Test notification: this device will hear from the factory.', url: '#/', tag: 'test' })));
+    const results = await Promise.all(targets.map((s) => this.push(s, { kind: 'turnEnd', title: 'Ryding Factory', body: 'Test notification: this device will hear from the factory.', url: '#/', tag: 'test' })));
     return results.filter(Boolean).length;
   }
 

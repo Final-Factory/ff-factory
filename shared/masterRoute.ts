@@ -9,7 +9,7 @@ import { namesPortal } from './portalWork.ts';
  * owner's portal orchestrator, at the hub. Not a project: no project may take this id (server/projects.ts).
  */
 export const PORTAL_ENTRY = 'portal';
-export const PORTAL_ENTRY_NAME = 'FF Factory';
+export const PORTAL_ENTRY_NAME = 'Ryding Factory';
 
 /** One project the person holds, as the router sees it. */
 export interface RouteProject {

@@ -653,7 +653,7 @@ test('a portal message goes to the hub; the panel offers the portal and shows th
   const ask = page.getByTestId('master-ask');
   await expect(ask).toBeVisible();
   const portal = page.getByTestId('master-ask-portal');
-  await expect(portal).toHaveText(/FF Factory \(the portal\)/);
+  await expect(portal).toHaveText(/Ryding Factory \(the portal\)/);
   await expect(portal).toHaveClass(/btn-rec/);
   const projects = ask.locator('[data-testid^="master-ask-"]:not([data-testid="master-ask-portal"]):not([data-testid="master-ask-quote"])');
   // Wingman's cell does not run in e2e, so the panel offers Final Factory only: still a plain choice, never the default.
@@ -747,7 +747,7 @@ test.describe('w8945 portal entry', () => {
     expect(((await read.json()) as { project: string }).project).toBe('portal');
     await page.goto('/');
     await page.getByTestId('project-tab-all').click();
-    await expect(page.getByTestId('master-project-portal')).toContainText('FF Factory');
+    await expect(page.getByTestId('master-project-portal')).toContainText('Ryding Factory');
     // On a phone the chat's head is kept for a screen reader only (styles.css, w8938): present, not drawn.
     await expect(page.getByTestId('master-project-final-factory')).toBeAttached();
 
