@@ -31,9 +31,14 @@ export function agySignInPage(): { nonce: string; html: string } {
   p { margin: 0; }
   .muted { color: #9aa7b4; }
   a.btn, button { display: block; text-align: center; padding: 10px; border: 0; border-radius: 8px; background: #ff9f1c; color: #0a0e13; font: inherit; font-weight: 600; cursor: pointer; text-decoration: none; }
-  button:disabled { opacity: 0.6; cursor: default; }
+  /* w8981: a button that cannot be pressed yet is grey with readable words (4.8:1), not a dimmed orange block. */
+  button:disabled { background: #1c2531; color: #8391a2; box-shadow: inset 0 0 0 1px #2b3645; cursor: default; }
   input { min-width: 0; padding: 10px 12px; border: 1px solid #263040; border-radius: 8px; background: #0a0e13; color: inherit; font: inherit; }
   form { display: grid; gap: 8px; }
+  /* w8981: step 1's button sits under its words with room (it touched them). Once a code is pasted, step 1 is done and its
+     button goes tinted, so only Finish sign-in is solid orange. */
+  #steps:not([hidden]) { display: grid; gap: 8px; }
+  a.btn.done { background: rgba(255,159,28,.12); color: #e6edf3; box-shadow: inset 0 0 0 1px rgba(255,159,28,.4); font-weight: 500; }
   pre { margin: 0; white-space: pre-wrap; color: #9aa7b4; font: 13px/1.4 ui-monospace, monospace; }
   #msg { min-height: 1.5em; color: #ff7b72; }
   [hidden] { display: none !important; }
@@ -94,6 +99,10 @@ export function agySignInPage(): { nonce: string; html: string } {
       if (j.signIn && (j.signIn.state === 'starting' || j.signIn.state === 'finishing')) setTimeout(load, 1500);
     } catch { $('status').textContent = 'The portal did not answer. Reload to try again.'; }
   };
+  // w8981: Finish sign-in is pressable (and orange) only once a code is pasted: one lit button at a time on the page.
+  const ready = () => { const has = !!$('code').value.trim(); $('go').disabled = !has; $('google').classList.toggle('done', has); };
+  $('code').addEventListener('input', ready);
+  ready();
   $('f').addEventListener('submit', async (e) => {
     e.preventDefault();
     $('go').disabled = true; $('msg').textContent = ''; $('status').textContent = 'Finishing the sign-in (up to a minute)…';
@@ -104,7 +113,7 @@ export function agySignInPage(): { nonce: string; html: string } {
       if (!r.ok) { $('msg').textContent = j.error || ('Refused (' + r.status + ').'); await load(); }
       else show(j.signIn, j.health);
     } catch { $('msg').textContent = 'The portal did not answer. Reload to see where it got to.'; }
-    $('go').disabled = false;
+    ready();
   });
   // Logged in to the portal in another tab meanwhile: carry on when this one shows again.
   const again = () => { if (signedOut && document.visibilityState === 'visible') load(); };

@@ -530,11 +530,11 @@ test('a portal message goes to the hub; the panel offers the portal and shows th
   await expect(ask).toBeVisible();
   const portal = page.getByTestId('master-ask-portal');
   await expect(portal).toHaveText(/All projects \(the portal\)/);
-  await expect(portal).toHaveClass(/btn-primary/);
+  await expect(portal).toHaveClass(/btn-rec/);
   const projects = ask.locator('[data-testid^="master-ask-"]:not([data-testid="master-ask-portal"]):not([data-testid="master-ask-quote"])');
   // Wingman's cell does not run in e2e, so the panel offers Final Factory only: still a plain choice, never the default.
   expect(await projects.count()).toBeGreaterThan(0);
-  for (const b of await projects.all()) await expect(b).not.toHaveClass(/btn-primary/);
+  for (const b of await projects.all()) await expect(b).not.toHaveClass(/btn-rec|btn-primary/);
   // The whole message, not a glance cut with "…".
   await expect(page.getByTestId('master-ask-quote')).toHaveText(BENS);
   await expect(ask).toContainText('Sounds like portal-wide agent setup, or it could be for Wingman.');

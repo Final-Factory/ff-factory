@@ -310,7 +310,10 @@ code,
 }
 
 .btn:disabled {
-  opacity: 0.45;
+  /* w8981: no dimming: a disabled button keeps its shape, its words go to --text-3 (4.8:1 or better on every surface; the
+     old 45 % opacity left them at 2.7 to 3.7:1). Filled kinds turn grey below. */
+  color: var(--text-3);
+  cursor: default;
 }
 
 .btn-primary {
@@ -320,6 +323,35 @@ code,
 
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-2);
+}
+
+/* w8981: a primary that cannot be pressed yet is a quiet grey button, its words at 4.8:1 (text-3 on panel-3), not a dimmed
+   orange block (2.7:1 at the old 45 % opacity). One solid orange per view, and only when it can be pressed. */
+.btn-primary:disabled,
+.btn-danger:disabled,
+.btn-voice-mode:disabled {
+  background: var(--panel-3);
+  border-color: var(--border-2);
+  color: var(--text-3);
+  opacity: 1;
+}
+
+/* w8981: a recommended choice among several (the "Which project" panel) is tinted, not a block of orange: the soft accent
+   fill and line, the text colour, and a small "recommended" tag (.btn-tag), the same look as a card's recommended answer. */
+.btn-rec {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.btn-rec:hover:not(:disabled) {
+  background: rgba(255, 159, 28, 0.2);
+  border-color: var(--accent);
+}
+
+.btn-tag {
+  font-size: var(--fs-xs);
+  padding: 1px 7px;
 }
 
 .btn-ghost {
@@ -3446,14 +3478,16 @@ button.react-chip:hover {
 }
 
 .btn-voice-mode {
-  color: var(--accent-ink);
-  background: var(--accent);
-  border: none;
+  /* w8981: tinted, not solid: an empty composer shows no block of orange; Send turns solid once there is something to send. */
+  color: var(--accent-2);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
   touch-action: manipulation;
 }
 
 .btn-voice-mode:hover:not(:disabled) {
-  background: var(--accent-2);
+  background: rgba(255, 159, 28, 0.2);
+  border-color: var(--accent);
 }
 
 .btn-stop-main {
@@ -3468,10 +3502,6 @@ button.react-chip:hover {
 .btn-stop-mini:hover:not(:disabled) {
   color: var(--red);
   background: var(--red-soft);
-}
-
-.composer .btn-send:disabled {
-  opacity: 0.6;
 }
 
 .composer-images {
@@ -8444,13 +8474,6 @@ a.wc-pr:hover {
   min-width: 34px;
   padding: 0;
   border-radius: 50%;
-}
-
-/* Nothing to send yet: a quiet grey circle, not a dimmed orange one. */
-.qc-free .btn-send:disabled {
-  color: var(--text-3);
-  background: var(--border-2);
-  opacity: 1;
 }
 
 /* A touch screen: finger-sized buttons, and 16 px text so iOS does not zoom into the field (as the chat box). */
