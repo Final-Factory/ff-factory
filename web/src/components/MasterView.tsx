@@ -20,7 +20,7 @@ import { ImageStrip, MentionedImages } from './Images';
 import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
-import { ForYouTag, JumpPill, NOTICE_ICON } from './Transcript';
+import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 
@@ -201,6 +201,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
+    markFoot(el);
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_END;
     atEnd.current = near;
     setJump((j) => (near ? 'none' : j === 'new' ? 'new' : 'far'));

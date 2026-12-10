@@ -2959,8 +2959,9 @@ button.react-chip:hover {
 
 .jump-pill {
   position: absolute;
+  z-index: 2;
   left: 50%;
-  bottom: var(--s-3);
+  bottom: var(--s-2);
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
@@ -9613,32 +9614,22 @@ a.wc-pr:hover {
   }
 }
 
-/* Scrolled up (w8938), the chat's foot fades out in a short strip and the jump-to-latest button stands inside it, at
-   the chat's very foot, with a ring of the page's colour: it was a dark disc with no edge a line higher, so the words
-   that ran under it read as missing. Only while the button shows: at the chat's end nothing is dimmed. A taller band
-   of the page's colour under the button was tried and went: it hid a speaker's whole head on a desktop, and a sixth of
-   a phone's chat. */
-.master-transcript.is-up::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 12px; /* the scrollbar stays clear */
-  bottom: 0;
-  height: var(--s-8);
-  background: linear-gradient(to bottom, transparent, var(--bg));
-  pointer-events: none;
-  z-index: 1;
+/* The chat's foot (w8982: one design for the project chat and the All projects chat). While the last line is out of
+   view (data-off-end, set by markFoot), the list fades out at its foot: the words AND the bubbles under it go
+   transparent onto the page (a mask, not a strip of the page's colour drawn over them: that left a faded bubble's navy
+   fill as a blank slab), so a line the edge cuts fades instead of losing the lower half of its letters. 16 px, about
+   half a line, when no jump button shows; with the button (scrolled up), the fade is as tall as the button and the gap
+   under it, and the words beside the button are at 15% or less, so it never sits on readable text, on a phone either.
+   The scrollbar's strip on the right is left out of the mask. */
+.transcript-scroll[data-off-end] {
+  --foot: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
+  --sb: 10px;
+  -webkit-mask: linear-gradient(#000, #000) right / var(--sb) 100% no-repeat, var(--foot) left / calc(100% - var(--sb)) 100% no-repeat;
+  mask: linear-gradient(#000, #000) right / var(--sb) 100% no-repeat, var(--foot) left / calc(100% - var(--sb)) 100% no-repeat;
 }
 
-.master-transcript .jump-pill {
-  z-index: 2;
-  bottom: -4px; /* its 36 px end at the strip's top; the 8 px over the message box keep it clear of the box */
-  border-color: color-mix(in srgb, var(--text-3) 60%, transparent);
-  box-shadow: 0 0 0 4px var(--bg), var(--shadow);
-}
-
-.master-transcript .jump-pill.has-new {
-  border-color: transparent;
+.transcript.is-up .transcript-scroll[data-off-end] {
+  --foot: linear-gradient(to bottom, #000 calc(100% - 64px), rgb(0 0 0 / 0.15) calc(100% - 40px), transparent calc(100% - 12px));
 }
 
 /* A still in it is a thumbnail, and stills on lines of their own sit in a row (w8938): the card beside the chat carries
