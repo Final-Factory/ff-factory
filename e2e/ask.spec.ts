@@ -273,7 +273,7 @@ test('w2664: a 4-option design pick with 2 stills each shows all 10 stills and a
 // w7369 (lothsahn, 2026-12-01: "What is this question about?"): a card stands on its own. One with no plain line on what the
 // request is and why it asks now is refused, saying what to add; the line shows under the question, above the answers, in the
 // chat and on the Waiting tab.
-test('w7369: a card with no line on what it is about is refused; the line shows under the question, above the answers', async ({ authed: page }) => {
+test('w7369: a card with no line on what it is about is refused; the line shows in the chat under the question, and on a Waiting card under the answers (w8983)', async ({ authed: page }) => {
   const tag = uniq('w7369');
   const me = await appState(page.request);
   const bare = {
@@ -298,6 +298,7 @@ test('w7369: a card with no line on what it is about is refused; the line shows 
   await page.goto('/#/dispatcher/waiting');
   const wait = page.getByTestId('waiting-tab').locator('.qc').filter({ hasText: tag });
   await expect(wait.getByTestId('qc-what')).toHaveText(about);
-  expect(await y(wait.getByTestId('qc-what'))).toBeLessThan(await y(wait.getByTestId('qc-option').first()));
+  // w8983 (ben): on a Waiting card what it is about follows the answers and your own answer, the same on every card.
+  expect(await y(wait.getByTestId('qc-what'))).toBeGreaterThan(await y(wait.getByTestId('qc-send')));
   await shot(page, 'w7369-waiting', wait);
 });

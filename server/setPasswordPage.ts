@@ -21,7 +21,8 @@ export function setPasswordPage(): { nonce: string; html: string } {
   label { display: grid; gap: 4px; color: #9aa7b4; }
   input { min-width: 0; padding: 10px 12px; border: 1px solid #263040; border-radius: 8px; background: #0a0e13; color: inherit; font: inherit; }
   button { padding: 10px; border: 0; border-radius: 8px; background: #ff9f1c; color: #0a0e13; font: inherit; font-weight: 600; cursor: pointer; }
-  button:disabled { opacity: 0.6; cursor: default; }
+  /* w8981: a button that cannot be pressed yet is grey with readable words (4.8:1), not a dimmed orange block. */
+  button:disabled { background: #1c2531; color: #8391a2; box-shadow: inset 0 0 0 1px #2b3645; cursor: default; }
   #msg { min-height: 1.5em; margin: 0; color: #ff7b72; }
 </style>
 </head>

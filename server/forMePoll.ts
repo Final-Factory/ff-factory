@@ -3,7 +3,7 @@
 // CHAT_TAIL lines of the person's orchestrator's transcript (megabytes, with its tool results) and sorted the whole ledger
 // for the router's titles, to answer "nothing new".
 // Apart from server/index.ts so `node --test` loads it: the route itself is covered by e2e/master.spec.ts only.
-import { CHAT_TAIL, cardsOf, chatLines, recentTitles, type ForMe, type ForMeLine } from '../shared/forMe.ts';
+import { CHAT_TAIL, cardsOf, chatLines, recentTitles, wholeLine, type ForMe, type ForMeLine } from '../shared/forMe.ts';
 import { onYou, type OnYou, type OnYouInput } from '../shared/waiting.ts';
 import type { UserInfo } from '../shared/types.ts';
 import type { Store } from './store.ts';
@@ -49,6 +49,11 @@ export class ChatRead {
     if (last !== undefined && Number.isFinite(upTo)) this.seen.set(sessionId, { last, rewrites, upTo });
     else this.seen.delete(sessionId);
     return lines;
+  }
+
+  /** w8983: the whole text of the chat line at `seq`, which `lines` sends cut at LINE_MAX. */
+  whole(sessionId: string, seq: number): string | undefined {
+    return Number.isSafeInteger(seq) && seq > 0 ? wholeLine(this.store.readTranscript(sessionId, CHAT_TAIL), seq) : undefined;
   }
 }
 
@@ -102,12 +107,19 @@ export interface ForMeSources {
   waiting: WaitingRead;
   /** The person's own orchestrator here, if they have one yet: a read makes none. */
   orchestratorOf(userId: string): { id: string; status: string } | undefined;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): the portal's own entry (its ledger and the person's portal orchestrator), not
+   * the hub's project's. Each holds only its own ledger's requests.
+   */
+  portal?: boolean;
 }
 
 /** What GET /api/for-me answers `me`: their chat lines after seq `after`, what waits on them, and their newest requests' titles. */
 export function forMe(d: ForMeSources, me: ForMeViewer, after: number): ForMe {
   const mine = d.orchestratorOf(me.userId);
-  const inputs = d.waiting.inputs();
+  const all = d.waiting.inputs();
+  // w8945: the portal's ledger answers at the portal's entry, the rest at the project's.
+  const inputs = { ...all, work: all.work.filter((w) => (w.ledger === 'portal') === !!d.portal) };
   return {
     project: d.project,
     orchestrator: mine ? { id: mine.id, status: mine.status } : null,

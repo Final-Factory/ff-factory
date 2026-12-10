@@ -6,8 +6,8 @@ import { useSyncExternalStore } from 'react';
 import { hub, projectApi } from './base';
 import type { ProjectTab } from './api';
 import type { ForMe, ForMeCard, ForMeLine } from '../../shared/forMe';
-import { atWork, failedRead, legFor, mergeRead, opensAtLoad, readPace, settle, type PendingSend } from '../../shared/masterChat';
-import type { RouteAnswer } from '../../shared/masterRoute';
+import { FIRST_READ_CAP_MS, atWork, failedRead, legFor, mergeRead, opensAtLoad, readPace, settle, type PendingSend } from '../../shared/masterChat';
+import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, type RouteAnswer } from '../../shared/masterRoute';
 
 /** What the view holds of one project. */
 export interface MasterProject {
@@ -17,6 +17,11 @@ export interface MasterProject {
   base: string;
   /** The tab's path, for "Open in <project>". */
   path: string;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): the portal's own entry, "FF Factory", for a portal owner: the hub's portal
+   * ledger and the person's portal orchestrator there (`?ledger=portal` on its reads), not a project.
+   */
+  ledger?: 'portal';
   orchestrator: { id: string; status: string } | null;
   chat: ForMeLine[];
   cards: ForMeCard[];
@@ -30,6 +35,12 @@ export interface MasterState {
   projects: MasterProject[];
   /** The person's messages on their way (shared/masterChat.ts), oldest first: shown until their project's chat shows them. */
   pending: readonly PendingSend[];
+  /**
+   * When the first-read cap passed (w8980, shared/masterChat.ts FIRST_READ_CAP_MS), and the projects not read by then or
+   * added after it: their lines and cards land after what is shown. Held in this page only, never on the device.
+   */
+  capAt?: string;
+  late: readonly string[];
 }
 
 /** Lines kept per project; older ones are in the project's own chat. */
@@ -41,10 +52,14 @@ const HOT_FOR_MS = 20_000;
 /** How long after the person last touched the page they count as there. */
 const THERE_FOR_MS = 180_000;
 
-let state: MasterState = { projects: [], pending: [] };
+let state: MasterState = { projects: [], pending: [], late: [] };
 const listeners = new Set<() => void>();
 const emit = (next: Partial<MasterState>) => {
   state = { ...state, ...next };
+  if (state.capAt) {
+    const out = state.projects.filter((p) => !p.loaded && !state.late.includes(p.id)).map((p) => p.id);
+    if (out.length) state = { ...state, late: [...state.late, ...out] };
+  }
   for (const l of listeners) l();
 };
 const subscribe = (fn: () => void) => {
@@ -64,17 +79,29 @@ function patch(id: string, f: (p: MasterProject) => MasterProject) {
   emit({ projects, pending: settle(state.pending, (pid) => projects.find((p) => p.id === pid)) });
 }
 
-/** The tab bar's projects as the view's: a tab whose path is `/` is the hub's own. */
-export function setProjects(tabs: readonly ProjectTab[]) {
+/**
+ * The tab bar's projects as the view's: a tab whose path is `/` is the hub's own. w8945: a portal owner (`portal`) has the
+ * portal's own entry too, last, at the hub.
+ */
+export function setProjects(tabs: readonly ProjectTab[], portal = false) {
   const old = new Map(state.projects.map((p) => [p.id, p]));
   const next = tabs.map((t): MasterProject => {
     const base = t.path === '/' ? '' : t.path.replace(/\/$/, '');
     const was = old.get(t.id);
     return was && was.base === base ? { ...was, name: t.name, path: t.path } : { id: t.id, name: t.name, base, path: t.path, orchestrator: null, chat: [], cards: [], recent: [], loaded: false };
   });
+  if (portal) next.push(old.get(PORTAL_ENTRY) ?? { id: PORTAL_ENTRY, name: PORTAL_ENTRY_NAME, base: '', path: '/', ledger: 'portal', orchestrator: null, chat: [], cards: [], recent: [], loaded: false });
   if (next.length === state.projects.length && next.every((p, i) => p === state.projects[i])) return;
   emit({ projects: next });
+  armCap();
   replan();
+}
+
+let capTimer: ReturnType<typeof setTimeout> | undefined;
+/** The first-read cap runs once per page, from when the view is open and its projects are known. */
+function armCap() {
+  if (capTimer || state.capAt || !polling || !state.projects.length) return;
+  capTimer = setTimeout(() => emit({ capAt: new Date().toISOString() }), FIRST_READ_CAP_MS);
 }
 
 class MasterHttpError extends Error {
@@ -107,6 +134,9 @@ async function call<T>(method: 'GET' | 'POST', url: string, body?: unknown): Pro
 
 const errorText = (e: unknown) => (e instanceof MasterHttpError && (e.status === 502 || e.status === 503 || e.status === 504) ? 'not running' : (e as Error)?.message || 'no answer');
 
+/** A project's own route; the portal's entry (w8945) names its ledger on the reads that are per ledger. */
+const apiOf = (p: MasterProject, route: string) => projectApi(p.base, p.ledger ? `${route}${route.includes('?') ? '&' : '?'}ledger=${p.ledger}` : route);
+
 /** The read of each project that is under way, and what each project's last read took. */
 const reading = new Map<string, Promise<void>>();
 const lastReadMs = new Map<string, number>();
@@ -117,7 +147,7 @@ async function read(id: string) {
   const after = p.chat.at(-1)?.seq ?? 0;
   const t0 = performance.now();
   try {
-    const r = await call<ForMe>('GET', projectApi(p.base, `/for-me?after=${after}`));
+    const r = await call<ForMe>('GET', apiOf(p, `/for-me?after=${after}`));
     // A read that brings nothing new changes nothing here, so the page draws nothing for it (shared/masterChat.ts).
     patch(id, (q) => mergeRead(q, r, KEEP_LINES));
   } catch (e) {
@@ -204,6 +234,7 @@ export function startPolling(): () => void {
   document.addEventListener('visibilitychange', onShow);
   for (const ev of HERE_EVENTS) window.addEventListener(ev, onHere, { passive: true, capture: true });
   void readAll();
+  armCap();
   return () => {
     polling = false;
     for (const t of timers.values()) clearTimeout(t);
@@ -251,7 +282,7 @@ function legTaken(id: string, project: string, line: boolean) {
 /** The person's own orchestrator in a project, made on first use as opening its chat makes it. */
 async function orchestratorOf(p: MasterProject): Promise<string> {
   if (p.orchestrator) return p.orchestrator.id;
-  const o = await call<{ id: string; status: string }>('POST', projectApi(p.base, '/for-me/orchestrator'));
+  const o = await call<{ id: string; status: string }>('POST', apiOf(p, '/for-me/orchestrator'));
   patch(p.id, (q) => ({ ...q, orchestrator: o }));
   return o.id;
 }
@@ -263,6 +294,11 @@ const project = (id: string) => {
 };
 
 /** The person's words, unchanged, to their own orchestrator in that project (its /message, as its own chat box sends). */
+/** w8983: the whole text of a chat line the poll sent cut at LINE_MAX, read from its own project. */
+export async function readWholeLine(base: string, seq: number): Promise<string> {
+  return (await call<{ text: string }>('GET', projectApi(base, `/for-me/line?seq=${seq}`))).text;
+}
+
 export async function sendTo(
   id: string,
   text: string,
@@ -296,6 +332,16 @@ export async function answerAsk(id: string, sessionId: string, seq: number, choi
   const p = project(id);
   await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/answer`), { seq, choice, clientId: crypto.randomUUID() });
   heat(id);
+  void readOne(id, true);
+}
+
+/**
+ * A worker's permission prompt allowed or denied in its project (w8979), through that project's own route, as its own
+ * Waiting tab's Allow and Deny answer it (w8913: never another project's route).
+ */
+export async function decidePermission(id: string, sessionId: string, requestId: string, allow: boolean): Promise<void> {
+  const p = project(id);
+  await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/permission`), { requestId, allow });
   void readOne(id, true);
 }
 

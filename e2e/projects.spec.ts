@@ -64,6 +64,12 @@ test('a login with one project sees no tab bar', async ({ page }) => {
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
   await expect(page.getByTestId('project-down')).toBeVisible();
   await expect.poll(async () => (await (await page.request.get('/api/projects')).json()).projects.length).toBe(1);
+  // w8984: its one way on is the app's own button, never the browser's; no All projects or Portal settings to go to.
+  const down = page.getByTestId('project-down');
+  await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-outline/);
+  await expect(down.getByTestId('project-down-all')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-settings')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-why')).toHaveText("The portal's admin can start it.");
   await expect(page.getByTestId('project-tabs')).toHaveCount(0);
   await still(page, 'member-one');
 });
@@ -87,6 +93,19 @@ test("a project's tab opens its own page, which says when the project is not run
   await expect(page.getByTestId('project-tab-wingman')).toHaveAttribute('aria-current', 'page');
   await expect(page).toHaveTitle('Ryding Factory for Wingman');
   await still(page, 'admin-wingman');
+  // w8984: never a dead end. The admin goes back to All projects, or to Portal settings, which says why the project is down
+  // and where it runs; Sign out stays, quieter.
+  await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-ghost/);
+  await expect(down.getByTestId('project-down-why')).toContainText('If it stays down, restart it on the computer that runs it');
+  await down.getByTestId('project-down-settings').click();
+  await expect(page.getByTestId('portal-settings')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('portal-settings')).toHaveCount(0);
+  // Portal settings open over All projects (web/src/master.ts); the tab leads back to the card.
+  await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
+  await page.getByTestId('project-tab-wingman').click();
+  await down.getByTestId('project-down-all').click();
+  await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
   // Back to Final Factory by its tab: its chat is drawn at once from what the page kept, never "Loading the conversation…"
   // again (stills of the live tabs probe on 0e5c88a showed it on every return), and its newest events are fetched behind it.
   await page.evaluate(() => {
@@ -97,7 +116,23 @@ test("a project's tab opens its own page, which says when the project is not run
     }).observe(document.body, { childList: true, subtree: true });
   });
   const refetched = page.waitForRequest((r) => /\/api\/sessions\/[^/]+\/events\?limit=/.test(r.url()));
-  await page.getByTestId('project-tab-final-factory').click();
+  // And its page is drawn in the same task as the click, from what the page kept of it: the live probe on 3c0d870 showed
+  // it up 330-400 ms after the click, the boot's wait for its saved copy in IndexedDB. IndexedDB is stalled here, so only
+  // the kept state can draw it that soon.
+  const drawnAtOnce = await page.evaluate(async () => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function () {
+      return { onsuccess: null, onerror: null } as unknown as IDBRequest;
+    };
+    try {
+      document.querySelector<HTMLElement>('[data-testid="project-tab-final-factory"]')!.click();
+      await new Promise((r) => setTimeout(r, 0));
+      return !!document.querySelector('.sidebar') && !document.querySelector('[data-testid="project-down"]');
+    } finally {
+      IDBObjectStore.prototype.get = get;
+    }
+  });
+  expect(drawnAtOnce, "Final Factory's page drawn at once from what the page kept").toBe(true);
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator('.sidebar')).toBeAttached();
   await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');

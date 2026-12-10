@@ -23,17 +23,35 @@ export const defaultMemoryRoot = (cfg: Pick<Config, 'dataDir'>) => path.join(cfg
 
 export const memoryRootOf = (cfg: Pick<Config, 'orchestrator' | 'dataDir'>) => cfg.orchestrator.memoryRoot || defaultMemoryRoot(cfg);
 
-/** An orchestrator's folder name: "dispatcher", or "person-<user id>" for a person's own. */
-export function memoryKey(info: Pick<SessionInfo, 'orchestratorRole' | 'requestedBy'>): string {
-  if (info.orchestratorRole === 'personal' && info.requestedBy) return `person-${info.requestedBy.userId.toLowerCase().replace(/[^a-z0-9._-]/g, '_')}`;
+/**
+ * An orchestrator's folder name: "dispatcher", "person-<user id>" for a person's own, or (w8945) "portal-person-<user id>"
+ * for their portal orchestrator, the portal's own at the hub (H4 moves the rest with Final Factory, never these).
+ */
+export function memoryKey(info: Pick<SessionInfo, 'orchestratorRole' | 'requestedBy' | 'portal'>): string {
+  if (info.orchestratorRole === 'personal' && info.requestedBy) return `${info.portal ? 'portal-' : ''}person-${info.requestedBy.userId.toLowerCase().replace(/[^a-z0-9._-]/g, '_')}`;
   return 'dispatcher';
 }
 
-/** An orchestrator's own memory folder (made if missing). */
-export function memoryDirFor(cfg: Pick<Config, 'orchestrator' | 'dataDir'>, info: Pick<SessionInfo, 'orchestratorRole' | 'requestedBy'>, mkdir = true): string {
+/**
+ * An orchestrator's own memory folder (made if missing). w8945: a portal orchestrator's folder starts as a copy of the
+ * person's memory from their project orchestrator (the one that answered for the portal until H3), so nothing it knew is
+ * lost; that folder stays as it was.
+ */
+export function memoryDirFor(cfg: Pick<Config, 'orchestrator' | 'dataDir'>, info: Pick<SessionInfo, 'orchestratorRole' | 'requestedBy' | 'portal'>, mkdir = true): string {
   const dir = path.join(memoryRootOf(cfg), memoryKey(info));
+  if (mkdir && info.portal && !fs.existsSync(dir)) seedPortalMemory(path.join(memoryRootOf(cfg), memoryKey({ ...info, portal: undefined })), dir);
   if (mkdir) fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+/** w8945: a new portal memory folder as a copy of the person's own, made aside and renamed in, so a crash leaves none half made. */
+export function seedPortalMemory(from: string, to: string): boolean {
+  if (!fs.existsSync(from)) return false;
+  const tmp = `${to}.seed-${process.pid}`;
+  fs.rmSync(tmp, { recursive: true, force: true });
+  fs.cpSync(from, tmp, { recursive: true, errorOnExist: false });
+  fs.renameSync(tmp, to);
+  return true;
 }
 
 /**
