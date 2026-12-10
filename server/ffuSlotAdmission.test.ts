@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ADMISSION_REFUSED, DiskShort, FFU_FIRST_CLEANUP_RPC, NoFreeSlot, askFirstCleanup, ffuSlotMain, ffuSlotRpcHandler, readSlotState, realFfuSlotDeps, releaseSlot, retakeAfterAsk, slotTarget, takeSlot, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { ADMISSION_REFUSED, DiskShort, FFU_FIRST_CLEANUP_RPC, NoFreeSlot, askFirstCleanup, ffuSlotMain, ffuSlotRpcHandler, readSlotState, realFfuSlotDeps, releaseSlot, retakeAfterAsk, slotCheckout, slotTarget, takeSlot, takeSlotWaiting, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import {
   ADMISSION_VAR,
   FFU_COLD_BUILD_GB,
@@ -281,7 +281,7 @@ test("w8726 on: the other live holders' cold builds still writing are taken off 
   assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
   r.now += 3 * 60_000;
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot2');
-  assert.match(r.log.at(-1) ?? '', /14.0 GB the other holders' cold builds still have to write \(slot1 14\.0\)/);
+  assert.match(r.log.at(-1) ?? '', /14\.0 GB the other holders' cold builds still have to write \(slot1 14\.0\)/);
   // 50 GB free, slot1 has written 4 of its 14 and slot2 2 of its 14: 50 - 10 - 12 - 15 = 13 left, a third cold build needs 14.
   r.now += 3 * 60_000;
   r.sizes = { slot1: 4, slot2: 2 };
@@ -677,6 +677,31 @@ test('w8948: a holder switching its own slot to another branch dates the take an
   r.now += 60_000;
   assert.equal(takeSlot(a, { branch: 'other', remote }), 'slot1');
   assert.equal(readSlotState(root).slots[0].takenAt, sw.takenAt);
+  assert.equal(readSlotState(root).slots[0].admitted, undefined);
+});
+
+test('w8948: a held slot whose checkout is gone is set up again, dated anew, and its recorded need dropped, so others count its build', (t) => {
+  const { root, remote } = world(t);
+  const r = rig({ free: 100 });
+  const live = ['aaaa1111', 'bbbb2222'];
+  const a = deps(root, 'aaaa1111', r, { live });
+  const b = deps(root, 'bbbb2222', r, { live });
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
+  releaseSlot(b, {});
+  r.sizes = { slot1: 10 };
+  r.now += 3 * 60_000;
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+  assert.equal(readSlotState(root).slots[0].admitted?.gb, 0, 'judged warm: its build adds nothing to others');
+  // 20 minutes on its checkout folder is gone: the take again makes it anew, a new build, not judged.
+  r.now += 20 * 60_000;
+  fs.rmSync(slotCheckout(root, 'slot1'), { recursive: true, force: true });
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+  const s = readSlotState(root).slots[0];
+  assert.equal(s.takenAt, new Date(r.now).toISOString());
+  assert.equal(s.admitted, undefined);
+  r.now += 60_000;
+  assert.equal(takeSlot(b, { branch: 'other', remote }), 'slot2');
+  assert.match(r.log.at(-1) ?? '', /other holders' cold builds still have to write \(slot1 4\.0\)/, 'its build counts what a cold one still lacks');
 });
 
 test('w8948: a slot a sweep freed is given back judged like a hand-over, its need recorded and its take dated anew', (t) => {

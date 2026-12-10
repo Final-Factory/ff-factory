@@ -190,7 +190,7 @@ export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
   const pending = i.others.reduce((a, o) => a + o.gb, 0);
   const warnGB = i.warnGB !== undefined && i.warnGB >= 0 ? i.warnGB : DISK_WARN_GB_DEFAULT;
   const roomGB = i.freeGB - pending - warnGB;
-  const fits = needGB <= 0 || needGB <= roomGB;
+  const fits = needGB <= 0 || needGB <= roomGB + 1e-9; // w8948: a tie exact in GB but not in floats fits
   const target = i.fresh ? 'a new slot, no target' : `target ${i.target.whole ? '' : 'at least '}${i.target.gb.toFixed(1)} GB${i.ownBranch ? ', its own branch' : ''}`;
   const others = i.others.length ? `${n1(pending)} GB the other holders' cold builds still have to write (${i.others.map((o) => `${o.slot} ${n1(o.gb)}`).join(', ')})` : 'no other cold build writing';
   const text = `needs ${tenth(needGB, !fits)} GB, ${tenth(i.freeGB, fits)} GB free (${i.fresh ? '' : `${i.slot}: `}${target}; ${others}; warning line ${n1(warnGB)} GB; ${tenth(roomGB, fits)} GB left for it; a cold build is ${FFU_COLD_BUILD_GB} GB and a long session ${FFU_LONG_SESSION_GB} GB, measured on m3, a guess elsewhere)`;
