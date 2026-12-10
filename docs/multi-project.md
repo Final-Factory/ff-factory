@@ -1269,7 +1269,8 @@ cell until that repo has a home the VM reaches.
   `fffctl user probe --projects IDS --browser NAME --by LOGIN` (or `--like LOGIN --browser NAME`). While the probe
   login is still signed in, server/liveBrowser.ts runs the release's own `e2e/probe/NAME.spec.ts` (only a script of
   that folder: letters, digits and dashes) with its config `e2e/probe/playwright.config.ts`: headless Chromium at a
-  desktop size (1440 x 900) and a phone size (Pixel 7), one worker, no retries, against the portal over loopback. The
+  desktop size (1440 x 900) and an iPhone's size (390 x 664, touch, Safari's user agent, in Chromium: the VM has
+  no WebKit; a Pixel 7 before w8988), one worker, no retries, against the portal over loopback. The
   session cookie goes to the browser as a storage-state file only fff reads, removed after. Each test and size is one
   PASS or FAIL line beside the others. The stills the script saves go to the portal's attachment store through a
   hand-off like the login delete's (server/probeStills.ts: `data/probe-stills/<id>/`, plain PNG names, no links) and
@@ -1312,4 +1313,11 @@ cell until that repo has a home the VM reaches.
     project's first /for-me, the reload's layout shift), `speed-tabs` (each project tab to its page and chat up, back to
     All projects, Portal settings to its sheet with `--owner`) and `speed-chat` (All projects chat: Send to the message on
     screen, and to the probe's answer). A project that is down is named, not timed. Helpers: e2e/probe/speedMeasure.ts.
+  `look` (w8988, the live re-probe after w8938's fixes), run as a member or with `--owner` (who manages the portal: the
+    Settings gear): the All projects view 2 s after it opens, as it comes and with one project's read held back 8 s in
+    the browser (what answered shows, the late one is named); the tab bar at rest, after one tap on its arrow and on a
+    project's own page (each tab whole, partly or out of sight, the arrows, the gear); the notes after a send to two of
+    the probe's projects (the router's answer and one refusal are answered in the browser), and the "Which project is
+    this for?" panel (the quote, the reason, Cancel, the first choice). Each look prints `measured:` lines and stills;
+    its checks are soft, so a failing look leaves the stills of the rest.
   Tests: server/w8927ProbeBrowser.test.ts, e2e/masterProbe.spec.ts, deploy/vm/test/fff-ops.test.sh.
