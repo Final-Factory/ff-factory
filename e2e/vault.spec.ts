@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { request as pwRequest } from '@playwright/test';
-import { expect, openSidebar, test, uniq } from './fixtures.ts';
+import { expect, openPortalSettings, test, uniq } from './fixtures.ts';
 import type { VaultView } from '../shared/types.ts';
 
 /**
@@ -26,9 +26,7 @@ test('vault: only an owner reaches it; a member gets 403', async ({ authed: page
 test('vault: add a secret in the settings sheet; it shows only its last four, never comes back, and goes', async ({ authed: page }) => {
   const name = uniq('v').toLowerCase().replace(/[^a-z0-9-]/g, '');
   const value = randomBytes(18).toString('base64url');
-  const sidebar = await openSidebar(page);
-  await sidebar.getByRole('button', { name: 'Settings' }).click();
-  const vault = page.locator('.modal').getByTestId('vault');
+  const vault = (await openPortalSettings(page)).getByTestId('vault');
   await expect(vault.getByTestId('vault-key')).toHaveText('Key loaded');
   await vault.getByRole('button', { name: 'Add a token' }).click();
   await vault.getByLabel('name').fill(name);
@@ -60,9 +58,7 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
 test('vault (w785): a Claude token takes the account email at add time; it can be set, changed and cleared afterwards without the token; absent shows "email not recorded"', async ({ authed: page }) => {
   const name = `vault-e2e-${uniq('c').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
   const value = `sk-ant-oat01-${randomBytes(40).toString('base64url')}`;
-  const sidebar = await openSidebar(page);
-  await sidebar.getByRole('button', { name: 'Settings' }).click();
-  const vault = page.locator('.modal').getByTestId('vault');
+  const vault = (await openPortalSettings(page)).getByTestId('vault');
   await vault.getByRole('button', { name: 'Add a token' }).click();
   await vault.getByLabel('name').fill(name);
   await vault.getByLabel('kind').selectOption('claude');
@@ -97,9 +93,7 @@ test('vault (w1519): a GitHub App goes in from the page, its .pem chosen as a fi
   const name = `app-e2e-${uniq('a').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
   const pem = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs1', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } }).privateKey;
   const body = pem.replace(/-----[A-Z ]+-----/g, '').replace(/\s+/g, '');
-  const sidebar = await openSidebar(page);
-  await sidebar.getByRole('button', { name: 'Settings' }).click();
-  const vault = page.locator('.modal').getByTestId('vault');
+  const vault = (await openPortalSettings(page)).getByTestId('vault');
   await vault.getByRole('button', { name: 'Add a token or GitHub App' }).click();
   await vault.getByLabel('name').fill(name);
   await vault.getByLabel('kind').selectOption('github-app');

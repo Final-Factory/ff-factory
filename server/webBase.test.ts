@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as base from '../web/src/base.ts';
-import { HUB_PATHS, SCOPED_NAMES, baseOf, isHubPath, keyProject, onBaseChange, setBase, storeKey } from '../web/src/base.ts';
+import { HUB_PATHS, SCOPED_NAMES, SHARED_PATHS, baseOf, isHubPath, keyProject, onBaseChange, setBase, storeKey } from '../web/src/base.ts';
 
 const SRC = path.join(import.meta.dirname, '..', 'web', 'src');
 
@@ -23,11 +23,12 @@ function sources(dir: string): string[] {
 /** A string or template that starts an absolute URL of a project's route. */
 const ABSOLUTE = /(['"`])\/(api|ws|live|mcp)\b/g;
 /** Written right inside at( or hub(: the base is added, or the call is one of the hub's own. */
-const WRAPPED = /\b(at|hub|socketUrl)\(\s*$/;
+const WRAPPED = /\b(at\(|hub\(|socketUrl\(|atOrHub\(where,)\s*$/;
 
 test('w8913: every absolute /api, /ws, /live and /mcp URL in web/src goes through base.ts (at, hub or socketUrl)', () => {
   const bad: string[] = [];
   const hubCalls: string[] = [];
+  const sharedCalls: string[] = [];
   for (const file of sources(SRC)) {
     const rel = path.relative(SRC, file).replaceAll('\\', '/');
     if (rel === 'base.ts') continue;
@@ -39,7 +40,8 @@ test('w8913: every absolute /api, /ws, /live and /mcp URL in web/src goes throug
         const before = code.slice(0, m.index);
         const wrapped = WRAPPED.exec(before);
         if (!wrapped) bad.push(`${rel}:${i + 1}: ${line.trim()}`);
-        else if (wrapped[1] === 'hub') hubCalls.push(`${rel}:${i + 1}: ${code.slice(m.index + 1)}`);
+        else if (wrapped[1] === 'hub(') hubCalls.push(`${rel}:${i + 1}: ${code.slice(m.index + 1)}`);
+        else if (wrapped[1].startsWith('atOrHub')) sharedCalls.push(`${rel}:${i + 1}: ${code.slice(m.index + 1)}`);
       }
       if (/location\.host\}\//.test(code)) bad.push(`${rel}:${i + 1}: a socket URL outside base.ts socketUrl: ${line.trim()}`);
     });
@@ -47,6 +49,10 @@ test('w8913: every absolute /api, /ws, /live and /mcp URL in web/src goes throug
   assert.deepEqual(bad, [], 'wrap these in at() (this page\'s project) or hub() (the hub\'s own routes, HUB_PATHS)');
   const offList = hubCalls.filter((c) => !HUB_PATHS.some((p) => c.slice(c.indexOf(': ') + 2).startsWith(p)));
   assert.deepEqual(offList, [], 'hub() takes only the hub\'s own routes (web/src/base.ts HUB_PATHS)');
+  // w8937: atOrHub() takes only the routes the hub and every cell serve for themselves (the vault's).
+  const sharedOff = sharedCalls.filter((c) => !SHARED_PATHS.some((p) => c.slice(c.indexOf(': ') + 2).startsWith(p)));
+  assert.deepEqual(sharedOff, [], "atOrHub() takes only the vault's routes (web/src/base.ts SHARED_PATHS)");
+  assert.ok(sharedCalls.length >= 10, `the vault's routes are found (${sharedCalls.length})`);
   assert.ok(hubCalls.length >= 10, `the hub's routes are found (${hubCalls.length})`);
 });
 

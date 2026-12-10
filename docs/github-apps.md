@@ -18,7 +18,7 @@ add".
   installations (`GET /app/installations`), and mints a token for each allowed installation
   (`POST /app/installations/{id}/access_tokens`) along with the list of repositories it covers
   (`GET /installation/repositories`). Each token is replaced 15 minutes before its hour is up. The installations are read
-  again every hour, and at once with **Re-check now** (Settings, Token vault).
+  again every hour, and at once with **Re-check now** (the portal's Settings, Token vault).
 - **Routing per repository.** A repository an allowed installation covers gets the app's token. Every other repository
   keeps the person's own token, exactly as before. That covers:
   - the portal's own `gh` calls, for example a PR state that `blocked_on` waits for (`server/githubTokens.ts` runner);
@@ -143,7 +143,7 @@ accepted yet.
 Nobody runs a command or copies the key anywhere: the portal's vault page takes the `.pem` file from the browser. The vault
 page is an owner's only.
 
-1. In the portal, open the sidebar → **Settings** → the **Token vault** section → **Add a token or GitHub App**.
+1. In the portal, click **Settings** at the end of the project tab bar (Portal settings) → the **Token vault** section → **Add a token or GitHub App**.
 2. **name**: `app-gherik`. The name may not start with `vault-` or `host-`: the FFBox host's `fff-vm vault-sync` removes
    entries with those names that it has no file for (docs/vault.md section 12), so the vault refuses such a name for an app.
 3. **kind**: **GitHub App (private key)**. The App ID, accounts and uninstall fields appear.

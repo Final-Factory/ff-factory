@@ -181,6 +181,8 @@ it.
   own route through the hub's proxy: the message to the person's own orchestrator, an ask card's button (`/answer`), a
   wait card's answer (`/message`, as the Waiting tab sends it), an intake approve or decline. Permission, delegation and
   hand-up cards open in their project. On a phone (under 900 px) a Chat / Waiting switch; on a desktop both side by side.
+- Portal settings (w8937, [multi-project.md §8.1](multi-project.md)): *Settings* at the end of the tab bar opens the
+  portal's vault, people and devices over this view, for the admin and the hub project's owners.
 - **The chat (w8929).** The lines are drawn with the project chat's own parts: the person's messages as bubbles, an
   orchestrator's as Markdown prose with its project's tag, the For you tag and a Reply button on each, notices as a
   folded row, and the shared jump-to-latest pill. The box is the shared composer (web/src/components/Composer.tsx, its
