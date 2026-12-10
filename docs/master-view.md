@@ -100,6 +100,14 @@ GET /api/for-me?after=<seq>
   touched the page in the last 3 minutes; a view left open overnight is read every 4 s, as before. A row under the
   chat says which projects are working ("Final Factory is working"). A held permission is not "working": its card in
   Waiting says it.
+- **What a poll reads (w8938, server/forMePoll.ts).** While nothing is new, no transcript: the page asks from the seq of
+  the last chat line it holds, and what the last read found ("no chat line above this seq") is kept until the transcript's
+  last seq moves or a line already on file is rewritten (`Store.transcriptRewrites`). A line the chat leaves out (a tool
+  call, its result) moves the last seq too, so while an orchestrator works a read at the quick pace reads the tail again,
+  as every read did before. The cards and `recent` come from the waiting inputs every tab bar's count shares, read at
+  most once every 5 s for everyone, so `recent` is as old as the cards beside it and the ledger is not sorted once more
+  per poll. `node --import ./scripts/testEnv.ts scripts/bench-for-me.ts` times a poll before and after on a synthetic
+  portal.
 - **A message on its way (w8938).** The person's message is in the chat the moment they send it, as a dimmed bubble with
   what is happening to it: "Working out which project…" while the router is asked, "Sending to Final Factory…", then
   "Sent to Final Factory" until that project's chat shows the line itself, and after 5 s unshown "its orchestrator has

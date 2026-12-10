@@ -210,6 +210,11 @@ export class Store {
   /** w7316: what people decided against (server/declines.ts), data/declines.json. */
   readonly declines: DeclineStore;
   private readonly seqs = new Map<string, number>();
+  /**
+   * Counts amend and deleteTranscript: lines already on file changed or went. With a transcript's last seq, which every
+   * append raises, it tells an answer kept about a transcript that the file is as it was (w8938, server/forMePoll.ts).
+   */
+  transcriptRewrites = 0;
   /** lastSeqAsync's unzips, one after another (w2026). */
   private unzipQueue: Promise<unknown> = Promise.resolve();
   /** Transcripts whose last line this process has checked is complete (see appendLine). */
@@ -606,6 +611,7 @@ export class Store {
     const i = all.findIndex((e) => e.seq === seq);
     if (i < 0) return;
     all[i] = redactValue({ ...all[i], ...patch } as TranscriptEvent);
+    this.transcriptRewrites++;
     writeFileDurable(this.transcriptPath(sessionId), all.map((e) => JSON.stringify(e)).join('\n') + '\n', { generations: 0 });
     emit({ type: 'transcript', sessionId, event: all[i] });
   }
@@ -836,6 +842,7 @@ export class Store {
 
   deleteTranscript(sessionId: string) {
     this.seqs.delete(sessionId);
+    this.transcriptRewrites++;
     fs.rmSync(this.transcriptPath(sessionId), { force: true });
     fs.rmSync(`${this.transcriptPath(sessionId)}.gz.tail`, { force: true });
     fs.rmSync(`${this.transcriptPath(sessionId)}.gz`, { force: true });

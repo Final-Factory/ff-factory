@@ -60,7 +60,8 @@ import { Identity, asRequester } from './identity.ts';
 import { routeMcp } from './mcp.ts';
 import { IMAGE_TYPES, SOCKET_PING_MS, WORK_PRIORITIES, asWorkPriority, priorityIndex, type WorkPriority, type ImageInput, type NotifyPrefs, type AnswerRequest, type ReactRequest, type SendMessageRequest } from '../shared/types.ts';
 import { isOpen } from './work.ts';
-import { CHAT_TAIL, cardsOf, chatLines, recentTitles, type ForMe } from '../shared/forMe.ts';
+import { CHAT_TAIL } from '../shared/forMe.ts';
+import { ChatRead, WaitingRead, forMe } from './forMePoll.ts';
 import { listImages, MEDIA_TYPE, openVideo, parseRange, readImage, VIDEO_FILE } from './images.ts';
 import { VideoPreviews } from './videoPreview.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -141,7 +142,7 @@ import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
 import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import { NoticeLog } from './cellNotices.ts';
-import { onYou } from '../shared/waiting.ts';
+import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
 import { accessView } from '../shared/portalAccess.ts';
@@ -1054,8 +1055,20 @@ notifier.mayHear = (u) => !!auth.userInfo(u);
 const noticeLog = cfg.cellMode ? new NoticeLog() : undefined;
 if (noticeLog) notifier.fired = (n, users) => noticeLog.add(n, users);
 
-/** waitingCounts' inputs, kept a few seconds: workLive reads every request, and a tab bar asks once a minute per page. */
-let waitingInputs: { at: number; v: Omit<Parameters<typeof onYou>[0], 'me' | 'orchestratorId'> & { reviewers: string[] } } | undefined;
+/** onYou's inputs for everyone here, kept a few seconds (server/forMePoll.ts): workLive reads every request. */
+const waiting = new WaitingRead(() => {
+  const all = agents.orchestrators.forPage();
+  return {
+    sessions: [...store.sessions.values()],
+    delegations: [...store.delegations.values()],
+    work: all.filter(isOpen),
+    allWork: all,
+    live: agents.workLive(),
+    reviewers: agents.orchestrators.reviewers().map((r) => r.userId.toLowerCase()),
+  };
+});
+/** w8938: the All projects view's chat lines, without a transcript read while a transcript holds nothing newer. */
+const forMeChat = new ChatRead(store);
 /**
  * w8913 S2c: how many things wait on each login in this project, the count its own page shows (onYou, "Waiting on you"):
  * the tab bar's badge (§4.9). A login without a grant here counts nothing.
@@ -1070,27 +1083,9 @@ function waitingCounts(users: readonly string[]): Record<string, number> {
 }
 
 /** What waits on `me` in this project: the list their own Waiting tab shows (onYou), from inputs kept a few seconds. */
-function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): ReturnType<typeof onYou> {
-  const now = Date.now();
-  if (!waitingInputs || now - waitingInputs.at > 5000) {
-    const all = agents.orchestrators.forPage();
-    waitingInputs = {
-      at: now,
-      v: {
-        sessions: [...store.sessions.values()],
-        delegations: [...store.delegations.values()],
-        work: all.filter(isOpen),
-        allWork: all,
-        live: agents.workLive(),
-        reviewers: agents.orchestrators.reviewers().map((r) => r.userId.toLowerCase()),
-      },
-    };
-  }
-  const { reviewers, ...input } = waitingInputs.v;
+function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
   // personalOf, not personalFor: counting makes no orchestrator for anyone.
-  const orchestratorId = agents.orchestrators.personalOf(me.userId)?.info.id;
-  const viewer = { userId: me.userId, displayName: me.displayName, reviewer: reviewers.includes(me.userId.toLowerCase()), role: me.role };
-  return onYou({ ...input, me: viewer, ...(orchestratorId ? { orchestratorId } : {}) });
+  return waiting.onYou(me, agents.orchestrators.personalOf(me.userId)?.info.id);
 }
 
 /** The tab bar for `user` with each project's count of what waits on them (undefined: its cell has not said lately). */
@@ -1822,17 +1817,10 @@ route('GET', '/api/me', async (req) => {
 route('GET', '/api/for-me', async (req, _p, url) => {
   const me = auth.userInfo(auth.user(req));
   if (!me) throw new HttpError(401, 'login required');
-  const after = Number(url.searchParams.get('after') ?? 0);
-  const mine = agents.orchestrators.personalOf(me.userId);
-  const chat = mine ? chatLines(store.readTranscript(mine.info.id, CHAT_TAIL), Number.isFinite(after) ? after : 0) : [];
-  const answer: ForMe = {
-    project: cfg.cellMode?.project ?? HUB_PROJECT,
-    orchestrator: mine ? { id: mine.info.id, status: mine.info.status } : null,
-    chat,
-    cards: cardsOf(onYouOf(me).items),
-    recent: recentTitles(agents.orchestrators.forPage().filter(isOpen), me.userId),
-  };
-  return answer;
+  // w8938 (server/forMePoll.ts): no transcript read and no ledger sort while nothing is new.
+  // personalOf, not personalFor: a read makes no orchestrator for anyone.
+  const sources = { project: cfg.cellMode?.project ?? HUB_PROJECT, chat: forMeChat, waiting, orchestratorOf: (userId: string) => agents.orchestrators.personalOf(userId)?.info };
+  return forMe(sources, me, Number(url.searchParams.get('after') ?? 0));
 });
 // w8925: the person's own orchestrator here, made on first use as their chat page makes it, for the view's first message.
 route('POST', '/api/for-me/orchestrator', async (req) => {
