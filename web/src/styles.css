@@ -9684,3 +9684,9 @@ a.wc-pr:hover {
   .project-tab { padding: 0 var(--s-3); }
   .project-tab-settings .project-tab-name { display: none; }
 }
+
+/* w8937: Portal settings' sections (the vault, people, devices) are headed above their own cards' titles. */
+.portal-settings > .field > span {
+  font-size: var(--fs-lg);
+  color: var(--text);
+}
