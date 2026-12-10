@@ -175,6 +175,8 @@ export interface LaunchSpec {
      * then judges commands naming it one by one (server/mainCloneGuard.ts). An older daemon ignores it and refuses them all.
      */
     mainClone?: { path: string; requests: string[] };
+    /** w8934: repos this worker may not change: not every person it acts for is an owner of Final Factory (server/githubAuthority.ts). An older daemon ignores it. */
+    ownerOnlyRepos?: string[];
     /** w3670: the daemon's folder a worker reads its diagnostic files in (server/daemonReads.ts). An older daemon ignores it. */
     daemonReads?: { dir: string; root?: string };
     /** w17: the privacy guards (server/privacyGuard.ts), worked out where it runs. An older daemon ignores it. */
@@ -750,6 +752,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       junctionRmEnforce: g.junctionRmFence === 'on',
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
+      ...(g.ownerOnlyRepos?.length ? { ownerOnlyRepos: g.ownerOnlyRepos } : {}),
       ...(g.privacy ? { privacy: privacyContext(g, agentEnv) } : {}),
       ...(sshRefused ? { workerSsh: true } : {}),
       editorRunning,

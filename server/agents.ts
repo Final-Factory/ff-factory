@@ -52,6 +52,7 @@ import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
 import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { OWNER_ONLY_REPOS, githubAuthority, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
@@ -808,6 +809,9 @@ export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<
   return (now.length ? now : open).reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
 }
 
+
+/** w8934: why an owner's worker a member now drives restarts without the right to change FF Factory's own repository. */
+const OWNER_ONLY_MOVE = 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
 export class Agents {
   private readonly cfg: Config;
   private readonly store: Store;
@@ -967,7 +971,7 @@ export class Agents {
     // IDLE WORKERS (w384): what keeps one from being stopped to make room, and the reaper of finished ones.
     sessions.keepIdle = (s) => this.keepIdle(s);
     // One person's tokens per turn (w1076): a live worker whose requests changed person restarts on theirs first.
-    sessions.accountMove = (s) => this.accountMove(s);
+    sessions.accountMove = (s, by) => this.accountMove(s, by);
     sessions.codeMove = (s) => this.codeMove(s);
     // w8703: a worker follows its person's default model: its process restarts on it between turns.
     sessions.modelMove = (s) => this.modelMove(s);
@@ -4181,6 +4185,45 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** Whose own Claude tokens each session's latest launch spec gives (w1076), for SessionInfo.ranFor. */
   private readonly launchedFor = new Map<string, string | undefined>();
 
+  /** w8934: whether each session's latest launch spec let it change the owner-only repos (machineSandboxSpec). */
+  private readonly launchedAuthority = new Map<string, boolean>();
+  /** w8934: everyone who has messaged each session (sticky, in memory), so one member's message keeps the rule on it. */
+  private readonly drivers = new Map<string, Set<string>>();
+  private noteDriver(sessionId: string, userId: string): void {
+    const set = this.drivers.get(sessionId) ?? new Set<string>();
+    set.add(userId.toLowerCase());
+    this.drivers.set(sessionId, set);
+  }
+
+  /**
+   * w8934 (docs/github-authority.md): whether worker `info` may change FF Factory's own repository: at the hub, every person
+   * it acts for (its requester, the latest person who messaged it, the people of the requests it has in hand) is an owner
+   * of Final Factory; nobody at all is the system payer.
+   */
+  /**
+   * w8934: whether this live session may change the owner-only repos: its process was not started without the right, and
+   * its people (with everyone who has messaged it) are all owners now. Undefined for a session the portal does not hold.
+   * The merge on green asks it of every session on the request, so a member's message to the worker that armed it counts.
+   */
+  sessionGithubAuthority(sessionId: string): boolean | undefined {
+    if (!this.sessions.sessions.has(sessionId)) return undefined;
+    return this.launchedAuthority.get(sessionId) !== false && this.githubAuthority(this.sessions.get(sessionId).info);
+  }
+
+  private githubAuthority(info: SessionInfo): boolean {
+    const hand = this.orchestrators.requestsInHand(info.id);
+    const starting = this.store.work.get(this.startingFor.get(info.id) ?? '');
+    const items = starting ? [...hand, starting] : hand;
+    const people = [
+      info.requestedBy?.userId,
+      info.lastRequestedBy?.userId,
+      ...(this.drivers.get(info.id) ?? []),
+      this.tokenUserOf(info.id),
+      ...items.flatMap((w) => requestPeople(w, personForWork(this.cfg, w))),
+    ];
+    return githubAuthority({ cellMode: !!this.cfg.cellMode, people, payer: this.identity.systemPayer().userId, roleOf: (u) => this.identity.get(u)?.role });
+  }
+
   /**
    * Whose Claude pool and GitHub token a worker session's next process gets (w1031, w1076): the person of the requests it
    * has in hand (Orchestrators.sessionPersonOf), else undefined (the session's own requester).
@@ -4342,11 +4385,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * (a take-over, w1031). The restart keeps the conversation; only the account changes, at a turn boundary. Not while a
    * background task runs (a build the restart would kill): that process carries on, as before.
    */
-  private accountMove(s: SessionHandle): string | undefined {
+  private accountMove(s: SessionHandle, by?: string): string | undefined {
+    // w8934: everyone who has sent it a message counts from now on, before that message reaches its process.
+    if (by) this.noteDriver(s.info.id, by);
     const why = this.accountMoveWhy(s);
     // w8417: not while a night runs under it. Here and not in accountMoveWhy, which autoCompact also asks (its "about to
     // move" keeps a /compact off a used-up token, w1745), and only between turns, so the log names the move it holds.
-    if (why && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)')) return undefined;
+    if (why && why !== OWNER_ONLY_MOVE && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)')) return undefined;
     // w1745: remember the token it leaves, so the start that follows is logged as a switch (server/tokenSwitch.ts).
     if (why) this.accountMoving?.(s.info, why);
     return why;
@@ -4355,6 +4400,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private accountMoveWhy(s: SessionHandle): string | undefined {
     const i = s.info;
     if (i.kind === 'orchestrator') return this.orchestratorPoolMove(s);
+    // w8934: its process may change FF Factory's own repository, and a member now drives it (joined a request, took one
+    // over, or messaged it): it restarts with the guard's owner-only rule before this turn. Mid-turn, with background tasks
+    // running or under a night hold too: the member's message then waits (SessionManager.moveFor stops the process only
+    // between turns with nothing in the background), and the restart comes before it is delivered.
+    if (i.kind === 'worker' && i.machineId && s.live && this.launchedAuthority.get(i.id) === true && !this.githubAuthority(i))
+      return OWNER_ONLY_MOVE;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks) return undefined;
     // Its process runs on the dispatcher's token, now at its stop line (w1109): between turns it restarts on a token with
     // room (pickPool no longer hands that one to a worker), so a resume never runs another turn there. Never mid-turn:
@@ -7626,6 +7677,8 @@ A report is for a person who asked for one, and people want very few. File one w
     const run = machineRunEnv(this.cfg, m, { role: 'workers', requestedBy: info.requestedBy, sessionId: info.id, tokenUser: this.tokenUserOf(info.id) });
     this.launchedAs.set(info.id, run.account);
     this.launchedFor.set(info.id, run.person);
+    const authority = this.githubAuthority(info);
+    this.launchedAuthority.set(info.id, authority);
     const clone = this.mainCloneGrantOf(info, m);
     const cleanup = this.diskCleanupOf(info, m).length > 0;
     return {
@@ -7713,6 +7766,8 @@ A report is for a person who asked for one, and people want very few. File one w
         daemonReads: { dir: appDirOf(m), ...(m.root ? { root: m.root } : {}) },
         // w936: a request of this worker's was granted work in the machine's main clone (an older daemon ignores it).
         ...(clone ? { mainClone: { path: clone.path, requests: clone.requests } } : {}),
+        // w8934: a worker not driven only by owners of Final Factory changes nothing in FF Factory's own repository.
+        ...(authority ? {} : { ownerOnlyRepos: OWNER_ONLY_REPOS }),
         // w17: no whole-desktop capture, personal files, remote access or open servers (server/privacyGuard.ts).
         ...(privacyGuardsOn(this.cfg) ? { privacy: true } : {}),
       },

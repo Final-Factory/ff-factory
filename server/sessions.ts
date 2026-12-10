@@ -1826,7 +1826,7 @@ export class SessionManager {
    * Why a worker's live process must restart on another person's Claude tokens before its next turn (w1076: every turn on
    * a request runs on its person's tokens), or undefined. Set by Agents. Its messages wait meanwhile (moveFor).
    */
-  accountMove?: (s: SessionHandle) => string | undefined;
+  accountMove?: (s: SessionHandle, by?: string) => string | undefined;
   /**
    * Why a message to this agent must wait because its computer is on hold (w1376, config placement.hold), or undefined. Set by
    * Agents. It is checked first, before any restart or slot: nothing may start, resume or run again on a held computer. The
@@ -2031,8 +2031,9 @@ export class SessionManager {
    * same conversation. Mid-turn, that turn ends on the account it started on and the stop comes at its end (drain runs
    * on every turn end), so the message is never a turn of the old account's.
    */
-  private moveFor(s: SessionHandle): string | undefined {
-    const account = this.accountMove?.(s);
+  private moveFor(s: SessionHandle, by?: string): string | undefined {
+    // w8934: `by` is the person whose message waits on it, counted before that message reaches the process.
+    const account = this.accountMove?.(s, by);
     // w8703: or on its person's default model, when that is not the model its process started on.
     const model = account ? undefined : this.modelMove?.(s);
     // w1166: or on the FF Factory code its machine runs now, so its next turn has the current guard and system prompt.
@@ -2042,7 +2043,8 @@ export class SessionManager {
       return undefined;
     }
     const since = this.moving.get(s.info.id);
-    if (!isMidTurn(s.info) && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
+    // w8934: never while background tasks run (a restart would end them); the message waits until they end.
+    if (!isMidTurn(s.info) && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
       this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? 'on another model, its conversation kept' : "on its machine's FF Factory code"}: ${why}.` });
       s.stop(false);
@@ -2343,7 +2345,7 @@ export class SessionManager {
         free(() => this.notDelivered(q.id, orphan));
         continue;
       }
-      const restart = onHold ? undefined : this.moveFor(s);
+      const restart = onHold ? undefined : this.moveFor(s, q.requestedBy?.userId);
       // Its process may have been stopped for the restart: placement is read again.
       if (restart) this.placementChanged?.();
       // w3597: refused at its machine's agent cap: it waits for a turn to end there (requeueRefused) or CAP_REFUSED_HOLD_MS.
@@ -2484,7 +2486,7 @@ export class SessionManager {
     // so a stop or a restart in the middle loses none, and each goes after the compaction.
     const compacting = this.compactHold?.(s, true);
     if (compacting) return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: compacting, on: 'capacity', compaction: true });
-    const move = this.moveFor(s);
+    const move = this.moveFor(s, opts.requestedBy?.userId);
     if (move) return queue(move, 'capacity', true);
     // ALL RUNNING SLOTS BUSY (w384): the message waits and goes when a turn ends, instead of being refused. So does any
     // later message to a session that already has one waiting, so its messages keep their order.

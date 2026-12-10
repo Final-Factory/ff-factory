@@ -252,7 +252,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w8913 S5a (no bump): `cellSecrets` on hello (daemon to portal, optional), `cell_secret` (portal to daemon, new) and
 // `cell_secret_saved` (daemon to portal, new). An older daemon says no cellSecrets, so the portal sends it no secret and the
 // admin is told its daemon needs an update; an older portal drops the hello field and cell_secret_saved, and never sends one.
-const DECIDED = { protocol: 9, fingerprint: 'b2bfe9bb491483ae' };
+// w8934 (no bump): LaunchSpec.guard ownerOnlyRepos (portal to daemon, optional). An older daemon ignores it, so its member-driven
+// workers are not refused FF Factory pushes until it updates (the automatic update after a deploy); an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '4fea7ef3fc17a028' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
