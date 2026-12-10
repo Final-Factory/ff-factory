@@ -226,8 +226,10 @@ export const PROJECT_DEFAULTS: ProjectConfig = {
 };
 
 /** This portal's project with the defaults filled in. */
-export function projectOf(cfg: Partial<Pick<Config, 'project'>>): ProjectConfig {
-  return { ...PROJECT_DEFAULTS, ...cfg.project };
+export function projectOf(cfg: Partial<Pick<Config, 'project' | 'cellMode'>>): ProjectConfig {
+  // w8946: non-Final-Factory cells default community to false unless explicitly set true in config.json.
+  const communityDefault = cfg.cellMode && cfg.cellMode.project !== 'final-factory' ? false : PROJECT_DEFAULTS.community;
+  return { ...PROJECT_DEFAULTS, community: communityDefault, ...cfg.project };
 }
 
 /** w17: whether this portal's privacy guards are on (config privacyGuards; by default every factory but Final Factory). */
@@ -467,6 +469,15 @@ export interface Config {
    * (default 5) and when it is busy (default 60); between, it grows with the load.
    */
   timing?: { unavailableIdleMinutes?: number; unavailableBusyMinutes?: number };
+  /**
+   * w8946 (docs/multi-project.md §8.1 H4): hub-level switches for running Final Factory in its own project cell
+   * (`/p/final-factory/`) while the hub at `/` is portal-only. All default false (legacy pre-cutover behavior).
+   */
+  hub?: {
+    finalFactoryCell?: boolean;
+    forwardLegacyFinalFactory?: boolean;
+    forwardUnboundMcp?: boolean;
+  };
   masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string; branches?: string[] };
   /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default; culpritWorkflow, ffu's culprit.yml (w8162), is read beside it. */
   ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string; culpritWorkflow?: string };
@@ -1343,6 +1354,23 @@ export function checkCellMode(c: unknown): CellModeConfig | undefined {
 
 /** w8913: whether this portal runs as a project's cell (config cellMode); every §4.8 service checks it where it is built. */
 export const isCell = (cfg: Pick<Config, 'cellMode'>): boolean => !!cfg.cellMode;
+
+/** w8946 (H4): true when this process is the portal-only hub (Final Factory lives in its own cell). */
+export const isPortalOnlyHub = (cfg: Partial<Pick<Config, 'cellMode' | 'hub'>>): boolean => !cfg.cellMode && cfg.hub?.finalFactoryCell === true;
+
+/**
+ * w8946 (H4): whether Final-Factory-style project features (Max, FFBox provider, intake, bug threads, lab fixtures,
+ * batch reverts, master batch watch, ffu post-merge watch, CI test history, gate tuning) run in this process.
+ * - Legacy hub (pre-H4): true.
+ * - Portal-only hub (post-H4): false (those live in the final-factory cell).
+ * - Cell: true for `final-factory`, or when `config.project.community === true` is explicitly set; false for other cells.
+ */
+export function projectFeaturesOn(cfg: Partial<Pick<Config, 'cellMode' | 'hub' | 'project'>>): boolean {
+  if (isPortalOnlyHub(cfg)) return false;
+  if (!cfg.cellMode) return true;
+  if (cfg.cellMode.project === 'final-factory') return true;
+  return cfg.project?.community === true;
+}
 
 export function loadConfig(): Config {
   const file = configPath();
