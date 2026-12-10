@@ -3903,7 +3903,8 @@ export interface BuildHold {
 /**
  * The project as the web app shows it (config `project`, docs/project.md; w2932): `custom` when it is not Final Factory,
  * so the sidebar names it; `product` is the product's name there (w15); `community` false hides the Max and FFBox strip; `heading` and `suggestions` replace the
- * orchestrator page's empty state. Absent from a server older than the field.
+ * orchestrator page's empty state, and `timerExample` the Timers dialog's example (w8938): each is sent only when the
+ * project's config sets it, and shared/projectHome.ts holds what the page shows without one. Absent from a server older than the field.
  */
 export interface ProjectView {
   name: string;
@@ -3913,6 +3914,7 @@ export interface ProjectView {
   community: boolean;
   heading?: string;
   suggestions?: string[];
+  timerExample?: string;
 }
 
 export interface AppState {
