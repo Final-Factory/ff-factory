@@ -548,6 +548,8 @@ function checkVault(v: unknown): string | undefined {
 export interface LentClaude {
   id: string;
   name: string;
+  /** w8912: an Antigravity CLI sign-in is lent the same way; absent means claude (a hub older than w8912 sends none). */
+  kind?: LentKind;
   owner: string;
   email?: string;
   share: VaultShare;
@@ -555,6 +557,10 @@ export interface LentClaude {
   machines: string[];
   value: string;
 }
+
+/** The kinds the hub lends: a Claude token, and (w8912) an Antigravity CLI sign-in bundle. */
+export type LentKind = 'claude' | 'antigravity';
+export const LENT_KINDS: readonly LentKind[] = ['claude', 'antigravity'];
 
 /** What syncFromHub did, by entry name (never a value). problems: what it could not take, and why. */
 export interface HubSync {
@@ -850,10 +856,10 @@ export class Vault {
     if (!key || status.key !== 'loaded') return undefined;
     const out: LentClaude[] = [];
     for (const e of this.data.entries) {
-      if (e.kind !== 'claude' || e.disabled || e.fromHub || !e.owner || !same(e.owner, owner)) continue;
+      if (!(LENT_KINDS as readonly string[]).includes(e.kind) || e.disabled || e.fromHub || !e.owner || !same(e.owner, owner)) continue;
       const value = this.open(key, e);
       if (!value) return undefined;
-      out.push({ id: e.id, name: e.name, owner: e.owner, ...(e.email ? { email: e.email } : {}), share: e.share, roles: [...e.roles], machines: [...e.machines], value });
+      out.push({ id: e.id, name: e.name, ...(e.kind === 'claude' ? {} : { kind: e.kind as LentKind }), owner: e.owner, ...(e.email ? { email: e.email } : {}), share: e.share, roles: [...e.roles], machines: [...e.machines], value });
     }
     return out;
   }
@@ -881,11 +887,11 @@ export class Vault {
             ? 'listed twice'
             : !mayOwn(i.owner)
               ? `its owner ${i.owner} is not an owner of this project`
-              : valueProblem('claude', i.value);
+              : valueProblem(i.kind ?? 'claude', i.value);
       let grantWhy: string | undefined;
       if (!why) {
         try {
-          this.checkGrant({ kind: 'claude', owner: i.owner, share: i.share, roles: i.roles, machines: i.machines, ...(i.email ? { email: i.email } : {}) });
+          this.checkGrant({ kind: i.kind ?? 'claude', owner: i.owner, share: i.share, roles: i.roles, machines: i.machines, ...(i.email ? { email: i.email } : {}) });
         } catch (e) {
           grantWhy = (e as Error).message;
         }
@@ -900,7 +906,7 @@ export class Vault {
       take.push(i);
     }
     const unchanged = (e: VaultEntry, i: LentClaude) =>
-      e.fingerprint === fingerprintOf(i.value) && same(e.owner, i.owner) && (e.email ?? '') === (i.email ?? '') && e.share === i.share && e.roles.join() === i.roles.join() && e.machines.join() === i.machines.map((m) => m.toLowerCase()).join() && !e.disabled;
+      e.kind === (i.kind ?? 'claude') && e.fingerprint === fingerprintOf(i.value) && same(e.owner, i.owner) && (e.email ?? '') === (i.email ?? '') && e.share === i.share && e.roles.join() === i.roles.join() && e.machines.join() === i.machines.map((m) => m.toLowerCase()).join() && !e.disabled;
     // Nothing to write when every entry is as the hub has it (the hub sends again every ten minutes).
     this.reload();
     const now = this.data.entries.filter((e) => e.fromHub);
@@ -917,7 +923,7 @@ export class Vault {
         delete e.disabled;
       };
       const reseal = (e: VaultEntry, i: LentClaude) => {
-        Object.assign(e, { fingerprint: fingerprintOf(i.value), last4: lastFourOf('claude', i.value), rotatedAt: at, sealed: seal(key!, e, i.value), keyId: keyIdOf(key!) });
+        Object.assign(e, { fingerprint: fingerprintOf(i.value), last4: lastFourOf(i.kind ?? 'claude', i.value), rotatedAt: at, sealed: seal(key!, e, i.value), keyId: keyIdOf(key!) });
       };
       const wanted = new Set(take.map((i) => i.id));
       for (const e of [...this.data.entries]) {
@@ -949,8 +955,8 @@ export class Vault {
         // the hub lent under another id (a value moving between hub entries: the next push settles it) is left alone.
         e = this.data.entries.find((x) => x.fingerprint === fp);
         if (e) {
-          if (e.kind !== 'claude' || !same(e.owner, i.owner) || e.fromHub || e.disabled) {
-            out.problems.push(`${i.name}: its value is already here as ${e.name}, ${e.fromHub ? 'lent under another entry' : e.disabled ? 'switched off here' : `not ${i.owner}'s Claude entry`}`);
+          if (e.kind !== (i.kind ?? 'claude') || !same(e.owner, i.owner) || e.fromHub || e.disabled) {
+            out.problems.push(`${i.name}: its value is already here as ${e.name}, ${e.fromHub ? 'lent under another entry' : e.disabled ? 'switched off here' : `not ${i.owner}'s ${i.kind === 'antigravity' ? 'Antigravity' : 'Claude'} entry`}`);
             continue;
           }
           grant(e, i);
@@ -962,7 +968,7 @@ export class Vault {
         // older value, is taken over and given the hub's. Without that proof the pasted copy may be another account: it
         // stays, and the hub's entry is added beside it as <name>-hub.
         const named = this.data.entries.find((x) => x.name === i.name);
-        if (named && !named.fromHub && !named.disabled && named.kind === 'claude' && same(named.owner, i.owner) && !!named.email && !!i.email && same(named.email, i.email)) {
+        if (named && !named.fromHub && !named.disabled && named.kind === (i.kind ?? 'claude') && same(named.owner, i.owner) && !!named.email && !!i.email && same(named.email, i.email)) {
           reseal(named, i);
           grant(named, i);
           Object.assign(named, { fromHub: { id: i.id, adopted: true }, updatedAt: at });
@@ -974,7 +980,7 @@ export class Vault {
           out.problems.push(`${i.name}: the names ${i.name} and ${name} are both taken here`);
           continue;
         }
-        const meta: VaultEntryMeta = { id: randomBytes(4).toString('hex'), name, kind: 'claude', owner: i.owner, ...(i.email ? { email: i.email } : {}), share: i.share, roles: [...i.roles], machines: i.machines.map((m) => m.toLowerCase()), fromHub: { id: i.id }, fingerprint: fp, last4: lastFourOf('claude', i.value), createdAt: at, updatedAt: at };
+        const meta: VaultEntryMeta = { id: randomBytes(4).toString('hex'), name, kind: i.kind ?? 'claude', owner: i.owner, ...(i.email ? { email: i.email } : {}), share: i.share, roles: [...i.roles], machines: i.machines.map((m) => m.toLowerCase()), fromHub: { id: i.id }, fingerprint: fp, last4: lastFourOf(i.kind ?? 'claude', i.value), createdAt: at, updatedAt: at };
         this.data.entries.push({ ...meta, sealed: seal(key!, meta, i.value), keyId: keyIdOf(key!) });
         out.added.push(name);
       }

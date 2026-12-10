@@ -6,7 +6,7 @@
 // (auth.ts projectRole), so a default of "on" would reach every cell made later.
 import path from 'node:path';
 import { checkObject, readJsonCached, writeJsonDurable } from './durable.ts';
-import { VAULT_ROLES, type LentClaude } from './vault.ts';
+import { AGY_BUNDLE_MAX, LENT_KINDS, VAULT_ROLES, type LentClaude, type LentKind } from './vault.ts';
 
 export const LENDING_FILE = 'claude-lending.json';
 
@@ -117,12 +117,15 @@ export function checkLentBody(v: unknown): LentClaude[] | 'probe' | string {
     if (!x || typeof x !== 'object') return 'an entry is not an object';
     const o = x as Record<string, unknown>;
     const strs = (a: unknown) => Array.isArray(a) && a.length > 0 && a.length <= 64 && a.every((s) => typeof s === 'string' && s.length <= 64);
-    if (typeof o.id !== 'string' || typeof o.name !== 'string' || typeof o.owner !== 'string' || typeof o.value !== 'string' || o.value.length > 4096) return 'an entry lacks its id, name, owner or value';
+    // w8912: an Antigravity CLI sign-in is lent too; its value is the sign-in bundle (up to AGY_BUNDLE_MAX), a Claude token's at most 4096.
+    if (o.kind !== undefined && !(LENT_KINDS as readonly unknown[]).includes(o.kind)) return 'an entry of a kind that is not lent';
+    const kind = (o.kind ?? 'claude') as LentKind;
+    if (typeof o.id !== 'string' || typeof o.name !== 'string' || typeof o.owner !== 'string' || typeof o.value !== 'string' || o.value.length > (kind === 'antigravity' ? AGY_BUNDLE_MAX : 4096)) return 'an entry lacks its id, name, owner or value';
     if (o.share !== 'owner' && o.share !== 'anyone') return `${o.name.slice(0, 40)}: share is owner or anyone`;
     if (!strs(o.roles) || !(o.roles as string[]).every((r) => (VAULT_ROLES as readonly string[]).includes(r))) return `${o.name.slice(0, 40)}: malformed roles`;
     if (!strs(o.machines)) return `${o.name.slice(0, 40)}: malformed machines`;
     if (o.email !== undefined && (typeof o.email !== 'string' || o.email.length > 200)) return `${o.name.slice(0, 40)}: a malformed email`;
-    out.push({ id: o.id, name: o.name, owner: o.owner, ...(typeof o.email === 'string' && o.email ? { email: o.email } : {}), share: o.share, roles: o.roles as LentClaude['roles'], machines: o.machines as string[], value: o.value });
+    out.push({ id: o.id, name: o.name, ...(kind === 'claude' ? {} : { kind }), owner: o.owner, ...(typeof o.email === 'string' && o.email ? { email: o.email } : {}), share: o.share, roles: o.roles as LentClaude['roles'], machines: o.machines as string[], value: o.value });
   }
   return out;
 }

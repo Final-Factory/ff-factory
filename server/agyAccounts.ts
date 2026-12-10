@@ -538,7 +538,9 @@ export class AgyAccounts {
       }
       h.ok = true;
       const now = collectBundle(home);
-      if (now && now !== value && hasToken(now)) {
+      // w8912: a sign-in lent by the main portal (fromHub) is the hub's to refresh: its own check rotates it and the push
+      // brings the new files here, and a copy rotated here would only be put back by the next push.
+      if (now && now !== value && hasToken(now) && !entry.fromHub) {
         this.d.vault()?.rotate(entry.name, now);
         h.refreshed = true;
       }

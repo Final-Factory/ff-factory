@@ -1952,6 +1952,16 @@ may race on a refresh; that needs a lock or one sign-in per machine.
 ben, 2026-12-09 (w8926): an owner signs in to Claude once, on the main portal (the hub), and each project cell they own runs
 their orchestrator and workers on that account, with no token pasted into the cell's vault.
 
+**Antigravity CLI sign-ins go the same way** (w8912, 2026-12-10). An owner's enabled `antigravity` entries (section 16, a
+Google sign-in for agy) are lent with their Claude entries, by the same switch: `LentClaude.kind` is `antigravity` (absent
+means `claude`, so an older hub's push reads as before), the cell checks the bundle as `agyBundleProblem` does (up to
+`AGY_BUNDLE_MAX`, where a Claude token keeps its 4096 limit) and keeps it as an `antigravity` entry with `fromHub`, and the
+cell's agy runs (`Vault.agyFor`, config `agentProvider`) take it like one signed in there. So Ben signs in to Google once, on
+the hub, and a project cell he lends to (Wingman) runs on it. Like a Claude entry it keeps the hub's `share`: an `owner`
+sign-in serves only its owner's sessions (`agyFor` takes the session's person, not their Claude pool setting), so another
+member's agy runs there need their own sign-in or one shared with anyone. A cell on code older than w8912 refuses a push
+carrying one (a bundle is over its 4096 limit) and keeps what it had until it updates.
+
 **What goes where** (`server/claudeLending.ts`, `Vault.lendable`, `Vault.syncFromHub`):
 
 - The hub keeps each person's choice per project in `data/claude-lending.json` (`{version: 1, choices: {person: {project:
