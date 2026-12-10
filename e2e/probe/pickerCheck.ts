@@ -12,9 +12,9 @@ export const PICKER_HUB = 'restart the portal';
  * CI's (e2e/pickerProbe.spec.ts). A probe login's router asks no model (server/masterRouter.ts PROBE_WHY), so a message the
  * rules cannot place gets the panel; its orchestrator never runs (server/probeChat.ts), so nothing is spent.
  *
- * `PICKER_ASK` with "Any project": the panel shows, "All projects (the portal)" first and recommended, no project button
+ * `PICKER_ASK` with "Any project": the panel shows, "FF Factory (the portal)" first and recommended, no project button
  * highlighted, the whole message shown and not clipped; Cancel puts the words back in the box. `PICKER_HUB`: no panel,
- * sent to the hub (`hub` is its name), and the probe's reply comes back.
+ * sent to the portal's own entry at the hub (`hub` is its name, FF Factory since w8945), and the probe's reply comes back.
  */
 export async function pickerCheck(page: Page, o: { hub: string; still: (name: string) => Promise<void> }) {
   await page.goto('/');
@@ -38,7 +38,7 @@ export async function pickerCheck(page: Page, o: { hub: string; still: (name: st
   const choices = ask.locator('.master-ask-choices button');
   await expect(choices.first(), 'the portal is the first choice').toHaveAttribute('data-testid', 'master-ask-portal');
   const portal = page.getByTestId('master-ask-portal');
-  await expect(portal, 'the portal choice is recommended').toHaveText(/All projects \(the portal\).*recommended/);
+  await expect(portal, 'the portal choice is recommended').toHaveText(/FF Factory \(the portal\).*recommended/);
   await expect(portal, 'the portal choice is the highlighted one').toHaveClass(/btn-primary/);
   const projects = ask.locator('.master-ask-choices [data-testid^="master-ask-"]:not([data-testid="master-ask-portal"])');
   expect(await projects.count(), 'the projects are offered too').toBeGreaterThan(0);
@@ -57,7 +57,8 @@ export async function pickerCheck(page: Page, o: { hub: string; still: (name: st
   await expect(page.getByTestId('master-sent'), 'a portal message goes straight to the hub').toContainText(o.hub, { timeout: 30_000 });
   await expect(ask, 'no panel for a portal message').toHaveCount(0);
   const lines = page.getByTestId('master-lines');
-  await expect(lines.locator('[data-testid^="master-line-final-factory-"]', { hasText: PICKER_HUB }).last(), "it comes back as the person's line").toBeVisible({ timeout: 20_000 });
-  await expect(lines.locator('[data-testid^="master-line-final-factory-"]', { hasText: PROBE_REPLY }).last(), "the probe's reply follows").toBeVisible({ timeout: 20_000 });
+  // w8945: the portal's own entry, its ledger and the person's FF Factory chat at the hub.
+  await expect(lines.locator('[data-testid^="master-line-portal-"]', { hasText: PICKER_HUB }).last(), "it comes back as the person's line").toBeVisible({ timeout: 20_000 });
+  await expect(lines.locator('[data-testid^="master-line-portal-"]', { hasText: PROBE_REPLY }).last(), "the probe's reply follows").toBeVisible({ timeout: 20_000 });
   await o.still('hub');
 }

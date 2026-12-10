@@ -284,7 +284,8 @@ No new hub-level ledger. Why (sourced from the code, 2026-12-09):
 - A second ledger would need a second dispatcher, its own machines and sandboxes view and its own close rules, and would
   split FF Factory's history in two. Nothing it would buy is asked for.
 
-What w8931 added:
+What w8931 added (w8945 since moved the portal's work out of the hub's project into the portal's own ledger, with the
+"FF Factory" entry and a portal chat for each portal owner, and the gate reads the portal grant: docs/multi-project.md §8.1 H3):
 
 - **The router** marks the hub's project "portal-wide work goes here" for a caller who is an owner there (an admin is one),
   set by the route from the caller's grants, never from the body. A message that names FF Factory (`FF Factory`,
@@ -359,7 +360,7 @@ so it asked a worker.
   Antigravity, OpenAI), machines and people. Bare "model", "plan" or "agent" are left out on purpose: those words come up in
   project work too. When the model router's one pick is the portal's own project, it counts as sure.
 - **The panel** (`web/src/components/MasterView.tsx`). When the router still asks, a person who holds the portal project
-  gets an **All projects (the portal)** choice first. It is marked recommended whenever the router leans to the portal (its
+  gets an **FF Factory (the portal)** choice first. It is marked recommended whenever the router leans to the portal (its
   pick, or "portal" in its reason; `portalLean`). No project button is highlighted as the default, and Final Factory is just
   one of them. The reason and the quoted message wrap in full, scrolling past 9 lines, with no ellipsis.
 - **A routing check: `GET /api/master/route?text=<message>`** answers where the All projects chat would send that message

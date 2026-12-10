@@ -16,7 +16,7 @@ test.describe('owner probe', () => {
   test.use({ serviceWorkers: 'block' });
   test('an owner probe sees the portal first in the Which project panel, and a portal message goes to the hub', async ({ page }) => {
     await signIn(page, OWNER_PROBE, OWNER_PROBE_PASSWORD);
-    await pickerCheck(page, { hub: 'Final Factory', still: async () => undefined });
+    await pickerCheck(page, { hub: 'FF Factory', still: async () => undefined });
     // Nothing was started for it: its own orchestrator stays as it was made.
     const r = await page.request.post('/api/for-me/orchestrator', { data: {} });
     expect(r.status()).toBe(200);

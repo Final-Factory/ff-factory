@@ -173,7 +173,7 @@ if (sub === 'list') {
   let failed: string | undefined;
   try {
     const password = randomBytes(24).toString('base64url');
-    await auth.setUser(name, password, { displayName: 'w8913 probe', probe: true }, { projects: Object.fromEntries(ids.map((id) => [id, id === owner ? ('owner' as const) : ('member' as const)])) });
+    await auth.setUser(name, password, { displayName: 'w8913 probe', probe: true }, { ...(owner === HUB_PROJECT ? { portal: true } : {}), projects: Object.fromEntries(ids.map((id) => [id, id === owner ? ('owner' as const) : ('member' as const)])) });
     const devices = new Devices(cfg.dataDir);
     // w8939: an owner probe's browser is approved here before it signs in, so owner device approval neither holds it
     // nor tells the owners; the record goes with the login.
