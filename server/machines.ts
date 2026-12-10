@@ -33,7 +33,7 @@ import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
 import { lightName } from '../machine/lightFolders.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
-import { ownersOf, resumableSessions, type SessionOwner } from './resumable.ts';
+import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
 import { liveLostNote, movedNote, savedNote } from './placeAgain.ts';
 import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
@@ -45,7 +45,7 @@ import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
 import type { BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
-import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, WORK_OPEN } from '../shared/types.ts';
+import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { checkStringMap, readJsonDurable, writeJsonDurable } from './durable.ts';
@@ -3072,37 +3072,48 @@ export class MachineManager {
     if (late.length) sessions = [...sessions, ...late.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqNow(sid) ?? 0 }))];
     // A worker root install (w513) whose record has no pool of its own yet keeps daemon.json's until its hello says it.
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
-    const resumable = this.resumableOf(m);
-    const wakes = this.wakesOf(m);
-    const owners = this.ownersOfMachine(m);
-    this.sentResumable.set(m.id, resumableKey(resumable, wakes, owners));
+    const { ids: resumable, wakes, owners, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
+    this.sentResumable.set(m.id, key);
     return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
   private readonly sentResumable = new Map<string, string>();
 
-  /** A machine's sessions that a request or a pending check-in still waits for: their temp folders survive a stop (server/resumable.ts, w1097, w2987). */
-  private resumableOf(m: Machine): string[] {
-    return resumableSessions(m.sessionIds.filter((sid) => this.store.sessions.has(sid)), this.store.work.values(), Date.now(), Object.keys(this.wakesOf(m)));
+  /**
+   * What a machine's daemon is told of its sessions: the resumable ones, their check-ins and their owners, with the key that
+   * says whether it was told the same before. `index` is one read of the ledger (server/resumable.ts resumableIndex), made by
+   * the caller for this call only and shared by every machine it asks for (w8938): nothing here is kept between two calls.
+   */
+  private resumableNow(m: Machine, index: ResumableIndex) {
+    const wakes = this.wakesOf(m, index);
+    const ids = this.resumableOf(m, index, wakes);
+    const owners = this.ownersOfMachine(m, index);
+    return { ids, wakes, owners, key: resumableKey(ids, wakes, owners) };
+  }
+
+  /** A machine's sessions that a request or a pending check-in (`wakes`, wakesOf) still waits for: their temp folders survive a stop (server/resumable.ts, w1097, w2987). */
+  private resumableOf(m: Machine, index: ResumableIndex, wakes: Record<string, string>): string[] {
+    return resumableIn(index, m.sessionIds.filter((sid) => this.store.sessions.has(sid)), Object.keys(wakes));
   }
 
   /** The machine's sessions with a request not yet closed, and the requests they are on (w1379): what `ff-leftovers folders` checks a delete against. */
-  private ownersOfMachine(m: Machine): Record<string, SessionOwner> {
+  private ownersOfMachine(m: Machine, index: ResumableIndex): Record<string, SessionOwner> {
     const sessions = m.sessionIds.flatMap((sid) => {
       const info = this.store.sessions.get(sid);
       return info ? [{ id: sid, machineSandbox: info.machineSandbox }] : [];
     });
-    return ownersOf(sessions, this.store.work.values());
+    return ownersIn(index, sessions);
   }
 
   /**
    * The pending wake_me check-ins of a machine's sessions (w1196): its daemon keeps what they left running until then. A
    * check-in a block holds on an open request (heldCheckIns, w829) counts too (w3120): it still says when the worker's own
    * job ends, and without it a stopped worker that is not its blocked request's newest counted as one no request waits
-   * for, so the sweep ended 738652d6's 24 h soak 2 min after w2895's block cancelled its check-in.
+   * for, so the sweep ended 738652d6's 24 h soak 2 min after w2895's block cancelled its check-in. The held ones come from
+   * the caller's read of the ledger (`index.held`: those of the requests that still wait, in ledger order).
    */
-  private wakesOf(m: Machine): Record<string, string> {
+  private wakesOf(m: Machine, index: ResumableIndex): Record<string, string> {
     const out: Record<string, string> = {};
     const mine = new Set(m.sessionIds);
     const later = (sid: string, at: string) => {
@@ -3114,22 +3125,22 @@ export class MachineManager {
       const at = this.store.sessions.get(sid)?.wakeAt;
       if (at) out[sid] = at;
     }
-    for (const w of this.store.work.values()) {
-      if (!w.heldCheckIns || w.status === 'merged' || !(WORK_OPEN.includes(w.status) || w.status === 'stalled')) continue;
-      for (const h of w.heldCheckIns) if (!h.resume && mine.has(h.session) && this.store.sessions.has(h.session)) later(h.session, h.at);
-    }
+    for (const h of index.held) if (mine.has(h.session) && this.store.sessions.has(h.session)) later(h.session, h.at);
     return out;
   }
 
-  /** Tell every connected daemon whose resumable set changed (a request closed, a worker linked; each heartbeat). */
+  /**
+   * Tell every connected daemon whose resumable set changed (a request closed, a worker linked; each heartbeat). w8938: the
+   * ledger is read once for all of them (resumableIndex), not four times for each: nothing in this loop changes a request, a
+   * session or a machine's record, so every computer gets what its own read would have said.
+   */
   private pushResumable() {
+    let index: ResumableIndex | undefined;
     for (const [id, link] of this.links) {
       const m = this.store.machines.get(id);
       if (!m) continue;
-      const ids = this.resumableOf(m);
-      const wakes = this.wakesOf(m);
-      const owners = this.ownersOfMachine(m);
-      const key = resumableKey(ids, wakes, owners);
+      index ??= resumableIndex(this.store.work.values());
+      const { ids, wakes, owners, key } = this.resumableNow(m, index);
       if (this.sentResumable.get(id) === key) continue;
       this.sentResumable.set(id, key);
       link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners } satisfies ToDaemon));
