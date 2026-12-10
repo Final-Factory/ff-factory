@@ -171,7 +171,7 @@ it.
   the project chat (web/src/components/Transcript.tsx): no chrome on each line. A project's name and initials
   head a run of its messages and show again only when the speaker changes or after a 15-minute gap; the gap draws the
   project chat's time divider. Your own bubble says "to <project> · time" under it. Reply is the project chat's floating
-  round button on the message (hover; on a phone a tap lights the message and shows Reply at its foot) and locks To to that project. For you shows again: the hub
+  round button on the message (hover; on a phone a tap lights the message and shows a labelled Reply at its foot) and locks To to that project. For you shows again: the hub
   sends it as the line's `forYou` flag (shared/forMe.ts strips the mark from the text), which round 1 never read.
   Three directions were mocked (project-chat runs, a group chat with avatars and bubbles, a card per project); the
   runs were picked as the calmest and the closest to the chat Ben called nice, and bubbles crowd tables and code on a

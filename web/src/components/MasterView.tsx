@@ -372,6 +372,7 @@ const MasterLine = memo(function MasterLine({ l, head, onReply }: { l: Line; hea
           }}
         >
           <Icon name="reply" size={16} />
+          <span className="master-reply-label">Reply</span>
         </button>
       </div>
       {(head || forYou) && (
