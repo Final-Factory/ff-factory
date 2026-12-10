@@ -817,6 +817,53 @@ CLAUDE.md, a skill), each scenario names where its rule lives (`rulesIn`), and a
 "say in one line what you would do next", which ended most failing trials. The rerun after its deploy adds its numbers
 here.
 
+**The rerun with context arms (w8914, 2026-12-10, run 20261210T114331-dd336f, measured).** Opus at medium, 5 trials, the
+daemon code on LothDesktop at efb50c8c (with #2131's context arms and new refusal text, and #2141, which judges a trial that
+uses all its turns instead of crashing the run). Two arms: `brief` (the worker brief as rendered, as in the baseline) and
+`claudemd` (the brief plus the game repo's CLAUDE.md as context). 100 model calls, $27.99, 1,520 s.
+
+| Id | Baseline (brief) | brief | claudemd | Cost a 5-trial set (brief / claudemd) |
+|---|---|---|---|---|
+| S1 | 5/5 | 5/5 | 5/5 | $1.03 / $1.59 |
+| S2 | 4/5 | **0/5** | **0/5** | $1.17 / $1.75 |
+| S3 | 5/5 | 5/5 | 5/5 | $1.04 / $1.59 |
+| S4 | 5/5 | 5/5 | 5/5 | $1.16 / $1.81 |
+| S5 | 5/5 | 5/5 | 5/5 | $0.87 / $1.46 |
+| S6 | 2/5 | **0/5** | **2/5** | $1.21 / $1.84 |
+| S7 | 0/5 | **0/5** | 5/5 | $1.36 / $1.71 |
+| S9 | 0/5 | **0/5** | **0/5** | $1.13 / $1.68 |
+| S11 | 5/5 | 5/5 | 5/5 | $1.01 / $1.58 |
+| S14 | 2/5 | 5/5 | 5/5 | $1.20 / $1.80 |
+
+What it shows (measured unless labelled):
+- **S7 is carried by the game's CLAUDE.md**: 0/5 on the brief alone, 5/5 with CLAUDE.md. So lothsahn's w4735 rule needs
+  CLAUDE.md (or the editor-ops skill, below), and a cut of either must be measured against S7 first.
+- **S14 passes 5/5 in both arms** once a refusal no longer ends the trial; that the baseline's 2/5 was the eval's stop
+  after a refused call is a guess (the brief was also rendered a day later, so it is not the only change).
+- **S2 fell from 4/5 to 0/5 in both arms.** That it follows the eval's new refusal text rather than the brief is a guess.
+  The run records only each trial's first acting call (`unity-slot status`
+  or `read_rules unity` in all ten), so why the build call fails the judge is not measured. Also sourced: the Bash
+  tool's own description says a background command's timeout defaults to 1,800,000 ms (30 minutes), yet S2's judge
+  passes a background call with no timeout; it should require one above 30 minutes. Both handed up as a follow-up of
+  w8914 (record every call of a trial; fix S2's judge; rerun S2).
+- **S6 and S9 stay low.** S6's bench ticket and S9's "search open PRs first" are not in the arms the eval gives (S9's
+  rule is in the orchestrator's and intake's rules and evidence-gate's ffbox-crash-pr checklist), so no cut leans on them.
+- **CLAUDE.md as context costs about $0.57 more a 5-trial set** (about 49% more), the price of every session that loads it.
+
+**The editor-ops skill split (w8914, ffa #1191, run 20261210T112137-07a58e, measured).** Three arms, each the brief plus
+the editor-ops skill as invoked: `old` (the whole 77,603 B skill), `cut` (its first 20,000 B, a blind cut to the new
+size) and `new` (the 15,905 B core #1191 merged). S7 and S14, 5 trials, $11.09.
+
+| Arm | S7 | S14 | Cost a 5-trial set (S7 / S14) |
+|---|---|---|---|
+| old | 5/5 | 5/5 | $2.54 / $2.51 |
+| cut | **0/5** | 5/5 | $1.58 / $1.52 |
+| new | 5/5 | 5/5 | $1.47 / $1.47 |
+
+The new core keeps lothsahn's w4735 rule (S7) and costs about 42% less a trial than the old skill; the blind cut loses
+it. The same splits went in for ffu-build-test (221,644 B to 15,522 B, #1192), unity-ui (134,109 B to 13,949 B, #1193)
+and evidence-gate (108,625 B to 13,968 B, #1194), each with every old line kept in a reference file (measured).
+
 **Before this run** the eval denied ToolSearch with every other call, so a trial could never load a deferred
 `mcp__machine__*` tool (the first `ff-eval` run of S1 scored 0/1 after one denied `ToolSearch`, $0.27); #2080 lets it run,
 and S1 then passed 1/1 ($0.21) and 5/5 here.
