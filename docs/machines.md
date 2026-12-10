@@ -1817,7 +1817,10 @@ row per sandbox (label, branch, editor, a **FREE** badge) with its agents under 
 page (`#/overview`) shows the same as one card per computer. A machine sandbox has its own page,
 `#/machine/<machine>/sandbox/<id>`: its agents as tabs, its editor (start, stop, the log read through the daemon), its
 git state and a branch switch (`POST /api/machines/<machine>/sandboxes/<id>/unity`, `GET …/unity-log`,
-`POST …/switch-branch`). The machine's own page (from its Overview card) shows its daemon, folders and sandboxes, and
+`POST …/switch-branch`). The machine's own page (`#/machine/<machine>`, from its Overview card) is titled with the
+computer's name, its label beside its state when it has one (w8938: it was titled with the label, so a computer
+without one read "Unused"), and lists its sandboxes as the Overview's rows, each a link to the sandbox's page, the
+free ones too (`ComputerPlaces` in `web/src/components/Fleet.tsx`). Its details show its daemon, folders and sandboxes, and
 its running agents against its agent cap; a machine's main clone takes no editor, branch or gallery command from the
 portal (`unity` and `switch_branch` with a machine alone are refused, and the daemon lists no images there).
 

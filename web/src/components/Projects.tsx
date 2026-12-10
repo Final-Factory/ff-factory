@@ -309,10 +309,19 @@ export function PeopleSettings() {
   const [busy, setBusy] = useState<string | null>(null);
   const [link, setLink] = useState<PersonLink | null>(null);
   const [draft, setDraft] = useState<{ username: string; displayName: string; projects: Record<string, UserRole> }>({ username: '', displayName: '', projects: {} });
+  // A grant can move a login between the hub's users file and people.json, and the server lists each file in turn: keep the
+  // order this sheet first showed, so a ticked box never slides another person's card under the pointer (w8944).
+  const order = useRef<string[]>([]);
   const load = () =>
     api
       .people()
-      .then(setView)
+      .then((v) => {
+        const pos = new Map(order.current.map((id, i) => [id, i]));
+        const rank = (id: string, i: number) => pos.get(id) ?? order.current.length + i;
+        const people = v.people.map((a, i) => ({ a, r: rank(a.userId, i) })).sort((x, y) => x.r - y.r).map((x) => x.a);
+        order.current = people.map((a) => a.userId);
+        setView({ ...v, people });
+      })
       .catch((e) => {
         if (e instanceof ApiError && (e.status === 403 || e.status === 404)) setView(null);
         else toastError(e);

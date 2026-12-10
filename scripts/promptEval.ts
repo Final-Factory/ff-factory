@@ -114,6 +114,7 @@ async function trial(append: string, toolDefs: { name: string; description: stri
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 240_000);
   let usage = { input: 0, output: 0, cost: 0 };
+  let ended = 'done';
   try {
     const q = query({
       prompt,
@@ -144,11 +145,12 @@ async function trial(append: string, toolDefs: { name: string; description: stri
     // A trial that uses all its turns ends with an error result the SDK throws after it (w8914: eval-r4 stopped at S6,
     // since the refusal text keeps the model making calls). The calls it made are the trial; judge them.
     if (!abort.signal.aborted && !/maximum number of turns/i.test(String(e))) throw e;
+    ended = abort.signal.aborted ? 'timeout' : 'turns';
   } finally {
     clearTimeout(timer);
     fs.rmSync(cwd, { recursive: true, force: true });
   }
-  return { calls, usage };
+  return { calls, usage, ended };
 }
 
 const rendered = render();
@@ -161,23 +163,28 @@ const arms: [string, string][] = all('arm').length
   ? all('arm').map((a) => [a.split('=')[0], fs.readFileSync(a.slice(a.indexOf('=') + 1), 'utf8')])
   : [['current', rendered.brief]];
 const scenarios = SCENARIOS.filter((s) => !only.length || only.includes(s.id));
-const results: Record<string, Record<string, { pass: number; of: number; calls: number; cost: number; firsts: string[] }>> = {};
+/** One trial as --json keeps it (w8975): its verdict, how it ended (done, out of its turns, timed out) and every call it
+ * made, each input capped, so a failing judge can be read without running it again. */
+type Run = { ok: boolean; ended: string; calls: { tool: string; input: string }[] };
+const CAP = 600;
+const results: Record<string, Record<string, { pass: number; of: number; calls: number; cost: number; firsts: string[]; runs: Run[] }>> = {};
 let bad = 0;
 for (const [arm, raw] of arms) {
   results[arm] = {};
   const { append, context } = splitArm(raw);
   if (context.length) console.log(`${arm}: with ${context.map((c) => `${c.label} (${Buffer.byteLength(c.text)} B)`).join(', ')}`);
   for (const s of scenarios) {
-    const r = { pass: 0, of: 0, calls: 0, cost: 0, firsts: [] as string[] };
+    const r = { pass: 0, of: 0, calls: 0, cost: 0, firsts: [] as string[], runs: [] as Run[] };
     for (let n = 0; n < trials; n++) {
-      const { calls, usage } = await trial(append, rendered.tools, withContext(s.prompt, context));
+      const { calls, usage, ended } = await trial(append, rendered.tools, withContext(s.prompt, context));
       const ok = s.judge(calls);
       r.of++;
       if (ok) r.pass++;
       r.calls += calls.length;
       r.cost += usage.cost;
       const act = calls.filter((c) => !LOADS.has(c.tool))[0];
-      r.firsts.push(`${ok ? 'pass' : 'FAIL'} ${act ? `${act.tool} ${JSON.stringify(act.input).slice(0, 140)}` : '(no action)'}`);
+      r.runs.push({ ok, ended, calls: calls.map((c) => ({ tool: c.tool, input: JSON.stringify(c.input).slice(0, CAP) })) });
+      r.firsts.push(`${ok ? 'pass' : 'FAIL'}${ended === 'done' ? '' : ` (${ended === 'turns' ? 'out of turns' : 'timed out'}, ${calls.length} calls)`} ${act ? `${act.tool} ${JSON.stringify(act.input).slice(0, 140)}` : '(no action)'}`);
     }
     results[arm][s.id] = r;
     if (r.pass * 2 < r.of) bad++;

@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import type { AppState, LiveViewInfo, Machine, MachineSandbox, MachineStats, ServerEvent, SessionInfo, SystemStats, WorkItem } from '../shared/types.ts';
-import { expect, isMobile, openSidebar, settle, signIn, test } from './fixtures.ts';
+import { expect, expectNoHorizontalOverflow, isMobile, openSidebar, settle, signIn, test } from './fixtures.ts';
 import { solidPng } from '../server/testLiveGame.ts';
 
 // The sidebar's computers and the Overview board (web/src/components/Fleet.tsx, shared/fleet.ts): BEAST, then
@@ -414,6 +414,51 @@ test('fleet: a machine sandbox has its own page: agents as tabs, Unity with its 
   // WebKit did not hand this fetch to the route mock in local runs (the real server answered "no machine"), so the
   // lines themselves are checked in Chromium.
   if (browserName === 'chromium') await expect(log.locator('.log-err')).toHaveText("error CS0103: The name 'Foo' does not exist");
+});
+
+// w8938: a computer's page was titled with its label, so one with no label read "Unused" and named no computer, and its
+// body was one sentence about its sandboxes with a link to none of them.
+test("fleet: a computer's page is titled with its name, and lists its sandboxes as links (w8938)", async ({ page }) => {
+  await fixedFleet(page, '#/machine/lothdesktop');
+  const panel = page.locator('.sb-panel');
+  await expect(panel.locator('.ph-name')).toHaveText('LothDesktop');
+  // Its label stands beside its state, on a phone too.
+  await expect(panel.getByTestId('machine-purpose')).toContainText('Spec 075 nightly e2e');
+  await expect(panel.getByTestId('machine-purpose')).toBeVisible();
+  const places = panel.getByTestId('machine-places');
+  // Over two rows "1/3 sandboxes" read as a wrong count: the page says what the rows show, and the room left.
+  await expect(places.getByTestId('machine-capacity')).toHaveText('1 in use, 1 free · room for 1 more · 1 of 2 Unity editors');
+  // Every sandbox is a row, the free one too, with the agents at work in it.
+  await expect(places.getByTestId('fl-sandbox-row')).toHaveCount(2);
+  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb1')).toContainText('Nightly e2e: Windows leg');
+  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb2').locator('.fl-free')).toBeVisible();
+  // The editor's state stands in words at each row's end, the free one's too, where a phone does not cut it; the line
+  // under the name no longer repeats it (a critic: a grey "UNITY" beside "Unity off" claimed nothing a person could read).
+  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb1').locator('.fl-unity')).toHaveText('Unity running');
+  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb2').locator('.fl-unity')).toHaveText('Unity off');
+  for (const sb of ['sb1', 'sb2']) {
+    const row = places.getByTestId(`fl-sandbox-lothdesktop/${sb}`).getByTestId('fl-sandbox-row');
+    await expect(row.locator('.row-sub')).not.toContainText('Unity');
+    expect(await row.locator('.fl-unity').evaluate((e) => e.scrollWidth <= e.clientWidth + 1), `${sb}: its editor state is cut`).toBe(true);
+  }
+  await expectNoHorizontalOverflow(page);
+  await proof(page, 'computer-page');
+  // A row opens the sandbox's own page.
+  await places.getByTestId('fl-sandbox-lothdesktop/sb2').getByTestId('fl-sandbox-row').click();
+  await expect(page).toHaveURL(/#\/machine\/lothdesktop\/sandbox\/sb2$/);
+
+  // A computer with no label and no sandboxes: its name, never "Unused", and the page says by name that it has none.
+  await page.goto('/#/machine/m3');
+  await expect(panel.locator('.ph-name')).toHaveText('m3');
+  await expect(panel.locator('.ph-name')).not.toHaveClass(/is-unused/);
+  await expect(panel.getByTestId('machine-purpose')).toHaveCount(0);
+  await expect(panel.getByTestId('machine-no-places')).toContainText('m3 has no sandboxes, so it takes no workers.');
+  // An offline computer's page says since when, on a phone too, and what that means (a critic: "Offline" alone was a dead end).
+  await expect(panel.getByTestId('machine-last-seen')).toHaveText(/last seen 3h ago/);
+  await expect(panel.getByTestId('machine-last-seen')).toBeVisible();
+  await expect(panel.getByTestId('machine-no-places')).toContainText('It is offline: nothing starts on m3 until it connects again.');
+  await expect(panel.getByTestId('machine-places')).toHaveCount(0);
+  await proof(page, 'computer-page-none');
 });
 
 test('fleet: the machine sandbox routes answer, and name what is missing', async ({ page }) => {

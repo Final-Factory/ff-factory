@@ -368,7 +368,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
   const orch = app.sessions.find((s) => s.id === app.orchestratorId);
   if (route.view === 'chat') {
     // Someone else's own orchestrator, read only; your own is the home page.
-    const s = app.sessions.find((x) => x.kind === 'orchestrator' && x.orchestratorRole === 'personal' && x.requestedBy?.userId.toLowerCase() === route.userId.toLowerCase());
+    const s = app.sessions.find((x) => x.kind === 'orchestrator' && x.orchestratorRole === 'personal' && !x.portal && x.requestedBy?.userId.toLowerCase() === route.userId.toLowerCase());
     if (!s) return { node: <Missing what="conversation" />, layout: 'single', title: 'Not found' };
     if (s.id === app.orchestratorId) return home(app, wide);
     return { layout: 'single', title: s.title, node: <OrchestratorView key={s.id} session={s} readOnly /> };
@@ -404,7 +404,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
     if (wide) {
       return {
         layout: 'split',
-        title: displayName(m),
+        title: m.name ?? m.id,
         node: (
           <>
             <OrchestratorView session={orch} compact />
@@ -413,7 +413,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
         ),
       };
     }
-    return { layout: 'single', title: displayName(m), node: panel };
+    return { layout: 'single', title: m.name ?? m.id, node: panel };
   }
   if (route.view === 'msandbox') {
     const m = app.machines.find((x) => x.id === route.machineId);

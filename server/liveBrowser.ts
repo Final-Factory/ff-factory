@@ -45,6 +45,8 @@ export function storageState(base: string, cookie: string) {
 
 interface JsonResult {
   status?: string;
+  /** What the script printed: a `measured: ...` line is shown with the checks (w8913: a tab switch's time). */
+  stdout?: { text?: string }[];
   error?: { message?: string };
   errors?: { message?: string }[];
 }
@@ -82,6 +84,10 @@ export function reportChecks(report: JsonReport): ProbeCheck[] {
         const why = firstLine(last?.error?.message ?? last?.errors?.[0]?.message);
         const ok = status === 'passed' || status === 'skipped';
         out.push({ what: `browser, ${t.projectName ?? '?'}: ${spec.title ?? '?'}`, want: 'passed', got: `${status}${!ok && why ? `: ${why}` : ''}`, ok });
+        for (const line of (last?.stdout ?? []).flatMap((o) => (o.text ?? '').split('\n'))) {
+          const m = /^measured: (.+)$/.exec(line.replace(ANSI, '').trim());
+          if (m) out.push({ what: `browser, ${t.projectName ?? '?'}: measured`, want: 'a number', got: m[1].slice(0, 300), ok: true });
+        }
       }
     }
     for (const c of s.suites ?? []) walk(c);

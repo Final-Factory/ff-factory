@@ -7,11 +7,11 @@ import { EventEmitter } from 'node:events';
 import { setQueryForTesting } from './sessions.ts';
 import { Auth } from './auth.ts';
 import { BEN, PEOPLE, setup } from './orchestratorsTestKit.ts';
-import { PROBE_ANSWERED, PROBE_OPTIONS, PROBE_QUESTION, PROBE_REPLY, isProbeLogin } from './probeChat.ts';
+import { PROBE_ANSWERED, PROBE_OPTIONS, PROBE_QUESTION, PROBE_REPLY, goneProbeChats, isProbeLogin } from './probeChat.ts';
 import { PROBE_STILLS_DIR, serveProbeStills } from './probeStills.ts';
 import { LIVE_DIR, liveScript, reportChecks, runLive, storageState } from './liveBrowser.ts';
 import { ASK_TOOL } from '../shared/ask.ts';
-import type { Requester, TranscriptEvent } from '../shared/types.ts';
+import type { Requester, SessionInfo, TranscriptEvent } from '../shared/types.ts';
 
 /** w8927: `fffctl user probe --browser` (server/liveBrowser.ts): the probe login's chat, its stills, the browser run. */
 
@@ -59,6 +59,22 @@ test("a probe login's own orchestrator never starts: its message gets the probe'
   assert.ok(!['starting', 'running'].includes(env.sessions.get(sid).info.status), env.sessions.get(sid).info.status);
   // A person's own login is not a probe: Ben's message goes to a real orchestrator (here, the stub that refuses).
   assert.equal(isProbeLogin(BEN.userId), false);
+});
+
+// w8913: a cell drops its chats of probe logins the hub no longer lists (stills on 3c0d870 showed old ones in four sidebars).
+test("a cell's chats of probe logins go once the hub's people list no longer names them; nobody else's do", () => {
+  const chat = (id: string, userId: string | undefined, role: SessionInfo['orchestratorRole'] = 'personal') =>
+    ({ id, kind: 'orchestrator', orchestratorRole: role, requestedBy: userId ? { userId, displayName: 'w8913 probe' } : undefined }) as SessionInfo;
+  const sessions = [
+    chat('old-probe', 'probe-0a1b2c3d'),
+    chat('live-probe', 'probe-11112222'),
+    chat('ben', 'ben'),
+    chat('gone-person', 'scott'),
+    chat('dispatcher', undefined, 'dispatcher'),
+    { id: 'worker', kind: 'agent', requestedBy: { userId: 'probe-0a1b2c3d', displayName: 'x' } } as unknown as SessionInfo,
+  ];
+  assert.deepEqual(goneProbeChats(sessions, new Set(['ben', 'probe-11112222'])), ['old-probe']);
+  assert.deepEqual(goneProbeChats(sessions, new Set(['ben', 'probe-0a1b2c3d', 'probe-11112222'])), []);
 });
 
 test('a probe-shaped name is reserved for fffctl user probe', async (t) => {
@@ -144,6 +160,24 @@ test("the browser gets the probe's session as a storage state, and each test of 
   assert.deepEqual(checks, [
     { what: 'browser, desktop: All projects', want: 'passed', got: 'passed', ok: true },
     { what: 'browser, phone: All projects', want: 'passed', got: 'failed: Error: final-factory: its card is on the Waiting list', ok: false },
+  ]);
+  // w8913: what the script printed as `measured: ...` is shown with its test's check; other output is not.
+  const timed = reportChecks({
+    suites: [
+      {
+        specs: [
+          {
+            title: 'tabs',
+            tests: [{ projectName: 'phone', results: [{ status: 'passed', stdout: [{ text: 'measured: wingman: its page up 412 ms\nnoise\n' }, { text: '\u001b[2mmeasured: legal: 380 ms\u001b[22m\n' }] }] }],
+          },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(timed, [
+    { what: 'browser, phone: tabs', want: 'passed', got: 'passed', ok: true },
+    { what: 'browser, phone: measured', want: 'a number', got: 'wingman: its page up 412 ms', ok: true },
+    { what: 'browser, phone: measured', want: 'a number', got: 'legal: 380 ms', ok: true },
   ]);
 });
 

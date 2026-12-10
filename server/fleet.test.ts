@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { capacityHint, capacityLine, chatLedger, sandboxUseText, chatMatters, fleetOf, slotCall, type PersonWait } from '../shared/fleet.ts';
+import { capacityHint, capacityLine, placesLine, chatLedger, sandboxUseText, chatMatters, fleetOf, slotCall, type PersonWait } from '../shared/fleet.ts';
 import type { LiveViewInfo, Machine, MachineSandbox, SessionInfo, SessionStatus, SystemStats, WorkItem } from '../shared/types.ts';
 
 const T = '2026-09-29T10:00:00.000Z';
@@ -91,6 +91,9 @@ test('fleet: the host first, then each machine, with sandboxes and their live ag
   assert.equal(loth.sandboxes[0].attention, 1);
   assert.equal(capacityLine(loth), '1/3 sandboxes · 1/2 editors');
   assert.equal(capacityHint(loth), 'Sandboxes: 1 in use, 1 free; 2 of 3 made');
+  // w8938: over the list of its sandboxes on its own page, the same facts as the two rows show them.
+  assert.equal(placesLine(loth), '1 in use, 1 free · room for 1 more · 1 of 2 Unity editors');
+  assert.equal(placesLine(host), '');
   // Its sandboxes' agents; the standing agent has its own list.
   assert.deepEqual([loth.live, loth.busy, loth.attention], [1, 1, 1]);
 
@@ -324,6 +327,7 @@ test('w2067: a machine counts its sandboxes in use of its limit, as the portal m
   const all = biscuit([machineSandbox('slot1', 'unused', ['w']), machineSandbox('slot2', 'unused'), machineSandbox('slot3', 'unused')]);
   assert.match(capacityLine(all), /^1\/3 sandboxes · /);
   assert.equal(capacityHint(all), 'Sandboxes: 1 in use, 2 free');
+  assert.match(placesLine(all), /^1 in use, 2 free( · |$)/);
   // One with no live agent that the portal says is not FREE (spoken for, held, a bench lock) is in use: the page never
   // works free out a second way.
   const held = biscuit([machineSandbox('slot1', 'unused', ['w']), { ...machineSandbox('slot2', 'unused'), free: false }, machineSandbox('slot3', 'unused')]);

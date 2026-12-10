@@ -7,6 +7,7 @@ import { api, type JoinAnswer } from '../api';
 import { attempt, sessionsByIds, toast, upsertMachine } from '../store';
 import { displayName, fmtRelative, isUnused, machineGlance, machineLabel, machineTone, navigate, useNow } from '../util';
 import { BenchStopButtons } from './BenchStop';
+import { ComputerPlaces } from './Fleet';
 import { FfuSlotsSection } from './FfuSlots';
 import { GitFacts } from './Git';
 import { DetailsSection, DetailsSheet, PanelHeader, useDetailsOpen } from './PanelChrome';
@@ -51,6 +52,12 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
     if (r) toast(r.note);
   };
 
+  // w8938: the page is titled with the computer's name, as the sidebar and the Overview call it. Its label (what it is
+  // used for) stands beside its state when it has one; with none the page was titled "Unused" and named no computer.
+  const name = m.name ?? m.id;
+  const purpose = isUnused(m.purpose) ? undefined : displayName(m);
+  // An offline computer's page says since when: "Offline" alone over an empty page was a dead end (a fresh critic).
+  const seen = m.online ? undefined : m.lastSeen ? `last seen ${fmtRelative(m.lastSeen, now)}` : 'never connected';
   const [details, setDetails] = useDetailsOpen('machine');
   // A person playing Final Factory there (w1894), as its daemon's last stats said.
   const play = m.online ? app.machineStats?.[m.id]?.personPlay : undefined;
@@ -62,21 +69,28 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
     <section className="sb-panel">
       <PanelHeader
         onBack={onClose}
-        title={displayName(m)}
-        titleClass={isUnused(m.purpose) ? 'is-unused' : ''}
+        title={name}
         state={<StateText tone={glance.tone} label={glance.label} pulse={glance.tone === 'blue'} />}
         extra={
           <>
-            <span className="ph-facts hide-phone">
-              <span className="ph-sep">·</span>
-              <span className="mono">{m.name ?? m.id}</span>
-              {m.git && (
-                <>
-                  <span className="ph-sep">·</span>
-                  <span className="mono">{m.git.branch}</span>
-                </>
-              )}
-            </span>
+            {seen && (
+              <span className="ph-facts ph-facts-fixed" data-testid="machine-last-seen">
+                <span className="ph-sep">·</span>
+                {seen}
+              </span>
+            )}
+            {purpose && (
+              <span className="ph-facts" data-testid="machine-purpose" title={`Its label: ${purpose}`}>
+                <span className="ph-sep">·</span>
+                {purpose}
+              </span>
+            )}
+            {m.git && (
+              <span className="ph-facts ph-facts-fixed hide-phone">
+                <span className="ph-sep">·</span>
+                <span className="mono">{m.git.branch}</span>
+              </span>
+            )}
           </>
         }
         detailsOpen={details}
@@ -95,7 +109,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           Worker fence failed on {m.name ?? m.id}: {m.fence.why ?? 'no reason given'}. Sandbox workers there are held so none starts unfenced; work goes to other machines.
         </div>
       )}
-      <DetailsSheet open={details} onClose={() => setDetails(false)} title={displayName(m)}>
+      <DetailsSheet open={details} onClose={() => setDetails(false)} title={name}>
         <DetailsSection
           title="Machine"
           actions={
@@ -159,7 +173,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           <div className="unity-bar">
             <Chip tone={machineTone(m)}>{machineLabel(m)}</Chip>
             <span className="dim small ellipsis">
-              {m.online ? `${running}/${agentCap(m)} agents running` : m.lastSeen ? `last seen ${fmtRelative(m.lastSeen, now)}` : 'never connected'}
+              {m.online ? `${running}/${agentCap(m)} agents running` : seen}
               {m.statusDetail && m.status === 'ready' ? ` · ${m.statusDetail}` : ''}
             </span>
           </div>
@@ -235,11 +249,18 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         {m.online && app.machineStats?.[m.id]?.ffuSlots && <FfuSlotsSection app={app} report={app.machineStats[m.id]!.ffuSlots!} now={now} />}
       </DetailsSheet>
 
-      <div className="panel-empty">
-        <Icon name="bot" size={28} />
-        <p>{m.sandboxRoot ? "Workers run in this machine's sandboxes, each with its own page." : 'This machine has no sandboxes, so it takes no workers.'}</p>
-        <p className="dim small">No agent works in its main clone. Its standing agents count against its agent cap too.</p>
-      </div>
+      {/* w8938: its sandboxes, each a link to its own page; this was one sentence about them and no way to any. */}
+      <ComputerPlaces
+        app={app}
+        machineId={m.id}
+        empty={
+          <div className="panel-empty" data-testid="machine-no-places">
+            <Icon name="bot" size={28} />
+            <p>{m.sandboxRoot ? `${name} has no sandbox yet.` : `${name} has no sandboxes, so it takes no workers.`}</p>
+            <p className="dim small">{m.online ? "Workers run in a computer's sandboxes, each with its own page." : `It is offline: nothing starts on ${name} until it connects again.`}</p>
+          </div>
+        }
+      />
 
       {label && <LabelModal machine={m} onClose={() => setLabel(false)} />}
       {confirmRedeploy && (

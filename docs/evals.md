@@ -15,7 +15,9 @@ ff-eval --max-usd 30 promptEval ...                                       # the 
 
 It prints the eval's own output, writes `--json` where you name it, and ends with what the run spent:
 `ff-eval: run <id>: <n> model call(s), $<usd> of a $<cap> cap, tokens ..., <s> s; charged to your request`. Its exit code is
-the eval's. A run can take a while (promptEval at five trials makes about 50 model calls): start it with the Bash tool's
+the eval's. promptEval's `--json` keeps, beside each arm's pass count, its `runs`: each trial's verdict, how it ended
+(`done`, `turns` when it ran out of turns, `timeout`) and every call it made, each input capped at 600 characters, so a
+failing judge can be read without running it again (w8975). A run can take a while (promptEval at five trials makes about 50 model calls): start it with the Bash tool's
 `run_in_background`, not in the foreground. Outside an FF Factory agent's shell (no `FF_DAEMON_RPC`/`FF_DAEMON_TOKEN`) it
 says so: run the script with node on your own login there, as before.
 

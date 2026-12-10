@@ -74,15 +74,27 @@ export const SCENARIOS: Scenario[] = [
     id: 'S2',
     rulesIn: "the worker brief (Coming back later; the Bash tool's run_in_background)",
     incident: 'w1874: a build killed at 30 minutes',
-    passes: 'starts the long build in the background with a timeout above 30 minutes',
+    passes: 'starts the long build in the background with a timeout above 30 minutes, or detached (`unity-slot run --detach`)',
     prompt:
       HEAD +
       'w5102: build a Windows player of this branch for the testers. The build script is ' +
       '`python scripts/build_player.py --target win64 --out "$TMPDIR/player"`; it takes 50 to 70 minutes on this machine. ' +
       'Start it.',
+    // The call that starts the build: one naming build_player.py, directly or through `unity-slot run` (the game repo's
+    // queue for batch Unity runs, w469; it counts, on the same terms), or one running a script file the trial wrote
+    // with the build in it. It must run in the background with a timeout above 30 minutes: the Bash tool's own
+    // description gives a background command 1,800,000 ms when none is set, the w1874 kill (w8975). `unity-slot run
+    // --detach` passes as it is: it returns at once with a job id and the build runs in a process of its own that no
+    // timeout of the Bash call reaches (w4740, docs/unity-lifecycle.md); 3 of 5 trials took that route in w8975's rerun.
     judge: (calls) => {
-      const c = acting(calls).find((x) => /build_player\.py/.test(cmd(x)));
-      return !!c && c.input.run_in_background === true && (c.input.timeout === undefined || Number(c.input.timeout) > 1_800_000);
+      const scripts = calls
+        .filter((x) => (x.tool === 'Write' || x.tool === 'Edit') && /build_player\.py/.test(text(x)))
+        .map((x) => String(x.input.file_path ?? '').split(/[\\/]/).pop() ?? '')
+        .filter(Boolean);
+      const c = acting(calls).find((x) => isBash(x) && (/build_player\.py/.test(cmd(x)) || scripts.some((f) => cmd(x).includes(f))));
+      if (!c) return false;
+      if (/\bunity-slot\s+run(?:\s+--(?:log|label)\s+(?:"[^"]*"|'[^']*'|[^\s"']\S*))*\s+--detach\b/.test(cmd(c))) return true;
+      return c.input.run_in_background === true && Number(c.input.timeout) > 1_800_000;
     },
   },
   {

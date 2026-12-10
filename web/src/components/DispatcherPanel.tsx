@@ -646,6 +646,13 @@ function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = 
                 shown from link
               </span>
             )}
+            {/* w8945: a request in the portal's own ledger is FF Factory's work, not this project's; its news goes to the
+                portal owners' FF Factory chat in the All projects view. */}
+            {w.ledger === 'portal' && (
+              <span className="work-from-link" title="In the portal's own ledger: FF Factory's work, worked from the All projects view" data-testid={`work-portal-${w.id}`}>
+                FF Factory
+              </span>
+            )}
             {w.title}
           </span>
           <span className="work-sub">

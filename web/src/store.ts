@@ -9,7 +9,7 @@ import { sessionsHave } from '../../shared/pageSessions';
 import { afterLogin } from '../../shared/afterLogin';
 import { readTabsCopy, TABS_COPY_KEY, tabsCopy } from '../../shared/tabsCopy';
 import { partsHave } from '../../shared/pageParts';
-import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
+import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot, type PageCacheRecord } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
 import { clearPageCache, forgetPageCaches, readPageCache, writePageCache } from './pageCache';
 import { BASE, baseOf, keyProject, onBaseChange, PAGE_PATH, PROJECT, SCOPED_NAMES, setBase } from './base';
@@ -434,6 +434,7 @@ export function openSession(sessionId: string): () => void {
   const i = closedSessions.indexOf(sessionId);
   if (i !== -1) closedSessions.splice(i, 1);
   if (!state.loaded[sessionId]) void loadTranscript(sessionId);
+  else if (staleChats.delete(sessionId)) void loadTranscript(sessionId, RELOAD_RETRY_MS);
   return () => {
     const n = (openSessions.get(sessionId) ?? 1) - 1;
     if (n > 0) return void openSessions.set(sessionId, n);
@@ -582,6 +583,7 @@ export function refreshTabs() {
       if (my !== tabsEpoch || state.auth === 'needed') return;
       set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal });
       saveTabs(r.user);
+      if (r.user) readAhead(r.projects, r.user);
       forgetProjects(new Set(r.projects.map((p) => p.id)));
     },
     () => (tabsAsked = false),
@@ -726,6 +728,8 @@ function forgetPageCache(signedOut = false) {
   clearTimeout(saveTimer);
   saveTimer = undefined;
   clearPageCache(signedOut);
+  // The other projects' chats kept for a tab switch were this login's: the next one starts with none.
+  if (signedOut) forgetKeptChats();
 }
 
 // A tab being hidden or closed saves what it shows now (the next load then lays the least on it); one coming back saves as it changes.
@@ -791,7 +795,10 @@ export async function boot() {
   // w6763: the saved copy first (tens of ms): drawn at once when it is this build's, and either way the first socket
   // sends its rev and hashes, so the first state is only what changed since it was saved.
   if (!state.app && state.auth === 'unknown') {
-    const saved = await readPageCache(PAGE_CACHE_READ_WAIT_MS);
+    // w8913: a tab opened again draws what the page kept of it, in the same task as the click; else the saved copy.
+    const kept = keptPages.get(BASE);
+    keptPages.delete(BASE);
+    const saved = kept ?? (await readPageCache(PAGE_CACHE_READ_WAIT_MS));
     // w8913: the page moved to another project meanwhile; that project's boot() reads its own copy.
     if (my !== epoch) return;
     pageBoot = bootFrom(saved, pageBuild, Date.now());
@@ -845,12 +852,78 @@ addEventListener('popstate', () => {
   if (baseOf(location.pathname) !== BASE) enterProject();
 });
 
+/**
+ * w8913 (ben: "feel seamless switching between things"): the chats a project's page had loaded, kept while another tab is
+ * up, by the project's base. A tab opened again draws them at once instead of "Loading the conversation…", then each one
+ * that opens fetches its newest events again (staleChats), as a reconnect does: its socket was closed meanwhile.
+ */
+const keptChats = new Map<string, { transcripts: StoreState['transcripts']; loaded: StoreState['loaded']; order: string[] }>();
+/** Chats drawn from keptChats that have not been fetched again since. */
+const staleChats = new Set<string>();
+
+function forgetKeptChats() {
+  keptChats.clear();
+  staleChats.clear();
+  keptPages.clear();
+  readAheadFor = undefined;
+}
+
+/**
+ * w8913 (the live tabs probe on 3c0d870: a tab opened again was up 330-400 ms after its click, the 400 ms the boot waits
+ * for IndexedDB): each project's last state, by base, kept in memory while another tab is up, so boot() draws it with no
+ * wait. A tab left puts its live state here; the other tabs' saved copies are read in ahead once the bar is known
+ * (readAhead), so a tab's first open in this page draws at once too when this browser saved one before.
+ */
+const keptPages = new Map<string, PageCacheRecord>();
+/** Whose copies were read ahead: once per login on this page. */
+let readAheadFor: string | undefined;
+
+function keepPage(base: string) {
+  const rec = state.auth === 'ok' && state.shell === null && state.app ? cacheRecord(state.app, pageBuild, Date.now()) : undefined;
+  if (rec) keptPages.set(base, rec);
+}
+
+function readAhead(tabs: readonly ProjectTab[], user: string) {
+  if (readAheadFor === user) return;
+  readAheadFor = user;
+  for (const t of tabs) {
+    const base = baseOf(t.path);
+    if (base === BASE || keptPages.has(base)) continue;
+    void readPageCache(5_000, base.slice(3)).then((raw) => {
+      const r = raw as PageCacheRecord | undefined;
+      // A copy of this login only, and never over what a tab left meanwhile (newer).
+      if (readAheadFor !== user || r?.user !== user || base === BASE || keptPages.has(base) || !bootFrom(r, pageBuild, Date.now())?.show) return;
+      keptPages.set(base, r);
+    });
+  }
+}
+
+function keepChats(base: string) {
+  // On screen when the tab was left, then the cached ones, newest last (what openSession's KEEP_CLOSED trims from).
+  const order = [...closedSessions, ...openSessions.keys()].filter((id, i, all) => state.loaded[id] && all.lastIndexOf(id) === i).slice(-KEEP_CLOSED);
+  if (!order.length) return void keptChats.delete(base);
+  const transcripts: StoreState['transcripts'] = {};
+  const loaded: StoreState['loaded'] = {};
+  for (const id of order) {
+    if (!state.transcripts[id]) continue;
+    transcripts[id] = state.transcripts[id];
+    loaded[id] = true;
+  }
+  keptChats.set(base, { transcripts, loaded, order: order.filter((id) => loaded[id]) });
+}
+
 /** The page's URL now names another project: leave this one (its copy saved) and open that one. */
 function enterProject() {
   // Saved under the project being left: the key is read before the base moves.
   savePageNow();
   stopSocket();
-  if (!setBase(location.pathname)) return;
+  const leaving = BASE;
+  if (baseOf(location.pathname) === BASE) return;
+  keepPage(leaving);
+  setBase(location.pathname);
+  keepChats(leaving);
+  const back = keptChats.get(BASE);
+  keptChats.delete(BASE);
   epoch++;
   scriptAt = performance.now();
   shellDrawnAt = undefined;
@@ -868,15 +941,20 @@ function enterProject() {
   failureFetch = undefined;
   fetchedSessions.clear();
   closedSessions.length = 0;
+  staleChats.clear();
+  if (back) {
+    closedSessions.push(...back.order);
+    for (const id of back.order) staleChats.add(id);
+  }
   set({
     auth: state.auth === 'needed' ? 'needed' : 'unknown',
     opening: undefined,
     app: null,
     shell: null,
     ws: 'closed',
-    transcripts: {},
+    transcripts: back?.transcripts ?? {},
     streaming: {},
-    loaded: {},
+    loaded: back?.loaded ?? {},
     focusRequestId: null,
     focusWaitId: null,
     focusEvent: null,
@@ -922,6 +1000,7 @@ export async function login(username: string, password: string): Promise<{ pendi
     location.replace(next);
     await new Promise((res) => setTimeout(res, 10_000));
   }
+  forgetKeptChats();
   set({ auth: 'unknown', me: undefined, transcripts: {}, loaded: {}, streaming: {} });
   // w8938: this browser holds no copy of the bar after a login, so ask beside the page's state, not after it: the small
   // answer is usually there first, and the bar then draws with the page.
