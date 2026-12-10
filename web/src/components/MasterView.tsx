@@ -2,16 +2,16 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
 import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
-import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
+import { LINE_MAX, type ForMeCard, type ForMeLine } from '../../../shared/forMe';
 import type { ImageRef } from '../../../shared/types';
 import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnswers, noticeLink, stillReading, stillWaiting, unreadNote, unreadSentence, waitingNone, type NoticeLink, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { labelParts, needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { projectApi } from '../base';
-import { aimSend, answerAsk, beginSend, decideIntake, decidePermission, dropSend, readAll, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
+import { aimSend, answerAsk, beginSend, decideIntake, decidePermission, dropSend, readAll, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
-import { refreshTabs, startReply, switchProject, toast, useStore } from '../store';
+import { refreshTabs, startReply, switchProject, toast, toastError, useStore } from '../store';
 import { NewProjectForm } from './Projects';
 import { fmtClock, fmtDay, href } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
@@ -23,6 +23,7 @@ import { QuestionCard } from './QuestionCard';
 import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
+import { NothingWaits } from './NothingWaits';
 
 /**
  * w8925 (docs/master-view.md): the "All projects" view. One chat across every project the person holds: each line says
@@ -87,11 +88,13 @@ export function MasterView() {
         </h2>
         {/* w8938: the project's own "Nothing waits on you" (WaitingPanel), said only of the projects that answered. */}
         {cards.length === 0 || reading ? (
-          <div className={`wp-empty master-none ${nothing.tone}`} data-testid="master-none">
-            <div className="wp-empty-icon">{nothing.tone === 'reading' ? <span className="spinner" /> : <Icon name={nothing.tone === 'unread' ? 'alert' : nothing.tone === 'empty' ? 'folder' : 'check'} size={22} />}</div>
-            <strong>{nothing.title}</strong>
-            {nothing.note ? <p className="dim small">{nothing.note}</p> : null}
-          </div>
+          <NothingWaits
+            className={`master-none ${nothing.tone}`}
+            testId="master-none"
+            title={nothing.title}
+            note={nothing.note}
+            mark={nothing.tone === 'reading' ? <span className="spinner" /> : nothing.tone === 'unread' || nothing.tone === 'empty' ? <Icon name={nothing.tone === 'unread' ? 'alert' : 'folder'} size={22} /> : undefined}
+          />
         ) : null}
         {reading ? null : cards.map(({ p, c }) => (
           <MasterCard key={`${p.id}:${c.key}`} p={p} c={c} marked={marked?.card === `${p.id}:${c.key}` ? marked.n : 0} />
@@ -506,8 +509,10 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
               {/* w8936 (ben: "you have UI bugs"): the portal is a choice of its own, recommended when the router leans that
                   way; no project is ever the highlighted default. */}
               {held.r.portal && (
-                <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
-                  FF Factory (the portal){portalLean(held.r) ? ' · recommended' : ''}
+                <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-rec' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
+                  {/* w8981: tinted with a small tag, not a solid orange block (two critics graded that ugly). */}
+                  FF Factory (the portal)
+                  {portalLean(held.r) && <> <span className="chip chip-amber btn-tag">Recommended</span></>}
                 </button>
               )}
               {live.map((p) => (
@@ -621,7 +626,40 @@ const initials = (name: string) =>
  * that line, not the whole chat again. `base` and `sid` are the line's project and its orchestrator's session there: where
  * its pictures are read.
  */
-const MasterLine = memo(function MasterLine({ l, pid, pname, base, sid, head, onReply, link, onAnswer }: { l: ForMeLine; pid: string; pname: string; base: string; sid: string; head: boolean; onReply: (l: ForMeLine, pid: string, pname: string) => void; link?: string; onAnswer: (pid: string, key: string) => void }) {
+/**
+ * w8983: a line the poll sent cut at LINE_MAX says so under it and offers its whole text, read from its own project on a
+ * click (GET /api/for-me/line). `whole` is that text once read.
+ */
+function useWhole(base: string, l: ForMeLine) {
+  const [whole, setWhole] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const note = l.full && whole === undefined && (
+    <p className="small dim master-cut" data-testid="master-cut">
+      Cut at {LINE_MAX.toLocaleString('en-US')} of {l.full.toLocaleString('en-US')} characters.{' '}
+      <button
+        type="button"
+        className="link-btn"
+        data-testid="master-cut-whole"
+        disabled={busy}
+        onClick={(e) => {
+          e.stopPropagation();
+          setBusy(true);
+          readWholeLine(base, l.seq)
+            .then(setWhole)
+            .catch(toastError)
+            .finally(() => setBusy(false));
+        }}
+      >
+        {busy ? 'Reading…' : 'Show the whole message'}
+      </button>
+    </p>
+  );
+  return { text: whole ?? l.text, note };
+}
+
+const MasterLine = memo(function MasterLine({ l: sent, pid, pname, base, sid, head, onReply, link, onAnswer }: { l: ForMeLine; pid: string; pname: string; base: string; sid: string; head: boolean; onReply: (l: ForMeLine, pid: string, pname: string) => void; link?: string; onAnswer: (pid: string, key: string) => void }) {
+  const cut = useWhole(base, sent);
+  const l = cut.text === sent.text ? sent : { ...sent, text: cut.text };
   const host = useActionsHost(l.from === 'orchestrator');
   const pics = useMemo(() => linePictures(base, sid, l.images), [base, sid, l.images]);
   const time = (
@@ -648,6 +686,7 @@ const MasterLine = memo(function MasterLine({ l, pid, pname, base, sid, head, on
               <div className="bubble-text">{v.words}</div>
             </div>
           )}
+          {cut.note}
           <span className="master-sent-to">
             {v.voice && (
               <span className="master-voice" title="Dictated with the mic" data-testid="msg-voice">
@@ -662,9 +701,12 @@ const MasterLine = memo(function MasterLine({ l, pid, pname, base, sid, head, on
   }
   if (l.from === 'notice') {
     return (
-      <MasterNotice text={l.text} pid={pid} pname={pname} testId={testId} where={where} src={pics.src} link={link} onAnswer={onAnswer}>
-        {time}
-      </MasterNotice>
+      <>
+        <MasterNotice text={l.text} pid={pid} pname={pname} testId={testId} where={where} src={pics.src} link={link} onAnswer={onAnswer}>
+          {time}
+        </MasterNotice>
+        {cut.note}
+      </>
     );
   }
   // The server sends the mark as a flag (shared/forMe.ts); a line from an older hub may still carry it in its text.
@@ -701,6 +743,7 @@ const MasterLine = memo(function MasterLine({ l, pid, pname, base, sid, head, on
         <Markdown text={fy.text} />
       </LocalImages.Provider>
       <MentionedImages text={fy.text} src={pics.src} />
+      {cut.note}
     </div>
   );
 });
