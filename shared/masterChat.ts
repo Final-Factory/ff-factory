@@ -219,11 +219,26 @@ export interface WaitingNone {
 }
 
 /**
+ * What the first load says while a first read is still out, in the chat and in the Waiting list alike; '' once every
+ * project is read (a read that failed is read: the project is named as down instead). `known` is false until the
+ * person's list of projects has landed. Once one project has answered, the wait names whom it still waits for (w8938: a
+ * live probe's still showed "Reading your projects…" in both panes beside a project whose dot was already green, and
+ * nothing said which one the page waited for): two by name, more as a count.
+ */
+export function readingLine(projects: readonly ReadProject[], known = true): string {
+  const out = projects.filter((p) => !p.loaded).map((p) => p.name);
+  if (!known || (out.length > 0 && out.length === projects.length)) return 'Reading your projects…';
+  if (!out.length) return '';
+  return out.length <= 2 ? `Reading ${andList(out)}…` : `Reading ${out.length} more projects…`;
+}
+
+/**
  * The Waiting list with no card in it. `known` is false until the person's list of projects has landed. "Nothing waits on
  * you" is said only of projects that answered: one that did not is named, with what happens next.
  */
 export function waitingNone(projects: readonly ReadProject[], known = true): WaitingNone {
-  if (!known || projects.some((p) => !p.loaded)) return { tone: 'reading', title: 'Reading your projects…', note: '' };
+  const reading = readingLine(projects, known);
+  if (reading) return { tone: 'reading', title: reading, note: '' };
   // No project: nothing waits, and no project is said to be watched. The plain check: the green one is for projects
   // that answered.
   if (!projects.length) return { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };

@@ -245,6 +245,22 @@ it.
   head on a desktop and a sixth of a phone's chat, so it went. The hub's approval card says each answer once: its two
   options carried a second line that repeated the label. The project chat's own notices, dividers and button are as
   they were.
+- **What a probe of the live portal found (w8938).** Four small things, each with one answer; `e2e/masterLiveFindings.spec.ts`
+  has one test per finding. (1) On a phone a toast lay over the message box. Up to 899 px, the width at which this view
+  is one pane, toasts show at the top: under the tab bar, and in this view under its Chat / Waiting switch too
+  (`body:has(.master-switch) .toasts`), and a tap goes through one. A toast may lie over a page's first line for its few
+  seconds, never over the message box or the bars. This holds on every page of the portal; a desktop keeps them at the
+  foot. The older phone rule, which lifted them 80 px off the foot, cleared a one-line box and no taller one, and is
+  gone. (2) The tab bar cut "Wingman" to "W" with no sign of more: multi-project.md, "The tab bar", has the strip's
+  fade and the pinned gear. (3) In "Which project is this for?" the person's message was the reason's grey and smaller
+  than it. The panel is three lines: the question (`.master-ask-q`), the message as a quote in the text's colour at the
+  question's size with a rule on its left (`master-ask-quote`), then the router's reason, small and dim, with no
+  parentheses (`.master-ask-why`; it carries no test id, since `master-ask-<id>` are the buttons). (4) The first load
+  said "Reading your projects…" until the last project answered. Once one has answered, `readingLine`
+  (shared/masterChat.ts) names whom the view still waits for, the same words in the chat (`master-reading`) and in
+  `waitingNone`: "Reading Lens Scout…", two names with "and", then "Reading 3 more projects…". Each grey dot in the
+  header has a title ("Lens Scout: reading…"). The start view still waits for the last read: shown while a read is
+  out, it would say "nothing here" too early.
 - **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
   is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
   `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project

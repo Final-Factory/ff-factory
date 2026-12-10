@@ -4,7 +4,7 @@ import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
 import type { ImageRef } from '../../../shared/types';
-import { andList, atWork, masterPlaceholder, masterStarters, noneAnswers, unreadNote, unreadSentence, waitingNone, type PendingSend } from '../../../shared/masterChat';
+import { andList, atWork, masterPlaceholder, masterStarters, noneAnswers, readingLine, unreadNote, unreadSentence, waitingNone, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { projectApi } from '../base';
@@ -158,6 +158,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const starters = useMemo(() => masterStarters(projects.filter((p) => !p.error).map((p) => p.name)), [projects]);
   const down = useMemo(() => unreadSentence(projects), [projects]);
   const stuck = useMemo(() => noneAnswers(projects), [projects]);
+  const reading = useMemo(() => readingLine(projects, known), [projects, known]);
   const mayAdd = useStore((s) => !!s.tabsAdmin);
   const placeholder = useMemo(() => masterPlaceholder(projects), [projects]);
   // A login with no project has nobody to write to: the first screen says how to get one, and no box asks for a message.
@@ -294,7 +295,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
           <span className="orch-name">All projects</span>
           <span className="master-head-projects" data-testid="master-projects">
             {projects.map((p) => (
-              <span key={p.id} className={`master-head-project${p.error ? ' down' : ''}`} title={p.error ? `${p.name}: ${p.error}` : `${p.name}: your orchestrator ${p.orchestrator?.status ?? 'not started'}`} data-testid={`master-project-${p.id}`}>
+              <span key={p.id} className={`master-head-project${p.error ? ' down' : ''}`} title={p.error ? `${p.name}: ${p.error}` : !p.loaded ? `${p.name}: reading…` : `${p.name}: your orchestrator ${p.orchestrator?.status ?? 'not started'}`} data-testid={`master-project-${p.id}`}>
                 <Dot tone={p.error ? "red" : p.loaded ? "green" : "grey"} />
                 {p.name}
                 {p.error ? ` · ${p.error}` : ''}
@@ -314,9 +315,10 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
         <div className="transcript-scroll" ref={scroller} onScroll={onScroll}>
           <div className="transcript-inner" ref={inner} data-testid="master-lines">
             {lines.length === 0 && pending.length === 0 ? (
-              !known || projects.some((p) => !p.loaded) ? (
-                <div className="transcript-empty master-empty">
-                  <span className="spinner" /> Reading your projects…
+              reading ? (
+                // w8938: once a project has answered, the wait names whom it still waits for (readingLine).
+                <div className="transcript-empty master-empty" data-testid="master-reading">
+                  <span className="spinner" /> {reading}
                 </div>
               ) : (
                 // w8938: the project chat's own first screen (OrchestratorView), for every project at once.
@@ -417,9 +419,11 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
             <div className="master-ask-text">
               <Icon name="folder" size={15} />
               <span>
-                Which project is this for?{held.r.why ? <span className="dim"> ({held.r.why})</span> : null}
-                {/* w8936: the whole message, wrapped, so the point is never cut off. */}
+                <span className="master-ask-q">Which project is this for?</span>
+                {/* w8936: the whole message, wrapped, so the point is never cut off. w8938: then why the panel asks, as
+                    the aside under it (a class and no test id: the tests count the panel's ids as its buttons). */}
                 <span className="master-ask-quote" data-testid="master-ask-quote">{held.m.text.trim() || '(an image)'}</span>
+                {held.r.why ? <span className="master-ask-why">{held.r.why}</span> : null}
               </span>
             </div>
             <div className="master-ask-choices">

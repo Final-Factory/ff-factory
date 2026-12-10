@@ -854,6 +854,14 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
     - A later page that is no one project's (a view across projects) is one more path for the tab bar and this
       switch, not a second way to move.
   - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), asked again every minute.
+  - **On a narrow screen the strip scrolls sideways, and shows that it does** (w8938: a phone showed "W" for Wingman
+    and nothing said the bar goes on). All of it is CSS, and where the row fits (a desktop) nothing changes. Names stay
+    whole. A 24 px fade stands at the strip's right edge while more lies that way (a sticky `::after`; at the scroll's
+    end it stands after the last tab, over nothing). The Settings gear is pinned at the bar's end (`position: sticky`)
+    with the bar's colour behind it and the fade on its left, so the tabs scroll under it, and `scroll-padding-right`
+    brings the current tab clear of both. A sticky box stops at the bar's content edge, its 8 px padding short of the
+    screen's (measured in Chromium and WebKit), so the gear paints that padding and the fade is told to reach over it.
+    The left edge has no fade yet.
   - **The bar is drawn with the page's first paint** (w8938). It used to be asked for once the page's state had
     landed, so on every load it arrived one round trip after the page and pushed it down by its own height (38 px,
     measured), and a reload on All projects showed a project's page first. The page now keeps the hub's last answer in
