@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { LEFTOVER_MS, agentAgyDir, agentAgyStamp, ensureAgentAgy, pinnedAgyReady, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, pinnedGhReady, pinnedUvReady, type AgentUvGhDeps } from './agentUvGh.ts';
-import { PINNED_AGY, PINNED_GH, PINNED_UV, type PinnedTool } from './uvGhPin.ts';
+import { LEFTOVER_MS, agentAgyDir, agentAgyStamp, ensureAgentAgy, pinnedAgyReady, agentGitleaksDir, agentGitleaksStamp, agentShellcheckDir, agentShellcheckStamp, ensureAgentGitleaks, ensureAgentShellcheck, pinnedGitleaksReady, pinnedShellcheckReady, agentGhDir, agentGhStamp, agentUvDir, agentUvStamp, ensureAgentGh, ensureAgentUv, pinnedGhReady, pinnedUvReady, type AgentUvGhDeps } from './agentUvGh.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV, type PinnedTool } from './uvGhPin.ts';
 import { tmpDir } from './testTmp.ts';
 
 /**
@@ -17,7 +17,8 @@ import { tmpDir } from './testTmp.ts';
 const tmp = () => tmpDir('agent-uvgh-');
 const bytes = Buffer.from('a release zip');
 const sum = crypto.createHash('sha256').update(bytes).digest('hex');
-const say = (tool: 'uv' | 'gh' | 'agy', version: string) => (tool === 'agy' ? version : tool === 'uv' ? `uv ${version} (abc123 2026-11-25)` : `gh version ${version} (2026-11-25)\nhttps://github.com/cli/cli/releases/tag/v${version}`);
+type Tool = 'uv' | 'gh' | 'agy' | 'shellcheck' | 'gitleaks';
+const say = (tool: Tool, version: string) => (tool === 'agy' ? version : tool === 'shellcheck' ? `ShellCheck - shell script analysis tool\nversion: ${version}\nlicense: GNU General Public License, version 3\nwebsite: https://www.shellcheck.net` : tool === 'gitleaks' ? `gitleaks version ${version}` : tool === 'uv' ? `uv ${version} (abc123 2026-11-25)` : `gh version ${version} (2026-11-25)\nhttps://github.com/cli/cli/releases/tag/v${version}`);
 
 /**
  * `icacls <dir> /T /C` as Windows prints it (as agentNode.test.ts icaclsTree, the layout of BEAST's live tools\node): each
@@ -51,7 +52,7 @@ interface Opts {
 }
 
 /** A `tar -xf` that unpacks what the real archives hold (Windows: uv.exe, uvx.exe, uvw.exe; gh.exe in bin), each program's content being what it says to --version. */
-function fake(tool: 'uv' | 'gh' | 'agy', pin: PinnedTool, o: Opts = {}) {
+function fake(tool: Tool, pin: PinnedTool, o: Opts = {}) {
   const said: string[] = [];
   const ran: string[] = [];
   const urls: string[] = [];
@@ -76,6 +77,10 @@ function fake(tool: 'uv' | 'gh' | 'agy', pin: PinnedTool, o: Opts = {}) {
         const into = args[args.indexOf('-C') + 1]!;
         const says = say(tool, o.says ?? pin.version);
         if (tool === 'agy') fs.writeFileSync(path.join(into, 'antigravity.exe'), says);
+        else if (tool === 'shellcheck' || tool === 'gitleaks') {
+          fs.writeFileSync(path.join(into, `${tool}.exe`), says);
+          fs.writeFileSync(path.join(into, 'README.txt'), 'readme');
+        }
         else if (tool === 'uv') for (const f of ['uv.exe', 'uvx.exe', 'uvw.exe']) fs.writeFileSync(path.join(into, f), f === 'uv.exe' ? says : f);
         else {
           fs.mkdirSync(path.join(into, 'bin'));
@@ -416,7 +421,7 @@ test('skips off Windows, and on a CPU with no pinned build, touching nothing', a
 });
 
 test('the pins: a digest and a release URL for each build, Windows zips whose tools sit where agentUvGh.ts looks', () => {
-  for (const pin of [PINNED_UV, PINNED_GH, PINNED_AGY]) {
+  for (const pin of [PINNED_UV, PINNED_GH, PINNED_AGY, PINNED_SHELLCHECK, PINNED_GITLEAKS]) {
     assert.deepEqual(Object.keys(pin.assets).sort(), ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64']);
     for (const a of Object.values(pin.assets)) assert.match(a.sha256, /^[0-9a-f]{64}$/);
     assert.ok(pin.base.includes(pin.version));
@@ -593,3 +598,39 @@ test('w8273: leftover agy.old-* copies of earlier runs are removed once an hour 
   assert.ok(said.some((l) => l.includes(held) && l.includes('still held')), said.join('\n'));
   assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
 });
+
+const shellcheck = (o?: Opts) => fake('shellcheck', PINNED_SHELLCHECK, o);
+const gitleaks = (o?: Opts) => fake('gitleaks', PINNED_GITLEAKS, o);
+
+for (const t of [
+  { name: 'shellcheck', pin: PINNED_SHELLCHECK, make: shellcheck, dir: agentShellcheckDir, stamp: agentShellcheckStamp, ensure: ensureAgentShellcheck, ready: pinnedShellcheckReady, label: 'Agent shellcheck', wrong: '0.10.0' },
+  { name: 'gitleaks', pin: PINNED_GITLEAKS, make: gitleaks, dir: agentGitleaksDir, stamp: agentGitleaksStamp, ensure: ensureAgentGitleaks, ready: pinnedGitleaksReady, label: 'Agent gitleaks', wrong: '8.29.0' },
+]) {
+  test(`w8987: places the pinned ${t.name} at <root>\\tools\\${t.name} as bin\\${t.name}.exe (moved from the zip's top), runs it before the swap, and ${t.ready.name} says why a test digest is not the pinned one`, async () => {
+    const root = tmp();
+    const { d, ran, urls, said } = t.make();
+    assert.deepEqual(await t.ensure(root, d), { dir: t.dir(root), status: 'installed' });
+    assert.deepEqual(urls, [`${t.pin.base}/${t.pin.assets['win32-x64'].file}`]);
+    assert.ok(fs.existsSync(path.join(t.dir(root), 'bin', `${t.name}.exe`)));
+    assert.deepEqual(fs.readdirSync(path.join(t.dir(root), 'bin')), [`${t.name}.exe`], 'PATH gets the program and nothing else');
+    assert.ok(!fs.existsSync(path.join(t.dir(root), `${t.name}.exe`)), 'moved, not copied');
+    assert.ok(fs.existsSync(path.join(t.dir(root), 'README.txt')), 'the rest of the zip stays beside bin');
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), [t.name, `${t.name}.json`], 'no stage or archive left behind');
+    assert.ok(ran.includes(`${t.name}.exe --version`));
+    assert.ok(said.some((l) => l.includes(t.label) && l.includes('placed') && l.includes('w8987')), said.join('\n'));
+    assert.ok(fs.existsSync(t.stamp(root)));
+    assert.equal(t.ready(root, 'x64').ok, false, 'a test digest is not the pinned one');
+    const again = t.make();
+    assert.equal((await t.ensure(root, again.d))?.status, 'current');
+    assert.deepEqual(again.urls, []);
+    const wrong = t.make({ says: t.wrong });
+    const other = tmp();
+    assert.equal(await t.ensure(other, wrong.d), undefined);
+    assert.ok(wrong.said.some((l) => l.startsWith(`WARNING: ${t.label}`) && l.includes(`says ${t.wrong}`)), wrong.said.join('\n'));
+    assert.ok(!fs.existsSync(t.dir(other)));
+    assert.equal(await t.ensure(other, t.make({ platform: 'darwin' }).d), undefined, 'Windows only: tools.sh places it on a Mac');
+    const arm = t.make({ arch: 'arm64' });
+    assert.equal(await t.ensure(other, arm.d), undefined);
+    assert.ok(arm.said.some((l) => l.includes(`no pinned ${t.name}`) && l.includes('win32-arm64')), arm.said.join('\n'));
+  });
+}

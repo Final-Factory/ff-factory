@@ -18,9 +18,15 @@ test('login: a wrong password is refused, the right one opens the app', async ({
     }).toPass({ intervals: [200, 400, 800], timeout: 15_000 });
   };
 
+  // w8984: who to ask for a forgotten password, and an error line that keeps its room, so the card never jumps.
+  await expect(page.getByTestId('login-forgot')).toHaveText("Forgot your password? Ask an admin for a new link.");
   await user.fill(USER);
   await pass.fill('not-the-password');
+  const at = async () => (await submit.boundingBox())!.y;
+  await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running')); // the card's pop
+  const before = await at();
   await submitUntil(() => expect(err).toHaveText('Wrong username or password.', { timeout: 1500 }));
+  expect(await at()).toBe(before);
 
   await pass.fill(PASSWORD);
   await submitUntil(() => expect(page.locator('.sidebar')).toBeAttached({ timeout: 1500 }));

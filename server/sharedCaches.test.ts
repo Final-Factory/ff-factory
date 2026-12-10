@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { judgePath } from './cleanupFolders.ts';
-import { DAEMON_AGY_FOLDER } from './uvGhPin.ts';
-import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, mediumUvToolDir, mediumUvToolFor, workerUvToolBinDir, workerUvToolDir, prunedBytes, sandboxUvEnv, uvCandidates, workerDeterminismAuditDir, workerUvCacheDir } from '../machine/sharedCaches.ts';
+import { DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_AGY_FOLDER } from './uvGhPin.ts';
+import { UvCachePruner, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedShellcheck, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, mediumUvToolDir, mediumUvToolFor, workerUvToolBinDir, workerUvToolDir, prunedBytes, sandboxUvEnv, uvCandidates, workerDeterminismAuditDir, workerUvCacheDir } from '../machine/sharedCaches.ts';
 import { rootEnv } from '../machine/daemon.ts';
 import { MEDIUM_CHILDREN } from '../machine/lowIntegrity.ts';
 import { LOCKED_CHILDREN } from '../machine/writeLock.ts';
@@ -224,7 +224,7 @@ test('w7004 step 4: every gh the daemon picks (agents\' PATH, its login watch, t
   assert.ok(src.includes('useDaemonGh(found);'), 'trustedGh gets the decision');
   assert.ok(src.includes("probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o)"), 'the gh login watch');
   assert.ok(src.includes("const where = pinned ? undefined : await exec('where.exe', ['gh']"), 'the Low self-test');
-  assert.ok(src.includes('uvDir, ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()]'), "agents' PATH");
+  assert.ok(src.includes('uvDir, ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe), shellcheckExe && path.dirname(shellcheckExe), gitleaksExe && path.dirname(gitleaksExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()]'), "agents' PATH");
   // w7183: the pinned Rust's bin is on it from the same decision the baseline probes, and named for ffu-slot.
   assert.ok(src.includes('const rust = this.pinnedRustDecision();') && src.includes('if (rustBin) env.FF_PINNED_RUST_BIN = rustBin;'), 'FF_PINNED_RUST_BIN');
 });
@@ -245,3 +245,25 @@ test('w8014: pinnedAgy is the Windows copy only when its stamp is ok, and the da
   const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
   assert.ok(src.includes('ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe)'), "its folder is on agents' PATH after gh's");
 });
+
+for (const t of [
+  { name: 'shellcheck', pinned: pinnedShellcheck, folder: DAEMON_SHELLCHECK_FOLDER },
+  { name: 'gitleaks', pinned: pinnedGitleaks, folder: DAEMON_GITLEAKS_FOLDER },
+]) {
+  test(`w8987: ${t.name} is the Windows copy only when its stamp is ok, and the daemon-folder one on Mac and Linux only when it is a file; its folder is on agents' PATH`, () => {
+    const ok = () => ({ ok: true, why: 'stamped' });
+    let said = '';
+    const why = (w: string) => (said = w);
+    assert.equal(t.pinned('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: ok }), `V:\\ffw\\tools\\${t.name}\\bin\\${t.name}.exe`);
+    assert.equal(t.pinned('V:\\ffw', 'V:\\ffw\\daemon', 'win32', { ready: () => ({ ok: false, why: 'none there' }), why }), undefined);
+    assert.equal(said, 'none there');
+    for (const platform of ['darwin', 'linux'] as const) {
+      const exe = path.join('/ffw/daemon', t.folder, 'bin', t.name);
+      assert.equal(t.pinned('/ffw', '/ffw/daemon', platform, { isFile: (p) => p === exe }), exe, platform);
+      assert.equal(t.pinned('/ffw', '/ffw/daemon', platform, { isFile: () => false }), undefined, `${platform}: not placed`);
+    }
+    assert.equal(t.pinned('/ffw', '/ffw/daemon', 'freebsd', { isFile: () => true }), undefined);
+    const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
+    assert.ok(src.includes(`${t.name}Exe && path.dirname(${t.name}Exe)`), "its folder is on agents' PATH");
+  });
+}
