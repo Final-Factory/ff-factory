@@ -819,7 +819,8 @@ const EventRow = memo(function EventRow({ ev, sessionId, pending }: { ev: Transc
 
 // ---------------------------------------------------------------- harness notices
 
-const NOTICE_ICON: Record<NoticeKind, IconName> = {
+/** The icon of each kind of notice, here and in the All projects chat (MasterView). */
+export const NOTICE_ICON: Record<NoticeKind, IconName> = {
   'worker-done': 'bot',
   'worker-permission': 'bell',
   heartbeat: 'pulse',
