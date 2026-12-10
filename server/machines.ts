@@ -1571,6 +1571,8 @@ export class MachineManager {
         await this.backstop(m, now, reachable, done);
         continue;
       }
+      // w8913: a project cell installs no daemon of its own (deployMachine refuses): its offline machines wait for the hub's.
+      if (this.cellDeployRefusal(m.id)) continue;
       const why = redeployDue({ status: m.status, deploying: this.deploying.has(m.id), liveAgents: this.liveCount(m.id) }, now - this.offlineSince.get(m.id)!, now - (this.lastAutoDeploy.get(m.id) ?? 0));
       if (!why) continue;
       // The portal's own host needs no ssh: it is always there when this code runs.
@@ -2431,6 +2433,20 @@ export class MachineManager {
   deployWaitMs = { settle: 3000, poll: 1000 };
 
   /**
+   * w8913: why this portal may not install a daemon on `id` itself: it is a project's cell (config cellMode), and a cell's
+   * computers are the hub's, each running the cell's child daemon under the hub's own install (docs/multi-project.md §5).
+   * A cell's own deploy installs the default daemon, the FFFactoryDaemon task in %USERPROFILE%\.ff-factory (a Mac's
+   * com.fffactory.daemon), which is the hub's task on every computer it has: on 2026-12-10 the Wingman cell's add_machine of
+   * its own host BEAST re-pointed BEAST's FFFactoryDaemon task every 30 minutes (its offline redeploy), and BEAST's daemon
+   * update refused from then on. Only a record a worker installer fills (worker_install) is still made here.
+   */
+  cellDeployRefusal(id: string, workerInstall?: boolean): string | undefined {
+    const cell = this.cfg.cellMode?.project;
+    if (!cell || workerInstall) return undefined;
+    return `this portal is the cell of the project "${cell}": it installs no daemon on ${id} itself, since its own would take the place of the hub's (the FFFactoryDaemon task). Give the project the computer from the hub: PUT /api/admin/projects/${cell}/machines/${id} there (w8913, docs/multi-project.md)`;
+  }
+
+  /**
    * Add a machine, or redeploy one (same id): mint a token, install the daemon over ssh and wait for
    * it to connect. Returns at once; progress shows on the record (status/statusDetail).
    */
@@ -2444,6 +2460,8 @@ export class MachineManager {
     // A worker root install (w513) is installed and updated on its computer, never over ssh: add_machine changes only
     // its settings (w576: "lower LothDesktop to 5"; a redeploy would have put an old-style daemon into its root).
     if (prev?.root) return this.setRootSettings(prev, opts);
+    const cellRefusal = this.cellDeployRefusal(id, opts.workerInstall);
+    if (cellRefusal) throw new Error(cellRefusal);
     if (opts.workerInstall || prev?.awaitingInstall) return this.addInstallRecord(typed, prev, opts);
     const local = opts.local ?? prev?.local ?? false;
     if (prev && !!prev.local !== local) throw new Error(`${id} is ${prev.local ? "the portal's own host" : 'a machine reached over ssh'}; remove it first to change that`);
