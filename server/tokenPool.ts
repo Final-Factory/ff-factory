@@ -246,6 +246,10 @@ export function clock(iso: string | undefined): string {
   return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getUTCDay()]} ${d.toISOString().slice(11, 16)}Z`;
 }
 
+/** A token no usage reading has come for yet, as agents read it; the vault page says it plainly (VAULT_NO_NUMBERS_YET, w8986). */
+export const NO_NUMBERS_YET = 'no numbers yet: 5-hour and weekly unknown (counted as 50%, placed after every token with a reading)';
+export const VAULT_NO_NUMBERS_YET = 'No usage reading yet, so jobs take it after the tokens that have one';
+
 /** A percent for a sentence: whole, but never "100%" for a meter still under 100 (99.5 reads 99.5). */
 const pc = (n: number) => (n < 100 && Math.round(n) >= 100 ? n.toFixed(1) : String(Math.round(n)));
 
@@ -261,7 +265,7 @@ export function judge(t: PoolToken, limits: PoolLimits, now: number = Date.now()
   const cap = capOf(t.name, limits);
   const capText = cap !== undefined ? ` (cap ${cap}%)` : '';
   const numbers = `${m.noSessionLimit ? '' : `5-hour ${read(t.usage?.session, m.session)}, `}weekly ${read(t.usage?.weekly, m.weekly)}${capText}${t.usage?.reading ? ` [${t.usage.reading.kind} reading: ${t.usage.reading.why}]` : ''}`;
-  const meters = m.known ? numbers : `no numbers yet: 5-hour and weekly unknown (counted as 50%, placed after every token with a reading)${capText}`;
+  const meters = m.known ? numbers : `${NO_NUMBERS_YET}${capText}`;
   // w8924: refused by Claude itself (organization disabled, subscription revoked, token revoked): unusable whatever the meters say.
   if (t.usage?.refused) {
     const why = `refused by Claude since ${t.usage.refused.at.slice(0, 16).replace('T', ' ')}Z (${t.usage.refused.why}): unusable for every job until a person clears it (clear_token_mark, Refresh usage) or rotates the token`;

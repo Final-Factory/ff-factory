@@ -10,12 +10,13 @@ const OUTCOME: Record<DevicesView['log'][number]['outcome'], string> = {
   refused: 'refused',
 };
 
+// w8986: plain words for a person (the w8938 walk read the old ones as jargon); how to change the mode is under "How it works".
 const MODE: Record<DevicesView['ownerDeviceApproval'], string> = {
-  off: 'Off: an owner signs in with the password alone, from anywhere.',
-  advisory:
-    'Advisory: an owner who signs in from a new browser outside the tailnet is let in, and the login is listed below as one enforce would have held. Approve the browsers you know, so the list shows only the ones that would really be locked out.',
-  enforce: 'Enforce: an owner who signs in from a new browser outside the tailnet waits until an owner approves it here, from a browser already approved. Logins over the tailnet are never held. To turn it back: set_app_config ownerDeviceApproval "advisory" (docs/identity.md).',
+  off: 'Every browser that signs in is listed here. An owner needs only the password, from anywhere.',
+  advisory: 'Every browser that signs in is listed here. A new one is let in at once and marked new: approve the ones you know, and any still marked new is one to look at.',
+  enforce: 'A new browser of an owner that signs in from outside your own network waits here until you approve it from a browser already approved.',
 };
+const MODE_NAME: Record<DevicesView['ownerDeviceApproval'], string> = { off: 'off', advisory: 'advisory', enforce: 'enforce' };
 
 /**
  * The owners' Devices list (w5524, docs/identity.md "Owner device approval"): every browser approved, waiting or refused
@@ -54,21 +55,28 @@ export function DeviceSettings() {
   return (
     <div className="field devices" data-testid="devices">
       <span>Devices</span>
+      {/* w8986: the intro and its "How it works" are one block, so the link does not read as the first card's caption. */}
+      <div className="settings-intro">
       <p className="small dim" data-testid="owner-device-approval">
-        {MODE[view.ownerDeviceApproval]} An owner changes it with set_app_config <span className="mono">ownerDeviceApproval</span> (docs/identity.md).
+        {MODE[view.ownerDeviceApproval]}
       </p>
+      <details className="small dim" data-testid="owner-device-approval-how">
+        <summary>How it works</summary>
+        Sign-ins over the tailnet are never held. The mode is <b>{MODE_NAME[view.ownerDeviceApproval]}</b>; the orchestrator changes it on an owner&apos;s word (set_app_config <span className="mono">ownerDeviceApproval</span>, docs/identity.md).
+      </details>
+      </div>
       {devices.length ? (
         <ul className="vault-list">
           {devices.map((d) => (
-            <li key={d.id} className={`vault-row${d.status === 'denied' ? ' dim' : ''}`} data-device-row={d.id}>
+            <li key={d.id} className={`vault-row device-row${d.status === 'denied' ? ' dim' : ''}`} data-device-row={d.id}>
               <div title={d.userAgent}>
                 <b>{d.displayName}</b> {d.label}
                 {d.id === view.current ? <span className="tone-green"> (this browser)</span> : null}{' '}
                 <span className="dim small">
-                  {d.status === 'approved' ? `approved${d.decidedBy ? ` by ${d.decidedBy}` : ''}` : d.status === 'pending' ? (d.advisory ? 'new, let in (advisory)' : 'waiting for approval') : 'refused'} · from {d.ip} · seen {fmtRelative(d.lastSeenAt ?? d.createdAt, now)}
+                  {d.status === 'approved' ? d.decidedBy === 'tailnet login' ? 'approved: signed in from your own network' : `approved${d.decidedBy ? ` by ${d.decidedBy}` : ''}` : d.status === 'pending' ? (d.advisory ? 'new, let in' : 'waiting for approval') : 'refused'} · from {d.ip} · seen {fmtRelative(d.lastSeenAt ?? d.createdAt, now)}
                 </span>
               </div>
-              <div className="field-row">
+              <div className="vault-actions device-actions">
                 {d.status !== 'approved' && (
                   <button type="button" className="btn btn-sm btn-primary" disabled={busy === d.id} onClick={() => void decide(d, 'approve')}>
                     Approve
@@ -79,7 +87,7 @@ export function DeviceSettings() {
                     Deny
                   </button>
                 )}
-                <button type="button" className="btn btn-sm btn-ghost danger-hover" disabled={busy === d.id} onClick={() => void decide(d, 'revoke')} title="Forget this browser and end its sessions">
+                <button type="button" className="btn btn-sm btn-danger-quiet" disabled={busy === d.id} onClick={() => void decide(d, 'revoke')} title="Forget this browser and end its sessions">
                   {d.status === 'approved' ? 'Revoke' : 'Forget'}
                 </button>
               </div>
