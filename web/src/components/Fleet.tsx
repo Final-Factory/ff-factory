@@ -1,7 +1,7 @@
 // Every computer and what it is working on (shared/fleet.ts), drawn twice: as collapsible groups in the
 // sidebar, and as one card per computer on the Overview board. A group is its header (name, online, load,
 // sandbox and editor counts) and its sandboxes with their live agents (every worker runs in one, w536).
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import type { AppState, HostHealth, Provider, SessionInfo, UserInfo } from '../../../shared/types';
 import { benchGlance } from '../../../shared/benchGlance';
 import { BenchStopButtons } from './BenchStop';
@@ -18,6 +18,9 @@ import { Dot, Icon } from './ui';
 import { useKeepScroll } from '../scrollKeep';
 import { OVERVIEW_MODE_KEY, cardsSummary, readMode, writeMode, type OverviewMode } from '../../../shared/workerCards';
 import { WorkerBoard, useWorkerCards } from './WorkerCards';
+import { scopeCards } from '../../../shared/ledgerScope';
+import { usePortalViews } from '../ledgerScope';
+import { AllProjectsViews } from './AllProjectsViews';
 
 type Variant = 'side' | 'board';
 
@@ -642,7 +645,10 @@ export function OverviewBoard({ app }: { app: AppState }) {
     setModeState(m);
     lsSet(OVERVIEW_MODE_KEY, writeMode(m));
   };
-  const cards = useWorkerCards(app, fleet, now, mode === 'workers');
+  const all = useWorkerCards(app, fleet, now, mode === 'workers');
+  // w8997: the workers on the portal's own requests are All projects' (PortalWorkersBoard), not this project's.
+  const portalViews = usePortalViews();
+  const cards = useMemo(() => (portalViews ? scopeCards(all, app.work, 'project') : all), [portalViews, all, app.work]);
   const go = (r: Route) => navigate(r);
   return (
     <section className="overview" data-testid="overview" data-mode={mode}>
@@ -695,6 +701,29 @@ export function OverviewBoard({ app }: { app: AppState }) {
           ))}
         </div>
       )}
+    </section>
+  );
+}
+
+/**
+ * w8997 (shared/ledgerScope.ts): the All projects view's Workers (`#/portal/workers`), on the hub's page: the Overview's
+ * Workers cards (one per worker, the same filters) of the workers on the portal's own requests, FF Factory's work.
+ */
+export function PortalWorkersBoard({ app }: { app: AppState }) {
+  const keepCards = useKeepScroll('portal:workers');
+  const now = useNow(15_000);
+  const fleet = fleetFor(app);
+  const all = useWorkerCards(app, fleet, now, true);
+  const cards = useMemo(() => scopeCards(all, app.work, 'portal'), [all, app.work]);
+  return (
+    <section className="overview portal-workers" data-testid="portal-workers" data-mode="workers">
+      <AllProjectsViews current="workers" />
+      <header className="page-head">
+        <span className="page-title">FF Factory workers</span>
+        <span className="overview-sum dim small">{cardsSummary(cards)}</span>
+        <span className="spacer" />
+      </header>
+      <WorkerBoard cards={cards} now={now} scrollRef={keepCards} empty="No worker is on FF Factory's own requests now. Ask the All projects chat for work on FF Factory and its workers show here." />
     </section>
   );
 }

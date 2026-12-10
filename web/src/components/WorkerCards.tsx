@@ -162,7 +162,7 @@ export function useWorkerCards(app: AppState, fleet: FleetComputer[], now: numbe
   return useMemo(() => (on ? workerCards(fleet, { work: app.work, views, me, now, time: localTime, queue }) : []), [on, fleet, app.work, views, me, now, queue]);
 }
 
-export function WorkerBoard({ cards, now, scrollRef }: { cards: WorkerCard[]; now: number; scrollRef: (el: HTMLDivElement | null) => void }) {
+export function WorkerBoard({ cards, now, scrollRef, empty = 'No workers are running. Ask your orchestrator for work and they show here.' }: { cards: WorkerCard[]; now: number; scrollRef: (el: HTMLDivElement | null) => void; empty?: string }) {
   const [f, setF] = useCardFilter();
   const shown = filterCards(cards, f);
   const groups = CARD_GROUPS.map((g) => ({ g, list: shown.filter((c) => c.group === g) })).filter((x) => x.list.length);
@@ -194,7 +194,7 @@ export function WorkerBoard({ cards, now, scrollRef }: { cards: WorkerCard[]; no
                 </button>
               </>
             ) : (
-              'No workers are running. Ask your orchestrator for work and they show here.'
+              empty
             )}
           </p>
         )}

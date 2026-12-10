@@ -8,6 +8,7 @@ import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/s
 import { sessionsHave } from '../../shared/pageSessions';
 import { afterLogin } from '../../shared/afterLogin';
 import { setMasterOpen } from './master';
+import { isPortalHash } from '../../shared/ledgerScope';
 import { readTabsCopy, TABS_COPY_KEY, tabsCopy } from '../../shared/tabsCopy';
 import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot, type PageCacheRecord } from '../../shared/pageCache';
@@ -845,8 +846,13 @@ export async function boot() {
 let epoch = 0;
 /** Where each project's page was (its `#/...` route, by PAGE_PATH): a tab opens again where it was left. */
 const lastRoute = new Map<string, string>();
-lastRoute.set(PAGE_PATH, location.hash);
-addEventListener('hashchange', () => lastRoute.set(PAGE_PATH, location.hash));
+// w8997: the All projects view's Dispatcher and Workers (`#/portal/...`) are no route of the project's own page: its tab
+// opened again shows where the project was left, never them.
+const keepRoute = () => {
+  if (!isPortalHash(location.hash)) lastRoute.set(PAGE_PATH, location.hash);
+};
+keepRoute();
+addEventListener('hashchange', keepRoute);
 
 /**
  * w8913 (ben, 2026-12-09: "when i click a tab the whole app seems to reload. it should be more like claude app and feel
@@ -859,8 +865,10 @@ addEventListener('hashchange', () => lastRoute.set(PAGE_PATH, location.hash));
  */
 export function switchProject(path: string, replace = false, hash?: string) {
   if (baseOf(path) === BASE) {
-    // The page's own project: only the route moves (a card's request link in the All projects view, w8983).
-    if (hash) location.hash = hash;
+    // The page's own project: only the route moves (a card's request link in the All projects view, w8983). w8997: from
+    // the All projects view's Dispatcher or Workers, the project's tab goes back to its own page, where it was left.
+    const to = hash ?? (isPortalHash(location.hash) ? (lastRoute.get(path) ?? '#/') : undefined);
+    if (to !== undefined) location.hash = to;
     return;
   }
   const url = path + (hash ?? lastRoute.get(path) ?? '');

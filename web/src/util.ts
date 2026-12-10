@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { agentState, type AgentState, type WaitKind } from '../../shared/agentState.ts';
 import { PAUSED_STATE, unavailableAs } from '../../shared/availability.ts';
+import { portalHash, portalViewOf } from '../../shared/ledgerScope.ts';
 import { ledgerGlance, workLiveAll, type WorkLive } from '../../shared/workState.ts';
 import { agentQueueAll, agentQueueFacts, queueWaitsAll, type AgentQueue, type QueueWait } from '../../shared/queueWaits.ts';
 import type { AppState, BenchLock, AppVersion, CompactionTrigger, ImageInput, Machine, MachineSandbox, MaxSummary, PermissionMode, PersonPlayReport, Provider, Sandbox, SessionInfo, WorkItem, WorkStatus, SessionStatus, UnityState, SandboxStatus, StandingAgent, StandingRunOutcome, StandingTrigger } from '../../shared/types';
@@ -543,7 +544,7 @@ export type Route =
   /** Someone else's own orchestrator, read only (docs/orchestrators.md). */
   | { view: 'chat'; userId: string }
   /** The dispatcher: its requests (the ledger), one request (a work id), or its conversation. */
-  | { view: 'dispatcher'; tab?: string }
+  | { view: 'dispatcher'; tab?: string; portal?: true }
   | { view: 'sandbox'; sandboxId: string; sessionId?: string }
   | { view: 'session'; sessionId: string }
   | { view: 'agent'; agentId: string; tab?: string }
@@ -552,6 +553,11 @@ export type Route =
   | { view: 'msandbox'; machineId: string; sandboxId: string; sessionId?: string }
   /** Every computer and what it is working on, as a board. */
   | { view: 'overview' }
+  /**
+   * w8997 (shared/ledgerScope.ts): the All projects view's Workers, on the hub's page (`#/portal/workers`): the workers on
+   * the portal's own requests. Its Dispatcher is `{ view: 'dispatcher', portal: true }` (`#/portal/dispatcher[/<tab>]`).
+   */
+  | { view: 'workers'; portal: true }
   /** item: the tab's one thing, e.g. #/provider/ffbox/conversation/812 (w426). */
   | { view: 'provider'; providerId: string; tab?: string; item?: string }
   | { view: 'max'; tab?: string }
@@ -563,6 +569,8 @@ export type Route =
 
 export function parseRoute(hash: string): Route {
   const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  const portal = portalViewOf(parts);
+  if (portal) return portal.view === 'workers' ? { view: 'workers', portal: true } : { view: 'dispatcher', tab: portal.tab, portal: true };
   if (parts[0] === 'chat' && parts[1]) return { view: 'chat', userId: parts[1] };
   if (parts[0] === 'dispatcher') return { view: 'dispatcher', tab: parts[1] };
   if (parts[0] === 'sandbox' && parts[1]) return { view: 'sandbox', sandboxId: parts[1], sessionId: parts[2] };
@@ -596,7 +604,9 @@ export function href(r: Route): string {
     case 'chat':
       return `#/chat/${encodeURIComponent(r.userId)}`;
     case 'dispatcher':
-      return `#/dispatcher${r.tab ? '/' + encodeURIComponent(r.tab) : ''}`;
+      return r.portal ? portalHash({ view: 'dispatcher', tab: r.tab }) : `#/dispatcher${r.tab ? '/' + encodeURIComponent(r.tab) : ''}`;
+    case 'workers':
+      return portalHash({ view: 'workers' });
     case 'sandbox':
       return `#/sandbox/${encodeURIComponent(r.sandboxId)}${r.sessionId ? '/' + encodeURIComponent(r.sessionId) : ''}`;
     case 'session':

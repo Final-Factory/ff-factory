@@ -21,7 +21,8 @@ import { ProviderPanel } from './components/ProviderPanel';
 import { MaxPanel } from './components/MaxPanel';
 import { MachineSandboxPanel } from './components/MachineSandboxPanel';
 import { LiveView } from './components/LiveView';
-import { OverviewBoard } from './components/Fleet';
+import { OverviewBoard, PortalWorkersBoard } from './components/Fleet';
+import { usePortalViews } from './ledgerScope';
 import { Toasts } from './components/Toasts';
 import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
@@ -123,7 +124,8 @@ function Shell({ app }: { app: AppState }) {
   useEffect(() => setDrawer(false), [at]);
 
   const orch = app.sessions.find((s) => s.id === app.orchestratorId);
-  const content = renderRoute(route, app, wide);
+  const portalViews = usePortalViews();
+  const content = renderRoute(route, app, wide, portalViews);
 
   return (
     <div className={`shell${drawer ? ' drawer-open' : ''}`}>
@@ -381,7 +383,7 @@ function fmtSince(iso: string): string {
   return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
 }
 
-function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactNode; layout: string; title: string } {
+function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: boolean): { node: ReactNode; layout: string; title: string } {
   // An old #/sandbox/<id> link (the portal's own sandboxes, gone in w510): the same name on this host's own daemon.
   if (route.view === 'sandbox') route = { view: 'msandbox', machineId: app.machines.find((m) => m.local)?.id ?? '', sandboxId: route.sandboxId, sessionId: route.sessionId };
   const orch = app.sessions.find((s) => s.id === app.orchestratorId);
@@ -391,6 +393,13 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
     if (!s) return { node: <Missing what="conversation" />, layout: 'single', title: 'Not found' };
     if (s.id === app.orchestratorId) return home(app, wide);
     return { layout: 'single', title: s.title, node: <OrchestratorView key={s.id} session={s} readOnly /> };
+  }
+  // w8997: the All projects view's Dispatcher and Workers (shared/ledgerScope.ts), on the hub's page of a portal owner:
+  // the portal ledger's requests and workers, full width (the chat beside them is All projects', one tab away).
+  if ((route.view === 'dispatcher' && route.portal) || route.view === 'workers') {
+    if (!portalViews) return { node: <Missing what="page" />, layout: 'single', title: 'Not found' };
+    if (route.view === 'workers') return { layout: 'single', title: 'FF Factory workers', node: <PortalWorkersBoard app={app} /> };
+    return { layout: 'single', title: 'FF Factory dispatcher', node: <DispatcherPanel app={app} tab={route.tab} scope="portal" /> };
   }
   if (route.view === 'dispatcher') {
     const panel = <DispatcherPanel app={app} tab={route.tab} onClose={() => navigate({ view: 'home' })} />;
@@ -521,7 +530,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
     const s = app.sessions.find((x) => x.id === route.sessionId);
     if (!s) return { node: <MissingSession id={route.sessionId} />, layout: 'single', title: 'Session' };
     if (s.id === app.orchestratorId) return home(app, wide);
-    if (s.kind === 'orchestrator') return renderRoute(sessionRoute(s, app), app, wide);
+    if (s.kind === 'orchestrator') return renderRoute(sessionRoute(s, app), app, wide, portalViews);
     return {
       layout: 'single',
       title: s.title,
