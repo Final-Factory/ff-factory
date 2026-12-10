@@ -465,3 +465,37 @@ test("w8912: a portal with no data/tools folder yet downloads its pinned agy (th
   assert.ok(fs.existsSync(bin));
   assert.deepEqual(fs.readdirSync(path.join(dataDir, "tools")), ["agy-9.9.9"], "no stage folder left behind");
 });
+
+test("w8912: two callers at once share one agy download (Wingman: the second rename failed with EPERM)", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dl2-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const src = path.join(tmp, "src");
+  fs.mkdirSync(src);
+  fs.writeFileSync(path.join(src, "antigravity"), "#!/bin/sh" + String.fromCharCode(10));
+  const r = spawnSync("tar", ["-czf", "../agy.tgz", "antigravity"], { cwd: src });
+  assert.equal(r.status, 0, String(r.stderr));
+  const buf = fs.readFileSync(path.join(tmp, "agy.tgz"));
+  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  const pinned = { ...PINNED_AGY, version: "9.9.8", base: "https://example.invalid", assets: { [`linux-${process.arch}`]: { file: "agy.tgz", sha256 } } } as unknown as typeof PINNED_AGY;
+  const dataDir = path.join(tmp, "data");
+  fs.mkdirSync(dataDir);
+  let fetches = 0;
+  const runner = new AgyRunner({
+    dataDir,
+    vault: () => undefined,
+    platform: "linux",
+    pinned,
+    fetch: async () => {
+      fetches++;
+      await new Promise((res) => setTimeout(res, 20));
+      return { ok: true, status: 200, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+    },
+  });
+  const [a, b] = await Promise.all([runner.agy(), runner.agy()]);
+  assert.equal(a, b);
+  assert.ok(fs.existsSync(a));
+  assert.equal(fetches, 1, "one download, not two racing to rename");
+  assert.deepEqual(fs.readdirSync(path.join(dataDir, "tools")), ["agy-9.9.8"]);
+  assert.equal(await runner.agy(), a, "later calls find it on disk");
+  assert.equal(fetches, 1);
+});
