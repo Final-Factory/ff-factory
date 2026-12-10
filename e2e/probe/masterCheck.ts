@@ -35,13 +35,15 @@ export async function masterCheck(page: Page, o: { login: string; projects: stri
 
   for (const p of o.send) {
     await show(chat);
-    const target = page.getByTestId(`master-target-${p}`);
-    await expect(target, `${p} is one of the targets`).toBeVisible();
-    await expect(target, `${p} is running (no ⚠)`).not.toContainText('⚠');
+    // w8929: the box is the shared composer with a "To" select for the project (a down project's option is disabled).
+    const to = page.getByTestId('master-to').locator(`option[value="${p}"]`);
+    await expect(to, `${p} is one of the targets`).toHaveCount(1);
+    await expect(to, `${p} is running (not disabled)`).not.toHaveAttribute('disabled', '');
     const words = `probe check from ${o.login} to ${p} at ${new Date().toISOString()}`;
-    await target.click();
-    await page.getByTestId('master-input').fill(words);
-    await page.getByTestId('master-send').click();
+    const composer = page.locator('.master-composer');
+    await page.getByTestId('master-to').selectOption(p);
+    await composer.locator('.composer-input').fill(words);
+    await composer.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(lines.locator(`[data-testid^="master-line-${p}-"]`, { hasText: words }), `${p}: the message comes back as the person's line`).toBeVisible({ timeout: 20_000 });
     await expect(lines.locator(`[data-testid^="master-line-${p}-"]`, { hasText: PROBE_REPLY }).last(), `${p}: the probe's reply follows`).toBeVisible({ timeout: 20_000 });
   }
