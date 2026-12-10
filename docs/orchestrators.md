@@ -2535,7 +2535,10 @@ worker on the request while `pendingOn` finds work pending on it: a wake_me chec
 machine going offline made (`stoppedOffline`, `shared/agentState.ts`; not one on purpose). Such a worker is resumed by its
 check-in, its gate or the ledger cleanup (which resumes, re-places or escalates, w1870), or waits on its person; another
 worker's DONE records only its own part. And `workerEnded` never closes a request on the orchestration worker's DONE
-alone: that DONE is for its job (a deploy, a restart), so the request waits for its own worker's DONE.
+alone: that DONE is for its job (a deploy, a restart), so the request waits for its own worker's DONE. Nor do
+`doneMarkers` or `recheckDone` (the "its PRs have merged or closed since" pass) close it on that DONE while another
+worker of it has work left (`opsHeldBy`, w8991), even one the dispatcher has since sent other work, which `stillOn` no
+longer counts: w8913 closed so at 17:16 UTC on 2026-12-10.
 
 **A worker stopped on a paused or offline computer does not hold a finished request open** (w2566, lothsahn: "When a
 request has moved off a worker, that worker must no longer count as still on it"). On 2026-10-29 w2542 moved off

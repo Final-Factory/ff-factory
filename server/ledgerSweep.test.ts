@@ -1397,6 +1397,39 @@ test("w631: the ops worker's DONE closes the requests its job was sent for, and 
   assert.equal(get('w3').status, 'active');
 });
 
+test("w8991: w8913's sequence: the ops worker's DONE for a sub-job does not close a request its own worker still has work on, nor does the PRs-merged recheck", async (t) => {
+  const { request, worker, o, get, sweep, world } = setup(t);
+  const ops = { id: 'ops-worker', kind: 'ops', title: 'Orchestration worker', status: 'idle', requestedBy: BEN } as SessionInfo;
+  const PROBE = 'I ran the tabs probe once on the live portal: all 25 checks passed.\nDONE: w8913\nLearned: nothing new';
+  // A job sent without work_ids counts no DONE line (item 2): it reaches no request.
+  request('w8913', { sessionIds: ['s1'], links: { s1: { at: ago(20), how: 'sent' } }, prs: [{ repo: APP, number: 2177, url: 'u', state: 'open' } as never] });
+  const waiting = 'Please have the ops worker rerun the live tabs probe.\n\nw8913: still open: waiting on the orchestrator to rerun the live tabs probe';
+  worker('s1', { status: 'idle', lastResult: waiting, lastResultAt: ago(1) });
+  recordFinding(get('w8913'), 's1', waiting);
+  assert.deepEqual(o.opsTurnEnded(ops, PROBE, { workIds: [], by: BEN }), []);
+  assert.equal(doneOf(get('w8913'))['ops-worker'], undefined, 'no work_ids: its DONE line counts for nothing');
+  // 1. Its worker waits on the orchestrator; 2. the ops worker says DONE for the job sent for w8913: its part only.
+  o.opsTurnEnded(ops, PROBE, { workIds: ['w8913'], by: BEN });
+  assert.equal(get('w8913').status, 'active');
+  assert.match(get('w8913').log.join('\n'), /said DONE for its part; still on it: s1/);
+  // The dispatcher sends s1 the follow-up w8989: it is mid-turn on that, and no longer serves w8913 (17:14 UTC).
+  request('w8989', { sessionIds: ['s1'], links: { s1: { at: new Date().toISOString(), how: 'sent' } } });
+  worker('s1', { status: 'running', lastResult: waiting, lastResultAt: ago(1) });
+  // 3. The PRs merge, and the refused-DONE recheck runs (17:16 UTC closed it here): it stays open.
+  get('w8913').prs = [{ repo: APP, number: 2177, url: 'u', state: 'merged' } as never];
+  world.prs = [];
+  assert.equal(o.recheckDone('w8913', 'its PRs have merged or closed since'), false);
+  await sweep.run();
+  assert.equal(get('w8913').status, 'active', "the ops worker's DONE does not close it while s1 has work on it");
+  assert.doesNotMatch(get('w8913').log.join('\n'), /closed as done/);
+  // Its own worker, stopped with only a newer report on other work in lastResult, still holds it by its last report on it.
+  worker('s1', { status: 'stopped', lastResult: 'w8989: still open: CI', lastResultAt: ago(0.5) });
+  assert.equal(o.recheckDone('w8913', 'its PRs have merged or closed since'), false);
+  // Once its own worker says DONE, it closes.
+  o.workerTurnEnded(worker('s1', { status: 'idle' }), 'The remaining items are finished.\nDONE: w8913\nLearned: nothing new');
+  assert.equal(get('w8913').status, 'done');
+});
+
 test('w631: the backlog: a stalled request whose PRs name it only in their titles closes on the next pass (on its worker’s DONE, w1870); a step-only title keeps it open', async (t) => {
   const { request, worker, pr, world, sweep, get } = setup(t);
   // Ben's w165 on 2026-10-07: every PR merged on 10-02 (no Request: line then), stalled as "unsure" for days.
