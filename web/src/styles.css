@@ -10029,3 +10029,39 @@ a.wc-pr:hover {
   font-size: var(--fs-lg);
   color: var(--text);
 }
+
+/* w8984: an address naming a request the page does not hold says so above the list. */
+.request-not-found {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--s-2) var(--s-3);
+  margin: var(--s-3) var(--s-4) 0;
+  padding: var(--s-3);
+  border: 1px solid var(--border-2);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.request-not-found p {
+  margin: 0;
+}
+
+/* On a phone the button goes under the words, lined up with them rather than with the icon. */
+@media (max-width: 860px) {
+  .request-not-found {
+    grid-template-columns: auto 1fr;
+  }
+
+  .request-not-found .btn {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+
+.request-not-found b {
+  color: var(--text);
+}
