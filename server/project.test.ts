@@ -10,6 +10,7 @@ import { Agents, DISCORD_RULES, FF1_STILLS_RULE, MERGE_RULES } from './agents.ts
 import { Identity } from './identity.ts';
 import { PROJECT_DEFAULTS, brandName, branded, checkProjectConfig, productName, projectBrief, projectOf, projectView, type Config, type ProjectConfig } from './config.ts';
 import type { Requester, UserInfo } from '../shared/types.ts';
+import { PROJECT_SUGGESTIONS, PROJECT_TIMER_EXAMPLE, homeSuggestions, timerExample } from '../shared/projectHome.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { useFakeVault } from './testVault.ts';
 
@@ -130,7 +131,45 @@ test('config project is checked at load', () => {
     [{ suggestions: 'Check benefits' }, /project\.suggestions is a list of at most 6/],
     [{ suggestions: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] }, /project\.suggestions is a list of at most 6/],
     [{ heading: ' ' }, /project\.heading is a non-empty string/],
+    [{ timerExample: '' }, /project\.timerExample is a non-empty string/],
+    [{ timerExample: ['every hour'] }, /project\.timerExample is a non-empty string/],
   ] as const) assert.throws(() => checkProjectConfig({ project: bad as never }), why);
+  checkProjectConfig({ project: { name: 'X', suggestions: ['Check the queue'], timerExample: 'check the queue every hour' } });
+});
+
+// w8938 ("Final Factory is just one of the projects"): a project's page offered the game's chips ("Start work on spec
+// 098", "Read the Discord forums and find bugs") and the game's timer ("check FFBox for new desync PRs every hour")
+// unless its config named its own, and a new project's config names none (deploy/vm/guest/fff-cell writes its name only).
+test("a project's home is its own: its config's lines win, Final Factory keeps the game's, any other project gets neutral ones", () => {
+  const home = (cfg: Parameters<typeof projectView>[0]) => {
+    const view = projectView(cfg);
+    return { chips: homeSuggestions(view), timer: timerExample(view) };
+  };
+  // Final Factory with no key: exactly what its page showed before.
+  assert.deepEqual(home({}), {
+    chips: ["What's running, and what needs me?", 'Start work on spec 098', 'Play the tutorial single-player and log the bugs', 'Read the Discord forums and find bugs'],
+    timer: 'check FFBox for new desync PRs every hour',
+  });
+  // A project as the hub creates it (its name and nothing else): lines that hold for any repository.
+  const cell = home({ project: { name: 'Wingman' } });
+  assert.deepEqual(cell, { chips: [...PROJECT_SUGGESTIONS], timer: PROJECT_TIMER_EXAMPLE });
+  assert.ok(cell.chips.length >= 3 && cell.chips.length <= 6);
+  for (const line of [...cell.chips, cell.timer]) assert.doesNotMatch(line, /spec \d|tutorial|discord|ffbox|desync|unity|final factory|\bmax\b/i, line);
+  // The project's own lines win, each by itself: chips without a timer example keep the neutral example, and the reverse.
+  assert.deepEqual(home({ project: { name: 'Ken Martin Audiology', suggestions: ["Check tomorrow's benefits"], timerExample: "check tomorrow's schedule every morning at 7" } }), {
+    chips: ["Check tomorrow's benefits"],
+    timer: "check tomorrow's schedule every morning at 7",
+  });
+  assert.deepEqual(home({ project: { name: 'Wingman', suggestions: ['Triage the inbox'] } }), { chips: ['Triage the inbox'], timer: PROJECT_TIMER_EXAMPLE });
+  assert.deepEqual(home({ project: { name: 'Wingman', timerExample: 'check the inbox every hour' } }), { chips: [...PROJECT_SUGGESTIONS], timer: 'check the inbox every hour' });
+  // Final Factory's own config may replace its lines too.
+  assert.deepEqual(home({ project: { suggestions: ['Cut a release'] } }), { chips: ['Cut a release'], timer: 'check FFBox for new desync PRs every hour' });
+  // The page before its state has loaded, and a state from a server older than the project view: as before.
+  assert.equal(homeSuggestions(undefined).length, 4);
+  assert.equal(timerExample(undefined), 'check FFBox for new desync PRs every hour');
+  // A cell's tab whose state names no project of its own (web/src/brand.ts pageProject marks it custom): neutral.
+  assert.deepEqual(homeSuggestions({ custom: true }), PROJECT_SUGGESTIONS);
+  assert.equal(timerExample({ custom: true, timerExample: '  ' }), PROJECT_TIMER_EXAMPLE);
 });
 
 test('the web app sees the project: Final Factory unchanged, another job by name with its own chips', () => {
@@ -143,6 +182,8 @@ test('the web app sees the project: Final Factory unchanged, another job by name
     heading: 'What should the office work on?',
     suggestions: ["Check tomorrow's benefits"],
   });
+  // w8938: the Timers dialog's example rides the same view, sent only when the config sets it.
+  assert.deepEqual(projectView({ project: { name: 'Wingman', timerExample: 'check the inbox every hour' } }), { name: 'Wingman', custom: true, product: 'Ryding Factory', community: true, timerExample: 'check the inbox every hour' });
 });
 
 // w15 (Ben, 2026-11-14): the shared product is "Ryding Factory"; Final Factory's install keeps "FF Factory" for itself.

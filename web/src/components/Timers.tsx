@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { TimerInfo, TimersAnswer } from '../../../shared/types';
 import { api } from '../api';
-import { attempt } from '../store';
+import { attempt, useStore } from '../store';
 import { Icon, Modal } from './ui';
 import { fmtRelative, useNow } from '../util';
+import { timerExample } from '../../../shared/projectHome';
+import { pageProject } from '../brand';
 
 /**
  * An orchestrator's timers (docs/orchestrators.md "Timers"): its standing jobs, each with its schedule, next and last
@@ -52,13 +54,15 @@ export function TimersButton({ sessionId, label }: { sessionId: string; label?: 
 function TimersModal({ data, label, onClose, act }: { data: TimersAnswer | null; label?: string; onClose: () => void; act: (id: string, action: 'pause' | 'resume' | 'cancel') => Promise<void> }) {
   const now = useNow(30_000);
   const timers = data?.timers ?? [];
+  // The example is the project's own (w8938): FFBox's desync PRs are Final Factory's, not every project's.
+  const example = useStore((s) => timerExample(pageProject(s.app?.config?.project)));
   return (
     <Modal title={label ? `Timers · ${label}` : 'Timers'} onClose={onClose} wide>
       {!data ? (
         <p className="dim">Loading…</p>
       ) : !timers.length ? (
         <p className="dim" data-testid="timers-empty">
-          No timers. Ask your orchestrator for a standing job ("check FFBox for new desync PRs every hour") and it sets one.
+          No timers. Ask your orchestrator for a standing job ("{example}") and it sets one.
         </p>
       ) : (
         <>

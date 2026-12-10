@@ -208,8 +208,13 @@ export interface ProjectConfig {
   workerBriefFile?: string;
   /** The orchestrator page's empty-state heading (default "What should the factory work on?"). Optional. */
   heading?: string;
-  /** The orchestrator page's suggestion chips, at most 6 (default Final Factory's). Optional. */
+  /**
+   * The orchestrator page's suggestion chips, at most 6. Optional: without them Final Factory keeps its own and every
+   * other project gets neutral ones (w8938, shared/projectHome.ts).
+   */
   suggestions?: string[];
+  /** The standing job the Timers dialog gives as its example, e.g. "check the nightly export every morning at 7". Optional, defaulted like the chips. */
+  timerExample?: string;
 }
 
 export const PROJECT_DEFAULTS: ProjectConfig = {
@@ -269,6 +274,7 @@ export function projectView(cfg: Partial<Pick<Config, 'project'>>): ProjectView 
     community: p.community,
     ...(p.heading ? { heading: p.heading } : {}),
     ...(p.suggestions?.length ? { suggestions: p.suggestions } : {}),
+    ...(p.timerExample ? { timerExample: p.timerExample } : {}),
   };
 }
 
@@ -294,7 +300,7 @@ export function checkProjectConfig(cfg: Partial<Pick<Config, 'project'>>): void 
   const p = cfg.project;
   if (p === undefined) return;
   if (typeof p !== 'object' || p === null || Array.isArray(p)) throw new Error('config project is an object, e.g. { "name": "Ken Martin Audiology", "unity": false }');
-  for (const key of ['name', 'description', 'worldBriefFile', 'orchestratorBriefFile', 'workerBriefFile', 'heading'] as const) {
+  for (const key of ['name', 'description', 'worldBriefFile', 'orchestratorBriefFile', 'workerBriefFile', 'heading', 'timerExample'] as const) {
     if (p[key] !== undefined && (typeof p[key] !== 'string' || !p[key]!.trim())) throw new Error(`config project.${key} is a non-empty string`);
   }
   for (const key of ['unity', 'community'] as const) {

@@ -13,8 +13,8 @@ import { Confirm, Icon, Menu, ModelChip, StateText } from './ui';
 import { chatOwner, contextGlance, fmtCost, fmtRelative, sessionLabel, sessionTone, useNow } from '../util';
 import { accountOf } from './SystemMeters';
 import { TimersButton } from './Timers';
-
-const SUGGESTIONS = ["What's running, and what needs me?", 'Start work on spec 098', 'Play the tutorial single-player and log the bugs', 'Read the Discord forums and find bugs'];
+import { homeSuggestions } from '../../../shared/projectHome';
+import { pageProject } from '../brand';
 
 const HEARTBEATS = [10, 15, 30, 60];
 
@@ -115,7 +115,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       <h1>{project?.heading ?? 'What should the factory work on?'}</h1>
       <p>Say it in plain words. Your orchestrator checks what is already in flight, hands the work to the dispatcher, and reports back here.</p>
       <div className="chips">
-        {(project?.suggestions ?? SUGGESTIONS).map((s) => (
+        {homeSuggestions(pageProject(project)).map((s) => (
           <button key={s} className="suggest" onClick={() => setPrefill(s)}>
             {s}
           </button>
