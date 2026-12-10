@@ -9516,9 +9516,15 @@ a.wc-pr:hover {
 
 .tabs-body > .login,
 .tabs-body > .splash,
-.tabs-project > .login,
-.tabs-project > .splash {
+.project-page > .login,
+.project-page > .splash {
   height: 100%;
+}
+
+/* w8989: one project's page among those kept mounted (App.tsx ProjectPage): no box of its own, so its page lays out as
+   the tab body's own child; a hidden one is display: none (React's <Activity>). */
+.project-page {
+  display: contents;
 }
 
 /* w8925: the project's own page, kept under the "All projects" view. */

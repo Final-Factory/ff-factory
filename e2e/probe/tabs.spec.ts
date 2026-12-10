@@ -25,18 +25,19 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
     await expect(page.getByTestId(`project-tab-${p}`), `${p}: its tab is the current one`).toHaveAttribute('aria-current', 'page');
     await expect(page.locator('.login-card'), `${p}: no sign-in card`).toHaveCount(0);
     await expect(page.getByTestId('project-down'), `${p}: the project answers (not "not running")`).toHaveCount(0);
-    await expect(page.locator('.sidebar'), `${p}: the project's own page is up`).toBeAttached({ timeout: 20_000 });
+    // w8989: the other projects' pages stay mounted, hidden: this one's is the one shown.
+    await expect(page.locator(`.project-page[data-project="${p}"] .sidebar`), `${p}: the project's own page is up`).toBeVisible({ timeout: 20_000 });
   };
   // The chat on screen has its conversation (the spinner gone); a project with no chat open passes at once.
   const chatShown = async (p: string) =>
-    await expect(page.locator('.transcript-loading'), `${p}: its chat shows its conversation`).toHaveCount(0, { timeout: 20_000 });
+    await expect(page.locator(`.project-page[data-project="${p}"] .transcript-loading`), `${p}: its chat shows its conversation`).toHaveCount(0, { timeout: 20_000 });
   const watchLoading = async () =>
     await page.evaluate(() => {
       const w = window as unknown as { sawLoading?: boolean; loadingWatch?: MutationObserver };
       w.sawLoading = false;
       w.loadingWatch?.disconnect();
       w.loadingWatch = new MutationObserver(() => {
-        if (document.querySelector('.transcript-loading')) w.sawLoading = true;
+        if ([...document.querySelectorAll('.transcript-loading')].some((e) => e.getClientRects().length)) w.sawLoading = true;
       });
       w.loadingWatch.observe(document.body, { childList: true, subtree: true });
     });
@@ -51,7 +52,7 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
       addEventListener('click', () => (w.tabClicked = performance.now()), { capture: true, once: true });
       const up = () =>
         !!document.querySelector(`[data-testid="project-tab-${p}"][aria-current="page"]`) &&
-        !!document.querySelector('.sidebar') &&
+        !!document.querySelector(`.project-page[data-project="${p}"] .sidebar`)?.getClientRects().length &&
         !document.querySelector('[data-testid="project-down"]') &&
         !document.querySelector('.login-card');
       const watch = (w.drawnWatch = new MutationObserver(() => {
@@ -59,13 +60,13 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
         watch.disconnect();
         requestAnimationFrame(() => (w.tabDrawn = performance.now()));
       }));
-      watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current'] });
+      watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'style'] });
     }, p);
   const sawLoading = async () =>
     await page.evaluate(() => {
       const w = window as unknown as { sawLoading?: boolean; loadingWatch?: MutationObserver };
       w.loadingWatch?.disconnect();
-      return !!w.sawLoading || !!document.querySelector('.transcript-loading');
+      return !!w.sawLoading || [...document.querySelectorAll('.transcript-loading')].some((e) => e.getClientRects().length);
     });
   try {
     await page.goto(pathOf(projects[0]));
@@ -105,6 +106,13 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
     await expect(page).toHaveURL(urlOf(projects[0]));
     await signedIn(projects[0]);
     await still('back-forward');
+    // w8989: what the pages kept mounted (hidden) hold, every tab having been opened once: the page's DOM and its JS heap.
+    const held = await page.evaluate(() => ({
+      pages: document.querySelectorAll('.project-page').length,
+      nodes: document.getElementsByTagName('*').length,
+      heap: (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize,
+    }));
+    console.log(`measured: memory: ${held.pages} project pages mounted, ${held.nodes} DOM elements, JS heap ${held.heap === undefined ? '?' : `${Math.round(held.heap / 1e6)} MB`}`);
 
     expect(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed), 'the page was never loaded again').toBe(1);
     expect(loads, 'no page load on a tab switch').toEqual([]);
