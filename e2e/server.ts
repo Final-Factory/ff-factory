@@ -36,6 +36,9 @@
  *   ninth login        juggler / e2e-password-357, "Many Projects", a member of Final Factory and Wingman whose own
  *                      orchestrator only e2e/master.spec.ts writes to: the All projects view (w8925) sends to it there. No
  *                      token of its own: its work runs on attacher's pool, so the accounts list stays at eight
+ *   tenth login        probe-0e2e0e2e / e2e-password-929, a probe login (w8927, server/probeChat.ts) of Final Factory and
+ *                      Wingman: its own orchestrator never runs and answers with the probe's line and card; only
+ *                      e2e/masterProbe.spec.ts signs in as it. No token of its own, and it needs none
  *   dispatcher turns   POST <port + 200> (e2e/fixtures.ts, sendToChat): the only way a test makes the dispatcher take a turn
  *   Max                a mock Discord on <port + 100> (e2e/mockDiscord.ts) with a bot token in a scratch ffbox config, and
  *                      five seeded events from the gallery worker (e2e/max.spec.ts)
@@ -84,6 +87,8 @@ export const RELOADER_PASSWORD = 'e2e-password-680';
 /** w8925: a login of two projects on attacher's pool, for the All projects view (e2e/master.spec.ts). */
 export const JUGGLER = 'juggler';
 export const JUGGLER_PASSWORD = 'e2e-password-357';
+export const PROBE_LOGIN = 'probe-0e2e0e2e';
+export const PROBE_PASSWORD = 'e2e-password-929';
 export const ATTACHER = 'attacher';
 export const ATTACHER_PASSWORD = 'e2e-password-814';
 const withProvider = process.env.E2E_PROVIDER === '1';
@@ -334,6 +339,7 @@ await auth.setUser(ATTACHER, ATTACHER_PASSWORD, { displayName: 'Attach Tester', 
 fs.writeFileSync(path.join(dataDir, 'projects.json'), JSON.stringify({ projects: [{ id: 'wingman', name: 'Wingman' }] }));
 await auth.setUser(OUTSIDER, OUTSIDER_PASSWORD, { displayName: 'Out Sider' }, { projects: { wingman: 'member' } });
 await auth.setUser(JUGGLER, JUGGLER_PASSWORD, { displayName: 'Many Projects', role: 'member' }, { projects: { 'final-factory': 'member', wingman: 'member' } });
+await auth.setUser(PROBE_LOGIN, PROBE_PASSWORD, { displayName: 'w8927 probe', role: 'member', probe: true }, { projects: { 'final-factory': 'member', wingman: 'member' } });
 await auth.setUser(ADMIN, ADMIN_PASSWORD, { displayName: 'Project Admin' }, { admin: true });
 fs.writeFileSync(path.join(base, 'teammate-key.txt'), auth.createApiKey('teammate-laptop', MATE));
 // FFBox's key for Max's escalations (docs/intake.md), scoped to POST /api/intake/ffbox (e2e/provider.spec.ts).

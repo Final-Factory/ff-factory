@@ -177,6 +177,13 @@ prepare() {
   done
   log "building ${sha:0:12}: web build as $BUILD_AS"
   as_build_in "$dir" npm --prefix web run build --silent >&2 || { end_build_processes; die "the web build failed"; }
+  # The headless Chromium of the release's own Playwright (w8927, `fffctl user probe --browser`): the probe runs under the
+  # ops worker, which reaches no internet, so the browser is fetched here. The build account fetches it into $BROWSERS,
+  # its own folder that everyone reads; a version already there is kept (seconds). A failed fetch fails only the browser
+  # probe, never the release.
+  install -d -m 0755 -o "$BUILD_AS" -g "$BUILD_AS" "$BROWSERS" && chown -h "$BUILD_AS:$BUILD_AS" "$BROWSERS"
+  as_build_in "$dir" env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node node_modules/@playwright/test/cli.js install --only-shell chromium >&2 ||
+    warn "building ${sha:0:12}: the probe's headless Chromium was not fetched (fffctl user probe --browser fails until a release fetches it)"
   end_build_processes
   harden_release "$dir" "$sha" >&2 || die "release ${sha:0:12} could not be made root's and read-only"
   # Who built it, root's like .ready: deps_from reuses only node_modules the build account built (w5523).

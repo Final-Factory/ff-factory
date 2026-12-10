@@ -114,6 +114,9 @@ log "3/10 packages"
 # python3: the merge-on-green pilot runs pr_evidence.py on the portal (machine/evidenceGate.ts portalPrEvidence, w3110).
 # acl: setfacl lets the build account (FFF_BUILD_USER) pass through $FFF_ROOT to the release it builds (w5523).
 pkgs=(nodejs git git-lfs gh python3 openssh-client openssh-server tailscale age rsync jq curl ca-certificates nftables util-linux unattended-upgrades zstd bzip2 e2fsprogs ffmpeg acl)
+# The libraries and fonts of Playwright's headless Chromium (w8927, `fffctl user probe --browser`; fff-update fetches the
+# browser itself), as Playwright 1.63 lists them for Ubuntu 26.04.
+pkgs+=(libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation fonts-noto-color-emoji)
 missing=()
 for p in "${pkgs[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | matches 'install ok installed' || missing+=("$p"); done
 if [ -n "$c" ] || [ ${#missing[@]} -gt 0 ]; then run_cmd env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -q; fi
