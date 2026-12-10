@@ -34,9 +34,13 @@ test('a tab says when its project is not running, and a phone tab is 44 px tall'
       expect(box.width, id).toBeGreaterThanOrEqual(id.startsWith('project-tab-') && id !== 'project-tab-add' ? 44 : 24);
       const top = await tab.evaluate((el) => {
         const r = el.getBoundingClientRect();
-        const hit = document.elementFromPoint(r.left + r.width / 2, r.top - 7);
-        return hit === el || el.contains(hit) ? r.top - 8 : r.top;
+        const x = r.left + r.width / 2;
+        // A tab scrolled under w8938's arrow or end cap (Linux's wider fonts push "+" there) is not tapped where it lies.
+        const own = (at: Element | null) => at === el || el.contains(at);
+        if (!own(document.elementFromPoint(x, r.top + r.height / 2))) return null;
+        return own(document.elementFromPoint(x, r.top - 7)) ? r.top - 8 : r.top;
       });
+      if (top === null) continue;
       expect(box.y + box.height - top, id).toBeGreaterThanOrEqual(44);
     }
     const gear = (await bar.getByTestId('portal-settings-open').boundingBox())!;
