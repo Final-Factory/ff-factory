@@ -80,7 +80,12 @@ export function Login() {
             onChange={(e) => setPassword(e.target.value)}
           />
         </label>
-        {err && <div className="login-err">{err}</div>}
+        {/* w8984: the error line keeps its room while empty, so the card does not jump when one appears. */}
+        {!pending && (
+          <div className="login-err" role="alert" data-testid="login-err">
+            {err}
+          </div>
+        )}
         {pending && (
           <div className="login-pending" role="status">
             <span className="spinner spinner-sm" /> {pending.text}
@@ -89,6 +94,9 @@ export function Login() {
         <button className="btn btn-primary btn-block" disabled={busy || !!pending || !username.trim() || !password}>
           {busy ? 'Checking…' : pending ? 'Waiting for approval…' : 'Sign in'}
         </button>
+        <p className="login-forgot small dim" data-testid="login-forgot">
+          Forgot your password? Ask the portal's admin for a new password link.
+        </p>
       </form>
     </div>
   );
