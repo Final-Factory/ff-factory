@@ -31,6 +31,10 @@ test.describe('w8997 All projects Dispatcher and Workers', () => {
     // One worker on each, the current worker of its request.
     const gameWorker = await startWorker(page.request, 'hold', { title: `Game worker ${tag}` });
     const portalWorker = await startWorker(page.request, 'hold', { title: `Portal worker ${tag}` });
+    // A worker started from the dashboard gets a request of its own (recordStart); close those, so each worker's one open
+    // request is the one it is put on here and its card goes by it (a card goes by its worker's first open request).
+    const own = ((await appState(page.request)).work ?? []).filter((w) => w.sessionIds?.some((s) => s === gameWorker.id || s === portalWorker.id));
+    for (const w of own) await patchWork(page.request, w.id, { status: 'done' });
     await patchWork(page.request, game, { status: 'active', sessionIds: [gameWorker.id] });
     await patchWork(page.request, portal, { status: 'active', sessionIds: [portalWorker.id] });
 
