@@ -44,8 +44,12 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   useEffect(() => {
     nav.current?.querySelector('.project-tab.current')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [master, settingsOpen, tabs?.length]);
+  // w8980: a reload of All projects knows it comes back there (sessionStorage, web/src/master.ts) before /api/projects
+  // answers; the bar's place is kept for it, so its arrival does not push the page down (measured: a 0.026 layout shift).
+  const reserve = !tabs && masterOpen;
   return (
     <div className="with-tabs">
+      {reserve && <nav className="project-tabs" aria-hidden="true" data-testid="project-tabs-reserved" />}
       {bar && (
         <nav ref={nav} className="project-tabs" aria-label="Projects" data-testid="project-tabs">
           {hasAll && (

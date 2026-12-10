@@ -4,7 +4,7 @@ import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
 import type { ImageRef } from '../../../shared/types';
-import { andList, atWork, masterPlaceholder, masterStarters, noneAnswers, noticeLink, unreadNote, unreadSentence, waitingNone, type NoticeLink, type PendingSend } from '../../../shared/masterChat';
+import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnswers, noticeLink, stillReading, stillWaiting, unreadNote, unreadSentence, waitingNone, type NoticeLink, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { labelParts, needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { projectApi } from '../base';
@@ -20,7 +20,7 @@ import { ImageStrip, MentionedImages } from './Images';
 import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
-import { ForYouTag, JumpPill, NOTICE_ICON } from './Transcript';
+import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 
@@ -32,16 +32,22 @@ import { Dot, Icon } from './ui';
  */
 export function MasterView() {
   const tabs = useStore((s) => s.tabs);
+  const portal = useStore((s) => !!s.tabsPortal);
   useEffect(() => {
-    if (tabs) setProjects(tabs);
-  }, [tabs]);
+    if (tabs) setProjects(tabs, portal);
+  }, [tabs, portal]);
   useEffect(() => startPolling(), []);
   const projects = useMaster((s) => s.projects);
   const [pane, setPane] = useState<'chat' | 'waiting'>('chat');
-  const cards = useMemo(() => mergedCards(projects), [projects]);
+  const late = useMaster((s) => s.late);
+  const capped = useMaster((s) => !!s.capAt);
+  const cards = useMemo(() => mergedCards(projects, late), [projects, late]);
   // w8938: the person's list of projects has landed and is the one read here (a list of none is a list too).
-  const known = !!tabs && tabs.length === projects.length;
-  const nothing = useMemo(() => waitingNone(projects, known), [projects, known]);
+  const known = !!tabs && tabs.length + (portal ? 1 : 0) === projects.length;
+  // w8945: FF Factory's own entry is no project of the person's: with only it, they still have none.
+  const nothing = useMemo(() => waitingNone(projects.some((p) => !p.ledger) ? projects : [], known, capped), [projects, known, capped]);
+  const reading = stillWaiting(projects, known, capped);
+  const still = reading ? '' : stillReading(projects);
   const unread = useMemo(() => unreadNote(projects), [projects]);
   // w8979: a notice's "Answer" brings its card into view and marks it for a moment; on a phone the Waiting pane first.
   const [marked, setMarked] = useState<{ card: string; n: number } | undefined>();
@@ -73,23 +79,29 @@ export function MasterView() {
         </button>
       </div>
       <section className={`master-chat${pane === 'chat' ? ' shown' : ''}`} aria-label="Chat with every project">
-        <MasterChat projects={projects} known={known} onAnswer={toCard} />
+        <MasterChat projects={projects} known={known} reading={reading} onAnswer={toCard} />
       </section>
       <section className={`master-waiting${pane === 'waiting' ? ' shown' : ''}`} aria-label="Waiting on you in every project" data-testid="master-waiting">
         <h2 className="master-head">
           Waiting on you{cards.length ? <>{' '}<span className="wp-count" data-testid="master-count">{cards.length}</span></> : null}
         </h2>
         {/* w8938: the project's own "Nothing waits on you" (WaitingPanel), said only of the projects that answered. */}
-        {cards.length === 0 ? (
+        {cards.length === 0 || reading ? (
           <div className={`wp-empty master-none ${nothing.tone}`} data-testid="master-none">
             <div className="wp-empty-icon">{nothing.tone === 'reading' ? <span className="spinner" /> : <Icon name={nothing.tone === 'unread' ? 'alert' : nothing.tone === 'empty' ? 'folder' : 'check'} size={22} />}</div>
             <strong>{nothing.title}</strong>
             {nothing.note ? <p className="dim small">{nothing.note}</p> : null}
           </div>
         ) : null}
-        {cards.map(({ p, c }) => (
+        {reading ? null : cards.map(({ p, c }) => (
           <MasterCard key={`${p.id}:${c.key}`} p={p} c={c} marked={marked?.card === `${p.id}:${c.key}` ? marked.n : 0} />
         ))}
+        {/* w8980: after the cap, the projects whose first read is still out; their cards land here, after the others. */}
+        {still ? (
+          <p className="master-still small dim" role="status" data-testid="master-still">
+            <span className="spinner" /> {still}
+          </p>
+        ) : null}
         {/* The cards are not the whole list while a project could not be read. */}
         {cards.length > 0 && unread ? (
           <p className="master-unread small dim" data-testid="master-unread">
@@ -107,10 +119,11 @@ export function MasterView() {
 /** How long a card a notice led to stays marked. */
 const MARK_MS = 2000;
 
-function mergedCards(projects: readonly MasterProject[]) {
-  const all = projects.flatMap((p) => p.cards.map((c) => ({ p, c })));
-  // What holds a worker comes first, then the newest.
-  return all.sort((a, b) => Number(b.c.holds) - Number(a.c.holds) || (a.c.at < b.c.at ? 1 : a.c.at > b.c.at ? -1 : 0));
+function mergedCards(projects: readonly MasterProject[], late: readonly string[]) {
+  const all = projects.flatMap((p) => p.cards.map((c) => ({ p, c, late: late.includes(p.id) })));
+  // The cards of projects read late come after the others, so they never push down what is shown (w8980); within each,
+  // what holds a worker comes first, then the newest.
+  return all.sort((a, b) => Number(a.late) - Number(b.late) || Number(b.c.holds) - Number(a.c.holds) || (a.c.at < b.c.at ? 1 : a.c.at > b.c.at ? -1 : 0));
 }
 
 /** The chat's id for the shared composer (its draft and reply live under it, web/src/components/Composer.tsx). */
@@ -142,8 +155,18 @@ const SENT_NOTE_MS = 8000;
  * ./Transcript.tsx) and sends through the same composer as every chat (./Composer.tsx): replies, pasted images and the
  * mic. Which project a message goes to is the "To" chip in the box; a reply goes to its line's project.
  */
-function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; known: boolean; onAnswer: (pid: string, key: string) => void }) {
-  const lines = useMemo(() => projects.flatMap((p) => p.chat.map((l): Line => ({ l, p }))).sort((a, b) => (a.l.at < b.l.at ? -1 : a.l.at > b.l.at ? 1 : 0)), [projects]);
+function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterProject[]; known: boolean; reading: boolean; onAnswer: (pid: string, key: string) => void }) {
+  const capAt = useMaster((s) => s.capAt);
+  const late = useMaster((s) => s.late);
+  // Nothing is drawn until every project is read or the cap passed (w8980): what is shown first is never moved by a
+  // project read late, whose lines go where its "Still reading" row stood (shared/masterChat.ts linePhase).
+  const { lines, lateLines } = useMemo(() => {
+    if (reading) return { lines: [], lateLines: 0 };
+    const phased = projects.flatMap((p) => p.chat.map((l) => ({ x: { l, p } as Line, phase: linePhase(l.at, late.includes(p.id), capAt) })));
+    phased.sort((a, b) => a.phase - b.phase || (a.x.l.at < b.x.l.at ? -1 : a.x.l.at > b.x.l.at ? 1 : 0));
+    return { lines: phased.map((y) => y.x), lateLines: phased.filter((y) => y.phase === 1).length };
+  }, [projects, reading, late, capAt]);
+  const still = useMemo(() => (reading ? '' : stillReading(projects)), [projects, reading]);
   // w8979: each notice's card as its project's cards stand now (shared/masterChat.ts noticeLink), as plain words, so a
   // line's memo holds while its card does not change. A worker's permission notice knows the one before it: the prompt
   // it stands for came after that one.
@@ -190,16 +213,19 @@ function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; 
   const [jump, setJump] = useState<'none' | 'far' | 'new'>('none');
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
   const now = Date.now();
-  const live = projects.filter((p) => !p.error);
+  // w8945: the portal's own entry is offered by its own button below, not again among the projects.
+  const live = projects.filter((p) => !p.error && !p.ledger);
+  // The projects themselves: the portal's entry is no project of the person's, so the first screens, the box and To count without it.
+  const own = useMemo(() => projects.filter((p) => !p.ledger), [projects]);
   // w8938: the chat with nothing in it offers first messages to the projects that answer, and a phone (which has no
   // head over the chat) is told of the ones that do not.
-  const starters = useMemo(() => masterStarters(projects.filter((p) => !p.error).map((p) => p.name)), [projects]);
-  const down = useMemo(() => unreadSentence(projects), [projects]);
-  const stuck = useMemo(() => noneAnswers(projects), [projects]);
+  const starters = useMemo(() => masterStarters(own.filter((p) => !p.error).map((p) => p.name)), [projects]);
+  const down = useMemo(() => unreadSentence(own), [own]);
+  const stuck = useMemo(() => noneAnswers(own), [own]);
   const mayAdd = useStore((s) => !!s.tabsAdmin);
-  const placeholder = useMemo(() => masterPlaceholder(projects), [projects]);
+  const placeholder = useMemo(() => masterPlaceholder(own), [own]);
   // A login with no project has nobody to write to: the first screen says how to get one, and no box asks for a message.
-  const nobody = known && projects.length === 0;
+  const nobody = known && own.length === 0;
   // Where the "new project" form is open: in this page ('page') or under the bar's + ('bar'). The screen's own button
   // shows for neither.
   const adding = useAddingProject();
@@ -213,6 +239,14 @@ function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; 
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, []);
+  // A project read late lands under what is shown (w8980): the chat keeps its place, and the pill says there is more below,
+  // rather than scroll what the person is reading away. Declared first, so the follow below sees it.
+  const lateSeen = useRef(0);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (lateLines > lateSeen.current && el && el.scrollHeight - el.scrollTop - el.clientHeight > 1) atEnd.current = false;
+    lateSeen.current = lateLines;
+  }, [lateLines]);
   useLayoutEffect(() => {
     if (atEnd.current) toEnd();
     else if (lines.length) setJump('new');
@@ -239,6 +273,7 @@ function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; 
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
+    markFoot(el);
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_END;
     atEnd.current = near;
     setJump((j) => (near ? 'none' : j === 'new' ? 'new' : 'far'));
@@ -352,11 +387,11 @@ function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; 
         <div className="transcript-scroll" ref={scroller} onScroll={onScroll}>
           <div className="transcript-inner" ref={inner} data-testid="master-lines">
             {lines.length === 0 && pending.length === 0 ? (
-              !known || projects.some((p) => !p.loaded) ? (
+              reading ? (
                 <div className="transcript-empty master-empty">
                   <span className="spinner" /> Reading your projects…
                 </div>
-              ) : (
+              ) : still ? null : (
                 // w8938: the project chat's own first screen (OrchestratorView), for every project at once.
                 <div className="orch-empty master-start" data-testid="master-empty">
                   <div className="orch-mark" aria-hidden>
@@ -369,12 +404,12 @@ function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; 
                       <h1>{stuck.title}</h1>
                       <p>{stuck.note}</p>
                     </>
-                  ) : projects.length ? (
+                  ) : own.length ? (
                     <>
                       {/* A short name stays on one line ("Final / Factory" read as two things on a phone). */}
-                      <h1>{projects.length === 1 ? <>What should <span className={projects[0].name.length <= 24 ? 'nowrap' : undefined}>{projects[0].name}</span> work on?</> : 'What should your projects work on?'}</h1>
-                      {projects.length === 1 ? (
-                        <p>Say it in plain words. Your orchestrator in {projects[0].name} takes it and reports back here.</p>
+                      <h1>{own.length === 1 ? <>What should <span className={own[0].name.length <= 24 ? 'nowrap' : undefined}>{own[0].name}</span> work on?</> : 'What should your projects work on?'}</h1>
+                      {own.length === 1 ? (
+                        <p>Say it in plain words. Your orchestrator in {own[0].name} takes it and reports back here.</p>
                       ) : (
                         <p>
                           Say it in plain words. Name the project or pick it under <b>To</b>, and your orchestrator there takes it. Every project reports back here.
@@ -432,6 +467,11 @@ function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; 
                 </Fragment>
               );
             })}
+            {still ? (
+              <p className="master-still small dim" role="status" data-testid="master-chat-still">
+                <span className="spinner" /> {still}
+              </p>
+            ) : null}
             {pending.map((m) => (
               <PendingLine key={m.id} m={m} to={andList(m.legs.map((leg) => nameOf(leg.project)))} />
             ))}
@@ -465,7 +505,7 @@ function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; 
                   way; no project is ever the highlighted default. */}
               {held.r.portal && (
                 <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
-                  All projects (the portal){portalLean(held.r) ? ' · recommended' : ''}
+                  FF Factory (the portal){portalLean(held.r) ? ' · recommended' : ''}
                 </button>
               )}
               {live.map((p) => (
@@ -491,7 +531,7 @@ function MasterChat({ projects, known, onAnswer }: { projects: MasterProject[]; 
             <Icon name="check" size={12} /> {sent}
           </p>
         )}
-        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={projects.length > 1 ? toChip : undefined} />}
+        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={own.length > 1 ? toChip : undefined} />}
       </div>
     </>
   );

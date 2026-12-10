@@ -433,8 +433,8 @@ test('a notice in the All projects chat leads to its answer: Answer to the card,
 });
 
 /**
- * w8938: the jump-to-latest button was a dark disc with no edge on message text. It wears a ring of the page's colour,
- * and the chat's foot fades out in a short strip while the chat is scrolled up; at the chat's end nothing is dimmed.
+ * w8938, w8982: the jump-to-latest button was a dark disc on message text. The chat's foot now fades out (the text and the
+ * bubbles' fill) whenever the chat is not at its very end, steeper around the button; at the chat's end nothing is dimmed.
  */
 test('the All projects chat fades out at its foot, under the jump button, and never dims its last line', async ({ page }) => {
   const t0 = Date.parse('2026-12-09T19:40:00Z');
@@ -456,30 +456,42 @@ test('the All projects chat fades out at its foot, under the jump button, and ne
   const chat = page.locator('.master-transcript');
   const last = page.getByTestId('master-line-final-factory-40');
   await expect(last).toBeInViewport();
-  const fade = () => chat.evaluate((e: HTMLElement) => parseFloat(getComputedStyle(e, '::after').height));
+  const scroller = chat.locator('.transcript-scroll');
+  const mask = () => scroller.evaluate((e: HTMLElement) => getComputedStyle(e).webkitMaskImage || getComputedStyle(e).maskImage);
 
   // At its end: no button and no fade, so the newest line is never dimmed.
   await expect(chat).not.toHaveClass(/is-up/);
   await expect(chat.locator('.jump-pill')).toHaveCount(0);
-  expect(await chat.evaluate((e: HTMLElement) => getComputedStyle(e, '::after').content)).toMatch(/^(none|normal)$/);
+  await expect(scroller).not.toHaveAttribute('data-off-end');
+  expect(await mask()).toMatch(/^(none|)$/);
 
-  // Scrolled up: the button, ringed in the page's colour so it reads as floating, inside a strip of at most 32 px at
-  // the chat's foot, so it covers no line above the strip (a second critic: a 76 px band under the button hid a
-  // speaker's head, and a sixth of a phone's chat).
-  await chat.locator('.transcript-scroll').evaluate((e: HTMLElement) => (e.scrollTop = 0));
+  // w8982: a little above the end, no button, but a short fade, so the scroll edge never cuts a line in half.
+  // (a pointer down marks a reader, or the chat takes the move for layout and keeps to its end)
+  await scroller.evaluate((e: HTMLElement) => {
+    e.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    e.scrollTop = e.scrollHeight - e.clientHeight - 30;
+  });
+  await expect(scroller).toHaveAttribute('data-off-end', '');
+  expect(await mask()).toContain('gradient');
+
+  // Scrolled up: the button, 36 px, a few px above the chat's foot, inside a faded foot (the words beside it fade out, and
+  // a bubble's fill with them, so it never sits on readable text or a dark slab), the same in a project's chat.
+  await scroller.evaluate((e: HTMLElement) => (e.scrollTop = 0));
   const pill = chat.locator('.jump-pill');
   await expect(pill).toBeVisible();
   await expect(chat).toHaveClass(/is-up/);
-  expect(await fade()).toBeGreaterThan(0);
-  expect(await fade()).toBeLessThanOrEqual(32);
-  const [foot, disc] = [(await chat.boundingBox())!, (await pill.boundingBox())!];
-  expect(disc.y, 'the button stands inside the strip').toBeGreaterThanOrEqual(foot.y + foot.height - (await fade()) - 1);
-  expect(await pill.evaluate((e: HTMLElement) => getComputedStyle(e).boxShadow)).toMatch(/0px 0px 0px 4px/);
+  await expect(scroller).toHaveAttribute('data-off-end', '');
+  const [foot, disc] = [(await scroller.boundingBox())!, (await pill.boundingBox())!];
+  expect(Math.round(disc.height)).toBe(36);
+  const gap = foot.y + foot.height - (disc.y + disc.height);
+  expect(gap, 'the button stands a few px above the foot, inside the fade').toBeGreaterThanOrEqual(4);
+  expect(gap).toBeLessThanOrEqual(12);
 
-  // The button brings the end back, and the strip goes.
+  // The button brings the end back, and the fade goes.
   await pill.click();
   await expect(last).toBeInViewport();
   await expect(chat).not.toHaveClass(/is-up/);
+  await expect(scroller).not.toHaveAttribute('data-off-end');
 });
 
 /**
@@ -592,14 +604,15 @@ test('a portal message goes to the hub; the panel offers the portal and shows th
   const r = await page.request.post('/api/master/route', { data: { text: BENS, recent: {} } });
   expect(r.status()).toBe(200);
   const a = (await r.json()) as { projects: string[]; sure: boolean; by: string; portal?: string };
-  expect(a).toMatchObject({ projects: ['final-factory'], sure: true, by: 'portal', portal: 'final-factory' });
+  // w8945: the portal's own entry, no longer the hub's project.
+  expect(a).toMatchObject({ projects: ['portal'], sure: true, by: 'portal', portal: 'portal' });
   // The read-only check an orchestrator runs as its person (portal_action GET) answers the same.
   const g = await page.request.get(`/api/master/route?text=${encodeURIComponent(BENS)}`);
-  expect(((await g.json()) as { quick: { projects: string[] } }).quick.projects).toEqual(['final-factory']);
+  expect(((await g.json()) as { quick: { projects: string[] } }).quick.projects).toEqual(['portal']);
 
   // A message the router is not sure of, leaning to the portal: the panel.
   await page.route('**/api/master/route', (route) =>
-    route.fulfill({ json: { projects: [], sure: false, why: 'Sounds like portal-wide agent setup, or it could be for Wingman.', by: 'model', portal: 'final-factory' } }),
+    route.fulfill({ json: { projects: [], sure: false, why: 'Sounds like portal-wide agent setup, or it could be for Wingman.', by: 'model', portal: 'portal' } }),
   );
   await page.goto('/');
   await page.getByTestId('project-tab-all').click();
@@ -609,7 +622,7 @@ test('a portal message goes to the hub; the panel offers the portal and shows th
   const ask = page.getByTestId('master-ask');
   await expect(ask).toBeVisible();
   const portal = page.getByTestId('master-ask-portal');
-  await expect(portal).toHaveText(/All projects \(the portal\)/);
+  await expect(portal).toHaveText(/FF Factory \(the portal\)/);
   await expect(portal).toHaveClass(/btn-primary/);
   const projects = ask.locator('[data-testid^="master-ask-"]:not([data-testid="master-ask-portal"]):not([data-testid="master-ask-quote"])');
   // Wingman's cell does not run in e2e, so the panel offers Final Factory only: still a plain choice, never the default.
@@ -681,4 +694,40 @@ test('a pick closes the panel at once, and a send that fails brings it back', as
   await expect(page.getByTestId('master-sent')).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 });
+});
+
+/**
+ * w8945 (docs/multi-project.md §8.1 H3): a portal owner's All projects view has the portal's own entry, "FF Factory": its
+ * reads are the hub's portal ledger and the person's FF Factory chat there, a chat apart from their Final Factory one. A
+ * login without the portal grant has no such entry, and its routes refuse them.
+ */
+test.describe('w8945 portal entry', () => {
+  test.use({ serviceWorkers: 'block' });
+  test("a portal owner has FF Factory's own entry and chat; a member has neither", async ({ page, browser }) => {
+    await signIn(page, ADMIN, ADMIN_PASSWORD);
+    const own = await page.request.post('/api/for-me/orchestrator', { data: {} });
+    const portal = await page.request.post('/api/for-me/orchestrator?ledger=portal', { data: {} });
+    expect(own.status()).toBe(200);
+    expect(portal.status()).toBe(200);
+    expect(((await portal.json()) as { id: string }).id).not.toBe(((await own.json()) as { id: string }).id);
+    const read = await page.request.get('/api/for-me?after=0&ledger=portal');
+    expect(read.status()).toBe(200);
+    expect(((await read.json()) as { project: string }).project).toBe('portal');
+    await page.goto('/');
+    await page.getByTestId('project-tab-all').click();
+    await expect(page.getByTestId('master-project-portal')).toContainText('FF Factory');
+    // On a phone the chat's head is kept for a screen reader only (styles.css, w8938): present, not drawn.
+    await expect(page.getByTestId('master-project-final-factory')).toBeAttached();
+
+    const ctx = await browser.newContext();
+    const member = await ctx.newPage();
+    await signIn(member, JUGGLER, JUGGLER_PASSWORD);
+    expect((await member.request.get('/api/for-me?after=0&ledger=portal')).status()).toBe(403);
+    expect((await member.request.post('/api/for-me/orchestrator?ledger=portal', { data: {} })).status()).toBe(403);
+    await member.goto('/');
+    await member.getByTestId('project-tab-all').click();
+    await expect(member.getByTestId('master-project-final-factory')).toBeAttached();
+    await expect(member.getByTestId('master-project-portal')).toHaveCount(0);
+    await ctx.close();
+  });
 });

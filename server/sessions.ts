@@ -1986,7 +1986,7 @@ export class SessionManager {
     return cutOff;
   }
 
-  create(opts: { kind: SessionKind; title: string; sandboxId?: string; standingId?: string; model?: string; effort?: EffortLevel; permissionMode: PermissionMode; options: OptionsFactory; id?: string; requestedBy?: Requester; orchestratorRole?: OrchestratorRole }) {
+  create(opts: { kind: SessionKind; title: string; sandboxId?: string; standingId?: string; model?: string; effort?: EffortLevel; permissionMode: PermissionMode; options: OptionsFactory; id?: string; requestedBy?: Requester; orchestratorRole?: OrchestratorRole; portal?: true }) {
     const now = new Date().toISOString();
     const info: SessionInfo = {
       id: opts.id ?? randomUUID().slice(0, 8),
@@ -2005,6 +2005,7 @@ export class SessionManager {
       pendingPermissions: [],
       ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}),
       ...(opts.orchestratorRole ? { orchestratorRole: opts.orchestratorRole } : {}),
+      ...(opts.portal ? { portal: true as const } : {}),
     };
     const s = new AgentSession(info, this.store, opts.options, this.events, this.pickModel);
     this.sessions.set(info.id, s);
