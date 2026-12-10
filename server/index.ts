@@ -1834,7 +1834,8 @@ route('POST', '/api/master/route', async (req) => {
   const body = await readJson<{ text?: unknown; recent?: unknown }>(req, 64 * 1024);
   const text = typeof body?.text === 'string' ? body.text.slice(0, 8000) : '';
   if (!text.trim()) throw new HttpError(400, 'text required');
-  const held = projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name }));
+  // w8931: the hub's project is where portal-wide work is filed, for an owner there (an admin is one) only.
+  const held = projects.tabsFor(auth, username).map((t) => ({ id: t.id, name: t.name, ...(t.id === HUB_PROJECT && t.role === 'owner' ? { portal: true } : {}) }));
   return masterRouter.route(username, text, held, body?.recent);
 });
 route('GET', '/api/projects', async (req) => {

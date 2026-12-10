@@ -168,3 +168,41 @@ it.
   to that line's project. Stills and the critic: the review folder w8929-orchestrator-input. Mermaid diagrams in every
   chat use the portal's palette (web/src/components/Mermaid.tsx).
 - e2e/master.spec.ts, with the login `juggler` (Final Factory and Wingman, with a token) in e2e/server.ts.
+
+## 11. Portal-wide work from the All projects chat (w8931)
+
+Ben (w8931): "also the main orchestrator should be able to use workers too for general thing that apply to the webapp at
+large, like these chat updates". Portal-wide work is work on FF Factory itself: its repository (`Final-Factory/ff-factory`),
+the web app, the hub, project cells, logins and machines.
+
+**Where it lives: the hub's own ledger and dispatcher (the Final Factory project), with `repo: Final-Factory/ff-factory`.**
+No new hub-level ledger. Why (sourced from the code, 2026-12-09):
+
+- FF Factory's requests already live there. The hub is the Final Factory project (`HUB_PROJECT`, server/auth.ts), its
+  dispatcher already places a request with a non-game `repo` on any computer with a free agent slot (`resolveNeeds`,
+  shared/capacity.ts, w1098), and w8913, w8928, w8929 and this request were all filed and run that way.
+- The updates already flow back. The master view relays the person's words to their own orchestrator in the project the
+  router picks (§2, §5) and shows that orchestrator's replies from `/api/for-me` (§4). The hub's orchestrator relays its
+  workers' reports in its chat as for any request, so they show in the All projects chat with no new part.
+- A second ledger would need a second dispatcher, its own machines and sandboxes view and its own close rules, and would
+  split FF Factory's history in two. Nothing it would buy is asked for.
+
+What w8931 added:
+
+- **The router** marks the hub's project "portal-wide work goes here" for a caller who is an owner there (an admin is one),
+  set by the route from the caller's grants, never from the body. A message that names FF Factory (`FF Factory`,
+  `ff-factory`, `@ff-factory`) goes there without the model; otherwise the model's prompt says that work on the portal
+  itself goes to the marked project. A member's hub is not marked, so the name decides nothing for them.
+- **The gate**, in `request_work` itself (server/orchestrators.ts `fileNow`, shared/portalWork.ts `portalWorkProblem`),
+  so it holds whichever page or chat the words came from: a request whose `repo` is FF Factory's, or that gives no repo
+  and names FF Factory in its title or the start of its brief, is refused unless the person is an owner of the hub's
+  project or the admin, and is refused in every project cell (portal-wide work is the hub's). A request that names the
+  game's or another repository is judged by that repository.
+- **The orchestrator's brief** says so: an owner's orchestrator files portal-wide work at the hub with that repo, also
+  from the All projects chat, and relays its workers' updates; a member's says it cannot; a cell's points at the hub.
+- **portal_action (w8928)** needs nothing new: the master view's messages reach the person's own orchestrator, which
+  already has it (server/toolManifest.ts, kind personal), and it runs the page's routes as that person, under their own
+  role.
+
+What the gate does not cover: FF Factory's own investigation request that `INVESTIGATE_AT` files by itself (w1867) is
+FF Factory's, not a filing by the person, and stays as it was.
