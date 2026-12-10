@@ -143,7 +143,7 @@ export function NewProjectForm({ onAdded, onCancel }: { onAdded: (p: AdminProjec
 /** What the admin's page says of a project's cell. */
 function cellLabel(p: AdminProject, c: CellState | undefined): string {
   // w8937: Final Factory is one of the projects; for now the hub's own process serves it (multi-project.md §8.1, H4).
-  if (p.builtIn) return 'served by the hub';
+  if (p.builtIn) return "runs on the portal's own server";
   if (c?.pending === 'archive') return 'stopping';
   if (p.archived) return 'archived';
   if (c?.pending === 'create') return 'waiting for the server to start it';
