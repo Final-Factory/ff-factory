@@ -7,6 +7,9 @@
 //   node server/userCli.ts probe --projects IDS|none --by LOGIN    sign a throwaway member login in at the running portal and
 //                                                                 check what it reaches, then delete it (w8913, server/loginProbe.ts)
 //   node server/userCli.ts probe --like LOGIN --by LOGIN           the same, holding the projects that login holds (w8913)
+//   node server/userCli.ts probe ... --browser NAME                and, while signed in, drive the portal in a real browser
+//                                                                 with e2e/probe/NAME.spec.ts at a desktop and a phone size;
+//                                                                 its stills become attachments (w8927, server/liveBrowser.ts)
 //   node server/userCli.ts add ID --projects IDS --by LOGIN [--name "Display Name"]
 //                                                                 a new member login of those projects, with a password nobody
 //                                                                 knows: its person sets their own from the one-time link the
@@ -28,9 +31,11 @@ import { Auth } from './auth.ts';
 import { LOGIN_DELETE_DIR, type LoginDeleteAnswer } from './loginDelete.ts';
 import { Devices } from './devices.ts';
 import { Projects } from './projects.ts';
+import { liveScript, runLive } from './liveBrowser.ts';
+import { PROBE_STILLS_DIR, type ProbeStillsAnswer, type ProbeStillsRequest } from './probeStills.ts';
 import { describeProbe, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
 
-const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
+const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN [--browser NAME] | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
 const die = (msg: string, code = 2): never => {
   console.error(`user: ${msg}`);
   process.exit(code);
@@ -38,7 +43,7 @@ const die = (msg: string, code = 2): never => {
 
 let parsed;
 try {
-  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' }, hours: { type: 'string' } } });
+  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' }, hours: { type: 'string' }, browser: { type: 'string' } } });
 } catch (e) {
   die(`${(e as Error).message} (${USAGE})`);
 }
@@ -46,6 +51,7 @@ const { values: o, positionals: args } = parsed!;
 const sub = args[0];
 const cfg = loadConfig();
 const waitSeconds = Number(process.env.FFF_USER_DELETE_WAIT_SEC) || 30;
+if (o.browser !== undefined && sub !== 'probe') die('--browser is for probe only');
 
 if (sub === 'list') {
   if (args.length !== 1 || Object.keys(o).length) die('list takes nothing more');
@@ -144,12 +150,19 @@ if (sub === 'list') {
   const granted = parseProbeProjects(like ?? o.projects, all);
   if (typeof granted === 'string') die(granted);
   const ids = granted as string[];
+  // w8927: --browser NAME, an allow-listed script of this release (e2e/probe/NAME.spec.ts).
+  const root = path.resolve(import.meta.dirname, '..');
+  const script = o.browser === undefined ? undefined : liveScript(root, o.browser);
+  if (script instanceof Error) die(script.message);
+  const live = randomUUID();
+  const stillsDir = path.join(cfg.dataDir, PROBE_STILLS_DIR, live);
+  let stills: string[] = [];
   const name = probeName((n) => auth.accounts().some((u) => u.userId.toLowerCase() === n), () => randomBytes(4).toString('hex'));
   let checks: ProbeCheck[] = [];
   let failed: string | undefined;
   try {
     const password = randomBytes(24).toString('base64url');
-    await auth.setUser(name, password, { displayName: 'w8913 probe' }, { projects: Object.fromEntries(ids.map((id) => [id, 'member' as const])) });
+    await auth.setUser(name, password, { displayName: 'w8913 probe', probe: true }, { projects: Object.fromEntries(ids.map((id) => [id, 'member' as const])) });
     const devices = new Devices(cfg.dataDir);
     const approveWaiting = () => {
       const waiting = devices.all().filter((d) => d.username === name && d.status === 'pending');
@@ -161,15 +174,49 @@ if (sub === 'list') {
     const base = process.env.FFF_PROBE_BASE || `http://${host}:${cfg.port}`;
     // How long a granted tab may say "getting ready" (FFF_PROBE_READY_SEC; 45 s).
     const readyMs = (Number(process.env.FFF_PROBE_READY_SEC) || 45) * 1000;
-    checks = await probe({ base, fetch, approveWaiting, readyMs }, name, password, ids, all);
+    const signedIn =
+      typeof script === 'string'
+        ? async (cookie: string) => {
+            const r = await runLive({ root, script, base, cookie, login: name, projects: ids, outDir: stillsDir, tmp: path.join(process.env.FFF_PROBE_TMP || path.join(cfg.dataDir, 'probe-live'), live), browsers: process.env.PLAYWRIGHT_BROWSERS_PATH || undefined });
+            stills = r.stills;
+            return r.checks;
+          }
+        : undefined;
+    checks = await probe({ base, fetch, approveWaiting, readyMs, signedIn }, name, password, ids, all);
   } catch (e) {
     failed = (e as Error).message;
   } finally {
     const gone = await askDelete(name, by, true);
-    console.log([...describeProbe(name, ids, checks), ...(failed ? [`the probe stopped: ${failed}`] : []), gone.ok ? `${name} is deleted` : `${name} is NOT deleted: ${gone.error} (fffctl user delete ${name} --by ${by})`].join('\n'));
+    const shown = script === undefined ? [] : await handStills(live, stills, by);
+    console.log([...describeProbe(name, ids, checks), ...shown, ...(failed ? [`the probe stopped: ${failed}`] : []), gone.ok ? `${name} is deleted` : `${name} is NOT deleted: ${gone.error} (fffctl user delete ${name} --by ${by})`].join('\n'));
     if (failed || !gone.ok || !checks.length || checks.some((c) => !c.ok)) process.exitCode = 1;
   }
 } else die(USAGE);
+
+/** w8927: hands the browser check's stills to the running portal's attachment store (server/probeStills.ts): one line each. */
+async function handStills(id: string, files: string[], by: string): Promise<string[]> {
+  const dir = path.join(cfg.dataDir, PROBE_STILLS_DIR);
+  if (!files.length) {
+    fs.rmSync(path.join(dir, id), { recursive: true, force: true });
+    return ['stills: none saved'];
+  }
+  const file = path.join(dir, `${id}.json`);
+  const request: ProbeStillsRequest = { files, by };
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(request), { mode: 0o600 });
+  fs.renameSync(`${file}.tmp`, file);
+  const result = path.join(dir, `${id}.result.json`);
+  const until = Date.now() + waitSeconds * 1000;
+  while (!fs.existsSync(result) && Date.now() < until) await new Promise((r) => setTimeout(r, 250));
+  if (!fs.existsSync(result)) {
+    fs.rmSync(file, { force: true });
+    fs.rmSync(path.join(dir, id), { recursive: true, force: true });
+    return [`stills: the portal did not take them in ${waitSeconds} s (fffctl status)`];
+  }
+  const answer = JSON.parse(fs.readFileSync(result, 'utf8')) as ProbeStillsAnswer;
+  fs.rmSync(result, { force: true });
+  if (!answer.ok) return [`stills: not kept: ${answer.error}`];
+  return ['stills (attachments; fetch_attachment reads them):', ...answer.stills.map((s) => `  ${s.id}  ${s.name}`)];
+}
 
 /** Hands the running portal a delete (server/loginDelete.ts) and waits for its answer. */
 async function askDelete(user: string, by: string, membersOnly: boolean): Promise<LoginDeleteAnswer & { noAnswer?: true }> {

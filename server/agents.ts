@@ -140,6 +140,7 @@ import { spendExport, type ExportArgs } from './spendExport.ts';
 import { slimEvent, workTiming, type TimingArgs } from './workTiming.ts';
 import { dataGuardSettings, footprint, gzipRatioCached, renderFootprint } from './dataGuard.ts';
 import { REACTION_MEANINGS, REPLY_MARK } from '../shared/replies.ts';
+import { isProbeLogin, probeReply } from './probeChat.ts';
 import { ASK_TOOL, CHAT_MORE_LABEL, DESCRIPTION_CHARS, LABEL_CHARS, LABEL_INPUT_CHARS, MAX_OPTIONS, MEDIA_CHARS, MIN_OPTIONS, QUESTION_CHARS, splitMedia } from '../shared/ask.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
 import { WAIT_LINE_CHARS, summaryBrief, summaryText, waitSummary } from '../shared/waitSummary.ts';
@@ -3689,6 +3690,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   async sendWithAttachments(id: string, text: string, from: 'human' | 'orchestrator' | 'system', opts: { images?: ImageInput[]; attachments?: AttachmentRef[]; requestedBy?: Requester; bypassGate?: boolean; hold?: boolean; relay?: boolean } = {}): Promise<string> {
     if (from === 'human') this.orchestrators.refuseHumanChat(this.sessions.get(id).info);
+    // w8927: a probe login's own orchestrator never starts; its messages get the probe's canned reply and card.
+    if (from === 'human' && isProbeLogin(this.orchestrators.ownerOf(this.sessions.get(id).info)?.userId)) return probeReply((sid, e) => this.store.append(sid, e), id, text, opts.requestedBy);
     const files = (opts.attachments ?? []).map(publicRef);
     const send = (attachments?: DeliveredAttachment[]) => this.sessions.send(id, text, from, opts.images, { requestedBy: opts.requestedBy, bypassGate: opts.bypassGate, attachments, hold: opts.hold, ...(opts.relay ? { relay: true } : {}) });
     if (!files.length) return send();

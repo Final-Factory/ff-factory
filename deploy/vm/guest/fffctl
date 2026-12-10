@@ -543,7 +543,8 @@ apikey_cli() {
 # (server/userCli.ts, server/loginDelete.ts), as the portal's account.
 user_cli() {
   [ -e "$CURRENT/server/userCli.ts" ] || die "the current release has no server/userCli.ts (fffctl update first)"
-  as_fff_in "$CURRENT" env FFSB_CONFIG="$FFF_ROOT/config/config.json" node server/userCli.ts "$@"
+  # PLAYWRIGHT_BROWSERS_PATH: the headless Chromium fff-update fetched, for `user probe --browser` (w8927).
+  as_fff_in "$CURRENT" env FFSB_CONFIG="$FFF_ROOT/config/config.json" PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node server/userCli.ts "$@"
 }
 
 project_cli() {
