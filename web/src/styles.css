@@ -8770,37 +8770,160 @@ a.wc-pr:hover {
 }
 
 /* w8913: the admin's Projects & People, and the page of a login with no access to this project. */
-.people-grid {
-  border-collapse: collapse;
-  width: 100%;
-  font-size: 0.9em;
+/* w8938: a card per project and per person, in the app's own inputs and buttons. (The people were a table, a column a
+   project: wider than the sheet on a phone, and on a desktop from the third project; the projects' controls were the
+   browser's own.) A card's head is the name, then what you can do to it; under a person, a role per project, the selects
+   in line. */
+.person-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-3);
 }
-.people-grid th,
-.people-grid td {
-  padding: 4px 6px;
-  border-bottom: 1px solid var(--border, #333);
-  text-align: left;
-  vertical-align: middle;
+.person-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
-.people-new input {
-  display: block;
-  width: 100%;
-  margin: 2px 0;
+.person-admin {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-md);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.person-admin input {
+  accent-color: var(--accent);
+}
+.person-all,
+.projects-admin > p,
+.project-machines p {
+  margin: 0;
+}
+.person-roles {
+  display: grid;
+  /* Two columns in the sheet on a desktop (two of 196 px and their gap are narrower than a card), one on a phone. */
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+  gap: var(--s-2) var(--s-4);
+}
+.person-role {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-md);
+  color: var(--text-2);
+}
+.person-role > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.person-role select.input {
+  flex: none;
+  width: 106px;
+  color: var(--text);
+}
+/* A project the person is not in reads quieter, so the eye finds the ones they hold. */
+.person-role.none,
+.person-role.none select.input {
+  color: var(--text-3);
+}
+.person-new,
+.project-admin-new {
+  gap: var(--s-2);
+  margin-top: var(--s-2);
+}
+.project-admin.archived b {
+  color: var(--text-3);
+  font-weight: 500;
+}
+/* The computers a project's work runs on: a line each, then the one to assign. */
+.project-machines {
+  display: grid;
+  gap: var(--s-2);
+}
+.project-machines ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--s-1);
+}
+.project-machines li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-2);
+  font-size: var(--fs-md);
+}
+.project-machine-new {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+.project-machine-new > .input {
+  flex: 1 1 130px;
+  width: auto;
+  min-width: 0;
+}
+.project-machine-new label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-md);
+  color: var(--text-2);
+}
+.project-machine-new label .input {
+  width: 54px;
+}
+.person-new-who {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+.person-new-who .input {
+  flex: 1 1 140px;
+  width: auto;
+  min-width: 0;
+}
+@media (max-width: 520px) {
+  /* On a phone a person's name takes the first line and the controls the second, in the same place in every card. */
+  .person .person-name,
+  .project-machine-new > .input,
+  .person-new-who .input {
+    flex-basis: 100%;
+  }
+  .person-head {
+    justify-content: flex-end;
+  }
+  .person-admin {
+    margin-right: auto;
+  }
+  /* A phone's inputs are 16 px text (no zoom on iOS): "no access" needs the width. */
+  .person-role select.input {
+    width: 136px;
+  }
 }
 .people-link {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
-  margin-top: 8px;
+  margin-top: var(--s-1);
+  padding-top: var(--s-2);
+  border-top: 1px solid var(--border);
 }
 .people-link p {
   flex-basis: 100%;
   margin: 0;
 }
-.people-link input {
-  flex: 1;
-  min-width: 200px;
+.people-link input.input {
+  flex: 1 1 200px;
+  width: auto;
+  min-width: 0;
 }
 .project-list {
   list-style: none;
@@ -8932,28 +9055,43 @@ a.wc-pr:hover {
   max-width: 360px;
 }
 
-.project-new label {
+/* A name beside its input. (Not the checkbox's label: w8938, it took these columns too, and its box the input's width.) */
+.project-new label:not(.check) {
   display: grid;
-  grid-template-columns: 4em 1fr;
+  grid-template-columns: 6.5em 1fr;
   align-items: center;
   gap: var(--s-2);
+  font-size: var(--fs-md);
+  color: var(--text-2);
 }
 
-.project-new input {
+.project-new label:not(.check) .input {
   min-width: 0;
-  width: 100%;
 }
 
 .project-new p {
   margin: 0;
 }
 
-.project-new button {
-  justify-self: start;
+.project-new-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
 }
 
 .projects-admin {
+  display: grid;
+  gap: var(--s-2);
   margin-bottom: var(--s-3);
+}
+
+.projects-admin > .project-admin-new {
+  margin-top: 0;
+}
+
+/* In its card in Portal settings the form takes the card's width (the popover under "+" is 360 px itself). */
+.project-admin-new .project-new {
+  max-width: none;
 }
 
 /* w8913 S2c: what waits on you in a project, after its name. */

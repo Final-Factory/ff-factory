@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiError, api, type Account, type AdminProject, type CellState, type PeopleView } from '../api';
 import { PAGE_PATH } from '../base';
 import { logout, switchProject, toast, toastError, useStore } from '../store';
@@ -63,7 +63,7 @@ export const slugOf = (name: string) =>
  * w8913 S2c: the admin's new project: a name, and the id its address and folder take (made from the name until edited).
  * The project's cell is made on the server; its tab says it is not running until the cell answers.
  */
-export function NewProjectForm({ onAdded }: { onAdded: (p: AdminProject) => void }) {
+export function NewProjectForm({ onAdded, onCancel }: { onAdded: (p: AdminProject) => void; onCancel?: () => void }) {
   const [name, setName] = useState('');
   const [id, setId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -101,11 +101,11 @@ export function NewProjectForm({ onAdded }: { onAdded: (p: AdminProject) => void
     >
       <label>
         <span>Name</span>
-        <input placeholder="Legal" aria-label="Project name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+        <input className="input input-sm" placeholder="Legal" aria-label="Project name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
       </label>
       <label>
         <span>Id</span>
-        <input placeholder="legal" aria-label="Project id" className="mono" value={slug} maxLength={22} onChange={(e) => setId(e.target.value.toLowerCase())} />
+        <input className="input input-sm mono" placeholder="legal" aria-label="Project id" value={slug} maxLength={22} onChange={(e) => setId(e.target.value.toLowerCase())} />
       </label>
       <label className="check">
         <input type="checkbox" checked={remote} onChange={(e) => setRemote(e.target.checked)} /> It is a portal already running on another computer
@@ -114,11 +114,11 @@ export function NewProjectForm({ onAdded }: { onAdded: (p: AdminProject) => void
         <>
           <label>
             <span>Its address</span>
-            <input placeholder="http://100.x.y.z:8894" aria-label="Portal address" className="mono" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
+            <input className="input input-sm mono" placeholder="http://100.x.y.z:8894" aria-label="Portal address" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
           </label>
           <label>
             <span>On machine</span>
-            <input placeholder="beast" aria-label="Machine it runs on" className="mono" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+            <input className="input input-sm mono" placeholder="beast" aria-label="Machine it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
           </label>
           <p className="small dim">Its people and their passwords come in once it runs as this project's server (the ops worker switches it over).</p>
         </>
@@ -126,9 +126,16 @@ export function NewProjectForm({ onAdded }: { onAdded: (p: AdminProject) => void
       <p className="small dim">
         Its page: <span className="mono">/p/{slug || '…'}/</span>. Only you see it until you give people a role in it (Settings, Projects &amp; People).
       </p>
-      <button type="submit" disabled={busy || !name.trim() || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(slug) || !remoteOk}>
-        Add project
-      </button>
+      <div className="project-new-actions">
+        <button type="submit" className="btn btn-sm btn-primary" disabled={busy || !name.trim() || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(slug) || !remoteOk}>
+          Add project
+        </button>
+        {onCancel && (
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onCancel}>
+            Cancel
+          </button>
+        )}
+      </div>
     </form>
   );
 }
@@ -181,7 +188,7 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
               </small>{' '}
               <button
                 type="button"
-                className="small"
+                className="btn btn-xs btn-ghost danger-hover"
                 disabled={busy}
                 onClick={() => {
                   if (confirm(`Unassign ${m} from ${p.name}? Its daemon for ${p.name} stops there; its folder stays.`)) void act(() => api.unassignMachine(p.id, m), `Unassigned ${m} from ${p.name}`);
@@ -193,7 +200,7 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           ))}
         </ul>
       ) : (
-        <small className="dim">No machine runs its work yet.</small>
+        <p className="small dim">No machine runs its work yet.</p>
       )}
       <form
         className="project-machine-new"
@@ -202,16 +209,16 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           void act(() => api.assignMachine(p.id, id, { cap, reserve }), `Assigned ${id} to ${p.name}: its daemon there starts`);
         }}
       >
-        <input placeholder="machine id" aria-label={`Machine to assign to ${p.name}`} className="mono" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+        <input className="input input-sm mono" placeholder="Machine id" aria-label={`Machine to assign to ${p.name}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
         <label>
           <span>Cap</span>
-          <input type="number" min={1} max={64} aria-label="Cap" value={cap} onChange={(e) => setCap(Math.max(1, Math.trunc(Number(e.target.value)) || 1))} />
+          <input className="input input-sm" type="number" inputMode="numeric" min={1} max={64} aria-label="Cap" value={cap} onChange={(e) => setCap(Math.max(1, Math.trunc(Number(e.target.value)) || 1))} />
         </label>
         <label>
           <span>Reserve</span>
-          <input type="number" min={0} max={cap} aria-label="Reserve" value={reserve} onChange={(e) => setReserve(Math.max(0, Math.trunc(Number(e.target.value)) || 0))} />
+          <input className="input input-sm" type="number" inputMode="numeric" min={0} max={cap} aria-label="Reserve" value={reserve} onChange={(e) => setReserve(Math.max(0, Math.trunc(Number(e.target.value)) || 0))} />
         </label>
-        <button type="submit" className="small" disabled={busy || !/^[a-z0-9][a-z0-9-]{0,23}$/.test(id) || reserve > cap}>
+        <button type="submit" className="btn btn-sm btn-outline" disabled={busy || !/^[a-z0-9][a-z0-9-]{0,23}$/.test(id) || reserve > cap}>
           Assign
         </button>
       </form>
@@ -252,25 +259,36 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
   };
   return (
     <div className="projects-admin" data-testid="projects-admin">
-      <ul className="project-list">
+      <p className="small dim">
+        Each project has its own page, people and work. Its work runs on the computers assigned to it: cap is the most agents it runs there at once, reserve the agents kept for it there while it has work
+        waiting.
+      </p>
+      <ul className="vault-list">
         {view.projects.map((p) => (
-          <li key={p.id} data-testid={`admin-project-${p.id}`}>
-            <strong>{p.name}</strong> <small className="dim mono">{p.id}</small> <small className="dim">{cellLabel(p, view.cells?.[p.id])}</small>{' '}
-            {!p.builtIn && (
-              <button type="button" className="small" disabled={busy !== null} onClick={() => void setArchived(p, !p.archived)}>
-                {p.archived ? 'Bring back' : 'Archive'}
-              </button>
-            )}{' '}
-            {!p.builtIn && !p.archived && p.cell?.url && (
-              <button type="button" className="small" disabled={busy !== null} onClick={() => void importLogins(p)}>
-                {p.importLogins ? 'Bring in its logins' : 'Bring in its logins again'}
-              </button>
-            )}
+          <li key={p.id} className={`vault-row project-admin${p.archived ? ' archived' : ''}`} data-testid={`admin-project-${p.id}`}>
+            <div className="person-head">
+              <span className="person-name">
+                <b>{p.name}</b> <small className="dim mono">{p.id}</small> <small className="dim">{cellLabel(p, view.cells?.[p.id])}</small>
+              </span>
+              {!p.builtIn && !p.archived && p.cell?.url && (
+                <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void importLogins(p)}>
+                  {p.importLogins ? 'Bring in its logins' : 'Bring in its logins again'}
+                </button>
+              )}
+              {!p.builtIn && (
+                <button type="button" className={`btn btn-sm ${p.archived ? 'btn-outline' : 'btn-ghost danger-hover'}`} disabled={busy !== null} onClick={() => void setArchived(p, !p.archived)}>
+                  {p.archived ? 'Bring back' : 'Archive'}
+                </button>
+              )}
+            </div>
             {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} />}
           </li>
         ))}
       </ul>
-      <NewProjectForm onAdded={() => void reload()} />
+      <div className="vault-row project-admin-new">
+        <b>Add a project</b>
+        <NewProjectForm onAdded={() => void reload()} />
+      </div>
     </div>
   );
 }
@@ -282,7 +300,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
 export function PeopleSettings() {
   const [view, setView] = useState<PeopleView | null | undefined>(undefined);
   const [busy, setBusy] = useState<string | null>(null);
-  const [link, setLink] = useState<{ who: string; link: string; expires: number } | null>(null);
+  const [link, setLink] = useState<PersonLink | null>(null);
   const [draft, setDraft] = useState<{ username: string; displayName: string; projects: Record<string, UserRole> }>({ username: '', displayName: '', projects: {} });
   const load = () =>
     api
@@ -320,9 +338,10 @@ export function PeopleSettings() {
     setBusy('new');
     try {
       const r = await api.addPerson({ username: draft.username.trim(), displayName: draft.displayName.trim() || undefined, projects: draft.projects });
-      setLink({ who: r.person.displayName, link: r.link, expires: r.expires });
       setDraft({ username: '', displayName: '', projects: {} });
+      // The list first: the link then opens in the new person's own card.
       await load();
+      setLink({ userId: r.person.userId, who: r.person.displayName, link: r.link, expires: r.expires });
     } catch (e) {
       toastError(e);
     } finally {
@@ -333,7 +352,7 @@ export function PeopleSettings() {
     setBusy(a.userId);
     try {
       const r = await api.personLink(a.userId);
-      setLink({ who: a.displayName, link: r.link, expires: r.expires });
+      setLink({ userId: a.userId, who: a.displayName, link: r.link, expires: r.expires });
     } catch (e) {
       toastError(e);
     } finally {
@@ -346,91 +365,119 @@ export function PeopleSettings() {
       <span>Projects &amp; People</span>
       <ProjectsAdmin view={view} reload={load} />
       <p className="small dim">Who may enter each project, and as what. The admin holds every project. A change takes effect on the person's next request.</p>
-      <table className="people-grid">
-        <thead>
-          <tr>
-            <th>Login</th>
-            {projects.map((p) => (
-              <th key={p.id}>{p.name}</th>
-            ))}
-            <th>Admin</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          {view.people.map((a) => (
-            <tr key={a.userId} data-testid={`person-${a.userId}`}>
-              <td>
-                {a.displayName} <small className="dim mono">{a.userId}</small>
-              </td>
-              {projects.map((p) => (
-                <td key={p.id}>
-                  <select value={a.admin ? 'owner' : (a.projects[p.id] ?? '')} disabled={a.admin || busy !== null} onChange={(e) => setRole(a, p.id, e.target.value as UserRole | '')}>
-                    {ROLES.map((r) => (
-                      <option key={r} value={r}>
-                        {r || '—'}
-                      </option>
-                    ))}
-                  </select>
-                </td>
-              ))}
-              <td>
+      <ul className="vault-list people-list">
+        {view.people.map((a) => (
+          <li key={a.userId} className="vault-row person" data-testid={`person-${a.userId}`}>
+            <div className="person-head">
+              <span className="person-name">
+                <b>{a.displayName}</b> <small className="dim mono">{a.userId}</small>
+              </span>
+              <label className="person-admin">
                 <input type="checkbox" checked={a.admin} disabled={busy !== null} onChange={(e) => void save(a, { admin: e.target.checked })} />
-              </td>
-              <td>
-                <button type="button" className="small" disabled={busy !== null} onClick={() => void newLink(a)}>
-                  Password link
-                </button>
-              </td>
-            </tr>
-          ))}
-          <tr className="people-new">
-            <td>
-              <input placeholder="login" value={draft.username} onChange={(e) => setDraft({ ...draft, username: e.target.value })} />
-              <input placeholder="display name" value={draft.displayName} onChange={(e) => setDraft({ ...draft, displayName: e.target.value })} />
-            </td>
-            {projects.map((p) => (
-              <td key={p.id}>
-                <select
-                  value={draft.projects[p.id] ?? ''}
-                  onChange={(e) => {
-                    const next = { ...draft.projects };
-                    if (e.target.value) next[p.id] = e.target.value as UserRole;
-                    else delete next[p.id];
-                    setDraft({ ...draft, projects: next });
-                  }}
-                >
-                  {ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {r || '—'}
-                    </option>
-                  ))}
-                </select>
-              </td>
-            ))}
-            <td />
-            <td>
-              <button type="button" disabled={busy !== null || !draft.username.trim()} onClick={() => void add()}>
-                Add person
+                Admin
+              </label>
+              <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void newLink(a)}>
+                Password link
               </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      {link && (
-        <div className="people-link" role="status">
-          <p className="small">
-            Send {link.who} this one-time link to set their password (until {new Date(link.expires).toLocaleString()}). It is shown once.
-          </p>
-          <input readOnly className="mono" value={link.link} onFocus={(e) => e.target.select()} />
-          <button type="button" className="small" onClick={() => void navigator.clipboard?.writeText(link.link).then(() => toast('Copied'))}>
-            Copy
-          </button>
-          <button type="button" className="small" onClick={() => setLink(null)}>
-            Done
+            </div>
+            {a.admin ? (
+              <p className="small dim person-all">Owner of every project.</p>
+            ) : (
+              <div className="person-roles">
+                {projects.map((p) => (
+                  <RoleSelect key={p.id} project={p.name} label={`${a.displayName} in ${p.name}`} value={a.projects[p.id] ?? ''} disabled={busy !== null} onChange={(role) => setRole(a, p.id, role)} />
+                ))}
+              </div>
+            )}
+            {link?.userId === a.userId && <PasswordLink link={link} onDone={() => setLink(null)} />}
+          </li>
+        ))}
+      </ul>
+      {/* A link whose person is not in the list (it was read before they were): still shown, once. */}
+      {link && !view.people.some((a) => a.userId === link.userId) && <PasswordLink link={link} onDone={() => setLink(null)} />}
+      <form
+        className="vault-row person-new"
+        data-testid="person-new"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (busy === null && draft.username.trim()) void add();
+        }}
+      >
+        <b>Add a person</b>
+        <div className="person-new-who">
+          <input className="input input-sm" aria-label="Login" placeholder="Login" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={draft.username} onChange={(e) => setDraft({ ...draft, username: e.target.value })} />
+          <input className="input input-sm" aria-label="Display name" placeholder="Display name (optional)" value={draft.displayName} onChange={(e) => setDraft({ ...draft, displayName: e.target.value })} />
+        </div>
+        <div className="person-roles">
+          {projects.map((p) => (
+            <RoleSelect
+              key={p.id}
+              project={p.name}
+              label={`The new person in ${p.name}`}
+              value={draft.projects[p.id] ?? ''}
+              onChange={(role) => {
+                const next = { ...draft.projects };
+                if (role) next[p.id] = role;
+                else delete next[p.id];
+                setDraft({ ...draft, projects: next });
+              }}
+            />
+          ))}
+        </div>
+        <div className="project-new-actions">
+          <button type="submit" className="btn btn-sm btn-primary" disabled={busy !== null || !draft.username.trim()}>
+            Add person
           </button>
         </div>
-      )}
+      </form>
+    </div>
+  );
+}
+
+interface PersonLink {
+  userId: string;
+  who: string;
+  link: string;
+  expires: number;
+}
+
+/** A person's role in one project, named by the project: "no access", member or owner. */
+function RoleSelect({ project, label, value, disabled, onChange }: { project: string; label: string; value: UserRole | ''; disabled?: boolean; onChange: (role: UserRole | '') => void }) {
+  return (
+    <label className={`person-role${value ? '' : ' none'}`}>
+      <span>{project}</span>
+      <select className="input input-sm" aria-label={label} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value as UserRole | '')}>
+        {ROLES.map((r) => (
+          <option key={r} value={r}>
+            {r || 'no access'}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+/**
+ * The one-time link that sets a person's password, shown once, in that person's card (w8938: it was under the whole list,
+ * below the fold of the sheet, so the button seemed to do nothing).
+ */
+function PasswordLink({ link, onDone }: { link: PersonLink; onDone: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    box.current?.scrollIntoView({ block: 'nearest' });
+  }, [link.link]);
+  return (
+    <div className="people-link" role="status" ref={box} data-testid="person-link">
+      <p className="small">
+        Send {link.who} this one-time link to set their password (until {new Date(link.expires).toLocaleString()}). It is shown once.
+      </p>
+      <input readOnly className="input input-sm mono" aria-label={`${link.who}'s one-time link`} value={link.link} onFocus={(e) => e.target.select()} />
+      <button type="button" className="btn btn-sm" onClick={() => void navigator.clipboard?.writeText(link.link).then(() => toast('Copied'))}>
+        Copy
+      </button>
+      <button type="button" className="btn btn-sm btn-ghost" onClick={onDone}>
+        Done
+      </button>
     </div>
   );
 }
