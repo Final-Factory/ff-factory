@@ -233,7 +233,7 @@ test("w8936 (ben: \"you have UI bugs\"): portal setup goes to the hub with no pa
   const held = [{ id: 'final-factory', name: 'Final Factory', portal: true }, { id: 'wingman', name: 'Wingman' }];
   const r = await router.route('ben', 'hello there', held, {});
   assert.equal(r.portal, 'final-factory');
-  assert.equal(portalLean(r), true, 'its reason says portal-wide: "All projects (the portal)" is the recommended choice');
+  assert.equal(portalLean(r), true, 'its reason says portal-wide: "FF Factory (the portal)" is the recommended choice');
   assert.equal((await router.route('cara', 'hello there', held.map(({ portal: _p, ...h }) => h), {})).portal, undefined);
   assert.equal(portalLean({ projects: ['wingman'], sure: false, why: 'about the map', by: 'model', portal: 'final-factory' }), false);
   assert.equal(portalLean({ projects: ['final-factory'], sure: false, why: 'x', by: 'model', portal: 'final-factory' }), true);

@@ -52,7 +52,7 @@ import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
 import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
-import { OWNER_ONLY_REPOS, githubAuthority, requestPeople } from './githubAuthority.ts';
+import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
@@ -4227,7 +4227,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       this.tokenUserOf(info.id),
       ...items.flatMap((w) => requestPeople(w, personForWork(this.cfg, w))),
     ];
-    return githubAuthority({ cellMode: !!this.cfg.cellMode, people, payer: this.identity.systemPayer().userId, roleOf: (u) => this.identity.get(u)?.role });
+    return githubAuthority({ cellMode: !!this.cfg.cellMode, people, payer: this.identity.systemPayer().userId, roleOf: (u) => portalRoleOf(this.identity.get(u)) });
   }
 
   /**
@@ -11771,6 +11771,7 @@ ${fp}`;
       const overlaps = ctx.role === 'dispatcher' ? o.currentOverlaps(w) : w.overlaps;
       return [
         describeItem(w, (id) => o.workerState(id), live.get(w.id), costLine(this.spend, w.id), this.waitSummaryOf(w, live.get(w.id))),
+        w.ledger === 'portal' ? `In the portal's ledger (FF Factory's own work, w8945): its news goes to its people's FF Factory chat in the All projects view.` : '',
         '',
         w.brief,
         w.constraints ? `\nConstraints: ${w.constraints}` : '',
@@ -11793,6 +11794,10 @@ ${fp}`;
     }
     const status = a.status ?? 'open';
     const owner = ctx.owner;
+    // w8945: a person's orchestrator lists its own ledger: their portal orchestrator the portal's, the other the project's.
+    // The dispatcher lists both. A request of the other ledger still answers by its id above.
+    const portalChat = !!(ctx.sessionId && this.store.sessions.get(ctx.sessionId)?.portal);
+    const inChatLedger = (w: WorkItem) => ctx.role === 'dispatcher' || (w.ledger === 'portal') === portalChat;
     const byStatus = (w: WorkItem) => status === 'all' || (status === 'needs_human' ? WORK_OPEN.includes(w.status) && w.approval?.state === 'pending' : status === 'open' ? WORK_OPEN.includes(w.status) : w.status === (status as WorkStatus));
     // A live state looks at every open and stalled request (stalled is not "open"), narrowed only by a specific status.
     const byState = (w: WorkItem) => !!states && states.has(live.get(w.id)?.state as WorkLiveState) && (status === 'open' || status === 'all' || byStatus(w));
@@ -11800,6 +11805,7 @@ ${fp}`;
       .filter(states ? byState : byStatus)
       .filter((w) => !a.mine || !owner || isFor(w, owner.userId))
       .filter((w) => sourceMatches(w, a.source))
+      .filter((w) => inChatLedger(w))
       .sort(ledgerOrder);
     const items = matching.slice(0, 60);
     if (!items.length) return states ? `No requests ${WORK_LIVE_STATES.filter((s) => states.has(s)).map((s) => WORK_LIVE_LABEL[s].toLowerCase()).join(' or ')}.` : status === 'open' ? 'No open requests.' : status === 'needs_human' ? 'Nothing needs a human.' : 'No requests.';
@@ -11937,7 +11943,7 @@ ${this.worldBrief(false)}
 ## How to work
 - Answer ${n}'s questions from the tools (list_work, list_sandboxes, list_machines, agent_transcript, search_transcripts, system_status, …), not from memory. Ask back only when what they want is genuinely unclear.
 - When ${n} asks for work, check list_work first. If it is already in flight or just done (theirs or someone else's), say so instead of filing it again; to add to it, update_work on their own request, or file with related_ids naming it and saying what differs.
-- Portal-wide work (w8931, repo ${PORTAL_REPO}): ${this.cfg.cellMode ? `filed only at the hub, never here.` : isOwner ? `file it here, also from the All projects chat.` : `only an owner of Final Factory files it.`}
+- Portal-wide work (w8931, repo ${PORTAL_REPO}): ${this.cfg.cellMode ? `filed only at the hub, never here.` : me?.portal ? `it goes to the portal's own ledger (w8945), whose news reaches ${n}'s FF Factory chat in the All projects view; better sent from there.` : `only a portal owner files it.`}
 - Portal questions (w8936: who can log in where, users, projects, machines): ${this.cfg.cellMode ? `the hub's All projects chat answers them.` : `answer them yourself from portal_action GET /api/access?login=<name> and list_machines, filing no work and messaging no worker; another project's own facts: ask_project, then relay its answer.`}
 - To get work done, request_work with a brief a worker could act on (goal, done-criteria, constraints, the skill to use if one fits, related ids: spec, PR, session, sandbox). For work that spends money, publishes, changes something live, releases or changes what players see, the brief also lists the decisions the work must settle (a list of topics gets topic research), says the worker settles its own guesses by research, and names the first check after it goes live: when, and by which breakdown. A release's brief also says "post the patch notes in #dev-patch-notes once live": a release is done only when it is live and its notes are posted. ${BRIEF_NOW_ONLY} Tell ${n} in a line what you filed and any overlap the tool reported. Do not promise a sandbox or a start time: the dispatcher decides.
 - Desyncs, crashes and hangs are urgent (w4810): raise one of ${n}'s still open below urgent with update_work (a hitch is not a hang; urgent approves nothing).
@@ -12164,10 +12170,24 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       env: this.orchestratorEnv(owner, info.id),
       // Its vault token on a pipe, not in its environment, where another orchestrator's tools could read it (w5506).
       ...agentProcessOptions(),
-      systemPrompt: { type: 'preset', preset: 'claude_code', append: branded(`${owner ? this.personalBrief(owner) : this.dispatcherBrief()}${orchestratorDeployment(this.cfg)}\n\n${memoryBrief(memory, owner?.displayName)}${opsAllowedOrchestrator(info) ? `\n\n${dataBrief(this.cfg.dataDir)}` : ''}${mayReadConfig(info) ? `\n\n${configBrief(configPath(), owner?.displayName)}` : ''}`, this.cfg) },
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: branded(`${owner ? this.personalBrief(owner) : this.dispatcherBrief()}${info.portal && owner ? `
+
+${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\n\n${memoryBrief(memory, owner?.displayName)}${opsAllowedOrchestrator(info) ? `\n\n${dataBrief(this.cfg.dataDir)}` : ''}${mayReadConfig(info) ? `\n\n${configBrief(configPath(), owner?.displayName)}` : ''}`, this.cfg) },
       ...(this.cfg.claudeExecutable ? { pathToClaudeCodeExecutable: this.cfg.claudeExecutable } : {}),
     };
   };
+}
+
+/**
+ * w8945 (docs/multi-project.md §8.1 H3): what a portal orchestrator is told on top of a person's brief. It answers for the
+ * portal itself, so the All projects view's FF Factory entry is its home.
+ */
+export function portalChatBrief(name: string): string {
+  return [
+    `# This is ${name}'s FF Factory chat (the portal's own orchestrator, w8945)`,
+    `${name} writes to you from the All projects view's FF Factory entry. You work the portal's own ledger: FF Factory itself (its repository ${PORTAL_REPO}, the web app, the hub, project cells, logins, machines, the vault and Portal settings). Every request you file goes to that ledger, list_work lists only it, and the dispatcher's news about those requests comes here.`,
+    `A project's own work (the game, Wingman, any repository of a project) is not filed here: tell ${name} to send it from that project's chat (its tab, or its entry in the All projects view). A request of the other ledger still answers list_work by its id.`,
+  ].join('\n');
 }
 
 /** list_work's source filter: people's own requests, the intake's, or Discord's or FFBox's alone. */

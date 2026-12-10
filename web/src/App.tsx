@@ -368,7 +368,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
   const orch = app.sessions.find((s) => s.id === app.orchestratorId);
   if (route.view === 'chat') {
     // Someone else's own orchestrator, read only; your own is the home page.
-    const s = app.sessions.find((x) => x.kind === 'orchestrator' && x.orchestratorRole === 'personal' && x.requestedBy?.userId.toLowerCase() === route.userId.toLowerCase());
+    const s = app.sessions.find((x) => x.kind === 'orchestrator' && x.orchestratorRole === 'personal' && !x.portal && x.requestedBy?.userId.toLowerCase() === route.userId.toLowerCase());
     if (!s) return { node: <Missing what="conversation" />, layout: 'single', title: 'Not found' };
     if (s.id === app.orchestratorId) return home(app, wide);
     return { layout: 'single', title: s.title, node: <OrchestratorView key={s.id} session={s} readOnly /> };
@@ -399,7 +399,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean): { node: ReactN
   }
   if (route.view === 'machine') {
     const m = app.machines.find((x) => x.id === route.machineId);
-    if (!m) return { node: <Missing what="computer" />, layout: 'single', title: 'Not found' };
+    if (!m) return { node: <Missing what="computer" name={route.machineId} />, layout: 'single', title: 'Not found' };
     const panel = <MachinePanel app={app} machine={m} onClose={() => navigate({ view: 'home' })} />;
     if (wide) {
       return {
@@ -560,10 +560,14 @@ function MissingSession({ id }: { id: string }) {
   return <div className="panel-empty">{lookup === 'loading' ? <p>Loading this older session…</p> : <p>Loading…</p>}</div>;
 }
 
-function Missing({ what }: { what: string }) {
+/**
+ * A page the address names but the portal does not hold. With the name the address gave (w8984), it says the name is not
+ * known: the portal cannot tell one that never existed from one removed, so it claims neither.
+ */
+function Missing({ what, name }: { what: string; name?: string }) {
   return (
-    <div className="panel-empty">
-      <p>That {what} no longer exists.</p>
+    <div className="panel-empty" data-testid="not-found">
+      <p>{name ? <>The portal does not know a {what} called “{name}”.</> : <>That {what} no longer exists.</>}</p>
       <button className="btn btn-outline" onClick={() => navigate({ view: 'home' })}>
         Back to the orchestrator
       </button>

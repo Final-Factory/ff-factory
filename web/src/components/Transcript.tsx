@@ -151,7 +151,7 @@ const HOLD_MS = 4000;
 const broughtUp = new Set<string>();
 /** How far below the top edge the answer above a question card starts, px. */
 const ANSWER_MARGIN = 8;
-// The room the jump pill takes at the chat's bottom edge (.jump-pill: 36 px tall, 12 px up, and its shadow).
+// The room the jump pill takes at the chat's bottom edge (.jump-pill: 36 px tall, 8 px up, and the faded foot around it).
 const PILL_ZONE = 56;
 /** How long the place is held after the view is resized (a phone turned, a keyboard opened): the layout may still be settling, a frame at a time. */
 const RESIZE_HOLD_MS = 1500;
@@ -308,6 +308,7 @@ export const Transcript = memo(function Transcript({
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
+    markFoot(el);
     // The view was resized and the browser moved its scroll position to fit (WebKit tells us before the ResizeObserver below
     // does): the reader did not scroll, so neither the bottom they were pinned to nor the place they were at is theirs to
     // forget. The ResizeObserver puts both back.
@@ -541,7 +542,7 @@ export const Transcript = memo(function Transcript({
     <ReadOnly.Provider value={readOnlyFor}>
     <ChatActionsContext.Provider value={actions}>
     <LocalImages.Provider value={liveImage}>
-    <div className={`transcript transcript-${size}`}>
+    <div className={`transcript transcript-${size}${jump !== 'none' ? ' is-up' : ''}`}>
       <div className="transcript-scroll" ref={scroller} onScroll={onScroll} onWheel={released} onTouchStart={released} onPointerDown={released} onKeyDown={released}>
         <div className="transcript-inner">
           {!loaded && !events && (
@@ -580,6 +581,19 @@ export const Transcript = memo(function Transcript({
     </ReadOnly.Provider>
   );
 });
+
+/**
+ * Marks a chat's scroller while its last line is out of view (w8982): its foot then fades (styles.css, "The chat's
+ * foot"), so a line cut by the edge fades out instead of losing half its letters. Set on the element itself, not
+ * through React: it changes on every scroll event, and a render per event would cost the chat.
+ */
+export function markFoot(el: HTMLElement) {
+  const off = el.scrollHeight - el.scrollTop - el.clientHeight > 1;
+  if (off !== (el.dataset.offEnd === '')) {
+    if (off) el.dataset.offEnd = '';
+    else delete el.dataset.offEnd;
+  }
+}
 
 /** The pill at a chat's bottom edge while the latest line is out of view; with `fresh`, it says new lines came (w8929: shared with the All projects chat). */
 export function JumpPill({ fresh, label, onJump }: { fresh: boolean; label: string; onJump: () => void }) {
