@@ -153,6 +153,7 @@ test('the hub gate: a login without the Final Factory grant reaches only its own
   await auth.setUser('scott', PW, { role: 'member' });
   auth.setGrants('ben', { admin: true });
   auth.setGrants('scott', { projects: { wingman: 'member' } });
+  auth.setGrants('loth', { portal: true }); // w8944: what the migration gave every Final Factory owner
 
   const home = path.join(base, 'home');
   fs.mkdirSync(home);

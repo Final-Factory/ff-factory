@@ -80,6 +80,9 @@ export const RELOADER = 'reloader';
 /** w8913: a login of another project only (Wingman), with no Final Factory grant (e2e/projects.spec.ts). */
 export const OUTSIDER = 'outsider';
 export const OUTSIDER_PASSWORD = 'e2e-password-864';
+/** w8944: an owner of Wingman only, without the portal grant until the admin gives it (e2e/masterSettings.spec.ts). */
+export const KEEPER = 'keeper';
+export const KEEPER_PASSWORD = 'e2e-password-8944';
 /**
  * w8913 (S2b): the portal's admin, who holds every project (the tab bar, e2e/projects.spec.ts). No vault token, so the
  * accounts list the meters and provider screenshots count on stays as it was; nothing else signs in as it.
@@ -346,6 +349,7 @@ await auth.setUser(OUTSIDER, OUTSIDER_PASSWORD, { displayName: 'Out Sider' }, { 
 await auth.setUser(JUGGLER, JUGGLER_PASSWORD, { displayName: 'Many Projects', role: 'member' }, { projects: { 'final-factory': 'member', wingman: 'member' } });
 await auth.setUser(PROBE_LOGIN, PROBE_PASSWORD, { displayName: 'w8927 probe', role: 'member', probe: true }, { projects: { 'final-factory': 'member', wingman: 'member' } });
 await auth.setUser(OWNER_PROBE, OWNER_PROBE_PASSWORD, { displayName: 'w8939 owner probe', probe: true }, { projects: { 'final-factory': 'owner', wingman: 'member' } });
+await auth.setUser(KEEPER, KEEPER_PASSWORD, { displayName: 'Wingman Keeper' }, { projects: { wingman: 'owner' } });
 await auth.setUser(ADMIN, ADMIN_PASSWORD, { displayName: 'Project Admin' }, { admin: true });
 fs.writeFileSync(path.join(base, 'teammate-key.txt'), auth.createApiKey('teammate-laptop', MATE));
 // FFBox's key for Max's escalations (docs/intake.md), scoped to POST /api/intake/ffbox (e2e/provider.spec.ts).
