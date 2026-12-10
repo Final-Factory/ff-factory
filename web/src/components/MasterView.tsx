@@ -159,7 +159,11 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const down = useMemo(() => unreadSentence(projects), [projects]);
   const stuck = useMemo(() => noneAnswers(projects), [projects]);
   const mayAdd = useStore((s) => !!s.tabsAdmin);
-  const placeholder = useMemo(() => masterPlaceholder(projects), [projects]);
+  // A reply goes to its message's project (the chip below says so); the box names it too (w8982).
+  const replyKey = useStore((s) => s.replying[CHAT_ID]?.key);
+  const shown = replyKey ?? to;
+  const shownName = shown ? (projects.find((p) => p.id === shown)?.name ?? shown) : undefined;
+  const placeholder = useMemo(() => masterPlaceholder(projects, shownName ? { name: shownName, reply: !!replyKey } : undefined), [projects, shownName, replyKey]);
   // A login with no project has nobody to write to: the first screen says how to get one, and no box asks for a message.
   const nobody = known && projects.length === 0;
   // Where the "new project" form is open: in this page ('page') or under the bar's + ('bar'). The screen's own button
@@ -265,14 +269,12 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
 
   // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled. With one
   // project there is nothing to pick, and the box names it: no chip.
-  const replyKey = useStore((s) => s.replying[CHAT_ID]?.key);
-  const shown = replyKey ?? to;
   const toChip = (
     <label className={`master-to${shown ? ' on' : ''}${replyKey ? ' locked' : ''}`} title={replyKey ? "A reply goes to its message's project" : 'Which project the message goes to; a reply goes to its message’s project'}>
       <span className="master-to-label">To</span>
       {/* The pill is as wide as the name it shows: the select lies over it, unseen, and a phone still gets its own picker. */}
       <span className="master-to-value" aria-hidden>
-        {shown ? (projects.find((p) => p.id === shown)?.name ?? shown) : 'Any project'}
+        {shownName ?? 'Any project'}
       </span>
       <select value={shown} onChange={(e) => setTo(e.target.value)} disabled={!!replyKey} aria-label="Send to" data-testid="master-to">
         <option value="">Any project</option>

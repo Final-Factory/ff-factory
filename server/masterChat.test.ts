@@ -229,6 +229,10 @@ test('masterPlaceholder: the box names whom a message reaches, and says so when 
   assert.equal(masterPlaceholder([stopped('Wingman')]), 'Wingman is not answering yet');
   // Before the projects are known the box reads as usual.
   assert.equal(masterPlaceholder([]), 'Message any of your projects');
+  // w8982: aimed at one project, or a reply to one of its lines, the box names that project.
+  assert.equal(masterPlaceholder([up('Final Factory'), up('Wingman')], { name: 'Wingman' }), 'Message Wingman');
+  assert.equal(masterPlaceholder([up('Final Factory'), up('Wingman')], { name: 'Wingman', reply: true }), 'Reply to Wingman');
+  assert.equal(masterPlaceholder([stopped('Final Factory'), stopped('Wingman')], { name: 'Wingman', reply: true }), 'No project is answering yet');
 });
 
 test('noneAnswers: the empty chat asks for no message while no project can take one', () => {
