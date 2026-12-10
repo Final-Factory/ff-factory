@@ -200,16 +200,18 @@ test("agy: collect and restore keep only the sign-in files, under their home", (
     ),
     "T",
   );
-  assert.equal(
-    fs.statSync(
-      path.join(h2, ".gemini/antigravity-cli/antigravity-oauth-token"),
-    ).mode & 0o777,
-    0o600,
-  );
+  // Windows has no POSIX modes: a file reads back 0o666 whatever it was written with (w8914: the nightly whole-suite run).
+  if (process.platform !== "win32")
+    assert.equal(
+      fs.statSync(
+        path.join(h2, ".gemini/antigravity-cli/antigravity-oauth-token"),
+      ).mode & 0o777,
+      0o600,
+    );
   assert.equal(collectBundle(path.join(dir, "none")), undefined);
 });
 
-test("agy: a sign-in on the vault page gives the link, takes the code, seals the files and checks the account", async (t) => {
+test("agy: a sign-in on the vault page gives the link, takes the code, seals the files and checks the account", { skip: process.platform === "win32" && "fakeAgy is a sh script; the Windows sign-in has its own test (w8912)" }, async (t) => {
   const { dir, v } = setup(t);
   const { agy, link } = fakeAgy(dir);
   const logs: string[] = [];
@@ -344,7 +346,7 @@ test("agy: the env is POSIX's off Windows and Windows' on it", () => {
   assert.ok(win.SystemRoot);
 });
 
-test("agy: a wrong code fails the sign-in and stores nothing", async (t) => {
+test("agy: a wrong code fails the sign-in and stores nothing", { skip: process.platform === "win32" && "fakeAgy is a sh script; the Windows sign-in has its own test (w8912)" }, async (t) => {
   const { dir, v } = setup(t);
   const { agy } = fakeAgy(dir);
   const deps = {
@@ -363,7 +365,7 @@ test("agy: a wrong code fails the sign-in and stores nothing", async (t) => {
   assert.deepEqual(fs.readdirSync(path.join(deps.dataDir, "agy-home")), []);
 });
 
-test("agy: the daily check takes refreshed files into the vault, and a signed-out sign-in is a warning", async (t) => {
+test("agy: the daily check takes refreshed files into the vault, and a signed-out sign-in is a warning", { skip: process.platform === "win32" && "fakeAgy is a sh script; the Windows sign-in has its own test (w8912)" }, async (t) => {
   const { dir, v } = setup(t);
   const bundle = JSON.stringify({
     v: 1,
