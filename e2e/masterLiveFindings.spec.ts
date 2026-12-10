@@ -412,5 +412,15 @@ test.describe('the All projects view: what the live probe found', () => {
     expect(bottom(q)).toBeLessThanOrEqual(m.y + 0.5);
     expect(bottom(m)).toBeLessThanOrEqual(r.y + 0.5);
     expect(await quote.evaluate((e) => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight)).toBe(true);
+
+    // Cancel has one place: the trailing end of the row it lands on (the projects' row where there is room, a row of
+    // its own on a phone), after every project's button.
+    const cancel = panel.getByRole('button', { name: 'Cancel', exact: true });
+    const row = cancel.locator('xpath=..');
+    const [c, w] = [await rect(cancel), await rect(row)];
+    const inner = right(w) - parseFloat(await style(row, 'padding-right')) - parseFloat(await style(row, 'border-right-width'));
+    expect(Math.abs(right(c) - inner)).toBeLessThanOrEqual(1);
+    const last = await rect(panel.getByTestId('master-ask-wingman'));
+    expect(c.y > last.y + 1 || c.x >= right(last)).toBe(true);
   });
 });
