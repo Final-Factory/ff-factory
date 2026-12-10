@@ -1,0 +1,1 @@
+Tests: the nightly Windows whole-suite run no longer fails on tests that only hold off Windows: readUnixHelpers' POSIX paths, runnerAdopt's chmod-locked clean-up, agy's sh-script fake and POSIX file modes, and installFixture on a runner whose temp folder is on C: (w8914).
