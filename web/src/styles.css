@@ -9268,6 +9268,19 @@ a.wc-pr:hover {
   line-height: 1.6;
 }
 
+/* w8980: the quiet row for projects whose first read is still out after the cap, in the chat and the Waiting list. */
+.master-still {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+}
+.master-still .spinner {
+  width: 10px;
+  height: 10px;
+  flex: none;
+}
+
 /* w8938: the chat with nothing in it is the project chat's own first screen (.orch-empty). */
 .master-start {
   margin-top: 8vh;
