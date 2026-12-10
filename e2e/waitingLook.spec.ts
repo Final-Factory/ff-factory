@@ -180,14 +180,15 @@ test('w8983: the All projects Waiting list', async ({ page }) => {
 });
 
 /** waitingCases (server/fixtures/waitingCards.ts) as the tester's own, with the stills the e2e server seeds. */
-function fixtureState(s: AppState, now: number): AppState {
+function fixtureState(s: AppState, now: number, stills = false): AppState {
   const port = new URL(test.info().project.use.baseURL!).port;
   const review = path.join(os.tmpdir(), `ffsb-e2e-${port}`, 'review').replace(/\\/g, '/');
   const swap = (t: string) => t.replace(/\/srv\/fff\/review\/w1797-braking\/brake-1\.5s\.mp4/g, `${review}/w000-clips/clip.webm`).replace(/\/srv\/fff\/review\/w1821-frames\/[\w.-]+\.png/g, `${review}/w000-clips/option-a-1280.png`);
   const cases = waitingCases(now);
+  const three = ['1-option-A-left-of-item-rows-1920', '3-option-B-above-hint-1920', '5-tried-left-of-abilities-1920'].map((n) => `${review}/w000-options/${n}.png`);
   const work = cases.map(({ w }) => {
     const r = w.needsYou;
-    return { ...w, requestedBy: TESTER, requesters: [TESTER], ...(r ? { needsYou: { ...r, who: ['tester'], to: ['tester'], question: swap(r.question), previews: r.previews.map(swap), ...(r.asks ? { asks: r.asks.map((a) => ({ question: swap(a.question), options: a.options })) } : {}) } } : {}) } as WorkItem;
+    return { ...w, requestedBy: TESTER, requesters: [TESTER], ...(r ? { needsYou: { ...r, who: ['tester'], to: ['tester'], question: swap(r.question), previews: stills ? three : r.previews.map(swap), ...(r.asks ? { asks: r.asks.map((a) => ({ question: swap(a.question), options: a.options })) } : {}) } } : {}) } as WorkItem;
   });
   const workers = cases.flatMap(({ w, session }) => {
     const r = w.needsYou;
@@ -197,18 +198,22 @@ function fixtureState(s: AppState, now: number): AppState {
   return { ...s, work, sessions: [...s.sessions, ...workers] };
 }
 
-test('w8983: a project’s own Waiting page', async ({ page }) => {
-  const now = Date.now();
+async function fakeState(page: Page, now: number, stills = false) {
   await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
     const server = ws.connectToServer();
     server.onMessage((raw) => {
       const e = JSON.parse(String(raw)) as ServerEvent;
-      if (e.type === 'state') return ws.send(JSON.stringify({ type: 'state', state: fixtureState(e.state, now) } satisfies ServerEvent));
+      if (e.type === 'state') return ws.send(JSON.stringify({ type: 'state', state: fixtureState(e.state, now, stills) } satisfies ServerEvent));
       if (e.type === 'session' || e.type === 'session_removed' || e.type === 'work') return;
       ws.send(raw);
     });
     ws.onMessage((m) => server.send(m));
   });
+}
+
+test('w8983: a project’s own Waiting page', async ({ page }) => {
+  const now = Date.now();
+  await fakeState(page, now);
   await signIn(page);
   await page.goto('/#/waiting');
   const panel = page.getByTestId('waiting-panel');
@@ -237,4 +242,56 @@ test('w8983: a project’s own Waiting page', async ({ page }) => {
   // webm, and a card drops a clip that cannot play (PreviewVideo's onBroken): the clip is checked in Chromium.)
   await expectOrder(first, ['qc-question', ...(isMobile(page) ? [] : ['qc-clip']), 'qc-send', 'qc-context']);
   await shot(page, 'dispatcher-waiting');
+});
+
+// 6: a still on a project's own Waiting page opens full size in the one viewer, with its place among the card's stills.
+test('w8983: a still on a project’s Waiting page and the dispatcher’s opens in the viewer, with its place', async ({ page }) => {
+  await fakeState(page, Date.now(), true);
+  await signIn(page);
+  await page.goto('/#/waiting');
+  const panel = page.getByTestId('waiting-panel');
+  await panel.locator('[data-testid^="wp-row-"]').first().click();
+  const stills = panel.locator('[data-testid^="wp-open-"] .qc').getByTestId('qc-still');
+  await expect(stills).toHaveCount(3);
+  await stills.nth(1).click();
+  await expect(page.getByTestId('lightbox-pos')).toHaveText('2 / 3');
+  await shot(page, 'project-viewer');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('lightbox-pos')).toHaveCount(0);
+  await page.goto('/#/dispatcher/waiting');
+  const tab = page.getByTestId('waiting-tab').locator('.qc').first();
+  await tab.getByTestId('qc-still').nth(2).click();
+  await expect(page.getByTestId('lightbox-pos')).toHaveText('3 / 3');
+});
+
+// 7: a line the poll sent cut at 8,000 characters says so, and offers its whole text, read from its own project.
+test('w8983: a long line in the All projects chat says it was cut and shows the whole on a click', async ({ page }) => {
+  const at = new Date().toISOString();
+  const whole = `${'The long report. '.repeat(560)}THE END OF THE REPORT`;
+  const cut = `${whole.slice(0, 7999)}…`;
+  let asked = '';
+  await page.route(/\/api\/for-me/, (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname.endsWith('/for-me/line')) {
+      asked = u.pathname + u.search;
+      return route.fulfill({ json: { text: whole } });
+    }
+    const wg = u.pathname.includes('/p/wingman/');
+    const chat = wg ? [{ seq: 7, at, from: 'orchestrator', text: cut, full: whole.length }] : [];
+    return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: wg ? 'wg-orch' : 'ff-orch', status: 'idle' }, chat, cards: [], recent: [] } });
+  });
+  await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+  await page.goto('/');
+  await page.getByTestId('project-tab-all').click();
+  const line = page.getByTestId('master-line-wingman-7');
+  await expect(line).toContainText('The long report.');
+  await expect(line).not.toContainText('THE END OF THE REPORT');
+  // The line's end in view: there the note says it was cut.
+  await line.evaluate((e) => e.scrollIntoView({ block: 'end' }));
+  await shot(page, 'master-cut');
+  await expect(line.getByTestId('master-cut')).toHaveText(`Cut at 8,000 of ${whole.length.toLocaleString('en-US')} characters. Show the whole message`);
+  await line.getByTestId('master-cut-whole').click();
+  await expect(line).toContainText('THE END OF THE REPORT');
+  await expect(line.getByTestId('master-cut')).toHaveCount(0);
+  expect(asked).toBe('/p/wingman/api/for-me/line?seq=7');
 });

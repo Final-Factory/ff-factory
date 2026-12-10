@@ -38,11 +38,11 @@ export async function pickerCheck(page: Page, o: { hub: string; still: (name: st
   const choices = ask.locator('.master-ask-choices button');
   await expect(choices.first(), 'the portal is the first choice').toHaveAttribute('data-testid', 'master-ask-portal');
   const portal = page.getByTestId('master-ask-portal');
-  await expect(portal, 'the portal choice is recommended').toHaveText(/FF Factory \(the portal\).*recommended/);
-  await expect(portal, 'the portal choice is the highlighted one').toHaveClass(/btn-primary/);
+  await expect(portal, 'the portal choice is recommended').toHaveText(/FF Factory \(the portal\).*recommended/i);
+  await expect(portal, 'the portal choice is the highlighted one (tinted, w8981)').toHaveClass(/btn-rec/);
   const projects = ask.locator('.master-ask-choices [data-testid^="master-ask-"]:not([data-testid="master-ask-portal"])');
   expect(await projects.count(), 'the projects are offered too').toBeGreaterThan(0);
-  for (const b of await projects.all()) await expect(b, `${await b.textContent()} is not highlighted`).not.toHaveClass(/btn-primary/);
+  for (const b of await projects.all()) await expect(b, `${await b.textContent()} is not highlighted`).not.toHaveClass(/btn-rec|btn-primary/);
   const quote = page.getByTestId('master-ask-quote');
   await expect(quote, 'the whole message shows').toHaveText(PICKER_ASK);
   const clipped = await quote.evaluate((e) => e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1);
