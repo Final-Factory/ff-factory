@@ -7,6 +7,7 @@ import { noteMachineStats } from './util';
 import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
 import { sessionsHave } from '../../shared/pageSessions';
 import { afterLogin } from '../../shared/afterLogin';
+import { setMasterOpen } from './master';
 import { readTabsCopy, TABS_COPY_KEY, tabsCopy } from '../../shared/tabsCopy';
 import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot, type PageCacheRecord } from '../../shared/pageCache';
@@ -1005,6 +1006,9 @@ export async function login(username: string, password: string): Promise<{ pendi
     await new Promise((res) => setTimeout(res, 10_000));
   }
   forgetKeptChats();
+  // w8946 (Ben's 13:34 note, from the w8938 review): a sign-in lands on All projects, not on one project's page. The tab
+  // bar shows the view only to a login that has it (two projects or the portal grant); for anyone else this is a no-op.
+  setMasterOpen(true);
   set({ auth: 'unknown', me: undefined, transcripts: {}, loaded: {}, streaming: {} });
   // w8938: this browser holds no copy of the bar after a login, so ask beside the page's state, not after it: the small
   // answer is usually there first, and the bar then draws with the page.
