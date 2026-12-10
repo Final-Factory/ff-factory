@@ -362,7 +362,9 @@ export function ModelChip({ session, className = '', who }: { session: Pick<Sess
 /**
  * A row of tabs that may be wider than its pane (w6907: the Dispatcher's, beside the chat on a 1440 px desktop and on a
  * phone). It scrolls sideways; the end that has more fades out (as `.wc-chips` does) and shows an arrow that scrolls a
- * pane's width that way, so no tab is cut off unseen. The selected tab is scrolled into view.
+ * pane's width that way, so no tab is cut off unseen. The selected tab is scrolled clear of the fades (w8938: one that
+ * was only "in view" could stand half under a fade). A row narrower than 720 px sets its tabs closer and drops a label's
+ * `.tab-tail` ("Waiting<span> on input</span>") from sight, not from the tab's name (styles.css .tab-row).
  */
 export function TabRow({ children, selected }: { children: ReactNode; selected?: string }) {
   const ref = useRef<HTMLElement>(null);
@@ -400,10 +402,25 @@ export function TabRow({ children, selected }: { children: ReactNode; selected?:
     const el = ref.current;
     const tab = el?.querySelector<HTMLElement>('[aria-selected="true"]');
     if (!el || !tab) return;
+    const max = el.scrollWidth - el.clientWidth;
+    if (max <= 1) return;
     // The row is the tab's offset parent (.tab-row > .tabs is positioned): offsetLeft is in its scrolled content.
     const left = tab.offsetLeft;
-    if (left < el.scrollLeft) el.scrollLeft = left - 24;
-    else if (left + tab.offsetWidth > el.scrollLeft + el.clientWidth) el.scrollLeft = left + tab.offsetWidth - el.clientWidth + 24;
+    const right = left + tab.offsetWidth;
+    // The fade's width (128 px, styles.css .tab-row), as page() uses: a tab nearer than that to an end with more is dimmed.
+    const fade = 128;
+    const lo = right - el.clientWidth + fade; // from this scroll on, the tab is clear of the end's fade
+    const hi = left - fade; // up to this one, clear of the start's
+    const at = el.scrollLeft;
+    let to: number;
+    // The row's own start and end carry no fade: where the tab reads whole there, the row rests there, not part-way.
+    if (lo <= 0 && at > hi) to = 0;
+    else if (hi >= max && at < lo) to = max;
+    // A tab wider than the clear part between the fades: its middle in the row's.
+    else if (lo > hi) to = (lo + hi) / 2;
+    else to = Math.min(Math.max(at, lo), hi);
+    to = Math.min(Math.max(to, 0), max);
+    if (Math.abs(to - at) > 1) el.scrollLeft = to;
   }, [selected]);
   // A page that way, to a tab's edge: the first tab cut by the far end (or the last cut by the near one) lands just inside
   // the fade the arrow leaves on the other side, so no label stops half under it.

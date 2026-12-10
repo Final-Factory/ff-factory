@@ -71,6 +71,18 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
     }
     focusWait(null);
   }, [focusId, items.length]);
+  // Nothing waits on anyone (w8938): one centred state, as the Waiting on you panel's, not a summary line, a heading with a
+  // zero and a second "nothing" line.
+  if (!onYou && !items.length && !list.others.length)
+    return (
+      <div className="wp-empty waiting-none" data-testid="waiting-tab" ref={root}>
+        <div className="wp-empty-icon">
+          <Icon name="check" size={22} />
+        </div>
+        <strong data-testid="waiting-summary">Nothing waits on input</strong>
+        <p className="dim small">Questions and approvals that wait on a person show here, yours first.</p>
+      </div>
+    );
   return (
     <div className="sa-scroll waiting-tab" data-testid="waiting-tab" ref={root}>
       <p className="dim small ledger-none" data-testid="waiting-summary">
