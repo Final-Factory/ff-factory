@@ -8386,7 +8386,8 @@ a.wc-pr:hover {
   font-size: var(--fs-md);
   font-weight: 600;
   overflow-wrap: anywhere;
-  text-wrap: pretty;
+  /* Plain wrapping (w8982): "pretty" broke a phone's answer at 74% of its button, so it read cut short. */
+  text-wrap: wrap;
 }
 
 .qc-opt-desc {
