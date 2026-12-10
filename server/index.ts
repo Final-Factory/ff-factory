@@ -140,6 +140,7 @@ import { clientAddress, configureClientAddress, directAddress, useSignedPeer } f
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
+import { voiceOpenWithoutProject } from './hubVoice.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
@@ -748,7 +749,7 @@ const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*|master\/route)$/;
 const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck)$/;
 /** w8913/w8944: whether `username`, holding no grant to this project, may still reach `path`. */
 const openWithoutProject = (username: string, path: string) =>
-  OPEN_WITHOUT_PROJECT.test(path) || (!cfg.cellMode && PORTAL_ROUTES.test(path) && auth.ownsPortal(username));
+  OPEN_WITHOUT_PROJECT.test(path) || voiceOpenWithoutProject(path, !!cfg.cellMode) || (!cfg.cellMode && PORTAL_ROUTES.test(path) && auth.ownsPortal(username));
 /** w8913: a cell's own routes under `/p/<id>`, which the hub proxies to it (§4.2); anything else there is its page. */
 const CELL_ROUTE = /^\/(api|ws|live|mcp|machine)(\/|$)/;
 

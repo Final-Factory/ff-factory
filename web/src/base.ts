@@ -52,9 +52,10 @@ export const at = (path: string): string => BASE + path;
  * The hub's own routes, which every tab calls at the root. Only these may be passed to hub() (server/webBase.test.ts):
  * logins and the hub's identity (auth.ts is the hub's, §4.8), the tab bar (`/api/projects`), the admin's People page,
  * device approval, push (one subscription, the hub's: F8), and /api/health, whose webBuild is the build of the page the
- * hub served (web/src/freshness.ts), not a cell's.
+ * hub served (web/src/freshness.ts), not a cell's; and voice (w8993): the hub's Whisper (BEAST's GPU, else its own) on
+ * every tab, since a cell has none and would answer "unavailable" (server/hubVoice.ts).
  */
-export const HUB_PATHS = ['/api/login', '/api/logout', '/api/me', '/api/projects', '/api/master/', '/api/admin/', '/api/devices', '/api/push', '/api/health'] as const;
+export const HUB_PATHS = ['/api/login', '/api/logout', '/api/me', '/api/projects', '/api/master/', '/api/admin/', '/api/devices', '/api/push', '/api/health', '/api/voice'] as const;
 
 /** A path (query and all) that is one of the hub's own (HUB_PATHS), not a project's. */
 export function isHubPath(path: string): boolean {
