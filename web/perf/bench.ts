@@ -7,6 +7,7 @@
 //   MOCK_STATE_FILE=… MOCK_TRANSCRIPT_FILE=… MOCK_WORK_FILE=… node web/perf/bench.ts   # a real portal's data
 //   node web/perf/bench.ts --json out.json --dist other/dist   # write the numbers; measure another build
 //   node web/perf/bench.ts --route '#/machine/beast/sandbox/agent-mcp'  # the chat beside the sandbox holding most past agents
+//   node web/perf/bench.ts --master --live 0 --idle 13   # the All projects view: 300 lines over two projects
 //
 // What it reports:
 //   typing   each key typed into the orchestrator's message box: `work` from the keydown to the first task after
@@ -18,6 +19,7 @@
 //   --check  fail (exit 1) when a budget is broken: components per key, DOM size, typing p95, long tasks, layouts
 //            per second at rest (with --live 0). `npm run perf` runs it on the orchestrator and on the busiest
 //            sandbox; agents run that locally (CI runs no perf tests, w1173).
+//   --master the All projects view (w8987) with its own budgets (MASTER_BUDGET below), on frozen mock data.
 //   memory   the JS heap after a forced GC, sampled each minute over --memory minutes of live traffic.
 //   payload  the size of /api/state and the time to the first usable page.
 import { spawn } from 'node:child_process';
@@ -48,9 +50,12 @@ const ROUTE = opt('route', '');
 // depend on how fast the machine is.
 const CHECK = args.includes('--check');
 const BUDGET = { rendersPerKey: 30, domNodes: 8000, workP95Ms: 50, layoutsPerSecIdle: 20, longTasksTyping: 2 };
-// --master: the All projects view instead (w8987). Its budgets, set from a quiet machine's runs (biscuit, 2026-12-10).
+// --master: the All projects view instead (w8987): 300 lines over two projects, polls that bring nothing, a line arriving,
+// a notice opening, typing. Its budgets are about twice what biscuit measured on 2026-12-10 over 18 runs of main and of the
+// builds before and after #2134, #2136, #2144 and #2150 (view 4102-4426 nodes; quiet 13 s: 2 commits, 0 layouts; a line:
+// 17-21 renders; a notice: 0 renders; typing 7-10.7 renders and 1 commit a key; 0-1 long tasks).
 const MASTER = args.includes('--master');
-const MASTER_BUDGET = { viewNodes: 99999, quietCommits: 99999, layoutsPerSecQuiet: 99999, rendersLineArrives: 99999, rendersNoticeOpens: 99999, rendersPerKey: 99999, longTasks: 99999 };
+const MASTER_BUDGET = { viewNodes: 5000, quietCommits: 4, layoutsPerSecQuiet: 1, rendersLineArrives: 60, rendersNoticeOpens: 20, rendersPerKey: 20, longTasks: 2 };
 
 // Counts React commits and the components each one rendered, through the hook React DevTools uses (it works in a
 // production build). As DevTools does, only fibers whose parent re-created its children are visited (a skipped
@@ -245,11 +250,12 @@ async function masterCase(browser: Browser) {
   const lines = new Map<string, BenchLine[]>(MASTER_PROJECTS.map((p) => [p.id, benchLines(p.id)]));
   let reads = 0;
   let emptyReads = 0;
-  // The service worker would answer /for-me before page.route sees it.
+  // The service worker would answer /for-me before page.route sees it. No portal grant: the portal's own entry (w8945)
+  // would read the hub's /for-me again, as a third project.
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
   await page.addInitScript(INIT);
   await page.route('**/api/projects', (route) =>
-    route.request().method() === 'GET' ? route.fulfill({ json: { projects: MASTER_PROJECTS, current: 'final-factory', admin: true, portal: true, user: 'mock' } }) : route.continue(),
+    route.request().method() === 'GET' ? route.fulfill({ json: { projects: MASTER_PROJECTS, current: 'final-factory', admin: true, portal: false, user: 'mock' } }) : route.continue(),
   );
   await page.route(/\/api\/for-me\?/, (route) => {
     const u = new URL(route.request().url());
@@ -320,8 +326,10 @@ async function masterCase(browser: Browser) {
     await page.waitForTimeout(300);
   });
   // A notice opening: its person's part shows under its sentence.
-  // (A build before w8938's notices, #2134, has none to open: --dist of an older build measures the rest.)
-  const notice = page.locator('[data-testid^="master-line-"][data-notice]').last();
+  // Found by its <details>, which every build since the view has (#2134's data-notice is newer), so --dist of an older
+  // build opens one too. Typing after it is slower on every build (p95 about 16 ms against 3 ms with none open, measured
+  // 2026-12-10 on builds before and after #2134): the typing below is measured in that state, the worse one.
+  const notice = page.locator('details.master-notice[data-testid^="master-line-"]').last();
   const hasNotice = (await notice.count()) > 0;
   if (hasNotice) {
     await notice.scrollIntoViewIfNeeded();
