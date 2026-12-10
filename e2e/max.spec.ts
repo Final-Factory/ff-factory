@@ -50,6 +50,10 @@ test('Max: the External strip, then the page: health, the last error, and what a
   await expect(post.getByRole('button', { name: 'Seeded worker' })).toBeVisible();
   await expect(post).toContainText('worker in pc/gallery');
   await expect(rows.nth(1)).toContainText('post failed');
+  // w8984: one row template; a failed one says so in red words, not a coloured bar, and the message is in the body font.
+  await expect(rows.nth(1).locator('.chip')).toHaveClass(/red/);
+  await expect(rows.nth(1).locator('.mx-msg')).toHaveClass(/tone-red/);
+  expect(await post.locator('.mx-msg').evaluate((el) => getComputedStyle(el).fontFamily)).not.toMatch(/mono/i);
   // A reply in a forum thread names the thread and its forum, and shows only its first line.
   const reply = rows.nth(3);
   await expect(reply).toContainText('#bug-reports › Belts stop after loading a save');
@@ -59,6 +63,11 @@ test('Max: the External strip, then the page: health, the last error, and what a
   await expect(rows.nth(4)).toContainText('thread opened');
   await expect(rows.nth(4).getByRole('link', { name: '#ask-claude › How do mass drivers aim?' })).toBeVisible();
   await expect(rows.nth(4).locator('.pv-title')).toHaveCount(0);
+  // w8984: every row keeps its time, chip and channel on one line, on a phone too (a long thread name is cut, not wrapped).
+  for (const row of await rows.all()) {
+    const [chip, chan] = [await row.locator('.chip').boundingBox(), await row.locator('.mx-channel').boundingBox()];
+    expect(Math.abs(chip!.y + chip!.height / 2 - (chan!.y + chan!.height / 2))).toBeLessThanOrEqual(4);
+  }
   await expect(panel).toHaveScreenshot('max-activity.png');
 
   // The session link opens the agent that posted.
@@ -119,6 +128,9 @@ test('FFBox while off: the strip says so, and its page lists what it needs', asy
   const setup = panel.getByTestId('provider-setup');
   await expect(setup.locator('li')).toHaveCount(3);
   await expect(setup.locator('li.done')).toHaveCount(0);
+  // w8984: how far it is, in words, then each step in a line; the commands fold under Details.
+  await expect(setup).toContainText('Not connected yet: 3 of 3 steps to go.');
+  await expect(setup.getByText('node server/providerToken.ts')).toBeHidden();
   await expect(setup).toContainText('node server/providerToken.ts');
   await expect(setup).toContainText('providers.ffbox.enabled: true');
   await expect(setup.getByRole('link', { name: 'connector contract' })).toHaveAttribute('href', /docs\/ffbox-connector-contract\.md$/);

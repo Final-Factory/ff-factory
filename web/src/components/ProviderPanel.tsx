@@ -189,10 +189,12 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
 
 /** Off and never connected: the three things it needs, each with whether it is done. */
 function Setup({ p }: { p: Provider }) {
-  const steps: { done: boolean; title: string; body: ReactNode }[] = [
+  // w8984: each step says what it is in a line; how it is done (commands, settings) folds under Details.
+  const steps: { done: boolean; title: string; line: ReactNode; body: ReactNode }[] = [
     {
       done: p.tokenSet,
       title: 'A connector token',
+      line: 'A key the portal makes and FFBox’s connector signs in with.',
       body: (
         <>
           Make one on this host with <span className="mono">node server/providerToken.ts</span> (or ask the orchestrator to set <span className="mono">providers.ffbox.token</span>) and give it to Lothsahn for the connector. Only its SHA-256 is kept here.
@@ -201,7 +203,8 @@ function Setup({ p }: { p: Provider }) {
     },
     {
       done: p.enabled,
-      title: 'The switch',
+      title: 'Turned on here',
+      line: 'The portal lets the connector in.',
       body: (
         <>
           <span className="mono">providers.ffbox.enabled: true</span> lets the connector in (the orchestrator can set it). Off, a valid token is refused with 403.
@@ -211,13 +214,18 @@ function Setup({ p }: { p: Provider }) {
     {
       done: p.online,
       title: "FFBox's connector",
-      body: (
+      line: (
         <>
-          Lothsahn's side: a small service on FFBox that dials out to <span className="mono">/provider</span> with the token and reports capacity, conversations and intake reports. What it must send is in the{' '}
+          Lothsahn’s service on FFBox connects to the portal; the{' '}
           <a href={CONTRACT_URL} target="_blank" rel="noreferrer noopener">
             connector contract
-          </a>
-          .
+          </a>{' '}
+          says what it sends.
+        </>
+      ),
+      body: (
+        <>
+          A small service on FFBox that dials out to <span className="mono">/provider</span> with the token and reports capacity, conversations and intake reports.
         </>
       ),
     },
@@ -225,7 +233,7 @@ function Setup({ p }: { p: Provider }) {
   return (
     <div className="pv-setup" data-testid="provider-setup">
       <p className="pv-setup-lead">
-        FFBox is not connected yet. Once it is, this page shows its container classes and free slots, the model each kind of requester gets, its conversations, and the crash and desync reports players upload, grouped the way automatic investigations will use them (at most 20 a day).
+        <strong>Not connected yet: {steps.filter((st) => !st.done).length} of {steps.length} steps to go.</strong> Ask the orchestrator to set it up. Once it is connected, this page shows its container classes and free slots, the model each kind of requester gets, its conversations, and the crash and desync reports players upload, grouped the way automatic investigations will use them (at most 20 a day).
       </p>
       <ol className="pv-steps">
         {steps.map((st) => (
@@ -235,14 +243,19 @@ function Setup({ p }: { p: Provider }) {
             </span>
             <div>
               <div className="pv-step-title">{st.title}</div>
-              <div className="small dim">{st.body}</div>
+              <div className="small">{st.line}</div>
+              <details className="pv-step-more small">
+                <summary>Details</summary>
+                <div className="dim">{st.body}</div>
+              </details>
             </div>
           </li>
         ))}
       </ol>
-      <p className="small dim">
-        The design, and what later phases add: <span className="mono">docs/ffbox-integration.md</span>.
-      </p>
+      <details className="pv-step-more small">
+        <summary>The design, and what later phases add</summary>
+        <div className="dim mono">docs/ffbox-integration.md</div>
+      </details>
     </div>
   );
 }

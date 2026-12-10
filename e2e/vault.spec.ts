@@ -27,13 +27,13 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
   const name = uniq('v').toLowerCase().replace(/[^a-z0-9-]/g, '');
   const value = randomBytes(18).toString('base64url');
   const vault = (await openPortalSettings(page)).getByTestId('vault');
-  await expect(vault.getByTestId('vault-key')).toHaveText('Key loaded');
+  await expect(vault.getByTestId('vault-key')).toHaveText(/^Unlocked: the portal can hand out what is saved here/);
   await vault.getByRole('button', { name: 'Add a token' }).click();
   await vault.getByLabel('name').fill(name);
   await vault.getByLabel('kind').selectOption('env');
   await vault.getByLabel('variable').fill('FFE2E_TOKEN');
   await vault.getByLabel('share').selectOption('anyone');
-  await vault.getByLabel('machines').fill('m3');
+  await vault.getByLabel('computers').fill('m3');
   await vault.getByLabel('value').fill(value);
   const added = page.waitForResponse((r) => r.url().endsWith('/api/vault') && r.request().method() === 'POST');
   await vault.getByRole('button', { name: 'Add', exact: true }).click();
@@ -43,7 +43,7 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
   const row = vault.getByTestId(`vault-${name}`);
   await expect(row).toContainText(`…${value.slice(-4)}`);
   await expect(row).toContainText('FFE2E_TOKEN');
-  await expect(row).toContainText('any run; workers, standing on m3');
+  await expect(row).toContainText("any run · for worker runs and the portal's own agents · on m3");
   // The row shows as soon as the list comes back; the add form (a controlled input, whose value attribute holds the
   // typed token) closes a tick later. page.content() read in between found the token (WebKit, 2026-10-09).
   await expect(vault.getByLabel('value')).toHaveCount(0);
@@ -51,7 +51,7 @@ test('vault: add a secret in the settings sheet; it shows only its last four, ne
   expect(await (await page.request.get('/api/vault')).text()).not.toContain(value);
 
   await row.getByRole('button', { name: 'Remove' }).click();
-  await row.getByRole('button', { name: 'Really remove?' }).click();
+  await row.getByRole('button', { name: /^Really remove\?/ }).click();
   await expect(row).toHaveCount(0);
 });
 
@@ -85,7 +85,7 @@ test('vault (w785): a Claude token takes the account email at add time; it can b
   expect(bad.status()).toBe(400);
   expect(await (await page.request.get('/api/vault')).text()).not.toContain(value);
   await row.getByRole('button', { name: 'Remove' }).click();
-  await row.getByRole('button', { name: 'Really remove?' }).click();
+  await row.getByRole('button', { name: /^Really remove\?/ }).click();
   await expect(row).toHaveCount(0);
 });
 
@@ -132,7 +132,7 @@ test('vault (w1519): a GitHub App goes in from the page, its .pem chosen as a fi
   await expect(banner).toBeVisible({ timeout: 15_000 }).catch(() => undefined);
 
   await row.getByRole('button', { name: 'Remove' }).click();
-  await row.getByRole('button', { name: 'Really remove?' }).click();
+  await row.getByRole('button', { name: /^Really remove\?/ }).click();
   await expect(row).toHaveCount(0);
   // Its banner goes with it, not at the next 20-second refresh: left up, it covered the orchestrator's visual baseline in the
   // test that ran next (w1745, ff-factory #528's first CI run).

@@ -7,6 +7,7 @@
 //   MOCK_STATE_FILE=… MOCK_TRANSCRIPT_FILE=… MOCK_WORK_FILE=… node web/perf/bench.ts   # a real portal's data
 //   node web/perf/bench.ts --json out.json --dist other/dist   # write the numbers; measure another build
 //   node web/perf/bench.ts --route '#/machine/beast/sandbox/agent-mcp'  # the chat beside the sandbox holding most past agents
+//   node web/perf/bench.ts --master --live 0 --idle 13   # the All projects view: 300 lines over two projects
 //
 // What it reports:
 //   typing   each key typed into the orchestrator's message box: `work` from the keydown to the first task after
@@ -18,13 +19,14 @@
 //   --check  fail (exit 1) when a budget is broken: components per key, DOM size, typing p95, long tasks, layouts
 //            per second at rest (with --live 0). `npm run perf` runs it on the orchestrator and on the busiest
 //            sandbox; agents run that locally (CI runs no perf tests, w1173).
+//   --master the All projects view (w8987) with its own budgets (MASTER_BUDGET below), on frozen mock data.
 //   memory   the JS heap after a forced GC, sampled each minute over --memory minutes of live traffic.
 //   payload  the size of /api/state and the time to the first usable page.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Page, type CDPSession } from '@playwright/test';
+import { chromium, type Browser, type Page, type CDPSession } from '@playwright/test';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -48,6 +50,12 @@ const ROUTE = opt('route', '');
 // depend on how fast the machine is.
 const CHECK = args.includes('--check');
 const BUDGET = { rendersPerKey: 30, domNodes: 8000, workP95Ms: 50, layoutsPerSecIdle: 20, longTasksTyping: 2 };
+// --master: the All projects view instead (w8987): 300 lines over two projects, polls that bring nothing, a line arriving,
+// a notice opening, typing. Its budgets are about twice what biscuit measured on 2026-12-10 over 18 runs of main and of the
+// builds before and after #2134, #2136, #2144 and #2150 (view 4102-4426 nodes; quiet 13 s: 2 commits, 0 layouts; a line:
+// 17-21 renders; a notice: 0 renders; typing 7-10.7 renders and 1 commit a key; 0-1 long tasks).
+const MASTER = args.includes('--master');
+const MASTER_BUDGET = { viewNodes: 5000, quietCommits: 4, layoutsPerSecQuiet: 1, rendersLineArrives: 60, rendersNoticeOpens: 20, rendersPerKey: 20, longTasks: 2 };
 
 // Counts React commits and the components each one rendered, through the hook React DevTools uses (it works in a
 // production build). As DevTools does, only fibers whose parent re-created its children are visited (a skipped
@@ -110,7 +118,9 @@ const r1 = (x: number) => Math.round(x * 10) / 10;
 
 async function startMock() {
   const child = spawn(process.execPath, [path.join(HERE, '..', 'mock', 'server.ts')], {
-    env: { MOCK_SCALE: '7000', MOCK_TRANSCRIPT_EVENTS: '8000', ...process.env, PORT: String(PORT), MOCK_NOAUTH: '1', MOCK_DIST: DIST, MOCK_LIVE: LIVE },
+    // --master: the meters stand still (MOCK_FROZEN), so what is measured is the view's: each 3 s meter event re-renders the
+    // project's own page under it (about 120 components), whatever the view does.
+    env: { MOCK_SCALE: '7000', MOCK_TRANSCRIPT_EVENTS: '8000', ...(MASTER ? { MOCK_FROZEN: '1' } : {}), ...process.env, PORT: String(PORT), MOCK_NOAUTH: '1', MOCK_DIST: DIST, MOCK_LIVE: LIVE },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise<void>((resolve, reject) => {
@@ -135,9 +145,9 @@ async function heapMB(cdp: CDPSession) {
   return (await metric(cdp, 'JSHeapUsedSize')) / 2 ** 20;
 }
 
-async function typing(page: Page, cdp: CDPSession) {
+async function typing(page: Page, cdp: CDPSession, boxAt = '.composer-input') {
   const before = await metrics(cdp);
-  const box = page.locator('.composer-input').first();
+  const box = page.locator(boxAt).first();
   await box.click({ timeout: 120_000 });
   await page.evaluate(() => {
     const p = (window as unknown as { __perf: Perf }).__perf;
@@ -198,10 +208,185 @@ async function idle(page: Page, cdp: CDPSession) {
   };
 }
 
+// ---- --master: the All projects view (w8987, docs/master-view.md). 300 lines over two projects (the hub's and a cell's),
+// read 50 at a time as the page does; then the polls that bring nothing, a line arriving, a notice opening and typing in
+// its box. The two projects' /api/projects and /for-me are answered here (the mock serves the page and the hub's state).
+
+/** A notice as the harness writes one: the row shows its sentence, opened its person's part (w8938). */
+const NOTICE =
+  '[needs you] w8013 "Google sign-in for the agy accounts"\nWhat it is: The agy accounts sign in with Google, so their first sign-in needs a person in a browser.\n\n' +
+  'Question (its worker 6d1c0a52 stopped and waits on Ben):\n\nSign in at accounts.google.com with the agy account, then say "done".\n\n' +
+  'Its card asks it on the Waiting tab, these answers as the buttons:\n\nHave you signed in to the agy account?\n1. Done - I signed in; carry on\n2. Not now - Leave agy off for tonight\n\n' +
+  'Pull requests: Final-Factory/ff-factory#2117';
+const MASTER_PROJECTS = [
+  { id: 'final-factory', name: 'Final Factory', role: 'owner', path: '/' },
+  { id: 'wingman', name: 'Wingman', role: 'owner', path: '/p/wingman/' },
+] as const;
+const MASTER_LINES = 150;
+/** As shared/forMe.ts CHAT_MAX: one read brings at most this many lines. */
+const CHAT_MAX = 50;
+
+type BenchLine = { seq: number; at: string; from: 'person' | 'orchestrator' | 'notice'; text: string; forYou?: true };
+
+function benchLines(project: string): BenchLine[] {
+  const t0 = Date.now() - 2 * 86_400_000;
+  return Array.from({ length: MASTER_LINES }, (_, i): BenchLine => {
+    const seq = i + 1;
+    // Over two days, a few minutes apart, a quiet spell now and then: day lines and gaps as a real chat has them.
+    const at = new Date(t0 + i * 17 * 60_000 + (i % 25 === 0 ? 3 * 3_600_000 : 0)).toISOString();
+    if (i % 10 === 4) return { seq, at, from: 'notice', text: NOTICE.replace('w8013', `w${8000 + i}`) };
+    if (i % 3 === 0) return { seq, at, from: 'person', text: `Line ${seq} in ${project}: start the next spec and tell me what is running on the belts.` };
+    return {
+      seq,
+      at,
+      from: 'orchestrator',
+      ...(i % 7 === 0 ? { forYou: true as const } : {}),
+      text: `Line ${seq} in ${project}: w${7000 + i} is on its way. **The build passed**, the PR is open, and CI runs now; I will say when it is merged.\n\n- one\n- two`,
+    };
+  });
+}
+
+async function masterCase(browser: Browser) {
+  const lines = new Map<string, BenchLine[]>(MASTER_PROJECTS.map((p) => [p.id, benchLines(p.id)]));
+  let reads = 0;
+  let emptyReads = 0;
+  // The service worker would answer /for-me before page.route sees it. No portal grant: the portal's own entry (w8945)
+  // would read the hub's /for-me again, as a third project.
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  await page.addInitScript(INIT);
+  await page.route('**/api/projects', (route) =>
+    route.request().method() === 'GET' ? route.fulfill({ json: { projects: MASTER_PROJECTS, current: 'final-factory', admin: true, portal: false, user: 'mock' } }) : route.continue(),
+  );
+  await page.route(/\/api\/for-me\?/, (route) => {
+    const u = new URL(route.request().url());
+    const id = u.pathname.startsWith('/p/wingman/') ? 'wingman' : 'final-factory';
+    const after = Number(u.searchParams.get('after') ?? 0);
+    const chat = lines.get(id)!.filter((l) => l.seq > after).slice(0, CHAT_MAX);
+    reads++;
+    if (!chat.length) emptyReads++;
+    return route.fulfill({ json: { project: id, orchestrator: { id: `o-${id}`, status: 'idle' }, chat, cards: [], recent: [] } });
+  });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Performance.enable');
+  if (CPU > 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
+  await page.goto(`http://127.0.0.1:${PORT}/`);
+  await page.locator('.composer-input').first().waitFor({ timeout: 120_000 });
+  await page.getByTestId('project-tab-all').click({ timeout: 120_000 });
+  const t = Date.now();
+  const shown = page.locator('[data-testid^="master-line-"]');
+  await shown.first().waitFor({ timeout: 60_000 });
+  const firstLineMs = Date.now() - t;
+  // Every line read: three reads a project at the 4 s pace.
+  const total = MASTER_PROJECTS.length * MASTER_LINES;
+  const deadline = Date.now() + 60_000;
+  while ((await shown.count()) < total && Date.now() < deadline) await page.waitForTimeout(250);
+  const allLinesMs = Date.now() - t;
+  await page.waitForTimeout(1000);
+  const domNodes = await page.evaluate(() => document.getElementsByTagName('*').length);
+  const viewNodes = await page.evaluate(() => document.querySelector('[data-testid="master-view"]')?.getElementsByTagName('*').length ?? 0);
+  const lineCount = await shown.count();
+
+  /** What the page did over `run`: React commits and components rendered, main-thread time, layouts, long tasks. */
+  const over = async (run: () => Promise<void>) => {
+    await page.evaluate(() => {
+      const p = (window as unknown as { __perf: Perf }).__perf;
+      Object.assign(p, { commits: 0, renders: 0, longtasks: [], count: true });
+    });
+    const m0 = await metrics(cdp);
+    const r0 = reads;
+    const e0 = emptyReads;
+    await run();
+    const m1 = await metrics(cdp);
+    const p = await page.evaluate(() => {
+      const p = (window as unknown as { __perf: Perf }).__perf;
+      p.count = false;
+      return p;
+    });
+    const d = (k: string) => m1[k] - m0[k];
+    return {
+      reads: reads - r0,
+      emptyReads: emptyReads - e0,
+      commits: p.commits,
+      renders: p.renders,
+      taskMs: Math.round(d('TaskDuration') * 1000),
+      scriptMs: Math.round(d('ScriptDuration') * 1000),
+      layouts: d('LayoutCount'),
+      styleRecalcs: d('RecalcStyleCount'),
+      longTasks: p.longtasks.length,
+    };
+  };
+
+  // Polls that bring nothing: they must change nothing on the page (shared/masterChat.ts mergeRead answers the same project).
+  const quiet = await over(() => page.waitForTimeout(IDLE_S * 1000));
+  // A line arriving in one project: drawn at the next read (at most 4 s), with what that costs.
+  const seq = MASTER_LINES + 1;
+  const arrive = await over(async () => {
+    lines.get('wingman')!.push({ seq, at: new Date().toISOString(), from: 'orchestrator', text: 'A new line: the build passed and the PR is merged.' });
+    await page.getByTestId(`master-line-wingman-${seq}`).waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(300);
+  });
+  // A notice opening: its person's part shows under its sentence.
+  // Found by its <details>, which every build since the view has (#2134's data-notice is newer), so --dist of an older
+  // build opens one too. Typing after it is slower on every build (p95 about 16 ms against 3 ms with none open, measured
+  // 2026-12-10 on builds before and after #2134): the typing below is measured in that state, the worse one.
+  const notice = page.locator('details.master-notice[data-testid^="master-line-"]').last();
+  const hasNotice = (await notice.count()) > 0;
+  if (hasNotice) {
+    await notice.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(500);
+  }
+  const open = hasNotice
+    ? await over(async () => {
+        await notice.locator('summary').click();
+        await notice.locator('.master-notice-body').waitFor({ timeout: 10_000 });
+        await page.waitForTimeout(300);
+      })
+    : null;
+  const typed = await typing(page, cdp, '.master-composer .composer-input');
+  const result = {
+    setup: { route: 'all-projects', cpuThrottle: CPU, projects: MASTER_PROJECTS.length, lines: total, keys: KEYS, keyGapMs: KEY_GAP, quietSeconds: IDLE_S },
+    open: { firstLineMs, allLinesMs, lines: lineCount, domNodes, viewNodes },
+    quietPolls: { ...quiet, busyPct: r1((quiet.taskMs / 10) / IDLE_S) },
+    lineArrives: arrive,
+    noticeOpens: open,
+    typing: typed,
+    heapMB: r1(await heapMB(cdp)),
+  };
+  await page.close();
+  return result;
+}
+
 async function main() {
   const mock = await startMock();
   const browser = await chromium.launch();
   try {
+    if (MASTER) {
+      const m = await masterCase(browser);
+      console.log(JSON.stringify(m, null, 2));
+      if (JSON_OUT) fs.writeFileSync(JSON_OUT, JSON.stringify(m, null, 2));
+      if (CHECK) {
+        const b = MASTER_BUDGET;
+        const broken = [
+          m.open.lines < m.setup.lines && `${m.open.lines} of ${m.setup.lines} lines shown`,
+          m.open.viewNodes > b.viewNodes && `${m.open.viewNodes} DOM nodes in the view (budget ${b.viewNodes})`,
+          m.quietPolls.emptyReads < 2 && `only ${m.quietPolls.emptyReads} polls in ${IDLE_S} s: nothing measured`,
+          m.quietPolls.commits > b.quietCommits && `${m.quietPolls.commits} React commits for ${m.quietPolls.emptyReads} polls that brought nothing (budget ${b.quietCommits})`,
+          m.quietPolls.layouts / IDLE_S > b.layoutsPerSecQuiet && `${r1(m.quietPolls.layouts / IDLE_S)} layouts per second while the polls bring nothing (budget ${b.layoutsPerSecQuiet})`,
+          m.lineArrives.renders > b.rendersLineArrives && `${m.lineArrives.renders} components rendered for one line arriving (budget ${b.rendersLineArrives})`,
+          m.lineArrives.longTasks > b.longTasks && `${m.lineArrives.longTasks} long tasks for one line arriving (budget ${b.longTasks})`,
+          !m.noticeOpens && 'no notice to open',
+          m.noticeOpens && m.noticeOpens.renders > b.rendersNoticeOpens && `${m.noticeOpens.renders} components rendered for a notice opening (budget ${b.rendersNoticeOpens})`,
+          m.noticeOpens && m.noticeOpens.longTasks > b.longTasks && `${m.noticeOpens.longTasks} long tasks for a notice opening (budget ${b.longTasks})`,
+          m.typing.rendersPerKey > b.rendersPerKey && `${m.typing.rendersPerKey} components rendered per key in the All projects box (budget ${b.rendersPerKey})`,
+          m.typing.workP95 > BUDGET.workP95Ms * CPU && `typing p95 ${m.typing.workP95} ms (budget ${BUDGET.workP95Ms * CPU})`,
+          m.typing.longTasks > BUDGET.longTasksTyping && `${m.typing.longTasks} long tasks while typing (budget ${BUDGET.longTasksTyping})`,
+        ].filter(Boolean);
+        for (const x of broken) console.error(`perf budget broken: ${x}`);
+        if (broken.length) process.exitCode = 1;
+        else console.error('perf budgets met');
+      }
+      return;
+    }
     const stateRes = await fetch(`http://127.0.0.1:${PORT}/api/state`);
     const stateBytes = (await stateRes.arrayBuffer()).byteLength;
     const state = JSON.parse(await (await fetch(`http://127.0.0.1:${PORT}/api/state`)).text());

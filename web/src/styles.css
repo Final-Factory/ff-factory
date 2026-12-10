@@ -310,7 +310,10 @@ code,
 }
 
 .btn:disabled {
-  opacity: 0.45;
+  /* w8981: no dimming: a disabled button keeps its shape, its words go to --text-3 (4.8:1 or better on every surface; the
+     old 45 % opacity left them at 2.7 to 3.7:1). Filled kinds turn grey below. */
+  color: var(--text-3);
+  cursor: default;
 }
 
 .btn-primary {
@@ -320,6 +323,35 @@ code,
 
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-2);
+}
+
+/* w8981: a primary that cannot be pressed yet is a quiet grey button, its words at 4.8:1 (text-3 on panel-3), not a dimmed
+   orange block (2.7:1 at the old 45 % opacity). One solid orange per view, and only when it can be pressed. */
+.btn-primary:disabled,
+.btn-danger:disabled,
+.btn-voice-mode:disabled {
+  background: var(--panel-3);
+  border-color: var(--border-2);
+  color: var(--text-3);
+  opacity: 1;
+}
+
+/* w8981: a recommended choice among several (the "Which project" panel) is tinted, not a block of orange: the soft accent
+   fill and line, the text colour, and a small "recommended" tag (.btn-tag), the same look as a card's recommended answer. */
+.btn-rec {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.btn-rec:hover:not(:disabled) {
+  background: rgba(255, 159, 28, 0.2);
+  border-color: var(--accent);
+}
+
+.btn-tag {
+  font-size: var(--fs-xs);
+  padding: 1px 7px;
 }
 
 .btn-ghost {
@@ -3457,14 +3489,16 @@ button.react-chip:hover {
 }
 
 .btn-voice-mode {
-  color: var(--accent-ink);
-  background: var(--accent);
-  border: none;
+  /* w8981: tinted, not solid: an empty composer shows no block of orange; Send turns solid once there is something to send. */
+  color: var(--accent-2);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
   touch-action: manipulation;
 }
 
 .btn-voice-mode:hover:not(:disabled) {
-  background: var(--accent-2);
+  background: rgba(255, 159, 28, 0.2);
+  border-color: var(--accent);
 }
 
 .btn-stop-main {
@@ -3479,10 +3513,6 @@ button.react-chip:hover {
 .btn-stop-mini:hover:not(:disabled) {
   color: var(--red);
   background: var(--red-soft);
-}
-
-.composer .btn-send:disabled {
-  opacity: 0.6;
 }
 
 .composer-images {
@@ -4727,6 +4757,38 @@ button.react-chip:hover {
   gap: var(--s-1) var(--s-2);
 }
 
+/* w8984: a source's state no click changes: a dot and its words, not a chip like the switches. */
+.intake-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.intake-state-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.intake-state.on .intake-state-dot {
+  background: var(--green);
+}
+
+/* Its settings in full, folded under its plain line. */
+.intake-more {
+  flex-basis: 100%;
+}
+
+.intake-more > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
 .intake-h {
   margin: var(--s-3) 2px 0;
   font-size: var(--fs-sm);
@@ -5856,10 +5918,6 @@ button.react-chip:hover {
     text-overflow: ellipsis;
   }
 
-  .model-chip-mark {
-    display: none;
-  }
-
   .menu-pop {
     position: fixed;
     top: calc(env(safe-area-inset-top) + 60px);
@@ -6321,6 +6379,29 @@ body {
 .mx-failed {
   box-shadow: inset 3px 0 0 var(--red);
 }
+/* w8984: the time, what happened and where, always on the row's first line; a long thread name ends in an ellipsis. */
+.mx-row > .pv-line {
+  flex-wrap: nowrap;
+}
+.mx-row .mx-channel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.mx-row > .pv-line > .run-when,
+.mx-row > .pv-line > .chip {
+  flex: none;
+}
+.mx-row .mx-msg {
+  margin: 2px 0 0;
+  font-size: var(--fs-sm);
+}
+.mx-who {
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
 .mx-unread {
   box-shadow: inset 3px 0 0 var(--amber);
 }
@@ -6384,6 +6465,17 @@ body {
   margin: 0 0 var(--s-3);
   color: var(--text-2);
 }
+/* w8984: a setup step's how-to, folded under its line. */
+.pv-step-more {
+  margin-top: 2px;
+}
+
+.pv-step-more > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
 .pv-steps {
   list-style: none;
   margin: 0 0 var(--s-3);
@@ -6671,6 +6763,18 @@ body {
   min-height: 44px;
 }
 
+/* w8985: a row on a computer's page opens the sandbox's page: a chevron at its end says so. */
+.fl-place-go {
+  flex: none;
+  align-self: center;
+  display: flex;
+  color: var(--text-3);
+}
+
+.row.fl-place:hover .fl-place-go {
+  color: var(--text);
+}
+
 .fl-place-title {
   display: flex;
   align-items: center;
@@ -6709,11 +6813,6 @@ body {
   opacity: 0.7;
 }
 
-/* In words ("Unity off") it is read, not only seen: full strength (w8938). */
-.fl-unity-words.tone-grey {
-  opacity: 1;
-}
-
 .fl-branch {
   font-size: var(--fs-xs);
 }
@@ -6721,7 +6820,8 @@ body {
 .fl-agents {
   display: flex;
   flex-direction: column;
-  margin: 0 0 4px 16px;
+  /* w8985: an agent's dot lines up under its sandbox's name, not 5 px left of it. */
+  margin: 0 0 4px 21px;
 }
 
 .fl-agent {
@@ -6761,6 +6861,17 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.fl-agent-for {
+  /* w8985: on every board row, so the names stand in one column; an empty one gives its width to the title. */
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fl-agent-for:empty {
+  display: none;
 }
 
 .fl-agent-for,
@@ -6938,6 +7049,11 @@ body {
   text-align: left;
 }
 
+.board-head {
+  /* w8985: the link takes the card's width, so the agent count stands at the row's end, not mid-row. */
+  display: flex;
+}
+
 button.board-head-link:hover {
   background: var(--hover);
 }
@@ -6974,7 +7090,32 @@ button.board-head-link:hover {
   max-width: 760px;
 }
 
-/* "2/4 sandboxes · 1/2 editors": a fact beside the heading, in plain letters. */
+/* w8985: what the computer is, as the sidebar's card has it: OS, CPU, RAM, GPU and disk, then the live meters. */
+.machine-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  /* The sandboxes' heading's inset: the list's 12 px and the heading's own 12 px. */
+  padding: var(--s-2) var(--s-3) 0 calc(var(--s-3) * 2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+/* Packed as the cards pack them, not spread over the page's width. */
+.machine-facts .fl-meters {
+  flex: none;
+  justify-content: start;
+  gap: 12px;
+}
+
+.machine-places-add {
+  margin-left: auto;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* "1 taken, 1 free · room for 1 more": a fact beside the heading, in plain letters. */
 .machine-places-cap {
   font-weight: 500;
   letter-spacing: 0;
@@ -7420,6 +7561,30 @@ a.wc-pr:hover {
 .vault-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .vault-row { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
 .vault-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+/* w8986: Remove cannot be undone: red, and set apart at the row's end from the routine actions. */
+.vault-actions .vault-remove { margin-left: auto; }
+/* w8986: the sheet's row of sections stays at its top while it scrolls, set off from the sections' own buttons. */
+.settings-nav {
+  position: sticky;
+  top: -4px;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: 0 -18px;
+  padding: var(--s-2) 18px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 -24px 0 var(--panel);
+}
+.settings-nav .btn { color: var(--accent); }
+.settings-intro { display: flex; flex-direction: column; gap: 4px; }
+.settings-intro > p { margin: 0; }
+.btn-danger-quiet { background: transparent; color: var(--red); border-color: rgba(255, 95, 95, 0.45); }
+.btn-danger-quiet:hover:not(:disabled) { background: var(--red-soft); border-color: var(--red); }
+/* w8986: a device's buttons sit on its first line, at the card's right edge (they floated mid-card in a half-width grid). */
+.vault-row.device-row { flex-direction: row; align-items: flex-start; justify-content: space-between; gap: var(--s-3); }
+.device-row .device-actions { flex: none; justify-content: flex-end; }
 .vault-add { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
 
 /* What work costs (w859): a request's spend block, and the dispatcher's Spend tab. */
@@ -8382,7 +8547,8 @@ a.wc-pr:hover {
   font-size: var(--fs-md);
   font-weight: 600;
   overflow-wrap: anywhere;
-  text-wrap: pretty;
+  /* Plain wrapping (w8982): "pretty" broke a phone's answer at 74% of its button, so it read cut short. */
+  text-wrap: wrap;
 }
 
 .qc-opt-desc {
@@ -8446,13 +8612,6 @@ a.wc-pr:hover {
   min-width: 34px;
   padding: 0;
   border-radius: 50%;
-}
-
-/* Nothing to send yet: a quiet grey circle, not a dimmed orange one. */
-.qc-free .btn-send:disabled {
-  color: var(--text-3);
-  background: var(--border-2);
-  opacity: 1;
 }
 
 /* A touch screen: finger-sized buttons, and 16 px text so iOS does not zoom into the field (as the chat box). */
@@ -8925,6 +9084,7 @@ a.wc-pr:hover {
   flex: 1 1 130px;
   width: auto;
   min-width: 0;
+  max-width: 100%;
 }
 .project-machine-new label {
   display: inline-flex;
@@ -9674,7 +9834,8 @@ a.wc-pr:hover {
   display: inline;
 }
 
-/* The rest of it: chat-sized text under the project's name, its rule under the mark, scrolling when long. */
+/* The rest of it: chat-sized text under the project's name, its rule under the mark, at its full height (w8979: a
+   notice scrolling inside the chat hid its last lines behind a second scrollbar on a phone, a fresh critic). */
 .master-notice-body {
   box-sizing: border-box;
   margin: var(--s-1) 0 var(--s-2) 11px;
@@ -9682,9 +9843,44 @@ a.wc-pr:hover {
   border-left: 2px solid var(--border-2);
   font-size: var(--fs-md);
   color: var(--text-2);
-  max-height: 24em;
-  overflow-y: auto;
   overflow-wrap: anywhere;
+}
+
+/* w8979: the labels of an opened question ("What it is", "After the answer", "Pull requests"), on lines of their own
+   (shared/notices.ts labelParts) and drawn as labels: run into their text they read as part of it (a fresh critic). */
+.master-notice-body .md h6 {
+  margin: var(--s-3) 0 2px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.master-notice-body .md h6:first-child {
+  margin-top: 0;
+}
+
+.master-notice-body .md h6 + * {
+  margin-top: 0;
+}
+
+/* w8979: what a notice that waits offers (Answer, or a permission's Allow and Deny), under it, in line with its text;
+   and the quiet note of one that no longer waits. */
+.master-notice-act {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: var(--s-1) 0 0 calc(24px + var(--s-2));
+}
+
+.master-notice-done {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 0 0 calc(24px + var(--s-2));
+  font-size: var(--fs-xs);
+  color: var(--text-3);
 }
 
 @media (max-width: 860px) {
@@ -9933,6 +10129,41 @@ a.wc-pr:hover {
   margin: 0;
 }
 
+/* w8979: a card a notice's "Answer" led to glows amber for a moment, so the eye finds it in the list: a wash, not a
+   ring (a fresh critic: a ring pressed on the project's tag and doubled the card's own border). */
+.master-card {
+  border-radius: var(--radius);
+  scroll-margin: var(--s-4, 16px);
+}
+
+.master-card:focus {
+  outline: none;
+}
+
+.master-card-marked {
+  animation: master-card-mark 2s var(--ease) both;
+}
+
+@keyframes master-card-mark {
+  0%,
+  55% {
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 16%, transparent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .master-card-marked {
+    animation: none;
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 16%, transparent);
+  }
+}
+
 .master-card .master-line-head {
   display: flex;
   align-items: center;
@@ -10077,6 +10308,36 @@ a.wc-pr:hover {
   color: var(--text);
 }
 
+/* w8985: on a phone the Overview's Machines/Workers switch kept 4 px from the screen's edge: the page's own margin. */
+@media (max-width: 860px) {
+  .overview > .page-head {
+    padding-right: max(var(--s-3), env(safe-area-inset-right));
+  }
+}
+
+/* w8979: a notice whose card is gone no longer calls for the person: its mark goes quiet (a fresh critic: a lit amber
+   bell over "No longer waiting on you" still read as a call). */
+.master-notice-row:has(> .master-notice-done) .master-notice-mark {
+  filter: grayscale(1);
+  opacity: 0.6;
+}
+
+/* "Nothing waits on you" as one line under its heading, while others wait (w8983 item 8): the same check and words as the
+   empty panel, set in a row and left, where the full state would push the others' cards down a screen. */
+.wp-empty.wp-empty-line {
+  flex-direction: row;
+  justify-content: flex-start;
+  text-align: left;
+  gap: var(--s-2);
+  padding: var(--s-1) 0 var(--s-2);
+}
+
+.wp-empty.wp-empty-line .wp-empty-icon {
+  width: 24px;
+  height: 24px;
+  margin-bottom: 0;
+}
+
 /* w8984: an address naming a request the page does not hold says so above the list. */
 .request-not-found {
   display: grid;
@@ -10111,6 +10372,15 @@ a.wc-pr:hover {
 
 .request-not-found b {
   color: var(--text);
+/* w8984: the Spend tab's counting rules, folded under one line. */
+.spend-how > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
+.spend-how > p {
+  margin: var(--s-1) 0 0;
 }
 
 /* w8984: a project that is not running: a hollow grey dot before its name, and the name dimmer. */

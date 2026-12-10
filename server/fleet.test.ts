@@ -89,11 +89,15 @@ test('fleet: the host first, then each machine, with sandboxes and their live ag
   // A machine sandbox is keyed "<machine>/<id>" and shows the branch git reports; in-use sandboxes first.
   assert.deepEqual(loth.sandboxes.map((s) => [s.key, s.branch, s.free]), [['lothdesktop/sb1', 'feature/sb1', false], ['lothdesktop/sb2', 'feature/sb2', true]]);
   assert.equal(loth.sandboxes[0].attention, 1);
-  assert.equal(capacityLine(loth), '1/3 sandboxes · 1/2 editors');
-  assert.equal(capacityHint(loth), 'Sandboxes: 1 in use, 1 free; 2 of 3 made');
+  assert.equal(capacityLine(loth), '1 of 3 sandboxes taken · 1 of 2 editors');
+  assert.equal(capacityHint(loth), 'Sandboxes: 1 taken, 1 free; 2 of 3 made');
   // w8938: over the list of its sandboxes on its own page, the same facts as the two rows show them.
-  assert.equal(placesLine(loth), '1 in use, 1 free · room for 1 more · 1 of 2 Unity editors');
+  assert.equal(placesLine(loth), '1 taken, 1 free · room for 1 more · 1 of 2 Unity editors');
   assert.equal(placesLine(host), '');
+  // w8985: over its limit (a pool that shrank) says the limit apart, never "2 of 1", which contradicts itself.
+  const over = { ...loth, sandboxLimit: 0, editorLimit: 0 };
+  assert.equal(capacityLine(over), '1 sandbox taken, limit 0 · 1 editor, limit 0');
+  assert.equal(placesLine(over), '1 taken, 1 free · 1 Unity editors, limit 0');
   // Its sandboxes' agents; the standing agent has its own list.
   assert.deepEqual([loth.live, loth.busy, loth.attention], [1, 1, 1]);
 
@@ -325,13 +329,13 @@ test('w2067: a machine counts its sandboxes in use of its limit, as the portal m
   // out of three sandboxes but two of the slots are empty?").
   const biscuit = (sandboxes: MachineSandbox[]) => fleetOf({ system, sessions: [session('w', 'running', { machineId: 'biscuit', machineSandbox: 'slot1' })], machines: [machine('biscuit', { sandboxRoot: 'D:/ffw', maxSandboxes: 3, sandboxes })] })[1];
   const all = biscuit([machineSandbox('slot1', 'unused', ['w']), machineSandbox('slot2', 'unused'), machineSandbox('slot3', 'unused')]);
-  assert.match(capacityLine(all), /^1\/3 sandboxes · /);
-  assert.equal(capacityHint(all), 'Sandboxes: 1 in use, 2 free');
-  assert.match(placesLine(all), /^1 in use, 2 free( · |$)/);
+  assert.match(capacityLine(all), /^1 of 3 sandboxes taken · /);
+  assert.equal(capacityHint(all), 'Sandboxes: 1 taken, 2 free');
+  assert.match(placesLine(all), /^1 taken, 2 free( · |$)/);
   // One with no live agent that the portal says is not FREE (spoken for, held, a bench lock) is in use: the page never
   // works free out a second way.
   const held = biscuit([machineSandbox('slot1', 'unused', ['w']), { ...machineSandbox('slot2', 'unused'), free: false }, machineSandbox('slot3', 'unused')]);
-  assert.match(capacityLine(held), /^2\/3 sandboxes · /);
+  assert.match(capacityLine(held), /^2 of 3 sandboxes taken · /);
   assert.deepEqual(held.sandboxes.map((s) => [s.id, s.free]), [['slot1', false], ['slot2', false], ['slot3', true]]);
   // The agents' headers: in use first, the made count only when fewer than the limit.
   assert.equal(sandboxUseText(1, 3, 3), '1/3 sandboxes in use');

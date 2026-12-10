@@ -8,6 +8,7 @@ import { attempt, sessionsByIds, toast, upsertMachine } from '../store';
 import { displayName, fmtRelative, isUnused, machineGlance, machineLabel, machineTone, navigate, useNow } from '../util';
 import { BenchStopButtons } from './BenchStop';
 import { ComputerPlaces } from './Fleet';
+import { NewSandboxModal } from './Modals';
 import { FfuSlotsSection } from './FfuSlots';
 import { GitFacts } from './Git';
 import { DetailsSection, DetailsSheet, PanelHeader, useDetailsOpen } from './PanelChrome';
@@ -32,6 +33,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
   const now = useNow();
   const here = sessionsByIds(app.sessions, m.sessionIds);
   const [label, setLabel] = useState(false);
+  const [newSandbox, setNewSandbox] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [confirmRedeploy, setConfirmRedeploy] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
@@ -85,12 +87,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
                 {purpose}
               </span>
             )}
-            {m.git && (
-              <span className="ph-facts ph-facts-fixed hide-phone">
-                <span className="ph-sep">·</span>
-                <span className="mono">{m.git.branch}</span>
-              </span>
-            )}
+            {/* w8985: its main clone's branch (a bare "075-nightly-windows") is in Details with its other git facts. */}
           </>
         }
         detailsOpen={details}
@@ -106,12 +103,12 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
       {/* w5555: its daemon holds every sandbox worker so none starts unfenced; placement sends work elsewhere. */}
       {m.fence?.state === 'failed' && (
         <div className="banner banner-error">
-          Worker fence failed on {m.name ?? m.id}: {m.fence.why ?? 'no reason given'}. Sandbox workers there are held so none starts unfenced; work goes to other machines.
+          Worker fence failed on {m.name ?? m.id}: {m.fence.why ?? 'no reason given'}. Sandbox workers there are held so none starts unfenced; work goes to other computers.
         </div>
       )}
       <DetailsSheet open={details} onClose={() => setDetails(false)} title={name}>
         <DetailsSection
-          title="Machine"
+          title="Computer"
           actions={
             <span className="details-actions">
               <button className="btn btn-ghost btn-sm" title="Change label" onClick={() => setLabel(true)}>
@@ -128,7 +125,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
               >
                 <Icon name="power" size={14} /> {m.daemonStopped ? 'Start' : 'Restart'}
               </button>
-              <button className="btn btn-ghost btn-sm danger-hover" title="Remove machine" onClick={() => setConfirmRemove(true)}>
+              <button className="btn btn-ghost btn-sm danger-hover" title="Remove computer" onClick={() => setConfirmRemove(true)}>
                 <Icon name="trash" size={14} /> Remove
               </button>
             </span>
@@ -136,7 +133,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         >
           <div className="details-row dim small">
             <span>
-              Machine <span className="mono">{m.name ?? m.id}</span> · {machineKind(m)}
+              Computer <span className="mono">{m.name ?? m.id}</span> · {machineKind(m)}
             </span>
             <span>{m.info?.hostname ?? `ssh ${m.host}`}</span>
           </div>
@@ -148,7 +145,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
             {/* Its main clone's git, from a daemon before w536 only. */}
             {g && <GitFacts git={g} />}
             {(m.appDir || m.unityEditorRoot || m.unityPath || m.tempDir) && (
-              <span className="fact mono" title="The machine's folders (add_machine app_dir, unity_editor_root, unity_path, temp_dir)">
+              <span className="fact mono" title="The computer's folders (add_machine app_dir, unity_editor_root, unity_path, temp_dir)">
                 <Icon name="folder" size={13} />
                 <span className="ellipsis dim">
                   {[
@@ -185,7 +182,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
                 {[
                   m.selfReboot.stuckSince && `daemon stuck since ${fmtRelative(m.selfReboot.stuckSince, now)}`,
                   m.selfReboot.skip && `held: ${m.selfReboot.skip.why}`,
-                  m.selfReboot.abandoned?.length && `a daemon process would not end: pid ${m.selfReboot.abandoned.map((a) => a.pid).join(', ')} (end it by hand, or restart the machine)`,
+                  m.selfReboot.abandoned?.length && `a daemon process would not end: pid ${m.selfReboot.abandoned.map((a) => a.pid).join(', ')} (end it by hand, or restart the computer)`,
                   m.selfReboot.last && `${m.selfReboot.last.mode !== 'live' ? 'would have rebooted itself (warn only)' : m.selfReboot.last.failed ? `tried to reboot itself and could not (${m.selfReboot.last.failed})` : 'rebooted itself'} ${fmtRelative(m.selfReboot.last.at, now)}: ${m.selfReboot.last.why}`,
                   m.selfReboot.why,
                 ]
@@ -253,16 +250,18 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
       <ComputerPlaces
         app={app}
         machineId={m.id}
+        onNewSandbox={m.sandboxRoot ? () => setNewSandbox(true) : undefined}
         empty={
           <div className="panel-empty" data-testid="machine-no-places">
             <Icon name="bot" size={28} />
             <p>{m.sandboxRoot ? `${name} has no sandbox yet.` : `${name} has no sandboxes, so it takes no workers.`}</p>
-            <p className="dim small">{m.online ? "Workers run in a computer's sandboxes, each with its own page." : `It is offline: nothing starts on ${name} until it connects again.`}</p>
+            <p className="dim small">{m.online ? "Workers run in a computer's sandboxes, each with its own page." : `Nothing starts on ${name} until it connects again.`}</p>
           </div>
         }
       />
 
       {label && <LabelModal machine={m} onClose={() => setLabel(false)} />}
+      {newSandbox && <NewSandboxModal app={app} machine={{ id: m.id, name }} onClose={() => setNewSandbox(false)} />}
       {confirmRedeploy && (
         <Confirm
           title={`Redeploy ${m.id}?`}
@@ -287,7 +286,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         <Confirm
           title={`Remove ${m.id}?`}
           danger
-          confirmLabel="Remove machine"
+          confirmLabel="Remove computer"
           body={
             <>
               <p>Unloads its daemon over ssh and removes it and its agents from here.</p>
@@ -464,7 +463,7 @@ function JoinMachineModal({ app, onClose, onSsh }: { app: AppState; onClose: () 
               <small className="dim">
                 The code is in it. On {made.tailnetName}, connected to Tailscale, double-click it (Windows warns about a downloaded file first: More info, then Run anyway), or
                 right-click it and Run as administrator to answer one Windows prompt instead of two. It installs what is missing, sets the PC up and ends with a summary; the
-                machine shows up here when its daemon connects.
+                computer shows up here when its daemon connects.
                 {made.machine.playOnly && ' It joins play-only: no editors and no workers there, only the timed runs other computers build.'}
               </small>
             </p>
@@ -485,7 +484,7 @@ function JoinMachineModal({ app, onClose, onSsh }: { app: AppState; onClose: () 
   }
   return (
     <Modal
-      title="Add a machine"
+      title="Add a computer"
       onClose={onClose}
       footer={
         <>
@@ -512,7 +511,7 @@ function JoinMachineModal({ app, onClose, onSsh }: { app: AppState; onClose: () 
             Set one up over ssh from this host instead
           </button>
         </p>
-        {!owner && <p className="small">Only an owner can add a machine.</p>}
+        {!owner && <p className="small">Only an owner can add a computer.</p>}
         <div className="field-row">
           <label className="field">
             <span>Id</span>
@@ -588,7 +587,7 @@ function SshMachineModal({ onClose, onJoin }: { onClose: () => void; onJoin: () 
   };
   return (
     <Modal
-      title="Add a machine"
+      title="Add a computer"
       onClose={onClose}
       footer={
         <>
@@ -626,7 +625,7 @@ function SshMachineModal({ onClose, onJoin }: { onClose: () => void; onJoin: () 
           </label>
         </div>
         <label className="field">
-          <span>Portal URL the machine connects to</span>
+          <span>Portal URL the computer connects to</span>
           <input className="input mono" value={portalUrl} onChange={(e) => setPortalUrl(e.target.value)} />
         </label>
         <label className="field">
@@ -681,7 +680,7 @@ function ActivityPause({ m }: { m: Machine }) {
           ))}
         </select>
       )}
-      <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void set({ enabled: !a.enabled })} title="Config machines.activityPause.enabled for this machine">
+      <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void set({ enabled: !a.enabled })} title="Config machines.activityPause.enabled for this computer">
         {a.enabled ? 'Turn off' : 'Turn on'}
       </button>
     </div>

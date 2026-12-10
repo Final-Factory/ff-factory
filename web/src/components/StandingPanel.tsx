@@ -5,7 +5,9 @@ import { api } from '../api';
 import { attempt, noteAnswered, toast } from '../store';
 import {
   describeTrigger,
+  computerName,
   displayName,
+  isUnused,
   fmtClock,
   fmtCost,
   fmtDuration,
@@ -288,7 +290,8 @@ function Delegations({ list, now, app }: { list: DelegationRequest[]; now: numbe
     const [mid, sid] = (d.sandboxId ?? '').split('/');
     const sb = sid ? app.machines.find((x) => x.id === mid)?.sandboxes?.find((x) => x.id === sid) : undefined;
     const m = d.machineId ? app.machines.find((x) => x.id === d.machineId) : undefined;
-    return sb ? displayName(sb) : m ? displayName(m) : (d.sandboxId ?? d.machineId ?? '');
+    // w8985: a computer by its name, a sandbox by its label only when it has one (else "Unused" names nothing).
+    return sb && !isUnused(sb.purpose) ? displayName(sb) : sid ? `${mid}/${sid}` : m ? computerName(m) : (d.sandboxId ?? d.machineId ?? '');
   };
   const [busy, setBusy] = useState<string | null>(null);
   if (!list.length) {

@@ -29,6 +29,8 @@ export interface MasterProject {
   /** The last read failed: why, shown on that project's chip. */
   error?: string;
   loaded: boolean;
+  /** w8987: the hub has no way to it (ProjectTab.down): it is not read, so a stopped project logs no failed load. */
+  down?: boolean;
 }
 
 export interface MasterState {
@@ -88,7 +90,9 @@ export function setProjects(tabs: readonly ProjectTab[], portal = false) {
   const next = tabs.map((t): MasterProject => {
     const base = t.path === '/' ? '' : t.path.replace(/\/$/, '');
     const was = old.get(t.id);
-    return was && was.base === base ? { ...was, name: t.name, path: t.path } : { id: t.id, name: t.name, base, path: t.path, orchestrator: null, chat: [], cards: [], recent: [], loaded: false };
+    const down = !!t.down;
+    if (was && was.base === base && was.name === t.name && was.path === t.path && !!was.down === down) return was;
+    return was && was.base === base ? { ...was, name: t.name, path: t.path, down } : { id: t.id, name: t.name, base, path: t.path, orchestrator: null, chat: [], cards: [], recent: [], loaded: false, down };
   });
   if (portal) next.push(old.get(PORTAL_ENTRY) ?? { id: PORTAL_ENTRY, name: PORTAL_ENTRY_NAME, base: '', path: '/', ledger: 'portal', orchestrator: null, chat: [], cards: [], recent: [], loaded: false });
   if (next.length === state.projects.length && next.every((p, i) => p === state.projects[i])) return;
@@ -144,6 +148,8 @@ const lastReadMs = new Map<string, number>();
 async function read(id: string) {
   const p = state.projects.find((x) => x.id === id);
   if (!p) return;
+  // w8987: the hub said it has no way to this project; the tab bar's next answer (each minute) says when it has.
+  if (p.down) return patch(id, (q) => failedRead(q, 'not running'));
   const after = p.chat.at(-1)?.seq ?? 0;
   const t0 = performance.now();
   try {
@@ -294,6 +300,11 @@ const project = (id: string) => {
 };
 
 /** The person's words, unchanged, to their own orchestrator in that project (its /message, as its own chat box sends). */
+/** w8983: the whole text of a chat line the poll sent cut at LINE_MAX, read from its own project. */
+export async function readWholeLine(base: string, seq: number): Promise<string> {
+  return (await call<{ text: string }>('GET', projectApi(base, `/for-me/line?seq=${seq}`))).text;
+}
+
 export async function sendTo(
   id: string,
   text: string,
@@ -327,6 +338,16 @@ export async function answerAsk(id: string, sessionId: string, seq: number, choi
   const p = project(id);
   await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/answer`), { seq, choice, clientId: crypto.randomUUID() });
   heat(id);
+  void readOne(id, true);
+}
+
+/**
+ * A worker's permission prompt allowed or denied in its project (w8979), through that project's own route, as its own
+ * Waiting tab's Allow and Deny answer it (w8913: never another project's route).
+ */
+export async function decidePermission(id: string, sessionId: string, requestId: string, allow: boolean): Promise<void> {
+  const p = project(id);
+  await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/permission`), { requestId, allow });
   void readOne(id, true);
 }
 

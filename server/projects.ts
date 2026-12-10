@@ -58,7 +58,11 @@ export interface ProjectTab {
   path: string;
   /** w8913 S2c: how many things wait on this login there (its "Waiting on you"); absent when its cell has not said lately. */
   waiting?: number;
-  /** w8984: its cell did not answer lately: the project is not running. */
+  /**
+   * Not running: the hub has no way to its cell now (no route in projects.json, w8987), or its cell did not answer lately
+   * (w8984). Its tab says so, and the All projects view reads no such project: each read would be the hub's 503 or 502, an
+   * error in the browser's console.
+   */
   down?: true;
 }
 

@@ -256,6 +256,18 @@ it.
   head on a desktop and a sixth of a phone's chat, so it went. The hub's approval card says each answer once: its two
   options carried a second line that repeated the label. The project chat's own notices, dividers and button are as
   they were.
+- **A notice leads to its answer (w8979, ben).** A notice that stands for something waiting on the person is matched
+  to that project's card (`noticeLink`, shared/masterChat.ts): a needs-you notice to the wait or ask card of its
+  request (any such card for a digest), a permission notice to the permission card of the same worker session made no
+  later than 15 s after the notice and after that worker's previous permission notice (so an old notice never takes a
+  newer prompt's card), a delegation notice to its delegation card. While the card is there the row offers its answer
+  under it: a question's **Answer** (`master-line-<pid>-<seq>-answer-go`) brings the card into view, focuses it and washes it
+  amber for 2 s (`.master-card-marked`; a phone switches to the Waiting pane first); a permission's **Allow** and
+  **Deny** (`…-answer-allow`, `…-answer-deny`) post to that project's own `<base>/api/sessions/<sid>/permission`, so the
+  project checks the person's cookie as for every other act there (w8913). Once the card is gone the row says "No
+  longer waiting on you" (`…-done`) and offers nothing; a project not read yet draws neither. Every card carries
+  `data-card="<pid>:<key>"`. An opened question's "What it is", "After the answer", "Pull requests", "Look at" and "The
+  end of its last report" stand as small labels over their text (`labelParts`, shared/notices.ts).
 - **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
   is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
   `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project

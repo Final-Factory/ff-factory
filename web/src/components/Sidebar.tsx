@@ -174,7 +174,7 @@ export function Sidebar({
                 <span className={`tone-${agentView(ops).tone}`}>{agentView(ops).text}</span>
               </>
             }
-            hint="The shell Lothsahn's and Ben's orchestrators run orchestration jobs with (ssh to the machines, portal state, machine credentials): every command it runs is in its transcript"
+            hint="The shell Lothsahn's and Ben's orchestrators run orchestration jobs with (ssh to the computers, portal state, computer credentials): every command it runs is in its transcript"
             onClick={() => go({ view: 'session', sessionId: ops.id })}
           />
         )}
@@ -193,7 +193,7 @@ export function Sidebar({
         <Section title="Computers" count={app.machines.filter((m) => !m.local).length + 1 + (app.providers?.length ?? 0)} add="New sandbox" onAdd={onNewSandbox}>
           <FleetGroups app={app} sel={selection} go={go} onNewSandbox={onNewSandbox} />
           <button className="link-btn fl-add-machine" onClick={onNewMachine}>
-            {app.machines.length ? 'Add a machine' : 'Add a Mac or Windows PC where agents can work'}
+            {app.machines.length ? 'Add a computer' : 'Add a Mac or Windows PC where agents can work'}
           </button>
         </Section>
 

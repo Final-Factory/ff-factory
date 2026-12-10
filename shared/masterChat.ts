@@ -214,6 +214,11 @@ export function masterPlaceholder(projects: readonly ReadProject[], to?: { name:
  * reading: a first read is still out. clear: every project answered and nothing waits. partial: some answered, and
  * nothing waits in those. unread: none answered, so nothing is known.
  */
+/** The words every "nothing waits on you" state says, word for word (w8983 item 8): the project's Waiting on you panel, the
+ * dispatcher's Waiting tab and All projects (web/src/components/NothingWaits.tsx). */
+export const NOTHING_WAITS = 'Nothing waits on you';
+export const NOTHING_WAITS_NOTE = 'Questions, approvals and permission prompts land here the moment an agent asks.';
+
 export interface WaitingNone {
   tone: 'reading' | 'clear' | 'partial' | 'unread' | 'empty';
   title: string;
@@ -272,9 +277,59 @@ function waitingRead(projects: readonly ReadProject[], more: boolean): WaitingNo
   if (!projects.length) return { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };
   const down = unreadSentence(projects);
   if (!down && more) return { tone: 'partial', title: `Nothing waits on you in ${projects.length <= 3 ? andList(projects.map((p) => p.name)) : `the ${projects.length} projects read`}`, note: '' };
-  if (!down) return { tone: 'clear', title: 'Nothing waits on you', note: `Questions, approvals and permission prompts from ${projects.length === 1 ? projects[0].name : 'every project'} land here the moment an agent asks.` };
+  if (!down) return { tone: 'clear', title: NOTHING_WAITS, note: NOTHING_WAITS_NOTE };
   const read = projects.filter((p) => !p.error).map((p) => p.name);
   const they = projects.length - read.length > 1 ? 'they answer' : 'it answers';
   if (!read.length) return { tone: 'unread', title: "Can't tell what waits on you", note: `${down} This page keeps trying, and what waits on you shows once ${they}.` };
   return { tone: 'partial', title: `Nothing waits on you in ${read.length <= 3 ? andList(read) : `your other ${read.length} projects`}`, note: unreadNote(projects) };
+}
+
+// ---- a notice and its card (w8979): a notice in the chat leads to the card it stands for in Waiting on you.
+
+/** What a notice needs to find its card: what parseNotice (shared/notices.ts) reads of it. */
+export interface NoticeRef {
+  kind: string;
+  workId?: string;
+  sessionId?: string;
+  requestId?: string;
+}
+
+/**
+ * A notice's card in its project, as the project's cards stand now. `waiting`: the card is in Waiting on you (its key is
+ * the one data-testid master-card-<project>-<key> uses), with the prompt a permission answers. `done`: nothing of it waits
+ * on the person any more. Undefined: a notice that has no card (another person's message), or a project not read yet.
+ */
+export type NoticeLink = { state: 'waiting'; key: string; permission?: { sessionId: string; requestId: string } } | { state: 'done' };
+
+/** A permission notice comes a moment after its prompt: a prompt made this long after the notice is a later one. */
+export const PROMPT_SLACK_MS = 15_000;
+
+/**
+ * The card `n` stands for among `cards` (its project's, or undefined before a read). A question ([needs you] wNNN) is its
+ * request's card, the digest the project's first question; a delegation its own card. A worker's permission is the prompt of
+ * that worker made by the notice's time (`at`) and after the worker's notice before it (`since`): a worker asks again after an
+ * answer, and its older notice must not offer to answer the new prompt.
+ */
+export function noticeLink(n: NoticeRef, cards: readonly ForMeCard[] | undefined, at: string, since?: string): NoticeLink | undefined {
+  if (!cards) return undefined;
+  if (n.kind === 'worker-permission') {
+    if (!n.sessionId) return undefined;
+    const upTo = Date.parse(at) + PROMPT_SLACK_MS;
+    const from = since ? Date.parse(since) : -Infinity;
+    for (const c of cards) {
+      if (c.kind !== 'permission' || c.sessionId !== n.sessionId) continue;
+      const t = Date.parse(c.at);
+      if (t <= upTo && t > from) return { state: 'waiting', key: c.key, permission: { sessionId: c.sessionId, requestId: c.requestId } };
+    }
+    return { state: 'done' };
+  }
+  if (n.kind === 'needs-you') {
+    const c = cards.find((x) => (x.kind === 'wait' || x.kind === 'ask') && (!n.workId || x.w?.id === n.workId));
+    return c ? { state: 'waiting', key: c.key } : { state: 'done' };
+  }
+  if (n.kind === 'delegation-request' && n.requestId) {
+    const c = cards.find((x) => x.kind === 'delegation' && x.delegationId === n.requestId);
+    return c ? { state: 'waiting', key: c.key } : { state: 'done' };
+  }
+  return undefined;
 }

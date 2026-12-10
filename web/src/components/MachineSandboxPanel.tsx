@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { AppState, Machine, MachineSandbox } from '../../../shared/types';
 import { api } from '../api';
 import { attempt, sessionsByIds, toast, useStore, wantSession } from '../store';
-import { displayName, fmtRelative, machineSandboxGlance, navigate, unityLabel, unityTone, useNow } from '../util';
+import { displayName, fmtRelative, isUnused, machineSandboxGlance, navigate, unityLabel, unityTone, useNow } from '../util';
 import { LiveButton } from './LiveButton';
 import { NewAgentModal } from './Modals';
 import { GitFacts, SwitchBranchModal } from './Git';
@@ -68,11 +68,13 @@ export function MachineSandboxPanel({ app, machine: m, sandbox: sb, sessionId, o
     if (r?.note) toast(r.note);
   };
 
+  // w8985: its label when it has one, else its slot (sb1), as the sidebar and the Overview name it: never "Unused".
+  const name = isUnused(sb.purpose) ? sb.id : displayName(sb);
   return (
     <section className="sb-panel" data-testid="machine-sandbox-panel">
       <PanelHeader
         onBack={onClose}
-        title={displayName(sb)}
+        title={name}
         titleClass={glance.label === 'Free' ? 'is-unused' : ''}
         state={<StateText tone={glance.tone} label={glance.label} pulse={glance.tone === 'blue'} />}
         extra={
@@ -110,10 +112,10 @@ export function MachineSandboxPanel({ app, machine: m, sandbox: sb, sessionId, o
         </div>
       )}
       {!m.online && <div className="banner banner-warn">{m.name ?? m.id} is offline{m.lastSeen ? ` (seen ${fmtRelative(m.lastSeen, now)})` : ''}: its editor and agents cannot be reached until it is back.</div>}
-      <DetailsSheet open={details} onClose={() => setDetails(false)} title={displayName(sb)}>
+      <DetailsSheet open={details} onClose={() => setDetails(false)} title={name}>
         <DetailsSection title="Sandbox">
           <div className="details-row dim small">
-            <span title="The machine and the sandbox's folder (its slot); its label is what it works on now">
+            <span title="The computer and the sandbox's folder (its slot); its label is what it works on now">
               Slot <span className="mono">{ref}</span> on{' '}
               <button className="link-btn" onClick={() => navigate({ view: 'machine', machineId: m.id })}>
                 {m.name ?? m.id}
@@ -142,7 +144,7 @@ export function MachineSandboxPanel({ app, machine: m, sandbox: sb, sessionId, o
             </button>
           </div>
           <div className="details-buttons">
-            <button className="btn btn-ghost btn-sm" disabled={!m.online} onClick={() => setLogOpen(true)} title="The editor's log, read on the machine">
+            <button className="btn btn-ghost btn-sm" disabled={!m.online} onClick={() => setLogOpen(true)} title="The editor's log, read on the computer">
               <Icon name="log" size={14} /> Log
             </button>
             <button className="btn btn-ghost btn-sm" disabled={!reachable} onClick={() => setSwitchOpen(true)} title="Switch this sandbox to another branch">
@@ -161,12 +163,8 @@ export function MachineSandboxPanel({ app, machine: m, sandbox: sb, sessionId, o
         <div className="panel-empty">
           <Icon name="bot" size={28} />
           <p>{ready ? 'No agents here yet.' : 'Agents can start once the sandbox is ready.'}</p>
-          {ready && (
-            <button className="btn btn-primary" disabled={!reachable} onClick={() => setNewAgent(true)}>
-              <Icon name="plus" size={14} /> New agent
-            </button>
-          )}
-          {ready && <p className="dim small">Or ask the orchestrator to put it to work.</p>}
+          {/* w8985: one "New agent", the one in the tabs above (the picker on a phone); this said it a second time. */}
+          {ready && <p className="dim small">Start one with New agent above, or ask the orchestrator to put it to work.</p>}
         </div>
       )}
 

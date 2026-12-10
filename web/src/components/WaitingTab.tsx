@@ -16,6 +16,7 @@ import { LocalImages, Markdown } from './Markdown';
 import { DetailLine, Previews, QuestionCard, type CardSummary } from './QuestionCard';
 import { PermissionCard } from './Transcript';
 import { Icon } from './ui';
+import { NothingWaits } from './NothingWaits';
 import { OnYouCard, countLine } from './WaitingPanel';
 import { currentProduct } from '../brand';
 
@@ -75,13 +76,7 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
   // zero and a second "nothing" line.
   if (!onYou && !items.length && !list.others.length)
     return (
-      <div className="wp-empty waiting-none" data-testid="waiting-tab" ref={root}>
-        <div className="wp-empty-icon">
-          <Icon name="check" size={22} />
-        </div>
-        <strong data-testid="waiting-summary">Nothing waits on input</strong>
-        <p className="dim small">Questions and approvals that wait on a person show here, yours first.</p>
-      </div>
+      <NothingWaits className="waiting-none" testId="waiting-tab" titleTestId="waiting-summary" rootRef={root} />
     );
   return (
     <div className="sa-scroll waiting-tab" data-testid="waiting-tab" ref={root}>
@@ -96,7 +91,7 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
           {ownCards.map((c) => c.el)}
         </div>
       ) : (
-        <p className="dim small ledger-none">Nothing waits on you.</p>
+        <NothingWaits className="wp-empty-line" note={null} testId="waiting-mine-none" mark={<Icon name="check" size={14} />} />
       )}
       {ownerCards.map((g) => (
         <section key={g.who} data-testid="waiting-owner">

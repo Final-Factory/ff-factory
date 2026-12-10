@@ -228,3 +228,14 @@ test('[needs you] for the person (w8938): a still the question shows is not list
   const all = needsYouRecord(w, { ...wait, report: 'Built with each.' }, [{ userId: 'ben', displayName: 'Ben' }], '2026-12-10T02:31:00Z', { reviewRoot: root });
   assert.ok(!needsYouForPerson(parseNotice(needsYouText(w, all, 'Ben')).body!).includes('Look at:'));
 });
+
+test('labelParts (w8979): the person’s parts of a question carry their label on a line of its own', async () => {
+  const { labelParts } = await import('../shared/notices.ts');
+  const md = 'What it is: The agy accounts sign in with Google.\n\nSign in, then say "done".\n\nAfter the answer: I store the token.\n\nLook at:\n\n- ![a](<x.png>)\n\nPull requests: Final-Factory/ff-factory#2117';
+  assert.equal(
+    labelParts(md),
+    '###### What it is\n\nThe agy accounts sign in with Google.\n\nSign in, then say "done".\n\n###### After the answer\n\nI store the token.\n\n###### Look at\n\n- ![a](<x.png>)\n\n###### Pull requests\n\nFinal-Factory/ff-factory#2117',
+  );
+  // A question that itself says "What it is" mid-sentence is the question's words, not a label.
+  assert.equal(labelParts('Say what it is: a belt?'), 'Say what it is: a belt?');
+});
