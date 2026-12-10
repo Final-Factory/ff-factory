@@ -10372,6 +10372,8 @@ a.wc-pr:hover {
 
 .request-not-found b {
   color: var(--text);
+}
+
 /* w8984: the Spend tab's counting rules, folded under one line. */
 .spend-how > summary {
   cursor: pointer;
@@ -10383,7 +10385,7 @@ a.wc-pr:hover {
   margin: var(--s-1) 0 0;
 }
 
-/* w8984: a project that is not running: a hollow grey dot before its name, and the name dimmer. */
+/* w8984: a project that is not running says so after its name, in small grey words (a red dot on a phone, below). */
 .project-tab-down {
   flex: none;
   font-size: var(--fs-xs);
