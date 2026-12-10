@@ -88,7 +88,10 @@ GET /api/for-me?after=<seq>
   Tool calls, tool results and routine turns are left out.
 - **Polling.** The page asks each project every 4 s while the view is open and visible, and every 60 s otherwise (as the
   tab badges do). With 6 projects that is 1.5 small requests a second. A project that does not answer is shown as
-  "not answering" in the list; one that answers 404 runs an older release ("needs an update").
+  "not answering" in the list; one that answers 404 runs an older release ("needs an update"). A read that brings
+  nothing new changes nothing on the page: `mergeRead` (shared/masterChat.ts) answers the object it was given, and a part
+  that did not change keeps its array, so no line is drawn again (w8938: a round of polls over a chat of 300 lines took
+  32 ms of the page's main thread before, 6 ms after; measured in Chromium on a Mac).
 
 How cell projects behind the hub are reached: the page calls `/p/<id>/api/for-me` (Final Factory's is `/api/for-me`),
 through the hub's existing proxy (multi-project.md §4.2). The proxy checks the hub session and the grant, signs the

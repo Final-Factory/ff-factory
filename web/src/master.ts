@@ -6,6 +6,7 @@ import { useSyncExternalStore } from 'react';
 import { hub, projectApi } from './base';
 import type { ProjectTab } from './api';
 import type { ForMe, ForMeCard, ForMeLine } from '../../shared/forMe';
+import { failedRead, mergeRead } from '../../shared/masterChat';
 import type { RouteAnswer } from '../../shared/masterRoute';
 
 /** What the view holds of one project. */
@@ -46,8 +47,12 @@ const subscribe = (fn: () => void) => {
 };
 export const useMaster = <T>(pick: (s: MasterState) => T): T => useSyncExternalStore(subscribe, () => pick(state));
 
+/** Changes one project; `f` answering the project itself changes nothing, and nobody is told (w8938). */
 function patch(id: string, f: (p: MasterProject) => MasterProject) {
-  emit({ projects: state.projects.map((p) => (p.id === id ? f(p) : p)) });
+  const was = state.projects.find((p) => p.id === id);
+  if (!was) return;
+  const next = f(was);
+  if (next !== was) emit({ projects: state.projects.map((p) => (p === was ? next : p)) });
 }
 
 /** The tab bar's projects as the view's: a tab whose path is `/` is the hub's own. */
@@ -99,15 +104,10 @@ async function readOne(id: string) {
   const after = p.chat.at(-1)?.seq ?? 0;
   try {
     const r = await call<ForMe>('GET', projectApi(p.base, `/for-me?after=${after}`));
-    patch(id, (q) => {
-      // A new orchestrator starts its seqs again: its chat replaces the last one's.
-      const fresh = q.orchestrator?.id !== r.orchestrator?.id;
-      const have = new Set(fresh ? [] : q.chat.map((l) => l.seq));
-      const chat = [...(fresh ? [] : q.chat), ...r.chat.filter((l) => !have.has(l.seq))].slice(-KEEP_LINES);
-      return { ...q, orchestrator: r.orchestrator, chat, cards: r.cards, recent: r.recent, loaded: true, error: undefined };
-    });
+    // A read that brings nothing new changes nothing here, so the page draws nothing for it (shared/masterChat.ts).
+    patch(id, (q) => mergeRead(q, r, KEEP_LINES));
   } catch (e) {
-    patch(id, (q) => ({ ...q, loaded: true, error: errorText(e) }));
+    patch(id, (q) => failedRead(q, errorText(e)));
   }
 }
 
