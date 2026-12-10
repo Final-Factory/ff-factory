@@ -1163,6 +1163,15 @@ cell until that repo has a home the VM reaches.
     (w8925), sends one message to each project, sees it come back with the probe's reply, then answers each project's
     card from Waiting on you and sees it go; with one project it checks there is no All projects tab. CI runs the
     same check against its own portal (e2e/masterProbe.spec.ts), so a change that breaks it fails there first.
+  - `picker` (w8939, Ben: "you have UI bugs", on the "Which project is this for?" panel), run with `--owner`: the probe
+    then owns the hub (final-factory, which `--projects` must name) and is a member of the rest, so the panel offers it
+    "All projects (the portal)". Its browser is approved by the command before it signs in (an approved device record,
+    `fffctl user probe` as the approver), so owner device approval neither holds it nor tells the owners, and the record
+    goes with the login. A probe login's router never runs the model (server/masterRouter.ts `PROBE_WHY`: the model would
+    take a vault token): what the rules cannot place gets the panel, leaning to the portal. The script sends "make the
+    buttons bigger" with "Any project": the panel, the portal first and recommended, no project highlighted, the whole
+    message shown unclipped; Cancel puts the words back. Then "restart the portal": no panel, sent to the hub, the probe's
+    reply back. CI runs it as an owner probe login of e2e (e2e/pickerProbe.spec.ts).
   - `tabs` (w8913, Ben: "it should be more like claude app and feel seamless switching between things"; "if i click a
     tab i should already be signed in in virtue of even seeing the tab"): with two or more projects it opens the first,
     clicks each other project's tab and back, then the browser's back and forward. Each tab must open signed in (no

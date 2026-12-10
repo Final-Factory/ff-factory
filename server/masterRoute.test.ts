@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { namedIn, parseRoute, quickRoute, routePrompt } from '../shared/masterRoute.ts';
-import { MasterRouter, ROUTES_PER_MINUTE } from './masterRouter.ts';
+import { namedIn, parseRoute, portalLean, quickRoute, routePrompt } from '../shared/masterRoute.ts';
+import { MasterRouter, PROBE_WHY, ROUTES_PER_MINUTE } from './masterRouter.ts';
 
 // w8925 (docs/master-view.md §3): which of a person's projects a master-chat message is for.
 const P = [
@@ -60,6 +60,21 @@ test('MasterRouter: only held projects reach the model; a failure or the rate li
   for (let i = 0; i < ROUTES_PER_MINUTE; i++) await busy.route('ben', 'something', held, {});
   assert.equal((await busy.route('ben', 'something', held, {})).by, 'none');
   assert.equal(n, ROUTES_PER_MINUTE);
+});
+
+test('w8939: a probe login never reaches the model (no vault token); past the rules it gets the panel, leaning to the portal', async () => {
+  let n = 0;
+  const r = new MasterRouter(async () => (n++, '{"projects":["final-factory"],"sure":true,"why":"x"}'), () => {});
+  const owner = [{ ...P[0], portal: true }, P[1]];
+  const a = await r.route('probe-0e2e0e2f', 'make the buttons bigger', owner, {});
+  assert.deepEqual(a, { projects: [], sure: false, why: PROBE_WHY, by: 'none', portal: 'final-factory' });
+  assert.ok(portalLean(a), 'the portal is the recommended choice');
+  assert.equal(n, 0);
+  // The rules still decide a message they can place, for a probe as for anyone.
+  assert.deepEqual((await r.route('probe-0e2e0e2f', 'restart the portal', owner, {})).projects, ['final-factory']);
+  assert.equal(n, 0);
+  await r.route('ben', 'make the buttons bigger', owner, {});
+  assert.equal(n, 1, 'a person still gets the model');
 });
 
 test('w8931: FF Factory named goes to the project marked portal (an owner of the hub); unmarked, the name decides nothing', async () => {

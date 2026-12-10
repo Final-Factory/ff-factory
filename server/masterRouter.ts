@@ -6,6 +6,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { Config } from './config.ts';
 import { poolRunEnv } from './secrets.ts';
 import { agentProcessOptions } from './agentAccount.ts';
+import { isProbeLogin } from './probeChat.ts';
 import { parseRoute, quickRoute, routePrompt, ROUTE_SYSTEM, type RouteAnswer, type RouteProject } from '../shared/masterRoute.ts';
 
 /** The model's call: the prompt to its text. `login` pays for it. */
@@ -13,6 +14,8 @@ export type RouteModel = (prompt: string, login: string) => Promise<string>;
 
 /** The model the router runs on (a small fast one: it answers one JSON line). */
 export const ROUTER_MODEL = 'haiku';
+/** w8939: the router's answer to a probe login past the rules: no model asked, so the panel asks (and leans to the portal). */
+export const PROBE_WHY = 'A probe login asks no model (it never takes a vault token): pick the portal or a project.';
 /** A person's router calls a minute; past it the view asks with buttons instead. */
 export const ROUTES_PER_MINUTE = 20;
 
@@ -77,6 +80,8 @@ export class MasterRouter {
     const withPortal = (a: RouteAnswer): RouteAnswer => (hub ? { ...a, portal: hub } : a);
     const quick = quickRoute(text, projects);
     if (quick) return withPortal(quick);
+    // w8939: a probe login (fffctl user probe) never runs the model: that would take a token from the vault for it.
+    if (isProbeLogin(login)) return withPortal({ projects: [], sure: false, why: PROBE_WHY, by: 'none' });
     if (!this.allow(login)) return withPortal({ projects: [], sure: false, why: 'Too many messages to route this minute: pick the project.', by: 'none' });
     try {
       return withPortal(parseRoute(await this.model(routePrompt(text, projects), login), projects));
