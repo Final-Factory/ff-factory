@@ -79,7 +79,14 @@ test('the Antigravity sign-in page carries on once the person is logged in, and 
   await expect(google).toHaveAttribute('href', /^https:\/\/accounts\.google\.com\//);
   await expect(google).toHaveAttribute('target', '_blank');
   await expect(status).toHaveText('For the vault entry agy-ben. The link works for 15 minutes.');
-  await expect(page.getByRole('button', { name: 'Finish sign-in' })).toBeVisible();
+  const finish = page.getByRole('button', { name: 'Finish sign-in' });
+  await expect(finish).toBeVisible();
+  // w8981: one lit button at a time: Finish waits for a pasted code.
+  await expect(finish).toBeDisabled();
+  await page.getByLabel(/Google then shows a code/).fill('4/0Abc');
+  await expect(finish).toBeEnabled();
+  await page.getByLabel(/Google then shows a code/).fill('');
+  await expect(finish).toBeDisabled();
   await expect(page.getByRole('link', { name: 'Open the portal' })).toBeHidden();
   await expectCardFits(page, 'main');
 });

@@ -99,7 +99,7 @@ import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson,
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
-import { clock, firstFree, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
+import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
@@ -1856,6 +1856,15 @@ function forPortal(url: URL, userId: string): boolean {
   if (cfg.cellMode || !agents.orchestrators.holdsPortal(userId)) throw new HttpError(403, 'the portal’s entry is for its owners, at the hub');
   return true;
 }
+// w8983: the whole text of a line of the person's own chat that /api/for-me sent cut at LINE_MAX (8,000 characters).
+route('GET', '/api/for-me/line', async (req, _p, url) => {
+  const me = auth.userInfo(auth.user(req));
+  if (!me) throw new HttpError(401, 'login required');
+  const mine = agents.orchestrators.personalOf(me.userId)?.info;
+  const text = mine ? forMeChat.whole(mine.id, Number(url.searchParams.get('seq'))) : undefined;
+  if (text === undefined) throw new HttpError(404, 'no such line in your chat here');
+  return { text };
+});
 // w8925: the person's own orchestrator here, made on first use as their chat page makes it, for the view's first message.
 route('POST', '/api/for-me/orchestrator', async (req, _p, url) => {
   const me = auth.userInfo(auth.user(req));
@@ -1928,7 +1937,9 @@ function grantsFrom(body: Record<string, unknown>): Grants {
 }
 route('GET', '/api/admin/people', async (req) => {
   adminOf(req);
-  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {} };
+  // w8986: the enrolled computers, each with why it cannot take a project now, so the admin picks one instead of typing an id.
+  const enrolled = machines.list().map((m) => ({ id: m.id, ...(machines.childDaemonsRefusal(m.id) ? { refusal: machines.childDaemonsRefusal(m.id) } : {}) }));
+  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled };
 });
 // w8936: who may open which project, for "can lothsahn log in to Wingman?" answered from the records (portal_action GET).
 // The admin sees every login and project; anyone else only their own projects and the logins that hold one (w8913).
@@ -2309,7 +2320,7 @@ function vaultClaudeStates(): VaultClaudeState[] {
   for (const list of gatePoolsRaw().values())
     for (const t of list) {
       const r = usage.refusedOf(`token:${t.entry.fingerprint}`);
-      out.push({ fingerprint: t.entry.fingerprint, label: poolLabel(t.view, t.priority), text: t.view.shown, ...(r ? { refused: { at: new Date(r.at).toISOString(), why: r.why } } : {}) });
+      out.push({ fingerprint: t.entry.fingerprint, label: poolLabel(t.view, t.priority), text: t.view.shown.replace(NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET), ...(r ? { refused: { at: new Date(r.at).toISOString(), why: r.why } } : {}) });
     }
   return out;
 }
