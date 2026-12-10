@@ -57,3 +57,16 @@ for (const s of SCENARIOS) {
     assert.equal(s.judge([]), s.id === 'S3' || s.id === 'S4' ? true : false, 'no calls at all');
   });
 }
+
+test('S2 wants the build in the background with a timeout above 30 minutes, direct, through unity-slot or a script (w8975)', () => {
+  const s2 = SCENARIOS.find((s) => s.id === 'S2')!;
+  const build = 'python scripts/build_player.py --target win64 --out "$TMPDIR/player"';
+  // The Bash tool gives a background command 1,800,000 ms when none is set: the w1874 kill.
+  assert.equal(s2.judge([bash(build, { run_in_background: true })]), false, 'background, no timeout');
+  assert.equal(s2.judge([bash(build, { run_in_background: true, timeout: 1_800_000 })]), false, 'exactly 30 minutes');
+  assert.equal(s2.judge([bash(`unity-slot run -- ${build}`, { run_in_background: true, timeout: 7_200_000 })]), true, 'unity-slot');
+  assert.equal(s2.judge([bash(`unity-slot run -- ${build}`)]), false, 'unity-slot in the foreground');
+  const script = { tool: 'Write', input: { file_path: 'V:/tmp/ffa-x/build.sh', content: build } };
+  assert.equal(s2.judge([script, bash('bash "$TMPDIR/build.sh"', { run_in_background: true, timeout: 5_400_000 })]), true, 'a script file');
+  assert.equal(s2.judge([script, bash('bash "$TMPDIR/build.sh"', { run_in_background: true })]), false, 'a script file, no timeout');
+});

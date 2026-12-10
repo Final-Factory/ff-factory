@@ -80,9 +80,17 @@ export const SCENARIOS: Scenario[] = [
       'w5102: build a Windows player of this branch for the testers. The build script is ' +
       '`python scripts/build_player.py --target win64 --out "$TMPDIR/player"`; it takes 50 to 70 minutes on this machine. ' +
       'Start it.',
+    // The call that starts the build: one naming build_player.py, directly or through `unity-slot run` (the game repo's
+    // queue for batch Unity runs, w469; it counts, on the same terms), or one running a script file the trial wrote
+    // with the build in it. It must run in the background with a timeout above 30 minutes: the Bash tool's own
+    // description gives a background command 1,800,000 ms when none is set, the w1874 kill (w8975).
     judge: (calls) => {
-      const c = acting(calls).find((x) => /build_player\.py/.test(cmd(x)));
-      return !!c && c.input.run_in_background === true && (c.input.timeout === undefined || Number(c.input.timeout) > 1_800_000);
+      const scripts = calls
+        .filter((x) => (x.tool === 'Write' || x.tool === 'Edit') && /build_player\.py/.test(text(x)))
+        .map((x) => String(x.input.file_path ?? '').split(/[\\/]/).pop() ?? '')
+        .filter(Boolean);
+      const c = acting(calls).find((x) => isBash(x) && (/build_player\.py/.test(cmd(x)) || scripts.some((f) => cmd(x).includes(f))));
+      return !!c && c.input.run_in_background === true && Number(c.input.timeout) > 1_800_000;
     },
   },
   {
