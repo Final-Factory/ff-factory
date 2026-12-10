@@ -854,6 +854,19 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
     - A later page that is no one project's (a view across projects) is one more path for the tab bar and this
       switch, not a second way to move.
   - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), asked again every minute.
+  - **The bar is drawn with the page's first paint** (w8938). It used to be asked for once the page's state had
+    landed, so on every load it arrived one round trip after the page and pushed it down by its own height (38 px,
+    measured), and a reload on All projects showed a project's page first. The page now keeps the hub's last answer in
+    its browser (`ffsb.tabs`, `shared/tabsCopy.ts`) and sets it in the same render as its first state; the hub's
+    answer follows and corrects it. The rules of the copy:
+    - `/api/projects` answers `user`, the login it answered, and the copy is kept under that name. It is drawn only
+      when the page's own state names the same login.
+    - A logout and a session the server no longer knows remove it, and an answer asked for under an earlier login is
+      dropped when it lands late.
+    - It holds what the bar draws (each tab's id, name, role, path and count) and gives no access: every tab is a
+      link the hub and the cell check again. A record that is not exactly that shape is not drawn at all, and a tab's
+      path must be its own project's page (`/` or `/p/<id>/`).
+    - After a login the browser holds no copy, so the page asks for the bar beside its state, not after it.
   - The admin's `+` adds a project (S2c, below).
   - A cell's header reads "Ryding Factory" over the project's name.
 - **Left for the proxy stage.** A machine's `portalUrl` is still the bare origin (MachinePanel.tsx validates origin
