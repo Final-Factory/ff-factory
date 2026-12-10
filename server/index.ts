@@ -105,7 +105,7 @@ import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPe
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
-import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, geminiModelIdOf } from './modelPrefs.ts';
+import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel, geminiModelIdOf } from './modelPrefs.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -349,12 +349,23 @@ if (!isDryRun) agyAccounts.start();
 const agySignIn = new AgySignIn(agyAccounts, agyDeps);
 // w8912: a portal whose config runs a role on agy (agentProvider) puts its pinned agy in place at the start, for the portal-side
 // sessions (orchestrators, the dispatcher, the orchestration worker); machines run their own (machine/sharedCaches.ts pinnedAgy).
+// w8996: and so does one whose coordinators run on Gemini (config orchestrator.gemini), also when that is set later: the 30-second
+// account check asks again (portalAgyWanted), and a failed download is tried again there.
 let portalAgy: string | undefined;
-if (!isDryRun && PROVIDER_ROLES.some((r) => agentProviderFor(cfg, r) === 'agy'))
+let portalAgyGetting = false;
+const portalAgyWanted = () => !isDryRun && (PROVIDER_ROLES.some((r) => agentProviderFor(cfg, r) === 'agy') || !!coordinatorGeminiModel(cfg.orchestrator.gemini));
+const ensurePortalAgy = () => {
+  if (portalAgy || portalAgyGetting || !portalAgyWanted()) return;
+  portalAgyGetting = true;
   void agyAccounts.runner.agy().then(
-    (p) => (portalAgy = p),
-    (e) => console.warn(`agy: this portal's Antigravity CLI is not in place, so its agy sessions cannot start: ${(e as Error)?.message ?? e}`),
+    (p) => ((portalAgy = p), (portalAgyGetting = false)),
+    (e) => {
+      portalAgyGetting = false;
+      console.warn(`agy: this portal's Antigravity CLI is not in place, so its agy sessions cannot start: ${(e as Error)?.message ?? e}`);
+    },
   );
+};
+ensurePortalAgy();
 // w3758: the portal's gh calls by caller, with the token's budget beside them, every 15 minutes (server/ghBudget.ts).
 startGhCallLog(ghRunner(undefined, 'the rate limit read'));
 // w5888: what a start can put off waits until the coordinators resumed after a restart have answered (their first turns waited
@@ -4845,7 +4856,13 @@ agents.accountMoving = (info, why) => tokenSwitch.moving(info, why);
 agents.orchestrators.dispatcherLimited = () => tokenSwitch.dispatcherLimited();
 // w5921: a config change, a vault change or a token that ran out moves an idle dispatcher (and a person's orchestrator whose
 // pool setting changed) at once; one mid-turn moves at the first check after its turn ends. Not in a dry run.
-if (!isDryRun) setInterval(() => agents.applyAccountConfig('the 30-second check'), 30_000).unref();
+if (!isDryRun)
+  setInterval(() => {
+    ensurePortalAgy();
+    agents.applyAccountConfig('the 30-second check');
+  }, 30_000).unref();
+// w8996: a coordinator moves onto Gemini only once this portal's agy is in place.
+agents.agyReady = () => !!portalAgy;
 if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
   // A machine's session reports its last result beside the turn's end: read it a moment later, from the store.

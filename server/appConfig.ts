@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_CLEANUP, DEFAULT_WORKER_EFFORT, HOST_GUARD_DEFAULTS, DEFAULT_USAGE_POLL_MINUTES, LOOP_GUARD_RANGE, ROOT, VAULT_ENTRY_NAME, VAULT_PINNED_PREFIX, VOICE_DEFAULTS, DISPATCHER_POOL_PREFIX, POOL_PERSON, dispatcherPoolOf, machineActivityPause, machineCleanupSettings, machinePersonPlay, pinnedVaultEntry, type ClaudeAccount, type Config, type IntakeConfig } from './config.ts';
+import { coordinatorGeminiModel } from './modelPrefs.ts';
 import { SECRET_KEYS, maskSecret } from './secrets.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash, secretsDirOf, writeFfboxTokenHash } from './configMigration.ts';
 import { vaultContext } from './vault.ts';
@@ -238,13 +239,17 @@ export const SETTABLE_KEYS = [
   // and how long after a turn on orchestrator.model they stay on it.
   'orchestrator.routineModel',
   'orchestrator.routineAfterMinutes',
+  // w8996: every coordinator on Gemini through the Antigravity CLI ("neon", "neon-xhigh", a gemini-* id, or "off"), and the
+  // vault sign-in they run on. The owners' only.
+  'orchestrator.gemini',
+  'orchestrator.agySignIn',
 ] as const;
 export type SettableKey = (typeof SETTABLE_KEYS)[number];
 
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -851,6 +856,16 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (!/^(off|opus|sonnet|haiku|claude-[a-z0-9.-]{3,40})$/.test(m)) throw new Error('orchestrator.routineModel is a model ("claude-sonnet-5-5", "sonnet") or "off" (every coordinator turn on orchestrator.model)');
       return m;
     }
+    case 'orchestrator.gemini': {
+      const m = String(value).trim();
+      if (m !== 'off' && !coordinatorGeminiModel(m)) throw new Error('orchestrator.gemini is "neon" (gemini-4-neon), "neon-xhigh", a gemini-* model id, or "off" (every coordinator on orchestrator.model)');
+      return m;
+    }
+    case 'orchestrator.agySignIn': {
+      const n = String(value).trim();
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(n)) throw new Error('orchestrator.agySignIn is the name of a vault Antigravity sign-in, e.g. "agy-ben"');
+      return n;
+    }
     case 'orchestrator.routineAfterMinutes': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 0 || n > 1440) throw new Error('orchestrator.routineAfterMinutes is a whole number of minutes from 0 to 1440');
@@ -1370,6 +1385,10 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'orchestrator.quietChat') cfg.orchestrator = { ...cfg.orchestrator, quietChat: v as Record<string, boolean> | undefined };
   else if (key === 'orchestrator.routineModel') cfg.orchestrator = { ...cfg.orchestrator, routineModel: v as string | undefined };
   else if (key === 'orchestrator.routineAfterMinutes') cfg.orchestrator = { ...cfg.orchestrator, routineAfterMinutes: v as number | undefined };
+  // Live: each coordinator's next start reads them (Agents.orchestratorEnv), and one running on the other runtime is stopped
+  // between turns within 30 s (Agents.applyAccountConfig), its conversation kept.
+  else if (key === 'orchestrator.gemini') cfg.orchestrator = { ...cfg.orchestrator, gemini: v as string | undefined };
+  else if (key === 'orchestrator.agySignIn') cfg.orchestrator = { ...cfg.orchestrator, agySignIn: v as string | undefined };
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
   else if (key === 'hostGuard.cleanup.everyMinutes') cfg.hostGuard.cleanup.everyMinutes = (v as number | undefined) ?? DEFAULT_CLEANUP.everyMinutes;
   else if (key === 'hostGuard.cleanup.softFreeGB') cfg.hostGuard.cleanup.softFreeGB = (v as number | undefined) ?? DEFAULT_CLEANUP.softFreeGB;

@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { agyQuery, agyArgs, isAgyEnv, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
+import { agyQuery, agyArgs, isAgyEnv, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -117,6 +117,56 @@ test("a tool agy asks to run goes through the portal's guard and canUseTool; a r
   assert.equal(textOf(await r.until(isResult)), 'not allowed');
   assert.deepEqual(asked, ['Bash:git status', 'Bash:git status']);
   r.q.close();
+});
+
+test('w8946: the session\'s permission mode and allowed tools answer before canUseTool, as Claude Code does', async () => {
+  // A worker runs in bypassPermissions: the Neon planning worker 25592f94 asked a person to read its own request.
+  const asked: string[] = [];
+  const canUseTool = async (name: string, input: Record<string, unknown>) => {
+    asked.push(name);
+    return { behavior: 'allow' as const, updatedInput: input };
+  };
+  const bypass = run({ permissionMode: 'bypassPermissions', canUseTool, disallowedTools: ['mcp__ffsb'] });
+  await bypass.until((m) => m.type === 'system');
+  bypass.input.push('mcptool');
+  assert.equal(textOf(await bypass.until(isResult)), 'ran it');
+  const use = bypass.seen.find((m) => m.type === 'assistant' && JSON.stringify(m).includes('tool_use')) as { message: { content: { name: string }[] } };
+  assert.equal(use.message.content[0].name, 'mcp__machine__read_work', 'the guards see Claude Code\'s name for the MCP tool');
+  bypass.input.push('tool');
+  assert.equal(textOf(await bypass.until(isResult)), 'ran it');
+  assert.deepEqual(asked, []);
+  bypass.q.close();
+
+  // Default mode: a tool in allowedTools runs unasked, any other is asked; a disallowed one is refused even in bypass.
+  const listed = run({ allowedTools: ['Read', 'mcp__machine'], canUseTool });
+  await listed.until((m) => m.type === 'system');
+  listed.input.push('mcptool');
+  assert.equal(textOf(await listed.until(isResult)), 'ran it');
+  listed.input.push('tool');
+  assert.equal(textOf(await listed.until(isResult)), 'ran it');
+  assert.deepEqual(asked, ['Bash']);
+  listed.q.close();
+
+  const fenced = run({ permissionMode: 'bypassPermissions', disallowedTools: ['mcp__machine'], canUseTool });
+  await fenced.until((m) => m.type === 'system');
+  fenced.input.push('mcptool');
+  assert.equal(textOf(await fenced.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, ['Bash']);
+  fenced.q.close();
+});
+
+test('w8946: agy MCP titles map to Claude Code names; permission rules match as Claude Code\'s do', () => {
+  assert.equal(toolNameOf({ title: 'Run mcp_machine_read_work', kind: 'other' }), 'mcp__machine__read_work');
+  assert.equal(toolNameOf({ title: 'mcp_machine_read_work' }, ['machine']), 'mcp__machine__read_work');
+  assert.equal(toolNameOf({ title: 'Run mcp_unity_bridge_eval' }, ['unity_bridge', 'machine']), 'mcp__unity_bridge__eval');
+  assert.equal(toolNameOf({ title: 'Run ls', kind: 'execute' }), 'Bash');
+  assert.equal(permissionRule('mcp__machine__read_work', { allowedTools: ['mcp__machine'] }), 'allow');
+  assert.equal(permissionRule('mcp__machine__read_work', { allowedTools: ['mcp__machine__*'] }), 'allow');
+  assert.equal(permissionRule('mcp__machinery__x', { allowedTools: ['mcp__machine'] }), undefined);
+  assert.equal(permissionRule('Bash', { allowedTools: ['Read'] }), undefined);
+  assert.equal(permissionRule('Edit', { permissionMode: 'acceptEdits' }), 'allow');
+  assert.equal(permissionRule('mcp__ffsb__x', { permissionMode: 'bypassPermissions', disallowedTools: ['mcp__ffsb'] }), 'deny');
+  assert.equal(permissionRule('Bash', undefined), undefined);
 });
 
 test('a PreToolUse guard that denies stops the tool before canUseTool is asked', async () => {
@@ -241,4 +291,106 @@ test("the Claude plugin marketplaces' Antigravity plugin lists reach agy's globa
   writePluginBridge(gem, [list]);
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inherits.length, 1, 'no duplicate on a second write');
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("w8996: the portal's /compact on agy: a summary turn the chat never sees, a new session seeded with it, and Claude Code's compaction messages", async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('hello');
+  await r.until(isResult);
+  const before = r.seen.length;
+  r.input.push('/compact the open requests');
+  const init = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'init');
+  assert.equal((init as { session_id: string }).session_id, 'acp-2');
+  const boundary = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'compact_boundary');
+  const meta = (boundary as { compact_metadata: { trigger: string; pre_tokens: number; post_tokens: number } }).compact_metadata;
+  assert.deepEqual([meta.trigger, meta.pre_tokens, meta.post_tokens], ['manual', 1234, 300]);
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  assert.deepEqual((res as { user_message_uuids: string[] }).user_message_uuids, ['u-/compact the open requests']);
+  // nothing of the summary turns reached the chat
+  assert.ok(!r.seen.slice(before).some((m) => m.type === 'assistant' || m.type === 'stream_event'));
+  const prompts = r.sent().filter((m) => m.method === 'session/prompt').map((m) => m.params as { sessionId: string; prompt: { text: string }[] });
+  const ask = prompts.find((p) => p.prompt[0].text.startsWith('The portal is compacting'))!;
+  assert.equal(ask.sessionId, 'acp-1');
+  assert.match(ask.prompt[0].text, /Focus the summary on: the open requests$/);
+  const seed = prompts.find((p) => p.prompt[0].text.startsWith('This conversation continues'))!;
+  assert.equal(seed.sessionId, 'acp-2');
+  assert.match(seed.prompt[0].text, /SUMMARY of acp-1/);
+  // the next turn runs in the new session
+  r.input.push('hello');
+  assert.equal(textOf(await r.until(isResult)), 'Hi there');
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').at(-1)!.params.sessionId, 'acp-2');
+  r.q.close();
+});
+
+test('w8996: a /compact that gets no summary fails as Claude Code says it, and the conversation stays the old one', async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  r.input.push('/compact nothing');
+  const status = await r.until((m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'status');
+  assert.equal((status as { compact_result: string }).compact_result, 'failed');
+  assert.match((status as { compact_error: string }).compact_error, /no summary/);
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, true);
+  assert.equal((res as { session_id: string }).session_id, 'acp-1');
+  assert.equal(r.sent().filter((m) => m.method === 'session/new').length, 1);
+  r.q.close();
+});
+
+test("w8996: a coordinator's agy home (FF_AGY_HOME) keeps its conversations after the process, never the sign-in", async () => {
+  const home = path.join(tmpDir('agyhome-'), 'coord');
+  const r = run({ env: { FF_AGY_BUNDLE: BUNDLE, FF_AGY_HOME: home, PATH: process.env.PATH ?? '' } });
+  await r.until((m) => m.type === 'system');
+  r.input.push('home');
+  assert.equal(textOf(await r.until(isResult)), 'saved');
+  r.q.close();
+  assert.ok(fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'conversations', 'acp-1.pb')));
+  assert.ok(!fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'oauth_token.json')));
+  assert.ok(!fs.existsSync(path.join(home, '.config', 'antigravity', 'credential-user-scope')));
+});
+
+test("w8996: a session limited to some tools (a coordinator's) gets none of agy's others: its shell is refused before canUseTool", async () => {
+  const asked: string[] = [];
+  const r = run({
+    tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'ToolSearch'],
+    canUseTool: async (name, input) => {
+      asked.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('tool');
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, []);
+  assert.ok(r.seen.some((m) => m.type === 'user' && JSON.stringify(m).includes("Bash is not among this session's tools")));
+  r.input.push('mcptool');
+  assert.equal(textOf(await r.until(isResult)), 'ran it');
+  assert.deepEqual(asked, ['mcp__machine__read_work']);
+  r.q.close();
+});
+
+test("w8998: a coordinator's portal tools (mcp__sandboxes__*) run call after call with nobody asked, as on Claude; others are still asked", async () => {
+  // Ben: "clicking Allow only approves a single call and every subsequent mcp__sandboxes__* call blocks on a permission
+  // prompt". The coordinator's allowedTools name the server (agents.ts orchestratorOptions), and the portal answers agy's
+  // request_permission from them before canUseTool, so no profile setting or --dangerously-skip-permissions is needed.
+  const asked: string[] = [];
+  const r = run({
+    tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'ToolSearch'],
+    allowedTools: ['Read', 'Glob', 'Grep', 'ToolSearch', 'mcp__sandboxes'],
+    mcpServers: { sandboxes: { type: 'stdio', command: 'none' } } as never,
+    canUseTool: async (name, input) => {
+      asked.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  for (let turn = 0; turn < 2; turn++) {
+    r.input.push('sandboxes3');
+    assert.equal(textOf(await r.until(isResult)), 'ran 3');
+  }
+  assert.deepEqual(asked, [], 'six portal-tool calls, no prompt');
+  const names = r.seen.flatMap((m) => (m.type === 'assistant' ? ((m as { message: { content: { type: string; name?: string }[] } }).message.content.filter((c) => c.type === 'tool_use').map((c) => c.name)) : []));
+  assert.deepEqual(names.slice(0, 3), ['mcp__sandboxes__list_work', 'mcp__sandboxes__read_work', 'mcp__sandboxes__message_agent']);
+  r.q.close();
 });

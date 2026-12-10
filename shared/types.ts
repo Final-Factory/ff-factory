@@ -227,6 +227,12 @@ export interface SessionInfo {
   /** The Claude Code session id, used to resume after a restart. */
   sdkSessionId?: string;
   /**
+   * w8996: the runtime a coordinator's sdkSessionId belongs to ("agy": an Antigravity CLI conversation; absent: Claude Code's),
+   * and its conversation on the other one, kept while it runs here, so a fall back to Claude and the move back each resume theirs.
+   */
+  runtime?: 'agy';
+  otherRuntimeSession?: string;
+  /**
    * The Claude account its current process started on, as an account source key (server/usage.ts
    * accountKeyOf: "token:<sha256 prefix>" or "host:login"). Set by this host's own sessions only; a Mac's
    * follow the config (sessionSource).

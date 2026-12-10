@@ -1019,6 +1019,11 @@ export class Vault {
     return all.find((x) => same(x.entry.owner, person)) ?? all.find((x) => x.entry.share === 'anyone');
   }
 
+  /** w8996: the enabled Antigravity sign-in of that entry name (config orchestrator.agySignIn), with its value, or undefined. */
+  agyByName(name: string): { entry: VaultEntryMeta; token: string } | undefined {
+    return this.agySignIns().find((x) => x.entry.name === name);
+  }
+
   /** Every enabled Gemini entry the key opens, with its value: the daily check's list (server/geminiAccounts.ts, w8013). */
   geminiKeys(): { entry: VaultEntryMeta; token: string }[] {
     this.reload();

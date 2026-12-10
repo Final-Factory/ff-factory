@@ -40,7 +40,7 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 | each message | `session/prompt` |
 | words streamed into the chat | `agent_message_chunk` → text deltas and an assistant message; `agent_thought_chunk` → thinking |
 | tool calls in the transcript | `tool_call` / `tool_call_update` → tool_use and tool_result |
-| permission, guards and fences | `session/request_permission` → the PreToolUse hooks, then canUseTool; allow or reject is sent back |
+| permission, guards and fences | `session/request_permission` → the PreToolUse hooks, then the session's own rules as Claude Code applies them (disallowedTools refused; bypassPermissions, allowedTools and acceptEdits edits allowed), then canUseTool; allow or reject is sent back. agy's MCP title `Run mcp_<server>_<tool>` is seen as `mcp__<server>__<tool>` (w8946) |
 | Stop / interrupt | `session/cancel`: no result for that turn, and the next message runs |
 | the portal's MCP tools (mcp__machine__*) | in-process servers become stdio servers through server/agyMcpRelay.mjs and a loopback socket with a one-time key; stdio and http servers pass through as they are |
 | context meter | `usage_update` (used / size) |
@@ -55,9 +55,28 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 - **Claude Code only features.**
   - Subagents (Task)
   - Claude Code plugin subagents and hooks. A plugin's skills do reach agy when its marketplace ships an Antigravity plugin list (below). In the repo agy reads `AGENTS.md`/`GEMINI.md` (not `CLAUDE.md`) and `.agents/skills/`.
-  - Permission modes such as plan or acceptEdits
+  - Plan mode (bypassPermissions, acceptEdits and the allowed and disallowed tools do apply, w8946)
   - Hooks other than PreToolUse, such as the PostToolUse nudges (temp-folder size, read chains)
 - **The account meters.** An agy session's account is `agy:<hash of its sign-in>`. Claude's usage meters do not track it.
+
+## Coordinators on Neon (w8996)
+
+Ben, 2026-12-10: "I want Neon to be the orchestrator agent for everything, for every app in the portal… if new people join… they still are going to be using my Google Neon for their orchestrator chats." One setting per portal puts every coordinator on Gemini through agy: each person's orchestrator, the hub's All projects chat, and the dispatcher. A project cell is a portal of its own and takes the same two settings in its own config.
+
+```json
+"orchestrator": { "gemini": "neon", "agySignIn": "agy-ben" }
+```
+
+Both are set live with `set_app_config` (owners only): `orchestrator.gemini` is `neon`, `neon-xhigh`, a `gemini-…` model id, or `off`; `orchestrator.agySignIn` names the vault's Antigravity entry. With no `agySignIn`, the system payer's own sign-in is taken. It is the same sign-in for every coordinator, whoever the chat is for: no pool setting or ownership split picks the Google account. A cell finds the entry by its name among the ones the hub lends it (docs/vault.md section 16), so the owner must allow lending to that cell.
+
+- **Moving onto agy and back.** FF Factory's 30-second account pass stops a coordinator between turns when the setting moves it (a chat line says so, w8996), and the next turn starts on the other runtime. Each runtime keeps its own conversation (SessionInfo `sdkSessionId` and `otherRuntimeSession`), so going back resumes where that runtime left off. A coordinator moves onto agy only once the portal's own agy is in place (server/index.ts `ensurePortalAgy`).
+- **Resume.** A coordinator's agy home is `data/agy-home/<session id>` and outlives a turn, so `session/resume` finds the conversation agy kept there. The sign-in files in it are removed at the end of each run and restored at the next start.
+- **The fall-back to Claude.** When agy cannot start (no usable sign-in, the CLI missing after the first ten minutes) or a turn fails in agy (an exhausted quota, a crash), the coordinator answers on Claude (`orchestrator.model`) for 30 minutes, or until the retry time agy gave, and then tries Gemini again (agents.ts `agyFellBack`). The chat says so in one line: "gemini-4-neon (the Antigravity CLI) failed for this chat: … It answers on Claude (opus) for now and tries gemini-4-neon again after HH:MM UTC (w8996)." The message the failed turn was answering is sent again on Claude, so the dispatcher's queue never stops. Just after the portal starts, a start waits for agy's download instead of falling back.
+- **The per-turn model.** The routine-turn model (w1158, docs/orchestrators.md) picks Claude models, so it is not applied on agy: every turn runs on the Gemini model.
+- **The memory folder.** agy is given the coordinator's memory folder as an extra workspace folder, and the first 200 lines of its `MEMORY.md` are added to the brief at each start (agents.ts `agyMemoryIndex`). Claude Code loads that index by itself; agy does not.
+- **Compaction.** `/compact [focus]` works on agy too (agyQuery.ts `compact`): agy writes a summary of the conversation in a hidden turn, a new agy conversation starts from that summary, and the chat shows the usual compaction line. If agy writes no summary, the old conversation is kept and the chat says the compaction failed.
+- **Tools.** A coordinator's tool list (`tools`) also limits agy's own tools: a tool outside it is refused before any hook runs.
+- **No prompt per portal-tool call (w8998).** agy asks the portal (`session/request_permission`) before every MCP call, and the portal answers it from the session's own `allowedTools`, as Claude Code does: a coordinator's allow `mcp__sandboxes`, so every `mcp__sandboxes__*` call runs unasked, after the PreToolUse guards. Before #2191 every such call went to canUseTool and a person's Allow card, one call at a time (Ben, 2026-12-10). Nothing is written into agy's profile and agy is not started with `--dangerously-skip-permissions` (agy 1.5.23 `agy acp --help`: "Auto-approve all tool permission requests"): that would also skip the portal's guards and `disallowedTools`, which Claude Code still applies to allowed tools.
 
 ## Skills from the Claude plugin marketplaces
 

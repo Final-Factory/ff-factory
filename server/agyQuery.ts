@@ -28,11 +28,35 @@ import { restoreBundle } from './agyAccounts.ts';
 export const AGY_BUNDLE_ENV = 'FF_AGY_BUNDLE';
 /** The env variable naming the agy to run (the machine's pinned install, server/sharedCaches.ts pinnedAgy). */
 export const AGY_PATH_ENV = 'FF_AGY_PATH';
+/**
+ * w8996: a folder of the portal's own that keeps one coordinator's agy home (its conversations, under .gemini) across processes,
+ * so session/resume finds the conversation after a stop or a restart. Without it the home is a temp folder this process removes.
+ */
+export const AGY_HOME_ENV = 'FF_AGY_HOME';
 /** The model id the portal's spend record files an agy session's turns under (agy's own default, Gemini 4 Neon). */
 export const AGY_DEFAULT_MODEL = 'gemini-4-neon';
 
 /** Variables never handed to agy or its tools: the sign-in itself and every Claude credential. */
 const WITHHELD = /^(FF_AGY_BUNDLE|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_.*TOKEN.*)$/;
+
+/** The files a vault sign-in restores into a home (their paths under it), or none for a value that is no bundle. */
+function bundleFiles(value: string | undefined): string[] {
+  try {
+    return Object.keys((JSON.parse(value ?? '') as { files?: Record<string, string> }).files ?? {});
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * w8996: the portal's `/compact [focus]` (server/sessions.ts compact) on agy, which has no compaction over ACP: the agent writes
+ * a summary of the conversation in a turn the chat never shows, a new agy session starts with it, and the stream answers as
+ * Claude Code does (a new init with the new session's id, a compact_boundary, the turn's result).
+ */
+export const COMPACT_ASK =
+  'The portal is compacting this conversation. Write a summary of it for yourself to continue from in a new conversation: who you work for and what they asked, each open request and its state, decisions and promises made, check-ins and waits you set, names, ids and numbers that matter, and what you were about to do next. Write only the summary; call no tools.';
+export const COMPACT_SEED = 'This conversation continues an earlier one that the portal compacted. The summary you wrote of it:\n\n';
+export const COMPACT_SEED_END = '\n\nReply with only the word OK.';
 
 export function isAgyEnv(env: Record<string, string | undefined> | undefined): boolean {
   return !!env?.[AGY_BUNDLE_ENV];
@@ -229,11 +253,23 @@ export function agyArgs(home: string): string[] {
   return ['acp', '--gemini-dir', path.join(home, '.gemini')];
 }
 
-/** The tool name the portal's guards and canUseTool see for an agy tool call: Claude Code's for the same kind of act. */
-export function toolNameOf(call: Json): string {
+/**
+ * The tool name the portal's guards and canUseTool see for an agy tool call: Claude Code's for the same kind of act. An MCP
+ * tool is Claude Code's `mcp__<server>__<tool>`: agy titles it "Run mcp_<server>_<tool>" (w8946, seen on the Neon planning
+ * worker 25592f94: "Run mcp_machine_read_work"), and `servers` (the session's MCP server names) says where the server's
+ * name ends when it or the tool holds an underscore.
+ */
+export function toolNameOf(call: Json, servers: readonly string[] = []): string {
   const title = String(call.title ?? call.name ?? '');
-  const mcp = /^mcp__[\w-]+__[\w-]+$/.exec(title);
-  if (mcp) return title;
+  const bare = title.trim().replace(/^Run\s+(?=mcp_)/, '');
+  if (/^mcp__[\w-]+__[\w-]+$/.test(bare)) return bare;
+  const one = /^mcp_([\w-]+)$/.exec(bare)?.[1];
+  if (one) {
+    const server = [...servers].sort((a, b) => b.length - a.length).find((s) => one.startsWith(`${s}_`));
+    if (server) return `mcp__${server}__${one.slice(server.length + 1)}`;
+    const m = /^([a-z0-9-]+)_(.+)$/i.exec(one);
+    if (m) return `mcp__${m[1]}__${m[2]}`;
+  }
   switch (call.kind) {
     case 'execute':
       return 'Bash';
@@ -250,6 +286,26 @@ export function toolNameOf(call: Json): string {
     default:
       return title || String(call.kind ?? 'tool');
   }
+}
+
+/** Whether a Claude Code permission rule ("Read", "mcp__machine", "mcp__machine__*", "mcp__machine__read_work") names a tool. */
+function ruleNames(rule: string, name: string): boolean {
+  if (rule === name) return true;
+  const server = /^(mcp__[\w-]+?)(?:__\*)?$/.exec(rule)?.[1];
+  return !!server && !server.slice(5).includes('__') && name.startsWith(`${server}__`);
+}
+
+/**
+ * w8946: what the session's own permission settings answer for a tool before anyone is asked, as Claude Code applies them:
+ * a disallowed tool is refused; bypassPermissions (every worker), a tool in allowedTools, or an edit under acceptEdits is
+ * allowed; anything else goes to canUseTool. Without this every Neon worker asked a person to read its own request.
+ */
+export function permissionRule(name: string, o: Pick<Options, 'permissionMode' | 'allowedTools' | 'disallowedTools'> | undefined): 'allow' | 'deny' | undefined {
+  if ((o?.disallowedTools ?? []).some((r) => ruleNames(r, name))) return 'deny';
+  if (o?.permissionMode === 'bypassPermissions') return 'allow';
+  if ((o?.allowedTools ?? []).some((r) => ruleNames(r, name))) return 'allow';
+  if (o?.permissionMode === 'acceptEdits' && (name === 'Edit' || name === 'Write' || name === 'NotebookEdit')) return 'allow';
+  return undefined;
 }
 
 /** The tool input the portal sees: agy's raw input, with a shell command also under `command` as Claude Code's Bash has it. */
@@ -374,8 +430,11 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const env = { ...(process.env as Record<string, string | undefined>), ...(options?.env ?? {}) };
     const bundle = env[AGY_BUNDLE_ENV];
     const cwd = options?.cwd ?? process.cwd();
+    const servers = Object.keys(options?.mcpServers ?? {});
     const runTmp = options?.env?.TMPDIR || options?.env?.TEMP;
-    const home = fs.mkdtempSync(path.join(deps.tmpDir ?? runTmp ?? os.tmpdir(), 'ffagy-'));
+    const kept = env[AGY_HOME_ENV];
+    if (kept) fs.mkdirSync(kept, { recursive: true, mode: 0o700 });
+    const home = kept ? path.resolve(kept) : fs.mkdtempSync(path.join(deps.tmpDir ?? runTmp ?? os.tmpdir(), 'ffagy-'));
     let proc: ChildProcess | undefined;
     let rpc: Rpc | undefined;
     let mcpClose = () => {};
@@ -391,6 +450,11 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const cleanup = () => {
       mcpClose();
       if (proc) killTree(proc);
+      if (kept) {
+        // w8996: the coordinator's conversations stay for its next process; the sign-in's own files do not (each start restores them)
+        for (const rel of bundleFiles(bundle)) fs.rmSync(path.join(home, ...rel.split('/')), { force: true });
+        return;
+      }
       try {
         fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       } catch {
@@ -403,7 +467,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     type Item = { msg: SDKMessage } | { end: Json } | { error: Error };
     const items: Item[] = [];
     let wake: (() => void) | undefined;
+    // w8996: while the portal's /compact runs its summary turns, nothing of them reaches the chat
+    let quiet = false;
     const push = (i: Item) => {
+      if (quiet && 'msg' in i) return;
       items.push(i);
       wake?.();
     };
@@ -455,7 +522,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
             toolsSeen.add(id);
             const said = flush();
             if (said) lastSaid = said;
-            push({ msg: { type: 'assistant', ...base(), message: { id: `m${msgId}`, role: 'assistant', model, content: [{ type: 'tool_use', id, name: toolNameOf(u), input: toolInputOf(u) }], usage: usage() } } as never });
+            push({ msg: { type: 'assistant', ...base(), message: { id: `m${msgId}`, role: 'assistant', model, content: [{ type: 'tool_use', id, name: toolNameOf(u, servers), input: toolInputOf(u) }], usage: usage() } } as never });
           }
           if ((u.status === 'completed' || u.status === 'failed') && !done.has(id)) {
             done.add(id);
@@ -481,12 +548,20 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const options_ = (p.options ?? []) as { optionId: string; kind: string }[];
       const pick = (kinds: string[]) => options_.find((o) => kinds.includes(o.kind))?.optionId;
       if (turn?.cancelled || abort.signal.aborted) return { outcome: { outcome: 'cancelled' } };
-      const name = toolNameOf(call);
+      const name = toolNameOf(call, servers);
       const input = toolInputOf(call);
       const toolUseID = String(call.toolCallId ?? `p${++msgId}`);
-      const hook = await preToolUse(options, name, input, { sessionId, toolUseID, cwd }, abort.signal);
-      let decision: PermissionResult = hook.deny ? { behavior: 'deny', message: hook.deny } : { behavior: 'allow', updatedInput: input };
-      if (!hook.deny && options?.canUseTool) decision = (await options.canUseTool(name, input, { signal: abort.signal, toolUseID } as never)) ?? { behavior: 'deny', message: 'no answer' };
+      // w8996: a session limited to some built-in tools (options.tools, a coordinator's Read/Glob/Grep/Write/Edit) gets no other
+      // of agy's: no shell, no web. MCP tools are the allowed and disallowed rules' and the hooks' to judge.
+      const outside = Array.isArray(options?.tools) && !name.startsWith('mcp__') && !(options.tools as string[]).includes(name);
+      const hook = outside ? { deny: `${name} is not among this session's tools` } : await preToolUse(options, name, input, { sessionId, toolUseID, cwd }, abort.signal);
+      const rule = hook.deny ? undefined : permissionRule(name, options);
+      let decision: PermissionResult = hook.deny
+        ? { behavior: 'deny', message: hook.deny }
+        : rule === 'deny'
+          ? { behavior: 'deny', message: `${name} is not available in this session` }
+          : { behavior: 'allow', updatedInput: input };
+      if (!hook.deny && !rule && options?.canUseTool) decision = (await options.canUseTool(name, input, { signal: abort.signal, toolUseID } as never)) ?? { behavior: 'deny', message: 'no answer' };
       if (decision.behavior === 'allow') {
         const id = pick(['allow_once', 'allow_always']);
         return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };
@@ -527,13 +602,12 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       mcpClose = mcp.close;
       const sp_ = options?.systemPrompt;
       const append = typeof sp_ === 'string' ? sp_ : sp_ && typeof sp_ === 'object' && 'append' in sp_ ? String(sp_.append ?? '') : '';
-      const common: Json = {
+      common = {
         cwd,
         mcpServers: mcp.list,
         ...(options?.additionalDirectories?.length ? { additionalDirectories: options.additionalDirectories } : {}),
         ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}),
       };
-      let offered: unknown;
       if (sessionId) {
         try {
           offered = (await r.request<{ configOptions?: unknown }>('session/resume', { sessionId, ...common }))?.configOptions;
@@ -541,12 +615,22 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           sessionId = '';
         }
       }
-      if (!sessionId) {
-        const made = await r.request<{ sessionId: string; configOptions?: unknown }>('session/new', common);
-        sessionId = String(made.sessionId);
-        offered = made.configOptions;
-      }
-      if (picked) await r.request('session/set_model', { sessionId, modelId: picked }).catch(() => {});
+      if (!sessionId) await newSession();
+      else await tune();
+    }
+
+    let common: Json = {};
+    let offered: unknown;
+    async function newSession(): Promise<void> {
+      const made = await rpc!.request<{ sessionId: string; configOptions?: unknown }>('session/new', common);
+      sessionId = String(made.sessionId);
+      offered = made.configOptions;
+      await tune();
+    }
+
+    async function tune(): Promise<void> {
+      const r = rpc!;
+      if (picked) await r.request('session/set_model', { sessionId, modelId: model }).catch(() => {});
       // w8946: the run's reasoning effort (low…max) as agy's thought level, an ACP session config option.
       const effort = (options as { effort?: string } | undefined)?.effort;
       if (effort) {
@@ -574,6 +658,11 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
               const src = b.source as { type?: string; data?: string; media_type?: string };
               if (src?.type === 'base64') blocks.push({ type: 'image', data: src.data, mimeType: src.media_type });
             }
+          }
+          const asked = blocks.length === 1 && blocks[0].type === 'text' ? /^\/compact(?:\s+([\s\S]*))?$/.exec(String(blocks[0].text).trim()) : null;
+          if (asked) {
+            yield* compact(asked[1]?.trim() ?? '', m.uuid);
+            continue;
           }
           const t0 = Date.now();
           const mine = { cancelled: false };
@@ -622,6 +711,72 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       } finally {
         cleanup();
       }
+    }
+
+    /** One turn the chat never sees (quiet): its reply's text. */
+    async function hidden(text: string, mine: { cancelled: boolean }): Promise<string> {
+      lastSaid = '';
+      rpc!.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }).then(
+        (r) => push({ end: r as Json }),
+        (e: Error) => push({ error: e }),
+      );
+      for (;;) {
+        const it = await take();
+        if ('msg' in it) continue;
+        if ('error' in it) throw it.error;
+        const said = flush() || lastSaid;
+        const stop = String(it.end.stopReason ?? 'end_turn');
+        if (stop === 'cancelled' || mine.cancelled) throw new Error('it was stopped');
+        if (stop !== 'end_turn' && stop !== 'max_turn_requests') throw new Error(`agy stopped: ${stop}`);
+        return said;
+      }
+    }
+
+    async function* compact(focus: string, uuid: string | undefined): AsyncGenerator<SDKMessage, void> {
+      const t0 = Date.now();
+      const mine = { cancelled: false };
+      turn = mine;
+      const pre = context.used;
+      const before = sessionId;
+      yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
+      let failed = '';
+      quiet = true;
+      try {
+        const summary = (await hidden(`${COMPACT_ASK}${focus ? `\n\nFocus the summary on: ${focus}` : ''}`, mine)).trim();
+        if (!summary) throw new Error('agy wrote no summary');
+        await newSession();
+        context.used = 0;
+        await hidden(`${COMPACT_SEED}${summary}${COMPACT_SEED_END}`, mine);
+      } catch (e) {
+        failed = (e as Error)?.message ?? String(e);
+        if (sessionId !== before) sessionId = before; // the old conversation stays the one the portal resumes
+      } finally {
+        quiet = false;
+        thought = '';
+        text = '';
+      }
+      turn = undefined;
+      if (abort.signal.aborted) return;
+      if (failed) yield { type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: failed, session_id: sessionId, uuid: `s${++msgId}` } as never;
+      else {
+        yield { type: 'system', subtype: 'init', session_id: sessionId, model, cwd, tools: [], mcp_servers: [], uuid: `i${++msgId}` } as never;
+        yield { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: pre, post_tokens: context.used, duration_ms: Date.now() - t0 }, session_id: sessionId, uuid: `c${++msgId}` } as never;
+      }
+      yield {
+        type: 'result',
+        subtype: failed ? 'error_during_execution' : 'success',
+        is_error: !!failed,
+        result: failed ? `(agy compaction failed: ${failed})` : '',
+        total_cost_usd: costUSD,
+        modelUsage: { [model]: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD, contextWindow: context.size } },
+        usage: usage(),
+        num_turns: 1,
+        duration_ms: Date.now() - t0,
+        user_message_uuids: uuid ? [uuid] : [],
+        session_id: sessionId,
+        uuid: `x${++msgId}`,
+      } as never;
+      yield { type: 'system', subtype: 'session_state_changed', state: 'idle', session_id: sessionId, uuid: `s${++msgId}` } as never;
     }
 
     const gen = stream();
