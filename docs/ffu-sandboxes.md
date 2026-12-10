@@ -880,10 +880,16 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
 2. **Each slot its own clone** (built, w5616): a commit in a worktree wrote the shared bare repo's objects and refs, so
    each slot's checkout is now a clone of its own (`machine/ffuSlots.ts` `makeSlotClone`) that borrows the shared objects
    through `objects/info/alternates`; a worker's git there writes only the slot's own `.git`. What the take does:
-   - A new slot is built in `ffu/.git.new` and moved into place last; a cut-off run is finished at the next take
-     (`slotRepo.ts` `finishConversion`, shared with the game repo's slot repos, w5614).
+   - A new slot is built and checked out in `ffu/.git.new` and moved into place last, so a `.git` folder is always a whole
+     clone with its files out. A make cut off before that rename leaves a `.git.new` with no `worktree-pointer`, which the
+     next take removes and makes again (`dropHalfMade`; review of #2066, F1 and F2: `git init` writes HEAD at once, and
+     `finishConversion` had moved such a half-made folder into place).
    - A slot made before (a worktree) is converted in place at its next reset, after the dirty check
-     (`convertSlotWorktree`): HEAD, index and branch come along and its record under `repo/worktrees` goes last.
+     (`convertSlotWorktree`): HEAD, index and branch come along, the `.git` pointer file goes, the clone's folder moves in,
+     and its record under `repo/worktrees` goes last. A cut between the last two is finished at the next take (`slotRepo.ts`
+     `finishConversion`, shared with the game repo's slot repos, w5614); a pointer file left beside a `.git` folder
+     (`.git.worktree`, from a run before) is removed before any look at the checkout's changes (`dropLeftoverPointer`), so
+     no rescue takes it for work.
    - Each take copies origin's refs from the shared clone into the slot (`fetch --prune` of `refs/remotes/origin/*`, no
      objects move) and sets the slot's `core.hooksPath` and `core.autocrlf=input` again.
    - A branch the slot lacks but the shared clone holds (a worktree holder's, from before) is fetched into the slot. A

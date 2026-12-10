@@ -2342,3 +2342,54 @@ test('w5616: a worktree record left in the shared clone for a checkout that is a
   takeSlot(deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'] }), { remote });
   assert.ok(!fs.existsSync(rec), 'the stale record is gone');
 });
+
+test('w5616 (review of #2066, F1): a make cut off after its git init leaves a .git.new the next take removes and makes again, so the holder\'s own git works', (t) => {
+  const { root, remote } = world(t);
+  const repo = path.join(root, 'ffu-sandboxes', 'repo');
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { remote });
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  const wt = slotCheckout(root, 'slot1');
+  // What a take killed between initSlotGitDir's `git init` and its config and alternates leaves: a bare folder with a HEAD.
+  fs.rmSync(wt, { recursive: true, force: true });
+  fs.mkdirSync(wt, { recursive: true });
+  git(['init', '-q', '--bare', path.join(wt, '.git.new')], root);
+  const b = deps(root, 'bbbb2222', { live: ['bbbb2222'] });
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
+  assert.match(b.said.join(''), /removed a clone a cut-off take had half made/);
+  assert.ok(slotIsClone(wt) && !fs.existsSync(path.join(wt, '.git.new')));
+  // The holder's own plain git: a work tree, origin there, objects borrowed.
+  assert.equal(git(['status', '--porcelain'], wt), '');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], wt), 'feat');
+  assert.equal(git(['config', '--get', 'remote.origin.url'], wt), git(['config', '--get', 'remote.origin.url'], repo));
+  assert.ok(fs.existsSync(path.join(wt, '.git', 'objects', 'info', 'alternates')));
+});
+
+test('w5616 (review of #2066, F2): a make cut off during its checkout leaves no .git, so the next take makes the slot again and rescues nothing', (t) => {
+  const { root, remote } = world(t);
+  const wt = slotCheckout(root, 'slot1');
+  const a = deps(root, 'aaaa1111');
+  // The make's checkout fails partway (a kill in that window): its git folder is still .git.new.
+  const real = a.git;
+  a.git = (args, cwd, env) => (args[0] === 'reset' && env?.GIT_DIR?.endsWith('.git.new') ? { code: 1, out: '', err: 'cut off' } : real(args, cwd, env));
+  assert.throws(() => takeSlot(a, { remote }), /git reset/);
+  assert.ok(!fs.existsSync(path.join(wt, '.git')), 'no .git: nothing a later take could take for work');
+  const b = deps(root, 'bbbb2222', { live: ['bbbb2222'] });
+  assert.equal(takeSlot(b, { remote }), 'slot1');
+  assert.doesNotMatch(b.said.join(''), /rescue/i, b.said.join(''));
+  assert.equal(git(['status', '--porcelain'], wt), '');
+  assert.equal(git(['ls-remote', '--heads', remote, 'rescue/*'], root), '', 'no rescue branch on origin');
+});
+
+test('w5616 (review of #2066, F2): a conversion\'s leftover .git.worktree beside a clone\'s .git folder is removed, not rescued as work', (t) => {
+  const { root, remote } = world(t);
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { remote });
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  const wt = slotCheckout(root, 'slot1');
+  fs.writeFileSync(path.join(wt, '.git.worktree'), 'gitdir: ../../repo/worktrees/ffu\n');
+  const b = deps(root, 'bbbb2222', { live: ['bbbb2222'] });
+  assert.equal(takeSlot(b, { remote }), 'slot1');
+  assert.ok(!fs.existsSync(path.join(wt, '.git.worktree')));
+  assert.doesNotMatch(b.said.join(''), /rescue/i, b.said.join(''));
+});

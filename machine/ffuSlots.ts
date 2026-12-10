@@ -770,6 +770,7 @@ export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
 export function uncommitted(d: FfuSlotDeps, id: string): string | undefined {
   const wt = slotCheckout(d.root, id);
   if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
+  dropLeftoverPointer(wt);
   const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)));
   if (st.code !== 0) return `its checkout cannot be read (git status: ${st.err.trim().slice(0, 160)})`;
   return st.out.trim() ? `its checkout has ${st.out.trim().split('\n').length} uncommitted change(s)` : undefined;
@@ -783,6 +784,7 @@ export function uncommitted(d: FfuSlotDeps, id: string): string | undefined {
 export function editedAt(d: FfuSlotDeps, id: string): number {
   const wt = slotCheckout(d.root, id);
   if (!fs.existsSync(path.join(wt, '.git'))) return 0;
+  dropLeftoverPointer(wt);
   const st = d.git(['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)));
   if (st.code !== 0) return 0;
   const parts = st.out.split('\0');
@@ -1016,6 +1018,7 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot): FfuRescue {
   const wt = slotCheckout(d.root, s.id);
   const repo = repoDir(d.root);
   const holder = s.holder ?? s.freedFrom ?? 'unknown';
+  dropLeftoverPointer(wt);
   // w7089: every call in the checkout runs in its own work tree (and, on a normal layout, its own git folder), never in one its
   // config or `.git` names (server/checkoutPin.ts). The warn stage: a layout it does not know is said, and the rescue goes on.
   // w7100, enforce: refused before any git call, so the take fails (or the sweep skips the slot) and the checkout keeps its work.
@@ -1408,8 +1411,11 @@ function initSlotGitDir(d: FfuSlotDeps, gd: string, branch: string | undefined, 
 }
 
 /**
- * w5616: make a slot's checkout a clone of its own at origin/<base>, detached: built in `.git.new` and moved into place last
- * (finishConversion completes a cut-off run), then checked out. The folder held no `.git`, so nothing in it is anyone's work.
+ * w5616: make a slot's checkout a clone of its own at origin/<base>, detached: built and checked out in `.git.new`, and moved
+ * into place last, so a `.git` is only ever a whole clone with its files out (review of #2066, F2: a rename before the reset
+ * left a `.git` with no index, every file "deleted", which the next take rescued as the holder's work). A make cut off before
+ * its rename leaves a `.git.new` with no `worktree-pointer`, which the next take removes and makes again (dropHalfMade, F1).
+ * The folder held no `.git`, so nothing in it is anyone's work.
  */
 function makeSlotClone(d: FfuSlotDeps, wt: string, base: string): void {
   const repo = repoDir(d.root);
@@ -1420,8 +1426,30 @@ function makeSlotClone(d: FfuSlotDeps, wt: string, base: string): void {
   must(d.git(['--git-dir', gd, 'fetch', '--quiet', '--no-tags', repo, ORIGIN_REFS]), 'git fetch (origin refs from the shared clone)');
   const sha = must(d.git(['--git-dir', gd, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}^{commit}`]), `finding origin/${base}`).trim();
   fs.writeFileSync(path.join(gd, 'HEAD'), `${sha}\n`);
+  must(d.git(['reset', '--hard', '--quiet'], wt, { GIT_DIR: gd, GIT_WORK_TREE: wt }), 'git reset');
   fs.renameSync(gd, path.join(wt, '.git'));
-  must(d.git(['reset', '--hard', '--quiet'], wt, readPinEnv({ dir: wt }, slotStores(d.root))), 'git reset');
+}
+
+/**
+ * w5616 (review of #2066, F2): a conversion cut off after its clone's folder moved in may leave the worktree's old pointer file,
+ * `.git.worktree`, beside the `.git` folder. It is not work: removed before any look at the checkout's changes (uncommitted,
+ * editedAt, rescueWork), so no rescue commits it as what a holder left.
+ */
+function dropLeftoverPointer(wt: string): void {
+  if (fs.statSync(path.join(wt, '.git'), { throwIfNoEntry: false })?.isDirectory()) fs.rmSync(path.join(wt, '.git.worktree'), { force: true });
+}
+
+/**
+ * w5616 (review of #2066, F1): a make cut off before its rename leaves `.git.new` and no `.git`. `git init` writes its HEAD
+ * at once, so finishConversion would move a folder with no config, alternates or index into place, a slot the holder's own
+ * git cannot use. A make has no work to keep: only a conversion writes `worktree-pointer` (before its renames), so a
+ * `.git.new` without one is removed here and the take makes the clone again. Returns whether it removed one.
+ */
+function dropHalfMade(wt: string): boolean {
+  const gd = path.join(wt, '.git.new');
+  if (!fs.existsSync(gd) || fs.existsSync(path.join(wt, '.git')) || fs.existsSync(path.join(gd, 'worktree-pointer'))) return false;
+  fs.rmSync(gd, { recursive: true, force: true });
+  return true;
 }
 
 /**
@@ -1445,10 +1473,11 @@ function convertSlotWorktree(d: FfuSlotDeps, wt: string): string {
   if (fs.existsSync(exclude)) fs.copyFileSync(exclude, path.join(gd, 'info', 'exclude'));
   const pointer = fs.readFileSync(path.join(wt, '.git'), 'utf8');
   fs.writeFileSync(path.join(gd, 'worktree-pointer'), pointer);
-  // Two renames in the checkout's own folder: a cut between them leaves .git missing and .git.new whole (finishConversion).
-  fs.renameSync(path.join(wt, '.git'), path.join(wt, '.git.worktree'));
+  // The pointer file goes (its text is kept in worktree-pointer), then the clone's folder moves in: a cut between them leaves
+  // .git missing and .git.new whole, which finishConversion completes. No .git.worktree is left behind for a later take to
+  // see as untracked work (review of #2066, F2).
+  fs.rmSync(path.join(wt, '.git'), { force: true });
   fs.renameSync(gd, path.join(wt, '.git'));
-  fs.rmSync(path.join(wt, '.git.worktree'), { force: true });
   const rec = worktreeRecordOf(pointer, wt, repo);
   try {
     if (rec) fs.rmSync(rec, { recursive: true, force: true });
@@ -1504,6 +1533,8 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
   else if (stale) d.say(`ffu-slot: ${stale}; rewrote it ${slotRunnerNode(d.root) ? "to the workers' node" : "without a runner until the workers' node is in place"} (w7946)\n`);
   // w5616 (lease stage 2): each slot's checkout is a clone of its own that borrows the shared clone's objects, so a worker's
   // git in its slot writes only that slot's folder (the fence's per-slot write set). A cut-off conversion is finished first.
+  if (dropHalfMade(wt)) d.say(`ffu-slot: ${id}: removed a clone a cut-off take had half made; making it again (w5616)\n`);
+  dropLeftoverPointer(wt);
   if (finishConversion(wt)) d.say(`ffu-slot: ${id}: finished making its checkout a clone of its own (w5616)\n`);
   if (!fs.existsSync(path.join(wt, '.git'))) {
     makeSlotClone(d, wt, base);
