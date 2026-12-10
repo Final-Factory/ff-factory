@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { andList, atWork, failedRead, hotWait, legFor, linePhase, stillReading, stillWaiting, masterPlaceholder, masterStarters, mergeRead, noneAnswers, opensAtLoad, readPace, settle, unreadNote, unreadSentence, waitingNone, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
+import { andList, atWork, failedRead, hotWait, legFor, masterPlaceholder, noticeLink, masterStarters, mergeRead, noneAnswers, opensAtLoad, readPace, settle, unreadNote, unreadSentence, waitingNone, linePhase, stillReading, stillWaiting, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
 import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import type { ForMe, ForMeCard, ForMeLine } from '../shared/forMe.ts';
 
@@ -266,6 +266,32 @@ test('waitingNone: "nothing waits on you" is said only of projects that answered
   // None answered: nothing is known, and the page says it keeps trying.
   const unread = waitingNone([stopped('Wingman')]);
   assert.deepEqual(unread, { tone: 'unread', title: "Can't tell what waits on you", note: 'Wingman is not running. This page keeps trying, and what waits on you shows once it answers.' });
+});
+
+test('noticeLink (w8979): a notice leads to the card it stands for, and says when nothing of it waits', () => {
+  const work = (id: string) => ({ id, title: id, status: 'open', priority: 'normal', brief: '', requestedBy: { userId: 'ben', displayName: 'Ben' } }) as never;
+  const cards: ForMeCard[] = [
+    { kind: 'permission', key: 'p:r2', at: '2026-12-10T04:10:00Z', holds: true, sessionId: 's1', requestId: 'r2' },
+    { kind: 'delegation', key: 'd:dl1', at: '2026-12-10T04:00:00Z', holds: true, delegationId: 'dl1' },
+    { kind: 'wait', key: 'w:w12:q2', at: '2026-12-10T04:00:00Z', holds: true, ask: 'answer', mine: true, on: ['Ben'], text: '', w: work('w12') },
+  ];
+  // Before a read: nothing is known.
+  assert.equal(noticeLink({ kind: 'needs-you', workId: 'w12' }, undefined, '2026-12-10T04:00:00Z'), undefined);
+  // A question: its request's card (here its second part), or done once it has none.
+  assert.deepEqual(noticeLink({ kind: 'needs-you', workId: 'w12' }, cards, '2026-12-10T04:00:00Z'), { state: 'waiting', key: 'w:w12:q2' });
+  assert.deepEqual(noticeLink({ kind: 'needs-you', workId: 'w13' }, cards, '2026-12-10T04:00:00Z'), { state: 'done' });
+  // The digest names no one request: the project's first question.
+  assert.deepEqual(noticeLink({ kind: 'needs-you' }, cards, '2026-12-10T04:00:00Z'), { state: 'waiting', key: 'w:w12:q2' });
+  // A permission: the prompt of its worker made by the notice's time, with what Allow and Deny answer.
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, cards, '2026-12-10T04:10:01Z', '2026-12-10T04:01:00Z'), { state: 'waiting', key: 'p:r2', permission: { sessionId: 's1', requestId: 'r2' } });
+  // The worker's earlier notice (answered; the worker asked again since) does not offer to answer the new prompt.
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's1' }, cards, '2026-12-10T04:01:00Z'), { state: 'done' });
+  // Another worker's notice, and a worker with no prompt left.
+  assert.deepEqual(noticeLink({ kind: 'worker-permission', sessionId: 's2' }, cards, '2026-12-10T04:10:01Z'), { state: 'done' });
+  assert.deepEqual(noticeLink({ kind: 'delegation-request', requestId: 'dl1' }, cards, '2026-12-10T04:00:00Z'), { state: 'waiting', key: 'd:dl1' });
+  assert.deepEqual(noticeLink({ kind: 'delegation-request', requestId: 'dl9' }, cards, '2026-12-10T04:00:00Z'), { state: 'done' });
+  // Another person's message has no card.
+  assert.equal(noticeLink({ kind: 'person-message' }, cards, '2026-12-10T04:00:00Z'), undefined);
 });
 
 test('the first-read cap: after it, what answered shows, and the rest is "still reading" (w8980)', () => {

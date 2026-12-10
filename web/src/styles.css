@@ -9727,7 +9727,8 @@ a.wc-pr:hover {
   display: inline;
 }
 
-/* The rest of it: chat-sized text under the project's name, its rule under the mark, scrolling when long. */
+/* The rest of it: chat-sized text under the project's name, its rule under the mark, at its full height (w8979: a
+   notice scrolling inside the chat hid its last lines behind a second scrollbar on a phone, a fresh critic). */
 .master-notice-body {
   box-sizing: border-box;
   margin: var(--s-1) 0 var(--s-2) 11px;
@@ -9735,9 +9736,44 @@ a.wc-pr:hover {
   border-left: 2px solid var(--border-2);
   font-size: var(--fs-md);
   color: var(--text-2);
-  max-height: 24em;
-  overflow-y: auto;
   overflow-wrap: anywhere;
+}
+
+/* w8979: the labels of an opened question ("What it is", "After the answer", "Pull requests"), on lines of their own
+   (shared/notices.ts labelParts) and drawn as labels: run into their text they read as part of it (a fresh critic). */
+.master-notice-body .md h6 {
+  margin: var(--s-3) 0 2px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.master-notice-body .md h6:first-child {
+  margin-top: 0;
+}
+
+.master-notice-body .md h6 + * {
+  margin-top: 0;
+}
+
+/* w8979: what a notice that waits offers (Answer, or a permission's Allow and Deny), under it, in line with its text;
+   and the quiet note of one that no longer waits. */
+.master-notice-act {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: var(--s-1) 0 0 calc(24px + var(--s-2));
+}
+
+.master-notice-done {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 0 0 calc(24px + var(--s-2));
+  font-size: var(--fs-xs);
+  color: var(--text-3);
 }
 
 @media (max-width: 860px) {
@@ -9986,6 +10022,41 @@ a.wc-pr:hover {
   margin: 0;
 }
 
+/* w8979: a card a notice's "Answer" led to glows amber for a moment, so the eye finds it in the list: a wash, not a
+   ring (a fresh critic: a ring pressed on the project's tag and doubled the card's own border). */
+.master-card {
+  border-radius: var(--radius);
+  scroll-margin: var(--s-4, 16px);
+}
+
+.master-card:focus {
+  outline: none;
+}
+
+.master-card-marked {
+  animation: master-card-mark 2s var(--ease) both;
+}
+
+@keyframes master-card-mark {
+  0%,
+  55% {
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 16%, transparent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .master-card-marked {
+    animation: none;
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 16%, transparent);
+  }
+}
+
 .master-card .master-line-head {
   display: flex;
   align-items: center;
@@ -10128,6 +10199,13 @@ a.wc-pr:hover {
 .portal-settings > .field > span {
   font-size: var(--fs-lg);
   color: var(--text);
+}
+
+/* w8979: a notice whose card is gone no longer calls for the person: its mark goes quiet (a fresh critic: a lit amber
+   bell over "No longer waiting on you" still read as a call). */
+.master-notice-row:has(> .master-notice-done) .master-notice-mark {
+  filter: grayscale(1);
+  opacity: 0.6;
 }
 
 /* "Nothing waits on you" as one line under its heading, while others wait (w8983 item 8): the same check and words as the

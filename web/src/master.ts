@@ -335,6 +335,16 @@ export async function answerAsk(id: string, sessionId: string, seq: number, choi
   void readOne(id, true);
 }
 
+/**
+ * A worker's permission prompt allowed or denied in its project (w8979), through that project's own route, as its own
+ * Waiting tab's Allow and Deny answer it (w8913: never another project's route).
+ */
+export async function decidePermission(id: string, sessionId: string, requestId: string, allow: boolean): Promise<void> {
+  const p = project(id);
+  await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/permission`), { requestId, allow });
+  void readOne(id, true);
+}
+
 /** An intake request approved or declined in its project, as its own Waiting tab does. */
 export async function decideIntake(id: string, workId: string, approve: boolean, note?: string): Promise<void> {
   const p = project(id);
