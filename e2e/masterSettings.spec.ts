@@ -90,9 +90,13 @@ test("the admin gives and takes the portal grant; an owner of one project withou
   await expect(own).toBeDisabled();
   const toggle = sheet.getByTestId(`person-portal-${KEEPER}`);
   await expect(toggle).not.toBeChecked();
+  // The grant moves the login from people.json to the hub's users file; the cards stay where they were (w8944).
+  const cards = () => sheet.locator('.people-list > li').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')));
+  const before = await cards();
   try {
     await toggle.click();
     await expect(toggle).toBeChecked();
+    expect(await cards()).toEqual(before);
     expect(await portalFlag()).toBe(true);
     expect((await keeper.request.get('/api/vault')).status()).toBe(200);
     await keeper.reload();
