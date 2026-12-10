@@ -36,6 +36,7 @@ async function setup(t: { after: (fn: () => void) => void }, mode: OwnerDeviceAp
   const a = new Auth(dir, { trustProxy: true, ownerDeviceApproval: () => cfg.mode, onTailnet: (r) => tailnetOnly(r) === undefined });
   await a.setUser('ben', 'the owners password', { role: 'owner' });
   await a.setUser('loth', 'the other owners pw', { role: 'owner' });
+  a.setGrants('loth', { portal: true }); // w8944: what the migration gave every Final Factory owner
   await a.setUser('cassidy', 'cassidys own password', { role: 'member' });
   const told: DeviceView[] = [];
   a.onDevicePending = (d) => told.push(d);
@@ -557,6 +558,7 @@ test('set_app_config to enforce answers how many owner sessions it ended (the ow
   const a = new Auth(dir, { trustProxy: true, ownerDeviceApproval: () => cfg.ownerDeviceApproval ?? OWNER_DEVICE_APPROVAL_DEFAULT, onTailnet: (r) => tailnetOnly(r) === undefined });
   await a.setUser('ben', 'the owners password', { role: 'owner' });
   await a.setUser('loth', 'the other owners pw', { role: 'owner' });
+  a.setGrants('loth', { portal: true }); // w8944: what the migration gave every Final Factory owner
   const away = await a.login(req(viaFunnel()), 'ben', 'the owners password');
   const home = await a.login(req(viaTailnet()), 'loth', 'the other owners pw');
   assert.ok(away.ok && home.ok);

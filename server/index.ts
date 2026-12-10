@@ -635,6 +635,8 @@ if (cellIdentity) useSignedPeer((req) => cellIdentity.peer(req));
 auth.endUnapprovedOwnerSessions('portal start');
 // w8913 (docs/multi-project.md §3.2, review F5): every login's grants written out once, so a missing one is never read as access.
 if (!cfg.cellMode && auth.writeExplicitGrants()) console.log('w8913: wrote every login\'s project grants out in users.json');
+// w8944 (§8.1 H2): every login's portal grant written out once, as it read before: Final Factory's owners own the portal.
+if (!cfg.cellMode && auth.writeExplicitPortal()) console.log('w8944: wrote every login\'s portal grant out in users.json');
 /** w8913: the project registry (docs/multi-project.md §3.1); the hub's own project is named by config.project. */
 const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name);
 /** w8926 (docs/vault.md §17): each owner's choice of the project cells their Claude entries are lent to. The hub's. */
@@ -739,6 +741,12 @@ if (cellRequests) {
 /** w8913: the /api routes a login reaches without a grant to this project: its own login and its projects (§4.1), and
  * (w8925) the All projects router, which names only the projects the caller holds. */
 const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*|master\/route)$/;
+/** w8944 (docs/multi-project.md §8.1 H2): the hub's routes a portal owner reaches without a Final Factory grant: Portal
+ * settings' vault and devices, and their own notifications. Each route checks the portal grant itself. */
+const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck)$/;
+/** w8913/w8944: whether `username`, holding no grant to this project, may still reach `path`. */
+const openWithoutProject = (username: string, path: string) =>
+  OPEN_WITHOUT_PROJECT.test(path) || (!cfg.cellMode && PORTAL_ROUTES.test(path) && auth.ownsPortal(username));
 /** w8913: a cell's own routes under `/p/<id>`, which the hub proxies to it (§4.2); anything else there is its page. */
 const CELL_ROUTE = /^\/(api|ws|live|mcp|machine)(\/|$)/;
 
@@ -1858,12 +1866,12 @@ route('GET', '/api/master/route', async (req, _p, url) => {
 route('GET', '/api/projects', async (req) => {
   const username = auth.user(req)!;
   // w8937: `portal` opens the portal's own settings (the All projects view's Settings, docs/multi-project.md §8.1): the
-  // admin, and an owner of the hub's project (today's owners of the vault, devices and the rest the hub holds).
+  // admin, and (w8944) who holds the portal grant, apart from any project role (auth.ts portalRole).
   return { projects: tabsWithCounts(username), current: HUB_PROJECT, admin: auth.isAdmin(username), portal: portalOwner(username) };
 });
-/** w8937: whether `username` manages the portal itself (the master settings): the admin, or an owner of the hub's project. */
+/** w8937/w8944: whether `username` manages the portal itself (the master settings): the admin, or a portal owner (§8.1 H2). */
 function portalOwner(username: string | undefined): boolean {
-  return !cfg.cellMode && (auth.isAdmin(username) || auth.roleIn(username, HUB_PROJECT) === 'owner');
+  return !cfg.cellMode && auth.ownsPortal(username);
 }
 function adminOf(req: http.IncomingMessage): string {
   const username = auth.user(req);
@@ -1880,6 +1888,7 @@ function passwordLinkFor(username: string): { link: string; expires: number } {
 function grantsFrom(body: Record<string, unknown>): Grants {
   const g: Grants = {};
   if (body.admin !== undefined) g.admin = body.admin as boolean;
+  if (body.portal !== undefined) g.portal = body.portal as boolean;
   if (body.projects !== undefined) {
     if (!body.projects || typeof body.projects !== 'object') throw new HttpError(400, 'projects: an object of project id to role');
     for (const id of Object.keys(body.projects)) if (!projects.has(id)) throw new HttpError(400, `no project "${id.slice(0, 40)}"`);
@@ -2245,7 +2254,8 @@ route('POST', '/api/work/(w[0-9]+)/decline', async (req, [id]) => {
 // ---- the token vault (docs/vault.md, w512): the owner's only. A value goes in and is never sent back: every answer is
 // the entries' metadata (fingerprint, last four characters). No orchestrator tool reaches these routes.
 const requireOwner = (req: http.IncomingMessage) => {
-  if (auth.userInfo(auth.user(req))?.role !== 'owner') throw new HttpError(403, 'only an owner manages the token vault');
+  // w8944: on the hub a portal owner (§8.1 H2); on a cell, that project's owner.
+  if (!auth.managesHere(auth.user(req))) throw new HttpError(403, 'only an owner manages the token vault');
 };
 const vaultView = () => ({
   status: vault.status(),
@@ -2296,9 +2306,10 @@ route('POST', '/api/github/recheck', async () => {
 // ---- device approval (docs/identity.md, "Device approval"): the owners see every browser that asked to sign in as a
 // member and approve, deny or revoke it, from their own logged-in session only (no API key reaches /api/*).
 const requireDeviceOwner = (req: http.IncomingMessage) => {
-  const me = auth.userInfo(auth.user(req));
-  if (me?.role !== 'owner') throw new HttpError(403, 'only an owner approves devices');
-  return me;
+  // w8944: on the hub a portal owner (§8.1 H2); on a cell, that project's owner.
+  const by = auth.user(req);
+  if (!by || !auth.managesHere(by)) throw new HttpError(403, 'only an owner approves devices');
+  return { userId: by };
 };
 // w8913 (review F4): an owner sees the browsers of this project's people; the admin sees every login's.
 const deviceViews = (by: string) =>
@@ -3764,7 +3775,7 @@ const server = http.createServer(async (req, res) => {
       if (!signedIn) return send(res, 401, { error: 'login required' });
       // w8913 (docs/multi-project.md §4.1): a login without a grant to this project reaches only the routes about its own
       // login and its projects. The admin routes check the admin flag themselves.
-      if (!auth.userInfo(signedIn) && !OPEN_WITHOUT_PROJECT.test(url.pathname)) return send(res, 403, { error: 'no access to this project' });
+      if (!auth.userInfo(signedIn) && !openWithoutProject(signedIn, url.pathname)) return send(res, 403, { error: 'no access to this project' });
       for (const [method, re, h] of routes) {
         const m = req.method === method ? re.exec(url.pathname) : null;
         if (!m) continue;
@@ -4481,7 +4492,7 @@ agents.portalAct = async (username, method, path, body) => {
   const req = syntheticRequest(method, url.pathname + url.search, body);
   auth.actAs(req, username);
   try {
-    if (!auth.userInfo(username) && !OPEN_WITHOUT_PROJECT.test(url.pathname)) return { status: 403, body: { error: 'no access to this project' } };
+    if (!auth.userInfo(username) && !openWithoutProject(username, url.pathname)) return { status: 403, body: { error: 'no access to this project' } };
     for (const [m, re, h] of routes) {
       const hit = req.method === m ? re.exec(url.pathname) : null;
       if (!hit) continue;

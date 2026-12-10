@@ -6,6 +6,8 @@ const JUGGLER = 'juggler';
 const JUGGLER_PASSWORD = 'e2e-password-357';
 const ADMIN = 'boss';
 const ADMIN_PASSWORD = 'e2e-password-975';
+const KEEPER = 'keeper';
+const KEEPER_PASSWORD = 'e2e-password-8944';
 
 /** The project tab's own Settings sheet, from the sidebar. */
 async function projectSettings(page: Page) {
@@ -61,4 +63,52 @@ test("a member sees no portal settings", async ({ page }) => {
   await expect(page.getByTestId('portal-settings-open')).toHaveCount(0);
   const sheet = await projectSettings(page);
   for (const id of ['portal-settings-link', 'vault', 'devices', 'people-admin']) await expect(sheet.getByTestId(id)).toHaveCount(0);
+});
+
+/**
+ * w8944 (docs/multi-project.md §8.1 H2): the portal grant is its own, apart from any project. Keeper owns Wingman only: no
+ * Portal settings and no vault until the admin ticks Portal on its card, then both, from All projects; untick, none again.
+ */
+test("the admin gives and takes the portal grant; an owner of one project without it sees no portal settings", async ({ browser }) => {
+  const keeperCtx = await browser.newContext();
+  const keeper = await keeperCtx.newPage();
+  await signIn(keeper, KEEPER, KEEPER_PASSWORD);
+  await keeper.goto('/');
+  const portalFlag = async () => ((await (await keeper.request.get('/api/projects')).json()) as { portal?: boolean }).portal;
+  expect(await portalFlag()).toBe(false);
+  expect((await keeper.request.get('/api/vault')).status()).toBe(403);
+  // One project and no portal grant: no tab bar, so no way to Portal settings.
+  await expect(keeper.getByTestId('portal-settings-open')).toHaveCount(0);
+
+  const adminCtx = await browser.newContext();
+  const admin = await adminCtx.newPage();
+  await signIn(admin, ADMIN, ADMIN_PASSWORD);
+  await admin.goto('/');
+  let sheet = await openPortalSettings(admin);
+  const own = sheet.getByTestId('person-portal-boss');
+  await expect(own).toBeChecked();
+  await expect(own).toBeDisabled();
+  const toggle = sheet.getByTestId(`person-portal-${KEEPER}`);
+  await expect(toggle).not.toBeChecked();
+  try {
+    await toggle.click();
+    await expect(toggle).toBeChecked();
+    expect(await portalFlag()).toBe(true);
+    expect((await keeper.request.get('/api/vault')).status()).toBe(200);
+    await keeper.reload();
+    const keeperSheet = await openPortalSettings(keeper);
+    await expect(keeperSheet.getByTestId('vault')).toBeVisible();
+    await expect(keeperSheet.getByTestId('devices')).toBeVisible();
+    await expect(keeperSheet.getByTestId('people-admin')).toHaveCount(0);
+  } finally {
+    await admin.reload();
+    sheet = await openPortalSettings(admin);
+    const t = sheet.getByTestId(`person-portal-${KEEPER}`);
+    if (await t.isChecked()) await t.click();
+    await expect(t).not.toBeChecked();
+  }
+  expect(await portalFlag()).toBe(false);
+  expect((await keeper.request.get('/api/vault')).status()).toBe(403);
+  await adminCtx.close();
+  await keeperCtx.close();
 });

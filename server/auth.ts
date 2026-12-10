@@ -64,7 +64,17 @@ interface UserRecord {
    * A record in people.json without it may enter nothing.
    */
   projects?: Record<string, UserRole>;
+  /**
+   * w8944 (docs/multi-project.md §8.1 H2): whether the login manages the portal itself (the hub's vault, its devices,
+   * Portal settings), apart from its role in any project. Absent in records written before H2: an owner of Final Factory
+   * then, as every portal right was a Final Factory grant (portalRole reads it so; the portal writes it out at start).
+   * Only users.json holds it: a login of people.json manages nothing of the portal.
+   */
+  portal?: PortalRole;
 }
+
+/** w8944: a login's grant on the portal itself (§8.1 H2). */
+export type PortalRole = 'owner' | 'none';
 
 export interface UserProfile {
   displayName?: string;
@@ -85,6 +95,16 @@ export function projectRole(u: Pick<UserRecord, 'role' | 'admin' | 'projects'>, 
   return r === 'owner' || r === 'member' ? r : undefined;
 }
 
+/**
+ * w8944 (§8.1 H2): whether a login manages the portal: the admin always; else its own grant; a record from before H2
+ * (no grant written yet) as it was then, an owner of Final Factory.
+ */
+export function portalRole(u: Pick<UserRecord, 'admin' | 'portal' | 'projects'>): PortalRole {
+  if (u.admin === true) return 'owner';
+  if (u.portal === 'owner' || u.portal === 'none') return u.portal;
+  return u.projects?.[HUB_PROJECT] === 'owner' ? 'owner' : 'none';
+}
+
 /** A login as the admin's People page sees it: every project it holds, never its hash. */
 export interface AccountInfo {
   userId: string;
@@ -92,11 +112,15 @@ export interface AccountInfo {
   admin: boolean;
   /** Project id -> role, as projectRole reads it (a login from before projects shows final-factory). */
   projects: Record<string, UserRole>;
+  /** w8944: whether it manages the portal (portalRole); the admin always does. */
+  portal: boolean;
 }
 
 /** The grants an admin sets on a login (w8913). */
 export interface Grants {
   admin?: boolean;
+  /** w8944: the portal grant (§8.1 H2). */
+  portal?: boolean;
   projects?: Record<string, UserRole>;
 }
 
@@ -105,6 +129,10 @@ function checkGrants(g: Grants): Grants {
   if (g.admin !== undefined) {
     if (typeof g.admin !== 'boolean') throw new Error('admin is true or false');
     out.admin = g.admin;
+  }
+  if (g.portal !== undefined) {
+    if (typeof g.portal !== 'boolean') throw new Error('portal is true or false');
+    out.portal = g.portal;
   }
   if (g.projects !== undefined) {
     if (!isObject(g.projects)) throw new Error('projects: an object of project id to role');
@@ -333,7 +361,7 @@ export class Auth {
     const names = new Set(hub.map((u) => u.username));
     const rest = (readJsonCached<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? [])
       .filter((u) => !names.has(u.username))
-      .map(({ admin: _admin, ...u }) => {
+      .map(({ admin: _admin, portal: _portal, ...u }) => {
         const projects = Object.fromEntries(Object.entries(isObject(u.projects) ? u.projects : {}).filter(([k]) => k !== HUB_PROJECT));
         return { ...u, projects };
       });
@@ -354,6 +382,37 @@ export class Auth {
     return true;
   }
 
+  /**
+   * w8944 (docs/multi-project.md §8.1 H2): write every users.json login's portal grant out once, as it read before H2: the
+   * admin and each owner of Final Factory own the portal, nobody else does, so nobody's access changes on the day. Run
+   * after writeExplicitGrants. Returns whether it wrote.
+   */
+  writeExplicitPortal(): boolean {
+    const raw = readJsonDurable<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? [];
+    if (raw.every((u) => u.portal === 'owner' || u.portal === 'none')) return false;
+    const hub = new Set(raw.map((u) => u.username));
+    this.writeUsers(this.users().map((u) => (hub.has(u.username) ? { ...u, portal: portalRole(u) } : u)));
+    return true;
+  }
+
+  /**
+   * w8944 (§8.1 H2): whether a login manages the portal: the hub's vault, devices and Portal settings. Only the hub has a
+   * portal; a cell answers false.
+   */
+  ownsPortal(username: string | undefined): boolean {
+    if (!username || this.project !== HUB_PROJECT) return false;
+    const u = this.users().find((x) => x.username === username);
+    return !!u && portalRole(u) === 'owner';
+  }
+
+  /**
+   * w8944: whether a login manages the settings this portal process holds for everyone (its vault, its devices): on the
+   * hub its portal owners; on a cell, that project's owners, as before H2.
+   */
+  managesHere(username: string | undefined): boolean {
+    return this.project === HUB_PROJECT ? this.ownsPortal(username) : this.userInfo(username)?.role === 'owner';
+  }
+
   /** w8913: the admins' login names (who decides a browser of a login with no Final Factory grant). */
   admins(): string[] {
     return this.users()
@@ -366,7 +425,7 @@ export class Auth {
    * of this project its own people's only.
    */
   decidesDevicesOf(decider: string | undefined, username: string): boolean {
-    return this.isAdmin(decider) || (this.userInfo(decider)?.role === 'owner' && !!this.userInfo(username));
+    return this.isAdmin(decider) || (this.managesHere(decider) && !!this.userInfo(username));
   }
 
   hasUsers() {
@@ -396,6 +455,7 @@ export class Auth {
       admin: u.admin === true,
       // The admin holds every project as owner; its map names at least the hub's project.
       projects: u.admin === true ? { ...(u.projects ?? {}), [HUB_PROJECT]: 'owner' } : { ...(u.projects ?? {}) },
+      portal: portalRole(u) === 'owner',
     }));
   }
 
@@ -429,6 +489,7 @@ export class Auth {
       else delete rec.admin;
     }
     if (g.projects !== undefined) rec.projects = g.projects;
+    if (g.portal !== undefined) rec.portal = g.portal ? 'owner' : 'none';
     syncRole(rec);
     const next = all.map((u) => (u === old ? rec : u));
     if (all.some((u) => u.admin === true) && !next.some((u) => u.admin === true)) throw new Error(`"${username}" is the last admin: make another login admin first`);
@@ -436,9 +497,13 @@ export class Auth {
     this.writeUsers(next);
   }
 
-  /** The role a login's own security follows (device approval, owner device approval): admin is an owner. */
-  private accountRole(u: Pick<UserRecord, 'role' | 'admin'>): UserRole {
-    return u.admin === true ? 'owner' : (u.role ?? 'owner');
+  /**
+   * The role a login's own security follows (device approval, owner device approval): admin is an owner, and (w8944) so
+   * is an owner of the portal on the hub, who holds its vault.
+   */
+  private accountRole(u: Pick<UserRecord, 'role' | 'admin' | 'portal' | 'projects'>): UserRole {
+    if (u.admin === true || (this.project === HUB_PROJECT && portalRole(u) === 'owner')) return 'owner';
+    return u.role ?? 'owner';
   }
 
   userInfo(username: string | undefined): UserInfo | undefined {
@@ -468,6 +533,8 @@ export class Auth {
       const g = grants ? checkGrants(grants) : {};
       if (g.admin) rec.admin = true;
       rec.projects = g.projects ?? (g.admin ? {} : { [HUB_PROJECT]: rec.role });
+      // w8944: the portal grant is given, never implied by a project role; the first login (no admin yet) has it.
+      if (this.project === HUB_PROJECT) rec.portal = g.portal || !all.length ? 'owner' : 'none';
     } else if (p.role && rec.projects?.[HUB_PROJECT]) rec.projects = { ...rec.projects, [HUB_PROJECT]: p.role };
     syncRole(rec);
     this.writeUsers([...all.filter((u) => u.username !== username), rec]);
@@ -611,8 +678,10 @@ export class Auth {
    * moves is written to its new file first, so no read between the two writes misses it (a name in both is users.json's).
    */
   private writeUsers(users: UserRecord[]) {
-    const hub = users.filter((u) => projectRole(u, HUB_PROJECT));
-    const rest = users.filter((u) => !projectRole(u, HUB_PROJECT)).map(({ admin: _admin, ...u }) => u);
+    // w8944: a portal owner with no Final Factory grant is a users.json login too (people.json never manages the portal).
+    const inHub = (u: UserRecord) => !!projectRole(u, HUB_PROJECT) || u.portal === 'owner';
+    const hub = users.filter(inHub);
+    const rest = users.filter((u) => !inHub(u)).map(({ admin: _admin, portal: _portal, ...u }) => u);
     const before = new Set((readJsonDurable<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? []).map((u) => u.username));
     const peopleFirst = rest.some((u) => !before.has(u.username));
     const writePeople = () => {
@@ -913,8 +982,10 @@ export class Auth {
    * the tailnet (deviceDecisionRefusal); an unknown device is 404.
    */
   deviceDecisionRoute(req: http.IncomingMessage, id: string, action: 'approve' | 'deny' | 'revoke'): { status: 200; device: DeviceView } | { status: 403 | 404; error: string } {
-    const me = this.userInfo(this.user(req));
-    if (me?.role !== 'owner') return { status: 403, error: 'only an owner approves devices' };
+    // w8944: the hub's portal owners (a cell's own owners) decide devices.
+    const by = this.user(req);
+    if (!by || !this.managesHere(by)) return { status: 403, error: 'only an owner approves devices' };
+    const me = { userId: by };
     const refused = this.deviceDecisionRefusal(req);
     if (refused) return { status: 403, error: refused };
     // w8913 (review F4): an owner decides only their own project's people's browsers; the admin decides every login's.

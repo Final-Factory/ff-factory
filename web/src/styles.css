@@ -8899,7 +8899,7 @@ a.wc-pr:hover {
   .person-head {
     justify-content: flex-end;
   }
-  .person-admin {
+  .person-portal {
     margin-right: auto;
   }
   /* A phone's inputs are 16 px text (no zoom on iOS): "no access" needs the width. */

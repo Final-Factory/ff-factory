@@ -66,7 +66,9 @@ if (sub === 'list') {
   const more = (u: (typeof all)[number]) => {
     const keys = Object.keys(u.projects);
     const plain = !u.admin && keys.length === 1 && keys[0] === 'final-factory';
-    return plain ? '' : `${u.admin ? ' [admin]' : ''} [${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'no projects'}]`;
+    // w8944: the portal grant (the admin always holds it).
+    const portal = u.portal && !u.admin ? ' [portal]' : '';
+    return plain ? portal : `${u.admin ? ' [admin]' : ''}${portal} [${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'no projects'}]`;
   };
   console.log(all.length ? all.map((u) => `${u.userId.padEnd(24)} ${(u.projects['final-factory'] ?? '-').padEnd(7)} ${u.displayName}${more(u)}`).join('\n') : 'no logins');
 } else if (sub === 'delete') {

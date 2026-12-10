@@ -165,7 +165,7 @@ export type ProjectTab = { id: string; name: string; role: UserRole; path: strin
 /** Who this login is: role absent when it holds no grant to this page's project; projects, the ones it may enter. */
 export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
 /** A login with every grant (server/auth.ts AccountInfo). */
-export type Account = { userId: string; displayName: string; admin: boolean; projects: Record<string, UserRole> };
+export type Account = { userId: string; displayName: string; admin: boolean; portal: boolean; projects: Record<string, UserRole> };
 export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number }> };
 /** w8913 S2c: a cell's request root has not taken yet, and root's last answer. */
 export type CellState = { pending?: 'create' | 'archive'; last?: { action: 'create' | 'archive'; ok: boolean; error?: string; at: string } };
@@ -246,7 +246,7 @@ export const api = {
   /** A new login with its grants; the answer carries a one-time link to set its password. */
   addPerson: (p: { username: string; displayName?: string; admin?: boolean; projects: Record<string, UserRole> }) =>
     request<{ person: Account; link: string; expires: number }>('POST', hub('/api/admin/people'), p),
-  updatePerson: (username: string, p: { displayName?: string; admin?: boolean; projects?: Record<string, UserRole> }) =>
+  updatePerson: (username: string, p: { displayName?: string; admin?: boolean; portal?: boolean; projects?: Record<string, UserRole> }) =>
     request<{ person: Account }>('PUT', hub(`/api/admin/people/${enc(username)}`), p),
   /** w8913 S2c: the admin adds a project (its cell is made on the VM), renames, archives or brings one back. */
   addProject: (p: { id: string; name: string; url?: string; machine?: string }) => request<{ project: AdminProject; warning?: string }>('POST', hub('/api/admin/projects'), p),

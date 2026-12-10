@@ -316,7 +316,7 @@ export function PeopleSettings() {
   if (!view) return null;
   const projects = view.projects.filter((p) => !p.archived);
 
-  const save = async (a: Account, patch: { admin?: boolean; projects?: Record<string, UserRole> }) => {
+  const save = async (a: Account, patch: { admin?: boolean; portal?: boolean; projects?: Record<string, UserRole> }) => {
     setBusy(a.userId);
     try {
       await api.updatePerson(a.userId, patch);
@@ -364,7 +364,7 @@ export function PeopleSettings() {
     <div className="field people-admin" data-testid="people-admin">
       <span>Projects &amp; People</span>
       <ProjectsAdmin view={view} reload={load} />
-      <p className="small dim">Who may enter each project, and as what. The admin holds every project. A change takes effect on the person's next request.</p>
+      <p className="small dim">Who may enter each project, and as what; Portal manages the vault, devices and Portal settings. The admin holds every project. A change takes effect on the person's next request.</p>
       <ul className="vault-list people-list">
         {view.people.map((a) => (
           <li key={a.userId} className="vault-row person" data-testid={`person-${a.userId}`}>
@@ -375,6 +375,12 @@ export function PeopleSettings() {
               <label className="person-admin">
                 <input type="checkbox" checked={a.admin} disabled={busy !== null} onChange={(e) => void save(a, { admin: e.target.checked })} />
                 Admin
+              </label>
+              {/* w8944 (docs/multi-project.md §8.1): the portal's own grant, apart from any project: its vault, devices and
+                  Portal settings. The admin holds it always. */}
+              <label className="person-admin person-portal" title="Manages the portal: the vault, devices and Portal settings">
+                <input type="checkbox" data-testid={`person-portal-${a.userId}`} checked={a.admin || a.portal} disabled={busy !== null || a.admin} onChange={(e) => void save(a, { portal: e.target.checked })} />
+                Portal
               </label>
               <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void newLink(a)}>
                 Password link
