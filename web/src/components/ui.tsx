@@ -63,10 +63,13 @@ const PATHS: Record<IconName, ReactNode> = {
   tools: <path d="M14.7 6.3a4 4 0 0 0-5.4 5.1L4.5 16.2a1.8 1.8 0 0 0 2.5 2.5l4.8-4.8a4 4 0 0 0 5.1-5.4l-2.4 2.4-2.1-.4-.4-2.1z" />,
   arrowDown: <path d="M12 5v14M6.5 13.5L12 19l5.5-5.5" />,
   bulb: <path d="M9.5 18h5M10.5 21h3M12 3.5a5.5 5.5 0 0 0-3.3 9.9c.6.5.9 1.1.9 1.9V16h4.8v-.7c0-.8.3-1.4.9-1.9A5.5 5.5 0 0 0 12 3.5z" />,
+  // w8938: a cog, a ring of six teeth round a hole. The glyph before it (a ring with eight loose rays) read as a sun or
+  // a brightness switch at 16 px, and on a phone it is all the Portal settings button shows. Six teeth, not eight: at
+  // 14 and 16 px on a 1x screen eight run together into a second ring.
   settings: (
     <>
-      <circle cx="12" cy="12" r="3" />
-      <path d="M12 3.5v2.2M12 18.3v2.2M20.5 12h-2.2M5.7 12H3.5M18 6l-1.6 1.6M7.6 16.4L6 18M18 18l-1.6-1.6M7.6 7.6L6 6" />
+      <path d="M9.9 5.8l.2-2.9h3.8l.2 2.9a6.6 6.6 0 0 1 2.2 1.2l2.6-1.2 1.9 3.3-2.3 1.6a6.6 6.6 0 0 1 0 2.6l2.3 1.6-1.9 3.3-2.6-1.2a6.6 6.6 0 0 1-2.2 1.2l-.2 2.9h-3.8l-.2-2.9a6.6 6.6 0 0 1-2.2-1.2l-2.6 1.2-1.9-3.3 2.3-1.6a6.6 6.6 0 0 1 0-2.6L3.2 9.1l1.9-3.3L7.7 7a6.6 6.6 0 0 1 2.2-1.2z" />
+      <circle cx="12" cy="12" r="2.8" />
     </>
   ),
   monitor: (

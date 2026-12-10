@@ -481,7 +481,7 @@ function MasterChat({ projects, known, reading }: { projects: MasterProject[]; k
               ))}
               <button
                 type="button"
-                className="btn btn-sm btn-ghost"
+                className="btn btn-sm btn-ghost master-ask-cancel"
                 onClick={() => {
                   setPrefill(held.m.text);
                   setHeld(undefined);
