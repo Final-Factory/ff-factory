@@ -49,6 +49,7 @@ export const FEATURE_KEYS = [
   'runnerOwnership',
   'runnerFirstMode',
   'ffuFirstSweepMode',
+  'ffuSlotLowMode',
   'ffuTakeSweepMode',
   'deadSlotCacheMode',
   'ffuTakeAdmissionMode',
