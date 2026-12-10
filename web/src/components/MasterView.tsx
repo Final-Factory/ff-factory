@@ -3,8 +3,9 @@ import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion }
 import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
+import { atWork, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
-import { answerAsk, decideIntake, readAll, routeMessage, sendTo, setMasterOpen, setProjects, startPolling, useMaster, type MasterProject } from '../master';
+import { aimSend, answerAsk, beginSend, decideIntake, dropSend, readAll, routeMessage, sendTo, setMasterOpen, setProjects, startPolling, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { startReply, switchProject, toast, useStore } from '../store';
@@ -14,6 +15,7 @@ import { Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
 import { ForYouTag, JumpPill } from './Transcript';
+import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 
 /**
@@ -51,6 +53,9 @@ export function MasterView() {
           <MasterCard key={`${p.id}:${c.key}`} p={p} c={c} />
         ))}
       </section>
+      {/* The project's page, with its own Toasts, is hidden under this view (ProjectTabs): without these a failed send
+          or a note said nothing here. */}
+      <Toasts />
     </div>
   );
 }
@@ -82,6 +87,10 @@ type Held = { m: ComposerMessage; r: RouteAnswer };
 
 /** Pixels from the bottom that still count as at the latest line. */
 const NEAR_END = 80;
+/** How long the note of why a message went where it went stays over the box. */
+const SENT_NOTE_MS = 8000;
+
+const andList = (names: string[]) => (names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
 
 /**
  * w8929: the chat draws its lines with the project chat's own parts (the bubble, the For you tag, the jump pill of
@@ -92,8 +101,9 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
   const lines = useMemo(() => projects.flatMap((p) => p.chat.map((l): Line => ({ l, p }))).sort((a, b) => (a.l.at < b.l.at ? -1 : a.l.at > b.l.at ? 1 : 0)), [projects]);
   const [to, setTo] = useState<string>('');
   const [held, setHeld] = useState<Held | undefined>();
-  const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState<string>('');
+  // The person's messages on their way (w8938): each shows the moment it is sent, until its project's chat shows it.
+  const pending = useMaster((s) => s.pending);
   const [prefill, setPrefill] = useState<string | null>(takeOldDraft);
   const clearPrefill = useCallback(() => setPrefill(null), []);
   const scroller = useRef<HTMLDivElement>(null);
@@ -103,6 +113,10 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
   const nameOf = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
   const now = Date.now();
   const live = projects.filter((p) => !p.error);
+  // Whose orchestrator is at work, said under the last line as the project chat says "Working" (w8938).
+  const working = projects.filter((p) => atWork(p) === 'working').map((p) => p.name);
+  const starting = projects.filter((p) => atWork(p) === 'starting').map((p) => p.name);
+  const atWorkText = [working.length ? `${andList(working)} ${working.length > 1 ? 'are' : 'is'} working` : '', starting.length ? `${andList(starting)} ${starting.length > 1 ? 'are' : 'is'} starting` : ''].filter(Boolean).join(' · ');
 
   // Follow the end while it is in view, also as a line grows after it is drawn (a diagram, an image); else offer the pill.
   const toEnd = useCallback(() => {
@@ -113,6 +127,16 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
     if (atEnd.current) toEnd();
     else if (lines.length) setJump('new');
   }, [lines.length, toEnd]);
+  // A message of the person's own on its way is always shown: the chat goes to it.
+  useLayoutEffect(() => {
+    if (pending.length) ((atEnd.current = true), toEnd());
+  }, [pending.length, toEnd]);
+  // The note of why a message went where it went is news for a moment, not a fixture over the box.
+  useEffect(() => {
+    if (!sent) return;
+    const t = setTimeout(() => setSent(''), SENT_NOTE_MS);
+    return () => clearTimeout(t);
+  }, [sent]);
   useEffect(() => {
     const el = inner.current;
     if (!el) return;
@@ -130,12 +154,17 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
     setJump((j) => (near ? 'none' : j === 'new' ? 'new' : 'far'));
   };
 
-  const deliver = async (ids: string[], m: ComposerMessage, why?: string) => {
+  /** Shows `m` as on its way, before anything is asked of a server. */
+  const begin = (m: ComposerMessage) => beginSend({ text: m.text, images: m.images?.length ?? 0, voice: !!m.voiced, quote: m.reply?.excerpt });
+  const deliver = async (pid: string, ids: string[], m: ComposerMessage, why?: string) => {
+    aimSend(pid, ids);
     const replyTo = m.reply?.key ? m.reply.seq : undefined;
-    for (const id of ids) await sendTo(id, m.text, m.reply?.key === id ? replyTo : undefined, { images: m.images, clientId: m.clientId, voice: m.voiced });
-    setSent(`Sent to ${ids.map(nameOf).join(' and ')}${why ? `: ${why}` : ''}`);
-    atEnd.current = true;
-    toEnd();
+    for (const id of ids) {
+      const res = await sendTo(id, m.text, m.reply?.key === id ? replyTo : undefined, { images: m.images, clientId: m.clientId, voice: m.voiced, pending: pid });
+      if (res.note) toast(res.note);
+    }
+    // The line itself says where it went; only a project worked out for the person is worth a word on why.
+    setSent(why ? `Sent to ${andList(ids.map(nameOf))}: ${why}` : '');
   };
   const target = useMemo<ComposerTarget>(
     () => ({
@@ -148,26 +177,36 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
       send: async (m) => {
         setSent('');
         setHeld(undefined);
-        if (m.reply?.key) return deliver([m.reply.key], m);
-        if (to) return deliver([to], m);
-        const r = await routeMessage(m.text || '(an image)');
-        if (r.sure && r.projects.length) return deliver(r.projects, m, r.why);
-        // Not sure: the message waits over the box with a button per project (docs/master-view.md §3).
-        setHeld({ m, r });
+        const pid = begin(m);
+        try {
+          if (m.reply?.key) return await deliver(pid, [m.reply.key], m);
+          if (to) return await deliver(pid, [to], m);
+          const r = await routeMessage(m.text || '(an image)');
+          if (r.sure && r.projects.length) return await deliver(pid, r.projects, m, r.why);
+          // Not sure: the message waits over the box with a button per project (docs/master-view.md §3).
+          dropSend(pid);
+          setHeld({ m, r });
+        } catch (e) {
+          // The composer puts the message back in the box and says why.
+          dropSend(pid);
+          throw e;
+        }
       },
     }),
     [to, projects],
   );
   const pick = async (id: string) => {
     if (!held) return;
-    setBusy(true);
+    // The panel closes at once and the message shows as on its way; a send that fails brings the panel back.
+    const h = held;
+    setHeld(undefined);
+    const pid = begin(h.m);
     try {
-      await deliver([id], held.m);
-      setHeld(undefined);
+      await deliver(pid, [id], h.m);
     } catch (e) {
+      dropSend(pid);
+      setHeld(h);
       toast(`Not sent: ${(e as Error).message}`, 'error');
-    } finally {
-      setBusy(false);
     }
   };
   const reply = useCallback((l: ForMeLine, pid: string, pname: string) => startReply(CHAT_ID, { seq: l.seq, from: `${pname}'s orchestrator`, excerpt: glance(splitForYou(l.text).text), key: pid }), []);
@@ -210,7 +249,7 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
       <div className="transcript transcript-large master-transcript">
         <div className="transcript-scroll" ref={scroller} onScroll={onScroll}>
           <div className="transcript-inner" ref={inner} data-testid="master-lines">
-            {lines.length === 0 ? (
+            {lines.length === 0 && pending.length === 0 ? (
               <div className="transcript-empty master-empty">
                 {projects.some((p) => !p.loaded) ? (
                   <>
@@ -241,6 +280,19 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
                 </Fragment>
               );
             })}
+            {pending.map((m) => (
+              <PendingLine key={m.id} m={m} to={andList(m.legs.map((leg) => nameOf(leg.project)))} />
+            ))}
+            {atWorkText && (
+              <div className="working master-working" role="status" data-testid="master-working">
+                <span className="working-bars" aria-hidden>
+                  <i />
+                  <i />
+                  <i />
+                </span>
+                <span>{atWorkText}</span>
+              </div>
+            )}
           </div>
         </div>
         {jump !== 'none' && <JumpPill fresh={jump === 'new'} label="New messages" onJump={() => ((atEnd.current = true), toEnd(), setJump('none'))} />}
@@ -260,12 +312,12 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
               {/* w8936 (ben: "you have UI bugs"): the portal is a choice of its own, recommended when the router leans that
                   way; no project is ever the highlighted default. */}
               {held.r.portal && (
-                <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} disabled={busy} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
+                <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
                   All projects (the portal){portalLean(held.r) ? ' · recommended' : ''}
                 </button>
               )}
               {live.map((p) => (
-                <button key={p.id} type="button" className="btn btn-sm btn-outline" disabled={busy} onClick={() => void pick(p.id)} data-testid={`master-ask-${p.id}`}>
+                <button key={p.id} type="button" className="btn btn-sm btn-outline" onClick={() => void pick(p.id)} data-testid={`master-ask-${p.id}`}>
                   {p.name}
                 </button>
               ))}
@@ -295,6 +347,54 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
 
 /** A quiet spell that starts a new time line, as in the project chat (Transcript's GAP_MS). */
 const GAP_MS = 15 * 60_000;
+/** How long a message a project took may go unshown before its line says it waits for the orchestrator. */
+const WAITS_AFTER_MS = 5000;
+
+/**
+ * A message of the person's own on its way (w8938), drawn as its line will be: it shows the moment it is sent, with where
+ * it stands under it, and gives way to its real line when its project's chat shows that. Before this the box emptied and
+ * the chat showed nothing until the router and the project had both answered (measured: 2.8 to 3.1 s).
+ */
+const PendingLine = memo(function PendingLine({ m, to }: { m: PendingSend; to: string }) {
+  const taken = m.legs.length > 0 && m.legs.every((leg) => leg.posted);
+  // A project took it and its chat still does not show it: its orchestrator has not started on it (no free slot, its
+  // machine or plan held). Said only after a moment, so the usual second between the two is not a flicker of words.
+  const [waits, setWaits] = useState(false);
+  useEffect(() => {
+    if (!taken) return setWaits(false);
+    const t = setTimeout(() => setWaits(true), WAITS_AFTER_MS);
+    return () => clearTimeout(t);
+  }, [taken]);
+  const words = m.text.trim();
+  const state = !m.legs.length ? 'Working out which project…' : !taken ? `Sending to ${to}…` : waits ? `Sent to ${to} · its orchestrator has not picked it up yet` : `Sent to ${to}`;
+  return (
+    <div className="msg msg-user master-msg-user master-pending" data-testid="master-pending">
+      <div className="msg-user-body">
+        {m.quote && (
+          <span className="reply-quote master-quote">
+            <Icon name="reply" size={12} />
+            <span className="reply-quote-text">{glance(m.quote)}</span>
+          </span>
+        )}
+        {words && (
+          <div className="bubble">
+            <div className="bubble-text">{words}</div>
+          </div>
+        )}
+        <span className="master-sent-to" role="status" data-testid="master-pending-state">
+          {m.voice && (
+            <span className="master-voice" title="Dictated with the mic">
+              <Icon name="mic" size={11} />
+            </span>
+          )}
+          {!taken && <span className="spinner" aria-hidden />}
+          {state}
+          {m.images > 0 ? ` · ${m.images} ${m.images === 1 ? 'image' : 'images'}` : ''}
+        </span>
+      </div>
+    </div>
+  );
+});
 
 const initials = (name: string) =>
   name

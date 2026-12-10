@@ -92,12 +92,31 @@ GET /api/for-me?after=<seq>
   nothing new changes nothing on the page: `mergeRead` (shared/masterChat.ts) answers the object it was given, and a part
   that did not change keeps its array, so no line is drawn again (w8938: a round of polls over a chat of 300 lines took
   32 ms of the page's main thread before, 6 ms after; measured in Chromium on a Mac).
+- **The quick pace (w8938).** Each project is read on its own timer, so one that hangs holds up nobody else. A project
+  whose orchestrator is `running` or `starting`, or that the person wrote to in the last 20 s, is read again 1 s after
+  its last read ended, so an answer is on screen within about a second of being written instead of at the next 4 s
+  round; `hotWait` (shared/masterChat.ts) slows that to 4 times the last read's duration, never slower than the calm
+  4 s, so a portal that answers slowly is asked less. The quick pace is for a person who is there (`readPace`): one who
+  touched the page in the last 3 minutes; a view left open overnight is read every 4 s, as before. A row under the
+  chat says which projects are working ("Final Factory is working"). A held permission is not "working": its card in
+  Waiting says it.
 - **What a poll reads (w8938, server/forMePoll.ts).** While nothing is new, no transcript: the page asks from the seq of
   the last chat line it holds, and what the last read found ("no chat line above this seq") is kept until the transcript's
   last seq moves or a line already on file is rewritten (`Store.transcriptRewrites`). The cards and `recent` come from the
   waiting inputs every tab bar's count shares, read at most once every 5 s for everyone, so `recent` is as old as the cards
   beside it and the ledger is not sorted once more per poll. `node --import ./scripts/testEnv.ts scripts/bench-for-me.ts`
   times a poll before and after on a synthetic portal.
+- **A message on its way (w8938).** The person's message is in the chat the moment they send it, as a dimmed bubble with
+  what is happening to it: "Working out which project…" while the router is asked, "Sending to Final Factory…", then
+  "Sent to Final Factory" until that project's chat shows the line itself, and after 5 s unshown "its orchestrator has
+  not picked it up yet" (a message that waits in the send queue). It is held in the page only (`pending` in
+  web/src/master.ts): a reload shows what the projects hold. `settle` (shared/masterChat.ts) takes a message off the
+  list by position, not by text, since the project may add to the text (a voice mark, a held offer): the next new line
+  of the person's in that project, above the last line held when the message was posted, takes the oldest message
+  waiting there. A send the project answers with a note (`/compact`) or as a repeat leaves no line to wait for, so it
+  is taken off at once. The "Sent to" note under the box is for a message the router placed, with its reason, for 8 s;
+  a message the person placed needs none. The view draws its own toasts: the project's page, with the app's, is hidden
+  under it, so before this a failed send said nothing here.
 
 How cell projects behind the hub are reached: the page calls `/p/<id>/api/for-me` (Final Factory's is `/api/for-me`),
 through the hub's existing proxy (multi-project.md §4.2). The proxy checks the hub session and the grant, signs the
@@ -163,7 +182,8 @@ it.
   Factory grant reaches it too (`OPEN_WITHOUT_PROJECT`): it names only the projects the caller holds.
 - The view (web/src/master.ts, web/src/components/MasterView.tsx): "All projects" first in the tab bar for a login of two
   or more projects. The project's own page stays mounted, hidden, under it, so leaving the view is instant. It polls each
-  project's `/for-me` every 4 s while the page is seen (every minute while it is not), and every write is the project's
+  project's `/for-me` every 4 s while the page is seen, about every second while that project's orchestrator works
+  (every minute while the page is not seen), and every write is the project's
   own route through the hub's proxy: the message to the person's own orchestrator, an ask card's button (`/answer`), a
   wait card's answer (`/message`, as the Waiting tab sends it), an intake approve or decline. Permission, delegation and
   hand-up cards open in their project. On a phone (under 900 px) a Chat / Waiting switch; on a desktop both side by side.
