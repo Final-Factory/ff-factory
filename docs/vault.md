@@ -1900,6 +1900,14 @@ address (`codeFromPaste` takes the `code` from it and refuses an address whose `
 goes from their browser to the portal only, never through a chat, a ledger or a log; pasting it stays the person's
 (`portal_action` refuses the code route). The page then shows the account, the model that answered and `agy usage`.
 
+The page is opened on a phone as often as on a desk, and often in a browser that is not logged in to the portal (w8938).
+Its card fits the screen. A person who is not logged in gets one link, "Log in to the portal", to the portal's login with
+`?next=/agy-sign-in/<id>`; the login goes straight back to the page (`afterLogin`, `shared/afterLogin.ts`), which honours
+that one path shape and nothing else, so `next` can send a fresh login to no other page, on this site or off it. A page
+left open while the person logs in in another tab carries on when it shows again. A link whose sign-in is gone (a newer
+one replaced it, the portal restarted, it expired) and a person who is no owner each get the page's own sentence, and a
+link on to the portal, instead of the API's error text.
+
 **Why one paste is left** (2026-12-09): the sign-in link's redirect is `https://antigravity.google/oauth-callback`, a page of
 Google's, fixed by agy's Google client (measured on m5, 2026-12-05). Google sends the code to that page, in the person's
 browser, and nowhere the portal can listen; the PKCE verifier that turns the code into tokens stays inside agy. That page
