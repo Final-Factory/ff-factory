@@ -180,15 +180,22 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
             </Menu>
           )}
         </div>
-        <p className="sb-head-purpose">Everyone’s requests for work, what was decided, and who is on them.</p>
+        {/* A phone reads the short form on one line (w8938): there the long one took two of the few lines above the list. */}
+        <p className="sb-head-purpose">
+          Everyone’s requests<span className="hide-phone"> for work, what was decided,</span> and who is on them.
+        </p>
       </header>
 
       <TabRow selected={current}>
         <button role="tab" aria-selected={current === 'requests'} className={`tab${current === 'requests' ? ' active' : ''}`} onClick={() => setTab('requests')}>
           Requests <span className="dim">{open.length}</span>
         </button>
-        <button role="tab" aria-selected={current === 'waiting'} className={`tab${current === 'waiting' ? ' active' : ''}`} onClick={() => setTab('waiting')} data-testid="tab-waiting">
-          Waiting on input{' '}
+        <button role="tab" aria-selected={current === 'waiting'} className={`tab${current === 'waiting' ? ' active' : ''}`} onClick={() => setTab('waiting')} data-testid="tab-waiting" title="Waiting on input">
+          {/* A narrow row shows "Waiting" alone (TabRow's .tab-tail): beside the chat the six tabs then fit (w8938). The
+              label is one element: the tab is a flex row, and a tail put straight in it would hold a gap open. */}
+          <span>
+            Waiting<span className="tab-tail"> on input</span>
+          </span>{' '}
           {totals.total > 0 && (
             <span className={onMe ? 'tone-amber' : 'dim'} title={`${onMe} on you, ${totals.onOthers} on someone else`}>
               {totals.total}
