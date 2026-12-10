@@ -19,7 +19,7 @@ test('login: a wrong password is refused, the right one opens the app', async ({
   };
 
   // w8984: who to ask for a forgotten password, and an error line that keeps its room, so the card never jumps.
-  await expect(page.getByTestId('login-forgot')).toHaveText("Forgot your password? Ask the portal's admin for a new password link.");
+  await expect(page.getByTestId('login-forgot')).toHaveText("Forgot your password? Ask an admin for a new link.");
   await user.fill(USER);
   await pass.fill('not-the-password');
   const at = async () => (await submit.boundingBox())!.y;

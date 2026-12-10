@@ -95,7 +95,7 @@ export function Login() {
           {busy ? 'Checking…' : pending ? 'Waiting for approval…' : 'Sign in'}
         </button>
         <p className="login-forgot small dim" data-testid="login-forgot">
-          Forgot your password? Ask the portal's admin for a new password link.
+          Forgot your password? Ask an admin for a new link.
         </p>
       </form>
     </div>
