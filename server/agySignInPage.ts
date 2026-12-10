@@ -35,10 +35,8 @@ export function agySignInPage(): { nonce: string; html: string } {
   button:disabled { background: #1c2531; color: #8391a2; box-shadow: inset 0 0 0 1px #2b3645; cursor: default; }
   input { min-width: 0; padding: 10px 12px; border: 1px solid #263040; border-radius: 8px; background: #0a0e13; color: inherit; font: inherit; }
   form { display: grid; gap: 8px; }
-  /* w8981: step 1's button sits under its words with room (it touched them). Once a code is pasted, step 1 is done and its
-     button goes tinted, so only Finish sign-in is solid orange. */
-  #steps:not([hidden]) { display: grid; gap: 8px; }
-  a.btn.done { background: rgba(255,159,28,.12); color: #e6edf3; box-shadow: inset 0 0 0 1px rgba(255,159,28,.4); font-weight: 500; }
+  /* w8981: once a code is pasted, step 1 is done and its button goes tinted, so only Finish sign-in is solid orange. */
+  a.btn.done { background: rgba(255,159,28,.12); color: #e6edf3; box-shadow: inset 0 0 0 1px rgba(255,159,28,.4); }
   pre { margin: 0; white-space: pre-wrap; color: #9aa7b4; font: 13px/1.4 ui-monospace, monospace; }
   #msg { min-height: 1.5em; color: #ff7b72; }
   [hidden] { display: none !important; }
