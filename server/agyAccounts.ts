@@ -248,6 +248,16 @@ const hasToken = (value: string | undefined) =>
     (JSON.parse(value) as { files: Record<string, string> }).files,
   ).some((k) => /token/i.test(k));
 
+/** Removes a folder, retrying while Windows still holds its files; false when it is still there. */
+function rmQuietly(p: string): boolean {
+  try {
+    fs.rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class AgyRunner {
   readonly d: AgyDeps;
   constructor(d: AgyDeps) {
@@ -257,6 +267,16 @@ export class AgyRunner {
   /** The pinned agy for this host, downloaded and checked against its SHA-256 the first time (server/uvGhPin.ts PINNED_AGY). */
   async agy(): Promise<string> {
     if (this.d.agyPath) return this.d.agyPath;
+    // w8912: the sign-in check and a session can both ask at once; two downloads raced on Wingman and the second rename
+    // onto the first one's folder failed (EPERM on Windows, measured), so one download at a time per runner.
+    this.agyDownload ??= this.downloadAgy().finally(() => {
+      this.agyDownload = undefined;
+    });
+    return this.agyDownload;
+  }
+  private agyDownload?: Promise<string>;
+
+  private async downloadAgy(): Promise<string> {
     const pinned = this.d.pinned ?? PINNED_AGY;
     const key =
       `${this.d.platform ?? process.platform}-${process.arch}` as keyof typeof PINNED_AGY.assets;
@@ -296,9 +316,14 @@ export class AgyRunner {
       );
       if (!win) fs.chmodSync(path.join(stage, "bin", "agy"), 0o755);
       fs.rmSync(path.join(stage, asset.file));
-      fs.renameSync(stage, dir);
+      try {
+        fs.renameSync(stage, dir);
+      } catch (e) {
+        // w8912: another portal process sharing data/ put it there first: keep that one
+        if (!fs.existsSync(bin)) throw e;
+      }
     } finally {
-      fs.rmSync(stage, { recursive: true, force: true });
+      rmQuietly(stage);
     }
     return bin;
   }
@@ -554,7 +579,9 @@ export class AgyAccounts {
       h.error = maskSecrets(String((e as Error)?.message ?? e)).slice(0, 200);
       return h;
     } finally {
-      if (home) fs.rmSync(home, { recursive: true, force: true });
+      // w8912: on Windows agy's own children can still hold files in its home for a moment (EPERM on Wingman, measured);
+      // a throw here was an unhandled rejection that lost the check's result
+      if (home && !rmQuietly(home)) this.d.log?.(`agy sign-in check: could not remove its private home ${path.basename(home)} yet`);
     }
   }
 
