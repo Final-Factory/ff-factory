@@ -1,0 +1,1 @@
+- **ff-eval / promptEval: a trial that uses all 8 turns is judged, not a crash** (w8914). The SDK throws "Reached maximum number of turns" after the result; promptEval took it for a failure and stopped the whole run (eval-r4 stopped at S6, after $6.39).
