@@ -20,6 +20,7 @@ import { HUB_PROJECT } from './auth.ts';
 export interface ProbeProject {
   id: string;
   archived?: boolean;
+  builtIn?: boolean;
 }
 
 export interface ProbeCheck {
@@ -109,7 +110,7 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
 
   for (const p of active) {
     const has = granted.includes(p.id);
-    if (p.id === HUB_PROJECT) {
+    if (p.builtIn ?? p.id === HUB_PROJECT) {
       const r = await call('/api/intake', {}, cookie);
       out.push({ what: `${p.id}'s pages (/api/intake)`, want: has ? '200' : '403', got: String(r.status), ok: r.status === (has ? 200 : 403) });
     } else {

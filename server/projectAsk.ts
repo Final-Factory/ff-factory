@@ -9,7 +9,7 @@ import { ASK_POLL_MS, ASK_WAIT_MS, answerLine, type AskReply } from '../shared/p
 
 export interface ProjectAskDeps {
   /** The projects `username` may open now (projects.tabsFor), the hub's own among them. */
-  tabs(username: string): { id: string; name: string }[];
+  tabs(username: string): { id: string; name: string; builtIn?: boolean }[];
   /** One signed /internal call to a project's cell (CellProxy.call with `whole`); status 0 when it is unreachable or no cell. */
   call(project: string, path: string, body: unknown): Promise<{ status: number; body: string }>;
   /** A harness line into a session (sessions.send from 'system'). */
@@ -37,7 +37,7 @@ export class ProjectAsks {
     // The same answer for a project that does not exist and one the person does not hold (w8913: a login learns nothing of
     // a project it is not in).
     if (!p) return `refused: ${a.displayName} holds no project "${a.project.slice(0, 40)}". Theirs: ${tabs.map((t) => `${t.id} (${t.name})`).join(', ')}.`;
-    if (p.id === HUB_PROJECT) return `refused: ${p.name} is this project: answer from your own tools.`;
+    if (p.builtIn ?? p.id === HUB_PROJECT) return `refused: ${p.name} is this project: answer from your own tools.`;
     if ((this.inFlight.get(a.askerSession) ?? 0) >= ASKS_IN_FLIGHT) return `refused: ${ASKS_IN_FLIGHT} questions of yours are still waiting for their answers; wait for one.`;
     const id = `q${crypto.randomBytes(5).toString('hex')}`;
     const r = await this.d.call(p.id, '/internal/ask', { id, person: a.username, question: a.question });

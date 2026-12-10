@@ -254,6 +254,10 @@ const THROTTLED = { ok: false, status: 429, error: 'Too many failed attempts. Tr
 export class Auth {
   /** w8913: the project this portal serves; userInfos() holds only the logins with a grant to it. */
   readonly project: string;
+  /** w8946: true when running as a project cell behind the hub (signedUser is set). */
+  readonly isCell: boolean;
+  /** w8946: true on a portal-only hub (Final Factory moved into its own cell); userInfos() lists portal owners only. */
+  readonly portalOnly: boolean;
   /**
    * w8913 cell mode (docs/multi-project.md §4.2): who the hub signed a request for (server/cellIdentity.ts). Set, the
    * portal is a cell: user() reads only this, never a cookie, and API keys and logins are the hub's, so none open here.
@@ -304,9 +308,11 @@ export class Auth {
    * whether a request came over the tailnet rather than through Funnel (index.ts: remoteChat.ts tailnetOnly). Without them
    * (the CLIs) both approvals are off and no request is on the tailnet.
    */
-  constructor(dataDir: string, opts: { trustProxy: boolean | (() => boolean); deviceApproval?: () => DeviceApproval; ownerDeviceApproval?: () => OwnerDeviceApproval; onTailnet?: (req: http.IncomingMessage) => boolean; now?: () => number; project?: string; signedUser?: (req: http.IncomingMessage) => string | undefined }) {
+  constructor(dataDir: string, opts: { trustProxy: boolean | (() => boolean); deviceApproval?: () => DeviceApproval; ownerDeviceApproval?: () => OwnerDeviceApproval; onTailnet?: (req: http.IncomingMessage) => boolean; now?: () => number; project?: string; signedUser?: (req: http.IncomingMessage) => string | undefined; portalOnly?: boolean }) {
     this.project = opts.project ?? HUB_PROJECT;
     this.signedUser = opts.signedUser;
+    this.isCell = !!opts.signedUser || (opts.project !== undefined && opts.project !== HUB_PROJECT);
+    this.portalOnly = !this.isCell && !!opts.portalOnly;
     this.usersFile = path.join(dataDir, 'users.json');
     this.peopleFile = path.join(dataDir, 'people.json');
     this.sessionsFile = path.join(dataDir, 'auth-sessions.json');
@@ -400,7 +406,7 @@ export class Auth {
    * portal; a cell answers false.
    */
   ownsPortal(username: string | undefined): boolean {
-    if (!username || this.project !== HUB_PROJECT) return false;
+    if (!username || this.isCell) return false;
     const u = this.users().find((x) => x.username === username);
     return !!u && portalRole(u) === 'owner';
   }
@@ -410,7 +416,7 @@ export class Auth {
    * hub its portal owners; on a cell, that project's owners, as before H2.
    */
   managesHere(username: string | undefined): boolean {
-    return this.project === HUB_PROJECT ? this.ownsPortal(username) : this.userInfo(username)?.role === 'owner';
+    return !this.isCell ? this.ownsPortal(username) : this.userInfo(username)?.role === 'owner';
   }
 
   /** w8913: the admins' login names (who decides a browser of a login with no Final Factory grant). */
@@ -441,9 +447,13 @@ export class Auth {
   userInfos(): UserInfo[] {
     const out: UserInfo[] = [];
     for (const u of this.users()) {
+      if (!this.isCell && this.portalOnly) {
+        if (portalRole(u) === 'owner') out.push({ userId: u.username, displayName: u.displayName || u.username, role: 'owner', portal: true });
+        continue;
+      }
       const role = projectRole(u, this.project);
       // w8945: who holds the portal grant has a portal orchestrator at the hub (a cell has no portal).
-      if (role) out.push({ userId: u.username, displayName: u.displayName || u.username, role, ...(this.project === HUB_PROJECT && portalRole(u) === 'owner' ? { portal: true as const } : {}) });
+      if (role) out.push({ userId: u.username, displayName: u.displayName || u.username, role, ...(!this.isCell && portalRole(u) === 'owner' ? { portal: true as const } : {}) });
     }
     return out;
   }
@@ -494,7 +504,11 @@ export class Auth {
     syncRole(rec);
     const next = all.map((u) => (u === old ? rec : u));
     if (all.some((u) => u.admin === true) && !next.some((u) => u.admin === true)) throw new Error(`"${username}" is the last admin: make another login admin first`);
-    if (!next.some((u) => projectRole(u, this.project) === 'owner')) throw new Error(`that would leave ${this.project} without an owner`);
+    if (!this.isCell && this.portalOnly) {
+      if (!next.some((u) => portalRole(u) === 'owner')) throw new Error('that would leave the portal without an owner');
+    } else if (!next.some((u) => projectRole(u, this.project) === 'owner')) {
+      throw new Error(`that would leave ${this.project} without an owner`);
+    }
     this.writeUsers(next);
   }
 
@@ -503,7 +517,7 @@ export class Auth {
    * is an owner of the portal on the hub, who holds its vault.
    */
   private accountRole(u: Pick<UserRecord, 'role' | 'admin' | 'portal' | 'projects'>): UserRole {
-    if (u.admin === true || (this.project === HUB_PROJECT && portalRole(u) === 'owner')) return 'owner';
+    if (u.admin === true || (!this.isCell && portalRole(u) === 'owner')) return 'owner';
     return u.role ?? 'owner';
   }
 
@@ -535,7 +549,7 @@ export class Auth {
       if (g.admin) rec.admin = true;
       rec.projects = g.projects ?? (g.admin ? {} : { [HUB_PROJECT]: rec.role });
       // w8944: the portal grant is given, never implied by a project role; the first login (no admin yet) has it.
-      if (this.project === HUB_PROJECT) rec.portal = g.portal || !all.length ? 'owner' : 'none';
+      if (!this.isCell) rec.portal = g.portal || !all.length ? 'owner' : 'none';
     } else if (p.role && rec.projects?.[HUB_PROJECT]) rec.projects = { ...rec.projects, [HUB_PROJECT]: p.role };
     syncRole(rec);
     this.writeUsers([...all.filter((u) => u.username !== username), rec]);
@@ -570,7 +584,7 @@ export class Auth {
     const all = this.users();
     const old = all.find((u) => u.username === username);
     if (!old) throw new Error(`no login "${username}"`);
-    const owns = (u: UserRecord) => projectRole(u, this.project) === 'owner';
+    const owns = (u: UserRecord) => (!this.isCell && this.portalOnly ? portalRole(u) === 'owner' : projectRole(u, this.project) === 'owner');
     if (owns(old) && all.filter(owns).length < 2) throw new Error(`"${username}" is the last owner login: make another login an owner first`);
     if (old.admin === true && all.filter((u) => u.admin === true).length < 2) throw new Error(`"${username}" is the last admin: make another login admin first`);
     const keys = this.keys();
@@ -592,7 +606,7 @@ export class Auth {
    * people.json is emptied. Returns the logins that were people here and are no longer; writes nothing when unchanged.
    */
   writeHubPeople(people: { userId: string; displayName: string; role: UserRole }[]): { removed: string[]; changed: boolean } {
-    if (!this.signedUser || this.project === HUB_PROJECT) throw new Error('only a cell takes its people from the hub');
+    if (!this.signedUser) throw new Error('only a cell takes its people from the hub');
     this.keepPreCellLogins();
     const before = this.users();
     const recs: UserRecord[] = people.map((p) => ({ username: p.userId, hash: '!', displayName: p.displayName, role: p.role, projects: { [this.project]: p.role } }));
@@ -636,7 +650,7 @@ export class Auth {
    */
   preCellLogins(): PreCellLogin[] {
     // Asked before the hub sent any people: the logins are still in users.json, so they are kept first.
-    if (this.signedUser && this.project !== HUB_PROJECT) this.keepPreCellLogins();
+    if (this.isCell) this.keepPreCellLogins();
     const raw = readJsonDurable<{ users?: unknown; people?: unknown }>(this.preCellFile, { check: checkObject });
     const out: PreCellLogin[] = [];
     for (const u of checkUsers(raw?.users) === undefined ? (raw!.users as UserRecord[]) : []) {
@@ -654,7 +668,7 @@ export class Auth {
    * cell as untrusted (§4.6), so the admin grants such a login by hand on the People page. Returns what it did.
    */
   importLogin(login: PreCellLogin, project: string): { done: 'added' } | { done: 'kept' | 'refused'; why: string } {
-    if (!PROJECT_ID.test(project) || project === HUB_PROJECT) return { done: 'refused', why: 'not a cell\'s project' };
+    if (!PROJECT_ID.test(project) || (!this.portalOnly && project === HUB_PROJECT)) return { done: 'refused', why: 'not a cell\'s project' };
     if (!/^[a-zA-Z0-9._-]{2,32}$/.test(login.username) || login.username.toLowerCase() === 'hub') return { done: 'refused', why: 'not a login name this portal takes' };
     if (login.role !== 'owner' && login.role !== 'member') return { done: 'refused', why: 'its role is owner or member' };
     const bad = importedHashProblem(login.hash);
@@ -752,9 +766,10 @@ export class Auth {
    * gets in and clears the address (one bad client must not lock out every key behind the same address): keys
    * are 256 random bits checked with one SHA-256, so the throttle is not what stops guessing.
    */
-  bearer(req: http.IncomingMessage): { ok: true; name: string; user?: string; scope?: ApiKeyScope } | { ok: false; status: number } {
-    // A cell holds no API keys (§4.2): the hub checks its own and signs the request.
-    if (this.signedUser) return { ok: false, status: 401 };
+  bearer(req: http.IncomingMessage, opts?: { scopedOnly?: boolean }): { ok: true; name: string; user?: string; scope?: ApiKeyScope } | { ok: false; status: number } {
+    // A cell holds no user/MCP API keys (§4.2): the hub checks its own and signs the request.
+    // w8946: scoped intake keys (nightly, ffbox) may be validated locally in a project cell when explicitly requested.
+    if (this.signedUser && !opts?.scopedOnly) return { ok: false, status: 401 };
     const ip = this.clientIp(req);
     const now = Date.now();
     const recent = (this.keyFailures.get(ip) ?? []).filter((t) => now - t < 15 * 60_000);
@@ -763,6 +778,10 @@ export class Auth {
     const hit = digest && this.keys().find((k) => timingSafeEqual(Buffer.from(k.sha256, 'hex'), digest));
     if (hit) {
       this.keyFailures.delete(ip);
+      if (this.signedUser && opts?.scopedOnly && hit.scope !== 'nightly' && hit.scope !== 'ffbox') {
+        console.warn(`API key "${hit.name}" from ${ip} refused in cell mode: only scoped intake keys (nightly/ffbox) are accepted`);
+        return { ok: false, status: 403 };
+      }
       // w5533: a key bound to a login that no longer exists (users.json edited or restored) is refused, never read as
       // the owner's. It is not counted as a bad key: it is a real one, and its holder learns why from the log.
       if (hit.user !== undefined && !this.users().some((u) => u.username === hit.user)) {

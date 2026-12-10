@@ -69,7 +69,7 @@ const RESCUE_WARN_MS = 60_000;
 /** w6998, the w7016 review L5: a rescue still pending after this long is given up (its checkouts have long moved on). */
 const RESCUE_MAX_AGE_MS = 7 * 86_400_000;
 const LIVE_STATE = z.enum(WORK_LIVE_STATES as unknown as [WorkLiveState, ...WorkLiveState[]]);
-import { ROOT, branded, claudeAiConnectorsFor, configPath, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
+import { ROOT, branded, claudeAiConnectorsFor, configPath, isPortalOnlyHub, privacyGuardsOn, projectBrief, projectOf, connectorEnv, ownerLine, pinnedVaultEntry, publicIdentityLine, publicIdentityOf, type Config, hostSoftFreeGB, type HostGuardConfig } from './config.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
 import { MachineRollout, ROLLOUT_LIMITS, timedRunText } from './machineRollout.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, readBackSetting, setAppConfig } from './appConfig.ts';
@@ -1353,7 +1353,7 @@ export class Agents {
       sessions,
       store,
       options: this.opsOptions,
-      tellOrchestrator: (person, text) => void this.sessions.send(this.orchestrators.personalFor(person).info.id, text, 'system', undefined, { requestedBy: person }),
+      tellOrchestrator: (person, text) => void this.sessions.send(this.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id, text, 'system', undefined, { requestedBy: person }),
       personTurn: (id, words) => this.personTurn(id, words),
       personTurnNeed: (id, words) => this.orchestrators.ownWordsNeed(id, words),
       reactionCovers: (id, need) => this.orchestrators.reactionCovers(id, need),
@@ -1406,7 +1406,7 @@ export class Agents {
         noSsh: (id) => !!machines.noSshProblem(id),
         linkUpdate: (id, form, commit, timeoutMs) => machines.linkUpdate(id, { form, commit, ...(timeoutMs ? { timeoutMs } : {}) }),
         tell: (person, text) => {
-          const to = person ? this.orchestrators.personalFor(person).info.id : store.orchestratorId;
+          const to = person ? this.orchestrators.personalFor(person, isPortalOnlyHub(cfg)).info.id : store.orchestratorId;
           if (to) void sessions.send(to, text, 'system', undefined, person ? { requestedBy: person } : undefined);
         },
         requesterOf: (at) => this.ops.deployRequester(at),
