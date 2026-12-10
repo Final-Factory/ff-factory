@@ -13,7 +13,9 @@ const state = process.env.FFF_LIVE_STATE;
 if (!base || !state) throw new Error('e2e/probe runs from fffctl user probe --browser (FFF_LIVE_BASE and FFF_LIVE_STATE unset)');
 
 // The ops worker's unit gives /dev/shm 16 MB: Chromium writes its shared memory to /tmp instead.
-const launchOptions = { args: ['--disable-dev-shm-usage'] };
+// w8993: voice.spec.ts plays a clip through an AudioContext; a headless Chromium starts one suspended without a gesture
+// otherwise, and the page gives up on a context still paused 1.5 s after the mic's click (web/src/voice/recorder.ts).
+const launchOptions = { args: ['--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required'] };
 
 export default defineConfig({
   testDir: '.',
