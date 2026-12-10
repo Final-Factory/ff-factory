@@ -321,6 +321,96 @@ test('a notice in the All projects chat reads as a sentence, and opens to the pe
   await expect(person.locator('summary')).toContainText('Sam: The store page copy is ready', { useInnerText: true });
   await expectNoHorizontalOverflow(page);
 });
+
+/**
+ * w8938: pictures in the All projects view. A line's still, a notice's and a card's are read from the project they
+ * belong to (its own /api/uploads for a kept copy, else its /api/image with that project's session), never from the
+ * project the page is on; the person's own screenshot shows on their line; a card of a question that names stills shows
+ * them; and a click opens one full size over the view (the viewer was inside the project's page, which is hidden while
+ * this view is up, so a click opened nothing).
+ */
+test('pictures in the All projects view are read from their own project and open full size', async ({ page }) => {
+  const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+  const dir = '/srv/fff/review/w112-landing-page';
+  const t0 = Date.parse('2026-12-09T19:40:00Z');
+  const at = (min: number) => new Date(t0 + min * 60_000).toISOString();
+  const WG = [
+    { seq: 1, at: at(0), from: 'person', text: 'this is what i get on my phone', images: [{ id: 'shot-1', mediaType: 'image/png' }] },
+    { seq: 2, at: at(1), from: 'orchestrator', text: `The new page:\n\n![The launch page](<${dir}/page.png>)\n\nThe other one is ${dir}/page-2.png.`, images: [{ id: 'kept-1', mediaType: 'image/png', path: `${dir}/page.png` }] },
+  ];
+  const FF = [{ seq: 1, at: at(2), from: 'orchestrator', text: 'The settings page: ![Portal settings](</srv/fff/review/w8937/settings.png>)' }];
+  const needsYou = { key: 'k112', kind: 'declared', question: 'Which hero image should the landing page use?', who: ['Ben'], to: [JUGGLER], at: at(1), worker: 'a41c77d2', previews: [`${dir}/hero-cockpit.png`, `${dir}/hero-squadron.png`, `${dir}/hero-hangar.png`], prs: [] };
+  const CARD = {
+    kind: 'wait',
+    key: 'w112',
+    at: at(1),
+    holds: true,
+    ask: 'answer',
+    mine: true,
+    on: ['you'],
+    text: 'Which hero image should the landing page use?',
+    w: { id: 'w112', title: 'The landing page for launch', status: 'open', priority: 2, question: 'Which hero image should the landing page use?', brief: 'The launch page.', requestedBy: [{ userId: JUGGLER, displayName: 'Juggler' }], needsYou },
+  };
+  await page.route(/\/api\/for-me/, (route) => {
+    const u = new URL(route.request().url());
+    const after = Number(u.searchParams.get('after') ?? 0);
+    const wg = u.pathname.includes('/p/wingman/');
+    return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: wg ? 'wg-orch' : 'ff-orch', status: 'idle' }, chat: (wg ? WG : FF).filter((l) => l.seq > after), cards: wg ? [CARD] : [], recent: [] } });
+  });
+  const asked: string[] = [];
+  await page.route(/\/api\/(image\?|uploads\/)/, (route) => {
+    const u = new URL(route.request().url());
+    asked.push(decodeURIComponent(u.pathname + u.search));
+    return route.fulfill({ contentType: 'image/png', body: PNG });
+  });
+  await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+  await page.goto('/');
+  await page.getByTestId('project-tab-all').click();
+
+  // The person's own screenshot, on their line: the copy kept with Wingman's chat.
+  const mine = page.getByTestId('master-line-wingman-1');
+  await expect(mine.locator('.img-strip img')).toHaveAttribute('src', '/p/wingman/api/uploads/wg-orch/shot-1');
+  // Wingman's answer: the still it shows is the kept copy, and the one it names by path is asked of Wingman with its session.
+  const answer = page.getByTestId('master-line-wingman-2');
+  await expect(answer.locator('.md-img img')).toHaveAttribute('src', '/p/wingman/api/uploads/wg-orch/kept-1');
+  await expect(answer.locator('.img-strip img')).toHaveAttribute('src', new RegExp(`^/p/wingman/api/image\\?session=wg-orch&path=.*page-2\\.png$`));
+  // The hub's own project reads its pictures at the page's root, as before.
+  const own = page.getByTestId('master-line-final-factory-1');
+  await expect(own.locator('.md-img img')).toHaveAttribute('src', /^\/api\/image\?session=ff-orch&path=.*settings\.png$/);
+
+  // A still of a line opens full size over the view.
+  await answer.locator('.md-img').click();
+  const viewer = page.locator('.lightbox');
+  await expect(viewer.locator('img')).toBeVisible();
+  await expect(viewer.locator('img')).toHaveAttribute('src', '/p/wingman/api/uploads/wg-orch/kept-1');
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  await expect(page.getByTestId('master-view')).toBeVisible();
+
+  // The card of the question that names three stills shows them, read from Wingman with its worker's session.
+  const toWaiting = page.getByTestId('master-waiting-switch');
+  if (await toWaiting.isVisible()) await toWaiting.click();
+  const card = page.getByTestId('master-card-wingman-w112');
+  const stills = card.getByTestId('qc-still');
+  await expect(stills).toHaveCount(3);
+  for (const [i, name] of ['hero-cockpit.png', 'hero-squadron.png', 'hero-hangar.png'].entries()) {
+    await expect(stills.nth(i).locator('img')).toHaveAttribute('src', new RegExp(`^/p/wingman/api/image\\?session=a41c77d2&path=.*${name.replace('.', '\\.')}$`));
+  }
+  // Three candidates sit in one row of the card, also on a phone.
+  const tops = await stills.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
+  expect(new Set(tops).size, `the three stills share a row: ${tops.join(', ')}`).toBe(1);
+  await stills.nth(1).click();
+  await expect(viewer.locator('img')).toBeVisible();
+  await expect(page.getByTestId('lightbox-pos')).toHaveText('2 / 3');
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+
+  // Nothing of Wingman's was asked of another project.
+  await expect.poll(() => asked.filter((u) => u.includes('hero-hangar.png')).length).toBeGreaterThan(0);
+  expect(asked.filter((u) => (u.includes('w112-landing-page') || /uploads\/wg-orch\//.test(u)) && !u.startsWith('/p/wingman/api/'))).toEqual([]);
+  expect(asked.filter((u) => u.includes('settings.png') && !u.startsWith('/api/image?'))).toEqual([]);
+  await expectNoHorizontalOverflow(page);
+});
 });
 
 // The portal's admin of e2e/server.ts: holds every project, the hub's as owner, so it gets the portal choice.

@@ -23,7 +23,6 @@ import { MachineSandboxPanel } from './components/MachineSandboxPanel';
 import { LiveView } from './components/LiveView';
 import { OverviewBoard } from './components/Fleet';
 import { Toasts } from './components/Toasts';
-import { Lightbox } from './components/Images';
 import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
 import { getState, setDrawer, toast, toastError, useProject, useStore, wantSession } from './store';
@@ -129,7 +128,6 @@ function Shell({ app }: { app: AppState }) {
       {newSandbox && <NewSandboxModal app={app} onClose={() => setNewSandbox(false)} />}
       {newStanding && <StandingAgentModal app={app} onClose={() => setNewStanding(false)} />}
       {newMachine && <AddMachineModal app={app} onClose={() => setNewMachine(false)} />}
-      <Lightbox />
       <Toasts />
     </div>
   );

@@ -43,6 +43,17 @@ test('chatLines: only after the seq asked, at most max, and a [for you] mark is 
   assert.equal(chatLines(evs, 0, 1)[0].text, 'second');
 });
 
+test('chatLines: a line carries its pictures, the ones the person sent and the kept copies of what the orchestrator showed (w8938)', () => {
+  n = 0;
+  const shot = { id: 'img-1', mediaType: 'image/png' };
+  const kept = { id: 'img-2', mediaType: 'image/png', path: '/srv/fff/review/w12/after.png' };
+  const evs = [{ ...user('see this', 'human'), images: [shot] }, { ...say('After: ![after](</srv/fff/review/w12/after.png>)'), images: [kept] }, done(), user('plain', 'human'), say('No pictures here.'), done()] as TranscriptEvent[];
+  const lines = chatLines(evs, 0);
+  assert.deepEqual(lines[0].images, [shot]);
+  assert.deepEqual(lines[1].images, [kept]);
+  assert.ok(!('images' in lines[2]) && !('images' in lines[3]), 'a line without pictures carries no field');
+});
+
 test('slimWork keeps what a card needs and drops the log', () => {
   const s = slimWork(work({ brief: 'x'.repeat(5000) }));
   assert.equal(s.id, 'w1');

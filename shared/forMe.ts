@@ -5,7 +5,7 @@
 import { splitForYou } from './forYou.ts';
 import { parseNotice } from './notices.ts';
 import { isTrivialReply, quietSeqs } from './quietTurns.ts';
-import type { OpenAsk, Requester, TranscriptEvent, WorkItem } from './types.ts';
+import type { ImageRef, OpenAsk, Requester, TranscriptEvent, WorkItem } from './types.ts';
 import type { CardPart } from './questionCard.ts';
 import type { OnYouItem, WaitingAsk } from './waiting.ts';
 import { handUpCardOf } from './workState.ts';
@@ -20,6 +20,12 @@ export interface ForMeLine {
   text: string;
   /** The orchestrator marked it [for you]. */
   forYou?: true;
+  /**
+   * The pictures it carries (w8938), kept with the transcript: the ones the person sent with their message, or the copies of
+   * the files an orchestrator's message shows (each with the `path` the message names), which outlive the folder they were
+   * in. Read from the project's own /api/uploads/<its orchestrator's session>/<id>.
+   */
+  images?: ImageRef[];
 }
 
 /** The fields of a request a card needs (the title, the question, its answers' records), and nothing of its log. */
@@ -56,6 +62,7 @@ export const CHAT_TAIL = 600;
 export const RECENT_MAX = 5;
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const pictures = (e: { images?: ImageRef[] }) => (e.images?.length ? { images: e.images } : {});
 
 /**
  * The person-visible chat in `events` (a tail of their orchestrator's transcript) after seq `after`: their own messages,
@@ -69,11 +76,11 @@ export function chatLines(events: readonly TranscriptEvent[], after: number, max
   for (const e of events) {
     if (e.seq <= after || hidden.has(e.seq)) continue;
     if (e.kind === 'user') {
-      if (e.from === 'human') out.push({ seq: e.seq, at: e.t, from: 'person', text: clip(e.text, LINE_MAX) });
+      if (e.from === 'human') out.push({ seq: e.seq, at: e.t, from: 'person', text: clip(e.text, LINE_MAX), ...pictures(e) });
       else if (parseNotice(e.text).attention) out.push({ seq: e.seq, at: e.t, from: 'notice', text: clip(e.text, LINE_MAX) });
     } else if (e.kind === 'assistant' && !isTrivialReply(e.text)) {
       const fy = splitForYou(e.text);
-      out.push({ seq: e.seq, at: e.t, from: 'orchestrator', text: clip(fy.text, LINE_MAX), ...(fy.forYou ? { forYou: true as const } : {}) });
+      out.push({ seq: e.seq, at: e.t, from: 'orchestrator', text: clip(fy.text, LINE_MAX), ...(fy.forYou ? { forYou: true as const } : {}), ...pictures(e) });
     }
   }
   return out.slice(-max);

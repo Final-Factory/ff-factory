@@ -73,7 +73,7 @@ the signed-in person, and nothing of anyone else's.
 ```
 GET /api/for-me?after=<seq>
 { project, orchestrator: {id, status, busy} | null,
-  chat:  [{seq, at, from: 'person'|'orchestrator', text, forYou?, ask?: {seq, options}}],   // after `after`, at most 50
+  chat:  [{seq, at, from: 'person'|'orchestrator'|'notice', text, forYou?, images?: [{id, mediaType, path?}]}],   // after `after`, at most 50
   cards: [ ...the person's onYou items, as compact cards (§6) ],
   recent: [titles of the person's 5 newest open requests],
   waiting: n }
@@ -215,6 +215,19 @@ it.
   Three directions were mocked (project-chat runs, a group chat with avatars and bubbles, a card per project); the
   runs were picked as the calmest and the closest to the chat Ben called nice, and bubbles crowd tables and code on a
   phone.
+- **Notices and pictures (w8938).** A notice (`from: 'notice'`: a question that waits on the person, a worker waiting
+  for a permission, a standing agent asking for work, another person's message) is the text the harness wrote for the
+  orchestrator, so the chat never shows it as it is: `noticeWords` (MasterView.tsx) makes its row a sentence, and
+  opened it shows `needsYouForPerson` (shared/notices.ts), the person's part of a question without the orchestrator's
+  instructions. Pictures belong to a project, so each is read from the project of its line or card, never from the one
+  the page is on: a line's `images` are the copies kept with that project's chat (`<base>/api/uploads/<its
+  orchestrator's session>/<id>`: the person's own screenshots, and the stills an answer shows, matched to the text by
+  `path`), any other path a line or a notice names is asked of `<base>/api/image` with that orchestrator's session,
+  and a card's stills (`needsYou.previews`) with its worker's session (`mediaBase` on QuestionCard). The person's
+  cookie is checked by that project as for every other read of it, so a project still shows only its own content
+  (w8913). In an opened notice stills are thumbnails in a row; three stills fit one row of a card. The full-size
+  viewer (`Lightbox`) is mounted once in ProjectTabs, over whichever of the two is up: inside the project's page it
+  was hidden with that page, and a still clicked in this view opened nothing.
 - e2e/master.spec.ts, with the login `juggler` (Final Factory and Wingman, with a token) in e2e/server.ts.
 
 ## 11. Portal-wide work from the All projects chat (w8931)

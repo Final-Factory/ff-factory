@@ -9438,6 +9438,22 @@ a.wc-pr:hover {
   overflow-wrap: anywhere;
 }
 
+/* A still in it is a thumbnail, and stills on lines of their own sit in a row (w8938): the card beside the chat carries
+   the same ones, and three pictures as wide as the column in a block that scrolls hid the rest of it. A click opens one
+   full size, with the others on the arrows. */
+.master-notice-body .md .md-img img {
+  max-height: 120px;
+}
+
+.master-notice-body .md p:has(> .md-img:only-child),
+.master-notice-body .md li:has(> .md-img:only-child) {
+  display: inline-block;
+  /* Two fit a phone's row: half of it, less the gap and the space between two inline blocks. */
+  max-width: calc(50% - var(--s-2) - 4px);
+  margin: 0 var(--s-2) var(--s-2) 0;
+  vertical-align: top;
+}
+
 /* The question when the router is not sure, and the line after a send: over the box, as wide as it. */
 .master-ask,
 .master-sent {
@@ -9585,6 +9601,19 @@ a.wc-pr:hover {
   transform: rotate(90deg);
   color: var(--text-3);
   pointer-events: none;
+}
+
+/* Three stills fit one row of a card in this narrow column (w8938): at their usual width the third wrapped under the
+   first, so three candidates never sat side by side. */
+.master-waiting .qc-still-fig {
+  width: calc((100% - 2 * var(--s-2)) / 3 - 0.5px);
+  max-width: 130px;
+}
+
+.master-waiting .qc-still-fig .qc-thumb img {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 8 / 5;
 }
 
 /* In the Waiting column the project is a pill with w8925's warm tint; the chat names it in its colour instead. */
