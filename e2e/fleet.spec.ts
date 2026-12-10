@@ -444,6 +444,10 @@ test("fleet: a computer's page is titled with its name, and lists its sandboxes 
   await expect(panel.locator('.ph-name')).not.toHaveClass(/is-unused/);
   await expect(panel.getByTestId('machine-purpose')).toHaveCount(0);
   await expect(panel.getByTestId('machine-no-places')).toContainText('m3 has no sandboxes, so it takes no workers.');
+  // An offline computer's page says since when, on a phone too, and what that means (a critic: "Offline" alone was a dead end).
+  await expect(panel.getByTestId('machine-last-seen')).toHaveText(/last seen 3h ago/);
+  await expect(panel.getByTestId('machine-last-seen')).toBeVisible();
+  await expect(panel.getByTestId('machine-no-places')).toContainText('It is offline: nothing starts on m3 until it connects again.');
   await expect(panel.getByTestId('machine-places')).toHaveCount(0);
   await proof(page, 'computer-page-none');
 });

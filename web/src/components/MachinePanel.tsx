@@ -56,6 +56,8 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
   // used for) stands beside its state when it has one; with none the page was titled "Unused" and named no computer.
   const name = m.name ?? m.id;
   const purpose = isUnused(m.purpose) ? undefined : displayName(m);
+  // An offline computer's page says since when: "Offline" alone over an empty page was a dead end (a fresh critic).
+  const seen = m.online ? undefined : m.lastSeen ? `last seen ${fmtRelative(m.lastSeen, now)}` : 'never connected';
   const [details, setDetails] = useDetailsOpen('machine');
   // A person playing Final Factory there (w1894), as its daemon's last stats said.
   const play = m.online ? app.machineStats?.[m.id]?.personPlay : undefined;
@@ -71,6 +73,12 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         state={<StateText tone={glance.tone} label={glance.label} pulse={glance.tone === 'blue'} />}
         extra={
           <>
+            {seen && (
+              <span className="ph-facts ph-facts-fixed" data-testid="machine-last-seen">
+                <span className="ph-sep">·</span>
+                {seen}
+              </span>
+            )}
             {purpose && (
               <span className="ph-facts" data-testid="machine-purpose" title={`Its label: ${purpose}`}>
                 <span className="ph-sep">·</span>
@@ -165,7 +173,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           <div className="unity-bar">
             <Chip tone={machineTone(m)}>{machineLabel(m)}</Chip>
             <span className="dim small ellipsis">
-              {m.online ? `${running}/${agentCap(m)} agents running` : m.lastSeen ? `last seen ${fmtRelative(m.lastSeen, now)}` : 'never connected'}
+              {m.online ? `${running}/${agentCap(m)} agents running` : seen}
               {m.statusDetail && m.status === 'ready' ? ` · ${m.statusDetail}` : ''}
             </span>
           </div>
@@ -249,7 +257,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           <div className="panel-empty" data-testid="machine-no-places">
             <Icon name="bot" size={28} />
             <p>{m.sandboxRoot ? `${name} has no sandbox yet.` : `${name} has no sandboxes, so it takes no workers.`}</p>
-            <p className="dim small">Workers run in a computer's sandboxes, each with its own page.</p>
+            <p className="dim small">{m.online ? "Workers run in a computer's sandboxes, each with its own page." : `It is offline: nothing starts on ${name} until it connects again.`}</p>
           </div>
         }
       />
