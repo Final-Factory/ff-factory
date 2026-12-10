@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { atWork, failedRead, hotWait, legFor, mergeRead, readPace, settle, type HeldProject, type PendingSend } from '../shared/masterChat.ts';
+import { atWork, failedRead, hotWait, legFor, mergeRead, opensAtLoad, readPace, settle, type HeldProject, type PendingSend } from '../shared/masterChat.ts';
 import type { ForMe, ForMeCard, ForMeLine } from '../shared/forMe.ts';
 
 // w8938: how a project's read joins what the All projects view holds. A read that changes nothing must answer the object
@@ -157,4 +157,16 @@ test('readPace: quick only for a person who is there and a project that is busy;
   // A view left open with nobody at it: the calm pace, however long its orchestrators work.
   assert.equal(readPace({ ...q, there: false }, 4000, 60_000), 4000);
   assert.equal(readPace({ ...q, seen: false }, 4000, 60_000), 60_000);
+});
+
+test('opensAtLoad: a reload and Back or Forward come back to the view; a link, a typed address or a bookmark shows its target', () => {
+  assert.equal(opensAtLoad(true, 'reload'), true);
+  assert.equal(opensAtLoad(true, 'back_forward'), true);
+  assert.equal(opensAtLoad(true, 'navigate'), false);
+  // A page the browser loaded ahead of a typed address is a load that goes somewhere too.
+  assert.equal(opensAtLoad(true, 'prerender'), false);
+  // A browser that does not say how the page was loaded keeps the view, as every load did before.
+  assert.equal(opensAtLoad(true, undefined), true);
+  // The view was not open: no load opens it.
+  for (const kind of ['reload', 'back_forward', 'navigate', undefined]) assert.equal(opensAtLoad(false, kind), false);
 });

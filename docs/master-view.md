@@ -153,6 +153,12 @@ it.
   tab and its cards off the view.
 - **Saved state.** The master view's draft is the shared composer's, stored under `${storeKey('ffsb.draft')}.master`,
   cleared at sign-out like every other key (a draft left under w8925's old `ffsb.master.draft` is carried in once).
+- **Open or closed** is kept for the browser tab (`sessionStorage`, `ffsb.master.open`), so a reload, the page's own
+  reload after a deploy, and Back or Forward into the page come back to the view. A load that goes somewhere (a link
+  followed in the tab, a typed address, a bookmark, a notification that opens the page) shows its target and closes the
+  view for the tab (`opensAtLoad`, shared/masterChat.ts, from the load's navigation type), and so does a notification
+  tapped while the view is open (web/src/notify.ts): the view sits over the project's page, so it would hide the very
+  thing the person asked for (w8938). The view has no address of its own yet, so Back does not return to it.
 
 ## 8. Stages
 

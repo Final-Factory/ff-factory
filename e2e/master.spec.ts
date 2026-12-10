@@ -55,6 +55,48 @@ test('a login of two projects opens All projects, sends to one, and goes back wi
   expect(loads, 'no page load').toEqual([]);
 });
 
+/**
+ * w8938: the view is kept for the browser tab, so a reload comes back to it. A load that goes somewhere (a link followed
+ * in this tab, a typed address, a notification that opens the page) and a notification tapped while the view is open show
+ * their target: until now the view stayed on top of it, and the tap or the link showed nothing.
+ */
+test('All projects comes back after a reload, and gives way to a tapped notification or a link', async ({ page }) => {
+  await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+  await page.goto('/');
+  await expect(page.locator('.sidebar')).toBeAttached();
+  const view = page.getByTestId('master-view');
+  await page.getByTestId('project-tab-all').click();
+  await expect(view).toBeVisible();
+
+  await page.reload();
+  await expect(view).toBeVisible();
+  await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
+
+  // What the service worker posts to this project's page when its notification is tapped (web/public/sw.js). The page
+  // listens once it has asked for its service worker, so the tap is tried until it is heard.
+  await expect(async () => {
+    await page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'navigate', hash: '#/waiting' } })));
+    await expect(view).toHaveCount(0, { timeout: 500 });
+  }).toPass({ timeout: 7000 });
+  await expect(page).toHaveURL(/#\/waiting$/);
+  await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('.sidebar')).toBeVisible();
+
+  // A link to a page of the project, followed in this tab while the view is open.
+  await page.getByTestId('project-tab-all').click();
+  await expect(view).toBeVisible();
+  await page.goto('about:blank');
+  await page.goto('/#/orchestrator');
+  await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
+  await expect(view).toHaveCount(0);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  // The view is closed for the tab now: a reload stays on the link's target.
+  await page.reload();
+  await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
+  await expect(view).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem('ffsb.master.open'))).toBeNull();
+});
+
 test('a login of one project sees no All projects, and its router names only that project', async ({ page }) => {
   await signIn(page, OUTSIDER, OUTSIDER_PASSWORD);
   await page.goto('/');

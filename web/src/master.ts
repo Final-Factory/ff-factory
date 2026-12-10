@@ -6,7 +6,7 @@ import { useSyncExternalStore } from 'react';
 import { hub, projectApi } from './base';
 import type { ProjectTab } from './api';
 import type { ForMe, ForMeCard, ForMeLine } from '../../shared/forMe';
-import { atWork, failedRead, legFor, mergeRead, readPace, settle, type PendingSend } from '../../shared/masterChat';
+import { atWork, failedRead, legFor, mergeRead, opensAtLoad, readPace, settle, type PendingSend } from '../../shared/masterChat';
 import type { RouteAnswer } from '../../shared/masterRoute';
 
 /** What the view holds of one project. */
@@ -315,9 +315,28 @@ export function routeMessage(text: string): Promise<RouteAnswer> {
 // ---- open or closed: kept for this browser tab, so a reload comes back to it.
 
 const OPEN_KEY = 'ffsb.master.open';
+
+/** How this page was loaded ('navigate', 'reload', 'back_forward'), or undefined where the browser does not say. */
+function loadKind(): string | undefined {
+  try {
+    const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    if (nav?.type) return nav.type;
+    // A browser without the entry: the older field, 1 a reload and 2 Back or Forward.
+    const old = (performance as { navigation?: { type?: number } }).navigation?.type;
+    return old === 1 ? 'reload' : old === 2 ? 'back_forward' : old === 0 ? 'navigate' : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// w8938: only a reload or Back and Forward come back to the view (opensAtLoad). A link, a typed address or a notification
+// that loads the page in this tab shows its target, and the kept flag goes with it: a later reload stays on that target.
 let open = (() => {
   try {
-    return sessionStorage.getItem(OPEN_KEY) === '1';
+    const stored = sessionStorage.getItem(OPEN_KEY) === '1';
+    const yes = opensAtLoad(stored, loadKind());
+    if (stored && !yes) sessionStorage.removeItem(OPEN_KEY);
+    return yes;
   } catch {
     return false;
   }
