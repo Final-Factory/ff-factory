@@ -89,6 +89,8 @@ export interface ReplyTarget {
   seq: number;
   from: string;
   excerpt: string;
+  /** Which chat of a composer target it is in (w8929: the All projects chat's project id). */
+  key?: string;
   /** Bumped by every Reply press, so the composer takes the focus again. */
   n: number;
 }

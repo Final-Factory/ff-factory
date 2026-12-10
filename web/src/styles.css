@@ -3140,6 +3140,12 @@ button.react-chip:hover {
   height: auto;
 }
 
+/* No glow under the boxes: flat, like the rest of the page. */
+.md-mermaid-diagram svg .node *,
+.md-mermaid-diagram svg .cluster * {
+  filter: none !important;
+}
+
 .md-mermaid-loading {
   padding: var(--s-3);
 }
@@ -8917,136 +8923,316 @@ a.wc-pr:hover {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
   border-right: 1px solid var(--border);
 }
 
 .master-waiting {
   overflow-y: auto;
-  padding: var(--s-3);
+  padding: 0 var(--s-3) var(--s-3);
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
 }
 
+/* The Waiting column's title sits on the same 56 px line as the chat's (.orch-head). */
 .master-head {
-  margin: 0;
-  font-size: var(--fs-md);
-}
-
-.master-lines {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: var(--s-3) var(--s-4);
+  margin: 0 calc(-1 * var(--s-3));
+  padding: 0 var(--s-4);
+  height: 56px;
+  flex: none;
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-lg);
+  font-weight: 650;
+}
+
+/* w8929: the chat's head, as an orchestrator chat's: its name and each project with its state. */
+.master-head-projects {
+  display: flex;
+  flex-wrap: wrap;
   gap: var(--s-3);
-}
-
-.master-empty {
-  margin: auto;
-  max-width: 420px;
-  text-align: center;
-}
-
-.master-line {
-  max-width: 820px;
-}
-
-.master-line.from-person {
-  align-self: flex-end;
-  background: var(--bubble);
-  border-radius: var(--radius-sm);
-  padding: var(--s-2) var(--s-3);
-}
-
-.master-line.for-you {
-  border-left: 3px solid var(--accent);
-  padding-left: var(--s-3);
-}
-
-.master-line.from-notice {
-  color: var(--text-2);
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
   font-size: var(--fs-sm);
 }
 
-.master-line-head {
-  display: flex;
+.master-head-project {
+  display: inline-flex;
   align-items: center;
-  gap: var(--s-2);
-  margin-bottom: 2px;
-  flex-wrap: wrap;
-}
-
-.master-line-text > :first-child {
-  margin-top: 0;
-}
-
-.master-line-text > :last-child {
-  margin-bottom: 0;
-}
-
-.master-project {
-  font-size: var(--fs-xs);
-  font-weight: 650;
-  padding: 1px 7px;
-  border-radius: 9px;
-  background: var(--accent-soft);
-  color: var(--text);
+  gap: 6px;
   white-space: nowrap;
 }
 
-.master-compose,
+.master-head-project.down {
+  color: var(--text-2);
+}
+
+.master-empty {
+  text-align: center;
+  max-width: 440px;
+  margin: 0 auto;
+  line-height: 1.6;
+}
+
+/* The project of a line: the same small pill on every line, the person's and the orchestrators'. */
+.master-project {
+  font-size: var(--fs-xs);
+  font-weight: 650;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  border: 1px solid var(--border-2);
+  color: var(--text-2);
+  white-space: nowrap;
+  line-height: 16px;
+}
+
+/* A line's project, For you tag, time and Reply, in one quiet row over it. */
+.master-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-height: 24px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.master-msg-meta .msg-for-you {
+  margin-bottom: 0;
+}
+
+.master-msg > .master-msg-meta {
+  margin-bottom: var(--s-1);
+}
+
+.master-msg-user .master-msg-meta {
+  padding: 0 6px;
+}
+
+.master-msg.for-you {
+  padding-left: var(--s-3);
+  border-left: 2px solid var(--amber);
+}
+
+/* Reply is always there, quiet until its line is hovered. */
+.master-reply {
+  margin-left: auto;
+  gap: 4px;
+  color: var(--text-3);
+}
+
+.master-msg:hover .master-reply,
+.master-reply:focus-visible {
+  color: var(--text);
+}
+
+.master-quote {
+  pointer-events: none;
+}
+
+/* A harness line: one quiet row, opened for its text. */
+.master-notice {
+  font-size: var(--fs-md);
+  color: var(--text-2);
+  margin: 0 calc(-1 * var(--s-2));
+}
+
+.master-notice > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 6px var(--s-2);
+  border-radius: var(--radius);
+  cursor: pointer;
+  list-style: none;
+}
+
+.master-notice > summary::-webkit-details-marker {
+  display: none;
+}
+
+.master-notice > summary:hover {
+  background: var(--hover);
+}
+
+.master-notice > summary > .icon,
+.master-notice time {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.master-notice-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.master-notice[open] .master-notice-text {
+  white-space: normal;
+}
+
+.master-notice-body {
+  padding: var(--s-1) var(--s-2) var(--s-2) 30px;
+}
+
+/* The question when the router is not sure, and the line after a send: over the box, as wide as it. */
+.master-ask,
+.master-sent {
+  max-width: var(--chat-w);
+  margin: 0 auto var(--s-2);
+  box-sizing: border-box;
+}
+
+.master-composer {
+  padding-top: var(--s-2);
+}
+
+.master-composer > .master-ask,
+.master-composer > .master-sent {
+  width: calc(100% - 2 * var(--s-6));
+}
+
 .master-ask {
-  border-top: 1px solid var(--border);
-  padding: var(--s-2) var(--s-3);
-  padding-bottom: max(var(--s-2), env(safe-area-inset-bottom));
   display: grid;
   gap: var(--s-2);
+  padding: var(--s-3);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  /* The composer box's own corners (.composer-box), so the two read as one stack. */
+  border-radius: 18px;
+  padding: var(--s-3) var(--s-4);
 }
 
-.master-ask p {
-  margin: 0;
+.master-ask-text {
+  display: flex;
+  gap: var(--s-2);
+  align-items: flex-start;
 }
 
-.master-chips {
+.master-ask-text > .icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.master-ask-quote {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.master-ask-choices {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
+  gap: var(--s-2);
+  padding-left: 23px;
 }
 
-.master-chip {
-  border: 1px solid var(--border-2);
-  background: var(--panel);
-  color: var(--text-2);
-  border-radius: 14px;
-  padding: 3px 11px;
+.master-sent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 var(--s-2);
   font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+
+.master-sent .icon {
+  color: var(--green, #3fb950);
+}
+
+/* The composer's "To" chip (w8929): a select dressed as a pill, so a phone gets its own picker. */
+.master-to {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  margin-left: 2px;
+  padding: 0 10px 0 12px;
+  border: 1px solid var(--border-2);
+  border-radius: 999px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  min-width: 0;
   cursor: pointer;
 }
 
-.master-chip.on,
-.master-chip.likely {
-  border-color: var(--accent);
-  color: var(--text);
+.master-to:hover {
+  background: var(--hover);
+}
+
+.master-to.on {
+  border-color: var(--accent-line);
   background: var(--accent-soft);
+  color: var(--text);
 }
 
-.master-input-row {
-  display: flex;
-  gap: var(--s-2);
-  align-items: flex-end;
+.master-to:focus-within {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 1px;
 }
 
-.master-input-row textarea {
-  flex: 1;
-  min-width: 0;
-  resize: vertical;
-  min-height: 44px;
-  max-height: 40vh;
+.master-to.locked {
+  cursor: default;
+}
+
+.master-to.locked select {
+  cursor: default;
+  opacity: 1;
+}
+
+.master-to.locked > .icon {
+  visibility: hidden;
+}
+
+.master-to-label {
+  color: var(--text-3);
+}
+
+.master-to select {
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
   font: inherit;
-  font-size: 16px;
+  font-weight: 600;
+  padding: 0;
+  min-width: 0;
+  max-width: 160px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  outline: none;
+}
+
+.master-to select option {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.master-to > .icon {
+  flex: none;
+  transform: rotate(90deg);
+  color: var(--text-3);
+  pointer-events: none;
+}
+
+/* In the Waiting column the project pill keeps w8925's warm tint; the chat's lines use the quiet one above. */
+.master-waiting .master-project {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--text);
 }
 
 .master-card {
@@ -9056,6 +9242,13 @@ a.wc-pr:hover {
 
 .master-card > p {
   margin: 0;
+}
+
+.master-card .master-line-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
 }
 
 @media (max-width: 899px) {
@@ -9085,6 +9278,38 @@ a.wc-pr:hover {
   .master-switch button.on {
     color: var(--text);
     border-bottom-color: var(--accent);
+  }
+
+  /* The switch over it names the pane: the chat's own head would be a third bar. */
+  .master-chat-head {
+    display: none;
+  }
+
+  /* On a phone the Waiting pane keeps its plain title over the cards (w8925), not the desktop's bar. */
+  .master-waiting {
+    padding-top: var(--s-3);
+  }
+
+  .master-head {
+    margin: 0;
+    padding: 0;
+    height: auto;
+    border-bottom: none;
+    font-size: var(--fs-md);
+  }
+
+  .master-composer > .master-ask,
+  .master-composer > .master-sent {
+    width: calc(100% - 2 * var(--s-2));
+  }
+
+  /* Thumb-sized project buttons. */
+  .master-ask-choices .btn {
+    min-height: 40px;
+  }
+
+  .master-ask-choices {
+    padding-left: 0;
   }
 
   .master-chat,
