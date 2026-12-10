@@ -170,8 +170,10 @@ docs/orchestrators.md, "FFU rows on the same files run at once".
 
 Your branch is checked out from `origin/<branch>`, or from a new branch made from `origin/main`. A local branch that
 holds commits origin lacks is kept as it is. If another slot already has your branch checked out, you get a detached
-checkout at its tip (that slot's own, its unpushed commits included), so two slots never move one branch their own way; push
-it with `git push origin HEAD:<branch>`.
+checkout at its tip (that slot's own, its unpushed commits included), so a take never puts two slots on one branch; push
+it with `git push origin HEAD:<branch>`. Each slot is a clone of its own, so git itself does not stop a `git switch <branch>`
+there: two slots on one branch then move it each their own way, and the second push is refused as not a fast-forward
+(nothing is lost; pull, then push).
 
 A slot is free when (`machine/ffuSlots.ts` `slotFree`):
 - no one holds it, or
@@ -905,15 +907,23 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
      and its record under `repo/worktrees` goes last. A cut between the last two is finished at the next take (`slotRepo.ts`
      `finishConversion`, shared with the game repo's slot repos, w5614); a pointer file left beside a `.git` folder
      (`.git.worktree`, from a run before) is removed before any look at the checkout's changes (`dropLeftoverPointer`), so
-     no rescue takes it for work.
+     no rescue takes it for work. The branch's commits origin lacks are copied into the clone's own objects (a bundle of
+     `<branch> --not --remotes=origin`), so a shared clone made again loses none of them (review of #2066, F4).
    - Each take copies origin's refs from the shared clone into the slot (`fetch --prune` of `refs/remotes/origin/*`, no
-     objects move) and sets the slot's `core.hooksPath` and `core.autocrlf=input` again.
-   - A branch the slot lacks but the shared clone holds (a worktree holder's, from before) is fetched into the slot. A
-     branch another slot is on is fetched from that slot's checkout and checked out detached at its tip.
+     objects move) and sets the slot's `core.hooksPath` and `core.autocrlf=input` again. A take for a new holder writes the
+     slot's whole config again as a fresh clone's, keeping only each branch's upstream on origin (`resetSlotConfig`; review
+     of #2066, F7: a key the last holder set, such as `core.alternateRefsCommand`, would run in the next holder's own git).
+   - A branch the slot lacks but the shared clone holds (a worktree holder's, from before) is fetched into the slot, and the
+     shared clone's copy then moves to `refs/ffu-slot-legacy/<branch>` (`retireLegacyBranch`, also at a conversion), so a
+     later slot follows origin's instead of taking in a stale copy (review of #2066, F6). A rescue branch stays, and so does
+     one a worktree still has checked out. A branch another slot is on is fetched from that slot's checkout, once the pin
+     finds that checkout as FF Factory made it (review of #2066, F3), and checked out detached at its tip.
    - A rescue (w5885) makes its branch in the slot and fetches it into the shared clone, where it is pushed from as
      before; the holder's branch goes back to origin's in the slot and, if it still has one, in the shared clone.
-   - The shared clone keeps every object a slot borrows: `ensureRepo` sets `gc.pruneExpire=never` on it at every take
-     (gc then repacks unreachable objects instead of pruning them). Forced, since workers write that config (w6099).
+   - The shared clone keeps every object a slot borrows: `ensureRepo` sets `gc.pruneExpire=never` on it at every take,
+     before its fetch (gc then repacks unreachable objects instead of pruning them). Forced, since workers write that
+     config (w6099). Deleting the shared clone still loses what only it holds: a commit a slot borrowed and origin no
+     longer has (a force-pushed branch), and a worktree's detached commits from before.
    - The checkout pin (`server/checkoutPin.ts`) accepts the slot's alternates only into `repo/objects`
      (`slotStores`), and the move rescue passes the same (`RescueTarget.stores`).
    The take itself still writes the shared clone (its fetch from origin, a rescue's branch); a worker's git in its slot no

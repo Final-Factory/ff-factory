@@ -2401,6 +2401,114 @@ test('w5616 (review of #2066, F2): a conversion\'s leftover .git.worktree beside
   assert.doesNotMatch(b.said.join(''), /rescue/i, b.said.join(''));
 });
 
+test('w5616 (review of #2066, F4, F6): a converted worktree\'s unpushed commits are copied into the clone\'s own objects, and the shared clone sets its old branches aside', (t) => {
+  const { root, remote } = world(t);
+  const repo = path.join(root, 'ffu-sandboxes', 'repo');
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { remote });
+  const wt = slotCheckout(root, 'slot1');
+  // The layout before w5616, two stopped holders' branches with commits origin lacks kept in the shared clone only.
+  fs.rmSync(wt, { recursive: true, force: true });
+  git(['worktree', 'add', '-q', '--detach', wt, 'origin/main'], repo);
+  const commit = (b: string) => {
+    git(['checkout', '-qb', b], wt);
+    fs.writeFileSync(path.join(wt, `${b}.rs`), `// ${b}\n`);
+    git(['add', '-A'], wt);
+    git(['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', b], wt);
+    return git(['rev-parse', 'HEAD'], wt);
+  };
+  const legacy = commit('legacy');
+  git(['checkout', '-q', '--detach', 'origin/main'], wt);
+  const wip = commit('wip');
+  git(['checkout', '-q', '--detach', 'origin/main'], wt);
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  const b = deps(root, 'bbbb2222', { live: ['bbbb2222'] });
+  assert.equal(takeSlot(b, { branch: 'legacy', remote }), 'slot1');
+  assert.ok(slotIsClone(wt), b.said.join(''));
+  assert.equal(git(['rev-parse', 'HEAD'], wt), legacy);
+  // F4: with the shared clone's objects out of reach, the slot still has the commit it took in, and only that one.
+  const alt = path.join(wt, '.git', 'objects', 'info', 'alternates');
+  const has = (sha: string) => spawnSync('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: wt, env: GIT_ENV }).status === 0;
+  fs.renameSync(alt, `${alt}.off`);
+  assert.ok(has(legacy), 'the branch taken in is the slot\'s own');
+  assert.ok(!has(wip), 'a branch it did not take stays in the shared clone');
+  fs.renameSync(`${alt}.off`, alt);
+  assert.ok(!fs.existsSync(path.join(wt, '.git', 'unpushed.bundle')), 'the bundle is gone');
+  // F6: the shared clone sets the branch taken in aside, so a later slot without it follows origin's; the other stays.
+  assert.notEqual(spawnSync('git', ['rev-parse', '--verify', '-q', 'refs/heads/legacy'], { cwd: repo, env: GIT_ENV }).status, 0, 'legacy left refs/heads');
+  assert.equal(git(['rev-parse', 'refs/ffu-slot-legacy/legacy'], repo), legacy);
+  assert.equal(git(['rev-parse', 'refs/heads/wip'], repo), wip);
+  assert.match(b.said.join(''), /refs\/ffu-slot-legacy\/legacy/);
+});
+
+test('w5616 (review of #2066, F7): a take for a new holder writes the slot\'s git config again, keeping branch upstreams; the same holder\'s take keeps its config', (t) => {
+  const { root, remote } = world(t);
+  const a = deps(root, 'aaaa1111');
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+  const wt = slotCheckout(root, 'slot1');
+  const marker = path.join(root, 'ran');
+  git(['config', 'alias.st', 'status'], wt);
+  git(['config', 'branch.extra.remote', 'origin'], wt);
+  git(['config', 'branch.extra.merge', 'refs/heads/extra'], wt);
+  git(['config', 'branch.odd.remote', path.join(root, 'elsewhere.git')], wt);
+  // The same holder taking its slot back keeps what it set.
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  assert.equal(takeSlot(a, { branch: 'main', remote }), 'slot1');
+  assert.equal(git(['config', '--local', '--get', 'alias.st'], wt), 'status', 'the same holder\'s config stays');
+  assert.doesNotMatch(a.said.join(''), /written again/);
+  git(['config', 'core.alternateRefsCommand', `touch '${marker}'`], wt);
+  git(['config', 'include.path', path.join(root, 'elsewhere.cfg')], wt);
+  assert.deepEqual(releaseSlot(a), ['slot1']);
+  const b = deps(root, 'bbbb2222', { live: ['bbbb2222'] });
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
+  assert.match(b.said.join(''), /git config was written again for its new holder/);
+  const cfg = git(['config', '--file', path.join(wt, '.git', 'config'), '--list']);
+  assert.doesNotMatch(cfg, /alternaterefscommand|include\.path|alias\.st/i, cfg);
+  assert.match(cfg, /^branch\.extra\.merge=refs\/heads\/extra$/m, 'an upstream on origin stays');
+  assert.match(cfg, /^branch\.feat\.remote=origin$/m);
+  assert.doesNotMatch(cfg, /branch\.odd/, 'one elsewhere goes');
+  // The new holder's own plain git runs none of it.
+  git(['fetch', '-q', 'origin'], wt);
+  assert.ok(!fs.existsSync(marker), 'the last holder\'s command did not run');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'feat@{upstream}'], wt), 'origin/feat');
+});
+
+test('w5616 (review of #2066, F3): a peer slot whose checkout the pin warns about is not fetched from; its branch is taken at origin\'s tip', (t) => {
+  const { root, remote } = world(t);
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { branch: 'feat', remote });
+  const wa = slotCheckout(root, 'slot1');
+  fs.writeFileSync(path.join(wa, 'more.rs'), '// more\n');
+  git(['add', '-A'], wa);
+  git(['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'more'], wa);
+  // slot1 now borrows objects from another worker's clone too.
+  const other = path.join(root, 'other.git');
+  git(['init', '-q', '--bare', other]);
+  fs.appendFileSync(path.join(wa, '.git', 'objects', 'info', 'alternates'), `${path.join(other, 'objects').replace(/\\/g, '/')}\n`);
+  const b = deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'] });
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot2');
+  assert.match(b.said.join(''), /feat's tip was not read from slot1/);
+  assert.equal(git(['rev-parse', 'HEAD'], slotCheckout(root, 'slot2')), git(['rev-parse', 'refs/heads/feat'], remote));
+});
+
+test('w5616 (review of #2066, F4): the shared clone\'s gc.pruneExpire is forced to never before its fetch', (t) => {
+  const { root, remote } = world(t);
+  const repo = path.join(root, 'ffu-sandboxes', 'repo');
+  const a = deps(root, 'aaaa1111');
+  takeSlot(a, { remote });
+  git(['config', 'gc.pruneExpire', 'now'], repo);
+  const calls: string[] = [];
+  const real = a.git;
+  a.git = (args, cwd, env) => {
+    if (cwd && path.resolve(cwd) === path.resolve(repo)) calls.push(args.join(' '));
+    return real(args, cwd, env);
+  };
+  takeSlot(a, { branch: 'feat', remote });
+  const set = calls.indexOf('config --local gc.pruneExpire never');
+  const fetch = calls.findIndex((c) => c.startsWith('fetch --prune'));
+  assert.ok(set >= 0 && fetch > set, calls.join('\n'));
+});
+
 // w8942: on m3 every low pass took a released slot's target whole (15.0, 12.8, 9.7 GB on 2026-12-07) and each next take built
 // cold, writing 12 to 22 GB within the hour (w8725). Above the critical line a released target is now trimmed to the cap.
 test('w8942: a low pass above the critical line trims a released target (stale units, idle incremental) and never takes it whole', async (t) => {
