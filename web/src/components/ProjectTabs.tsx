@@ -24,7 +24,8 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const admin = useStore((s) => !!s.tabsAdmin);
   // w8937: who manages the portal itself sees the bar and All projects even with one project: the portal's settings are there.
   const portal = useStore((s) => !!s.tabsPortal);
-  // In web/src/master.ts, so the All projects view of a person with no project can open the form too (w8938).
+  // In web/src/master.ts: the All projects view of a person with no project opens the same form in its own page, and
+  // only one of the two is open at a time (w8938).
   const adding = useAddingProject();
   const setAdding = setAddingProject;
   const masterOpen = useMasterOpen();
@@ -68,7 +69,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
               title="Add a project"
               aria-label="Add a project"
               data-testid="project-tab-add"
-              onClick={() => setAdding(!adding)}
+              onClick={() => setAdding(adding === 'bar' ? false : 'bar')}
             >
               +
             </button>
@@ -90,10 +91,11 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
         </nav>
       )}
       {bar && portal && settingsOpen && <PortalSettingsModal onClose={() => setPortalSettingsOpen(false)} />}
-      {bar && adding && (
+      {bar && adding === 'bar' && (
         <div className="project-add-pop" role="dialog" aria-label="Add a project">
           <h3>New project</h3>
           <NewProjectForm
+            autoFocus
             onCancel={() => setAdding(false)}
             onAdded={(p) => {
               setAdding(false);

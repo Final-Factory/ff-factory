@@ -155,6 +155,9 @@ test.describe('the All projects view with nothing in it', () => {
     await open(page);
     await toWaiting(page);
     await expect(page.getByTestId('master-card-final-factory-w112')).toBeVisible();
+    // The count stands on the title, and on a phone on the switch: there it is the only sign of it while the chat is shown.
+    const sw = page.getByTestId('master-waiting-switch');
+    await expect((await sw.isVisible()) ? sw.locator('.wp-count') : page.getByTestId('master-count')).toHaveText('1');
     await expect(page.getByTestId('master-none')).toHaveCount(0);
     await expect(page.getByTestId('master-unread')).toHaveText('Wingman is not running. What waits on you there shows once it answers.');
     await expectNoHorizontalOverflow(page);
@@ -181,13 +184,43 @@ test.describe('the All projects view with nothing in it', () => {
     const chat = page.getByRole('tab', { name: 'Chat' });
     if (await chat.isVisible()) await chat.click();
 
-    // The way on is a button in the screen itself: it opens the form of the bar's +.
+    // The way on is a button in the screen itself, and the form opens where it was pressed, not under the bar's +.
     await start.getByTestId('master-add-project').click();
-    await expect(page.getByRole('dialog', { name: 'Add a project' })).toBeVisible();
+    const form = start.getByTestId('master-add-form');
+    await expect(form.getByLabel('Project name')).toBeFocused();
+    await expect(page.getByRole('dialog', { name: 'Add a project' })).toHaveCount(0);
     // The form has its own button; the screen's is back when the form is closed.
     await expect(start.getByTestId('master-add-project')).toHaveCount(0);
-    await page.getByRole('dialog', { name: 'Add a project' }).getByRole('button', { name: 'Cancel' }).click();
+    await expectNoHorizontalOverflow(page);
+    await form.getByRole('button', { name: 'Cancel' }).click();
     await expect(start.getByTestId('master-add-project')).toBeVisible();
+    // The bar's + opens the same form under itself, and the screen then offers no second one.
+    await page.getByTestId('project-tab-add').click();
+    await expect(page.getByRole('dialog', { name: 'Add a project' })).toBeVisible();
+    await expect(start.getByTestId('master-add-project')).toHaveCount(0);
+    await expect(start.getByTestId('master-add-form')).toHaveCount(0);
+    await expectNoHorizontalOverflow(page);
+    await page.getByTestId('project-tab-add').click();
+    await expect(start.getByTestId('master-add-project')).toBeVisible();
+  });
+
+  test('one project: the screen and the box name it, and there is no project to pick', async ({ page }) => {
+    await page.route('**/api/projects', async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const res = await route.fetch();
+      const body = (await res.json()) as { projects: { id: string }[] };
+      await route.fulfill({ response: res, json: { ...body, projects: body.projects.filter((p) => p.id === 'final-factory') } });
+    });
+    await reads(page, { ff: 'empty', wingman: 'empty' });
+    // The portal's admin sees the bar and All projects with one project too.
+    await signIn(page, 'boss', 'e2e-password-975');
+    await page.goto('/');
+    await page.getByTestId('project-tab-all').click();
+    const start = page.getByTestId('master-empty');
+    await expect(start.getByRole('heading', { name: 'What should Final Factory work on?' })).toBeVisible();
+    await expect(page.locator('.master-composer').locator(BOX)).toHaveAttribute('data-placeholder', 'Message Final Factory');
+    // "To Any project" beside a box that names the one project had nothing to pick.
+    await expect(page.getByTestId('master-to')).toHaveCount(0);
     await expectNoHorizontalOverflow(page);
   });
 });

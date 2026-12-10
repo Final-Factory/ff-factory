@@ -236,10 +236,12 @@ it.
   When no project answers, `noneAnswers` says so in place of the invitation; the box stays (a draft is never taken
   from under the person, and a deploy makes this state for some seconds), `masterPlaceholder` makes it read "No project
   is answering yet", and a send comes back to it with the reason. A login with no project reads "No project yet" and
-  gets no box; who may add a project gets `master-add-project`, which opens the form of the bar's + (`setAddingProject`
-  in web/src/master.ts). The Waiting list with no card is `waitingNone`: "Nothing waits on you" is said only of
-  projects whose read answered (reading, clear, partial, unread): the green check when all did, a plain check when
-  some did, amber when none did. `unreadNote` stands under the cards when another project could not be read. On a
+  gets no box; who may add a project gets `master-add-project`, which opens the bar's form in the page itself, where
+  it was pressed (`master-add-form`; `setAddingProject` in web/src/master.ts keeps it and the bar's + from both being
+  open). With one project the box names it and the To pill, with nothing to pick, is not shown. The Waiting list with
+  no card is `waitingNone`: "Nothing waits on you" is said only of projects whose read answered (reading, clear,
+  partial, unread): the green check when all did, a plain check when some did or there is no project, amber when none
+  did. The count of cards stands on the title and on the phone's switch in the project's own amber badge (`wp-count`). `unreadNote` stands under the cards when another project could not be read. On a
   phone, where the chat's head is hidden, `master-down` names the project that does not answer, and the pane's own
   "Waiting on you" title is kept for a screen reader only, since the switch over it says the same.
   e2e/masterEmpty.spec.ts.

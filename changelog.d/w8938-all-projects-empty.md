@@ -11,9 +11,13 @@
 - On a phone the chat says which project is not running (the bar that names it is hidden there). When no project
   answers, the chat says so instead of asking for a message nobody can take: the box stays, reads "No project is
   answering yet", and a message sent then comes back to it.
-- A login that holds no project reads "No project yet". Who may add one gets an "Add a project" button that opens the
-  form of the bar's +; nobody gets a message box that goes nowhere. With one project the box reads "Message Final
-  Factory".
+- A login that holds no project reads "No project yet". Who may add one gets an "Add a project" button, and the form
+  opens right where it was pressed; nobody gets a message box that goes nowhere. With one project the box reads
+  "Message Final Factory", and the "To" pill, which had nothing to pick then, is gone.
+- A question waiting on you shows its count in the project's amber badge on the "Waiting on you" title, and on a phone
+  on the switch, where a grey "(1)" was the only sign of it.
+- The new project form: its example names read "e.g. Legal" (they looked like values already filled in), the name
+  field has the cursor when the form opens, and on a phone the form under the bar's + has the same edge on both sides.
 - On a phone the Waiting pane no longer repeats "Waiting on you" under the switch that already says it, and the first
   screen's heading breaks into two even lines (it left "on?" alone on the second).
 - The running project now reads brighter than the stopped one in the chat's head (it was the other way round), and the

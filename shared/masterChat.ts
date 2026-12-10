@@ -224,8 +224,9 @@ export interface WaitingNone {
  */
 export function waitingNone(projects: readonly ReadProject[], known = true): WaitingNone {
   if (!known || projects.some((p) => !p.loaded)) return { tone: 'reading', title: 'Reading your projects…', note: '' };
-  // No project: nothing waits, and no project is said to be watched.
-  if (!projects.length) return { tone: 'clear', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };
+  // No project: nothing waits, and no project is said to be watched. The plain check: the green one is for projects
+  // that answered.
+  if (!projects.length) return { tone: 'partial', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' };
   const down = unreadSentence(projects);
   if (!down) return { tone: 'clear', title: 'Nothing waits on you', note: `Questions, approvals and permission prompts from ${projects.length === 1 ? projects[0].name : 'every project'} land here the moment an agent asks.` };
   const read = projects.filter((p) => !p.error).map((p) => p.name);

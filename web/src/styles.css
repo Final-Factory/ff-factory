@@ -1867,7 +1867,8 @@ select.input {
 }
 
 .orch-empty p {
-  text-wrap: pretty;
+  /* Even lines: "pretty" still left a lone "A" at a line's end (w8938's second critic). */
+  text-wrap: balance;
   color: var(--text-2);
   margin: 0 auto var(--s-6);
   max-width: 460px;
@@ -9047,6 +9048,19 @@ a.wc-pr:hover {
   width: min(360px, calc(100vw - 2 * var(--s-2)));
 }
 
+/* On a phone the form takes the bar's width, with the same edge on both sides (w8938: it stood 8 px from the left and 22 px
+   from the right). */
+@media (max-width: 480px) {
+  .project-add-pop {
+    right: var(--s-2);
+    width: auto;
+  }
+
+  .project-add-pop .project-new {
+    max-width: none;
+  }
+}
+
 .project-add-pop h3 {
   margin: 0 0 var(--s-2);
   font-size: var(--fs-md);
@@ -9173,6 +9187,7 @@ a.wc-pr:hover {
   flex: none;
   display: flex;
   align-items: center;
+  gap: var(--s-2);
   border-bottom: 1px solid var(--border);
   font-size: var(--fs-lg);
   font-weight: 650;
@@ -9211,6 +9226,25 @@ a.wc-pr:hover {
 /* w8938: the chat with nothing in it is the project chat's own first screen (.orch-empty). */
 .master-start {
   margin-top: 8vh;
+}
+
+/* The "new project" form in the page itself, where its button was pressed (the bar's + opens the same form under itself). */
+.master-add {
+  max-width: calc(360px + 2 * var(--s-3));
+  margin: 0 auto;
+  padding: var(--s-3);
+  text-align: left;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+/* The form's own small notes, not the first screen's centred paragraph. */
+.master-add p {
+  max-width: none;
+  margin: 0;
+  color: var(--text-3);
+  text-wrap: wrap;
 }
 
 /* The Waiting list with no card: the project's own "Nothing waits on you" (.wp-empty). The green check is kept for
@@ -9712,6 +9746,15 @@ a.wc-pr:hover {
   .master-switch button.on {
     color: var(--text);
     border-bottom-color: var(--accent);
+  }
+
+  .master-switch .wp-count {
+    margin-left: 2px;
+  }
+
+  /* Room for a second line in the box before the first screen has to scroll (w8938's critic: a 10 px scroll). */
+  .master-start {
+    margin-top: 3vh;
   }
 
   /* The switch over it names the pane: the chat's own head would be a third bar. */

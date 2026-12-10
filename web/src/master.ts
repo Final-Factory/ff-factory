@@ -364,9 +364,11 @@ export const useMasterOpen = () =>
 
 // ---- w8938: the bar's "new project" form, opened by its + and by the All projects view of a person with no project.
 
-let addingProject = false;
+/** Where the form is open: under the bar's + ('bar'), or in the All projects page, where its own button was pressed ('page'). */
+export type AddingProject = false | 'bar' | 'page';
+let addingProject: AddingProject = false;
 const addingListeners = new Set<() => void>();
-export function setAddingProject(v: boolean) {
+export function setAddingProject(v: AddingProject) {
   if (v === addingProject) return;
   addingProject = v;
   for (const l of addingListeners) l();

@@ -63,7 +63,7 @@ export const slugOf = (name: string) =>
  * w8913 S2c: the admin's new project: a name, and the id its address and folder take (made from the name until edited).
  * The project's cell is made on the server; its tab says it is not running until the cell answers.
  */
-export function NewProjectForm({ onAdded, onCancel }: { onAdded: (p: AdminProject) => void; onCancel?: () => void }) {
+export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: AdminProject) => void; onCancel?: () => void; autoFocus?: boolean }) {
   const [name, setName] = useState('');
   const [id, setId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -101,11 +101,11 @@ export function NewProjectForm({ onAdded, onCancel }: { onAdded: (p: AdminProjec
     >
       <label>
         <span>Name</span>
-        <input className="input input-sm" placeholder="Legal" aria-label="Project name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+        <input className="input input-sm" placeholder="e.g. Legal" aria-label="Project name" autoFocus={autoFocus} value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
       </label>
       <label>
         <span>Id</span>
-        <input className="input input-sm mono" placeholder="legal" aria-label="Project id" value={slug} maxLength={22} onChange={(e) => setId(e.target.value.toLowerCase())} />
+        <input className="input input-sm mono" placeholder="e.g. legal" aria-label="Project id" value={slug} maxLength={22} onChange={(e) => setId(e.target.value.toLowerCase())} />
       </label>
       <label className="check">
         <input type="checkbox" checked={remote} onChange={(e) => setRemote(e.target.checked)} /> It is a portal already running on another computer

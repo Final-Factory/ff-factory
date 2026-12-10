@@ -251,8 +251,8 @@ test('waitingNone: "nothing waits on you" is said only of projects that answered
   // A person who holds no project has nothing waiting either.
   assert.equal(clear.note, 'Questions, approvals and permission prompts from every project land here the moment an agent asks.');
   assert.equal(waitingNone([up('Wingman')]).note, 'Questions, approvals and permission prompts from Wingman land here the moment an agent asks.');
-  // No project: nothing waits, and no project is said to be watched.
-  assert.deepEqual(waitingNone([]), { tone: 'clear', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' });
+  // No project: nothing waits, and no project is said to be watched (the plain check, not the green one).
+  assert.deepEqual(waitingNone([]), { tone: 'partial', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' });
   // One answered, one did not: the claim names the one that answered, and the other is named with what happens next.
   const partial = waitingNone([up('Final Factory'), stopped('Wingman')]);
   assert.deepEqual(partial, { tone: 'partial', title: 'Nothing waits on you in Final Factory', note: 'Wingman is not running. What waits on you there shows once it answers.' });

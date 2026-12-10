@@ -11,7 +11,8 @@ import { projectApi } from '../base';
 import { aimSend, answerAsk, beginSend, decideIntake, dropSend, readAll, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
-import { startReply, switchProject, toast, useStore } from '../store';
+import { refreshTabs, startReply, switchProject, toast, useStore } from '../store';
+import { NewProjectForm } from './Projects';
 import { fmtClock, fmtDivider } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
@@ -49,14 +50,17 @@ export function MasterView() {
           Chat
         </button>
         <button type="button" role="tab" aria-selected={pane === 'waiting'} className={pane === 'waiting' ? 'on' : ''} onClick={() => setPane('waiting')} data-testid="master-waiting-switch">
-          Waiting on you{cards.length ? ` (${cards.length})` : ''}
+          {/* The project's own amber count (.wp-count): on a phone it is the only sign of a question while the chat is shown. */}
+          Waiting on you{cards.length ? <>{' '}<span className="wp-count">{cards.length}</span></> : null}
         </button>
       </div>
       <section className={`master-chat${pane === 'chat' ? ' shown' : ''}`} aria-label="Chat with every project">
         <MasterChat projects={projects} known={known} />
       </section>
       <section className={`master-waiting${pane === 'waiting' ? ' shown' : ''}`} aria-label="Waiting on you in every project" data-testid="master-waiting">
-        <h2 className="master-head">Waiting on you</h2>
+        <h2 className="master-head">
+          Waiting on you{cards.length ? <>{' '}<span className="wp-count" data-testid="master-count">{cards.length}</span></> : null}
+        </h2>
         {/* w8938: the project's own "Nothing waits on you" (WaitingPanel), said only of the projects that answered. */}
         {cards.length === 0 ? (
           <div className={`wp-empty master-none ${nothing.tone}`} data-testid="master-none">
@@ -142,7 +146,8 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   const placeholder = useMemo(() => masterPlaceholder(projects), [projects]);
   // A login with no project has nobody to write to: the first screen says how to get one, and no box asks for a message.
   const nobody = known && projects.length === 0;
-  // The bar's form is open over the first screen: its own button is the one to press.
+  // Where the "new project" form is open: in this page ('page') or under the bar's + ('bar'). The screen's own button
+  // shows for neither.
   const adding = useAddingProject();
   // Whose orchestrator is at work, said under the last line as the project chat says "Working" (w8938).
   const working = projects.filter((p) => atWork(p) === 'working').map((p) => p.name);
@@ -242,7 +247,8 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
   };
   const reply = useCallback((l: ForMeLine, pid: string, pname: string) => startReply(CHAT_ID, { seq: l.seq, from: `${pname}'s orchestrator`, excerpt: glance(splitForYou(l.text).text), key: pid }), []);
 
-  // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled.
+  // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled. With one
+  // project there is nothing to pick, and the box names it: no chip.
   const replyKey = useStore((s) => s.replying[CHAT_ID]?.key);
   const shown = replyKey ?? to;
   const toChip = (
@@ -328,9 +334,22 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
                     <>
                       <h1>No project yet</h1>
                       <p>{mayAdd ? 'Each project has its own orchestrator, and every one of yours answers here.' : 'You hold no project in this portal yet. Once an owner or the admin adds you to one, its orchestrator answers here.'}</p>
-                      {/* The bar's own + form, opened from here: nobody has to find a 10 px + to get on. */}
-                      {mayAdd && !adding ? (
-                        <button type="button" className="btn btn-primary" onClick={() => setAddingProject(true)} data-testid="master-add-project">
+                      {/* The bar's own form, opened here, where the button was pressed: nobody has to find a 10 px + to
+                          get on, or look for the form under it at the other end of the page. */}
+                      {mayAdd && adding === 'page' ? (
+                        <div className="master-add" role="group" aria-label="Add a project" data-testid="master-add-form">
+                          <NewProjectForm
+                            autoFocus
+                            onCancel={() => setAddingProject(false)}
+                            onAdded={(p) => {
+                              setAddingProject(false);
+                              refreshTabs();
+                              switchProject(`/p/${p.id}/`);
+                            }}
+                          />
+                        </div>
+                      ) : mayAdd && !adding ? (
+                        <button type="button" className="btn btn-primary" onClick={() => setAddingProject('page')} data-testid="master-add-project">
                           Add a project
                         </button>
                       ) : null}
@@ -416,7 +435,7 @@ function MasterChat({ projects, known }: { projects: MasterProject[]; known: boo
             <Icon name="check" size={12} /> {sent}
           </p>
         )}
-        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={toChip} />}
+        {nobody ? null : <Composer target={target} size="large" placeholder={placeholder} prefill={prefill} onPrefillUsed={clearPrefill} autoFocus tools={projects.length > 1 ? toChip : undefined} />}
       </div>
     </>
   );
