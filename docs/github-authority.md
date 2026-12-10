@@ -59,26 +59,31 @@ Reads stay open to everyone: `gh pr view`, `gh pr checks`, `ff-pr status`, `gh a
 
 ## What this does not stop
 
-The guard is a seatbelt, not a security boundary (its own header says so). Here is what still gets past it until the
-credential and GitHub sides below are done:
+The guard is a seatbelt, not a security boundary (its own header says so). Here is what still gets past it.
+
+**Ben's decision (2026-12-10 12:52 UTC, on w8934's card):** a member's worker keeps the machine's own GitHub login, and
+the portal's command checks stand ("Keep the machines' own login and rely on the portal's command checks."), and `main`
+gets no ruleset for now ("No ruleset for now."). So the credential and GitHub-side fixes below are not built; they are
+what to reach for if that changes. A person with no portal login (a player through FFBox, a Discord user) holds no owner
+role, so a worker they drove counts as a member's (Ben, same card: "yes. only people give logins can access this portal").
 
 - **The credential.** A member's run holds an owner's GitHub token: the machine's gh login, or the vault token it was
   given. Code the worker runs (a node or python script, a build step, a test, a curl the guard does not recognise) can use
   that token directly. The real fix is a token that cannot write the repo: an organisation GitHub App installation token
-  minted without ff-factory, or each member's own token. Both need Ben's decision and a secret (asked on w8934's card).
+  minted without ff-factory, or each member's own token. Both need a secret; not chosen for now (above).
 - **GitHub's own rules.** `main` has no branch protection and no ruleset (read 2026-12-09:
   `repos/Final-Factory/ff-factory/rulesets` is empty and `branches/main/protection` is 404). A ruleset requiring a PR and
-  blocking force pushes and deletion is an owner's act on GitHub (asked on the same card).
+  blocking force pushes and deletion is an owner's act on GitHub; not chosen for now (above).
 - **Code the worker runs.** A script (node's `fetch`, python's `requests`), a build step or a test can do what the commands
   above cannot. The guard reads commands, not programs.
 - **Spellings it cannot read.** A command assembled at run time and then run: `eval "$x"`, `bash -c "$x"`, `iex $x`, a
   decoded string piped to a shell, a script file it writes and runs, an alias or function from an earlier command. Two
   reviews found many such spellings; each one found is refused and tested, but the list cannot be complete. Only the token
-  and the ruleset below close them.
+  and the ruleset (not chosen for now) would close them.
 - **The daemon's own pushes.** When a worker stops, the daemon saves its unpushed commits by pushing the branch to the
   clone's `origin` (machine/saveWork.ts, switchBranch.ts, moveRescue.ts). A member's worker that cloned FF Factory's
   repository itself gets its feature branch saved there. A branch alone changes nothing on `main`: a PR or a merge of it
-  is refused above, and the ruleset below would refuse a push to `main`.
+  is refused above, and a ruleset (not chosen for now) would refuse a push to `main`.
 - **Standing agents** (the scheduled ones in server/standing.ts) are not given the rule. They run for the system payer.
 - **One OS user per machine.** A worker can read another worker's environment or files on the same machine.
 - **A portal restart** forgets which live processes were started with the right and who has messaged each session. A member
