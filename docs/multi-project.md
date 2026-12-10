@@ -850,9 +850,14 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
       in forgets them all.
     - The project's whole state is kept in memory the same way (`keptPages`): the tab left puts its live state there,
       and once the tab bar is known the page reads every other tab's saved copy from IndexedDB ahead. `boot()` draws a
-      kept state in the same task as the click. Before this it waited for IndexedDB: the live tabs probe on 3c0d870 had a
-      tab opened again up 330-400 ms after its click, the boot's `PAGE_CACHE_READ_WAIT_MS` (400 ms) for its saved copy.
-      Only a project this browser never opened waits for its first state.
+      kept state in the same task as the click, where it used to wait for IndexedDB first (`PAGE_CACHE_READ_WAIT_MS`,
+      up to 400 ms). Only a project this browser never opened waits for its first state. The wait was not most of the
+      time, though: the live tabs probe had Final Factory's tab opened again up 401/408 ms (desktop/phone) after its
+      click on 3c0d870 and still 340/305 ms on 080b8ae, which draws without it. The rest is the page itself: the
+      `ProjectPage` is mounted again and draws the whole state (5.5 MB, 410 sessions for the probe's login), and the
+      portal's `page socket ready` lines for that run's first loads had its render at 531-648 ms. *(measured: the probe's
+      lines and the portal journal, 2026-12-10; that the draw is the rest is inferred.)* The tabs probe prints the
+      page's own clock beside its own since then ("in the page, on screen N ms after the click").
     - The tab bar stays mounted. The project's page (`App.tsx` `ProjectPage`) is keyed on the project, so no view
       keeps one project's scroll place, open card or draft box in the next.
     - A read of the old project still on its way never settles and is aborted (`web/src/api.ts` `request`), so its
