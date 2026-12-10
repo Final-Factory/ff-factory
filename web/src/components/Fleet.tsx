@@ -292,7 +292,7 @@ function CallButton({ call, onGo }: { call: SlotCall; onGo: () => void }) {
 }
 
 /** A place row: the state dot, the label (with a FREE badge or the Unity mark), and a line under it. */
-function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, onClick, testId }: { glance: Glance; title: string; unused: boolean; free?: boolean; unity?: { tone: Tone; label: string }; sub: ReactNode; active: boolean; hint: string; onClick: () => void; testId: string }) {
+function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, onClick, testId }: { glance: Glance; title: string; unused: boolean; free?: boolean; unity?: { tone: Tone; label: string; /** Say the state in words ("Unity off"), on a free row too. */ words?: boolean }; sub: ReactNode; active: boolean; hint: string; onClick: () => void; testId: string }) {
   return (
     <button className={`row place fl-place${active ? ' active' : ''}${g.attention ? ' has-attn' : ''}`} onClick={onClick} title={`${title}\n${hint}`} aria-current={active ? 'page' : undefined} data-testid={testId}>
       <span className="row-icon">
@@ -302,9 +302,9 @@ function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, o
         <span className="fl-place-title">
           <span className={`row-title${unused ? ' is-unused' : ''}`}>{title}</span>
           {free && <span className="fl-free">FREE</span>}
-          {unity && !free && (
-            <span className={`fl-unity tone-${unity.tone}`} title={unity.label}>
-              Unity
+          {unity && (unity.words || !free) && (
+            <span className={`fl-unity${unity.words ? ' fl-unity-words' : ''} tone-${unity.tone}`} title={unity.label}>
+              {unity.words ? unity.label : 'Unity'}
             </span>
           )}
         </span>
@@ -328,6 +328,12 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: Fleet
   const calls = call && call.kind !== 'watch'; // w1599: a view you may watch calls nobody
   const g: Glance = calls && placeGlance.tone !== 'red' && placeGlance.tone !== 'amber' ? { ...placeGlance, tone: 'grey', label: 'Asked you', progress: false } : placeGlance;
   const unityAbout = /^Unity/.test(g.label);
+  // The Overview and a computer's page say the editor's state in words at the row's end, where a phone never cuts it; the
+  // narrow sidebar keeps its one-word mark, its colour the state (w8938: a fresh critic could not tell what a grey "UNITY"
+  // claimed beside "Unity off", and a phone cut those words off the line under it). A row whose own state says it
+  // ("Unity blocked") carries no second mark.
+  const board = variant === 'board';
+  const unity = sb.status === 'ready' && !light && !(board && unityAbout) ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity], words: board } : undefined;
   const free = sb.free && !calls;
   // The label is the sandbox's name (w575); what it is doing is its live agents' titles, Working first.
   const title = sb.id;
@@ -339,7 +345,7 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: Fleet
       title={title}
       unused={free}
       free={free}
-      unity={sb.status === 'ready' && !light ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity] } : undefined}
+      unity={unity}
       sub={
         <>
           {!free && (
@@ -358,7 +364,6 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: Fleet
           )}
           {/* w6993: a light agent folder has no branch and no editor: no empty field between two dots, no "Unity off". */}
           {sb.branch && <span className="mono fl-branch">{sb.branch}</span>}
-          {variant === 'board' && sb.status === 'ready' && !unityAbout && !light && <span className={`tone-${unityTone(sb.unity)}`}>{sb.branch || !free ? ' · ' : ''}{unityLabel[sb.unity]}</span>}
         </>
       }
       active={sel.sandbox === sb.key && !sel.sessionId}

@@ -432,6 +432,15 @@ test("fleet: a computer's page is titled with its name, and lists its sandboxes 
   await expect(places.getByTestId('fl-sandbox-row')).toHaveCount(2);
   await expect(places.getByTestId('fl-sandbox-lothdesktop/sb1')).toContainText('Nightly e2e: Windows leg');
   await expect(places.getByTestId('fl-sandbox-lothdesktop/sb2').locator('.fl-free')).toBeVisible();
+  // The editor's state stands in words at each row's end, the free one's too, where a phone does not cut it; the line
+  // under the name no longer repeats it (a critic: a grey "UNITY" beside "Unity off" claimed nothing a person could read).
+  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb1').locator('.fl-unity')).toHaveText('Unity running');
+  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb2').locator('.fl-unity')).toHaveText('Unity off');
+  for (const sb of ['sb1', 'sb2']) {
+    const row = places.getByTestId(`fl-sandbox-lothdesktop/${sb}`).getByTestId('fl-sandbox-row');
+    await expect(row.locator('.row-sub')).not.toContainText('Unity');
+    expect(await row.locator('.fl-unity').evaluate((e) => e.scrollWidth <= e.clientWidth + 1), `${sb}: its editor state is cut`).toBe(true);
+  }
   await expectNoHorizontalOverflow(page);
   await proof(page, 'computer-page');
   // A row opens the sandbox's own page.
