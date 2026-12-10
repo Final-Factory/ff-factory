@@ -88,8 +88,10 @@ test('global notices sit above the page, in the layout: opaque, one line, full t
   // Dismissed: gone, and the page moves back up.
   await bar.getByRole('button', { name: 'Dismiss' }).click();
   await expect(page.locator('.gbar')).toHaveCount(0);
+  // Right under the project tabs, if this login has them (46 px tall on a phone, w8984), else at the top.
+  const tabs = await page.getByTestId('project-tabs').boundingBox();
   const top = (await page.locator(HEADERS).first().boundingBox())!.y;
-  expect(top).toBeLessThan(40);
+  expect(top).toBeLessThan((tabs ? tabs.y + tabs.height : 0) + 4);
 });
 
 test('a dry run (FFSB_DRY_RUN=1) says so above every page, and cannot be dismissed', async ({ authed: page }) => {
