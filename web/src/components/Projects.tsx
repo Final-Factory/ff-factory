@@ -39,7 +39,7 @@ export function NoAccess() {
         ) : (
           <p className="dim">You have no projects yet. Ask the portal's admin to add you to one.</p>
         )}
-        <button type="button" onClick={() => void logout()}>
+        <button type="button" className="btn btn-outline" onClick={() => void logout()}>
           Sign out
         </button>
       </div>
