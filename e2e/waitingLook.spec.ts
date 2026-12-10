@@ -286,9 +286,10 @@ test('w8983: a long line in the All projects chat says it was cut and shows the 
   const line = page.getByTestId('master-line-wingman-7');
   await expect(line).toContainText('The long report.');
   await expect(line).not.toContainText('THE END OF THE REPORT');
-  await expect(line.getByTestId('master-cut')).toHaveText(`Cut at 8,000 of ${whole.length.toLocaleString('en-US')} characters. Show the whole message`);
-  await line.getByTestId('master-cut').scrollIntoViewIfNeeded();
+  // The line's end in view: there the note says it was cut.
+  await line.evaluate((e) => e.scrollIntoView({ block: 'end' }));
   await shot(page, 'master-cut');
+  await expect(line.getByTestId('master-cut')).toHaveText(`Cut at 8,000 of ${whole.length.toLocaleString('en-US')} characters. Show the whole message`);
   await line.getByTestId('master-cut-whole').click();
   await expect(line).toContainText('THE END OF THE REPORT');
   await expect(line.getByTestId('master-cut')).toHaveCount(0);

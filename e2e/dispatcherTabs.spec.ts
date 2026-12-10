@@ -258,6 +258,9 @@ test.describe('with nothing waiting on anyone', () => {
     await page.goto('/#/dispatcher/waiting');
     const tab = page.getByTestId('waiting-tab');
     const title = tab.getByTestId('waiting-summary');
+    await expect(title).toBeVisible();
+    const shots = process.env.WAITING_SHOTS; // stills for a design review (w8983)
+    if (shots) await page.screenshot({ path: `${shots}/empty-tab-${isMobile(page) ? 'phone' : 'desktop'}.png` });
     await expect(title).toHaveText('Nothing waits on you');
     await expect(tab).toHaveClass(/wp-empty/);
     await expect(tab.locator('.wp-empty-icon')).toBeVisible();
@@ -276,6 +279,8 @@ test.describe('with nothing waiting on anyone', () => {
     const tabMark = await mark(tab);
     await page.goto('/#/waiting');
     const panel = page.getByTestId('wp-empty');
+    await expect(panel).toBeVisible();
+    if (shots) await page.screenshot({ path: `${shots}/empty-panel-${isMobile(page) ? 'phone' : 'desktop'}.png` });
     await expect(panel.locator('strong')).toHaveText('Nothing waits on you');
     expect(await mark(panel)).toEqual(tabMark);
   });

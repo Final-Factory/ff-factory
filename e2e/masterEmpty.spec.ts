@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { BOX, boxText, expect, expectNoHorizontalOverflow, signIn, test } from './fixtures.ts';
+import { BOX, boxText, expect, expectNoHorizontalOverflow, isMobile, signIn, test } from './fixtures.ts';
 
 // A login of e2e/server.ts (importing it would start a server): a member of Final Factory and of Wingman.
 const JUGGLER = 'juggler';
@@ -77,6 +77,8 @@ test.describe('the All projects view with nothing in it', () => {
     const none = page.getByTestId('master-none');
     await expect(none).toHaveClass(/\bclear\b/);
     await expect(none.locator('strong')).toHaveText('Nothing waits on you');
+    const shots = process.env.WAITING_SHOTS; // stills for a design review (w8983)
+    if (shots) await page.screenshot({ path: `${shots}/empty-master-${isMobile(page) ? 'phone' : 'desktop'}.png` });
     await expect(page.getByTestId('master-down')).toHaveCount(0);
     // On a phone the switch names the pane, so the pane's own title is not drawn a second time under it.
     const title = await page.locator('.master-waiting .master-head').boundingBox();
