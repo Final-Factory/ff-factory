@@ -9987,3 +9987,28 @@ a.wc-pr:hover {
   font-size: var(--fs-lg);
   color: var(--text);
 }
+
+/* w8984: an address naming a request the page does not hold says so above the list. */
+.request-not-found {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-3);
+  margin: var(--s-3) var(--s-4) 0;
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--border-2);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.request-not-found p {
+  flex: 1 1 200px;
+  margin: 0;
+}
+
+.request-not-found b {
+  color: var(--text);
+}
