@@ -251,3 +251,36 @@ test('the hub sends each cell what it is lent: a change goes out, the same list 
   assert.ok(!all.includes(A.slice(13, 40)) && !all.includes(B.slice(13, 40)), 'no token in the log');
   assert.ok(!JSON.stringify([...(proxy as unknown as { sent: Map<string, unknown> }).sent.values()]).includes(B.slice(13, 40)), 'only a hash of what was sent is kept');
 });
+
+test("w8912: an owner's Antigravity CLI sign-in is lent like a Claude token, and the cell's agy runs take it", (t) => {
+  const hubAt = vaultAt(t);
+  const hub = hubAt.make();
+  // A sign-in bundle bigger than a Claude token's 4096 limit, as agy writes it (built at run time: no real credential).
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/oauth_creds.json': Buffer.from('x'.repeat(6000)).toString('base64') } });
+  hub.add({ name: 'vault-ben-1', kind: 'claude', value: A, owner: 'ben', share: 'owner' });
+  hub.add({ name: 'agy-ben', kind: 'antigravity', value: bundle, owner: 'ben', share: 'owner' });
+  hub.add({ name: 'agy-scott', kind: 'antigravity', value: bundle.replace('eHh4', 'eXl5'), owner: 'scott', share: 'owner' });
+  const theirs = hub.lendable('ben')!;
+  assert.deepEqual(theirs.map((e) => [e.name, e.kind ?? 'claude']), [['vault-ben-1', 'claude'], ['agy-ben', 'antigravity']]);
+  // Through the wire and the cell's check, as CellProxy sends it.
+  const body = checkLentBody(JSON.parse(JSON.stringify({ entries: theirs })));
+  assert.ok(Array.isArray(body), String(body));
+  assert.equal((body as LentClaude[])[1].kind, 'antigravity');
+  assert.equal((body as LentClaude[])[0].kind, undefined, 'a Claude entry goes as before, so an older cell still takes it');
+  assert.match(String(checkLentBody({ entries: [{ ...theirs[1], kind: 'github' }] })), /kind/);
+  assert.match(String(checkLentBody({ entries: [{ ...theirs[0], value: 'x'.repeat(5000) }] })), /lacks/, 'a Claude value keeps its 4096 limit');
+  const cell = vaultAt(t).make();
+  assert.equal(cell.agyFor('ben'), undefined);
+  const r = cell.syncFromHub(body as LentClaude[], (p) => p === 'ben');
+  assert.deepEqual(r.added, ['vault-ben-1', 'agy-ben']);
+  assert.deepEqual(r.problems, []);
+  const e = cell.list().find((x) => x.name === 'agy-ben');
+  assert.equal(e?.kind, 'antigravity');
+  assert.deepEqual(e?.fromHub, { id: theirs[1].id });
+  assert.equal(cell.agyFor('ben')?.token, bundle, "Ben's agy sessions on the cell run on the lent sign-in");
+  assert.equal(cell.agyFor('scott'), undefined, 'an owner-only sign-in serves no one else');
+  // The same push writes nothing; withdrawing it takes it back.
+  assert.deepEqual(cell.syncFromHub(body as LentClaude[], (p) => p === 'ben').added, []);
+  assert.deepEqual(cell.syncFromHub([(body as LentClaude[])[0]], (p) => p === 'ben').removed, ['agy-ben']);
+  assert.equal(cell.agyFor('ben'), undefined);
+});

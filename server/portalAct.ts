@@ -62,7 +62,7 @@ export const PORTAL_ACTIONS: readonly PortalActionRule[] = [
   { method: 'POST', pattern: '/api/vault-agy/([0-9a-f]{12})/code', what: "Vault: Google sign-in's code", cls: 'refused', why: "the code is the person's Google sign-in, a secret: they paste it on the sign-in page the start answers, never in a chat" },
   { method: 'POST', pattern: '/api/vault-agy/cancel', what: 'Vault: cancel a Google sign-in', cls: 'act' },
   { method: 'POST', pattern: '/api/vault-agy/check', what: 'Vault: check a Google sign-in', cls: 'act' },
-  { method: 'PUT', pattern: '/api/vault/lending', what: "Vault: lend the person's Claude entries to a project they own, or stop (body project, on)", cls: 'act' },
+  { method: 'PUT', pattern: '/api/vault/lending', what: "Vault: lend the person's Claude entries and Antigravity sign-ins to a project they own, or stop (body project, on)", cls: 'act' },
   { method: 'POST', pattern: '/api/vault/([a-z0-9._-]{1,40})/rotate', what: "Vault: rotate an entry's secret", cls: 'refused', why: 'it carries the new secret the person types: a secret never passes through a chat' },
   { method: 'PATCH', pattern: '/api/vault/([a-z0-9._-]{1,40})', what: "Vault: change an entry's owner, share, roles, machines or disabled flag (never its secret)", cls: 'act' },
   { method: 'DELETE', pattern: '/api/vault/([a-z0-9._-]{1,40})', what: 'Vault: remove an entry', cls: 'own-turn' },

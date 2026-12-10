@@ -247,7 +247,7 @@ function ClaudeLendingPanel() {
   return (
     <div className="vault-add" data-testid="vault-lending">
       <span className="small">Your Claude sign-in in your projects</span>
-      <p className="small dim">Your own Claude entries here also run your orchestrator and workers in the projects you switch on, kept in step from here (a rotation, a grant or a removal reaches them within seconds). Off takes them back.</p>
+      <p className="small dim">Your own Claude entries and Antigravity (Google) sign-ins here also run your orchestrator and workers in the projects you switch on, kept in step from here (a rotation, a grant or a removal reaches them within seconds). Off takes them back.</p>
       <ul className="vault-list">
         {list.map((p) => (
           <li key={p.project} className="vault-row" data-testid={`vault-lending-${p.project}`}>
@@ -255,7 +255,7 @@ function ClaudeLendingPanel() {
               <input type="checkbox" checked={p.on} onChange={(ev) => void set(p, ev.target.checked)} /> {p.name}
             </label>{' '}
             <span className="small dim">
-              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your Claude entries is granted to the machine it runs on') : 'not lent'}
+              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your Claude or Antigravity entries is granted to the machine it runs on') : 'not lent'}
               {p.chosen ? '' : ' (the default)'}
             </span>
             {p.chosen && (
