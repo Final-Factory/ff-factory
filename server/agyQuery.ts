@@ -260,6 +260,8 @@ export function agyArgs(home: string): string[] {
  * name ends when it or the tool holds an underscore.
  */
 export function toolNameOf(call: Json, servers: readonly string[] = []): string {
+  const mcp = mcpCallOf(call);
+  if (mcp) return `mcp__${mcp.server}__${mcp.tool}`;
   const title = String(call.title ?? call.name ?? '');
   const bare = title.trim().replace(/^Run\s+(?=mcp_)/, '');
   if (/^mcp__[\w-]+__[\w-]+$/.test(bare)) return bare;
@@ -308,8 +310,24 @@ export function permissionRule(name: string, o: Pick<Options, 'permissionMode' |
   return undefined;
 }
 
-/** The tool input the portal sees: agy's raw input, with a shell command also under `command` as Claude Code's Bash has it. */
+/**
+ * w8998: agy 1.5.23 on the portal asks for an MCP call as a shell-like call whose raw input names it:
+ * { ServerName: "sandboxes", ToolName: "list_work", Arguments: {...}, command: "MCP Tool list_work" } (measured live
+ * 2026-12-10, the coordinator 2d51f7d4). Read by its title alone it was "Bash" and a coordinator's own portal tool was refused.
+ */
+function mcpCallOf(call: Json): { server: string; tool: string; args: Record<string, unknown> } | undefined {
+  const raw = (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
+  const server = raw.ServerName ?? raw.serverName;
+  const tool = raw.ToolName ?? raw.toolName;
+  if (typeof server !== 'string' || typeof tool !== 'string' || !/^[\w-]+$/.test(server) || !/^[\w-]+$/.test(tool)) return undefined;
+  const args = raw.Arguments ?? raw.arguments;
+  return { server, tool, args: args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {} };
+}
+
+/** The tool input the portal sees: agy's raw input (an MCP call's own arguments), with a shell command also under `command` as Claude Code's Bash has it. */
 export function toolInputOf(call: Json): Record<string, unknown> {
+  const mcp = mcpCallOf(call);
+  if (mcp) return mcp.args;
   const raw = (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
   if (call.kind === 'execute' && typeof raw.command !== 'string') {
     const cmd = raw.CommandLine ?? raw.commandLine ?? raw.cmd ?? (typeof call.title === 'string' ? call.title : undefined);

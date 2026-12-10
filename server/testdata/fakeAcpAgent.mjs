@@ -51,10 +51,11 @@ async function prompt(id, p) {
     return send({ id, result: { stopReason: 'end_turn' } });
   }
   if (text === 'sandboxes3') {
-    // w8998: a coordinator's turn of several portal-tool calls in a row, each asked as agy 1.5.23 asks it.
+    // w8998: a coordinator's turn of several portal-tool calls in a row, each asked as agy 1.5.23 asked it live on the portal
+    // (2026-12-10): a shell-like call whose raw input names the server, the tool and its arguments.
     let ran = 0;
     for (const [i, tool] of ['list_work', 'read_work', 'message_agent'].entries()) {
-      const call = { toolCallId: `s${i}`, title: `Run mcp_sandboxes_${tool}`, kind: 'other', status: 'pending', rawInput: { toolSummary: tool } };
+      const call = { toolCallId: `s${i}`, title: `MCP Tool ${tool}`, kind: 'execute', status: 'pending', rawInput: { Arguments: { id: `w${i}` }, ServerName: 'sandboxes', ToolName: tool, command: `MCP Tool ${tool}` } };
       update(sid, { sessionUpdate: 'tool_call', ...call });
       const r = await ask('session/request_permission', { sessionId: sid, toolCall: call, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
       const ok = r.outcome?.optionId === 'a';

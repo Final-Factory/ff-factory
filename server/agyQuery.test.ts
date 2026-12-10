@@ -160,6 +160,11 @@ test('w8946: agy MCP titles map to Claude Code names; permission rules match as 
   assert.equal(toolNameOf({ title: 'mcp_machine_read_work' }, ['machine']), 'mcp__machine__read_work');
   assert.equal(toolNameOf({ title: 'Run mcp_unity_bridge_eval' }, ['unity_bridge', 'machine']), 'mcp__unity_bridge__eval');
   assert.equal(toolNameOf({ title: 'Run ls', kind: 'execute' }), 'Bash');
+  // w8998: the shape agy 1.5.23 asked live on the portal: a shell-like call whose raw input names the MCP tool
+  const live = { title: 'MCP Tool list_work', kind: 'execute', rawInput: { Arguments: { id: 'w8014' }, ServerName: 'sandboxes', ToolName: 'list_work', command: 'MCP Tool list_work' } };
+  assert.equal(toolNameOf(live, ['sandboxes']), 'mcp__sandboxes__list_work');
+  assert.deepEqual(toolInputOf(live), { id: 'w8014' }, 'the guards see the tool own arguments');
+  assert.deepEqual(toolInputOf({ ...live, rawInput: { ...live.rawInput, Arguments: undefined } }), {});
   assert.equal(permissionRule('mcp__machine__read_work', { allowedTools: ['mcp__machine'] }), 'allow');
   assert.equal(permissionRule('mcp__machine__read_work', { allowedTools: ['mcp__machine__*'] }), 'allow');
   assert.equal(permissionRule('mcp__machinery__x', { allowedTools: ['mcp__machine'] }), undefined);
