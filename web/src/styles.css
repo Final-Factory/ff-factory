@@ -9308,7 +9308,7 @@ a.wc-pr:hover {
   flex-direction: row;
   justify-content: center;
   gap: 10px;
-  padding: 40px var(--s-4);
+  padding: 49px var(--s-4) 40px; /* on the chat's own line beside it, on a desktop */
   color: var(--text-3);
   font-size: var(--fs-lg);
 }
