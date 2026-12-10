@@ -468,8 +468,10 @@ function MasterChat({ projects, known, reading }: { projects: MasterProject[]; k
               {/* w8936 (ben: "you have UI bugs"): the portal is a choice of its own, recommended when the router leans that
                   way; no project is ever the highlighted default. */}
               {held.r.portal && (
-                <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-primary' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
-                  FF Factory (the portal){portalLean(held.r) ? ' · recommended' : ''}
+                <button type="button" className={`btn btn-sm ${portalLean(held.r) ? 'btn-rec' : 'btn-outline'}`} onClick={() => void pick(held.r.portal!)} data-testid="master-ask-portal">
+                  {/* w8981: tinted with a small tag, not a solid orange block (two critics graded that ugly). */}
+                  FF Factory (the portal)
+                  {portalLean(held.r) && <> <span className="chip chip-amber btn-tag">Recommended</span></>}
                 </button>
               )}
               {live.map((p) => (
