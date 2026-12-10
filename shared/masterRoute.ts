@@ -2,7 +2,7 @@
 // "All projects" chat is for. The view picks by itself when it can (a reply, a chip, `@name`); this is the rest: a name
 // the message says, then a one-turn model call at the hub. Pure parts here, so `node --test` loads them.
 
-import { NAMES_PORTAL } from './portalWork.ts';
+import { namesPortal } from './portalWork.ts';
 
 /** One project the person holds, as the router sees it. */
 export interface RouteProject {
@@ -42,7 +42,7 @@ export function namedIn(text: string, projects: readonly RouteProject[]): string
     const dashed = name.replace(/ /g, '-');
     if (at.has(p.id.toLowerCase()) || at.has(dashed) || at.has(name.replace(/ /g, '')) || (name.length >= 3 && t.includes(` ${name} `))) out.push(p.id);
     // w8931: "FF Factory" (or @ff-factory) names the portal itself, which is worked on from the project marked portal.
-    else if (p.portal && NAMES_PORTAL.test(text)) out.push(p.id);
+    else if (p.portal && namesPortal(text)) out.push(p.id);
   }
   return out;
 }

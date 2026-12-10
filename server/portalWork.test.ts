@@ -11,13 +11,32 @@ import { Identity } from './identity.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, UserInfo } from '../shared/types.ts';
 import { isPortalRepo, isPortalWork, portalWorkProblem } from '../shared/portalWork.ts';
+import type { DelegationFiling } from './orchestrators.ts';
 
 // w8931 (docs/master-view.md §11): portal-wide work (FF Factory itself) is filed only for an owner of the hub's project or
 // the admin, and never from a project cell.
 
 test('isPortalRepo and isPortalWork: the repo decides when given; without one, FF Factory named in the title or brief', () => {
   for (const r of ['Final-Factory/ff-factory', 'final-factory/FF-FACTORY', 'https://github.com/Final-Factory/ff-factory.git', 'git@github.com:Final-Factory/ff-factory.git', ' Final-Factory/ff-factory/ ']) assert.ok(isPortalRepo(r), r);
+  // The forms a reviewer slipped past the first reading (w8931 review): every one is FF Factory's repository.
+  for (const r of [
+    'https://www.github.com/Final-Factory/ff-factory',
+    'https://github.com/Final-Factory/ff-factory/tree/main',
+    'https://github.com/Final-Factory/ff-factory.git/',
+    'https://github.com/Final-Factory/ff-factory#main',
+    'https://github.com/Final-Factory/ff-factory?x=1',
+    'git://github.com/Final-Factory/ff-factory.git',
+    'ssh://git@github.com:22/Final-Factory/ff-factory.git',
+    'https://github.com//Final-Factory//ff-factory',
+    'Final-Factory/ff\u2011factory',
+    'Final\u2013Factory/ff-factory',
+  ])
+    assert.ok(isPortalRepo(r), r);
   for (const r of ['Final-Factory/FinalFactory', 'Final-Factory/ffbox', 'someone/ff-factory', 'Final-Factory/ff-factory-fork', '', undefined]) assert.ok(!isPortalRepo(r), String(r));
+  // A value that names no repository is no repository: the text decides.
+  for (const repo of ['n/a', 'none', 'the portal', '-']) assert.ok(isPortalWork({ title: 'FF Factory: nicer chat box', brief: 'x', repo }), repo);
+  assert.ok(isPortalWork({ title: 'Chat box', brief: 'x', constraints: 'only touch ff.factory' }));
+  assert.ok(isPortalWork({ title: 'Chat box', brief: `${'y'.repeat(600)} then FF\u2013Factory's web app` }), 'past the start of the brief, any dash');
   assert.ok(isPortalWork({ title: 'Tidy the hub tabs', brief: 'x', repo: 'Final-Factory/ff-factory' }));
   assert.ok(isPortalWork({ title: 'FF Factory: nicer chat box', brief: 'x' }));
   assert.ok(isPortalWork({ title: 'Chat box', brief: 'In ff-factory, the composer…' }));
@@ -126,6 +145,17 @@ test('request_work in a project cell refuses portal-wide work even for an owner'
 test("the orchestrator's brief tells an owner to file portal-wide work and a member that they cannot", (t) => {
   const { agents } = setup(t);
   const brief = (r: Requester) => (agents as unknown as { personalBrief: (o: Requester) => string }).personalBrief(r);
-  assert.match(brief(BEN), /Portal-wide work \(w8931\).*File it here, with repo Final-Factory\/ff-factory/);
-  assert.match(brief(JUGGLER), /Portal-wide work \(w8931\).*Juggler is not one: request_work refuses it/);
+  assert.match(brief(BEN), /Portal-wide work \(w8931, repo Final-Factory\/ff-factory\): file it here, also from the All projects chat/);
+  assert.match(brief(JUGGLER), /Portal-wide work \(w8931, repo Final-Factory\/ff-factory\): only an owner of Final Factory files it/);
+});
+
+test("a standing agent's delegation of portal-wide work files only for an owner, and never in a cell", (t) => {
+  const { cfg, store, agents } = setup(t);
+  const o = agents.orchestrators;
+  const d = (owner: Requester, n: number): DelegationFiling => ({ delegationId: `d${n}`, agentId: `a${n}`, agentName: 'Auditor', title: `Tidy the FF Factory hub tabs ${n}`, task: 'In ff-factory, tidy the tabs.', owner });
+  assert.equal(o.fileDelegation(d(BEN, 1)).item.requestedBy.userId, 'ben');
+  assert.throws(() => o.fileDelegation(d(JUGGLER, 2)), /only an owner of Final Factory/);
+  (cfg as { cellMode?: unknown }).cellMode = { project: 'wingman', hubPeer: 'loopback', secretFile: '/x' };
+  assert.throws(() => o.fileDelegation(d(BEN, 3)), /only at the hub/);
+  assert.equal([...store.work.values()].length, 1);
 });

@@ -195,14 +195,31 @@ What w8931 added:
   itself goes to the marked project. A member's hub is not marked, so the name decides nothing for them.
 - **The gate**, in `request_work` itself (server/orchestrators.ts `fileNow`, shared/portalWork.ts `portalWorkProblem`),
   so it holds whichever page or chat the words came from: a request whose `repo` is FF Factory's, or that gives no repo
-  and names FF Factory in its title or the start of its brief, is refused unless the person is an owner of the hub's
+  or one that is no repository of ours ("n/a", a made-up one) and names FF Factory anywhere in its title, brief or
+  constraints (any dash or spacing: `ff.factory`, `FF‑Factory`), is refused unless the person is an owner of the hub's
   project or the admin, and is refused in every project cell (portal-wide work is the hub's). A request that names the
   game's or another repository is judged by that repository.
-- **The orchestrator's brief** says so: an owner's orchestrator files portal-wide work at the hub with that repo, also
+- The same gate holds for a delegation an orchestrator files for another (`fileDelegation`).
+- **Standing agents**: `POST /api/standing` and its edit route took an `owner` from the body, so a member could set up a
+  scheduled agent run as an owner (and pass the gate under the owner's role). Now only an owner may name someone else as
+  a standing agent's owner, and only its owner or an owner may edit one (server/index.ts `standingOwnerCheck`).
+- **The orchestrator's brief** says so in one line: an owner's orchestrator files portal-wide work at the hub with that repo, also
   from the All projects chat, and relays its workers' updates; a member's says it cannot; a cell's points at the hub.
-- **portal_action (w8928)** needs nothing new: the master view's messages reach the person's own orchestrator, which
-  already has it (server/toolManifest.ts, kind personal), and it runs the page's routes as that person, under their own
-  role.
+- **portal_action (w8928)**: the master view's messages reach the person's own orchestrator, which already has it
+  (server/toolManifest.ts, kind personal), and it runs the page's routes as that person, under their own role. It gives
+  a member nothing an owner's routes would; see the limits below.
 
-What the gate does not cover: FF Factory's own investigation request that `INVESTIGATE_AT` files by itself (w1867) is
-FF Factory's, not a filing by the person, and stays as it was.
+**Limits, from a fresh adversarial review before merge (2026-12-09).** The gate stops a member *filing* portal-wide work
+through the ledger. It is not a wall around the ff-factory repository:
+
+- A member can still start a raw agent session (`POST /api/sessions`, or portal_action on that page) and tell it anything,
+  as before w8931. A worker's GitHub token is its machine's (unless `machines.githubFromVault`), so nothing ties a worker
+  to the repo its request names. The real boundary is on GitHub (per-person tokens, or a guard rule refusing pushes,
+  PRs and merges to ff-factory for a worker whose person is not a hub owner); handed up as a follow-up.
+- Requests FF Factory files by itself are not the person's filing and are not gated: the `INVESTIGATE_AT` investigation
+  (w1867), the turn-budget follow-ups, and FFBox dev requests from operators an owner configured (`fileDevRequest`).
+  Moving a request between projects (server/routeRequests.ts) and a member joining an owner's request keep their
+  existing checks.
+- An owner's orchestrator acts on relayed words in its chat, a member's among them, as for all work there: it files for
+  the person who asked (`for_user`), and a member's ask is refused at the gate.
+- Members of Final Factory can read its ledger, FF Factory requests included, as before.

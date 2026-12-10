@@ -2784,7 +2784,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const brief = input.brief.trim();
     if (!title || !brief) throw new Error('give a title and a brief');
     // w8931: portal-wide work (FF Factory itself) is the hub's, filed only for an owner of Final Factory or the admin.
-    const portal = portalWorkProblem({ repo: input.repo, title, brief }, { displayName: owner.displayName, role: this.d.identity.get(owner.userId)?.role, cell: !!this.d.cfg.cellMode });
+    const portal = portalWorkProblem({ repo: input.repo, title, brief, constraints: input.constraints }, { displayName: owner.displayName, role: this.d.identity.get(owner.userId)?.role, cell: !!this.d.cfg.cellMode }, this.d.cfg.repo?.url);
     if (portal) throw new Error(portal);
     // w5507: theirs only as their own words: a turn they started that nothing relayed joined, or their words quoted.
     const mine = this.turnOwnWords(chat, input.words);
@@ -8933,6 +8933,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const title = clip(f.title.replace(/\s+/g, ' ').trim(), 120);
     const brief = f.task.trim();
     if (!title || !brief) throw new Error('a delegation needs a title and a task');
+    // w8931: portal-wide work only for an owner of Final Factory or the admin, and never from a project cell.
+    const portal = portalWorkProblem({ title, brief }, { displayName: f.owner.displayName, role: this.d.identity.get(f.owner.userId)?.role, cell: !!this.d.cfg.cellMode }, this.d.cfg.repo?.url);
+    if (portal) throw new Error(portal);
     const lookbackMs = f.lookbackMs ?? DELEGATION_LOOKBACK_MS;
     const norm = normalizeTitle(title);
     const repeat = [...this.store.work.values()]
