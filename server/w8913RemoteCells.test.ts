@@ -5,7 +5,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { Auth, hashPassword, importedHashProblem } from './auth.ts';
 import { cellInternal } from './cellIdentity.ts';
@@ -14,8 +13,9 @@ import { Projects, checkProject } from './projects.ts';
 import { cellSecretFile, saveCellSecret } from '../machine/cellSecrets.ts';
 import { cellExpect, main as toCell, relocateTarget, switchProblem, toCellConfig } from '../scripts/instance/to-cell.ts';
 import { parseRestartRequest } from './restart.ts';
+import { tmpDir } from './testTmp.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-s5a-'));
+const tmp = () => tmpDir('w8913-s5a-');
 const PW = 'correct horse battery staple';
 const fakeReq = (method: string, url: string, headers: Record<string, string> = {}) => ({ method, url, headers, socket: { remoteAddress: '127.0.0.1' } }) as unknown as http.IncomingMessage;
 const write = (file: string, v: unknown) => fs.writeFileSync(file, JSON.stringify(v, null, 2));
@@ -206,7 +206,7 @@ test('to-cell.ts: the config a remote cell runs with, and what instances.json ex
 });
 
 test("w8913: to-cell --hub-url files the restart request that sends the instance's daemons to <hub>/p/<project>; --undo --portal-url sends them back", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tocell-'));
+  const dir = tmpDir('tocell-');
   try {
     const data = path.join(dir, 'data');
     fs.mkdirSync(data);

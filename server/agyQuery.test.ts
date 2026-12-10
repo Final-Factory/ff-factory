@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +8,7 @@ import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMe
 import { z } from 'zod';
 import { agyQuery, agyArgs, isAgyEnv, toolInputOf, toolNameOf } from './agyQuery.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
+import { tmpDir } from './testTmp.ts';
 
 /** w8912: sessions on the Antigravity CLI over ACP (server/agyQuery.ts), against a fake `agy acp` (testdata/fakeAcpAgent.mjs). */
 
@@ -39,7 +39,7 @@ function inputQueue() {
 }
 
 function run(opts: Partial<Options> = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agyq-'));
+  const dir = tmpDir('agyq-');
   const logFile = path.join(dir, 'acp.log');
   const input = inputQueue();
   const q = agyQuery({
@@ -193,7 +193,7 @@ test('config agentProvider: one value, or per role; Claude by default; a bad one
 
 test("the Claude plugin marketplaces' Antigravity plugin lists reach agy's global plugins.json in the session's gemini dir", async () => {
   const { marketplacePluginLists, writePluginBridge } = await import('./agyQuery.ts');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agyb-'));
+  const root = tmpDir('agyb-');
   const claude = path.join(root, 'claude');
   fs.mkdirSync(path.join(claude, 'plugins', 'marketplaces', 'wingman-agents', '.agents'), { recursive: true });
   fs.mkdirSync(path.join(claude, 'plugins', 'marketplaces', 'claude-only'), { recursive: true });

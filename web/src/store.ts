@@ -7,6 +7,7 @@ import { noteMachineStats } from './util';
 import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
 import { sessionsHave } from '../../shared/pageSessions';
 import { afterLogin } from '../../shared/afterLogin';
+import { readTabsCopy, TABS_COPY_KEY, tabsCopy } from '../../shared/tabsCopy';
 import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
@@ -518,7 +519,9 @@ function stopSocket() {
 setUnauthorizedHandler(() => {
   stopSocket();
   forgetPageCache(true);
-  set({ auth: 'needed', shell: null });
+  // w8938: the login is gone, and so is its tab bar: whoever signs in next is asked for theirs.
+  forgetTabs();
+  set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined });
 });
 
 // w8913: a good login with no grant to this project (removed while the page was open, or never given): no socket, no state;
@@ -547,6 +550,8 @@ setProjectDownHandler((opening) => {
 // ---------- the tab bar (w8913) ----------
 
 let tabsAsked = false;
+/** Counts the logins this page has seen end: an answer asked for under an earlier one is the last person's (w8938). */
+let tabsEpoch = 0;
 
 /**
  * The projects this login can open, asked of the hub once the page knows who is signed in. The keys a page stores for
@@ -569,13 +574,71 @@ function refreshTabsLater() {
 
 export function refreshTabs() {
   refreshTabsLater();
+  const my = tabsEpoch;
   void api.projects().then(
     (r) => {
+      // Not on a page that signed out meanwhile, or that someone else signed in to since: an answer still on its way
+      // is the last person's.
+      if (my !== tabsEpoch || state.auth === 'needed') return;
       set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal });
+      saveTabs(r.user);
       forgetProjects(new Set(r.projects.map((p) => p.id)));
     },
     () => (tabsAsked = false),
   );
+}
+
+// w8938 (shared/tabsCopy.ts): the bar's last answer, kept in this browser and drawn with the page's first paint. The
+// bar used to arrive one round trip after the page on every load and push it down; a reload on All projects showed a
+// project's page first.
+
+/** What localStorage holds now, as this page wrote or read it: the same answer is not written again each minute. */
+let tabsStored: string | null | undefined;
+
+/**
+ * The saved bar for `user`, to set in the same render as the page's first state (the saved copy's, or the socket's).
+ * Nothing once the page has a bar: the hub's answer is newer than any copy.
+ */
+function savedTabs(user: string | undefined): Pick<StoreState, 'tabs' | 'tabsAdmin' | 'tabsPortal'> | undefined {
+  if (!user || state.tabs) return undefined;
+  if (tabsStored === undefined) {
+    try {
+      tabsStored = localStorage.getItem(TABS_COPY_KEY);
+    } catch {
+      // Storage refused (a private window): no copy, and the bar comes with the hub's answer as it always did.
+      tabsStored = null;
+    }
+  }
+  const copy = readTabsCopy(tabsStored, user);
+  return copy && { tabs: copy.projects, tabsAdmin: copy.admin, tabsPortal: copy.portal };
+}
+
+/**
+ * Keep the hub's answer under the login the hub says it answered: the session's, whatever this page believes (a second
+ * tab can still show the last person's page for a moment after someone else signed in).
+ */
+function saveTabs(user: string | undefined) {
+  if (!user || !state.tabs) return;
+  const copy = tabsCopy(user, { projects: state.tabs, admin: !!state.tabsAdmin, portal: !!state.tabsPortal });
+  if (copy === tabsStored) return;
+  tabsStored = copy;
+  try {
+    localStorage.setItem(TABS_COPY_KEY, copy);
+  } catch {
+    // Storage full or refused: the next load asks first, as before.
+  }
+}
+
+/** The login is gone: its bar is not the next person's to see. */
+function forgetTabs() {
+  tabsEpoch++;
+  tabsAsked = false;
+  tabsStored = null;
+  try {
+    localStorage.removeItem(TABS_COPY_KEY);
+  } catch {
+    // Nothing was kept.
+  }
 }
 
 function forgetProjects(listed: ReadonlySet<string>) {
@@ -615,7 +678,8 @@ function gotState(next: AppState) {
   }
   pageBoot = undefined;
   stateAt = Date.now();
-  set({ app: got.app, auth: 'ok', shell: null });
+  // w8938: the bar with the page's first paint, from this browser's copy, until the hub's answer lands.
+  set({ app: got.app, auth: 'ok', shell: null, ...savedTabs(got.app.me?.userId) });
   if (got.missing.length) void fetchSessions(got.missing, false);
   if (!notificationsStarted) {
     notificationsStarted = true;
@@ -732,7 +796,7 @@ export async function boot() {
     if (my !== epoch) return;
     pageBoot = bootFrom(saved, pageBuild, Date.now());
     if (pageBoot?.show && !state.app && state.auth === 'unknown') {
-      set({ app: pageBoot.base, auth: 'ok', shell: pageBoot.savedAt });
+      set({ app: pageBoot.base, auth: 'ok', shell: pageBoot.savedAt, ...savedTabs(pageBoot.user) });
       requestAnimationFrame(() => setTimeout(() => (shellDrawnAt ??= performance.now()), 0));
     }
   }
@@ -841,7 +905,7 @@ export async function logout() {
     await api.logout();
   } finally {
     forgetPageCache(true);
-    tabsAsked = false;
+    forgetTabs();
     set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
@@ -859,6 +923,9 @@ export async function login(username: string, password: string): Promise<{ pendi
     await new Promise((res) => setTimeout(res, 10_000));
   }
   set({ auth: 'unknown', me: undefined, transcripts: {}, loaded: {}, streaming: {} });
+  // w8938: this browser holds no copy of the bar after a login, so ask beside the page's state, not after it: the small
+  // answer is usually there first, and the bar then draws with the page.
+  loadTabs();
   await boot();
   return {};
 }

@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Auth } from './auth.ts';
@@ -13,8 +12,9 @@ import { CellProxy } from './cellProxy.ts';
 import { clientAddress, useSignedPeer } from './clientAddress.ts';
 import { readJsonCached } from './durable.ts';
 import type { Projects } from './projects.ts';
+import { tmpDir } from './testTmp.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-l-'));
+const tmp = () => tmpDir('w8913-l-');
 const PW = 'correct horse battery staple';
 
 function fakeReq(method: string, url: string, headers: Record<string, string>, peer = '127.0.0.1'): http.IncomingMessage {

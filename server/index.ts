@@ -1867,7 +1867,9 @@ route('GET', '/api/projects', async (req) => {
   const username = auth.user(req)!;
   // w8937: `portal` opens the portal's own settings (the All projects view's Settings, docs/multi-project.md §8.1): the
   // admin, and (w8944) who holds the portal grant, apart from any project role (auth.ts portalRole).
-  return { projects: tabsWithCounts(username), current: HUB_PROJECT, admin: auth.isAdmin(username), portal: portalOwner(username) };
+  // w8938: `user` is whose bar this is. The page keeps a copy in its browser to draw with its first paint, under this
+  // name, and draws it only for the same login (shared/tabsCopy.ts).
+  return { projects: tabsWithCounts(username), current: HUB_PROJECT, admin: auth.isAdmin(username), portal: portalOwner(username), user: username };
 });
 /** w8937/w8944: whether `username` manages the portal itself (the master settings): the admin, or a portal owner (§8.1 H2). */
 function portalOwner(username: string | undefined): boolean {

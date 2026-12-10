@@ -7,9 +7,9 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { MAC_READ_LOG_SOCKET, READ_LOG_PROTOCOL, ReadLog, folderOf, macSocketTrust, readAllowMac } from '../machine/readLog.ts';
+import { tmpDir } from './testTmp.ts';
 
 const flush = (ms = 50) => new Promise((r) => setTimeout(r, ms));
 const until = async (f: () => boolean, ms = 5000) => {
@@ -29,7 +29,7 @@ test('w7024: every macOS allowlist entry has its reason; homes, temp folders and
 });
 
 test('w7024: the socket is used only when it and every folder above it are root\'s alone', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
+  const dir = tmpDir('rlmac-');
   assert.match(macSocketTrust(path.join(dir, 'none.sock'))!, /no socket/);
   fs.writeFileSync(path.join(dir, 'f.sock'), '');
   assert.match(macSocketTrust(path.join(dir, 'f.sock'))!, /not root's socket/);
@@ -39,7 +39,7 @@ test('w7024: the socket is used only when it and every folder above it are root\
 });
 
 test('w7024: without the root helper the daemon says so and tries again in an hour; off connects to nothing', async () => {
-  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
+  const appDir = tmpDir('rlmac-');
   const lines: string[] = [];
   const r = new ReadLog({ appDir, root: '/Users/me/ffw', mode: 'warn', platform: 'darwin', hosts: () => [], log: (l) => lines.push(l), macSocket: path.join(appDir, 'none.sock') });
   assert.equal(r.enabled, true);
@@ -54,9 +54,13 @@ test('w7024: without the root helper the daemon says so and tries again in an ho
   fs.rmSync(appDir, { recursive: true, force: true });
 });
 
-/** A stand-in for the root helper on a socket in a test folder (the trust check is the test's). */
+/**
+ * A stand-in for the root helper on a socket in a test folder (the trust check is the test's). On Windows (the whole-suite
+ * run, w8971) Node listens only on a named pipe, never on a file path (listen EACCES on <temp>/s.sock, run 48520748743),
+ * so there the stand-in is a pipe of the folder's own name: the daemon's client connects to either with net.createConnection.
+ */
 async function fakeServer(dir: string, onConn: (c: net.Socket, sent: string[]) => void) {
-  const sock = path.join(dir, 's.sock');
+  const sock = process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}-s` : path.join(dir, 's.sock');
   const sent: string[] = [];
   const conns: net.Socket[] = [];
   const server = net.createServer((c) => {
@@ -76,7 +80,7 @@ async function fakeServer(dir: string, onConn: (c: net.Socket, sent: string[]) =
 }
 
 test('w7024: the daemon speaks to the root helper over its socket: allowlist, work folder, roots; reads go to the day\'s file and daemon.log', async () => {
-  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
+  const appDir = tmpDir('rlmac-');
   const say = (c: net.Socket, o: object) => c.write(`${JSON.stringify(o)}\n`);
   const srv = await fakeServer(appDir, (c) => {
     say(c, { event: 'hello', protocol: READ_LOG_PROTOCOL });
@@ -115,7 +119,7 @@ test('w7024: the daemon speaks to the root helper over its socket: allowlist, wo
 });
 
 test('w7024: a socket that closes before its hello, refuses this daemon, or says another protocol, is not used', async () => {
-  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
+  const appDir = tmpDir('rlmac-');
   const refuse = (c: net.Socket) => c.end('{"event":"refused","why":"not the daemon job"}\n');
   for (const [act, want, again] of [
     [(c: net.Socket) => c.destroy(), /^WARNING: .*closed the socket before its hello/, /tried again in a minute/],
@@ -130,7 +134,7 @@ test('w7024: a socket that closes before its hello, refuses this daemon, or says
     assert.ok(lines.some((l) => want.test(l) && again.test(l)), lines.join('\n'));
     r.stop();
     await srv.close();
-    fs.rmSync(srv.sock, { force: true });
+    if (process.platform !== 'win32') fs.rmSync(srv.sock, { force: true });
   }
   fs.rmSync(appDir, { recursive: true, force: true });
 });
@@ -145,7 +149,7 @@ function build(dir: string): string {
 }
 
 test('w7024: macReadLog.c builds without a warning and passes its selftest (macOS)', { skip: !cc }, () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
+  const dir = tmpDir('rlmac-');
   const r = spawnSync(build(dir), ['--selftest'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /"selftest","ok":true/);
@@ -157,7 +161,7 @@ test('w7024: macReadLog.c builds without a warning and passes its selftest (macO
 });
 
 test('w7024: the helper speaks the protocol the daemon expects, takes a live host by its start time and refuses a dead one (macOS, --local)', { skip: !cc }, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
+  const dir = tmpDir('rlmac-');
   const exe = build(dir);
   const events = path.join(dir, 'events.jsonl');
   fs.writeFileSync(events, `{"process":{"audit_token":{"pid":1}},"event":{"open":{"file":{"path":"/x"}}},"global_seq_num":1}\n{"process":{"audit_token":{"pid":1}},"event":{"exit":{}},"global_seq_num":4}\nnot json\n`);
@@ -188,7 +192,7 @@ test('w7024: the helper speaks the protocol the daemon expects, takes a live hos
 });
 
 test('w7367: on macOS a second daemon uses its own helper instance\'s socket and names its label', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rlmac-'));
+  const root = tmpDir('rlmac-');
   try {
     const seen: string[] = [];
     const run = (service?: string) => {

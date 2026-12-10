@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { Auth } from './auth.ts';
@@ -13,6 +12,7 @@ import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_
 import { CellProxy } from './cellProxy.ts';
 import type { Notice } from './notify.ts';
 import type { Projects } from './projects.ts';
+import { tmpDir } from './testTmp.ts';
 
 const notice = (title: string, extra: Partial<Notice> = {}): Notice => ({ kind: 'turnEnd', title, body: 'b', url: '#/s/x', tag: `t-${title}`, ...extra });
 
@@ -103,7 +103,7 @@ test("a cell's /internal/notices and /internal/badge answer from its log and its
 });
 
 test('the hub collects a cell\'s notices and counts, relays only fresh ones, and drops a silent cell\'s counts', { timeout: 30_000 }, async (t) => {
-  const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-s2c-'));
+  const secrets = tmpDir('w8913-s2c-');
   fs.mkdirSync(path.join(secrets, 'cells'));
   fs.writeFileSync(path.join(secrets, 'cells', 'wingman'), `${randomBytes(32).toString('hex')}\n`);
   let clock = 1_000_000;
