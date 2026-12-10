@@ -9733,3 +9733,15 @@ a.wc-pr:hover {
   cursor: pointer;
   font-family: inherit;
 }
+
+/* w8937: on a phone the tab row fits: Portal settings is its gear (its aria-label names it). */
+@media (max-width: 640px) {
+  .project-tab { padding: 0 var(--s-3); }
+  .project-tab-settings .project-tab-name { display: none; }
+}
+
+/* w8937: Portal settings' sections (the vault, people, devices) are headed above their own cards' titles. */
+.portal-settings > .field > span {
+  font-size: var(--fs-lg);
+  color: var(--text);
+}

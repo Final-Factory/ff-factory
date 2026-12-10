@@ -1,4 +1,4 @@
-import { useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { ProjectTab } from '../api';
 import { PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
@@ -35,10 +35,16 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const hasAll = bar && (tabs.length >= 2 || portal);
   const master = hasAll && masterOpen;
   const waitingAll = (tabs ?? []).reduce((n, t) => n + (t.waiting ?? 0), 0);
+  // w8937: on a phone the strip scrolls; the Settings button at its end scrolls the current tab out of view, so bring it
+  // back whenever the current tab or the Portal settings sheet changes.
+  const nav = useRef<HTMLElement>(null);
+  useEffect(() => {
+    nav.current?.querySelector('.project-tab.current')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [master, settingsOpen, tabs?.length]);
   return (
     <div className="with-tabs">
       {bar && (
-        <nav className="project-tabs" aria-label="Projects" data-testid="project-tabs">
+        <nav ref={nav} className="project-tabs" aria-label="Projects" data-testid="project-tabs">
           {hasAll && (
             <button
               type="button"

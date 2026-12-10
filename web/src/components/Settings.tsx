@@ -121,8 +121,8 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
  */
 export function PortalSettingsModal({ onClose }: { onClose: () => void }) {
   return (
-    <Modal title="Portal settings" onClose={onClose}>
-      <div className="form" data-testid="portal-settings">
+    <Modal title="Portal settings" onClose={onClose} wide>
+      <div className="form portal-settings" data-testid="portal-settings">
         <p className="dim small">Settings for the whole portal, every project. Each project’s own settings are in its tab.</p>
         <VaultSettings where="hub" />
         <PeopleSettings />
@@ -139,11 +139,11 @@ function PortalSettingsLink({ onOpen }: { onOpen: () => void }) {
   return (
     <div className="field" data-testid="portal-settings-link">
       <span>Portal</span>
-      <p className="small dim">The vault, people and devices belong to the whole portal: their settings are in All projects.</p>
+      <p className="small dim">The vault, people and devices belong to the whole portal: their settings are in Portal settings, at the end of the project tab bar.</p>
       <div>
         <button
           type="button"
-          className="btn btn-ghost btn-sm"
+          className="btn btn-sm btn-outline"
           data-testid="portal-settings-link-open"
           onClick={() => {
             onOpen();
