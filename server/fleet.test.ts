@@ -94,6 +94,10 @@ test('fleet: the host first, then each machine, with sandboxes and their live ag
   // w8938: over the list of its sandboxes on its own page, the same facts as the two rows show them.
   assert.equal(placesLine(loth), '1 taken, 1 free · room for 1 more · 1 of 2 Unity editors');
   assert.equal(placesLine(host), '');
+  // w8985: over its limit (a pool that shrank) says the limit apart, never "2 of 1", which contradicts itself.
+  const over = { ...loth, sandboxLimit: 0, editorLimit: 0 };
+  assert.equal(capacityLine(over), '1 sandbox taken, limit 0 · 1 editor, limit 0');
+  assert.equal(placesLine(over), '1 taken, 1 free · 1 Unity editors, limit 0');
   // Its sandboxes' agents; the standing agent has its own list.
   assert.deepEqual([loth.live, loth.busy, loth.attention], [1, 1, 1]);
 

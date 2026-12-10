@@ -341,7 +341,9 @@ export function capacityLine(c: FleetComputer): string {
   if (!c.host && c.sandboxLimit === undefined) return 'no sandboxes';
   // "1 of 3 sandboxes taken" says what the 1 counts (w8985: "1/3 sandboxes" read as "1 of 3 exist"); "1 sandbox taken"
   // without a limit. A sandbox an idle agent holds is taken, not free, and not "in use" beside its "Idle".
-  const n = (count: number, limit: number | undefined, one: string, many: string, what = '') => `${count}${limit !== undefined ? ` of ${limit} ${many}` : ` ${count === 1 ? one : many}`}${what}`;
+  // Over its limit (a host whose pool shrank): "8 sandboxes taken, limit 5", never "8 of 5", which contradicts itself.
+  const n = (count: number, limit: number | undefined, one: string, many: string, what = '') =>
+    limit !== undefined && count <= limit ? `${count} of ${limit} ${many}${what}` : `${count} ${count === 1 ? one : many}${what}${limit !== undefined ? `, limit ${limit}` : ''}`;
   // w5924: its light agent folders, when it has any, said apart: they are no game sandboxes.
   const lights = c.lights?.length ? ` · ${c.lights.length} light` : '';
   return `${n(sandboxesInUse(c), c.sandboxLimit, 'sandbox', 'sandboxes', ' taken')} · ${n(c.editors, c.editorLimit, 'editor', 'editors')}${lights}`;
@@ -384,7 +386,7 @@ export function placesLine(c: FleetComputer): string {
   if (made) parts.push(`${inUse} taken, ${made - inUse} free`);
   if (c.sandboxLimit !== undefined && made < c.sandboxLimit) parts.push(made ? `room for ${c.sandboxLimit - made} more` : `room for ${c.sandboxLimit}`);
   if (c.lights?.length) parts.push(`${c.lights.length} light agent ${c.lights.length === 1 ? 'folder' : 'folders'}`);
-  if (c.editorLimit !== undefined) parts.push(`${c.editors} of ${c.editorLimit} Unity editors`);
+  if (c.editorLimit !== undefined) parts.push(c.editors > c.editorLimit ? `${c.editors} Unity editors, limit ${c.editorLimit}` : `${c.editors} of ${c.editorLimit} Unity editors`);
   else if (c.editors) parts.push(`${c.editors} Unity ${c.editors === 1 ? 'editor' : 'editors'}`);
   return parts.join(' · ');
 }
