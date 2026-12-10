@@ -263,6 +263,11 @@ const project = (id: string) => {
 };
 
 /** The person's words, unchanged, to their own orchestrator in that project (its /message, as its own chat box sends). */
+/** w8983: the whole text of a chat line the poll sent cut at LINE_MAX, read from its own project. */
+export async function readWholeLine(base: string, seq: number): Promise<string> {
+  return (await call<{ text: string }>('GET', projectApi(base, `/for-me/line?seq=${seq}`))).text;
+}
+
 export async function sendTo(
   id: string,
   text: string,

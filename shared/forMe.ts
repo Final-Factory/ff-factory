@@ -21,6 +21,11 @@ export interface ForMeLine {
   /** The orchestrator marked it [for you]. */
   forYou?: true;
   /**
+   * w8983: its text was cut at LINE_MAX; this is the whole text's length. The page says so and offers the whole text
+   * (GET /api/for-me/line?seq=, wholeLine).
+   */
+  full?: number;
+  /**
    * The pictures it carries (w8938), kept with the transcript: the ones the person sent with their message, or the copies of
    * the files an orchestrator's message shows (each with the `path` the message names), which outlive the folder they were
    * in. Read from the project's own /api/uploads/<its orchestrator's session>/<id>.
@@ -62,6 +67,8 @@ export const CHAT_TAIL = 600;
 export const RECENT_MAX = 5;
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+/** A chat line's text, cut at LINE_MAX, with the whole length when it was (w8983). */
+const lineText = (s: string) => (s.length > LINE_MAX ? { text: clip(s, LINE_MAX), full: s.length } : { text: s });
 const pictures = (e: { images?: ImageRef[] }) => (e.images?.length ? { images: e.images } : {});
 
 /**
@@ -76,14 +83,25 @@ export function chatLines(events: readonly TranscriptEvent[], after: number, max
   for (const e of events) {
     if (e.seq <= after || hidden.has(e.seq)) continue;
     if (e.kind === 'user') {
-      if (e.from === 'human') out.push({ seq: e.seq, at: e.t, from: 'person', text: clip(e.text, LINE_MAX), ...pictures(e) });
-      else if (parseNotice(e.text).attention) out.push({ seq: e.seq, at: e.t, from: 'notice', text: clip(e.text, LINE_MAX) });
+      if (e.from === 'human') out.push({ seq: e.seq, at: e.t, from: 'person', ...lineText(e.text), ...pictures(e) });
+      else if (parseNotice(e.text).attention) out.push({ seq: e.seq, at: e.t, from: 'notice', ...lineText(e.text) });
     } else if (e.kind === 'assistant' && !isTrivialReply(e.text)) {
       const fy = splitForYou(e.text);
-      out.push({ seq: e.seq, at: e.t, from: 'orchestrator', text: clip(fy.text, LINE_MAX), ...(fy.forYou ? { forYou: true as const } : {}), ...pictures(e) });
+      out.push({ seq: e.seq, at: e.t, from: 'orchestrator', ...lineText(fy.text), ...(fy.forYou ? { forYou: true as const } : {}), ...pictures(e) });
     }
   }
   return out.slice(-max);
+}
+
+/**
+ * w8983: the whole text of the chat line at `seq` in `events`, as chatLines draws it but not cut, for "Show the whole
+ * message" under a line cut at LINE_MAX. Undefined for a seq that is no chat line.
+ */
+export function wholeLine(events: readonly TranscriptEvent[], seq: number): string | undefined {
+  // A line the chat would draw (not a quiet turn, a tool call or a routine harness line), read as chatLines reads it.
+  if (!chatLines(events, seq - 1, Infinity).some((l) => l.seq === seq)) return undefined;
+  const e = events.find((x) => x.seq === seq)!;
+  return e.kind === 'assistant' ? splitForYou(e.text).text : e.kind === 'user' ? e.text : undefined;
 }
 
 /** A request as a card carries it. */

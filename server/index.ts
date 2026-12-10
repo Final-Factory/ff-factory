@@ -1830,6 +1830,15 @@ route('GET', '/api/for-me', async (req, _p, url) => {
   const sources = { project: cfg.cellMode?.project ?? HUB_PROJECT, chat: forMeChat, waiting, orchestratorOf: (userId: string) => agents.orchestrators.personalOf(userId)?.info };
   return forMe(sources, me, Number(url.searchParams.get('after') ?? 0));
 });
+// w8983: the whole text of a line of the person's own chat that /api/for-me sent cut at LINE_MAX (8,000 characters).
+route('GET', '/api/for-me/line', async (req, _p, url) => {
+  const me = auth.userInfo(auth.user(req));
+  if (!me) throw new HttpError(401, 'login required');
+  const mine = agents.orchestrators.personalOf(me.userId)?.info;
+  const text = mine ? forMeChat.whole(mine.id, Number(url.searchParams.get('seq'))) : undefined;
+  if (text === undefined) throw new HttpError(404, 'no such line in your chat here');
+  return { text };
+});
 // w8925: the person's own orchestrator here, made on first use as their chat page makes it, for the view's first message.
 route('POST', '/api/for-me/orchestrator', async (req) => {
   const me = auth.userInfo(auth.user(req));

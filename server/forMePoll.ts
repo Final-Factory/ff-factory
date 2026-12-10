@@ -3,7 +3,7 @@
 // CHAT_TAIL lines of the person's orchestrator's transcript (megabytes, with its tool results) and sorted the whole ledger
 // for the router's titles, to answer "nothing new".
 // Apart from server/index.ts so `node --test` loads it: the route itself is covered by e2e/master.spec.ts only.
-import { CHAT_TAIL, cardsOf, chatLines, recentTitles, type ForMe, type ForMeLine } from '../shared/forMe.ts';
+import { CHAT_TAIL, cardsOf, chatLines, recentTitles, wholeLine, type ForMe, type ForMeLine } from '../shared/forMe.ts';
 import { onYou, type OnYou, type OnYouInput } from '../shared/waiting.ts';
 import type { UserInfo } from '../shared/types.ts';
 import type { Store } from './store.ts';
@@ -49,6 +49,11 @@ export class ChatRead {
     if (last !== undefined && Number.isFinite(upTo)) this.seen.set(sessionId, { last, rewrites, upTo });
     else this.seen.delete(sessionId);
     return lines;
+  }
+
+  /** w8983: the whole text of the chat line at `seq`, which `lines` sends cut at LINE_MAX. */
+  whole(sessionId: string, seq: number): string | undefined {
+    return Number.isSafeInteger(seq) && seq > 0 ? wholeLine(this.store.readTranscript(sessionId, CHAT_TAIL), seq) : undefined;
   }
 }
 
