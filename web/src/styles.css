@@ -9008,8 +9008,8 @@ a.wc-pr:hover {
 /* The message you hover or tap is lit, and its Reply sits inside its own corner (critic r2: a button floating between two
    messages could belong to either). */
 .master-msg.msg-assistant {
-  padding: var(--s-1) var(--s-2);
-  margin-inline: calc(-1 * var(--s-2));
+  padding: var(--s-2) var(--s-3);
+  margin-inline: calc(-1 * var(--s-3));
   border-radius: var(--radius);
 }
 
@@ -9024,8 +9024,8 @@ a.wc-pr:hover {
 }
 
 .master-msg > .msg-actions {
-  top: var(--s-1);
-  right: var(--s-1);
+  top: var(--s-2);
+  right: var(--s-3);
 }
 
 /* The word shows only on a phone, where the tapped message gets a labelled Reply at its foot (critic r2d: an unlabelled
@@ -9044,7 +9044,7 @@ a.wc-pr:hover {
     position: static;
     order: 9;
     align-self: flex-start;
-    margin-top: var(--s-1);
+    margin: var(--s-2) 0 var(--s-1);
     background: none;
     border: none;
     box-shadow: none;
@@ -9086,7 +9086,7 @@ a.wc-pr:hover {
 
 /* A new speaker gets room above it; the same speaker's next message follows close. */
 .master-msg.master-run {
-  margin-top: var(--s-2);
+  margin-top: var(--s-1);
 }
 
 .master-msg.master-run:first-child,
