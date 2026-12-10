@@ -26,7 +26,7 @@ test('Max: the External strip, then the page: health, the last error, and what a
   await ready(page);
   const sidebar = await openSidebar(page);
   const strip = sidebar.getByTestId('external');
-  await expect(strip.getByTestId('external-max')).toContainText('Maxok20m');
+  await expect(strip.getByTestId('external-max')).toContainText('MaxOK,posted 20m ago');
   await expect(strip.getByTestId('external-ffbox')).toContainText('FFBoxoff');
   await expect(strip).toHaveScreenshot('external.png');
 

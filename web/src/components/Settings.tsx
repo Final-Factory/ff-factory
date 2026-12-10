@@ -201,23 +201,43 @@ function PoolSettings() {
           My default model (overrides the portal’s Auto)
         </span>
         <select className="input" value={model} onChange={(e) => void attempt(api.setDefaultModel({ model: e.target.value }))}>
-          <option value="auto">Auto (Opus for orchestrators, Opus or Sonnet per worker)</option>
-          <option value="fable">Fable (claude-fable-5-2)</option>
-          <option value="opus">Opus (claude-opus-5-5)</option>
-          <option value="sonnet">Sonnet (claude-sonnet-5-5)</option>
+          <option value="auto">Auto</option>
+          <option value="fable">Fable 5.2</option>
+          <option value="opus">Opus 5.5</option>
+          <option value="sonnet">Sonnet 5.5</option>
         </select>
+        {/* w8984 (the w8938 walk): the select holds a short name, and what it means goes under it, so a phone never cuts it. */}
+        <span className="small dim model-pick-note" data-testid="default-model-note">
+          {MODEL_NOTE[model] ?? model}
+        </span>
       </label>
       <label className="voice-engine pool-pick" data-testid="default-gemini-model">
         <span title="Your own default for Antigravity runs. It overrides the portal-wide default, which is always Auto (Neon).">My default Gemini model (overrides the portal’s Auto)</span>
         <select className="input" value={gemini} onChange={(e) => void attempt(api.setDefaultModel({ geminiModel: e.target.value }))}>
-          <option value="auto">Auto (Neon)</option>
-          <option value="neon">Neon (gemini-4-neon)</option>
-          <option value="neon-xhigh">Neon, extra-high effort (gemini-4-neon-xhigh)</option>
+          <option value="auto">Auto</option>
+          <option value="neon">Neon</option>
+          <option value="neon-xhigh">Neon, extra-high effort</option>
         </select>
+        <span className="small dim model-pick-note" data-testid="default-gemini-model-note">
+          {GEMINI_NOTE[gemini] ?? gemini}
+        </span>
       </label>
     </div>
   );
 }
+
+/** w8984: what each default model choice means, under its select. */
+const MODEL_NOTE: Record<string, string> = {
+  auto: 'Opus for orchestrators; Opus or Sonnet for each worker, by its work.',
+  fable: 'claude-fable-5-2 for everything.',
+  opus: 'claude-opus-5-5 for everything.',
+  sonnet: 'claude-sonnet-5-5 for everything.',
+};
+const GEMINI_NOTE: Record<string, string> = {
+  auto: 'Neon (gemini-4-neon).',
+  neon: 'gemini-4-neon.',
+  'neon-xhigh': 'gemini-4-neon-xhigh.',
+};
 
 /** English Kokoro voices worth offering (the model has more). */
 const KOKORO_VOICES: [string, string][] = [

@@ -6293,11 +6293,7 @@ body {
   font-weight: 500;
 }
 .ext-cell b {
-  font-family: var(--mono);
   font-weight: 500;
-}
-.ext-detail {
-  font-family: var(--mono);
 }
 
 /* ---- the Max page (components/MaxPanel.tsx) ---- */
@@ -10115,4 +10111,43 @@ a.wc-pr:hover {
 
 .request-not-found b {
   color: var(--text);
+}
+
+/* w8984: a project that is not running: a hollow grey dot before its name, and the name dimmer. */
+.project-tab-down {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--text-3);
+  border-radius: 50%;
+}
+
+.project-tab.down .project-tab-name {
+  color: var(--text-3);
+}
+
+/* w8984 (the w8938 walk): on a phone each tab is a 44 px tap target, the "+" and the gear as wide as they are tall. */
+@media (max-width: 860px) {
+  .project-tabs {
+    height: 46px;
+  }
+
+  .project-tab {
+    height: 44px;
+  }
+
+  .project-tab-add,
+  .project-tab-settings {
+    min-width: 44px;
+    justify-content: center;
+  }
+
+  .project-add-pop {
+    top: 48px;
+  }
+}
+
+/* w8984: what a default model choice means, on its own line under the select. */
+.model-pick-note {
+  flex-basis: 100%;
 }

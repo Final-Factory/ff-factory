@@ -277,7 +277,7 @@ test("settings: Default model and Default Gemini model under Claude pool (w8628)
   await expect(model).toHaveValue('auto');
   await expect(gemini).toHaveValue('auto');
   await expect(model.locator('option')).toContainText(['Auto', 'Fable', 'Opus', 'Sonnet']);
-  await expect(gemini.locator('option')).toContainText(['Auto (Neon)', 'Neon']);
+  await expect(gemini.locator('option')).toContainText(['Auto', 'Neon', 'Neon, extra-high effort']);
   await model.selectOption('sonnet');
   await expect.poll(async () => (await appState(page.request)).settings.model).toEqual({ tester: 'sonnet' });
   await gemini.selectOption('neon');

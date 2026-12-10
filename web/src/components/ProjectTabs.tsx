@@ -132,13 +132,16 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
 function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
   return (
     <a
-      className={`project-tab${current ? ' current' : ''}`}
+      className={`project-tab${current ? ' current' : ''}${tab.down ? ' down' : ''}`}
       href={tab.path}
       onClick={(e) => inPage(e, tab.path)}
       aria-current={current ? 'page' : undefined}
-      title={tab.name}
+      title={tab.down ? `${tab.name}: not running` : tab.name}
+      aria-label={tab.down ? `${tab.name} (not running)` : undefined}
       data-testid={`project-tab-${tab.id}`}
     >
+      {/* w8984: a project that is not running says so on its tab, as its page and the All projects view do. */}
+      {tab.down && <span className="project-tab-down" aria-hidden data-testid={`project-tab-down-${tab.id}`} />}
       <span className="project-tab-name">{tab.name}</span>
       {tab.waiting ? (
         <span className="project-tab-badge" title={`${tab.waiting} waiting on you`} data-testid={`project-tab-waiting-${tab.id}`}>

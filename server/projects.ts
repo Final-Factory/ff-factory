@@ -58,6 +58,8 @@ export interface ProjectTab {
   path: string;
   /** w8913 S2c: how many things wait on this login there (its "Waiting on you"); absent when its cell has not said lately. */
   waiting?: number;
+  /** w8984: its cell did not answer lately: the project is not running. */
+  down?: true;
 }
 
 /** Where the hub reaches a routable cell. */

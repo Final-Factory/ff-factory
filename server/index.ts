@@ -1102,7 +1102,10 @@ function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
 function tabsWithCounts(user: string) {
   return projects.tabsFor(auth, user).map((t) => {
     const waiting = t.id === HUB_PROJECT && !cfg.cellMode ? waitingCounts([user])[user] : cellProxy?.badgeOf(t.id, user);
-    return waiting === undefined ? t : { ...t, waiting };
+    // w8984: a project whose cell does not answer (or that has no cell to answer) is marked on its tab, as the All projects
+    // view marks it.
+    const down = t.id !== HUB_PROJECT && !!cellProxy && (!projects.cellOf(t.id) || cellProxy.downOf(t.id));
+    return { ...t, ...(waiting === undefined ? {} : { waiting }), ...(down ? { down: true as const } : {}) };
   });
 }
 // The portal VM's agents as their own OS account (w5598, server/agentAccount.ts): the owner's setting ("warn" while unset;

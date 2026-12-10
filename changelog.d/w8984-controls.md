@@ -1,0 +1,5 @@
+- A project that is not running is marked on its tab: a hollow grey dot, a dimmer name, and "not running" in its hover (w8984).
+- On a phone, the project tabs, "+" and Settings are 44 px finger-size targets (w8984).
+- With two or more projects, the drawer's header names the project it belongs to; the computer's name is in its hover (w8984).
+- The drawer's External strip reads "Max OK, posted 77d ago" in plain type, not "ok 77d" (w8984).
+- The Default model choices are short names ("Opus 5.5"), with a line under the choice saying what it means, so a phone no longer cuts them (w8984).

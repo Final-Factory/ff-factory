@@ -29,8 +29,9 @@ export function ExternalStrip({ app, route, onNavigate }: { app: AppState; route
   };
   const mg = m ? maxGlance(m, now) : undefined;
   const fs = f ? ffboxShort(f, now) : undefined;
-  const maxText = mg ? (mg.label === 'OK' ? 'ok' : mg.label.toLowerCase()) : '';
-  const lastPost = m?.lastPost ? fmtRelative(m.lastPost.at, now).replace(/ ago$/, '') : undefined;
+  // w8984 (the w8938 walk): words, not "ok 77d": "OK, posted 77d ago".
+  const maxText = mg ? mg.label : '';
+  const lastPost = m?.lastPost ? `posted ${fmtRelative(m.lastPost.at, now)}` : undefined;
   return (
     <div className="ext-foot" data-testid="external">
       <span className="ext-label">External</span>
@@ -43,7 +44,7 @@ export function ExternalStrip({ app, route, onNavigate }: { app: AppState; route
         >
           <Dot tone={mg.tone} />
           <span className="ext-name">Max</span>
-          <b className={`tone-${mg.tone}`}>{maxText}</b>
+          <b className={`tone-${mg.tone}`}>{lastPost ? `${maxText},` : maxText}</b>
           {lastPost && <span className="ext-detail">{lastPost}</span>}
         </button>
       )}
