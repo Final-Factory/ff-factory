@@ -9589,7 +9589,8 @@ a.wc-pr:hover {
   display: inline;
 }
 
-/* The rest of it: chat-sized text under the project's name, its rule under the mark, scrolling when long. */
+/* The rest of it: chat-sized text under the project's name, its rule under the mark, at its full height (w8979: a
+   notice scrolling inside the chat hid its last lines behind a second scrollbar on a phone, a fresh critic). */
 .master-notice-body {
   box-sizing: border-box;
   margin: var(--s-1) 0 var(--s-2) 11px;
@@ -9597,8 +9598,6 @@ a.wc-pr:hover {
   border-left: 2px solid var(--border-2);
   font-size: var(--fs-md);
   color: var(--text-2);
-  max-height: 24em;
-  overflow-y: auto;
   overflow-wrap: anywhere;
 }
 
@@ -9627,14 +9626,14 @@ a.wc-pr:hover {
   display: flex;
   flex-wrap: wrap;
   gap: var(--s-2);
-  margin: 2px 0 var(--s-2) calc(24px + var(--s-2));
+  margin: var(--s-1) 0 0 calc(24px + var(--s-2));
 }
 
 .master-notice-done {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin: 0 0 var(--s-2) calc(24px + var(--s-2));
+  margin: 2px 0 0 calc(24px + var(--s-2));
   font-size: var(--fs-xs);
   color: var(--text-3);
 }
@@ -9905,17 +9904,17 @@ a.wc-pr:hover {
 @keyframes master-card-mark {
   0%,
   55% {
-    box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px var(--amber);
+    box-shadow: 0 0 0 2px var(--amber);
   }
   100% {
-    box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px transparent;
+    box-shadow: 0 0 0 2px transparent;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .master-card-marked {
     animation: none;
-    box-shadow: 0 0 0 4px var(--bg), 0 0 0 6px var(--amber);
+    box-shadow: 0 0 0 2px var(--amber);
   }
 }
 
@@ -10054,4 +10053,11 @@ a.wc-pr:hover {
 .portal-settings > .field > span {
   font-size: var(--fs-lg);
   color: var(--text);
+}
+
+/* w8979: a notice whose card is gone no longer calls for the person: its mark goes quiet (a fresh critic: a lit amber
+   bell over "No longer waiting on you" still read as a call). */
+.master-notice-row:has(> .master-notice-done) .master-notice-mark {
+  filter: grayscale(1);
+  opacity: 0.6;
 }

@@ -719,7 +719,7 @@ function MasterNotice({
   const person = n.kind === 'person-message' && !!n.fromName && !!n.body;
   const card = useMemo(() => (link ? wordsLink(link) : undefined), [link]);
   return (
-    <>
+    <div className="master-notice-row">
     <details className={`master-notice${w.body ? '' : ' master-notice-plain'}`} data-testid={testId} data-line={where} data-notice={n.kind} open={person || undefined}>
       {/* A notice with nothing more to read has nothing to open: its row is no button. */}
       <summary title={w.body ? 'Show or hide the rest' : undefined} tabIndex={w.body ? undefined : -1} onClick={w.body ? undefined : (e) => e.preventDefault()}>
@@ -768,7 +768,7 @@ function MasterNotice({
       </div>
     )}
     {card?.state === 'waiting' && <NoticeAnswer pid={pid} pname={pname} link={card} onAnswer={onAnswer} testId={`${testId}-answer`} />}
-    </>
+    </div>
   );
 }
 
