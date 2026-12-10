@@ -86,6 +86,7 @@ import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
+import { goneProbeChats } from './probeChat.ts';
 import { serveProbeStills } from './probeStills.ts';
 import { addRemoteProject, serveProjectAdds } from './projectAdd.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
@@ -3463,7 +3464,16 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
     await cellInternal(
       {
         project: cellIdentity.project,
-        writePeople: (people) => auth.writeHubPeople(people),
+        writePeople: (people) => {
+          const r = auth.writeHubPeople(people);
+          const gone = goneProbeChats(
+            [...sessions.sessions.values()].map((h) => h.info),
+            new Set(people.map((p) => p.userId)),
+          );
+          for (const id of gone) sessions.remove(id);
+          if (gone.length) console.log(`cell mode: removed ${gone.length} chat(s) of probe logins the hub no longer lists`);
+          return r;
+        },
         closeUser: closeCellUser,
         applySettings: applyCellSettings,
         readJson: (r) => readJson(r, 256 * 1024),

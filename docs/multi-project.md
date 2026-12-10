@@ -1191,6 +1191,9 @@ cell until that repo has a home the VM reaches.
   hand-off like the login delete's (server/probeStills.ts: `data/probe-stills/<id>/`, plain PNG names, no links) and
   the command prints their attachment ids, which a worker reads with `fetch_attachment`. The login is deleted after,
   whatever happened.
+  - Each cell the probe's browser opened made a chat of the probe login of its own. A cell removes those once the
+    hub's people list (`PUT /internal/people`) no longer names the login (server/probeChat.ts `goneProbeChats`): they had
+    stayed in the projects' sidebars as "w8913 probe" chats. Only a probe login's chats go this way, never a person's.
   - The browser: the ops worker that runs the probe reaches no internet, so fff-update fetches the headless Chromium
     of the release's own Playwright at each build, as the build account, into `$FFF_ROOT/app/browsers`; the browser's HOME and TMPDIR are a scratch folder in the portal's data folder (`probe-live/<id>`), removed after
     (`PLAYWRIGHT_BROWSERS_PATH`, passed by `fffctl user`); install.sh adds its libraries and fonts. A failed fetch
