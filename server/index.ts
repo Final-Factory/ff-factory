@@ -1431,7 +1431,11 @@ const blockerWatch = new BlockerWatch({
   // w8934: a merge on green of FF Factory's own repository, only for a request every person of which is an owner of Final Factory.
   ownerOnlyMerge: (w, ref) => {
     const key = ownerOnlyRepoOf(ref);
-    const ok = !key || githubAuthority({ cellMode: !!cfg.cellMode, people: requestPeople(w, tokenPersonForWork(cfg, w)), payer: identity.systemPayer().userId, roleOf: (u) => identity.get(u)?.role });
+    // Every session on the request counts too (its own requester, whoever messaged it), not only the request's people.
+    const ok =
+      !key ||
+      (githubAuthority({ cellMode: !!cfg.cellMode, people: requestPeople(w, tokenPersonForWork(cfg, w)), payer: identity.systemPayer().userId, roleOf: (u) => identity.get(u)?.role }) &&
+        (w.sessionIds ?? []).every((id) => agents.sessionGithubAuthority(id) !== false));
     return ok ? undefined : ownerOnlyWhy(key!, 'Merging a pull request of');
   },
   // w3110: the merge-on-green pilot's Evidence check runs here, on the portal: its own checkout of the plugin repo.

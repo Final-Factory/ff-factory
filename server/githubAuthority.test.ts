@@ -140,3 +140,116 @@ test('merge on green: FF Factory does not merge an owner-only PR for a request a
     } else assert.deepEqual(merges, [PR], "an owner's request merges as before");
   }
 });
+
+test("a member's message to an owner's live worker: counted before it is delivered, so the process restarts without the right first", async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, sessions } = env;
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1', by: { userId: 'ben', displayName: 'Ben' } }]);
+  const a = await startedFor(env, 'w1');
+  const id = a.id;
+  assert.equal(agents.sessionGithubAuthority(id), true, "an owner's worker");
+  const handle = sessions.get(id);
+  const move = (by?: string) => (sessions as unknown as { accountMove(s: unknown, by?: string): string | undefined }).accountMove({ ...handle, info: handle.info, live: true }, by);
+  assert.doesNotMatch(move('ben') ?? '', /w8934/);
+  assert.match(move('lothsahn') ?? '', /w8934/, "a member's message restarts it first");
+  assert.match(move() ?? '', /w8934/, 'and it stays counted');
+  assert.equal(agents.sessionGithubAuthority(id), false, 'the merge on green asks the same');
+  // Mid-turn too: the message waits for the turn's end, and the restart comes before it.
+  assert.match((sessions as unknown as { accountMove(s: unknown): string | undefined }).accountMove({ ...handle, info: { ...handle.info, status: 'running' }, live: true }) ?? '', /w8934/);
+});
+
+test("the review's bypasses (w8934): wrappers, quoting, remote rewrites, gh flag forms, more gh writes, gh api forms, plumbing, curl writes", () => {
+  const missed: string[] = [];
+  const wrong: string[] = [];
+  for (const [cmd, cwd] of [
+    // A remote or URL rewrite, then a push (the push reads the remotes as they were).
+    ['git remote add x https://github.com/Final-Factory/ff-factory.git && git push x HEAD:main', '/w/game'],
+    ['git remote set-url origin https://github.com/Final-Factory/ff-factory.git; git push origin x', '/w/game'],
+    ['git config remote.origin.pushurl https://github.com/Final-Factory/ff-factory.git', '/w/game'],
+    ['git config --global url.https://github.com/Final-Factory/ff-factory.git.insteadOf https://github.com/example-org/example-game.git', '/w/game'],
+    ['git config alias.p push', '/w/game'],
+    ['git -c alias.p=push p origin x', '/w/game'],
+    ['git push x HEAD:main', '/w/game'],
+    ['git push $u HEAD:main', '/w/game'],
+    ['git send-pack https://github.com/Final-Factory/ff-factory.git x', '/w/game'],
+    ['git subtree push --prefix=a https://github.com/Final-Factory/ff-factory.git x', '/w/game'],
+    ['git push --receive-pack=x origin x', '/w/game'],
+    ['git push --recurse-submodules=on-demand origin x', '/w/game'],
+    ['GIT_DIR=/w/ff/.git git push origin x', '/w/game'],
+    // Quoting, wrappers, grouping.
+    ["git p''ush origin x", '/w/ff'],
+    ['command git push origin x', '/w/ff'],
+    ['env gh pr merge 5', '/w/ff'],
+    ['\\gh pr merge 5', '/w/ff'],
+    ['g""h pr merge 5', '/w/ff'],
+    ['(gh pr merge 5)', '/w/ff'],
+    ['if true; then gh pr merge 5; fi', '/w/ff'],
+    ['echo 5 | xargs gh pr merge', '/w/ff'],
+    ['sh -c "gh pr merge 5"', '/w/ff'],
+    ['bash -lc "git push origin x"', '/w/ff'],
+    ['& gh pr merge 5', '/w/ff'],
+    ['x=$(gh pr merge 5)', '/w/ff'],
+    // gh's repo flag anywhere, GH_REPO exported earlier, an alias or extension.
+    ['gh pr -R Final-Factory/ff-factory merge 5', '/w/game'],
+    ['gh pr merge 5 -RFinal-Factory/ff-factory', '/w/game'],
+    ['gh pr merge 5 -R=Final-Factory/ff-factory', '/w/game'],
+    ['export GH_REPO=Final-Factory/ff-factory; gh pr merge 5', '/w/game'],
+    ['gh alias set m "pr merge"', '/w/game'],
+    ['gh extension install someone/gh-x', '/w/game'],
+    // The writes the first pass missed.
+    ['gh repo deploy-key add k.pub -R Final-Factory/ff-factory --allow-write', '/w/game'],
+    ['gh pr update-branch 5', '/w/ff'],
+    ['gh pr comment 5 --body x', '/w/ff'],
+    ['gh issue create -R Final-Factory/ff-factory --title x --body y', '/w/game'],
+    ['gh label create x', '/w/ff'],
+    // gh api's other spellings.
+    ['gh api -X=PUT repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['gh api -XPUT repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['gh api repos/Final-Factory/ff-factory/merges -fbase=main -fhead=x', '/w/game'],
+    ['gh api repos/Final-Factory/ff-factory/git/refs -Fref=refs/heads/x -Fsha=abc', '/w/game'],
+    ['gh api --input=b.json repos/Final-Factory/ff-factory/pulls', '/w/game'],
+    ['gh api -X POST repos/:owner/:repo/pulls', '/w/ff'],
+    ['gh api -X PATCH /repos/final-factory/FF-FACTORY/pulls/5', '/w/game'],
+    ['gh api -X PUT repos/Final-Factory%2Fff-factory/pulls/5/merge', '/w/game'],
+    ['gh api -X PUT repos/Final-Factory//ff-factory/pulls/5/merge', '/w/game'],
+    ['gh api -X PUT repositories/123/pulls/5/merge', '/w/game'],
+    ['gh api graphql -F query=@m.graphql', '/w/game'],
+    ['gh api /graphql -f query="mutation { mergePullRequest(input:{pullRequestId:\\"X\\"}) { clientMutationId } }"', '/w/game'],
+    // URL spellings of the repo.
+    ['git push https://github.com:443/Final-Factory/ff-factory.git x', '/w/game'],
+    ['git push https://www.github.com/Final-Factory/ff-factory x', '/w/game'],
+    ['git push ssh://git@ssh.github.com:443/Final-Factory/ff-factory.git x', '/w/game'],
+    // curl writes, any case, port or slashes; GraphQL and repositories/<id>.
+    ['curl -XPUT https://API.github.com:443/repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['curl -d "{}" https://api.github.com//repos/Final-Factory/ff-factory/pulls', '/w/game'],
+    ['curl --json "{}" https://api.github.com/graphql', '/w/game'],
+    ['curl -X PUT https://api.github.com/repositories/123/pulls/5/merge', '/w/game'],
+    ['Invoke-RestMethod -Method Put -Uri https://api.github.com/repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['node ff-pr merge', '/w/ff'],
+  ] as const) {
+    if (!/w8934/.test(refused(cmd, member(cwd)) ?? '')) missed.push(cmd);
+  }
+  assert.deepEqual(missed, [], 'each of these is refused');
+  // Still open for a member's worker: reads, the game repo, and a cd to the clone's own top.
+  for (const [cmd, cwd] of [
+    ['curl https://api.github.com/repos/Final-Factory/ff-factory/pulls/5', '/w/game'],
+    ['curl -s -H "Accept: application/json" https://api.github.com/repos/Final-Factory/ff-factory/actions/runs', '/w/game'],
+    ['gh api graphql -f query="query { viewer { login } }"', '/w/game'],
+    ['gh api repos/Final-Factory/ff-factory/pulls -X GET', '/w/game'],
+    ['cd "$(git rev-parse --show-toplevel)" && git push origin x', '/w/game'],
+    ['git remote -v', '/w/ff'],
+    ['git config --get remote.origin.url', '/w/ff'],
+    ['git commit -m "gh pr merge 5; git push ff"', '/w/ff'],
+    ['gh pr create --title x --body "run gh pr merge later"', '/w/game'],
+    ['git fetch origin && git rebase origin/main', '/w/ff'],
+    ['gh issue create --title x --body y', '/w/game'],
+  ] as const) {
+    const why = refused(cmd, member(cwd));
+    if (why) wrong.push(`${cmd} => ${why.slice(0, 90)}`);
+  }
+  assert.deepEqual(wrong, [], 'none of these is refused');
+  // An owner's worker is not read strictly.
+  assert.equal(refused('git remote add x https://github.com/Final-Factory/ff-factory.git && git push x HEAD:feature', ctx('/w/game')), undefined);
+  assert.equal(refused('gh pr -R Final-Factory/ff-factory merge 5', ctx('/w/game')), undefined);
+});

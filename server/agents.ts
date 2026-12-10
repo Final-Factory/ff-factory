@@ -967,7 +967,7 @@ export class Agents {
     // IDLE WORKERS (w384): what keeps one from being stopped to make room, and the reaper of finished ones.
     sessions.keepIdle = (s) => this.keepIdle(s);
     // One person's tokens per turn (w1076): a live worker whose requests changed person restarts on theirs first.
-    sessions.accountMove = (s) => this.accountMove(s);
+    sessions.accountMove = (s, by) => this.accountMove(s, by);
     sessions.codeMove = (s) => this.codeMove(s);
     // w8703: a worker follows its person's default model: its process restarts on it between turns.
     sessions.modelMove = (s) => this.modelMove(s);
@@ -4183,12 +4183,29 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w8934: whether each session's latest launch spec let it change the owner-only repos (machineSandboxSpec). */
   private readonly launchedAuthority = new Map<string, boolean>();
+  /** w8934: everyone who has messaged each session (sticky, in memory), so one member's message keeps the rule on it. */
+  private readonly drivers = new Map<string, Set<string>>();
+  private noteDriver(sessionId: string, userId: string): void {
+    const set = this.drivers.get(sessionId) ?? new Set<string>();
+    set.add(userId.toLowerCase());
+    this.drivers.set(sessionId, set);
+  }
 
   /**
    * w8934 (docs/github-authority.md): whether worker `info` may change FF Factory's own repository: at the hub, every person
    * it acts for (its requester, the latest person who messaged it, the people of the requests it has in hand) is an owner
    * of Final Factory; nobody at all is the system payer.
    */
+  /**
+   * w8934: whether this live session may change the owner-only repos: its process was not started without the right, and
+   * its people (with everyone who has messaged it) are all owners now. Undefined for a session the portal does not hold.
+   * The merge on green asks it of every session on the request, so a member's message to the worker that armed it counts.
+   */
+  sessionGithubAuthority(sessionId: string): boolean | undefined {
+    if (!this.sessions.sessions.has(sessionId)) return undefined;
+    return this.launchedAuthority.get(sessionId) !== false && this.githubAuthority(this.sessions.get(sessionId).info);
+  }
+
   private githubAuthority(info: SessionInfo): boolean {
     const hand = this.orchestrators.requestsInHand(info.id);
     const starting = this.store.work.get(this.startingFor.get(info.id) ?? '');
@@ -4196,6 +4213,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const people = [
       info.requestedBy?.userId,
       info.lastRequestedBy?.userId,
+      ...(this.drivers.get(info.id) ?? []),
       this.tokenUserOf(info.id),
       ...items.flatMap((w) => requestPeople(w, personForWork(this.cfg, w))),
     ];
@@ -4363,7 +4381,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * (a take-over, w1031). The restart keeps the conversation; only the account changes, at a turn boundary. Not while a
    * background task runs (a build the restart would kill): that process carries on, as before.
    */
-  private accountMove(s: SessionHandle): string | undefined {
+  private accountMove(s: SessionHandle, by?: string): string | undefined {
+    // w8934: everyone who has sent it a message counts from now on, before that message reaches its process.
+    if (by) this.noteDriver(s.info.id, by);
     const why = this.accountMoveWhy(s);
     // w8417: not while a night runs under it. Here and not in accountMoveWhy, which autoCompact also asks (its "about to
     // move" keeps a /compact off a used-up token, w1745), and only between turns, so the log names the move it holds.
@@ -4388,7 +4408,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (unusable) return `its process runs on ${unusable}, which the Claude token pool skips for every new job, so it restarts on its person's usable account before this turn (w1375)`;
     // w8934: its process may change FF Factory's own repository, and a member now drives it (joined a request, took one
     // over, or messaged it): it restarts with the guard's owner-only rule before this turn.
-    if (!isMidTurn(i) && this.launchedAuthority.get(i.id) === true && !this.githubAuthority(i))
+    // Mid-turn too: the member's message then waits for the turn to end, and the restart comes before it is delivered.
+    if (this.launchedAuthority.get(i.id) === true && !this.githubAuthority(i))
       return 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
     if (!i.ranFor) return undefined;
     const want = this.tokenUserOf(i.id) ?? i.requestedBy?.userId;

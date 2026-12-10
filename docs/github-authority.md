@@ -24,16 +24,27 @@ When the rule says no, the portal adds `ownerOnlyRepos` to the worker's launch s
 
 | Route | What is refused |
 |---|---|
-| `git push` | Any branch or delete to the repo. The target is read by remote name, by URL or from `git -C`/`cd`. A bare push counts if any push remote of the folder is the repo. A folder it cannot read counts too. Also refused: `-c url.*`/`remote.*`, `GIT_CONFIG_*`, `--config-env` and `--repo`, which move a push where `git remote -v` does not show. |
-| `gh` | PR writes (create, merge, edit, close, reopen, ready, review), repo, release and workflow writes, run rerun/cancel/delete, secrets, variables and cache deletes. The repo is read from `-R`/`--repo`, `GH_REPO`, a PR's URL or the folder's remotes. |
-| `gh api` | A write under `repos/<repo>/`, with `{owner}/{repo}` read from the folder. Also a GraphQL mutation run in such a clone, or one whose text names the repo. |
-| `ff-pr push`, `ff-pr merge` | Run in a clone of the repo. ff-pr's git and gh run as child processes the guard does not see, so ff-pr itself is judged. |
-| `curl`, `wget`, `Invoke-RestMethod`... | Calls naming `api.github.com/repos/<repo>`. |
-| The merge on green (`blocked_on merge_on_green`) | FF Factory merges the PR itself, on the portal's token, so `BlockerWatch` asks `ownerOnlyMerge` first and the worker is resumed with the reason ([server/blockerWatch.ts](../server/blockerWatch.ts)). |
+| `git push` | Any branch or delete to the repo. The target is read by remote name, by URL (any port, `www.`, `ssh.github.com`, doubled slashes) or from `git -C`/`cd`. A bare push counts if any push remote of the folder is the repo. A folder it cannot read, a remote name the folder does not have and a remote in a variable count too. Also refused: `-c url.*`/`remote.*`/`alias.*`, `GIT_CONFIG_*`, `GIT_DIR`, `--config-env`, `--repo`, `--receive-pack`, `--exec`, `--recurse-submodules`, `--mirror`, `--all`, `--tags`. |
+| Where a push goes | `git remote add`/`set-url`/`rename`, and `git config` of a remote, URL rewrite, alias, include, hook path or credential (reading them stays open). They would move a later push where this check does not look. |
+| Git plumbing | `git send-pack`, `git http-push`, and `git subtree push` to the repo. |
+| `gh` | PR writes (create, merge, edit, close, reopen, ready, review, comment, update-branch, lock), repo writes (deploy keys included), issues, labels, releases, workflows, runs, secrets, variables and caches. The repo is read from `-R`/`--repo` wherever it stands (`-RX`, `-R=X`), `GH_REPO` (set in the same command or exported earlier), a PR's URL, or the folder's remotes. `gh alias set` and `gh extension install` are refused outright: they make a command this check cannot read. |
+| `gh api` | A write under `repos/<repo>/` (`{owner}`/`:owner` read from the folder; `%2F` and `//` read as written), by `-X`/`--method` in any spelling or by a body (`-f`, `-F`, `--input`). Any write to `repositories/<id>`. Any GraphQL mutation, and any GraphQL query from a file: a mutation names its target by node id, which this check cannot read. GraphQL queries stay open. |
+| `ff-pr push`, `ff-pr merge` | Run in a clone of the repo, also as `node ff-pr` and the like. ff-pr's git and gh run as child processes the guard does not see, so ff-pr itself is judged. |
+| `curl`, `wget`, `Invoke-RestMethod`... | A write (a method other than GET, or a body) to `api.github.com/repos/<repo>` in any case, port or slashes, to `repositories/<id>`, or to `/graphql`. GETs pass. |
+| The merge on green (`blocked_on merge_on_green`) | FF Factory merges the PR itself, on the portal's token, so `BlockerWatch` asks `ownerOnlyMerge` first and the worker is resumed with the reason ([server/blockerWatch.ts](../server/blockerWatch.ts)). It asks both about the request's people and about every session on the request, including everyone who has messaged that session. |
 
-A worker whose process was started with the right, and whose people then change (a member joins its request, takes it
-over, or messages it), restarts at its next turn boundary without the right (`accountMoveWhy` in
-[server/agents.ts](../server/agents.ts)).
+For these workers the guard reads each command twice. First as written, then with quotes, backslashes, `$(...)`, backticks,
+parentheses and brace groups taken out, and with wrappers read past (`command`, `env`, `xargs`, `sh -c`, `pwsh -Command`,
+`if ... then`, `&`). So `g""h`, `\gh`, `(gh ...)` and `sh -c "gh ..."` read as `gh`. Text arguments (a PR body, a commit
+message) are blanked first, so the words in them stay data (`ownerOnlyStrict` in [server/guard.ts](../server/guard.ts)).
+
+### When the people change
+
+A worker whose process was started with the right restarts without it before its next turn when its people change: a
+member joins its request, takes it over, or messages it (`accountMoveWhy` in [server/agents.ts](../server/agents.ts)).
+A member's message is counted when it is sent (`SessionManager.moveFor`'s `by`), before it reaches the process. Mid-turn,
+the message waits for the turn to end, and the restart comes before it is delivered. The portal remembers everyone who has
+messaged a session, so the right does not come back when an owner writes next.
 
 Reads stay open to everyone: `gh pr view`, `gh pr checks`, `ff-pr status`, `gh api` GETs, clones and fetches.
 
@@ -49,10 +60,18 @@ credential and GitHub sides below are done:
 - **GitHub's own rules.** `main` has no branch protection and no ruleset (read 2026-12-09:
   `repos/Final-Factory/ff-factory/rulesets` is empty and `branches/main/protection` is 404). A ruleset requiring a PR and
   blocking force pushes and deletion is an owner's act on GitHub (asked on the same card).
-- **A GraphQL mutation by node id alone**, run outside a clone of the repo, is not read.
+- **Code the worker runs.** A script (node's `fetch`, python's `requests`), a build step, a test, a git hook it writes or a
+  `.git/config` it edits with the Write tool can do what the commands above cannot. The guard reads commands, not programs.
+- **The daemon's own pushes.** When a worker stops, the daemon saves its unpushed commits by pushing the branch to the
+  clone's `origin` (machine/saveWork.ts, switchBranch.ts, moveRescue.ts). A member's worker that cloned FF Factory's
+  repository itself gets its feature branch saved there. A branch alone changes nothing on `main`: a PR or a merge of it
+  is refused above, and the ruleset below would refuse a push to `main`.
+- **Standing agents** (the scheduled ones in server/standing.ts) are not given the rule. They run for the system payer.
 - **One OS user per machine.** A worker can read another worker's environment or files on the same machine.
-- **A portal restart** forgets which live processes were started with the right, so a member who joins after a portal
-  restart is caught at the worker's next launch, not at its next turn.
+- **A portal restart** forgets which live processes were started with the right and who has messaged each session. A member
+  who joins after a portal restart is caught at the worker's next launch, not at its next turn.
+- **People with no portal login** (a request filed from Discord or FFBox under a player's id) count as members, so an
+  owner's worker that takes such a request is refused here. That errs on the safe side; asked on w8934's card.
 - **An older daemon** ignores `ownerOnlyRepos` until the automatic update after a deploy.
 - **Other repos of ours.** Final-Factory/final-factory-agents and ffbox are not in `OWNER_ONLY_REPOS`. Adding them is one
   line.
@@ -62,7 +81,9 @@ credential and GitHub sides below are done:
 [server/githubAuthority.test.ts](../server/githubAuthority.test.ts) covers:
 
 - the authority rule (an owner, a member joining, no login, the payer, a cell);
-- every refused route above, for a member-driven worker;
+- every refused route above, for a member-driven worker, and each bypass the adversarial review found;
+- that a member's message to an owner's live worker, idle or mid-turn, restarts it without the right before the message
+  reaches it;
 - the routes that stay open: an owner's worker, the game repo and reads;
 - that `sandboxGuard` passes the field into the shell check;
 - that a merge on green of an ff-factory PR is not made for a member's request but is for an owner's.

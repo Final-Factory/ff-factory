@@ -1072,7 +1072,8 @@ export const gitRemotes: RemoteResolver = async (dir) => {
 /** One spelling per repo: "github.com/owner/name" for every GitHub URL form and gh's OWNER/REPO, else the normalised URL or path. */
 export function repoKey(url: string): string {
   const u = url.trim().toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '').replace(/\.git$/, '');
-  const gh = /^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?github\.com[:/](.+)$/.exec(u);
+  // w8934: also a port, `www.` or `ssh.` (git's SSH over 443) and doubled slashes, which reach the same repo.
+  const gh = /^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?(?:www\.|ssh\.)?github\.com(?::\d+)?[:/]+(.+)$/.exec(u.replace(/([^:/])\/{2,}/g, '$1/'));
   if (gh) return `github.com/${gh[1]}`;
   if (/^[\w.-]+\/[\w.-]+$/.test(u)) return `github.com/${u}`;
   return u;
@@ -1470,6 +1471,7 @@ const PUSH_AIM = 'The shell returns to your sandbox after every command: to push
 function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: string | undefined, dir: string | undefined, lost: string | undefined, gh = false): string | undefined {
   const only = new Set((ctx?.ownerOnly ?? []).map(repoKey));
   if (!ctx || !only.size) return undefined;
+  if (named?.includes('$') || named?.includes('%')) return `${what} \`${named}\` (a variable the check cannot read) is refused for this worker (w8934): it might be FF Factory's own repository, which only an owner's worker changes. Name the remote or repository as written.`;
   if (named && (gh || /[/:\\]/.test(named))) {
     const key = repoKey(gh ? named : plainUrl(named));
     return only.has(key) ? ownerOnlyWhy(key, what) : undefined;
@@ -1479,6 +1481,8 @@ function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: st
     const why = dir ? `${dir} is not a git repo it could read` : lost ? `\`${lost}\` has a variable the shell does not have, or runs a command` : 'no directory is known for it';
     return `${what} a repository this check could not read (${why}) is refused for this worker (w8934): it might be FF Factory's own, which only an owner's worker changes. Run it in the clone itself, or name the repository (a URL, or gh -R <owner>/<repo>).`;
   }
+  // A remote name the folder does not have (one this same command adds, say) is refused: its URL cannot be read.
+  if (named && !remotes.has(named)) return `${what} \`${named}\`, a remote ${dir} does not have, is refused for this worker (w8934): its URL cannot be read, and it might be FF Factory's own repository, which only an owner's worker changes.`;
   const urls = named ? [remotes.get(named)].filter((u): u is string => !!u) : [...remotes.values()];
   const hit = urls.map((u) => repoKey(plainUrl(u))).find((k) => only.has(k));
   return hit ? ownerOnlyWhy(hit, what) : undefined;
@@ -1492,6 +1496,266 @@ const GH_REPO_WRITES = new Set([
   'workflow run', 'workflow enable', 'workflow disable', 'run rerun', 'run cancel', 'run delete',
   'secret set', 'secret delete', 'variable set', 'variable delete', 'cache delete',
 ]);
+
+/**
+ * w8934: gh's commands outside GH_REPO_WRITES that still change a repository or what runs in it: a deploy key (a push
+ * credential), an issue or a label, a branch update, a comment. Judged against the owner-only repos like GH_REPO_WRITES.
+ */
+const GH_MORE_WRITES = new Set([
+  'repo deploy-key', 'repo create', 'repo fork', 'repo set-default',
+  'pr update-branch', 'pr comment', 'pr lock', 'pr unlock',
+  'issue create', 'issue edit', 'issue close', 'issue reopen', 'issue delete', 'issue transfer', 'issue lock', 'issue unlock', 'issue pin', 'issue unpin', 'issue comment', 'issue develop',
+  'label create', 'label edit', 'label delete', 'label clone',
+  'ruleset create', 'ruleset edit', 'ruleset delete', 'attestation', 'project',
+]);
+/** w8934: gh commands that make a new command name the guard cannot read (an alias, an extension): refused outright. */
+const GH_NEW_COMMANDS = ['alias set', 'alias import', 'extension install', 'extension create', 'extension upgrade'];
+/** `cd "$(git rev-parse --show-toplevel)"`: the top of the same clone, so the same remotes. */
+const TOPLEVEL_CD = /\b(cd|pushd)\s+["']?\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)["']?/i;
+/** Wrapper words a member-driven worker's command may start with; the strict pass reads past them. */
+const STRICT_WRAPPERS = new Set(['sudo', 'doas', 'env', 'nohup', 'time', 'command', 'exec', 'nice', 'xargs', 'then', 'do', 'else', '!', 'builtin', 'if', 'while', 'until', 'elif', '&', 'call', 'start', 'start-process', 'invoke-expression', 'iex']);
+/** gh's flags that take a value, so the command's words are read past them. */
+const GH_VALUE_FLAGS = new Set(['-r', '--repo', '--hostname']);
+/** gh api's flags that take a value. */
+const GH_API_VALUE_FLAGS = new Set(['-x', '--method', '-h', '--header', '-f', '--raw-field', '--field', '--input', '-q', '--jq', '-t', '--template', '--hostname', '--cache', '-p', '--preview']);
+
+/**
+ * w8934: the text a member-driven worker's command runs as, with quotes, backslashes and grouping taken out, so `g""h`,
+ * `\gh`, `(gh ...)`, `$(gh ...)`, `{ gh ...; }` and `sh -c "gh ..."` read as plain commands. Text arguments (a PR body,
+ * a commit message) are blanked first, so words in them stay data.
+ */
+function strictText(command: string): string {
+  return withoutTextArgs(command)
+    .replace(TOPLEVEL_CD, '$1 .')
+    .replace(/\$\(|`|[()]|(?<=^|\s)[{}](?=\s|;|$)/g, ' ; ')
+    .replace(/['"\\]/g, '')
+    .replace(/\r/g, '');
+}
+
+/** The words of a simple command with its leading wrappers, shell `-c` and environment assignments read past. */
+function strictWords(seg: string, env: ShellEnv): string[] {
+  const words = seg.trim().split(/\s+/).filter(Boolean);
+  for (;;) {
+    const w = (words[0] ?? '').toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
+    const assign = /^(\w+)=(.*)$/.exec(words[0] ?? '');
+    if (assign) {
+      env[assign[1]] = assign[2];
+      words.shift();
+    } else if (w === 'export' || w === 'set' || w === '$env:gh_repo') words.shift();
+    else if (STRICT_WRAPPERS.has(w) || SHELL_WRAPPERS.has(w)) {
+      words.shift();
+      while (words[0]?.startsWith('-') || words[0]?.startsWith('/')) {
+        const opt = words.shift()!.toLowerCase();
+        if (PREFIX_OPTION_VALUES.has(opt) && !/^-c$|^-command$|^\/c$/.test(opt) && words.length > 1) words.shift();
+      }
+    } else break;
+  }
+  // PowerShell's `$env:GH_REPO = 'x'`.
+  if (/^\$env:gh_repo$/i.test(words[0] ?? '') && words[1] === '=') env.GH_REPO = words[2] ?? '';
+  return words;
+}
+
+/** gh's command words (`pr merge`) and its -R/--repo value, wherever the flag stands. */
+function ghCommand(words: string[]): { sub: string; group: string; repo?: string; rest: string[] } {
+  const rest: string[] = [];
+  let repo: string | undefined;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i];
+    const lw = w.toLowerCase();
+    if (lw === '-r' || lw === '--repo') repo = words[++i];
+    else if (/^-r.+/i.test(w) && !w.startsWith('--')) repo = w.slice(2).replace(/^=/, '');
+    else if (lw.startsWith('--repo=')) repo = w.slice('--repo='.length);
+    else if (GH_VALUE_FLAGS.has(lw)) i++;
+    else rest.push(w);
+  }
+  const pos = rest.filter((w) => !w.startsWith('-')).map((w) => w.toLowerCase());
+  return { group: pos[0] ?? '', sub: pos.slice(0, 2).join(' '), repo, rest };
+}
+
+/** Whether a URL or path in `w` is the REST API's (any case, port or doubled slash), and its path. */
+function githubApiPath(w: string): string | undefined {
+  const m = /^(?:[a-z]+:\/\/)?(?:api|uploads)\.github\.com(?::\d+)?(\/.*)?$/i.exec(w.replace(/^[<'"]+|[>'"]+$/g, ''));
+  if (!m) return undefined;
+  let p = (m[1] ?? '/').toLowerCase().replace(/\/{2,}/g, '/');
+  try {
+    p = decodeURIComponent(p);
+  } catch {
+    // keep it as written
+  }
+  return p.replace(/\/{2,}/g, '/');
+}
+
+/**
+ * w8934: the strict pass for a worker that may not change an owner-only repo (ShellContext.ownerOnly). checkShell's own
+ * rules read the command as written; this one reads it with quotes, wrappers and grouping taken out, and adds what such
+ * a worker may not do anywhere: rewrite where a push goes (a remote, a URL rewrite, an alias), make a command the guard
+ * cannot read (gh alias, gh extension), push by plumbing (send-pack, http-push) or with a hook of its own, write through
+ * the API to a repo it cannot name (`repositories/<id>`, GraphQL by node id), and call the REST API's writes by hand.
+ * Reads stay open. Still a seatbelt: docs/github-authority.md, "What this does not stop".
+ */
+function ownerOnlyStrict(command: string, ctx: ShellContext): string | undefined {
+  const only = ctx.ownerOnly!.map(repoKey);
+  const text = strictText(command);
+  const env: ShellEnv = { ...ctx.env };
+  let dir = ctx.cwd;
+  let lost: string | undefined;
+  const refuse = (what: string) =>
+    `${what} is refused for this worker (w8934): it could change where a push or a write goes, or reach FF Factory's own repository, which only a worker every one of whose people is an owner of Final Factory changes. Say so in your report: an owner of Final Factory files it, or takes the request over.`;
+  for (const seg of text.split(/&&|\|\||[;|&\n]/)) {
+    const words = strictWords(seg, env);
+    const lower = words.map((w) => w.toLowerCase());
+    const head = (lower[0] ?? '').replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd)$/, '');
+    if (['cd', 'pushd', 'chdir', 'set-location', 'sl'].includes(head)) {
+      if (words[1] !== '.') {
+        dir = resolveDir(dir, words[1], env);
+        lost = dir === undefined ? words[1] : undefined;
+      }
+      continue;
+    }
+    if (env.GIT_DIR !== undefined || env.GIT_WORK_TREE !== undefined) {
+      if (head === 'git' && lower.includes('push')) return refuse('git push with GIT_DIR or GIT_WORK_TREE set');
+    }
+    if (head === 'git') {
+      // Read past git's own options to its command.
+      let i = 1;
+      let gitDir = dir;
+      let gitLost = lost;
+      for (; i < lower.length && lower[i].startsWith('-'); i++) {
+        if (lower[i] === '-c' && /^(?:alias|url|remote|include|includeif|core\.(?:hookspath|sshcommand|gitproxy)|credential)\b/.test(lower[i + 1] ?? '')) return refuse(`git -c ${words[i + 1]}`);
+        if (lower[i] === '-c' || lower[i] === '-C') {
+          if (words[i] === '-C') {
+            gitDir = resolveDir(gitDir, words[i + 1], env);
+            gitLost = gitDir === undefined ? words[i + 1] : undefined;
+          }
+          i++;
+        } else if (/^--(?:git-dir|work-tree|exec-path|namespace)/.test(lower[i])) {
+          gitDir = undefined;
+          gitLost = words[i];
+        }
+      }
+      const sub = lower[i] ?? '';
+      const args = lower.slice(i + 1);
+      if (sub === 'remote' && ['add', 'set-url', 'rename'].includes(args[0] ?? '')) return refuse(`git remote ${args[0]}`);
+      if (sub === 'config' && args.some((a) => /^(?:alias|url|remote|include|includeif|credential)\.|^core\.(?:hookspath|sshcommand|gitproxy)/.test(a)) && !args.some((a) => ['--get', '--get-all', '--list', '-l', '--get-regexp', 'get', 'list'].includes(a)))
+        return refuse('git config of a remote, URL rewrite, alias, include, hook path or credential');
+      if (['send-pack', 'http-push'].includes(sub)) return refuse(`git ${sub}`);
+      if (sub === 'subtree' && args[0] === 'push') {
+        const r = ownerOnlyRefusal(ctx, 'Pushing a subtree to', words[i + 2], gitDir, gitLost);
+        if (r) return r;
+      }
+      if (sub === 'push') {
+        if (args.some((a) => /^--(?:receive-pack|exec|recurse-submodules|mirror|all|tags)/.test(a))) return refuse(`git push ${args.find((a) => /^--(?:receive-pack|exec|recurse-submodules|mirror|all|tags)/.test(a))}`);
+        const pa = readPushArgs(args);
+        const named = words.slice(i + 1).find((w, k) => !w.startsWith('-') && !pa.values.has(k));
+        const r = ownerOnlyRefusal(ctx, 'Pushing to', named, gitDir, gitLost);
+        if (r) return r;
+      }
+      continue;
+    }
+    if (/^ff-pr(?:\.(?:ps1|sh|js|ts))?$/.test(head) || (['node', 'npx', 'tsx', 'python', 'python3', 'bash', 'sh', 'pwsh'].includes(head) && lower.some((w) => /(?:^|[\\/])ff-pr(?:\.\w+)?$/.test(w)))) {
+      const at = lower.findIndex((w) => /(?:^|[\\/])ff-pr(?:\.\w+)?$/.test(w));
+      if (['push', 'merge'].includes(lower[at + 1] ?? '')) {
+        const r = ownerOnlyRefusal(ctx, `ff-pr ${lower[at + 1]} to`, undefined, dir, lost);
+        if (r) return r;
+      }
+      continue;
+    }
+    if (head === 'gh') {
+      const g = ghCommand(words);
+      if (GH_NEW_COMMANDS.some((c) => g.sub === c)) return refuse(`gh ${g.sub}`);
+      const repo = g.repo ?? env.GH_REPO ?? g.rest.map((w) => /github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|issues)\//i.exec(w)?.[1]).find(Boolean);
+      if (GH_REPO_WRITES.has(g.sub) || GH_MORE_WRITES.has(g.sub) || GH_MORE_WRITES.has(g.group)) {
+        if (g.sub === 'repo create' || g.sub === 'repo fork') continue;
+        const r = ownerOnlyRefusal(ctx, `gh ${g.sub} on`, repo, dir, lost, true);
+        if (r) return r;
+      }
+      if (g.group === 'api') {
+        const r = ownerOnlyApi(ctx, g.rest.slice(1), repo, dir, lost, refuse);
+        if (r) return r;
+      }
+      continue;
+    }
+    // The REST API by hand: a write to the owner-only repos, to a repo by id, or to GraphQL. Reads (GET) pass.
+    if (['curl', 'wget', 'wget2', 'xh', 'http', 'https', 'invoke-restmethod', 'invoke-webrequest', 'irm', 'iwr', 'aria2c', 'httpie'].includes(head)) {
+      const paths = words.map(githubApiPath).filter((p): p is string => p !== undefined);
+      if (!paths.length) continue;
+      const write = httpWrite(lower);
+      if (!write) continue;
+      for (const p of paths) {
+        if (/^\/(?:repositories\/|graphql)/.test(p)) return refuse(`A ${write} to the GitHub API's ${p.split('/').slice(0, 2).join('/')}`);
+        const hit = only.find((k) => p.startsWith(`/repos/${k.replace(/^github\.com\//, '')}/`) || p === `/repos/${k.replace(/^github\.com\//, '')}`);
+        if (hit) return ownerOnlyWhy(hit, 'A call to the GitHub API on');
+      }
+    }
+  }
+  return undefined;
+}
+
+/** The HTTP method a curl/wget/PowerShell call writes with, else undefined for a read. */
+function httpWrite(lower: string[]): string | undefined {
+  for (let i = 0; i < lower.length; i++) {
+    const w = lower[i];
+    const m = /^(?:-x|--request|--method|-method)(?:=|(?<=^-x))?(.*)$/.exec(w);
+    if (m) {
+      const v = (m[1] || lower[i + 1] || '').toUpperCase();
+      if (v && v !== 'GET' && v !== 'HEAD') return v;
+    }
+    if (/^(?:-d|--data|--data-\w+|--json|-f|--form|--form-string|-t|--upload-file|--post-data|--post-file|--body-data|--body-file|-body|-infile)(?:=|$)/.test(w) || /^-d./.test(w)) return 'POST';
+  }
+  return undefined;
+}
+
+/** w8934: `gh api` for a worker that may not change an owner-only repo: its writes, by endpoint, flag or GraphQL. */
+function ownerOnlyApi(ctx: ShellContext, args: string[], repo: string | undefined, dir: string | undefined, lost: string | undefined, refuse: (what: string) => string): string | undefined {
+  let method: string | undefined;
+  let body = false;
+  let graphqlFile = false;
+  const fields: string[] = [];
+  const pos: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (!w.startsWith('-') || w === '-') {
+      pos.push(w);
+      continue;
+    }
+    const lw = w.toLowerCase();
+    const eq = lw.indexOf('=');
+    let flag = lw;
+    let value: string | undefined;
+    if (lw.startsWith('--') && eq > 0) [flag, value] = [lw.slice(0, eq), w.slice(eq + 1)];
+    else if (!lw.startsWith('--') && w.length > 2) [flag, value] = [lw.slice(0, 2), w.slice(2).replace(/^=/, '')];
+    else if (GH_API_VALUE_FLAGS.has(flag)) value = args[++i] ?? '';
+    if (flag === '-x' || flag === '--method') method = (value ?? '').toUpperCase();
+    else if (['-f', '--raw-field', '--field'].includes(flag)) {
+      body = true;
+      fields.push(value ?? '');
+      if (/^query=@/i.test(value ?? '')) graphqlFile = true;
+    } else if (flag === '--input') {
+      body = true;
+      graphqlFile = true;
+    }
+  }
+  const endpoint = (pos[0] ?? '').toLowerCase().replace(/^https?:\/\/api\.github\.com(?::\d+)?/, '');
+  let ep = endpoint;
+  try {
+    ep = decodeURIComponent(endpoint);
+  } catch {
+    // as written
+  }
+  ep = ep.replace(/\/{2,}/g, '/').replace(/^\//, '');
+  if (ep === 'graphql') {
+    const query = fields.find((f) => /^query=/i.test(f)) ?? '';
+    if (graphqlFile || /(?:^query=|[\s{])\s*mutation\b/i.test(query)) return refuse('A GraphQL mutation (it can name any repository by node id)');
+    return undefined;
+  }
+  const writes = (method ?? (body ? 'POST' : 'GET')) !== 'GET' && method !== 'HEAD';
+  if (!writes) return undefined;
+  if (ep.startsWith('repositories/')) return refuse('An API write to a repository named by id');
+  const m = /^repos\/([^/]+)\/([^/?]+)/.exec(ep);
+  if (!m) return undefined;
+  const placeholder = /^[{:]/.test(m[1]) || /^[{:]/.test(m[2]);
+  return ownerOnlyRefusal(ctx, 'An API write to', placeholder ? repo : `${m[1]}/${m[2]}`, dir, lost, true);
+}
 
 /** Why a push of branch `dst` to `remote` is refused: the game repo's master/main or develop, or a PR-only repo's master/main (w3111). */
 function judgePushDst(ctx: ShellContext | undefined, dst: string, remote: string | undefined, dir: string | undefined, lost: string | undefined): string | undefined {
@@ -1695,6 +1959,11 @@ export const RUNTIME_DIR_IN_TEMP = (v: string) =>
   `Pointing XDG_RUNTIME_DIR at a temp folder (${v}) is blocked (w5285): a desktop session started there (dbus-run-session, gnome-shell, a GTK app) has gvfsd-fuse and the document portal mount FUSE file systems inside it (<dir>/gvfs, <dir>/doc), which outlive their daemons and stop clean-up from deleting the folder. Keep XDG_RUNTIME_DIR at /run/user/$(id -u). For a private headless desktop run the ff-agents editor-ops scripts/private_desktop.sh, which keeps the real runtime folder and turns those mounts off; \`ff-leftovers end\` ends it and unmounts what is left.`;
 
 export function checkShell(command: string, ctx?: ShellContext): string | undefined {
+  // w8934: a worker that may not change an owner-only repo is read strictly first (ownerOnlyStrict).
+  if (ctx?.ownerOnly?.length) {
+    const strict = ownerOnlyStrict(command, ctx);
+    if (strict) return strict;
+  }
   // Judge the command that runs, not the words in its PR title, body or commit message (w2503).
   const cmd = withoutTextArgs(command);
   let dir = ctx?.cwd;
@@ -1712,7 +1981,8 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
     const words = seg.trim().split(/\s+/).filter(Boolean);
     const raw = words.map((w) => w.replace(/^["']|["']$/g, ''));
     const lower = raw.map((w) => w.toLowerCase());
-    if (['cd', 'pushd', 'chdir', 'set-location', 'sl'].includes(lower[0] ?? '')) dir = move(dir, raw[1]);
+    // `cd "$(git rev-parse --show-toplevel)"` stays in the same repo (w8934: its remotes are the folder's).
+    if (['cd', 'pushd', 'chdir', 'set-location', 'sl'].includes(lower[0] ?? '') && !TOPLEVEL_CD.test(seg)) dir = move(dir, raw[1]);
     const assign = words.length === 1 ? /^(?:export\s+)?(\w+)=(.*)$/.exec(words[0]) : null;
     if (assign) {
       const v = expandVars(assign[2].replace(/^["']|["']$/g, ''), env);
@@ -1890,13 +2160,6 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
         if (pvr && method && method !== 'GET' && ghIsGameRepo(ctx, pvr, dir)) return "Changing the game repo's security settings is the user's call, not an agent's.";
       }
     }
-  }
-  // w8934: the REST API by hand (curl, wget, Invoke-RestMethod...) on an owner-only repo, for a worker that may not change one.
-  if (ctx?.ownerOnly?.length) {
-    const lc = command.toLowerCase();
-    const http = /(?:^|[\s;&|(`'"/\\])(?:curl|wget|xh|https?|invoke-restmethod|invoke-webrequest|irm|iwr)(?:\.exe)?(?=[\s;&|)`'"]|$)/.test(lc);
-    const hit = ctx.ownerOnly.map(repoKey).find((k) => lc.includes(`api.github.com/repos/${k.replace(/^github\.com\//, '')}`));
-    if (http && hit) return ownerOnlyWhy(hit, 'A call to the GitHub API on');
   }
   if (runsPowerOff(cmd)) return 'Shutting down or restarting the machine is blocked.';
   const runtimeDir = runtimeDirInTemp(cmd);
