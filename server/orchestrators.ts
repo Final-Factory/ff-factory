@@ -7717,7 +7717,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.stamp(w, `${MERGE_ON_GREEN_MARK}: FF Factory merged ${g.ref} at ${m.head.slice(0, 12)} on green CI with no model turn (${why}); filing worker ${m.session}'s report; still blocked on ${gatesName(rest, now)}`);
       this.store.putWork(w);
       console.log(`ledger: ${w.id}: merged ${g.ref} on green (${MERGE_ON_GREEN_MARK}); filing worker ${m.session}'s report; still blocked on ${gatesName(rest, now)}`);
-      this.workerTurnEnded(s, m.report);
+      this.workerTurnEnded(s, m.report, { mergedOnGreen: true });
       return;
     }
     if (!g || !s) return this.unblock(id, `${why}; FF Factory merged it on green, and the worker that left its report is gone`);
@@ -7732,7 +7732,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: FF Factory merged ${g.ref} at ${m.head.slice(0, 12)} on green CI with no model turn (${why}); filing worker ${m.session}'s report${handed.length ? `; handed back ${handed.join(', ')}'s check-in` : ''}`);
     this.store.putWork(w);
     console.log(`ledger: ${w.id}: merged ${g.ref} on green (${MERGE_ON_GREEN_MARK}); filing worker ${m.session}'s report`);
-    this.workerTurnEnded(s, m.report);
+    this.workerTurnEnded(s, m.report, { mergedOnGreen: true });
   }
 
   /**
@@ -8015,7 +8015,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** A worker finished a turn: the requests it works on record its last word. */
-  workerTurnEnded(s: SessionInfo, text: string) {
+  workerTurnEnded(s: SessionInfo, text: string, o: { mergedOnGreen?: true } = {}) {
     // What this turn was on, before its markers close any of it.
     const served = servedBy(s.id, [...this.store.work.values()]);
     // w3281: each held request's latest word before this report replaces it (a report on another request overwrites it).
@@ -8032,7 +8032,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.unfiledInReport(s, text, served);
     // w3248: before its DONE lines, so a request said to be superseded closes as that, not as done.
     this.supersededMarkers(s, text);
-    this.doneMarkers(s, text);
+    this.doneMarkers(s, text, undefined, o.mergedOnGreen);
     this.legDoneMarkers(s, text);
     this.mergedMentions(s, text);
     const wrapped = this.wrapUpAnswers(s, text);
@@ -8579,7 +8579,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * becomes one of its workers; and the ops worker for the requests its job was sent for (`ops`: OpsWorker's job), whose
    * answers go to the person whose job it is rather than back to it. Both requests' people hear the close.
    */
-  private doneMarkers(s: SessionInfo, text: string, ops?: { workIds: ReadonlySet<string>; by: Requester; tell: (lines: string[]) => void }) {
+  private doneMarkers(s: SessionInfo, text: string, ops?: { workIds: ReadonlySet<string>; by: Requester; tell: (lines: string[]) => void }, mergedOnGreen?: true) {
     const ids = doneIdsIn(text);
     if (!ids.length) return;
     const refused: string[] = [];
@@ -8664,7 +8664,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.closeOnDone(w, s.id, report, `${speaker} said DONE: ${w.id}`, also.get(id));
     }
     if (parts.length && ops) ops.tell(parts);
-    else if (parts.length) {
+    // w8912: a report FF Factory files after a merge on green is not the worker's turn ending, and the pilot saves that turn
+    // ("with no model turn"): its "part recorded" notice would start one (and raced the w2153 test's Blocked read on CI).
+    else if (parts.length && !mergedOnGreen) {
       try {
         this.sessions.send(s.id, `[ledger] ${parts.map((r) => `- ${r}`).join('\n')}`, 'system', undefined, { requestedBy: s.requestedBy });
       } catch {
