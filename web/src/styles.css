@@ -9195,27 +9195,24 @@ a.wc-pr:hover {
 }
 
 /* w8984: the not-running page's ways on, the app's own buttons, at a finger's size on a phone. */
+/* One centred column of equal buttons at every size, so two or three never wrap unevenly. */
 .project-down-actions {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: var(--s-2);
+  width: min(260px, 100%);
+  margin: 0 auto;
 }
 
 .project-down-actions .btn {
   min-height: 40px;
+  justify-content: center;
 }
 
 @media (max-width: 860px) {
-  /* Stacked full width on a phone, so two or three buttons never wrap unevenly. */
-  .project-down-actions {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
   .project-down-actions .btn {
     min-height: 44px;
-    justify-content: center;
   }
 }
 

@@ -173,12 +173,14 @@ export function ProjectDown() {
         <p className="dim project-down-text">
           {opening
             ? 'You are signed in. This takes a few seconds and opens by itself.'
-            : 'Its page opens by itself as soon as it starts. Nothing here needs you meanwhile.'}
+            : fix
+              ? 'Its page opens by itself as soon as it starts.'
+              : 'Its page opens by itself as soon as it starts. Nothing here needs you meanwhile.'}
         </p>
         {!opening && (
           <p className="small dim project-down-text" data-testid="project-down-why">
             {fix
-              ? `It restarts by itself after a crash. Portal settings, under Projects, shows why it is down and where it runs; if it stays down, restart it there.`
+              ? `It restarts by itself after a crash. If it stays down, restart it on the computer that runs it: Portal settings, under Projects, names that computer and says why it is down.`
               : `The portal's admin can start it.`}
           </p>
         )}

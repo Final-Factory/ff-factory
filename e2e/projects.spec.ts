@@ -96,7 +96,7 @@ test("a project's tab opens its own page, which says when the project is not run
   // w8984: never a dead end. The admin goes back to All projects, or to Portal settings, which says why the project is down
   // and where it runs; Sign out stays, quieter.
   await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-ghost/);
-  await expect(down.getByTestId('project-down-why')).toContainText('if it stays down, restart it there');
+  await expect(down.getByTestId('project-down-why')).toContainText('If it stays down, restart it on the computer that runs it');
   await down.getByTestId('project-down-settings').click();
   await expect(page.getByTestId('portal-settings')).toBeVisible();
   await page.keyboard.press('Escape');
