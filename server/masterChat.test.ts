@@ -253,8 +253,9 @@ test('waitingNone: "nothing waits on you" is said only of projects that answered
   assert.equal(clear.tone, 'clear');
   assert.equal(clear.title, 'Nothing waits on you');
   // A person who holds no project has nothing waiting either.
-  assert.equal(clear.note, 'Questions, approvals and permission prompts from every project land here the moment an agent asks.');
-  assert.equal(waitingNone([up('Wingman')]).note, 'Questions, approvals and permission prompts from Wingman land here the moment an agent asks.');
+  // w8983 item 8: word for word the project panel's and the dispatcher tab's sentence.
+  assert.equal(clear.note, 'Questions, approvals and permission prompts land here the moment an agent asks.');
+  assert.equal(waitingNone([up('Wingman')]).note, clear.note);
   // No project: nothing waits, and no project is said to be watched (the plain check, not the green one).
   assert.deepEqual(waitingNone([]), { tone: 'empty', title: 'Nothing waits on you', note: 'Questions, approvals and permission prompts land here once you have a project.' });
   // One answered, one did not: the claim names the one that answered, and the other is named with what happens next.

@@ -10104,6 +10104,22 @@ a.wc-pr:hover {
   color: var(--text);
 }
 
+/* "Nothing waits on you" as one line under its heading, while others wait (w8983 item 8): the same check and words as the
+   empty panel, set in a row and left, where the full state would push the others' cards down a screen. */
+.wp-empty.wp-empty-line {
+  flex-direction: row;
+  justify-content: flex-start;
+  text-align: left;
+  gap: var(--s-2);
+  padding: var(--s-1) 0 var(--s-2);
+}
+
+.wp-empty.wp-empty-line .wp-empty-icon {
+  width: 24px;
+  height: 24px;
+  margin-bottom: 0;
+}
+
 /* w8984: an address naming a request the page does not hold says so above the list. */
 .request-not-found {
   display: grid;

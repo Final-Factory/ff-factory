@@ -18,6 +18,7 @@ import { DelegationActions } from './StandingPanel';
 import { PermissionCard } from './Transcript';
 import { AskWaitCard, WaitCard } from './WaitingTab';
 import { Icon } from './ui';
+import { NothingWaits } from './NothingWaits';
 
 type Card = Exclude<OnYouItem, { kind: 'permission' }>;
 type Answered = Record<string, AnsweredCard>;
@@ -262,13 +263,7 @@ export function WaitingPanel({ app, page }: { app: AppState; page?: boolean }) {
           </section>
         )}
         {total === 0 && (
-          <div className="wp-empty" data-testid="wp-empty">
-            <div className="wp-empty-icon">
-              <Icon name="check" size={22} />
-            </div>
-            <strong>Nothing waits on you</strong>
-            <p className="dim small">Questions, approvals and permission prompts land here the moment an agent asks.</p>
-          </div>
+          <NothingWaits testId="wp-empty" />
         )}
         {list.others.length > 0 && (
           <section className="wp-sec" data-testid="wp-others">
