@@ -9201,6 +9201,28 @@ a.wc-pr:hover {
   text-align: center;
 }
 
+/* w8984: the not-running page's ways on, the app's own buttons, at a finger's size on a phone. */
+/* One centred column of equal buttons at every size, so two or three never wrap unevenly. */
+.project-down-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--s-2);
+  width: min(260px, 100%);
+  margin: 0 auto;
+}
+
+.project-down-actions .btn {
+  min-height: 40px;
+  justify-content: center;
+}
+
+@media (max-width: 860px) {
+  .project-down-actions .btn {
+    min-height: 44px;
+  }
+}
+
 /* w8925 (docs/master-view.md): "All projects", one chat and one Waiting list across a person's projects. */
 .master {
   height: 100%;
@@ -10022,4 +10044,40 @@ a.wc-pr:hover {
   width: 24px;
   height: 24px;
   margin-bottom: 0;
+}
+
+/* w8984: an address naming a request the page does not hold says so above the list. */
+.request-not-found {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--s-2) var(--s-3);
+  margin: var(--s-3) var(--s-4) 0;
+  padding: var(--s-3);
+  border: 1px solid var(--border-2);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.request-not-found p {
+  margin: 0;
+}
+
+/* On a phone the button goes under the words, lined up with them rather than with the icon. */
+@media (max-width: 860px) {
+  .request-not-found {
+    grid-template-columns: auto 1fr;
+  }
+
+  .request-not-found .btn {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+
+.request-not-found b {
+  color: var(--text);
 }
