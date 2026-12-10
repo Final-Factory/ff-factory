@@ -132,7 +132,8 @@ for p in "$APP" "$RELEASES" "$REPO" "$(r "$S1")"; do [ "$(mode "$p")" = "root:ro
 [ -z "$(problem "$(r "$S1")" "$S1")" ] || fail "the new release is not fit: $(problem "$(r "$S1")" "$S1")"
 as_u test -x "$APP/browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell" ||
   fail "fff cannot reach the probe's Chromium the build fetched under umask 077 (w8927): $(namei -l "$APP/browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell" | tr '\n' ';')"
-ok "the probe's headless Chromium is fetched and fff can launch it (w8927)"
+[ -z "$(find "$APP/browsers" ! -user root -print -quit)" ] || fail "the probe's Chromium is not all root's, so own_app removes it (w8927)"
+ok "the probe's headless Chromium is fetched, root's, and fff can launch it (w8927)"
 if as_u touch "$(r "$S1")/server/x" 2>/dev/null || as_u sh -c "echo x >>'$(r "$S1")/server/index.ts'" 2>/dev/null ||
   as_u touch "$PREPARED" 2>/dev/null || as_u mv "$APP" "$R/app2" 2>/dev/null; then
   fail "fff could write into the release, \$APP or $R's app"
@@ -269,6 +270,9 @@ upd init origin/main 2>"$T/init-mend.log" || { cat "$T/init-mend.log"; fail "ini
 [ -z "$(unreadable)" ] || fail "init left $(unreadable) unreadable by fff"
 bundles "$(r "$S4")" || { cat "$T/bundle.log"; fail "after init, fff's git still cannot bundle the release"; }
 ok "init (each update's system setup runs it) mends objects and folders root wrote under umask 077"
+as_u test -x "$APP/browsers/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell" ||
+  fail "init (each update's system setup) removed the probe's Chromium or left fff unable to reach it (w8927)"
+ok "the probe's headless Chromium survives init, which every update's system setup runs (w8927)"
 # ---- 8. An unfit build account (w5523): the release is built as fff, as before, the update goes on, and the journal
 # and the dispatcher are told; fff's leftover writer is then refused by harden_release, as before.
 gs commit -q --allow-empty -m s5
