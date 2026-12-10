@@ -3,12 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { CELL_PORTS, CELL_ROOT, Projects } from './projects.ts';
 import { CellRequests } from './cellRequests.ts';
+import { tmpDir } from './testTmp.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-s2c-'));
+const tmp = () => tmpDir('w8913-s2c-');
 
 test('add: a new project gets a local cell on the lowest free port; a used, reserved or bad id is refused', () => {
   const dir = tmp();

@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { run, type RunResult } from '../server/proc.ts';
 import { fetchStore, StoreFetcher, type StoreFetchResult, type StoreNet } from './storeFetch.ts';
 import type { RawGit } from '../server/isolatedFetch.ts';
 import { pool, ready, repos, until } from '../server/machineSandboxesTestKit.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 /**
  * w7773: the remote guard lets local origins through only where a test sets this (server/testLocalRemotes.ts, which the
@@ -30,7 +30,7 @@ const OK: RunResult = { code: 0, stdout: '', stderr: '' };
  * what onFetch says, `init` makes the folder, and the rest succeed with nothing.
  */
 function fakeNet(onFetch: (args: string[]) => RunResult | Promise<RunResult>): StoreNet {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-net-'));
+  const dir = tmpDir('store-net-');
   const raw: RawGit = async (args) => {
     if (args[0] === 'init') {
       fs.mkdirSync(args[args.length - 1], { recursive: true });
@@ -53,7 +53,7 @@ const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, 
 /** An "origin" with a commit on master, a work clone to push from, and a bare store cloned from origin as BEAST's is. */
 function fixture(local = true) {
   localRemotes(local);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-fetch-'));
+  const dir = tmpDir('store-fetch-');
   const origin = path.join(dir, 'origin.git');
   const work = path.join(dir, 'work');
   const store = path.join(dir, 'store');

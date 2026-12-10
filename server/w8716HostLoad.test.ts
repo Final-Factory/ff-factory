@@ -2,9 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HOST_LOAD, hostLoadCommand, startHostLoadSampler } from '../machine/hostLoad.ts';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { MacUnity, type Proc, type UnityDeps } from '../machine/unity.ts';
+import { tmpDir } from './testTmp.ts';
 
 // w8716: the daemon starts the game repo's host-load sampler beside every sandbox editor it launches, so a start's
 // record holds the machine's load from the editor's first seconds (the game's own editor hook loads only after the
@@ -96,7 +96,7 @@ test('w8716: beside a fenced editor the sampler starts through that fence, never
   await plain.u.start();
   assert.equal(handed.at(-1), false, 'an editor that started unfenced hands no fence');
 
-  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'w8716-'));
+  const project = tmpDir('w8716-');
   fs.mkdirSync(path.join(project, 'scripts'));
   fs.writeFileSync(path.join(project, 'scripts', 'host_load.py'), '');
   const through: Array<[string, string[]]> = [];

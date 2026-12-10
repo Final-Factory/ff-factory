@@ -12,6 +12,7 @@ import { DAEMON_RUST_FOLDER, PINNED_RUST, rustToolchainFolder } from '../server/
 import { pinnedRust } from './sharedCaches.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
 import { BASELINE_TOOLS, FEATURE_KEYS, MIN_TOOLS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, belowMin, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 test('w6603: versionOf reads the version from each tool line, past node warnings', () => {
   assert.equal(versionOf('git version 2.56.1.windows.1\n'), '2.56.1.windows.1');
@@ -270,7 +271,7 @@ test('w7004 step 3b: the uv probe is the pinned uv once it is placed, else the o
   }
   assert.equal(toolCommands({ platform: 'linux', exists: both }).uv[0], 'uv', 'no root or daemon folder: PATH');
   // Windows: only a copy whose whole-tree stamp checks (none here).
-  assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'uvprobe-')), appDir: app, platform: 'win32', exists: () => true }).uv[0], 'uv');
+  assert.equal(toolCommands({ root: tmpDir('uvprobe-'), appDir: app, platform: 'win32', exists: () => true }).uv[0], 'uv');
 });
 
 test('w7004 step 4: the gh probe is the pinned gh once it is placed, else the one on PATH', () => {
@@ -281,7 +282,7 @@ test('w7004 step 4: the gh probe is the pinned gh once it is placed, else the on
     assert.equal(toolCommands({ root: '/w', appDir: app, platform, exists: () => false }).gh[0], 'gh', `${platform}: not placed`);
   }
   assert.equal(toolCommands({ platform: 'linux', exists: () => true }).gh[0], 'gh', 'no root or daemon folder: PATH');
-  assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'ghprobe-')), appDir: app, platform: 'win32', exists: () => true }).gh[0], 'gh', 'Windows: no stamped copy');
+  assert.equal(toolCommands({ root: tmpDir('ghprobe-'), appDir: app, platform: 'win32', exists: () => true }).gh[0], 'gh', 'Windows: no stamped copy');
 });
 
 test('w7004 step 5: pinnedClaude is the Agent SDK\'s own binary for this OS when it is a file, else undefined and why', () => {
@@ -371,7 +372,7 @@ test('w7004: the rustc and cargo probes are the pinned toolchain once it is plac
   assert.equal(pinnedRust('X:/w', 'X:/w/app', 'win32', { ready: () => ({ ok: false, why: 'none there' }), arch, why: (w) => not.push(w) }), undefined);
   assert.deepEqual(not, ['none there']);
   assert.equal(pinnedRust(undefined, 'X:/w/app', 'win32', { arch }), undefined, 'no root');
-  assert.equal(toolCommands({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'rustprobe-')), appDir: app, platform: 'win32', exists: () => true }).rustc[0], 'rustc', 'Windows: no stamped copy');
+  assert.equal(toolCommands({ root: tmpDir('rustprobe-'), appDir: app, platform: 'win32', exists: () => true }).rustc[0], 'rustc', 'Windows: no stamped copy');
 });
 
 test("w7004: the baseline's rustc and cargo lines use the daemon's decision, never checking the Windows tree's stamp again", async () => {
