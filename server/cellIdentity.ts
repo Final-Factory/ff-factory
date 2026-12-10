@@ -90,7 +90,15 @@ export type Verdict = { ok: true; user: string; reach: Reach } | { ok: false; st
 /** What kind of path a signed request is for: who may be signed for it. */
 function kindOf(pathname: string): 'internal' | 'machine' | 'person' {
   if (pathname === '/internal' || pathname.startsWith('/internal/')) return 'internal';
-  if (pathname === '/machine' || pathname.startsWith('/machine/')) return 'machine';
+  if (
+    pathname === '/machine' ||
+    pathname.startsWith('/machine/') ||
+    pathname === '/provider' ||
+    pathname === '/api/intake/nightly' ||
+    pathname === '/api/intake/ffbox'
+  ) {
+    return 'machine';
+  }
   return 'person';
 }
 

@@ -23,23 +23,33 @@ import type { UserRole } from '../shared/types.ts';
 /** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
 export const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
 
-/** The paths the hub passes on (§4.2); anything else under /p/<id>/ is the hub's own (the page, S2b). */
-const CELL_PATH = /^\/p\/([^/]+)\/(api|ws|live|mcp|machine)(\/.*)?$/;
-export type CellKind = 'api' | 'ws' | 'live' | 'mcp' | 'machine';
+/** The paths the hub passes on (§4.2, w8946); anything else under /p/<id>/ is the hub's own (the page, S2b). */
+const CELL_PATH = /^\/p\/([^/]+)\/(api|ws|live|mcp|machine|provider)(\/.*)?$/;
+export type CellKind = 'api' | 'ws' | 'live' | 'mcp' | 'machine' | 'provider';
+
+/** Bearer token pass-through modes: machine tokens (`ffm_`), scoped intake keys (`ffsb_`), or FFBox provider token. */
+export type PassBearer = 'machine' | 'intake' | 'provider' | false;
 
 /** A /p/<id>/<kind>... path split up, with the path the cell sees; undefined for every other path. */
 export function matchCellPath(pathname: string): { id: string; kind: CellKind; cellPath: string } | undefined {
   const m = CELL_PATH.exec(pathname);
   if (!m) return undefined;
-  return { id: m[1], kind: m[2] as CellKind, cellPath: `/${m[2]}${m[3] ?? ''}` };
+  const kind = m[2] as CellKind;
+  if (kind === 'provider' && m[1] !== 'final-factory') return undefined;
+  return { id: m[1], kind, cellPath: `/${m[2]}${m[3] ?? ''}` };
 }
 
 /** Request headers never passed to a cell (§4.2 "Stripped", plus hop-by-hop): identity a client could forge, or the hub's own. */
-function strippedRequestHeader(name: string, upgrade: boolean, machine: boolean, value?: string | string[]): boolean {
+function strippedRequestHeader(name: string, upgrade: boolean, passBearer: PassBearer, value?: string | string[]): boolean {
   if (name === 'cookie' || name === 'forwarded' || name === 'x-real-ip' || name === 'proxy-authorization' || name === 'proxy-connection' || name === 'keep-alive' || name === 'te' || name === 'trailer') return true;
-  // A machine's credential is the cell's to check (§4.2 "machine": "the cell checks the machine credential as today").
-  // Only the machine-token form: a cell answering 401 with a Basic prompt must never be sent a person's password (S2a review, H2).
-  if (name === 'authorization') return !machine || !MACHINE_AUTH.test(String(value ?? ''));
+  // A machine's / intake's / provider's credential is the cell's to check; never pass Basic auth (S2a review, H2).
+  if (name === 'authorization') {
+    const raw = String(value ?? '');
+    if (passBearer === 'machine') return !MACHINE_AUTH.test(raw);
+    if (passBearer === 'intake') return !INTAKE_AUTH.test(raw);
+    if (passBearer === 'provider') return !PROVIDER_AUTH.test(raw);
+    return true;
+  }
   if (name.startsWith('x-ff-') || name.startsWith('x-forwarded-') || name.startsWith('tailscale-')) return true;
   if (name === 'connection' || name === 'upgrade') return !upgrade;
   return false;
@@ -110,6 +120,10 @@ export function keptStatus(status: number | undefined): number {
 
 /** A machine's credential on /machine (§4.2 "machine"): only the machine-token form goes on (machines.ts), never a password. */
 const MACHINE_AUTH = /^Bearer\s+ffm_[a-z0-9-]+_[A-Za-z0-9_-]{40,}$/;
+/** A scoped intake key on /api/intake/{nightly,ffbox} (w8946): only the ffsb_ form goes on, never Basic auth. */
+const INTAKE_AUTH = /^Bearer\s+ffsb_[A-Za-z0-9_-]{20,}$/;
+/** FFBox connector token on /provider (w8946): Bearer token only, never Basic auth. */
+const PROVIDER_AUTH = /^Bearer\s+\S+$/;
 
 /** How long the hub waits for a cell to connect and answer (its status and headers), and for a 101 (S2a review, M3). */
 const CELL_HEADERS_MS = 60_000;
@@ -265,12 +279,16 @@ export class CellProxy {
   }
 
   /** The headers for the cell: the client's, stripped, then the signed ones. */
-  private headersFor(req: http.IncomingMessage, cell: CellTarget, user: string, cellPath: string, upgrade: boolean, machine: boolean, extra: Record<string, string> = {}): http.OutgoingHttpHeaders {
+  private headersFor(req: http.IncomingMessage, cell: CellTarget, user: string, cellPath: string, upgrade: boolean, passBearer: PassBearer, extra: Record<string, string> = {}): http.OutgoingHttpHeaders {
     const out: http.OutgoingHttpHeaders = {};
-    for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !strippedRequestHeader(k, upgrade, machine, v)) out[k] = v;
+    for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !strippedRequestHeader(k, upgrade, passBearer, v)) out[k] = v;
     // The client's address as the hub judges it goes along, signed (S2a review L3): the cell's own peer is the hub.
     Object.assign(out, extra, signHeaders(this.secret(cell.id), cell.id, user, reachOf(req), req.method ?? 'GET', cellPath, this.now(), clientAddress(req)));
     return out;
+  }
+
+  private isProviderCell(id: string): boolean {
+    return id === 'final-factory';
   }
 
   private request(cell: CellTarget, method: string, pathAndQuery: string, headers: http.OutgoingHttpHeaders): http.ClientRequest {
@@ -297,9 +315,18 @@ export class CellProxy {
       if (!who) return say(NO_LOGIN);
       return say(this.granted(who, m.id) ? NO_PROJECT : this.refusal(who, m.id));
     }
+    if (m.kind === 'provider') {
+      return say(NO_PROJECT);
+    }
     let user: string;
     let extra: Record<string, string> = {};
-    if (m.kind === 'api') {
+    let passBearer: PassBearer = false;
+    if (m.kind === 'api' && req.method === 'POST' && (m.cellPath === '/api/intake/nightly' || m.cellPath === '/api/intake/ffbox')) {
+      if (!this.isProviderCell(m.id)) return say(NO_PROJECT);
+      if (!this.d.projects.cellOf(m.id)) return answer(502, NOT_REACHABLE);
+      user = '';
+      passBearer = 'intake';
+    } else if (m.kind === 'api') {
       const csrf = csrfRefusal(req.method, m.cellPath, req.headers);
       if (csrf) return answer(csrf.status, { error: csrf.error });
       const who = this.d.auth.user(req);
@@ -324,20 +351,46 @@ export class CellProxy {
       // No login guards /machine, so an unknown project answers as a cell that is down does (S2a review, L2): one answer.
       if (!this.d.projects.cellOf(m.id)) return answer(502, NOT_REACHABLE);
       user = '';
+      passBearer = 'machine';
     }
-    const cell = this.d.projects.cellOf(m.id)!;
+    return this.proxyAs(req, res, m.id, cellPath, m.kind, { user, extra, passBearer });
+  }
+
+  /**
+   * w8946: forward an already-authorized HTTP request to a cell using the exact same header-stripping, HMAC-signing,
+   * peopleFirst, notReady, response-sanitizing, and sweep() code paths as `/p/<id>/*`.
+   */
+  async proxyAs(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    cellId: string,
+    cellPath: string,
+    kind: CellKind,
+    opts: { user?: string; extra?: Record<string, string>; passBearer?: PassBearer } = {},
+  ): Promise<boolean> {
+    const answer = (status: number, body: unknown) => {
+      this.d.send(res, status, body);
+      return true;
+    };
+    const say = (a: { status: number; body: unknown }) => answer(a.status, a.body);
+    const cell = this.d.projects.cellOf(cellId);
+    if (!cell) return answer(502, NOT_REACHABLE);
+    const user = opts.user ?? '';
+    const extra = opts.extra ?? {};
+    const passBearer = opts.passBearer ?? (kind === 'machine' ? 'machine' : false);
     if (user) await this.peopleFirst(cell, user);
     let headers: http.OutgoingHttpHeaders;
     try {
-      headers = this.headersFor(req, cell, user, cellPath, false, m.kind === 'machine', extra);
+      headers = this.headersFor(req, cell, user, cellPath, false, passBearer, extra);
     } catch (e) {
       this.log(`cell ${cell.id}: no hub secret: ${(e as Error).message}`);
       return answer(502, NOT_REACHABLE);
     }
+    const noNotReady = kind === 'machine' || passBearer === 'intake';
     await new Promise<void>((resolve0) => {
       const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
       // An MCP call can run for minutes: the sweep ends it when its login or its grant goes (S2a review L4).
-      const call = m.kind === 'mcp' ? { user, project: m.id, stop: () => (out.destroy(), res.destroy()) } : undefined;
+      const call = kind === 'mcp' && user ? { user, project: cellId, stop: () => (out.destroy(), res.destroy()) } : undefined;
       if (call) this.calls.add(call);
       const resolve = () => {
         if (call) this.calls.delete(call);
@@ -348,16 +401,16 @@ export class CellProxy {
       slow.unref?.();
       out.on('response', (cr) => {
         clearTimeout(slow);
-        if (cr.statusCode === 401 && m.kind !== 'machine') {
+        if (cr.statusCode === 401 && !noNotReady) {
           cr.resume();
-          this.notReady(cell, `${req.method} ${m.cellPath.slice(0, 80)}`);
+          this.notReady(cell, `${req.method} ${cellPath.slice(0, 80)}`);
           say(GETTING_READY);
           resolve();
           return;
         }
         const status = keptStatus(cr.statusCode);
         if (status !== cr.statusCode) {
-          this.log(`cell ${cell.id}: ${req.method} ${m.cellPath.slice(0, 80)} answered ${cr.statusCode}; the hub sent 502`);
+          this.log(`cell ${cell.id}: ${req.method} ${cellPath.slice(0, 80)} answered ${cr.statusCode}; the hub sent 502`);
           cr.resume();
           this.d.send(res, 502, NOT_REACHABLE);
           resolve();
@@ -379,7 +432,7 @@ export class CellProxy {
         clearTimeout(slow);
         if (!res.headersSent) this.d.send(res, 502, NOT_REACHABLE);
         else res.destroy();
-        this.log(`cell ${cell.id}: ${req.method} ${m.cellPath.slice(0, 80)} failed: ${e.message}`);
+        this.log(`cell ${cell.id}: ${req.method} ${cellPath.slice(0, 80)} failed: ${e.message}`);
         resolve();
       });
       res.on('close', () => {
@@ -402,6 +455,7 @@ export class CellProxy {
     const cellPath = m.cellPath + url.search;
     let user = '';
     let session: string | undefined;
+    let passBearer: PassBearer = false;
     if (m.kind === 'ws' || m.kind === 'live') {
       // Cross-site WebSocket hijacking (F16): the page's own origin, and an upgrade with no Origin is refused here.
       const origin = req.headers.origin;
@@ -416,11 +470,41 @@ export class CellProxy {
       const v = checkMachineLink(req, this.d.machineLinkMode(), `link /p/${m.id.slice(0, 40)}/machine`);
       if (v.refuse) return refuse('403 Forbidden');
       if (!this.d.projects.cellOf(m.id)) return refuse('502 Bad Gateway');
+      passBearer = 'machine';
+    } else if (m.kind === 'provider') {
+      if (m.cellPath !== '/provider' || !this.isProviderCell(m.id)) return refuse('404 Not Found');
+      if (!this.d.projects.cellOf(m.id)) return refuse('502 Bad Gateway');
+      passBearer = 'provider';
     } else return refuse('404 Not Found');
-    const cell = this.d.projects.cellOf(m.id)!;
+    return this.upgradeAs(req, socket, head, m.id, cellPath, m.kind, { user, session, passBearer });
+  }
+
+  /**
+   * w8946: forward an already-authorized WS upgrade to a cell using the exact same signing, piping, and sweep() tracking
+   * as `/p/<id>/*`.
+   */
+  upgradeAs(
+    req: http.IncomingMessage,
+    socket: stream.Duplex,
+    head: Buffer,
+    cellId: string,
+    cellPath: string,
+    kind: CellKind,
+    opts: { user?: string; session?: string; passBearer?: PassBearer } = {},
+  ): boolean {
+    const refuse = (line: string) => {
+      socket.write(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return true;
+    };
+    const cell = this.d.projects.cellOf(cellId);
+    if (!cell) return refuse('502 Bad Gateway');
+    const user = opts.user ?? '';
+    const session = opts.session;
+    const passBearer = opts.passBearer ?? (kind === 'machine' ? 'machine' : kind === 'provider' ? 'provider' : false);
     let headers: http.OutgoingHttpHeaders;
     try {
-      headers = this.headersFor(req, cell, user, cellPath, true, m.kind === 'machine');
+      headers = this.headersFor(req, cell, user, cellPath, true, passBearer);
     } catch (e) {
       this.log(`cell ${cell.id}: no hub secret: ${(e as Error).message}`);
       return refuse('502 Bad Gateway');
@@ -459,9 +543,9 @@ export class CellProxy {
       // The cell refused the upgrade: its status and body, under the hub's header rules, then the socket closes.
       clearTimeout(slow);
       drop();
-      if (cr.statusCode === 401 && m.kind !== 'machine') {
+      if (cr.statusCode === 401 && kind !== 'machine' && kind !== 'provider') {
         cr.resume();
-        this.notReady(cell, `upgrade ${m.cellPath.slice(0, 80)}`);
+        this.notReady(cell, `upgrade ${cellPath.slice(0, 80)}`);
         refuse('503 Service Unavailable');
         return;
       }
@@ -481,7 +565,7 @@ export class CellProxy {
     out.on('error', (e) => {
       clearTimeout(slow);
       drop();
-      this.log(`cell ${cell.id}: upgrade ${m.cellPath.slice(0, 80)} failed: ${e.message}`);
+      this.log(`cell ${cell.id}: upgrade ${cellPath.slice(0, 80)} failed: ${e.message}`);
       if (!socket.destroyed) refuse('502 Bad Gateway');
     });
     out.end();

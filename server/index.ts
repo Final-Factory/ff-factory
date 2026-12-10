@@ -140,6 +140,7 @@ import { clientAddress, configureClientAddress, directAddress, useSignedPeer } f
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
+import { H4Forward } from './h4Forward.ts';
 import { voiceOpenWithoutProject } from './hubVoice.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
@@ -759,6 +760,19 @@ if (cellProxy) {
     void cellProxy.pushCensus((cell, people) => censusFor(cell, hub, facts, people, grantsOf, (p) => names.get(p)));
   }, 15_000).unref();
 }
+/** w8946 (H4 PR 4): grace-period forwarding of legacy Final Factory root routes to /p/final-factory/ when enabled. */
+const h4Forward = cellProxy
+  ? new H4Forward({
+      cfg: () => cfg,
+      auth,
+      projects,
+      cellProxy,
+      send,
+      hasHubLiveView: (sid) => store.sessions.has(sid),
+      hasHubReport: (id) => !!reports.get(id),
+      ownerUserId: () => identity.owner()?.userId,
+    })
+  : undefined;
 /** w8913 S2c: the hub's requests to root for a cell, and root's answers (§4.7); a cell makes none. */
 const cellRequests = cfg.cellMode ? undefined : new CellRequests(cfg.dataDir);
 if (cellRequests) {
@@ -789,7 +803,7 @@ const CELL_ROUTE = /^\/(api|ws|live|mcp|machine)(\/|$)/;
  * cannot see (F15: the same as none), else 503.
  */
 function cellPath(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, rest: string | undefined) {
-  if (id === HUB_PROJECT) {
+  if (id === HUB_PROJECT && !isPortalOnlyHub(cfg)) {
     res.writeHead(308, { location: `${rest || '/'}${url.search}`, 'cache-control': 'no-store' });
     return res.end();
   }
@@ -3675,6 +3689,8 @@ const server = http.createServer(async (req, res) => {
     // w8913 (docs/multi-project.md §4.2): the hub's /p/<id>/{api,ws,live,mcp,machine} go to that project's cell. The hub's
     // own paths never start with /p/, so nothing else here changes; with no cell in projects.json it answers 401 or 404.
     if (cellProxy && (await cellProxy.handle(req, res, url))) return;
+    // w8946 (H4 PR 4): grace-period forwarding of legacy Final Factory root routes when hub.finalFactoryCell is on.
+    if (h4Forward && (await h4Forward.handle(req, res, url))) return;
     if (cellIdentity && (await cellRequest(req, res, url))) return;
     // The daemon link's HTTP routes from the tailnet only (w5575; machineLinkTailnet: warn logs, enforce refuses, off skips).
     if (isMachineLinkPath(url.pathname)) {
@@ -3964,8 +3980,10 @@ function pushLive() {
 }
 
 server.on('upgrade', (req, socket, head) => {
-  // w8913 (§4.2): the hub's /p/<id>/{ws,live,machine} sockets go to that project's cell.
+  // w8913 (§4.2): the hub's /p/<id>/{ws,live,machine,provider} sockets go to that project's cell.
   if (cellProxy && cellProxy.upgrade(req, socket, head, parseUrl(req.url))) return;
+  // w8946 (H4 PR 4): grace-period forwarding of /provider and FF /live/<sid> when hub.finalFactoryCell is on.
+  if (h4Forward && h4Forward.upgrade(req, socket, head, parseUrl(req.url))) return;
   if (cellIdentity) {
     // A cell: every socket comes from the hub, signed; /internal is never a cell's socket, and /provider only when
     // project features + FFBox provider are enabled (final-factory cell).
