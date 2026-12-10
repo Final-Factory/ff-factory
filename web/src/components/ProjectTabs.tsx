@@ -91,6 +91,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
         <div className="project-add-pop" role="dialog" aria-label="Add a project">
           <h3>New project</h3>
           <NewProjectForm
+            onCancel={() => setAdding(false)}
             onAdded={(p) => {
               setAdding(false);
               refreshTabs();
