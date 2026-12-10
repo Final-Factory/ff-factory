@@ -25,11 +25,21 @@ test('a tab says when its project is not running, and a phone tab is 44 px tall'
   await expect(bar.getByRole('link', { name: 'Wingman not running' })).toBeVisible();
   await expect(bar.getByTestId('project-tab-down-wingman')).toHaveText('not running');
   if (isMobile(page)) {
+    // Each target, the gap above it included, is 44 px or more each way, and the bar still ends at Settings on screen.
+    const vw = page.viewportSize()!.width;
     for (const id of ['project-tab-final-factory', 'project-tab-wingman', 'project-tab-add', 'portal-settings-open']) {
-      const box = await bar.getByTestId(id).boundingBox();
-      expect(box!.height, id).toBeGreaterThanOrEqual(44);
-      expect(box!.width, id).toBeGreaterThanOrEqual(44);
+      const tab = bar.getByTestId(id);
+      const box = (await tab.boundingBox())!;
+      expect(box.width, id).toBeGreaterThanOrEqual(44);
+      const top = await tab.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top - 7);
+        return hit === el || el.contains(hit) ? r.top - 8 : r.top;
+      });
+      expect(box.y + box.height - top, id).toBeGreaterThanOrEqual(44);
     }
+    const gear = (await bar.getByTestId('portal-settings-open').boundingBox())!;
+    expect(gear.x + gear.width, 'the Settings gear on screen').toBeLessThanOrEqual(vw);
   }
   // A phone's drawer names the project it belongs to, the computer in its hover; a wide screen keeps the computer's name.
   const sidebar = await openSidebar(page);

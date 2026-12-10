@@ -10134,14 +10134,34 @@ a.wc-pr:hover {
   }
 }
 
-/* w8984 (the w8938 walk): on a phone each tab is a 44 px tap target, the "+" and the gear as wide as they are tall. */
+/* w8984 (the w8938 walk): on a phone each tab is a 46 px tap target: the tab looks as it did, and the gap above it is
+   part of it; the "+" and the gear are 44 px wide. A project that is not running is a red dot, as in All projects, so the
+   bar still ends at Settings. */
 @media (max-width: 860px) {
   .project-tabs {
     height: 46px;
   }
 
   .project-tab {
-    height: 44px;
+    position: relative;
+    height: 38px;
+  }
+
+  .project-tab::before {
+    content: '';
+    position: absolute;
+    inset: -8px 0 0;
+  }
+
+  .project-tab-down {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--red);
+    font-size: 0;
   }
 
   .project-tab-add,
