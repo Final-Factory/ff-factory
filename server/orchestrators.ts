@@ -2517,7 +2517,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const done = doneOf(w);
     const by = Object.keys(done).sort((a, b) => done[b].at.localeCompare(done[a].at))[0];
     if (!by) return [];
-    return this.releaseStoppedAway(w, (sid) => !done[sid], (_sid, away) => `it is stopped and ${away}, and worker ${by} said DONE for its part, so it no longer holds ${w.id} open (w2566)`);
+    // w8991: the ops worker's DONE is for its job's part: a worker of the request with work left on it is not taken off.
+    const opsOnly = Object.keys(done).every((id) => id === OPS_ID);
+    return this.releaseStoppedAway(w, (sid) => !done[sid] && !(opsOnly && this.workLeftOn(w, sid)),(_sid, away) => `it is stopped and ${away}, and worker ${by} said DONE for its part, so it no longer holds ${w.id} open (w2566)`);
   }
 
   /**
@@ -7717,7 +7719,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.stamp(w, `${MERGE_ON_GREEN_MARK}: FF Factory merged ${g.ref} at ${m.head.slice(0, 12)} on green CI with no model turn (${why}); filing worker ${m.session}'s report; still blocked on ${gatesName(rest, now)}`);
       this.store.putWork(w);
       console.log(`ledger: ${w.id}: merged ${g.ref} on green (${MERGE_ON_GREEN_MARK}); filing worker ${m.session}'s report; still blocked on ${gatesName(rest, now)}`);
-      this.workerTurnEnded(s, m.report);
+      this.workerTurnEnded(s, m.report, { mergedOnGreen: true });
       return;
     }
     if (!g || !s) return this.unblock(id, `${why}; FF Factory merged it on green, and the worker that left its report is gone`);
@@ -7732,7 +7734,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: FF Factory merged ${g.ref} at ${m.head.slice(0, 12)} on green CI with no model turn (${why}); filing worker ${m.session}'s report${handed.length ? `; handed back ${handed.join(', ')}'s check-in` : ''}`);
     this.store.putWork(w);
     console.log(`ledger: ${w.id}: merged ${g.ref} on green (${MERGE_ON_GREEN_MARK}); filing worker ${m.session}'s report`);
-    this.workerTurnEnded(s, m.report);
+    this.workerTurnEnded(s, m.report, { mergedOnGreen: true });
   }
 
   /**
@@ -8015,7 +8017,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** A worker finished a turn: the requests it works on record its last word. */
-  workerTurnEnded(s: SessionInfo, text: string) {
+  workerTurnEnded(s: SessionInfo, text: string, o: { mergedOnGreen?: true } = {}) {
     // What this turn was on, before its markers close any of it.
     const served = servedBy(s.id, [...this.store.work.values()]);
     // w3281: each held request's latest word before this report replaces it (a report on another request overwrites it).
@@ -8032,7 +8034,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.unfiledInReport(s, text, served);
     // w3248: before its DONE lines, so a request said to be superseded closes as that, not as done.
     this.supersededMarkers(s, text);
-    this.doneMarkers(s, text);
+    this.doneMarkers(s, text, undefined, o.mergedOnGreen);
     this.legDoneMarkers(s, text);
     this.mergedMentions(s, text);
     const wrapped = this.wrapUpAnswers(s, text);
@@ -8463,6 +8465,33 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
+   * w8991: what worker `sid` still has on `w`, whatever it is doing now: pendingOn, or a still-open line in its own last
+   * report on `w` (its newest Findings entry, w3706), which a newer report on other work no longer shows in lastResult.
+   */
+  private workLeftOn(w: WorkItem, sid: string): string | undefined {
+    const pending = this.pendingOn(w, sid);
+    if (pending) return pending;
+    const mine = [...(w.findings ?? [])].reverse().find((f) => f.by === sid);
+    const open = mine ? stillOpenIn(mine.text.slice(-2000)).get(w.id.toLowerCase()) : undefined;
+    return open ? `its last report on ${w.id} says "${clip(open, 120)}"` : undefined;
+  }
+
+  /**
+   * w8991: the workers of `w` other than the ops worker that still have work on it (workLeftOn), mid-turn on other work
+   * or not. The ops worker's DONE is for its job's part only while any of them is left: w8913 closed twice on the ops
+   * worker's DONE for a probe its own worker 48c6701e had asked for (2026-12-09 and 2026-12-10 17:16 UTC), the second time
+   * on the PRs-merged recheck, once the dispatcher had sent 48c6701e w8989 and stillOn no longer counted it.
+   */
+  private opsHeldBy(w: WorkItem): string[] {
+    const done = doneOf(w);
+    return w.sessionIds.filter((id) => {
+      if (id === OPS_ID || done[id] || !onRequest(w, id)) return false;
+      const s = this.store.sessions.get(id);
+      return !!s && !replacedLeg(w, s) && !!this.workLeftOn(w, id);
+    });
+  }
+
+  /**
    * Close a request as done on its workers' DONE (doneMarkers, workerEnded), with the last report as its note. `also`:
    * people told besides its own (w631: the people of the request that took it over, or of the ops worker's job).
    */
@@ -8579,7 +8608,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * becomes one of its workers; and the ops worker for the requests its job was sent for (`ops`: OpsWorker's job), whose
    * answers go to the person whose job it is rather than back to it. Both requests' people hear the close.
    */
-  private doneMarkers(s: SessionInfo, text: string, ops?: { workIds: ReadonlySet<string>; by: Requester; tell: (lines: string[]) => void }) {
+  private doneMarkers(s: SessionInfo, text: string, ops?: { workIds: ReadonlySet<string>; by: Requester; tell: (lines: string[]) => void }, mergedOnGreen?: true) {
     const ids = doneIdsIn(text);
     if (!ids.length) return;
     const refused: string[] = [];
@@ -8633,6 +8662,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (this.d.pendingWake?.(s.id)?.note.startsWith(`[follow-up filed] The follow-up you handed up for ${w.id},`)) this.d.cancelWake?.(s.id);
       const others = this.stillOn(w, s.id);
       if (others.length && !ops) this.tellLegsRunOver(w, s.id, others);
+      // w8991: the ops worker's DONE closes it only when no worker of it has work left on it.
+      if (ops) for (const id of this.opsHeldBy(w)) if (!others.includes(id)) others.push(id);
       if (others.length) {
         const still = others.join(', ');
         w.done[s.id].told = still;
@@ -8664,7 +8695,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.closeOnDone(w, s.id, report, `${speaker} said DONE: ${w.id}`, also.get(id));
     }
     if (parts.length && ops) ops.tell(parts);
-    else if (parts.length) {
+    // w8912: a report FF Factory files after a merge on green is not the worker's turn ending, and the pilot saves that turn
+    // ("with no model turn"): its "part recorded" notice would start one (and raced the w2153 test's Blocked read on CI).
+    else if (parts.length && !mergedOnGreen) {
       try {
         this.sessions.send(s.id, `[ledger] ${parts.map((r) => `- ${r}`).join('\n')}`, 'system', undefined, { requestedBy: s.requestedBy });
       } catch {
@@ -8815,6 +8848,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const all = [...this.store.work.values()];
     if (w.sessionIds.some((sid) => { const x = this.store.sessions.get(sid); return BUSY.includes(x?.status ?? 'stopped') && !(x && replacedLeg(w, x)) && servedBy(sid, all).has(w.id); })) return false;
     const [sid, last] = Object.entries(requestDonesOf(w)).sort((a, b) => b[1].at.localeCompare(a[1].at))[0];
+    // w8991: the ops worker's DONE is its job's part while a worker of it has work left (w8913 closed here at 17:16 UTC).
+    if (sid === OPS_ID && this.opsHeldBy(w).length) return false;
     if (doneProblem(w, last.text ?? last.report)) return false;
     // A worker turn that ended in an error or an interrupt after that DONE (w1870): the ledger cleanup resumes or escalates it.
     const tr = this.lastTurnTrouble(w);
