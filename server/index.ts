@@ -129,6 +129,7 @@ import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
 import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
 import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
+import { syntheticRequest } from './portalAct.ts';
 import { clientAddress, configureClientAddress, directAddress, useSignedPeer } from './clientAddress.ts';
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
@@ -4383,6 +4384,28 @@ agents.usageLines = () => {
     ...accountLines(accountsNow(), store.sessions, new Date()),
   ];
 };
+// w8928: portal_action, a person's own orchestrator running one of the page's routes as that person (server/portalAct.ts):
+// the same route table, the same checks as their click, in this process.
+agents.portalAct = async (username, method, path, body) => {
+  const url = new URL(path, 'http://portal-action.invalid');
+  const req = syntheticRequest(method, url.pathname + url.search, body);
+  auth.actAs(req, username);
+  try {
+    if (!auth.userInfo(username) && !OPEN_WITHOUT_PROJECT.test(url.pathname)) return { status: 403, body: { error: 'no access to this project' } };
+    for (const [m, re, h] of routes) {
+      const hit = req.method === m ? re.exec(url.pathname) : null;
+      if (!hit) continue;
+      const out = await h(req, hit.slice(1), url);
+      if (out instanceof StreamReply || out instanceof FileReply) return { status: 200, body: { note: 'a file or a stream: open it in the portal' } };
+      return { status: 200, body: out };
+    }
+    return { status: 404, body: { error: 'no such endpoint' } };
+  } catch (e) {
+    const status = e instanceof HttpError || e instanceof AttachmentError || e instanceof DispatcherChatRefused ? e.status : /^no (sandbox|session|standing agent|delegation|machine)/.test((e as Error).message) ? 404 : 400;
+    return { status, body: { error: (e as Error).message } };
+  }
+};
+agents.portalActConsts = { PROJECT_PATH, DEVICE_DECISION_PATH };
 // w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
 agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');
 // usagePollMinutes changed (set_app_config): this host's next poll moves, and the daemons hear the new interval.

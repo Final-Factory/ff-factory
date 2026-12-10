@@ -229,6 +229,11 @@ export class Auth {
    * Unset (the hub, the CLIs), nothing changes.
    */
   private readonly signedUser?: (req: http.IncomingMessage) => string | undefined;
+  /**
+   * w8928: requests the portal_action tool builds in this process (server/portalAct.ts), each with the login whose own
+   * orchestrator runs it. No cookie, no socket: only a request object this process made reaches this map.
+   */
+  private readonly acting = new WeakMap<http.IncomingMessage, string>();
   private readonly usersFile: string;
   /**
    * w8913 (docs/multi-project.md §3.2, review F5): the logins with no grant to Final Factory. Code from before projects
@@ -882,6 +887,10 @@ export class Auth {
    */
   deviceDecisionRefusal(req: http.IncomingMessage): string | undefined {
     if (this.ownerMode() !== 'enforce' || this.isTailnet(req)) return undefined;
+    // w8928: the owner's own orchestrator, in a turn the owner started (portal_action holds device decisions to that).
+    // Under enforce the owner reaches their orchestrator only from an approved browser or the tailnet, so their message is
+    // the approved channel.
+    if (this.acting.has(req)) return undefined;
     const username = this.user(req);
     const dev = deviceId(req);
     try {
@@ -1062,8 +1071,15 @@ export class Auth {
     return new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie ?? '')?.[1];
   }
 
+  /** w8928: `req` (built in this process by portal_action) is signed in as `username`, their own orchestrator acting. */
+  actAs(req: http.IncomingMessage, username: string): void {
+    this.acting.set(req, username);
+  }
+
   /** The logged-in username, or undefined; a session whose login no longer exists ends here (w5533). */
   user(req: http.IncomingMessage): string | undefined {
+    const acting = this.acting.get(req);
+    if (acting !== undefined) return this.users().some((u) => u.username === acting) ? acting : undefined;
     // w8913 cell mode: the person the hub signed for, while they are in the people list the hub wrote; no cookie counts.
     if (this.signedUser) {
       const signed = this.signedUser(req);
