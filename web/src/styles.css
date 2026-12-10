@@ -4722,6 +4722,38 @@ button.react-chip:hover {
   gap: var(--s-1) var(--s-2);
 }
 
+/* w8984: a source's state no click changes: a dot and its words, not a chip like the switches. */
+.intake-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.intake-state-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.intake-state.on .intake-state-dot {
+  background: var(--green);
+}
+
+/* Its settings in full, folded under its plain line. */
+.intake-more {
+  flex-basis: 100%;
+}
+
+.intake-more > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
 .intake-h {
   margin: var(--s-3) 2px 0;
   font-size: var(--fs-sm);
@@ -5851,10 +5883,6 @@ button.react-chip:hover {
     text-overflow: ellipsis;
   }
 
-  .model-chip-mark {
-    display: none;
-  }
-
   .menu-pop {
     position: fixed;
     top: calc(env(safe-area-inset-top) + 60px);
@@ -6320,6 +6348,14 @@ body {
 .mx-failed {
   box-shadow: inset 3px 0 0 var(--red);
 }
+.mx-row .mx-msg {
+  margin: 2px 0 0;
+  font-size: var(--fs-sm);
+}
+.mx-who {
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
 .mx-unread {
   box-shadow: inset 3px 0 0 var(--amber);
 }
@@ -6383,6 +6419,17 @@ body {
   margin: 0 0 var(--s-3);
   color: var(--text-2);
 }
+/* w8984: a setup step's how-to, folded under its line. */
+.pv-step-more {
+  margin-top: 2px;
+}
+
+.pv-step-more > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
 .pv-steps {
   list-style: none;
   margin: 0 0 var(--s-3);
@@ -10064,4 +10111,13 @@ a.wc-pr:hover {
 
 .request-not-found b {
   color: var(--text);
+/* w8984: the Spend tab's counting rules, folded under one line. */
+.spend-how > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
+.spend-how > p {
+  margin: var(--s-1) 0 0;
 }
