@@ -93,9 +93,10 @@ test("a project's tab opens its own page, which says when the project is not run
   await expect(page.getByTestId('project-tab-wingman')).toHaveAttribute('aria-current', 'page');
   await expect(page).toHaveTitle('Ryding Factory for Wingman');
   await still(page, 'admin-wingman');
-  // w8984: never a dead end. The admin goes back to All projects, or to Portal settings, which says why the project is down.
-  await expect(down.getByTestId('project-down-signout')).toHaveCount(0);
-  await expect(down.getByTestId('project-down-why')).toContainText('Portal settings, under Projects');
+  // w8984: never a dead end. The admin goes back to All projects, or to Portal settings, which says why the project is down
+  // and where it runs; Sign out stays, quieter.
+  await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-ghost/);
+  await expect(down.getByTestId('project-down-why')).toContainText('if it stays down, restart it there');
   await down.getByTestId('project-down-settings').click();
   await expect(page.getByTestId('portal-settings')).toBeVisible();
   await page.keyboard.press('Escape');

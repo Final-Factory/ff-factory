@@ -177,7 +177,9 @@ export function ProjectDown() {
         </p>
         {!opening && (
           <p className="small dim project-down-text" data-testid="project-down-why">
-            {fix ? `Portal settings, under Projects, says why ${name} is down and which computers run its work.` : `The portal's admin can start it.`}
+            {fix
+              ? `It restarts by itself after a crash. Portal settings, under Projects, shows why it is down and where it runs; if it stays down, restart it there.`
+              : `The portal's admin can start it.`}
           </p>
         )}
         <div className="project-down-actions">
@@ -188,11 +190,11 @@ export function ProjectDown() {
           )}
           {fix && !opening && (
             <button type="button" className="btn btn-outline" data-testid="project-down-settings" onClick={() => setPortalSettingsOpen(true)}>
-              Open portal settings
+              See why in portal settings
             </button>
           )}
-          {!all && (
-            <button type="button" className="btn btn-outline" data-testid="project-down-signout" onClick={() => void logout()}>
+          {!opening && (
+            <button type="button" className={`btn ${all ? 'btn-ghost' : 'btn-outline'}`} data-testid="project-down-signout" onClick={() => void logout()}>
               Sign out
             </button>
           )}
