@@ -157,6 +157,93 @@ test("a member's message to an owner's live worker: counted before it is deliver
   assert.equal(agents.sessionGithubAuthority(id), false, 'the merge on green asks the same');
   // Mid-turn too: the message waits for the turn's end, and the restart comes before it.
   assert.match((sessions as unknown as { accountMove(s: unknown): string | undefined }).accountMove({ ...handle, info: { ...handle.info, status: 'running' }, live: true }) ?? '', /w8934/);
+  // Second review: with background tasks running, and under a night hold, the restart is still owed, so the message waits.
+  assert.match((sessions as unknown as { accountMove(s: unknown): string | undefined }).accountMove({ ...handle, info: { ...handle.info, backgroundTasks: 1 }, live: true }) ?? '', /w8934/);
+  (agents as unknown as { nightHolds: () => boolean }).nightHolds = () => true;
+  assert.match(move() ?? '', /w8934/, 'a night hold does not let the message through');
+  // moveFor queues it without stopping the process while background tasks run (a stop would end them).
+  let stops = 0;
+  const why = (sessions as unknown as { moveFor(s: unknown, by?: string): string | undefined }).moveFor({ ...handle, info: { ...handle.info, backgroundTasks: 1 }, live: true, stop: () => void stops++ }, 'lothsahn');
+  assert.match(why ?? '', /w8934/);
+  assert.equal(stops, 0);
+});
+
+test('the second review (w8934): Monitor, branch and push config, hidden command words, plain repo arguments, gh aliases, gh api and curl forms, folders', async () => {
+  const missed: string[] = [];
+  const wrong: string[] = [];
+  for (const [cmd, cwd] of [
+    // A command word the check reads only anywhere in the segment, or not at all.
+    ['timeout 600 gh pr merge 5 --squash', '/w/ff'],
+    ['stdbuf -oL gh pr merge 5', '/w/ff'],
+    ['find . -maxdepth 0 -exec gh pr merge 5 ;', '/w/ff'],
+    ['git rebase --exec "git push origin HEAD:refs/heads/x" HEAD~1', '/w/ff'],
+    ['git submodule foreach gh pr merge 5', '/w/ff'],
+    ['echo 5 | xargs -I {} gh pr merge {} --squash', '/w/ff'],
+    ['m=merge; gh pr $m 5', '/w/ff'],
+    ['g=gh; $g pr merge 5', '/w/ff'],
+    ['$(which gh) pr merge 5', '/w/ff'],
+    ['p=push; git $p origin HEAD:refs/heads/x', '/w/ff'],
+    ["$a = 'pr','merge','5'; gh @a", '/w/ff'],
+    ["Start-Process gh -ArgumentList 'pr','merge','5'", '/w/ff'],
+    ['X="a b" gh pr merge 5', '/w/ff'],
+    // Branch and push config.
+    ['git -c branch.feature.pushRemote=https://github.com/Final-Factory/ff-factory.git push', '/w/game'],
+    ['git config push.default upstream', '/w/game'],
+    ['git config branch.feature.remote https://github.com/Final-Factory/ff-factory.git', '/w/game'],
+    ['export GIT_CONFIG_PARAMETERS="\'remote.origin.pushurl=https://github.com/Final-Factory/ff-factory.git\'"; git push origin feature', '/w/game'],
+    ['printf "[remote]" >> .git/config', '/w/game'],
+    ['git push https://140.82.112.4/Final-Factory/ff-factory.git feature', '/w/game'],
+    ['git push https://github.com./Final-Factory/ff-factory.git feature', '/w/game'],
+    ['git push https://github.com/Final-Factory/./ff-factory.git feature', '/w/game'],
+    // A repo named as a plain word, and gh's other names for its writes.
+    ['gh repo edit Final-Factory/ff-factory --default-branch x', '/w/game'],
+    ['gh issue transfer 3 Final-Factory/ff-factory', '/w/game'],
+    ['gh pr new --title x --body y', '/w/ff'],
+    ['gh secret remove FOO', '/w/ff'],
+    ['gh repo deploy-key add k.pub', '/w/ff'],
+    ['gh codespace create -R Final-Factory/ff-factory', '/w/game'],
+    // gh api and REST forms.
+    ['gh api -iXPUT repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['gh api -X PUT repos/x/../Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['gh api -X PUT orgs/Final-Factory/actions/permissions/repositories/123', '/w/game'],
+    ['gh api graphql -f query="$(cat m.graphql)"', '/w/game'],
+    ['curl -sXPUT https://api.github.com/repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['curl -X PUT https://u:tok@api.github.com/repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['curl -X PUT https://api.github.com/x/../repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['curl -X PUT "https://api.github.com/repos/Final-Factory/$R/pulls/5/merge"', '/w/game'],
+    ['curl -s https://api.github.com/repos/Final-Factory/ff-factory/pulls -H "X-HTTP-Method-Override: PUT"', '/w/game'],
+    ['curl -K req.cfg', '/w/game'],
+    ['xh put api.github.com/repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    ['Invoke-RestMethod -Met Put -Uri:https://api.github.com/repos/Final-Factory/ff-factory/pulls/5/merge', '/w/game'],
+    // Another folder.
+    ['Push-Location /w/ff; gh pr merge 5', '/w/game'],
+    ['env -C /w/ff gh pr merge 5', '/w/game'],
+  ]) if (!refused(cmd, member(cwd))) missed.push(cmd);
+  for (const [cmd, cwd] of [
+    ['git remote add upstream https://github.com/example-org/example-game.git', '/w/game'],
+    ['git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"', '/w/game'],
+    ['git -c credential.helper= fetch origin', '/w/game'],
+    ['git config remote.origin.url', '/w/game'],
+    ['gh repo deploy-key list', '/w/ff'],
+    ['gh repo set-default --view', '/w/ff'],
+    ['gh repo sync', '/w/ff'],
+    ['gh attestation verify a.tgz -R Final-Factory/ff-factory', '/w/ff'],
+    ['curl -f https://api.github.com/repos/Final-Factory/ff-factory/actions/runs', '/w/ff'],
+    ['curl -D - https://api.github.com/repos/Final-Factory/ff-factory/actions/runs', '/w/ff'],
+    ['grep -rn "gh pr merge 5" docs', '/w/ff'],
+    ['gh pr view 5 --json title,body', '/w/ff'],
+  ]) if (refused(cmd, member(cwd))) wrong.push(cmd);
+  assert.deepEqual(missed, [], 'refused');
+  assert.deepEqual(wrong, [], 'stays open');
+  // The Monitor tool's command and the file tools' targets are judged too.
+  const g = sandboxGuard({ sandboxId: 'sb1', sandboxPath: '/w/ff', protectedPaths: [], gameRepos: [GAME], remotes, ownerOnlyRepos: OWNER_ONLY_REPOS });
+  const decide = async (tool_name: string, tool_input: Record<string, unknown>) =>
+    ((await g({ hook_event_name: 'PreToolUse', tool_name, tool_input, cwd: '/w/ff', session_id: 's', transcript_path: '', tool_use_id: 't' } as never, 't', { signal: new AbortController().signal })) as { hookSpecificOutput?: { permissionDecision?: string } })
+      .hookSpecificOutput?.permissionDecision ?? 'allow';
+  assert.equal(await decide('Monitor', { command: 'gh pr merge 5 --squash' }), 'deny');
+  assert.equal(await decide('Monitor', { command: 'gh pr checks 5' }), 'allow');
+  assert.equal(await decide('Write', { file_path: '/w/game/.git/config', content: '' }), 'deny');
+  assert.equal(await decide('Edit', { file_path: '/home/u/.config/gh/config.yml', old_string: 'a', new_string: 'b' }), 'deny');
 });
 
 test("the review's bypasses (w8934): wrappers, quoting, remote rewrites, gh flag forms, more gh writes, gh api forms, plumbing, curl writes", () => {

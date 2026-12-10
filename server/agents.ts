@@ -808,6 +808,9 @@ export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<
   return (now.length ? now : open).reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
 }
 
+
+/** w8934: why an owner's worker a member now drives restarts without the right to change FF Factory's own repository. */
+const OWNER_ONLY_MOVE = 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
 export class Agents {
   private readonly cfg: Config;
   private readonly store: Store;
@@ -4387,7 +4390,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const why = this.accountMoveWhy(s);
     // w8417: not while a night runs under it. Here and not in accountMoveWhy, which autoCompact also asks (its "about to
     // move" keeps a /compact off a used-up token, w1745), and only between turns, so the log names the move it holds.
-    if (why && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)')) return undefined;
+    if (why && why !== OWNER_ONLY_MOVE && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)')) return undefined;
     // w1745: remember the token it leaves, so the start that follows is logged as a switch (server/tokenSwitch.ts).
     if (why) this.accountMoving?.(s.info, why);
     return why;
@@ -4396,6 +4399,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private accountMoveWhy(s: SessionHandle): string | undefined {
     const i = s.info;
     if (i.kind === 'orchestrator') return this.orchestratorPoolMove(s);
+    // w8934: its process may change FF Factory's own repository, and a member now drives it (joined a request, took one
+    // over, or messaged it): it restarts with the guard's owner-only rule before this turn. Mid-turn, with background tasks
+    // running or under a night hold too: the member's message then waits (SessionManager.moveFor stops the process only
+    // between turns with nothing in the background), and the restart comes before it is delivered.
+    if (i.kind === 'worker' && i.machineId && s.live && this.launchedAuthority.get(i.id) === true && !this.githubAuthority(i))
+      return OWNER_ONLY_MOVE;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks) return undefined;
     // Its process runs on the dispatcher's token, now at its stop line (w1109): between turns it restarts on a token with
     // room (pickPool no longer hands that one to a worker), so a resume never runs another turn there. Never mid-turn:
@@ -4406,11 +4415,6 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // cleanup revival, a dispatch, a check-in) restarts it on its person's usable account, or queues it on the pool as a new job.
     const unusable = i.account && !isMidTurn(i) ? this.tokenUnusable?.(i.account) : undefined;
     if (unusable) return `its process runs on ${unusable}, which the Claude token pool skips for every new job, so it restarts on its person's usable account before this turn (w1375)`;
-    // w8934: its process may change FF Factory's own repository, and a member now drives it (joined a request, took one
-    // over, or messaged it): it restarts with the guard's owner-only rule before this turn.
-    // Mid-turn too: the member's message then waits for the turn to end, and the restart comes before it is delivered.
-    if (this.launchedAuthority.get(i.id) === true && !this.githubAuthority(i))
-      return 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
     if (!i.ranFor) return undefined;
     const want = this.tokenUserOf(i.id) ?? i.requestedBy?.userId;
     if (!want) return undefined;

@@ -2043,7 +2043,8 @@ export class SessionManager {
       return undefined;
     }
     const since = this.moving.get(s.info.id);
-    if (!isMidTurn(s.info) && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
+    // w8934: never while background tasks run (a restart would end them); the message waits until they end.
+    if (!isMidTurn(s.info) && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
       this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? 'on another model, its conversation kept' : "on its machine's FF Factory code"}: ${why}.` });
       s.stop(false);
