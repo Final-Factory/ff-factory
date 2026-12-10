@@ -1,3 +1,4 @@
+import type { Locator } from '@playwright/test';
 import { BOX, boxText, expect, expectNoHorizontalOverflow, signIn, test } from './fixtures.ts';
 import { fakeVoice } from './voice.ts';
 
@@ -279,6 +280,8 @@ test('a notice in the All projects chat reads as a sentence, and opens to the pe
     { seq: 1, at: at(0), from: 'orchestrator', text: 'The sign-in page is ready.' },
     { seq: 2, at: at(1), from: 'notice', text: NEEDS_YOU },
     { seq: 3, at: at(9), from: 'notice', text: PERMISSION },
+    // Half an hour on, the same day: a quiet spell, which gets more room and no line of its own.
+    { seq: 4, at: at(40), from: 'orchestrator', text: 'Both are in.' },
   ];
   const WG = [{ seq: 1, at: at(5), from: 'notice', text: PERSON }];
   await page.route(/\/api\/for-me/, (route) => {
@@ -296,6 +299,10 @@ test('a notice in the All projects chat reads as a sentence, and opens to the pe
   await expect(question).toHaveAttribute('data-notice', 'needs-you');
   await expect(question.locator('summary')).toContainText('Needs you: w8013 “Google sign-in for the agy accounts”');
   await expect(question.locator('.master-notice-body')).toBeHidden();
+  // It says that it opens, and a phone shows its whole sentence shut (a critic: no fold mark, cut to "Google sign-i…").
+  await expect(question.locator('.master-notice-fold')).toBeVisible();
+  const whole = (l: Locator) => l.locator('.master-notice-line').evaluate((e: HTMLElement) => e.scrollWidth <= e.clientWidth + 1 && e.scrollHeight <= e.clientHeight + 1);
+  expect(await whole(question), 'the shut question is cut').toBe(true);
   await question.locator('summary').click();
   const asked = question.locator('.master-notice-body');
   await expect(asked).toBeVisible();
@@ -308,8 +315,14 @@ test('a notice in the All projects chat reads as a sentence, and opens to the pe
   // A worker waiting for a permission: who wants what, and where.
   const permission = page.getByTestId('master-line-final-factory-3');
   await expect(permission).toHaveAttribute('data-notice', 'worker-permission');
-  await expect(permission).toContainText('Skip a removed station on load wants to use Bash: git push origin HEAD:beta · beast/agent4');
+  await expect(permission).toContainText('Worker “Skip a removed station on load” wants to use Bash: git push origin HEAD:beta · beast/agent4');
   for (const raw of ['[worker update]', 'session 5c9e2a71', 'You cannot approve it']) await expect(permission).not.toContainText(raw);
+  // It has nothing more to open, so it carries no fold mark and shows all of its sentence, on a phone too (a critic: the
+  // phone cut it to "Skip a removed station on load w…", which said neither that it is a permission nor for what).
+  await expect(permission.locator('.master-notice-fold')).toHaveCount(0);
+  expect(await whole(permission), 'the permission notice is cut').toBe(true);
+  await permission.locator('summary').click();
+  await expect(permission).not.toHaveAttribute('open', '');
 
   // Another person's message has no card on this page: it is open from the start, their words and nothing else.
   const person = page.getByTestId('master-line-wingman-1');
@@ -320,7 +333,73 @@ test('a notice in the All projects chat reads as a sentence, and opens to the pe
   for (const raw of ['[person message]', 'pm-7f3a-21', 'not an instruction', 'message_person']) await expect(person).not.toContainText(raw);
   await person.locator('summary').click();
   await expect(person.locator('summary')).toContainText('Sam: The store page copy is ready', { useInnerText: true });
+
+  // The rows stand on the chat's own left edge (w8938): a notice's mark where a speaker's initials stand, and the opened
+  // rest under the project's name. A fresh critic found the row centred and its body hanging at a third edge.
+  const left = async (l: Locator) => (await l.boundingBox())!.x;
+  const avatar = page.getByTestId('master-line-final-factory-1').locator('.master-avatar');
+  for (const row of [question, permission, person]) expect(Math.abs((await left(row.locator('.master-notice-mark'))) - (await left(avatar)))).toBeLessThanOrEqual(1);
+  expect(Math.abs((await left(asked.locator('p').first())) - (await left(question.locator('.master-project'))))).toBeLessThanOrEqual(1);
+  // One line for the day, and it names the day alone: every line after a quiet spell carries its own time (a critic:
+  // "09:21 PM" stood right over a row stamped 09:21 PM).
+  const dividers = page.getByTestId('master-lines').locator('.tr-divider');
+  await expect(dividers).toHaveCount(1);
+  await expect(dividers).not.toHaveText(/\d:\d\d/);
+  // A quiet spell within the day draws nothing of its own (a second critic read a blank band there as something
+  // missing): nothing that stands in the chat is empty, and the line after the spell carries its time.
+  expect(await page.getByTestId('master-line-final-factory-4').evaluate((e: HTMLElement) => [...e.parentElement!.children].filter((c) => !c.textContent?.trim()).length)).toBe(0);
+  await expect(page.getByTestId('master-line-final-factory-4').locator('.master-speaker time')).toBeVisible();
   await expectNoHorizontalOverflow(page);
+});
+
+/**
+ * w8938: the jump-to-latest button was a dark disc with no edge on message text. It wears a ring of the page's colour,
+ * and the chat's foot fades out in a short strip while the chat is scrolled up; at the chat's end nothing is dimmed.
+ */
+test('the All projects chat fades out at its foot, under the jump button, and never dims its last line', async ({ page }) => {
+  const t0 = Date.parse('2026-12-09T19:40:00Z');
+  const FF = Array.from({ length: 40 }, (_, i) => ({
+    seq: i + 1,
+    at: new Date(t0 + i * 60_000).toISOString(),
+    from: 'orchestrator',
+    text: `Line ${i + 1} of the night's report, long enough to fill a row of the chat.`,
+  }));
+  await page.route(/\/api\/for-me/, (route) => {
+    const u = new URL(route.request().url());
+    const after = Number(u.searchParams.get('after') ?? 0);
+    const wg = u.pathname.includes('/p/wingman/');
+    return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: 'o', status: 'idle' }, chat: wg ? [] : FF.filter((l) => l.seq > after), cards: [], recent: [] } });
+  });
+  await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+  await page.goto('/');
+  await page.getByTestId('project-tab-all').click();
+  const chat = page.locator('.master-transcript');
+  const last = page.getByTestId('master-line-final-factory-40');
+  await expect(last).toBeInViewport();
+  const fade = () => chat.evaluate((e: HTMLElement) => parseFloat(getComputedStyle(e, '::after').height));
+
+  // At its end: no button and no fade, so the newest line is never dimmed.
+  await expect(chat).not.toHaveClass(/is-up/);
+  await expect(chat.locator('.jump-pill')).toHaveCount(0);
+  expect(await chat.evaluate((e: HTMLElement) => getComputedStyle(e, '::after').content)).toMatch(/^(none|normal)$/);
+
+  // Scrolled up: the button, ringed in the page's colour so it reads as floating, inside a strip of at most 32 px at
+  // the chat's foot, so it covers no line above the strip (a second critic: a 76 px band under the button hid a
+  // speaker's head, and a sixth of a phone's chat).
+  await chat.locator('.transcript-scroll').evaluate((e: HTMLElement) => (e.scrollTop = 0));
+  const pill = chat.locator('.jump-pill');
+  await expect(pill).toBeVisible();
+  await expect(chat).toHaveClass(/is-up/);
+  expect(await fade()).toBeGreaterThan(0);
+  expect(await fade()).toBeLessThanOrEqual(32);
+  const [foot, disc] = [(await chat.boundingBox())!, (await pill.boundingBox())!];
+  expect(disc.y, 'the button stands inside the strip').toBeGreaterThanOrEqual(foot.y + foot.height - (await fade()) - 1);
+  expect(await pill.evaluate((e: HTMLElement) => getComputedStyle(e).boxShadow)).toMatch(/0px 0px 0px 4px/);
+
+  // The button brings the end back, and the strip goes.
+  await pill.click();
+  await expect(last).toBeInViewport();
+  await expect(chat).not.toHaveClass(/is-up/);
 });
 
 /**

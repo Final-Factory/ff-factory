@@ -9447,19 +9447,20 @@ a.wc-pr:hover {
   pointer-events: none;
 }
 
-/* A harness line: one quiet centred row saying what needed the person (w8938), opened for the rest of it. */
+/* A harness line (w8938): a quiet row on the chat's own left edge. Its mark stands where a speaker's initials stand, then
+   the project, the time and the sentence, as a speaker's head reads; a notice with more to read ends in a fold mark.
+   It was a centred grey line whose opened rest hung at a third edge, and a phone cut it to its first words. */
 .master-notice {
   font-size: var(--fs-sm);
-  color: var(--text-3);
+  color: var(--text-2);
 }
 
 .master-notice > summary {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 4px var(--s-2);
+  align-items: flex-start;
+  gap: var(--s-2);
+  padding: 4px var(--s-3);
+  margin-inline: calc(-1 * var(--s-3));
   border-radius: var(--radius);
   cursor: pointer;
   list-style: none;
@@ -9471,33 +9472,66 @@ a.wc-pr:hover {
 
 .master-notice > summary:hover {
   background: var(--hover);
-  color: var(--text-2);
 }
 
-.master-notice > summary > .icon,
-.master-notice time {
+/* Nothing more to read: nothing to open. */
+.master-notice-plain > summary {
+  cursor: default;
+}
+
+.master-notice-plain > summary:hover {
+  background: none;
+}
+
+/* Only what needs the person reaches this chat (shared/forMe.ts): its mark is a notice's amber, the row stays quiet. */
+.master-notice-mark {
   flex: none;
-  font-size: var(--fs-xs);
-}
-
-/* Only what needs the person reaches this chat (shared/forMe.ts): its icon is a notice's amber, the row stays quiet. */
-.master-notice > summary > .icon {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--amber-soft);
   color: var(--amber);
 }
 
-.master-notice .master-project {
-  flex: none;
-}
-
-.master-notice-text {
+/* One line while shut (two on a phone), cut with an ellipsis: the rest is a tap away. A notice with nothing to open
+   shows all of its sentence, and so does an open one. */
+.master-notice-line {
+  flex: 0 1 auto; /* the fold mark follows the sentence, and stands at the row's end only when the sentence is cut */
   min-width: 0;
+  padding: 2px 0;
+  line-height: 20px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.master-notice[open] .master-notice-text {
+.master-notice-plain .master-notice-line,
+.master-notice[open] .master-notice-line {
   white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.master-notice-line time {
+  margin-inline: 4px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.master-notice-fold {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 24px;
+  color: var(--text-3);
+  transition: transform 0.15s var(--ease);
+}
+
+.master-notice[open] .master-notice-fold {
+  transform: rotate(90deg);
 }
 
 /* Another person's message: "Sam: its first words" while shut, "Sam wrote to you" over the words when open. */
@@ -9510,20 +9544,56 @@ a.wc-pr:hover {
   display: inline;
 }
 
-/* The rest of it: a ruled block of chat-sized text under its row, as wide as its words (a short one stays centred
-   under the row, a long one fills the column) and scrolling when long. */
+/* The rest of it: chat-sized text under the project's name, its rule under the mark, scrolling when long. */
 .master-notice-body {
-  width: fit-content;
-  max-width: calc(100% - 2 * var(--s-3));
   box-sizing: border-box;
-  margin: var(--s-1) auto var(--s-2);
-  padding: 2px 0 2px var(--s-3);
+  margin: var(--s-1) 0 var(--s-2) 11px;
+  padding: 2px 0 2px 19px;
   border-left: 2px solid var(--border-2);
   font-size: var(--fs-md);
   color: var(--text-2);
   max-height: 24em;
   overflow-y: auto;
   overflow-wrap: anywhere;
+}
+
+@media (max-width: 860px) {
+  /* A phone's line holds a few words: a shut notice keeps two lines of its sentence. */
+  .master-notice:not([open]):not(.master-notice-plain) .master-notice-line {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Scrolled up (w8938), the chat's foot fades out in a short strip and the jump-to-latest button stands inside it, at
+   the chat's very foot, with a ring of the page's colour: it was a dark disc with no edge a line higher, so the words
+   that ran under it read as missing. Only while the button shows: at the chat's end nothing is dimmed. A taller band
+   of the page's colour under the button was tried and went: it hid a speaker's whole head on a desktop, and a sixth of
+   a phone's chat. */
+.master-transcript.is-up::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 12px; /* the scrollbar stays clear */
+  bottom: 0;
+  height: var(--s-8);
+  background: linear-gradient(to bottom, transparent, var(--bg));
+  pointer-events: none;
+  z-index: 1;
+}
+
+.master-transcript .jump-pill {
+  z-index: 2;
+  bottom: -4px; /* its 36 px end at the strip's top; the 8 px over the message box keep it clear of the box */
+  border-color: color-mix(in srgb, var(--text-3) 60%, transparent);
+  box-shadow: 0 0 0 4px var(--bg), var(--shadow);
+}
+
+.master-transcript .jump-pill.has-new {
+  border-color: transparent;
 }
 
 /* A still in it is a thumbnail, and stills on lines of their own sit in a row (w8938): the card beside the chat carries

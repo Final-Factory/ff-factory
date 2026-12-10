@@ -208,8 +208,8 @@ it.
   chat use the portal's palette (web/src/components/Mermaid.tsx).
 - **The chat, round 2 (w8929, ben: "chat still looks like garbage on the main orchestrator").** The chat now reads like
   the project chat (web/src/components/Transcript.tsx): no chrome on each line. A project's name and initials
-  head a run of its messages and show again only when the speaker changes or after a 15-minute gap; the gap draws the
-  project chat's time divider. Your own bubble says "to <project> · time" under it. Reply is the project chat's floating
+  head a run of its messages and show again only when the speaker changes or after a 15-minute gap; the gap drew the
+  project chat's time divider (only a new day does now: "Notice rows, day lines and the chat's foot" below). Your own bubble says "to <project> · time" under it. Reply is the project chat's floating
   round button on the message (hover; on a phone a tap lights the message and shows a labelled Reply at its foot) and locks To to that project. For you shows again: the hub
   sends it as the line's `forYou` flag (shared/forMe.ts strips the mark from the text), which round 1 never read.
   Three directions were mocked (project-chat runs, a group chat with avatars and bubbles, a card per project); the
@@ -228,6 +228,23 @@ it.
   (w8913). In an opened notice stills are thumbnails in a row; three stills fit one row of a card. The full-size
   viewer (`Lightbox`) is mounted once in ProjectTabs, over whichever of the two is up: inside the project's page it
   was hidden with that page, and a still clicked in this view opened nothing.
+- **Notice rows, day lines and the chat's foot (w8938, ben: "chat still looks like garbage on the main
+  orchestrator").** A fresh critic of the chat with a conversation in it found three things, and each has one answer.
+  (1) Notices shared no edge with the rest: a centred grey row, its opened body hanging at a third edge, no mark that
+  it opens, and a phone cut a row to its first words. A notice is now a row on the chat's left edge, built like a
+  speaker's head: a round amber mark where the initials stand, the project, the time, then the sentence. A row with
+  more to read ends in a fold mark and keeps one line of its sentence shut (two on a phone); a row with nothing to open
+  (a permission) shows all of its sentence and is no button; the opened body sits under the project's name. The
+  permission's sentence quotes the worker's title after "Worker", since a title is its task's name. (2) A time divider
+  stood right over a line stamped with the same minute. Only a new day draws a divider, and it names the day alone
+  (`fmtDay`, web/src/util.ts); a quiet spell within a day draws nothing of its own (a band of room there read as
+  something missing, a second critic), and the next line's head carries the time. (3) The jump-to-latest button was a
+  dark disc with no edge, so the words that ran under it read as missing. It wears a ring of the page's colour and
+  stands at the chat's very foot, inside a 32 px strip in which the foot fades out while the chat is scrolled up
+  (`.master-transcript.is-up`), so it covers no line above the strip; at the chat's end nothing is dimmed. A first try drew a 76 px band of the page's colour under the button: it hid a speaker's whole
+  head on a desktop and a sixth of a phone's chat, so it went. The hub's approval card says each answer once: its two
+  options carried a second line that repeated the label. The project chat's own notices, dividers and button are as
+  they were.
 - **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
   is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
   `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project
