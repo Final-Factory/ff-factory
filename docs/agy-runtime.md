@@ -12,6 +12,15 @@ A portal can run some or all of its agents on Google's Antigravity CLI (`agy`, G
 
 That runs every role on agy. You can also set roles one by one: `{ "orchestrator": "agy", "dispatcher": "agy", "ops": "claude", "workers": "agy", "standing": "claude" }`. A role left out stays on Claude, and so does a missing `agentProvider`. A bad value stops the portal at start with the reason (config.ts `checkProviderConfig`).
 
+## One worker on agy (w8946)
+
+A single worker can run on agy on a portal whose workers otherwise run on Claude. Start it with a Gemini model: `start_agent` with `model: "gemini-4-neon"` and `effort` (an orchestrator gives `model_reason: "asked: <the person's words>"`, as for any model other than the default). Ben, 2026-12-10: "please use neon high to plan for the final factory cell work, and neon medium to implement".
+
+- **Which runtime.** A worker whose model is `gemini-…` (workerModel.ts `isGeminiModel`) runs on agy with its person's Antigravity sign-in, whatever `agentProvider` says for workers (secrets.ts `machineRunEnv`, `geminiModel`). Every other worker stays as before.
+- **The model.** The worker's own model wins over the person's Gemini pick in Settings (`FF_AGY_MODEL`), which is for runs that name none. The model is pinned (a person asked for it), so a change of their default model leaves the worker alone.
+- **The effort.** The worker's effort (`low`, `medium`, `high`, `xhigh`, `max`) is set as agy's thought level: the ACP session config option of category `thought_level` (https://agentclientprotocol.com/protocol/session-config-options), via `session/set_config_option` (agyQuery.ts `thoughtLevelFor`). The value of the same name is taken; `xhigh` and `max` take the highest level agy offers and `low` the lowest. The session's stderr says which level it set, or that agy offered none. `agy --effort` (low, medium, high, xhigh, max) is the same setting for the interactive CLI; `agy acp` has no such flag.
+- **What does not carry over** is the list below, as for any agy run, and the model and effort are fixed at the start: a message to the worker cannot change them.
+
 ## Where the sign-in comes from
 
 - **Which entry.** A run on agy takes the Antigravity sign-in of the person it runs for (docs/vault.md section 16, kind `antigravity`). That is the entry they own; if they have none, an entry shared with anyone. The person is the same one whose Claude pool would have paid: the requester, the token user, or the system payer for the dispatcher. With no such entry, the start fails and gives the reason. It never falls back to Claude or to another person's sign-in.

@@ -15,10 +15,17 @@ export const MODEL_REASON_HELP =
  * as soon as the bundled Claude Code knows it, without a config edit.
  */
 export function modelAllowed(models: string[], model: string): boolean {
-  if (models.includes(model)) return true;
+  if (models.includes(model) || isGeminiModel(model)) return true;
   const family = /^claude-(opus|sonnet|haiku|fable|mythos)-\d{1,2}(?:-\d{1,2})?(?:\[1m\])?$/.exec(model)?.[1];
   return !!family && models.includes(family);
 }
+
+/**
+ * w8946 (ben, 2026-12-10: "please use neon high to plan for the final factory cell work, and neon medium to implement"): a
+ * Gemini model ("gemini-4-neon"). A worker started on one runs on the Antigravity CLI (docs/agy-runtime.md, "One worker on
+ * agy") with its person's Antigravity sign-in, whatever config agentProvider says for workers.
+ */
+export const isGeminiModel = (model: string | undefined): boolean => /^gemini-[a-z0-9][a-z0-9.-]*$/.test((model ?? '').trim().toLowerCase());
 
 /** The model Auto starts a worker on (w8744: config defaultModel is "auto", which is Opus; a test rig may name another). */
 export const autoWorkerModel = (cfg: { defaultModel: string }): string => {
@@ -28,7 +35,7 @@ export const autoWorkerModel = (cfg: { defaultModel: string }): string => {
 
 /** What a model parameter's description says it takes. */
 export const modelChoices = (cfg: { models: string[]; defaultModel: string }) =>
-  `One of ${cfg.models.join(', ')} or their full ids. Omit it: the person's default (Settings, read live), else Auto (${autoWorkerModel(cfg)}).`;
+  `One of ${cfg.models.join(', ')} or their full ids, or a Gemini model (gemini-4-neon: the worker runs on the Antigravity CLI with its person's Google sign-in, docs/agy-runtime.md). Omit it: the person's default (Settings, read live), else Auto (${autoWorkerModel(cfg)}).`;
 
 /** Families a "small: <why>" reason may pick under Auto (w2010: a task the dispatcher is sure is small). */
 const SMALL_MODELS: ReadonlySet<string> = new Set(['sonnet', 'haiku']);

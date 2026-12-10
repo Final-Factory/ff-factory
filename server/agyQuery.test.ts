@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { agyQuery, agyArgs, isAgyEnv, toolInputOf, toolNameOf } from './agyQuery.ts';
+import { agyQuery, agyArgs, isAgyEnv, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -169,6 +169,26 @@ test('the system prompt is appended through ACP _meta; the model a person picked
   assert.deepEqual((created.params._meta as { antigravity: unknown }).antigravity, { systemPrompt: { append: 'You are on Wingman.' } });
   assert.ok(r.sent().some((m) => m.method === 'session/set_model' && m.params.modelId === 'gemini-4-neon-pro'));
   r.q.close();
+});
+
+test("w8946: a worker started on a Gemini model runs on it at its effort as agy's thought level", async () => {
+  const notes: string[] = [];
+  const r = run({ model: 'gemini-4-neon', effort: 'high', stderr: (d: string) => notes.push(d), env: { FF_AGY_BUNDLE: BUNDLE, FF_AGY_MODEL: 'gemini-4-neon-pro', PATH: process.env.PATH ?? '' } } as Partial<Options>);
+  await r.until((m) => m.type === 'system');
+  assert.ok(r.sent().some((m) => m.method === 'session/set_model' && m.params.modelId === 'gemini-4-neon'), "the run's own model wins over the person's pick");
+  assert.ok(r.sent().some((m) => m.method === 'session/set_config_option' && m.params.configId === 'thinking' && m.params.value === 'HIGH'));
+  assert.ok(notes.some((n) => /thought level HIGH \(effort high\)/.test(n)));
+  r.q.close();
+});
+
+test('w8946: thoughtLevelFor picks the thought_level option and the value of the same name, else the nearest end', () => {
+  const opts = [{ id: 'mode', category: 'mode', options: [{ value: 'auto' }] }, { id: 't', name: 'Thinking', category: 'thought_level', options: [{ group: 'g', options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] }] }];
+  assert.deepEqual(thoughtLevelFor(opts, 'medium'), { configId: 't', value: 'medium' });
+  assert.deepEqual(thoughtLevelFor(opts, 'max'), { configId: 't', value: 'high' });
+  assert.deepEqual(thoughtLevelFor(opts, 'low'), { configId: 't', value: 'low' });
+  assert.deepEqual(thoughtLevelFor([{ id: 'reasoning_effort', options: [{ value: 'HIGH' }] }], 'high'), { configId: 'reasoning_effort', value: 'HIGH' });
+  assert.equal(thoughtLevelFor(undefined, 'high'), undefined);
+  assert.equal(thoughtLevelFor([{ id: 'mode', category: 'mode', options: [] }], 'high'), undefined);
 });
 
 test('tool names and inputs map to the ones the portal guards know; agy args and the env marker', () => {

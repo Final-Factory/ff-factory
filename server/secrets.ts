@@ -395,7 +395,7 @@ export function runsOnAgy(role: string, ctx: VaultContext | undefined = vaultCon
  * sign-in from the vault (their own, else one shared with anyone) as FF_AGY_BUNDLE, their Gemini model pick, and on the
  * portal the agy it runs. No Claude token: the session never starts Claude Code. None: the start fails with the reason.
  */
-export function agySessionEnv(person: string | undefined, what: string, ctx: VaultContext, portal: boolean): { env: Record<string, string>; account: string } {
+export function agySessionEnv(person: string | undefined, what: string, ctx: VaultContext, portal: boolean, runModel?: string): { env: Record<string, string>; account: string } {
   const got = ctx.vault.agyFor(person);
   if (!got) {
     const why = `${what} runs on the Antigravity CLI (config agentProvider), and the vault holds no Antigravity sign-in of ${person ?? 'its person'}'s or shared with anyone: sign one in on the vault page (docs/vault.md section 16)`;
@@ -403,7 +403,8 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
     throw new PoolHeldError(why);
   }
   const env: Record<string, string> = { FF_AGY_BUNDLE: got.token };
-  const model = ctx.agyModelFor?.(person);
+  // w8946: a run that names its Gemini model (a worker started on gemini-*) runs on that one, not the person's pick.
+  const model = runModel ?? ctx.agyModelFor?.(person);
   if (model) env.FF_AGY_MODEL = model;
   if (portal) {
     const agy = ctx.agyPath?.();
@@ -441,7 +442,7 @@ export interface MachineRunEnv {
 export function machineRunEnv(
   cfg: Pick<Config, 'machines'> & Partial<Pick<Config, 'claudeAccounts'>>,
   machine: MachineRef,
-  run: { role: VaultRole; requestedBy?: Requester; sessionId?: string; tokenUser?: string },
+  run: { role: VaultRole; requestedBy?: Requester; sessionId?: string; tokenUser?: string; geminiModel?: string },
   ctx: VaultContext | undefined = vaultContext(),
 ): MachineRunEnv {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
@@ -451,7 +452,8 @@ export function machineRunEnv(
   const pool = person ? (ctx.poolOf?.(person) ?? person) : undefined;
   const other = !!pool && !isSamePerson(pool, person);
   const wantGithub = githubFromVault(cfg, refId(machine));
-  const agy = runsOnAgy(run.role, ctx);
+  // w8946: a run started on a Gemini model runs on agy whatever its role's provider is (docs/agy-runtime.md "One worker on agy").
+  const agy = !!run.geminiModel || runsOnAgy(run.role, ctx);
   const s = ctx.vault.forRun({ machineId: refId(machine), role: run.role, userId: person, ...(other ? { claudeOwner: pool } : {}), sessionId: run.sessionId }, { claude: !agy, github: wantGithub, githubUsable: ctx.githubUsable, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now });
   for (const p of s.problems) ctx.onProblem?.(p);
   // GitHub (w868): the person's own token, else the machine's own gh login as before; never another person's.
@@ -469,7 +471,7 @@ export function machineRunEnv(
   if (apps.length) s.env.FF_GH_APP_NAMES = apps.join(',');
   if (agy) {
     // w8912: an agy run: the person's Antigravity sign-in instead of a Claude token (never another person's: their own or shared)
-    const a = agySessionEnv(person, `a ${run.role} run on ${refId(machine)}`, ctx, false);
+    const a = agySessionEnv(person, `a ${run.role} run on ${refId(machine)}`, ctx, false, run.geminiModel);
     return { env: { ...s.env, ...a.env }, login: true, account: a.account, secretEnv: [...Object.keys(s.env), 'FF_AGY_BUNDLE'], ...github, ...(person ? { person } : {}) };
   }
   if (s.claude) return { env: { ...s.env, CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, login: true, account: poolAccount(s.claude, pool, other ? person : undefined), secretEnv, ...github, ...(person ? { person } : {}), ...(other ? { pool } : {}) };

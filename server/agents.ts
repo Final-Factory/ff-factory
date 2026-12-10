@@ -10,7 +10,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { autoWorkerModel, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
+import { autoWorkerModel, isGeminiModel, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -7680,7 +7680,8 @@ A report is for a person who asked for one, and people want very few. File one w
       .map((w) => w.id);
   }
   private machineSandboxSpec(info: SessionInfo, m: Machine, sb: MachineSandbox): LaunchSpec {
-    const run = machineRunEnv(this.cfg, m, { role: 'workers', requestedBy: info.requestedBy, sessionId: info.id, tokenUser: this.tokenUserOf(info.id) });
+    // w8946: a worker started on a Gemini model runs on the Antigravity CLI (docs/agy-runtime.md "One worker on agy").
+    const run = machineRunEnv(this.cfg, m, { role: 'workers', requestedBy: info.requestedBy, sessionId: info.id, tokenUser: this.tokenUserOf(info.id), ...(isGeminiModel(info.model) ? { geminiModel: info.model!.trim().toLowerCase() } : {}) });
     this.launchedAs.set(info.id, run.account);
     this.launchedFor.set(info.id, run.person);
     const authority = this.githubAuthority(info);
