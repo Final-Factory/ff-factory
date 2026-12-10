@@ -1102,8 +1102,9 @@ function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
 function tabsWithCounts(user: string) {
   return projects.tabsFor(auth, user).map((t) => {
     const waiting = t.id === HUB_PROJECT && !cfg.cellMode ? waitingCounts([user])[user] : cellProxy?.badgeOf(t.id, user);
-    // w8987: a project the hub has no way to (ProjectTab.down): the All projects view does not read it.
-    const down = !cfg.cellMode && t.id !== HUB_PROJECT && !projects.cellOf(t.id);
+    // A project the hub has no way to (w8987), or whose cell has not answered lately (w8984): its tab says it is not running,
+    // and the All projects view does not read it.
+    const down = !cfg.cellMode && t.id !== HUB_PROJECT && (!projects.cellOf(t.id) || !!cellProxy?.downOf(t.id));
     return { ...t, ...(waiting === undefined ? {} : { waiting }), ...(down ? { down: true as const } : {}) };
   });
 }

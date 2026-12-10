@@ -6414,11 +6414,7 @@ body {
   font-weight: 500;
 }
 .ext-cell b {
-  font-family: var(--mono);
   font-weight: 500;
-}
-.ext-detail {
-  font-family: var(--mono);
 }
 
 /* ---- the Max page (components/MaxPanel.tsx) ---- */
@@ -10599,6 +10595,8 @@ a.wc-pr:hover {
 
 .request-not-found b {
   color: var(--text);
+}
+
 /* w8984: the Spend tab's counting rules, folded under one line. */
 .spend-how > summary {
   cursor: pointer;
@@ -10608,4 +10606,66 @@ a.wc-pr:hover {
 
 .spend-how > p {
   margin: var(--s-1) 0 0;
+}
+
+/* w8984: a project that is not running says so after its name, in small grey words (a red dot on a phone, below). */
+.project-tab-down {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* w8984: the drawer's project name is for a phone, where the tab bar is under the drawer; a wide screen shows the host. */
+.brand-host-wide {
+  display: none;
+}
+@media (min-width: 861px) {
+  .brand-project {
+    display: none;
+  }
+  .brand-host-wide {
+    display: inline;
+  }
+}
+
+/* w8984 (the w8938 walk): on a phone each tab is a 46 px tap target: the tab looks as it did, and the gap above it is
+   part of it. The "+" and the gear keep w8938's widths, which its arrows are laid out against. Names stay whole: a bar wider than the phone scrolls under w8938's
+   arrows, with the gear held in its end cap. A project that is not running is a red dot, as in All projects, so its tab
+   is no wider for it. */
+@media (max-width: 860px) {
+  .project-tabs {
+    height: 46px;
+  }
+
+  .project-tab {
+    position: relative;
+    height: 38px;
+  }
+
+  .project-tab::before {
+    content: '';
+    position: absolute;
+    inset: -8px 0 0;
+  }
+
+  .project-tab-down {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--red);
+    font-size: 0;
+  }
+
+  .project-add-pop {
+    top: 48px;
+  }
+}
+
+/* w8984: what a default model choice means, on its own line under the select. */
+.model-pick-note {
+  flex-basis: 100%;
 }
