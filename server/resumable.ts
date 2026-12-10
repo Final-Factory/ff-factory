@@ -1,5 +1,10 @@
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
-import { WORK_OPEN, type WorkItem, type WorkPriority } from '../shared/types.ts';
+import { WORK_OPEN, type HeldCheckIn, type WorkItem, type WorkPriority } from '../shared/types.ts';
+
+/** A request that still waits for its workers: open, or stalled (the ledger's follow-ups resume it). Never a closed one (w3656). */
+const stillWaits = (w: WorkItem) => w.status !== 'merged' && (WORK_OPEN.includes(w.status) || w.status === 'stalled');
+/** ownGates of a request without one: nearly every request, so no array is made for each. Never written to. */
+const NO_GATES: readonly string[] = [];
 
 /**
  * The sessions whose temp folder must survive while they are stopped (w1097): a worker that a request it is on still
@@ -21,15 +26,71 @@ import { WORK_OPEN, type WorkItem, type WorkPriority } from '../shared/types.ts'
  * resume"): every worker an open or stalled request is or was on counts (workersOf), its newest or not, until it closes.
  */
 export function resumableSessions(sessionIds: Iterable<string>, work: Iterable<WorkItem>, _now = Date.now(), wakes: Iterable<string> = []): string[] {
-  const items = [...work].filter((w) => w.status !== 'merged' && (WORK_OPEN.includes(w.status) || w.status === 'stalled'));
-  // w2026: one pass over the requests (the stall profiles of 2026-10-24 had a scan of every request per session here)
-  const withThem = new Set<string>(wakes);
-  for (const w of items) for (const sid of workersOf(w)) withThem.add(sid);
-  return [...sessionIds].filter((sid) => withThem.has(sid)).sort();
+  return resumableIn(resumableIndex(work), sessionIds, wakes);
+}
+
+/** resumableSessions from a read of the ledger made once for many machines (resumableIndex). */
+export function resumableIn(index: ResumableIndex, sessionIds: Iterable<string>, wakes: Iterable<string> = []): string[] {
+  const woken = new Set<string>(wakes);
+  return [...sessionIds].filter((sid) => woken.has(sid) || index.waited.has(sid)).sort();
 }
 
 /**
- * Every worker request `w` is or was on (w4671): its sessionIds, the workers moved off it (WorkItem.movedOff) and those with
+ * What the ledger says of the sessions requests still wait for, read ONCE for every computer (w8938): who is waited for,
+ * the requests each of them is on, who set a gate of their own, and the check-ins that blocks hold. The machines heartbeat
+ * asks all of it every 20 s for each connected computer (MachineManager.pushResumable); asked per computer, it was four
+ * passes over the whole ledger for each, the last of them making two Sets and several arrays for every request, closed
+ * ones included (64 MB a beat on a ledger of 9000 requests and 6 computers, scripts/bench-resumable.ts). The portal's stall
+ * profile of 2026-12-10T05:13Z: a block of 1.8 s, 1.3 s of it under pushResumable, 1.2 s in the function that made those
+ * Sets.
+ *
+ * Read again at every use and never kept between two: the answers also depend on the sessions and on each machine's
+ * record, a request is changed in place before it is saved (Store.workRev counts the saves, not the changes), and a stale
+ * answer lets a machine sweep the temp folder of a worker that will be resumed (w1097, w4671).
+ */
+export interface ResumableIndex {
+  /** Every worker of a request that still waits (eachWorker of each open or stalled one). */
+  waited: Set<string>;
+  /**
+   * The requests of each waited-for session, closed ones included, in ledger order. A session nothing waits for has no
+   * entry: it owns nothing (ownersIn), and nearly every closed request's worker is one, so nothing is made for them.
+   */
+  bySession: Map<string, WorkItem[]>;
+  /** The requests with a gate that a worker of theirs set for its own part (ownGates), and who set it; no entry without one. */
+  gated: Map<WorkItem, Set<string>>;
+  /** The check-ins that blocks hold on requests that still wait (WorkItem.heldCheckIns, w3120), a gate's resume left out, in ledger order. */
+  held: HeldCheckIn[];
+}
+
+export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
+  // Looped over twice below, and an iterator (Store.work.values()) can be read only once.
+  const all: readonly WorkItem[] = Array.isArray(work) ? work : [...work];
+  const waited = new Set<string>();
+  const gated = new Map<WorkItem, Set<string>>();
+  const held: HeldCheckIn[] = [];
+  const wait = (sid: string) => waited.add(sid);
+  for (const w of all) {
+    if (!stillWaits(w)) continue;
+    const own = ownGates(w);
+    if (own.length) gated.set(w, new Set(own));
+    eachWorker(w, own, wait);
+    if (w.heldCheckIns) for (const h of w.heldCheckIns) if (!h.resume) held.push(h);
+  }
+  const bySession = new Map<string, WorkItem[]>();
+  // A request names a worker twice when it is on it and set its gate: every mention of one request comes before the next
+  // request's, so a list that ends with this request has it already.
+  const on = (sid: string, w: WorkItem) => {
+    if (!waited.has(sid)) return;
+    const list = bySession.get(sid);
+    if (!list) bySession.set(sid, [w]);
+    else if (list[list.length - 1] !== w) list.push(w);
+  };
+  for (const w of all) eachWorker(w, w.blocked ? gated.get(w) : undefined, on);
+  return { waited, bySession, gated, held };
+}
+
+/**
+ * Every worker request `w` is or was on (w4671), `own` being its ownGates: its sessionIds, the workers moved off it (WorkItem.movedOff) and those with
  * a gate of their own on it (ownGates). While `w` is open or stalled each of them keeps its temp folder, not only the one it
  * is with now (isWith): the rule keys on the request being open, not on which worker holds it. A move (stop_agent move_to,
  * a hand-back) takes the request off its worker (Orchestrators.moveOff: out of sessionIds, into movedOff) before any other is
@@ -37,9 +98,14 @@ export function resumableSessions(sessionIds: Iterable<string>, work: Iterable<W
  * to m5 ("moved off it, not placed yet"), the session sweep emptied ffa-b063d65c at 03:28:52Z (step 1, three finished timed
  * legs: player logs, tour output, runs.txt, the leg scripts), and b063d65c was resumed on w4643 at 06:53Z. The folder goes
  * once the request closes (installLeftovers.ts closedSessions, w3656).
+ *
+ * `fn` hears each of them, one more than once when the request names it twice (its worker that also set its gate), and
+ * nothing is built to tell them apart: this runs for every request of the ledger at each heartbeat (w8938).
  */
-function workersOf(w: WorkItem): Set<string> {
-  return new Set([...w.sessionIds, ...Object.keys(w.movedOff ?? {}), ...ownGates(w)]);
+function eachWorker(w: WorkItem, own: Iterable<string> | undefined, fn: (sid: string, w: WorkItem) => void): void {
+  for (const sid of w.sessionIds) fn(sid, w);
+  if (w.movedOff) for (const sid of Object.keys(w.movedOff)) fn(sid, w);
+  if (own) for (const sid of own) fn(sid, w);
 }
 
 /**
@@ -48,8 +114,8 @@ function workersOf(w: WorkItem): Set<string> {
  * again, or the worker taken off `sessionIds` (w2566's pass at 12:40Z on 2026-11-03 took 50e2b52d off w2895 while its CI
  * gate on ffu #135 stayed; its folder then counted as nobody's, and its ffu clone and rust.sh were gone when CI resumed it).
  */
-function ownGates(w: WorkItem): string[] {
-  if (w.status === 'merged' || !(WORK_OPEN.includes(w.status) || w.status === 'stalled')) return [];
+function ownGates(w: WorkItem): readonly string[] {
+  if (!stillWaits(w) || !w.blocked) return NO_GATES;
   return gatesOf(w).flatMap((g) => gateSetter(g) ?? []);
 }
 
@@ -79,25 +145,18 @@ export interface SessionOwner {
  * on w1332, stalled that day, whose builds and preview clips it deleted).
  */
 export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: string }>, work: Iterable<WorkItem>): Record<string, SessionOwner> {
-  // w2026: the requests by session in one pass, in ledger order, not a scan of every request per session
-  const bySession = new Map<string, WorkItem[]>();
-  const gated = new Map<WorkItem, Set<string>>();
-  for (const w of work) {
-    const own = new Set(ownGates(w));
-    gated.set(w, own);
-    for (const sid of workersOf(w)) {
-      const list = bySession.get(sid);
-      if (list) list.push(w);
-      else bySession.set(sid, [w]);
-    }
-  }
+  return ownersIn(resumableIndex(work), sessions);
+}
+
+/** ownersOf from a read of the ledger made once for many machines (resumableIndex; w2026: the requests by session, not a scan of every request per session). */
+export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string; machineSandbox?: string }>): Record<string, SessionOwner> {
   const out: Record<string, SessionOwner> = {};
   for (const s of sessions) {
-    const mine = bySession.get(s.id) ?? [];
-    if (!mine.some((w) => w.status !== 'merged' && (WORK_OPEN.includes(w.status) || w.status === 'stalled'))) continue;
+    const mine = index.bySession.get(s.id);
+    if (!mine?.some((w) => stillWaits(w))) continue;
     out[s.id] = {
       ...(s.machineSandbox ? { sandbox: s.machineSandbox } : {}),
-      requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!gated.get(w)?.has(s.id), ...(w.priority ? { priority: w.priority } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
+      requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!index.gated.get(w)?.has(s.id), ...(w.priority ? { priority: w.priority } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
     };
   }
   return out;
