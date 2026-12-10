@@ -429,8 +429,8 @@ test('the All projects chat fades out at its foot, under the jump button, and ne
   await expect(pill).toBeVisible();
   await expect(chat).toHaveClass(/is-up/);
   await expect(scroller).toHaveAttribute('data-off-end', '');
-  // It rises into place (styles.css .jump-pill, `rise` 0.2 s): measured mid-rise it stood 2-3.8 px up (w8987).
-  await pill.evaluate((e) => Promise.all(e.getAnimations().map((a) => a.finished)));
+  // The button rises into place (a 0.2 s animation): measure where it stands, not where it starts.
+  await pill.evaluate((e: HTMLElement) => Promise.all(e.getAnimations().map((a) => a.finished)));
   const [foot, disc] = [(await scroller.boundingBox())!, (await pill.boundingBox())!];
   expect(Math.round(disc.height)).toBe(36);
   const gap = foot.y + foot.height - (disc.y + disc.height);

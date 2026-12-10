@@ -169,7 +169,9 @@ export type Account = { userId: string; displayName: string; admin: boolean; por
 export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number }> };
 /** w8913 S2c: a cell's request root has not taken yet, and root's last answer. */
 export type CellState = { pending?: 'create' | 'archive'; last?: { action: 'create' | 'archive'; ok: boolean; error?: string; at: string } };
-export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState> };
+/** w8986: an enrolled computer, and why it cannot take a project now (offline, no child daemons). */
+export type EnrolledMachine = { id: string; refusal?: string };
+export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState>; machines?: EnrolledMachine[] };
 
 /** One of a machine's sandboxes (the portal holds none itself, w510; a machine alone, its main clone, is refused, w536). */
 export type BranchTarget = { machine: string; sandbox?: string };
