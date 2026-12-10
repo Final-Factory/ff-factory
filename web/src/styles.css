@@ -9146,6 +9146,23 @@ a.wc-pr:hover {
   display: inline-flex;
 }
 
+/* w8938: a message on its way reads as the line it will become, a shade quieter until its project's chat shows it. */
+.master-pending .bubble {
+  opacity: 0.72;
+}
+
+.master-pending .spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 1.5px;
+  border-top-color: var(--blue);
+}
+
+/* Whose orchestrator is at work, under the last line (the project chat's own "Working" row). */
+.master-working {
+  padding: var(--s-2) 0 2px;
+}
+
 .master-quote {
   pointer-events: none;
 }

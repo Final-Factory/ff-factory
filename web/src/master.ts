@@ -6,7 +6,7 @@ import { useSyncExternalStore } from 'react';
 import { hub, projectApi } from './base';
 import type { ProjectTab } from './api';
 import type { ForMe, ForMeCard, ForMeLine } from '../../shared/forMe';
-import { failedRead, mergeRead } from '../../shared/masterChat';
+import { atWork, failedRead, legFor, mergeRead, readPace, settle, type PendingSend } from '../../shared/masterChat';
 import type { RouteAnswer } from '../../shared/masterRoute';
 
 /** What the view holds of one project. */
@@ -28,17 +28,23 @@ export interface MasterProject {
 
 export interface MasterState {
   projects: MasterProject[];
+  /** The person's messages on their way (shared/masterChat.ts), oldest first: shown until their project's chat shows them. */
+  pending: readonly PendingSend[];
 }
 
 /** Lines kept per project; older ones are in the project's own chat. */
 const KEEP_LINES = 200;
 const FAST_MS = 4000;
 const SLOW_MS = 60_000;
+/** How long a project is read at the quick pace after the person wrote to it (its orchestrator at work keeps it there). */
+const HOT_FOR_MS = 20_000;
+/** How long after the person last touched the page they count as there. */
+const THERE_FOR_MS = 180_000;
 
-let state: MasterState = { projects: [] };
+let state: MasterState = { projects: [], pending: [] };
 const listeners = new Set<() => void>();
-const emit = (next: MasterState) => {
-  state = next;
+const emit = (next: Partial<MasterState>) => {
+  state = { ...state, ...next };
   for (const l of listeners) l();
 };
 const subscribe = (fn: () => void) => {
@@ -52,7 +58,10 @@ function patch(id: string, f: (p: MasterProject) => MasterProject) {
   const was = state.projects.find((p) => p.id === id);
   if (!was) return;
   const next = f(was);
-  if (next !== was) emit({ projects: state.projects.map((p) => (p === was ? next : p)) });
+  if (next === was) return;
+  const projects = state.projects.map((p) => (p === was ? next : p));
+  // A message on its way leaves the list in the same step its line arrives, so it is never shown twice or not at all.
+  emit({ projects, pending: settle(state.pending, (pid) => projects.find((p) => p.id === pid)) });
 }
 
 /** The tab bar's projects as the view's: a tab whose path is `/` is the hub's own. */
@@ -65,6 +74,7 @@ export function setProjects(tabs: readonly ProjectTab[]) {
   });
   if (next.length === state.projects.length && next.every((p, i) => p === state.projects[i])) return;
   emit({ projects: next });
+  replan();
 }
 
 class MasterHttpError extends Error {
@@ -97,11 +107,15 @@ async function call<T>(method: 'GET' | 'POST', url: string, body?: unknown): Pro
 
 const errorText = (e: unknown) => (e instanceof MasterHttpError && (e.status === 502 || e.status === 503 || e.status === 504) ? 'not running' : (e as Error)?.message || 'no answer');
 
-/** Read one project's lines after the last one held, and its cards now. */
-async function readOne(id: string) {
+/** The read of each project that is under way, and what each project's last read took. */
+const reading = new Map<string, Promise<void>>();
+const lastReadMs = new Map<string, number>();
+
+async function read(id: string) {
   const p = state.projects.find((x) => x.id === id);
   if (!p) return;
   const after = p.chat.at(-1)?.seq ?? 0;
+  const t0 = performance.now();
   try {
     const r = await call<ForMe>('GET', projectApi(p.base, `/for-me?after=${after}`));
     // A read that brings nothing new changes nothing here, so the page draws nothing for it (shared/masterChat.ts).
@@ -109,31 +123,129 @@ async function readOne(id: string) {
   } catch (e) {
     patch(id, (q) => failedRead(q, errorText(e)));
   }
+  lastReadMs.set(id, performance.now() - t0);
+}
+
+/**
+ * Read one project's lines after the last one held, and its cards now. One read of a project runs at a time: a second
+ * caller gets the one under way, or with `fresh` (something was just written there) a new one after it.
+ */
+function readOne(id: string, fresh = false): Promise<void> {
+  const under = reading.get(id);
+  if (under) return fresh ? under.then(() => readOne(id)) : under;
+  const run = read(id).finally(() => {
+    reading.delete(id);
+    plan(id);
+  });
+  reading.set(id, run);
+  return run;
 }
 
 export const readAll = () => Promise.all(state.projects.map((p) => readOne(p.id)));
 export const readProject = (id: string) => readOne(id);
 
-/** Reads every project while the view is open: every 4 s while the page is seen, every minute while it is not. */
+// ---- the pace of the reads while the view is open.
+//
+// Each project is read on its own timer, so one that answers slowly (or not at all, for 20 s) holds up nobody else:
+// every 4 s while the page is seen and every minute while it is not, and at the quick pace (shared/masterChat.ts hotWait:
+// about a second) while its orchestrator is at work or the person just wrote to it. Before w8938 an answer waited for the
+// next 4 s round of every project (measured: seen 2.1 to 2.4 s after it was written).
+
+let polling = false;
+const timers = new Map<string, ReturnType<typeof setTimeout>>();
+const hotUntil = new Map<string, number>();
+const seen = () => document.visibilityState === 'visible';
+/** When the person last touched the page: the quick pace is for someone who is there, not for a view left open overnight. */
+let lastHere = 0;
+const here = () => Date.now() - lastHere < THERE_FOR_MS;
+const busy = (p: MasterProject) => !!atWork(p) || (hotUntil.get(p.id) ?? 0) > Date.now();
+const paceOf = (p: MasterProject) => readPace({ seen: seen(), there: here(), busy: busy(p), lastReadMs: lastReadMs.get(p.id) ?? 0 }, FAST_MS, SLOW_MS);
+
+/** Sets when `id` is read next, from how things stand now. */
+function plan(id: string) {
+  clearTimeout(timers.get(id));
+  timers.delete(id);
+  const p = state.projects.find((x) => x.id === id);
+  if (!polling || !p) return;
+  timers.set(
+    id,
+    setTimeout(() => void readOne(id), paceOf(p)),
+  );
+}
+
+/** The projects changed: a timer for each one there is, none for one that left. */
+function replan() {
+  for (const id of [...timers.keys()]) if (!polling || !state.projects.some((p) => p.id === id)) plan(id);
+  if (polling) for (const p of state.projects) if (!timers.has(p.id) && !reading.has(p.id)) void readOne(p.id);
+}
+
+/** The person wrote to `id`: it is read at the quick pace for a while, so the answer shows as it is written. */
+function heat(id: string) {
+  lastHere = Date.now();
+  hotUntil.set(id, Date.now() + HOT_FOR_MS);
+}
+
+/** What a person at the page does. Each costs a clock read; coming back after a while sets the busy projects' pace again. */
+const HERE_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'] as const;
+function onHere() {
+  const was = here();
+  lastHere = Date.now();
+  if (!was && polling) for (const p of state.projects) if (busy(p) && !reading.has(p.id)) plan(p.id);
+}
+
+/** Reads every project while the view is open (the pace is above). */
 export function startPolling(): () => void {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let stopped = false;
-  const tick = async () => {
-    await readAll();
-    if (!stopped) timer = setTimeout(tick, document.visibilityState === 'visible' ? FAST_MS : SLOW_MS);
-  };
+  polling = true;
+  // Opening the view is being there.
+  lastHere = Date.now();
   const onShow = () => {
-    if (document.visibilityState !== 'visible' || stopped) return;
-    clearTimeout(timer);
-    void tick();
+    if (seen() && polling) void readAll();
   };
   document.addEventListener('visibilitychange', onShow);
-  void tick();
+  for (const ev of HERE_EVENTS) window.addEventListener(ev, onHere, { passive: true, capture: true });
+  void readAll();
   return () => {
-    stopped = true;
-    clearTimeout(timer);
+    polling = false;
+    for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
     document.removeEventListener('visibilitychange', onShow);
+    for (const ev of HERE_EVENTS) window.removeEventListener(ev, onHere, { capture: true });
   };
+}
+
+// ---- a message on its way: the page shows it the moment it is sent.
+
+/** The person sent a message: it shows at once. Its project is not known yet (aimSend says it). Answers its id. */
+export function beginSend(m: { text: string; images: number; voice: boolean; quote?: string }): string {
+  const id = crypto.randomUUID();
+  emit({ pending: [...state.pending, { id, at: new Date().toISOString(), text: m.text, images: m.images, voice: m.voice, ...(m.quote ? { quote: m.quote } : {}), legs: [] }] });
+  return id;
+}
+
+/** It goes to these projects. */
+export function aimSend(id: string, projects: readonly string[]) {
+  emit({ pending: state.pending.map((m) => (m.id === id ? { ...m, legs: projects.map((p) => legFor(p, state.projects.find((x) => x.id === p))) } : m)) });
+}
+
+/** Right before it goes to `project`: its line is a new one after what that chat holds now. */
+function aimLeg(id: string, project: string) {
+  const held = state.projects.find((x) => x.id === project);
+  emit({ pending: state.pending.map((m) => (m.id === id ? { ...m, legs: m.legs.map((l) => (l.project === project ? legFor(project, held) : l)) } : m)) });
+}
+
+/** It is not on its way any more: the send failed, or it waits for the person to say which project. */
+export function dropSend(id: string) {
+  if (state.pending.some((m) => m.id === id)) emit({ pending: state.pending.filter((m) => m.id !== id) });
+}
+
+/** A project took it (`line`: its chat will show a line for it), or answered that there is no line to wait for. */
+function legTaken(id: string, project: string, line: boolean) {
+  const next = state.pending.flatMap((m) => {
+    if (m.id !== id) return [m];
+    const legs = line ? m.legs.map((l) => (l.project === project ? { ...l, posted: true } : l)) : m.legs.filter((l) => l.project !== project);
+    return legs.length ? [{ ...m, legs }] : [];
+  });
+  emit({ pending: next });
 }
 
 /** The person's own orchestrator in a project, made on first use as opening its chat makes it. */
@@ -151,34 +263,47 @@ const project = (id: string) => {
 };
 
 /** The person's words, unchanged, to their own orchestrator in that project (its /message, as its own chat box sends). */
-export async function sendTo(id: string, text: string, replyTo?: number, more: { images?: { mediaType: string; data: string }[]; clientId?: string; voice?: boolean } = {}): Promise<void> {
+export async function sendTo(
+  id: string,
+  text: string,
+  replyTo?: number,
+  more: { images?: { mediaType: string; data: string }[]; clientId?: string; voice?: boolean; /** Its id from beginSend. */ pending?: string } = {},
+): Promise<{ note?: string }> {
+  // A project not read yet is read first, so the message's own line is told from the lines before it.
+  if (!project(id).loaded) await readOne(id);
   const p = project(id);
   const sid = await orchestratorOf(p);
+  if (more.pending) aimLeg(more.pending, id);
   // The project's own message route, as its chat's composer sends (images inline, the voice mark of w8923); one clientId per
   // project, so a message sent to two projects is two messages and a retry of either is taken once.
   const clientId = more.clientId ? `${more.clientId}:${id}` : crypto.randomUUID();
-  await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sid)}/message`), {
+  const res = await call<{ note?: string; duplicate?: boolean }>('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sid)}/message`), {
     text,
     clientId,
     ...(replyTo !== undefined ? { replyTo } : {}),
     ...(more.images?.length ? { images: more.images } : {}),
     ...(more.voice ? { voice: true } : {}),
   });
-  void readOne(id);
+  // A command (`/compact` answers a note) and a repeat the project took before leave no new line to wait for.
+  if (more.pending) legTaken(more.pending, id, res.note === undefined && !res.duplicate);
+  heat(id);
+  void readOne(id, true);
+  return res;
 }
 
 /** A button of the orchestrator's own question (an ask card): its /answer, as a click in its chat. */
 export async function answerAsk(id: string, sessionId: string, seq: number, choice: number): Promise<void> {
   const p = project(id);
   await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/answer`), { seq, choice, clientId: crypto.randomUUID() });
-  void readOne(id);
+  heat(id);
+  void readOne(id, true);
 }
 
 /** An intake request approved or declined in its project, as its own Waiting tab does. */
 export async function decideIntake(id: string, workId: string, approve: boolean, note?: string): Promise<void> {
   const p = project(id);
   await call('POST', projectApi(p.base, `/work/${encodeURIComponent(workId)}/${approve ? 'approve' : 'decline'}`), approve ? {} : { note });
-  void readOne(id);
+  void readOne(id, true);
 }
 
 /** Which of the person's projects a message is for (the hub's router, docs/master-view.md §3). */
