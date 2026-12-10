@@ -1209,6 +1209,12 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
     return g.code === 0 ? g.out : undefined;
   }, `the shared clone's fetch in ${fwd(repo)}`);
   if (no) throw new Error(`the shared clone in ${fwd(repo)} was not fetched: ${no}`);
+  // w5616 (lease stage 2): every slot clone borrows this clone's objects (objects/info/alternates), and a commit a slot once
+  // fetched from here may be reachable from no ref here any more (a branch reset, a pruned origin branch). With `never`, gc
+  // keeps unreachable objects (it repacks with -a, never pruning), so no slot loses one it borrows. Forced, not only set
+  // once (slotRepo.ts guardStorePrune leaves a person's value): workers write this config (w6099). Before the fetch, whose
+  // auto gc could otherwise prune with a worker's value first (review of #2066, F4).
+  if (d.git(['config', '--local', '--get', 'gc.pruneExpire'], repo).out.trim() !== 'never') must(d.git(['config', '--local', 'gc.pruneExpire', 'never'], repo), 'git config');
   const last = fs.statSync(path.join(repo, 'FETCH_HEAD'), { throwIfNoEntry: false })?.mtimeMs;
   const fresh = maxAgeMs > 0 && last !== undefined && d.now() - last >= 0 && d.now() - last < maxAgeMs;
   if (!fresh) {
@@ -1224,11 +1230,6 @@ function ensureRepo(d: FfuSlotDeps, remote: string, maxAgeMs = 0): boolean {
   // w6038: the slots' own git runs FF Factory's slot hooks. --local: gitSpawnSync's command-scope core.hooksPath would answer.
   const hooks = fwd(slotHooksDir(d));
   if (d.git(['config', '--local', '--get', 'core.hooksPath'], repo).out.trim() !== hooks) must(d.git(['config', '--local', 'core.hooksPath', hooks], repo), 'git config');
-  // w5616 (lease stage 2): every slot clone borrows this clone's objects (objects/info/alternates), and a commit a slot once
-  // fetched from here may be reachable from no ref here any more (a branch reset, a pruned origin branch). With `never`, gc
-  // keeps unreachable objects (it repacks with -a, never pruning), so no slot loses one it borrows. Forced, not only set
-  // once (slotRepo.ts guardStorePrune leaves a person's value): workers write this config (w6099).
-  if (d.git(['config', '--local', '--get', 'gc.pruneExpire'], repo).out.trim() !== 'never') must(d.git(['config', '--local', 'gc.pruneExpire', 'never'], repo), 'git config');
   return !fresh;
 }
 
@@ -1331,8 +1332,8 @@ function pinBarred(d: FfuSlotDeps, id: string): string | undefined {
   return warning ? pinRefusal(warning, 'it was skipped, its checkout neither rescued nor reset') : undefined;
 }
 
-function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: string): void {
-  prepareCheckout(d, id, branch, base);
+function prepare(d: FfuSlotDeps, id: string, branch: string | undefined, base: string, newHolder: boolean): void {
+  prepareCheckout(d, id, branch, base, newHolder);
   const n = lfCheckout(d, id);
   if (n) d.say(`ffu-slot: ${id}: rewrote ${n} file(s) checked out with CRLF as committed (LF), as CI checks them out (w8459)\n`);
 }
@@ -1395,7 +1396,15 @@ function initSlotGitDir(d: FfuSlotDeps, gd: string, branch: string | undefined, 
   must(d.git(['init', '--quiet', '--bare', gd]), 'git init');
   const cfg = readGitConfig(d, path.join(repo, 'config'));
   const last = (k: string) => cfg.filter(([key]) => key.toLowerCase() === k.toLowerCase()).slice(-1);
-  const entries: [string, string][] = [
+  const upstream = branch ? [`branch.${branch}.remote`, `branch.${branch}.merge`].flatMap(last) : [];
+  fs.writeFileSync(path.join(gd, 'config'), configText(slotConfigEntries(d, cfg, [...upstream, ...extra])));
+  fs.writeFileSync(path.join(gd, 'objects', 'info', 'alternates'), `${gitPathForm(path.join(repo, 'objects'))}\n`);
+}
+
+/** A slot clone's config as FF Factory writes it (initSlotGitDir, resetSlotConfig): `cfg` is the shared clone's, `more` goes last. */
+function slotConfigEntries(d: FfuSlotDeps, cfg: [string, string][], more: [string, string][]): [string, string][] {
+  const last = (k: string) => cfg.filter(([key]) => key.toLowerCase() === k.toLowerCase()).slice(-1);
+  return [
     ['core.repositoryformatversion', '0'],
     ['core.bare', 'false'],
     ['core.logallrefupdates', 'true'],
@@ -1403,11 +1412,32 @@ function initSlotGitDir(d: FfuSlotDeps, gd: string, branch: string | undefined, 
     ['core.autocrlf', 'input'],
     ['core.hooksPath', fwd(slotHooksDir(d))],
     ['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'],
-    ...(branch ? [`branch.${branch}.remote`, `branch.${branch}.merge`].flatMap(last) : []),
-    ...extra,
+    ...more,
   ];
-  fs.writeFileSync(path.join(gd, 'config'), configText(entries));
-  fs.writeFileSync(path.join(gd, 'objects', 'info', 'alternates'), `${gitPathForm(path.join(repo, 'objects'))}\n`);
+}
+
+/**
+ * Review of #2066, F7: a slot clone passes from holder to holder, and its config is its own git folder's: a key one holder set
+ * there (core.alternateRefsCommand, core.fsmonitor, an include.path, a filter driver, a pager) would run in the next holder's
+ * own git. A take for a new holder writes it again as a fresh clone's, keeping only each branch's upstream on origin (what
+ * `git push -u` writes). True when it changed the file. An unreadable config is written again too.
+ */
+function resetSlotConfig(d: FfuSlotDeps, wt: string): boolean {
+  const file = path.join(wt, '.git', 'config');
+  // Read only a plain file (a link or a fifo planted there is replaced, not followed).
+  const plain = fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
+  let kept: [string, string][] = [];
+  try {
+    if (plain) kept = readGitConfig(d, file).filter(([k, v]) => (/^branch\..+\.remote$/i.test(k) && v === 'origin') || (/^branch\..+\.merge$/i.test(k) && v.startsWith('refs/heads/')));
+  } catch {
+    // a config git cannot read keeps nothing
+  }
+  const text = configText(slotConfigEntries(d, readGitConfig(d, path.join(repoDir(d.root), 'config')), kept));
+  if (plain && fs.readFileSync(file, 'utf8') === text) return false;
+  const tmp = `${file}.ffu-slot`;
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, file);
+  return true;
 }
 
 /**
@@ -1468,6 +1498,7 @@ function convertSlotWorktree(d: FfuSlotDeps, wt: string): string {
   initSlotGitDir(d, gd, branch, fs.existsSync(cfgWt) ? readGitConfig(d, cfgWt) : []);
   const refs = [ORIGIN_REFS, ...(branch && d.git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo).code === 0 ? [`+refs/heads/${branch}:refs/heads/${branch}`] : [])];
   must(d.git(['--git-dir', gd, 'fetch', '--quiet', '--no-tags', '--update-head-ok', repo, ...refs]), 'git fetch (refs from the shared clone)');
+  if (refs.length > 1) copyUnpushed(d, gd, branch!);
   for (const f of ['HEAD', 'index', 'ORIG_HEAD', 'MERGE_HEAD', 'FETCH_HEAD']) if (fs.existsSync(path.join(own, f))) fs.copyFileSync(path.join(own, f), path.join(gd, f));
   const exclude = path.join(repo, 'info', 'exclude');
   if (fs.existsSync(exclude)) fs.copyFileSync(exclude, path.join(gd, 'info', 'exclude'));
@@ -1484,6 +1515,7 @@ function convertSlotWorktree(d: FfuSlotDeps, wt: string): string {
   } catch (e) {
     d.say(`ffu-slot: could not remove ${fwd(rec!)} (${(e as Error).message}); the next take that can, does (dropConvertedRecords)\n`);
   }
+  if (refs.length > 1) retireLegacyBranch(d, path.basename(path.dirname(wt)), branch!);
   return `made a clone of its own (it was a worktree of the shared clone) on ${branch ?? 'a detached HEAD'}`;
 }
 
@@ -1521,7 +1553,47 @@ function slotOnBranch(d: FfuSlotDeps, id: string, branch: string): string | unde
   return ids.sort().find((o) => checkoutBranch(slotCheckout(d.root, o)) === branch);
 }
 
-function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined, base: string): void {
+/**
+ * Review of #2066, F4: the shared clone's `branch` commits origin lacks (a worktree holder's unpushed work) copied into the
+ * slot clone's own objects at `gd`. A fetch from the shared clone copies none (the alternates already hold them), and a
+ * shared clone made again would not have them. Through a bundle, as no git call here takes stdin; nothing to copy is no error.
+ */
+function copyUnpushed(d: FfuSlotDeps, gd: string, branch: string): void {
+  const bundle = path.join(gd, 'unpushed.bundle');
+  const made = d.git(['bundle', 'create', '--quiet', bundle, `refs/heads/${branch}`, '--not', '--remotes=origin'], repoDir(d.root));
+  // A copy that fails leaves the commits borrowed, as before this: said, never a failed take.
+  try {
+    const got = made.code === 0 ? d.git(['--git-dir', gd, 'bundle', 'unbundle', bundle]) : made;
+    if (got.code !== 0 && !(got === made && /empty bundle/i.test(made.err))) d.say(`ffu-slot: ${branch}'s unpushed commits stay borrowed from the shared clone, not copied: ${got.err.trim()}\n`);
+  } finally {
+    fs.rmSync(bundle, { force: true });
+  }
+}
+
+/**
+ * Review of #2066, F6: a branch the shared clone held from the worktree layout comes into the first slot clone that takes it
+ * (prepareCheckout). Left in the shared clone's refs/heads it would come again into every later slot that lacks the branch,
+ * and win over origin's (localAhead) long after origin moved on. Once a slot holds it, it moves to refs/ffu-slot-legacy/
+ * (still a ref, so its commits stay), unless a worktree of the shared clone still has it checked out. A rescue branch stays:
+ * pushRescue pushes it from there.
+ */
+function retireLegacyBranch(d: FfuSlotDeps, id: string, branch: string): void {
+  if (branch.startsWith('rescue/')) return;
+  const repo = repoDir(d.root);
+  const ref = `refs/heads/${branch}`;
+  const sha = d.git(['rev-parse', '--verify', '--quiet', ref], repo).out.trim();
+  if (!sha) return;
+  const trees = d.git(['worktree', 'list', '--porcelain'], repo);
+  if (trees.code !== 0 || trees.out.split(/\r?\n/).includes(`branch ${ref}`)) return;
+  const moved = d.git(['update-ref', `refs/ffu-slot-legacy/${branch}`, sha], repo).code === 0 && d.git(['update-ref', '-d', ref, sha], repo).code === 0;
+  d.say(
+    moved
+      ? `ffu-slot: ${id} now holds ${branch}; the shared clone keeps its old copy as refs/ffu-slot-legacy/${branch} (w5616)\n`
+      : `ffu-slot: ${id} now holds ${branch}; the shared clone's old copy could not be set aside, so another slot may take it in again\n`,
+  );
+}
+
+function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined, base: string, newHolder = false): void {
   const repo = repoDir(d.root);
   const wt = slotCheckout(d.root, id);
   fs.mkdirSync(slotDir(d.root, id), { recursive: true });
@@ -1536,8 +1608,11 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
   if (dropHalfMade(wt)) d.say(`ffu-slot: ${id}: removed a clone a cut-off take had half made; making it again (w5616)\n`);
   dropLeftoverPointer(wt);
   if (finishConversion(wt)) d.say(`ffu-slot: ${id}: finished making its checkout a clone of its own (w5616)\n`);
+  // True when this take wrote the slot's git folder itself (made it, or made it a clone): its config is FF Factory's already.
+  let written = false;
   if (!fs.existsSync(path.join(wt, '.git'))) {
     makeSlotClone(d, wt, base);
+    written = true;
   } else {
     // w7089: a reset and a clean in a work tree the checkout's config names would overwrite and delete files there.
     // w7100 (w7099's L2): the same look as a rescue's, said in warn and refused under enforce before the reset.
@@ -1549,7 +1624,10 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
     const dirty = uncommitted(d, id);
     if (dirty) throw new Error(`${id}: refused to reset its checkout: ${dirty}, not saved. Commit it there (git add -A && git commit -m WIP), then take again`);
     // w5616: a worktree (the layout before) becomes a clone of its own here, on a clean tree, before the reset.
-    if (isWorktree(wt) && !look.warning) d.say(`ffu-slot: ${id}: ${convertSlotWorktree(d, wt)} (w5616)\n`);
+    if (isWorktree(wt) && !look.warning) {
+      d.say(`ffu-slot: ${id}: ${convertSlotWorktree(d, wt)} (w5616)\n`);
+      written = true;
+    }
     const old = readPinEnv({ dir: wt, commonDir: repo }, slotStores(d.root));
     must(d.git(['reset', '--hard', '--quiet'], wt, old), 'git reset');
     must(d.git(['clean', '-fdq'], wt, old), 'git clean');
@@ -1558,6 +1636,8 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
   const inWt = (args: string[]) => d.git(args, wt, pin);
   const clone = !isWorktree(wt);
   if (clone) {
+    // F7: a new holder's git reads none of the config the last holder wrote (resetSlotConfig), before any git runs there again.
+    if (newHolder && !written && resetSlotConfig(d, wt)) d.say(`ffu-slot: ${id}: its git config was written again for its new holder (w5616)\n`);
     // origin's branches as this take fetched them, and the slots' own config kept as FF Factory sets it (a worker may change it)
     must(inWt(['fetch', '--quiet', '--no-tags', '--prune', repo, ORIGIN_REFS]), 'git fetch (origin refs from the shared clone)');
     const hooks = fwd(slotHooksDir(d));
@@ -1578,6 +1658,8 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
     must(inWt(['fetch', '--quiet', '--no-tags', repo, `refs/heads/${branch}:refs/heads/${branch}`]), 'git fetch (the branch from the shared clone)');
     if (remote) inWt(['branch', '--quiet', '--set-upstream-to', `origin/${branch}`, branch]);
     local = true;
+    copyUnpushed(d, path.join(wt, '.git'), branch);
+    retireLegacyBranch(d, id, branch);
   }
   // A local branch with commits origin lacks is kept as it is (a stopped holder's work); otherwise it follows origin.
   const localAhead = local && remote && d.git(['merge-base', '--is-ancestor', `refs/heads/${branch}`, `refs/remotes/origin/${branch}`], at, atEnv).code !== 0;
@@ -1593,8 +1675,13 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
       : undefined;
   if (peer) {
     let tip: string | undefined;
-    // w5616: the peer's commits are in its own clone: its tip is fetched from there (origin's when that already holds it)
-    if (clone && inWt(['fetch', '--quiet', '--no-tags', slotCheckout(d.root, peer), `refs/heads/${branch}`]).code === 0) {
+    // w5616: the peer's commits are in its own clone: its tip is fetched from there (origin's when that already holds it).
+    // Review of #2066, F3: only from a checkout the pin finds as FF Factory made it (its own .git, alternates to the slots'
+    // stores), so a peer whose .git names another folder serves nothing here; then the tip is the local or origin's one below.
+    const peerWt = slotCheckout(d.root, peer);
+    const peerWarn = clone ? checkoutPin({ dir: peerWt, commonDir: repo }, slotStores(d.root)).warning : undefined;
+    if (peerWarn) d.say(`ffu-slot: ${id}: ${branch}'s tip was not read from ${peer}: ${peerWarn}\n`);
+    if (clone && !peerWarn && inWt(['fetch', '--quiet', '--no-tags', peerWt, `refs/heads/${branch}`]).code === 0) {
       const sha = must(inWt(['rev-parse', 'FETCH_HEAD']), 'git rev-parse').trim();
       tip = remote && inWt(['merge-base', '--is-ancestor', sha, `refs/remotes/origin/${branch}`]).code === 0 ? `refs/remotes/origin/${branch}` : sha;
     } else if (local && (localAhead || !remote)) tip = `refs/heads/${branch}`;
@@ -2094,7 +2181,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       // w7295: changes still in another's (or a released) checkout are kept as a WIP commit on a rescue branch before the reset;
       // when that cannot be done, rescueWork throws and the take is refused with the checkout untouched.
       if (uncommitted(d, pick.id)) (st.rescues ??= []).push(rescueWork(d, pick.holder || pick.freedFrom ? pick : { ...pick, freedFrom: 'released' }));
-      prepare(d, pick.id, o.branch, base);
+      // F7: a new holder is one the slot changed hands to, as w8544 reads it below (its last holder, freed or released, is another).
+      prepare(d, pick.id, o.branch, base, (pick.holder ?? pick.freedFrom ?? pick.lastHolder) !== d.session);
       pick.branch = o.branch;
     }
     const at = new Date(d.now()).toISOString();
