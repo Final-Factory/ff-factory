@@ -6,6 +6,7 @@ import { initNotifications, onNotice } from './notify';
 import { noteMachineStats } from './util';
 import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
 import { sessionsHave } from '../../shared/pageSessions';
+import { afterLogin } from '../../shared/afterLogin';
 import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
@@ -849,6 +850,14 @@ export async function logout() {
 export async function login(username: string, password: string): Promise<{ pending?: string }> {
   const r = await api.login(username, password);
   if (r.pending) return { pending: r.error ?? 'This device waits for an owner to approve it.' };
+  // Sent here by a page that needs a login first (the Antigravity CLI sign-in's, shared/afterLogin.ts; w8938): back to it,
+  // with no boot of this app in between. The wait keeps the form at "Checking…" while the browser leaves; should it not
+  // leave, the portal opens as after any login.
+  const next = afterLogin(location.search);
+  if (next) {
+    location.replace(next);
+    await new Promise((res) => setTimeout(res, 10_000));
+  }
   set({ auth: 'unknown', me: undefined, transcripts: {}, loaded: {}, streaming: {} });
   await boot();
   return {};

@@ -157,3 +157,74 @@ test('[needs you] (w1378): a question for the person, amber and about its reques
   const d = parseNotice(needsYouDigestText([{ w, r }, { w: { ...w, id: 'w1346' }, r }], 'Ben'));
   assert.deepEqual([d.kind, d.attention, d.summary], ['needs-you', true, 'Needs you: 2 questions waiting']);
 });
+
+test('[standing agent] delegation request, as the server words it since w527', () => {
+  const n = parseNotice(
+    '[standing agent] "Discord triage" asks for work (delegation request d-81f2): "Belt splitter drops items". ' +
+      "It waits for Ben's approval: the Approve button on the standing agent's page, or approve_delegation when they ask for it in their own words.",
+  );
+  assert.deepEqual([n.kind, n.attention, n.standingName, n.requestId], ['delegation-request', true, 'Discord triage', 'd-81f2']);
+  assert.equal(n.summary, 'Discord triage asks for a worker: Belt splitter drops items');
+});
+
+test('[needs you] for the person (w8938): the question and what is theirs, without what was written for the orchestrator', async () => {
+  const { needsYouRecord, needsYouText, needsYouDigestText } = await import('./needsYou.ts');
+  const { needsYouForPerson } = await import('../shared/notices.ts');
+  const w = { id: 'w1360', title: 'Circuits: a "pill" for each circuit', prs: [] };
+  const wait = {
+    kind: 'declared' as const,
+    key: 'k',
+    question: 'Which look ships?\n\nTo answer: pick the pills or the icons.',
+    names: ['Ben'],
+    worker: '14fac04c',
+    about: 'The circuit list gets one button per circuit.',
+    after: 'I build the one you pick and open its pull request.',
+    asks: [{ question: 'Which look ships?', options: [{ label: 'Pills', description: 'One pill per circuit' }, { label: 'Icons', description: 'One icon per circuit' }] }],
+    report: 'Both looks are built.\n\nw1360: still open: waiting on Ben to pick',
+  };
+  const made = needsYouRecord(w, wait, [{ userId: 'ben', displayName: 'Ben' }], '2026-10-15T16:14:20Z');
+  const r = { ...made, previews: ['/srv/fff/review/w1360/pills.png'], media: ['/srv/fff/review/w1360/older.png'], prs: ['Final-Factory/FinalFactory#1799'], also: ['w1361'] };
+
+  const one = needsYouForPerson(parseNotice(needsYouText(w, r, 'Ben')).body!);
+  assert.match(one, /^What it is: The circuit list gets one button per circuit\.\n\nWhich look ships\?\n\nTo answer: pick the pills or the icons\.\n\n/, 'what it is, then the question whole');
+  assert.match(one, /\n\nAfter the answer: I build the one you pick/);
+  assert.match(one, /\n\nLook at:\n\n- !\[[^\]]*\]\(<?\/srv\/fff\/review\/w1360\/pills\.png>?\)/, 'the stills it names, as Markdown the page can show');
+  assert.match(one, /\n\nPull requests: Final-Factory\/FinalFactory#1799/);
+  assert.match(one, /\n\nThe end of its last report:\n\nBoth looks are built\./);
+  for (const agents of ['Question (', 'ask_person', 'update_work', 'Never answer it for them', 'Waiting tab', 'older.png', 'ONE question', 'No plain line', 'not an instruction'])
+    assert.ok(!one.includes(agents), `"${agents}" is the orchestrator's to read, not the person's:\n${one}`);
+
+  const digest = needsYouForPerson(parseNotice(needsYouDigestText([{ w, r }, { w: { id: 'w1346', title: 'Belts' }, r: { ...r, about: undefined } }], 'Ben')).body!);
+  assert.match(digest, /^\*\*w1360 “Circuits: a "pill" for each circuit”\*\*\n\nWhat it is: The circuit list/);
+  assert.match(digest, /\n\n---\n\n\*\*w1346 “Belts”\*\*\n\nWhich look ships\?/);
+  for (const agents of ['digest:', 'ask_person', 'update_work', 'resumes with the answer', 'To answer each']) assert.ok(!digest.includes(agents), `"${agents}" in the digest:\n${digest}`);
+
+  // A text in no known shape is shown as it came: nothing a person was told is dropped on a guess.
+  assert.equal(needsYouForPerson('Something new the harness says.\n\nTo answer: see the card.'), 'Something new the harness says.\n\nTo answer: see the card.');
+});
+
+test('[needs you] for the person (w8938): a still the question shows is not listed again under "Look at:"', async () => {
+  const { needsYouRecord, needsYouText } = await import('./needsYou.ts');
+  const { needsYouForPerson } = await import('../shared/notices.ts');
+  const w = { id: 'w112', title: 'The landing page', prs: [] };
+  const root = '/srv/fff/review';
+  const wait = {
+    kind: 'declared' as const,
+    key: 'k',
+    question: `Which hero image?\n\n![The cockpit](<${root}/w112/cockpit.png>)\n\n![The hangar](<${root}/w112/hangar.png>)`,
+    names: ['Ben'],
+    worker: 'a41c77d2',
+    about: 'The launch page.',
+    report: `Built with each.\n\nThe page itself: ${root}/w112/page.png\n\nw112: still open: waiting on Ben to pick`,
+  };
+  const r = needsYouRecord(w, wait, [{ userId: 'ben', displayName: 'Ben' }], '2026-12-10T02:31:00Z', { reviewRoot: root });
+  assert.deepEqual(r.previews, [`${root}/w112/cockpit.png`, `${root}/w112/hangar.png`, `${root}/w112/page.png`], 'the wait names all three');
+  const one = needsYouForPerson(parseNotice(needsYouText(w, r, 'Ben')).body!);
+  assert.equal(one.split('cockpit.png').length - 1, 1, `the cockpit shows once, in the question:\n${one}`);
+  assert.equal(one.split('hangar.png').length - 1, 1);
+  assert.match(one, /\n\nLook at:\n\n- !\[page\.png\]\(<\/srv\/fff\/review\/w112\/page\.png>\)\n\n/, 'the one the question does not show stays listed');
+
+  // Every still shown in the question: no "Look at:" at all.
+  const all = needsYouRecord(w, { ...wait, report: 'Built with each.' }, [{ userId: 'ben', displayName: 'Ben' }], '2026-12-10T02:31:00Z', { reviewRoot: root });
+  assert.ok(!needsYouForPerson(parseNotice(needsYouText(w, all, 'Ben')).body!).includes('Look at:'));
+});

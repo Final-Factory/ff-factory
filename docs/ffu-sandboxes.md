@@ -14,7 +14,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 | Path | What |
 |---|---|
 | `ffu-sandboxes/repo` | one bare clone of ffu per machine, fetched under the lock by every `take` that gets a slot; a refused one fetches at most every 2 min (w7548) |
-| `ffu-sandboxes/slot<N>/ffu` | a git worktree of it: the worker's checkout |
+| `ffu-sandboxes/slot<N>/ffu` | the worker's checkout: a clone of its own that borrows the shared clone's objects (`.git/objects/info/alternates`), so a worker's commit writes only its slot (w5616, lease stage 2). A slot made before was a worktree of the shared clone and becomes a clone in place at its next reset, its branch and files kept |
 | `ffu-sandboxes/slot<N>/target` | the slot's `CARGO_TARGET_DIR`, kept between workers. It sits outside the checkout, so a reset or a `git clean` never touches it |
 | `ffu-sandboxes/slot<N>/.cargo/config.toml` | `[build] target-dir` naming the slot's target (w4258), written on every `take`: cargo reads config from the folders above where it runs, so a build in the checkout lands in the slot's target even in a shell without `CARGO_TARGET_DIR` |
 | `ffu-sandboxes/slot<N>/.cargo/ffu-test-runner.ts` | FF Factory's cargo runner (w7904, `machine/ffuTestRunner.ts`), named in that `config.toml` and rewritten on every take and every daemon slot report (`ffu-slot list --json`): it records a worker's libtest results and times for the test history ([test-history.md](test-history.md#ffus-tests-w7904)) and runs every other binary untouched. Its node is the workers' (`slotRunnerNode`, w7946): `<root>\tools\node\node.exe` on Windows (no runner before it is in place), the shims' node on macOS and Linux (there the daemon's own); on Windows never the daemon's, which sits in its closed folder ("Access is denied" in every slot, LothDesktop 2026-12-03). A take warns when the config names a node that is missing or, on Windows, in the daemon's folder (`slotRunnerProblem`) |
@@ -170,7 +170,8 @@ docs/orchestrators.md, "FFU rows on the same files run at once".
 
 Your branch is checked out from `origin/<branch>`, or from a new branch made from `origin/main`. A local branch that
 holds commits origin lacks is kept as it is. If another slot already has your branch checked out, you get a detached
-checkout at its tip, because git allows a branch in one worktree only; push it with `git push origin HEAD:<branch>`.
+checkout at its tip (that slot's own, its unpushed commits included), so two slots never move one branch their own way; push
+it with `git push origin HEAD:<branch>`.
 
 A slot is free when (`machine/ffuSlots.ts` `slotFree`):
 - no one holds it, or
@@ -648,11 +649,16 @@ clean-up pass could act. So before `takeLocked` hands a slot over (before any re
   build cold again; a take that was refused records nothing), less the machine's warning line
   (cleanup-facts.json `warnFreeGB`, the pool's `diskWarnGB`, else 15 GB).
 
-A slot the worker already holds is never judged. With several free slots, the first that fits is handed over (a full target
+A slot the worker already holds is never judged. When it switches to another branch (or its checkout is made again), its
+take is dated anew, so the others' sums count its build for an hour from the switch, and the record of the need its last
+hand-over was judged goes, since the switch was not judged (w8948). A slot a sweep freed and gives back is judged like any
+hand-over and dated anew. With several free slots, the first that fits is handed over (a full target
 of another branch rebuilds inside what it has). daemon.json `ffuTakeAdmissionMode` (every OS):
 - `warn` (the default): refuses nothing. Every judged hand-over writes one line to `ffu-sandboxes/take-sweep.log`
   (`<iso> ffu-slot w8726 admission (warn): fits|would wait|warm, nothing to check: needs N GB, M GB free (...) for <session>`),
-  and a would-wait one is said to the taker too.
+  and a would-wait one is said to the taker too. GB are printed with one decimal, rounded the verdict's way (a refusal shows
+  free disk and the room rounded down and the need rounded up, a fit the other way round), so a line never reads "needs 14,
+  14 left" beside "would wait" as m3's whole numbers did on 2026-12-07 when the room was 13.5 to 14 GB (w8782, w8948).
 - `on`: a take that does not fit first asks the daemon for the ffu first clean-up step (the released slots' targets,
   w6044/w8603; `CleanupRunner.firstForTake`, at most every 5 min, only with the stale-output step on, never beside a pass
   still in its own first step, nor during a timed run's hold above its floor, and only for a session that slots.json shows
@@ -887,8 +893,31 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
    require the checkout pin's enforce mode (review w7747 F, a note for later; not done in stage 1).
    One thing to watch on the first machine: the daemon's run fetches the private ffu repo with the daemon's git
    credentials, as its rescues' pushes already do.
-2. **Each slot its own clone** (next): a commit in a worktree writes the shared bare repo's objects and refs, so each
-   slot gets a clone of its own that borrows the shared objects read-only (alternates).
+2. **Each slot its own clone** (built, w5616): a commit in a worktree wrote the shared bare repo's objects and refs, so
+   each slot's checkout is now a clone of its own (`machine/ffuSlots.ts` `makeSlotClone`) that borrows the shared objects
+   through `objects/info/alternates`; a worker's git there writes only the slot's own `.git`. What the take does:
+   - A new slot is built and checked out in `ffu/.git.new` and moved into place last, so a `.git` folder is always a whole
+     clone with its files out. A make cut off before that rename leaves a `.git.new` with no `worktree-pointer`, which the
+     next take removes and makes again (`dropHalfMade`; review of #2066, F1 and F2: `git init` writes HEAD at once, and
+     `finishConversion` had moved such a half-made folder into place).
+   - A slot made before (a worktree) is converted in place at its next reset, after the dirty check
+     (`convertSlotWorktree`): HEAD, index and branch come along, the `.git` pointer file goes, the clone's folder moves in,
+     and its record under `repo/worktrees` goes last. A cut between the last two is finished at the next take (`slotRepo.ts`
+     `finishConversion`, shared with the game repo's slot repos, w5614); a pointer file left beside a `.git` folder
+     (`.git.worktree`, from a run before) is removed before any look at the checkout's changes (`dropLeftoverPointer`), so
+     no rescue takes it for work.
+   - Each take copies origin's refs from the shared clone into the slot (`fetch --prune` of `refs/remotes/origin/*`, no
+     objects move) and sets the slot's `core.hooksPath` and `core.autocrlf=input` again.
+   - A branch the slot lacks but the shared clone holds (a worktree holder's, from before) is fetched into the slot. A
+     branch another slot is on is fetched from that slot's checkout and checked out detached at its tip.
+   - A rescue (w5885) makes its branch in the slot and fetches it into the shared clone, where it is pushed from as
+     before; the holder's branch goes back to origin's in the slot and, if it still has one, in the shared clone.
+   - The shared clone keeps every object a slot borrows: `ensureRepo` sets `gc.pruneExpire=never` on it at every take
+     (gc then repacks unreachable objects instead of pruning them). Forced, since workers write that config (w6099).
+   - The checkout pin (`server/checkoutPin.ts`) accepts the slot's alternates only into `repo/objects`
+     (`slotStores`), and the move rescue passes the same (`RescueTarget.stores`).
+   The take itself still writes the shared clone (its fetch from origin, a rescue's branch); a worker's git in its slot no
+   longer does, which is what lets stage 3 leave `repo` out of a worker's write set.
 3. **The lease at worker start**: the daemon takes a slot for an FFU worker when it starts it, and the slot it holds is
    in that worker's write set from its next turn (Seatbelt and Landlock are fixed at spawn).
 

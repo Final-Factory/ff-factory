@@ -115,7 +115,7 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
 
 /**
  * w8937 (docs/multi-project.md §8): the portal's own settings, the master settings, for who manages the portal (the admin
- * and the owners of the hub's project). They open from the All projects view: the portal's vault with its lending and
+ * and, w8944, who holds the portal grant). They open from the All projects view: the portal's vault with its lending and
  * sign-ins, Projects & People (the admin's), and device approval. Each section shows only what its route answers the
  * caller, so an owner of one project sees no other project's people (multi-project.md §3.2, F4).
  */

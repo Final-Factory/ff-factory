@@ -1,6 +1,8 @@
 // The page a one-time set-password link opens (w3714, `node server/user.ts <name> --link`): no app bundle, no login. The
 // token rides in the URL's #fragment, so it never reaches a server log or a Referer; the page posts it with the new
-// password to /api/set-password, which logs this browser in, then opens the portal.
+// password to /api/set-password, which logs this browser in, then opens the portal. It is a new person's first page of the
+// portal, opened on a phone as often as not, so the card fits the screen (w8938: border-box; it was 19 px wider than an
+// iPhone 13).
 import { randomBytes } from 'node:crypto';
 
 export function setPasswordPage(): { nonce: string; html: string } {
@@ -12,11 +14,12 @@ export function setPasswordPage(): { nonce: string; html: string } {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Set your password</title>
 <style nonce="${nonce}">
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a0e13; color: #e6edf3; font: 15px/1.5 system-ui, sans-serif; }
-  form { width: min(360px, 90vw); display: grid; gap: 12px; padding: 28px; border: 1px solid #263040; border-radius: 12px; background: #0d1218; }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 12px; background: #0a0e13; color: #e6edf3; font: 15px/1.5 system-ui, sans-serif; }
+  form { width: min(420px, 100%); display: grid; gap: 12px; padding: 28px 24px; border: 1px solid #263040; border-radius: 12px; background: #0d1218; overflow-wrap: anywhere; }
   h1 { margin: 0 0 4px; font-size: 20px; }
   label { display: grid; gap: 4px; color: #9aa7b4; }
-  input { padding: 10px 12px; border: 1px solid #263040; border-radius: 8px; background: #0a0e13; color: inherit; font: inherit; }
+  input { min-width: 0; padding: 10px 12px; border: 1px solid #263040; border-radius: 8px; background: #0a0e13; color: inherit; font: inherit; }
   button { padding: 10px; border: 0; border-radius: 8px; background: #ff9f1c; color: #0a0e13; font: inherit; font-weight: 600; cursor: pointer; }
   button:disabled { opacity: 0.6; cursor: default; }
   #msg { min-height: 1.5em; margin: 0; color: #ff7b72; }

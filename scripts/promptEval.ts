@@ -141,7 +141,9 @@ async function trial(append: string, toolDefs: { name: string; description: stri
       }
     }
   } catch (e) {
-    if (!abort.signal.aborted) throw e;
+    // A trial that uses all its turns ends with an error result the SDK throws after it (w8914: eval-r4 stopped at S6,
+    // since the refusal text keeps the model making calls). The calls it made are the trial; judge them.
+    if (!abort.signal.aborted && !/maximum number of turns/i.test(String(e))) throw e;
   } finally {
     clearTimeout(timer);
     fs.rmSync(cwd, { recursive: true, force: true });

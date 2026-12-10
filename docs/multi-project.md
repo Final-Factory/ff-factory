@@ -916,8 +916,8 @@ The vault, the people, the devices and the rest that serve every project are the
   project's settings: notifications, voice, the Claude pool and default models, the version, and on a cell's page that
   cell's own vault. When the person manages the portal it carries a line, "Open portal settings", and never a second
   copy of the controls.
-- **Who sees them.** `/api/projects` answers `portal: true` for the admin and for an owner of the hub's project
-  (`portalOwner`, `server/index.ts`). They see the tab bar, the All projects tab and the Settings button, even with one
+- **Who sees them.** `/api/projects` answers `portal: true` for the admin and for who holds the portal grant (H2 below;
+  in H1 it was an owner of the hub's project) (`portalOwner`, `server/index.ts`). They see the tab bar, the All projects tab and the Settings button, even with one
   project. Members see none of it.
 - **Lothsahn's view (an owner of Final Factory only).** He opens Portal settings and sees the vault and the devices as he
   did in Final Factory's Settings: each vault entry keeps its owner and share rules, and the people he can grant to are
@@ -928,12 +928,33 @@ The vault, the people, the devices and the rest that serve every project are the
   `SHARED_PATHS` in `web/src/base.ts` lists the routes that both the hub and a cell answer for themselves).
   portal_action (w8928) and agents' vault routes answer as before; the tool manifest needs no change.
 
+**Built in H2 (w8944): the portal grant.**
+
+- **The grant.** A login in `users.json` carries `portal: "owner" | "none"`, apart from its project roles (`portalRole`,
+  `server/auth.ts`). The admin always holds it. `people.json` (logins of other projects only) never carries it: giving
+  the grant to such a login moves it to `users.json`, the hub's own, without a Final Factory grant; taking it moves the
+  login back.
+- **What checks it.** On the hub, `Auth.ownsPortal` and `managesHere`: the vault (`requireOwner`), devices
+  (`requireDeviceOwner`, `deviceDecisionRoute`, `decidesDevicesOf`), push and the GitHub re-check, and Portal settings
+  (`portalOwner`). A portal owner without a Final Factory grant reaches those routes at the hub gate and in
+  `portal_action` (`PORTAL_ROUTES` in `openWithoutProject`, `server/index.ts`), and nothing else of Final Factory. A
+  cell has no portal grant: its owners are its project's. The owner device approval treats a portal owner as an owner.
+  What stays on the Final Factory role: Final Factory's own routes and its orchestrators' routing (`routeHeld`, H3).
+- **The migration.** At start, once, `writeExplicitPortal` writes every `users.json` login's grant out: `owner` for the
+  admin and every owner of Final Factory, `none` for the rest. Until it is written the same rule is read, so nobody's
+  access changes on the day (`server/w8944PortalGrant.test.ts`). A new login holds it only when given (the People page,
+  `node server/user.ts <login> --portal` or `--no-portal` in the VM; `fffctl user list` marks it `[portal]`), or as the
+  portal's very first login.
+- **Who gives it.** The admin, with the **Portal** box on each person's card in Projects & People. Lothsahn keeps
+  Portal settings (the vault and devices) through the migrated grant, and not Projects & People, which stays the
+  admin's.
+
 **The steps after H1.** Today the hub is the Final Factory project: its process, data folder, ledger and orchestrators
 are Final Factory's, and every portal right is a Final Factory grant. Each step below lands green and deployed on its own.
 
 | Step | What moves | How nothing is lost |
 | --- | --- | --- |
-| H2 | A portal grant of its own (`owner` of the portal), apart from the Final Factory grant. Devices, push, the vault and Portal settings check it, not the Final Factory role. | Every Final Factory owner today becomes a portal owner by migration, so nobody's access changes on the day. |
+| H2 (built, w8944) | A portal grant of its own (`owner` of the portal), apart from the Final Factory grant. Devices, push, the vault and Portal settings check it, not the Final Factory role. | Every Final Factory owner today becomes a portal owner by migration, so nobody's access changes on the day. |
 | H3 | A portal ledger and orchestrator at the hub for ff-factory work: `shared/portalWork.ts` and `masterRoute` point at the hub, not Final Factory; the master orchestrator's home and memory move to the hub. | ff-factory requests in Final Factory's ledger (w8013, w8936, w8937 and the rest) move with their ids, notes, chats and timers by a one-off migration with a backup and a dry run; a moved id answers from its new home. |
 | H4 | Final Factory becomes a cell like Wingman (`/p/final-factory/`). | Its data files (work.json, transcripts, timers.json, wakes.json, orchestrator-memory, intake, Max, providers, spend) move with it; the shared files (users, people, devices, push, projects, lending, machine tokens) stay; state.json, vault.json, usage.json and spend-days.json split. Old URLs redirect. Cut over with a backup and a way back. |
 

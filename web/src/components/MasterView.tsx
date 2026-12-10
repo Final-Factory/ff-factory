@@ -1,20 +1,25 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
 import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import type { ForMeCard, ForMeLine } from '../../../shared/forMe';
+import type { ImageRef } from '../../../shared/types';
 import { atWork, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
+import { needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
+import { projectApi } from '../base';
 import { aimSend, answerAsk, beginSend, decideIntake, dropSend, readAll, routeMessage, sendTo, setMasterOpen, setProjects, startPolling, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { startReply, switchProject, toast, useStore } from '../store';
 import { fmtClock, fmtDivider } from '../util';
+import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
-import { Markdown } from './Markdown';
+import { ImageStrip, MentionedImages } from './Images';
+import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
-import { ForYouTag, JumpPill } from './Transcript';
+import { ForYouTag, JumpPill, NOTICE_ICON } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 
@@ -276,7 +281,7 @@ function MasterChat({ projects }: { projects: MasterProject[] }) {
                       <span>{!prev || new Date(l.at).toDateString() !== new Date(prev.l.at).toDateString() ? fmtDivider(l.at, now) : fmtClock(l.at)}</span>
                     </div>
                   )}
-                  <MasterLine l={l} pid={p.id} pname={p.name} head={head} onReply={reply} />
+                  <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} />
                 </Fragment>
               );
             })}
@@ -396,6 +401,19 @@ const PendingLine = memo(function PendingLine({ m, to }: { m: PendingSend; to: s
   );
 });
 
+/**
+ * Where a line's pictures are read (w8938): its own project, as that project's chat reads them. The copy kept with the
+ * transcript first, which outlives the folder the file was in; else the file, which that project serves for its
+ * orchestrator's session (server/index.ts, /api/image). Never another project's route: each answers for its own files only
+ * (w8913), so a line of Wingman's asks Wingman.
+ */
+function linePictures(base: string, sid: string, images: readonly ImageRef[] | undefined) {
+  const kept = (r: ImageRef) => projectApi(base, `/uploads/${encodeURIComponent(sid)}/${encodeURIComponent(r.id)}`);
+  const copies = new Map((images ?? []).flatMap((r) => (r.path ? [[r.path, kept(r)] as const] : [])));
+  const src = (path: string) => copies.get(path) ?? projectApi(base, `/image?${new URLSearchParams(sid ? { session: sid, path } : { path })}`);
+  return { kept, src };
+}
+
 const initials = (name: string) =>
   name
     .split(/\s+/)
@@ -411,10 +429,12 @@ const initials = (name: string) =>
  * row. Reply floats at the corner on hover, or once the line is tapped on a touch screen, as in the project chat.
  *
  * Its props are the store's own line and plain words (w8938), so the memo holds: a poll that brings one new line draws
- * that line, not the whole chat again.
+ * that line, not the whole chat again. `base` and `sid` are the line's project and its orchestrator's session there: where
+ * its pictures are read.
  */
-const MasterLine = memo(function MasterLine({ l, pid, pname, head, onReply }: { l: ForMeLine; pid: string; pname: string; head: boolean; onReply: (l: ForMeLine, pid: string, pname: string) => void }) {
+const MasterLine = memo(function MasterLine({ l, pid, pname, base, sid, head, onReply }: { l: ForMeLine; pid: string; pname: string; base: string; sid: string; head: boolean; onReply: (l: ForMeLine, pid: string, pname: string) => void }) {
   const host = useActionsHost(l.from === 'orchestrator');
+  const pics = useMemo(() => linePictures(base, sid, l.images), [base, sid, l.images]);
   const time = (
     <time dateTime={l.at} title={new Date(l.at).toLocaleString()}>
       {fmtClock(l.at)}
@@ -433,6 +453,7 @@ const MasterLine = memo(function MasterLine({ l, pid, pname, head, onReply }: { 
               <span className="reply-quote-text">{glance(v.quote.excerpt)}</span>
             </span>
           )}
+          {l.images?.length ? <ImageStrip items={l.images.map((r, i) => ({ src: pics.kept(r), name: `image-${l.seq}-${i + 1}.${r.mediaType.split('/')[1]}` }))} /> : null}
           {v.words && (
             <div className="bubble">
               <div className="bubble-text">{v.words}</div>
@@ -452,17 +473,9 @@ const MasterLine = memo(function MasterLine({ l, pid, pname, head, onReply }: { 
   }
   if (l.from === 'notice') {
     return (
-      <details className="master-notice" data-testid={testId} data-line={where}>
-        <summary>
-          <Icon name="info" size={13} />
-          <span className="master-project">{pname}</span>
-          <span className="master-notice-text">{glance(l.text)}</span>
-          {time}
-        </summary>
-        <div className="master-notice-body">
-          <Markdown text={l.text} />
-        </div>
-      </details>
+      <MasterNotice text={l.text} pname={pname} testId={testId} where={where} src={pics.src}>
+        {time}
+      </MasterNotice>
     );
   }
   // The server sends the mark as a flag (shared/forMe.ts); a line from an older hub may still carry it in its text.
@@ -495,10 +508,79 @@ const MasterLine = memo(function MasterLine({ l, pid, pname, head, onReply }: { 
           {forYou && <ForYouTag />}
         </div>
       )}
-      <Markdown text={fy.text} />
+      <LocalImages.Provider value={pics.src}>
+        <Markdown text={fy.text} />
+      </LocalImages.Provider>
+      <MentionedImages text={fy.text} src={pics.src} />
     </div>
   );
 });
+
+/**
+ * What a harness notice says to its person (w8938), in the words the project chat uses for it. The names come from the
+ * notice itself: the titles and labels a project's chat swaps in are that project's state, and this page holds one
+ * project's at a time while its lines are every project's.
+ */
+function noticeWords(n: Notice): { text: string; body?: string; markdown?: boolean } {
+  const place = n.sandboxId ?? n.machineId;
+  switch (n.kind) {
+    case 'worker-permission':
+      return { text: `${n.agentTitle ?? 'A worker'} wants to use ${n.tool}${n.detail ? `: ${n.detail}` : ''}${place ? ` · ${place}` : ''}` };
+    case 'unity-blocked':
+      return { text: `${n.summary}${place ? ` in ${place}` : ''}`, body: n.body };
+    case 'needs-you':
+      // The question and what is the person's to read; how to relay it is its orchestrator's (shared/notices.ts).
+      return { text: n.summary, body: n.body ? needsYouForPerson(n.body) : undefined, markdown: true };
+    default:
+      return { text: n.summary, body: n.body };
+  }
+}
+
+/**
+ * A harness notice as a quiet row (w8938): its sentence, never the harness's own text, which is written for the
+ * orchestrator ("[needs you] w12 … do not ask it again with ask_person …"). Only notices that need the person reach this
+ * chat (shared/forMe.ts), so its icon is amber. Opened, it shows what there is to read: the question, the dialog, the
+ * words. Another person's message has no card of its own on this page, so it starts open, under who wrote it.
+ */
+function MasterNotice({ text, pname, testId, where, src, children }: { text: string; pname: string; testId: string; where: string; src: (path: string) => string; children: ReactNode }) {
+  const n = useMemo(() => parseNotice(text), [text]);
+  const w = useMemo(() => noticeWords(n), [n]);
+  const person = n.kind === 'person-message' && !!n.fromName && !!n.body;
+  return (
+    <details className={`master-notice${w.body ? '' : ' master-notice-plain'}`} data-testid={testId} data-line={where} data-notice={n.kind} open={person || undefined}>
+      <summary title={w.body ? 'Show or hide the rest' : undefined}>
+        <Icon name={NOTICE_ICON[n.kind]} size={13} />
+        <span className="master-project">{pname}</span>
+        {person ? (
+          <span className="master-notice-text">
+            {n.fromName}
+            <span className="master-notice-shut">: {glance(n.body!)}</span>
+            <span className="master-notice-open"> wrote to you</span>
+          </span>
+        ) : (
+          <span className="master-notice-text">{w.text}</span>
+        )}
+        {children}
+      </summary>
+      {w.body && (
+        <div className="master-notice-body">
+          {n.answers && <AnsweredQuotes answers={n.answers} whose="your" />}
+          {w.markdown ? (
+            <>
+              <LocalImages.Provider value={src}>
+                <Markdown text={w.body} />
+              </LocalImages.Provider>
+              {/* The stills its question names ("Look at: <path>"), as the card beside the chat shows them. */}
+              <MentionedImages text={w.body} src={src} />
+            </>
+          ) : (
+            <div className="pre-wrap">{w.body}</div>
+          )}
+        </div>
+      )}
+    </details>
+  );
+}
 
 const APPROVE_ASK: Ask = {
   question: 'Should this be worked on?',
@@ -551,6 +633,8 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
           asks={[a.ask]}
           question=""
           previews={[]}
+          mediaSession={c.sessionId}
+          mediaBase={p.base}
           mine
           onAnswer={async (text, answers) => {
             const choice = a.ask.options.findIndex((o) => o.label === (answers[0] ?? text));
@@ -584,6 +668,7 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
           asks={[APPROVE_ASK]}
           question=""
           previews={[]}
+          mediaBase={p.base}
           mine={c.mine}
           answeredBy={c.on.join(' or ') || 'A reviewer'}
           freeLabel="Or decline with a reason"
@@ -623,7 +708,9 @@ function MasterCard({ p, c }: { p: MasterProject; c: ForMeCard }) {
         title={w.title}
         asks={asks}
         question={question}
-        previews={[]}
+        previews={r && !r.answered ? r.previews : []}
+        {...(r?.worker ? { mediaSession: r.worker } : {})}
+        mediaBase={p.base}
         mine={answerable}
         answeredBy={c.on.join(' or ')}
         {...(answerable

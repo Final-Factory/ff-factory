@@ -4,9 +4,15 @@
 // and pastes back the code Google's page shows (or that page's whole address). The page holds no secret: it reads the
 // sign-in through the owner-only GET /api/vault-agy/<id> with the person's own portal cookie, and posts the code to
 // /api/vault-agy/<id>/code, so the code goes from their browser to the portal only, never through a chat, a ledger or a log.
+//
+// It is opened on a phone as often as on a desk, and by someone not logged in to the portal in that browser (w8938): the
+// card fits the screen (border-box; it was 27 px wider than an iPhone 13), a link in it is not the browser's dark blue on
+// this dark card, and a person who must log in first is brought back here by the login (`?next=`, shared/afterLogin.ts)
+// instead of being told to open the link again.
 import { randomBytes } from 'node:crypto';
+import { AGY_PAGE_PATH } from '../shared/afterLogin.ts';
 
-export const AGY_PAGE_PATH = /^\/agy-sign-in\/([0-9a-f]{12})$/;
+export { AGY_PAGE_PATH };
 
 export function agySignInPage(): { nonce: string; html: string } {
   const nonce = randomBytes(16).toString('base64');
@@ -17,14 +23,16 @@ export function agySignInPage(): { nonce: string; html: string } {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in to Antigravity CLI</title>
 <style nonce="${nonce}">
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a0e13; color: #e6edf3; font: 15px/1.5 system-ui, sans-serif; }
-  main { width: min(460px, 92vw); display: grid; gap: 14px; padding: 28px; border: 1px solid #263040; border-radius: 12px; background: #0d1218; }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 12px; background: #0a0e13; color: #e6edf3; font: 15px/1.5 system-ui, sans-serif; }
+  main { width: min(460px, 100%); display: grid; gap: 14px; padding: 28px 24px; border: 1px solid #263040; border-radius: 12px; background: #0d1218; overflow-wrap: anywhere; }
+  a { color: #ffb54d; }
   h1 { margin: 0; font-size: 20px; }
   p { margin: 0; }
   .muted { color: #9aa7b4; }
   a.btn, button { display: block; text-align: center; padding: 10px; border: 0; border-radius: 8px; background: #ff9f1c; color: #0a0e13; font: inherit; font-weight: 600; cursor: pointer; text-decoration: none; }
   button:disabled { opacity: 0.6; cursor: default; }
-  input { padding: 10px 12px; border: 1px solid #263040; border-radius: 8px; background: #0a0e13; color: inherit; font: inherit; }
+  input { min-width: 0; padding: 10px 12px; border: 1px solid #263040; border-radius: 8px; background: #0a0e13; color: inherit; font: inherit; }
   form { display: grid; gap: 8px; }
   pre { margin: 0; white-space: pre-wrap; color: #9aa7b4; font: 13px/1.4 ui-monospace, monospace; }
   #msg { min-height: 1.5em; color: #ff7b72; }
@@ -46,6 +54,7 @@ export function agySignInPage(): { nonce: string; html: string } {
   </div>
   <pre id="result" hidden></pre>
   <p id="msg" role="alert"></p>
+  <p id="back" hidden><a href="/">Open the portal</a></p>
 </main>
 <script nonce="${nonce}">
   const id = location.pathname.split('/').pop();
@@ -53,6 +62,7 @@ export function agySignInPage(): { nonce: string; html: string } {
   const show = (signIn, health) => {
     const st = signIn && signIn.state;
     $('steps').hidden = st !== 'link';
+    $('back').hidden = st === 'link' || st === 'starting' || st === 'finishing';
     if (st === 'link') { $('google').href = signIn.url; $('status').textContent = 'For the vault entry ' + signIn.name + '. The link works for 15 minutes.'; }
     else if (st === 'starting' || st === 'finishing') $('status').textContent = 'Working…';
     else if (st === 'done') {
@@ -65,14 +75,20 @@ export function agySignInPage(): { nonce: string; html: string } {
         if (health.error) lines.push('Check: ' + health.error);
         $('result').textContent = lines.join('\\n'); $('result').hidden = !lines.length;
       }
-    } else if (st === 'failed') $('status').textContent = 'This sign-in ended: ' + (signIn.error || 'failed') + '. Ask for a new link.';
-    else $('status').textContent = 'No sign-in waits under this link. Ask for a new one.';
+    } else if (st === 'failed') $('status').textContent = 'This sign-in ended: ' + (signIn.error || 'failed') + '. Ask your orchestrator for a new link.';
+    else $('status').textContent = 'No sign-in waits under this link any more: a newer one replaced it, or the portal restarted since. Ask your orchestrator for a new link.';
   };
+  // Not logged in to the portal in this browser: the login brings the person back to this page (shared/afterLogin.ts).
+  let signedOut = false;
   const load = async () => {
     try {
       const r = await fetch('/api/vault-agy/' + id);
-      if (r.status === 401) { $('status').innerHTML = ''; const a = document.createElement('a'); a.href = '/'; a.textContent = 'Log in to the portal'; $('status').append(a, ' in this browser first, then open this link again.'); return; }
+      signedOut = r.status === 401;
+      if (signedOut) { const a = document.createElement('a'); a.href = '/?next=' + encodeURIComponent(location.pathname); a.textContent = 'Log in to the portal'; $('status').replaceChildren(a, ' first. It brings you back to this page.'); return; }
       const j = await r.json().catch(() => ({}));
+      // The page's own sentences for the two refusals a person meets, not the API's error text.
+      if (r.status === 404) { show(null); return; }
+      if (r.status === 403) { $('status').textContent = 'Only an owner can finish this sign-in, and this browser is logged in as someone who is not one.'; $('back').hidden = false; return; }
       if (!r.ok) { $('status').textContent = j.error || ('Refused (' + r.status + ').'); return; }
       show(j.signIn, j.health);
       if (j.signIn && (j.signIn.state === 'starting' || j.signIn.state === 'finishing')) setTimeout(load, 1500);
@@ -90,6 +106,10 @@ export function agySignInPage(): { nonce: string; html: string } {
     } catch { $('msg').textContent = 'The portal did not answer. Reload to see where it got to.'; }
     $('go').disabled = false;
   });
+  // Logged in to the portal in another tab meanwhile: carry on when this one shows again.
+  const again = () => { if (signedOut && document.visibilityState === 'visible') load(); };
+  document.addEventListener('visibilitychange', again);
+  addEventListener('pageshow', (e) => { if (e.persisted) again(); });
   load();
 </script>
 </body>
