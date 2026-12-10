@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { andList, atWork, failedRead, hotWait, legFor, masterPlaceholder, masterStarters, mergeRead, noneAnswers, opensAtLoad, readingLine, readPace, settle, unreadNote, unreadSentence, waitingNone, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
+import { andList, atWork, failedRead, hotWait, legFor, masterPlaceholder, masterStarters, mergeRead, noneAnswers, opensAtLoad, readPace, settle, unreadNote, unreadSentence, waitingNone, type HeldProject, type PendingSend, type ReadProject } from '../shared/masterChat.ts';
 import { quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import type { ForMe, ForMeCard, ForMeLine } from '../shared/forMe.ts';
 
@@ -238,27 +238,6 @@ test('noneAnswers: the empty chat asks for no message while no project can take 
   assert.equal(noneAnswers([]), null);
   assert.deepEqual(noneAnswers([stopped('Final Factory'), stopped('Wingman')]), { title: 'None of your projects is answering', note: "Final Factory and Wingman are not running. This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once one of them answers." });
   assert.deepEqual(noneAnswers([silent('Wingman')]), { title: 'Wingman is not answering', note: "Wingman did not answer. This page keeps trying. A message sent now can't be delivered: it comes back to the box, to send again once it answers." });
-});
-
-test('readingLine: the first load names whom it still waits for once one project has answered', () => {
-  const out = (name: string): ReadProject => ({ name, loaded: false });
-  // The list of projects not landed yet, or nobody answered yet: nobody can be named.
-  assert.equal(readingLine([], false), 'Reading your projects…');
-  assert.equal(readingLine([up('Final Factory'), out('Lens Scout')], false), 'Reading your projects…');
-  assert.equal(readingLine([out('Final Factory'), out('Lens Scout')]), 'Reading your projects…');
-  assert.equal(readingLine([out('Final Factory')]), 'Reading your projects…');
-  // One answered: the ones still out are named, two with "and", more as a count.
-  assert.equal(readingLine([up('Final Factory'), out('Lens Scout')]), 'Reading Lens Scout…');
-  assert.equal(readingLine([out('Final Factory'), up('Lens Scout'), out('Wingman')]), 'Reading Final Factory and Wingman…');
-  assert.equal(readingLine([up('A'), out('B'), out('C'), out('D')]), 'Reading 3 more projects…');
-  // A read that failed is a read: its project is named as down elsewhere, and nothing waits for it.
-  assert.equal(readingLine([stopped('Final Factory'), out('Wingman')]), 'Reading Wingman…');
-  // Every project read, or a person with no project: nothing to say.
-  assert.equal(readingLine([up('Final Factory'), stopped('Wingman')]), '');
-  assert.equal(readingLine([]), '');
-  // The Waiting list says the same words, and still claims nothing while a read is out.
-  assert.deepEqual(waitingNone([up('Final Factory'), out('Lens Scout')]), { tone: 'reading', title: 'Reading Lens Scout…', note: '' });
-  assert.equal(waitingNone([out('Final Factory'), out('Lens Scout')]).title, 'Reading your projects…');
 });
 
 test('waitingNone: "nothing waits on you" is said only of projects that answered', () => {
