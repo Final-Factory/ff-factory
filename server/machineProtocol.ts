@@ -521,14 +521,14 @@ export type ToDaemon =
    * dialling `<portal>/p/<project>` with `token`, the project cell's credential for this machine, kept only in the child's
    * secrets folder. Sent only to a daemon whose hello offered `childDaemons`; never for Final Factory.
    */
-  | { type: 'project_assign'; project: string; cap: number; reserve: number; token: string }
+  | { type: 'project_assign'; project: string; cap: number; reserve: number; token: string; profile?: 'light' | 'full' }
   /** w8913 S3: the assignment is over: the child daemon stops; its folder stays. Sent only to a daemon that offered `childDaemons`. */
   | { type: 'project_unassign'; project: string }
   /**
    * w8913 S3: every project this machine is assigned to, at each welcome: a child of a project not listed stops (unassigned
    * while the link was down); a listed one takes its cap and reserve. Sent only to a daemon that offered `childDaemons`.
    */
-  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number }[] }
+  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] }
   /**
    * w8913 S5a (docs/multi-project.md §4.6): the hub's secret for a remote cell this machine runs (an instance put under the
    * hub in place). The daemon keeps it in `<root>/secrets/cells/<project>/hub-secret` (machine/cellSecrets.ts), the file the
@@ -613,6 +613,8 @@ export type FromDaemon =
       lightFolders?: boolean;
       /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
       childDaemons?: boolean;
+      /** w8946: it supports a full-profile child daemon taking over game sandboxes & Unity in place (`profile: 'full'`). */
+      fullProfileChild?: boolean;
       /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */
       cellSecrets?: boolean;
       /** Its owner's pause (w1532, machine/pause.ts): from its tray, its schedule or a person's input. An older portal ignores it. */
