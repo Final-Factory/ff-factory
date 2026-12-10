@@ -1338,4 +1338,7 @@ cell until that repo has a home the VM reaches.
     the probe's projects (the router's answer and one refusal are answered in the browser), and the "Which project is
     this for?" panel (the quote, the reason, Cancel, the first choice). Each look prints `measured:` lines and stills;
     its checks are soft, so a failing look leaves the stills of the rest.
+    w8997 added a fifth look (e2e/probe/portalViewsCheck.ts, run in CI by e2e/portalViewsProbe.spec.ts): with `--owner`, All
+    projects' own Dispatcher (Requests and Conversation) and Workers, each request and each worker's request checked against
+    the portal's ledger in /api/state; as a member, no Dispatcher / Workers switch.
   Tests: server/w8927ProbeBrowser.test.ts, e2e/masterProbe.spec.ts, deploy/vm/test/fff-ops.test.sh.

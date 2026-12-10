@@ -2,12 +2,13 @@ import path from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { PROBE_REPLY } from "../../server/probeChat.ts";
 import { PICKER_ASK } from "./pickerCheck.ts";
+import { portalViewsCheck } from "./portalViewsCheck.ts";
 
 /**
  * w8988: `fffctl user probe --projects final-factory,... [--owner] --browser look --by LOGIN` (server/liveBrowser.ts): how
  * the All projects view looks on the real portal after w8938's fixes (#2155, #2161, #2169), at a desktop size and a phone
  * size, as who manages the portal (--owner: the Settings gear is theirs; the admin's bar adds only "+") or as a member.
- * Four looks, each with its stills and `measured:` lines:
+ * Five looks, each with its stills and `measured:` lines:
  *
  * 1. the first load: 2 s after the page opens, what answered shows and the rest is named as still being read (#2161);
  * 2. the tab bar: every name whole, an arrow at the end that runs past the screen, a tap moving it on to a tab's edge, the
@@ -16,6 +17,8 @@ import { PICKER_ASK } from "./pickerCheck.ts";
  *    refused send's red edge;
  * 4. the "Which project is this for?" panel: the message a quote in the text colour behind a rule, the reason smaller and
  *    grey under it, Cancel at the end of its row; for the hub's owner the portal first, outlined, with a Recommended chip.
+ * 5. w8997: All projects' own Dispatcher and Workers (for who manages the portal; a member has none): the requests and
+ *    workers they list, each checked against the portal's ledger in /api/state, and the dispatcher's Conversation.
  *
  * Every send is the probe's own: its orchestrator never runs (server/probeChat.ts) and its router asks no model
  * (server/masterRouter.ts PROBE_WHY). Two things are answered in the browser and reach no server: the router's answer for
@@ -278,6 +281,28 @@ test("the tab bar: whole names, its arrows, a tap, the gear", async ({
   );
   await still(`${last}-page`);
   expect.soft(clear, `${last}'s tab is in view when its page loads`).toBe(true);
+});
+
+test("All projects' own Dispatcher and Workers (w8997)", async ({
+  page,
+}, info) => {
+  const still = stiller(page, `${info.project.name}-portal-views`);
+  const who = await manages(page);
+  const r = await portalViewsCheck(page, { manages: who.gear, still });
+  if (r.member) {
+    console.log(
+      `measured: ${info.project.name} as a member: no All projects Dispatcher or Workers`,
+    );
+    return;
+  }
+  const few = (ids: string[]) =>
+    ids.slice(0, 8).join(", ") + (ids.length > 8 ? ", …" : "") || "none";
+  console.log(
+    `measured: ${info.project.name} All projects Dispatcher lists ${r.rows.length} request(s) (${few(r.rows)}) of the portal ledger's ${r.portal}; not the portal's: ${few(r.strayRows)}`,
+  );
+  console.log(
+    `measured: ${info.project.name} All projects Workers shows ${r.cards.length} worker(s) on ${few([...new Set(r.cards)])}; on a request not the portal's: ${few(r.strayCards)} (the project's ledger holds ${r.project})`,
+  );
 });
 
 test.describe("All projects: the notes and the picker", () => {

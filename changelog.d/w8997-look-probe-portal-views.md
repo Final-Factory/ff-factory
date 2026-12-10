@@ -1,0 +1,1 @@
+- The live `look` probe (`fffctl user probe --owner --browser look`) now also opens All projects' own Dispatcher and Workers and checks they list only the portal's ledger (w8997).
