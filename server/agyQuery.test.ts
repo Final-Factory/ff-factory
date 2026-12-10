@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +14,14 @@ import { tmpDir } from './testTmp.ts';
 /** w8912: sessions on the Antigravity CLI over ACP (server/agyQuery.ts), against a fake `agy acp` (testdata/fakeAcpAgent.mjs). */
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'testdata', 'fakeAcpAgent.mjs');
-const BUNDLE = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{"t":"x"}').toString('base64') } });
+// As a sign-in made on the hub (Linux) holds it: the token, and agy's .config/antigravity beside it (w8946).
+const BUNDLE = JSON.stringify({
+  v: 1,
+  files: {
+    '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{"t":"x"}').toString('base64'),
+    '.config/antigravity/credential-user-scope': Buffer.from('user').toString('base64'),
+  },
+});
 
 function inputQueue() {
   const items: SDKUserMessage[] = [];
@@ -197,6 +205,11 @@ test('tool names and inputs map to the ones the portal guards know; agy args and
   assert.equal(toolNameOf({ title: 'mcp__machine__read_work', kind: 'other' }), 'mcp__machine__read_work');
   assert.deepEqual(toolInputOf({ kind: 'execute', rawInput: { CommandLine: 'ls -la' } }), { CommandLine: 'ls -la', command: 'ls -la' });
   assert.deepEqual(agyArgs('/h').slice(0, 2), ['acp', '--gemini-dir']);
+  // w8946: a home holding .config/antigravity (a hub sign-in) still gets no --app-data-dir, which agy takes as a name.
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'agyargs-'));
+  fs.mkdirSync(path.join(h, '.config', 'antigravity'), { recursive: true });
+  assert.deepEqual(agyArgs(h), ['acp', '--gemini-dir', path.join(h, '.gemini')]);
+  fs.rmSync(h, { recursive: true, force: true });
   assert.equal(isAgyEnv({ FF_AGY_BUNDLE: 'x' }), true);
   assert.equal(isAgyEnv({}), false);
 });

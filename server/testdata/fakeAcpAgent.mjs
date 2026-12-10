@@ -12,6 +12,12 @@ import { spawn } from 'node:child_process';
 const log = (o) => process.env.FAKE_ACP_LOG && fs.appendFileSync(process.env.FAKE_ACP_LOG, JSON.stringify(o) + '\n');
 const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\n');
 const gdir = process.argv[process.argv.indexOf('--gemini-dir') + 1];
+// agy 1.5.23 (w8946): --app-data-dir is a folder name inside --gemini-dir; an absolute one fails the start.
+const appData = process.argv.indexOf('--app-data-dir');
+if (appData >= 0 && path.isAbsolute(process.argv[appData + 1] ?? '')) {
+  process.stderr.write(`Failed to start Antigravity: language server failed to start: must not be absolute: ${process.argv[appData + 1]}\n`);
+  process.exit(1);
+}
 let next = 1000;
 const waiting = new Map();
 const ask = (method, params) => new Promise((r) => { const id = next++; waiting.set(id, r); send({ id, method, params }); });

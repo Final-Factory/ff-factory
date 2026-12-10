@@ -219,13 +219,14 @@ export function agyRunEnv(env: Record<string, string | undefined>, home: string,
 
 /**
  * `agy acp`'s arguments: its .gemini folder is the restored sign-in's (measured 1.5.23: --gemini-dir takes the place of
- * ~/.gemini, and nothing was written to HOME), and its app data folder too when the bundle holds one.
+ * ~/.gemini, and nothing was written to HOME). Never --app-data-dir: it names a folder INSIDE --gemini-dir (default
+ * "antigravity-cli", where the token file is), not ~/.config/antigravity. w8946: a sign-in made on the hub holds
+ * .config/antigravity, agyArgs passed that as an absolute --app-data-dir, and agy on biscuit refused to start ("language
+ * server failed to start: must not be absolute"); measured on 1.5.23 on Windows, an absolute one makes it mkdir
+ * "<gemini-dir>\\V:", a relative one or none starts.
  */
 export function agyArgs(home: string): string[] {
-  const args = ['acp', '--gemini-dir', path.join(home, '.gemini')];
-  const app = path.join(home, '.config', 'antigravity');
-  if (fs.existsSync(app)) args.push('--app-data-dir', app);
-  return args;
+  return ['acp', '--gemini-dir', path.join(home, '.gemini')];
 }
 
 /** The tool name the portal's guards and canUseTool see for an agy tool call: Claude Code's for the same kind of act. */
