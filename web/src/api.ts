@@ -240,7 +240,8 @@ export const api = {
   /** The hub's own view of this login (w8913): the same from every tab, for a cell's page its cell cannot answer. */
   hubMe: () => request<Me>('GET', hub('/api/me')),
   /** The projects this login can open, for the tab bar (w8913, server/projects.ts tabsFor). */
-  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean }>('GET', hub('/api/projects')),
+  /** `user`: the login the hub answered, which the page keeps the bar's copy under (shared/tabsCopy.ts, w8938). */
+  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean; user?: string }>('GET', hub('/api/projects')),
   /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
   people: () => request<PeopleView>('GET', hub('/api/admin/people')),
   /** A new login with its grants; the answer carries a one-time link to set its password. */
