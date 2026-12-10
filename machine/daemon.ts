@@ -122,7 +122,7 @@ import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, ffuSlotLowModeLine, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -506,6 +506,12 @@ export interface DaemonConfig {
    * busy to the busy re-check, w6290), "off" leaves them to the cap step. Read once at the daemon's start and said in its start line.
    */
   ffuFirstSweepMode?: 'off' | 'warn' | 'on';
+  /**
+   * w8942: what a clean-up pass above the critical line does to a released ffu slot's target (server/installLeftovers.ts
+   * ffuSlotLowMode). "trim" (the default when unset): its stale units and idle incremental cache down to the cap, the machine's
+   * newest target kept whole when that is not enough; "whole": the rule before w8942. Read once at the daemon's start.
+   */
+  ffuSlotLowMode?: 'trim' | 'whole';
   /**
    * w8741: the rule ffu-runner-target (w6291, server/installLeftovers.ts runnerTargetMode): an idle FFU CI runner's cargo
    * target outside a low pass, its stale units at 48 h, the window narrowing over the 24 GB cap, then the whole target.
@@ -1669,6 +1675,7 @@ export class Daemon {
     // w6861 (w6900's review): the mode is said at start, so a person sees the switch took (any value but "warn" enforces)
     log(runnerFirstModeLine(cfg));
     log(ffuFirstSweepModeLine(cfg));
+    log(ffuSlotLowModeLine(cfg));
     log(runnerTargetModeLine(cfg));
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
@@ -2448,7 +2455,7 @@ export class Daemon {
           // w6044: the released ffu slots' targets taken first, before the slow steps a restart cuts off.
           first: this.ffuFirstStep(low, guard, '', !!opts.critical),
           // w8522: then the slots' stale units and over-cap trims by ffuFirstSweepMode, after the released targets went.
-          firstSweep: this.ffuFirstSweep(low, guard),
+          firstSweep: this.ffuFirstSweep(low, guard, !!opts.critical),
           busyNow: this.cleanupBusyNow(),
           // w6314: removals inside the shared-lock folders (a player slot nobody holds, a cache seed) are the daemon's writes.
           // w6316 finding 3: only the batch's locked items are marked, each its own path.
@@ -2558,12 +2565,12 @@ export class Daemon {
    * sweeps and over-cap trims the cap step would plan, for every slot the first part did not take whole. 'warn' only logs them
    * (with their count and size, so the switch to 'on' can be judged), 'off' plans nothing.
    */
-  private ffuFirstSweep(low: boolean, guard: CleanupGuard) {
+  private ffuFirstSweep(low: boolean, guard: CleanupGuard, critical = false) {
     const mode = runnerFirstSettings(this.cfg).ffuFirstSweepMode;
     if (mode === 'off') return undefined;
     return {
       plan: async () => {
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots-sweep', low, settings: runnerFirstSettings(this.cfg) });
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard, procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-slots-sweep', low, ...(critical ? { critical } : {}), settings: runnerFirstSettings(this.cfg) });
         const swept = (p.listed ?? []).filter((l) => l.why.startsWith('warn-only (ffuFirstSweepMode'));
         if (swept.length) log(`clean-up: ffu slots first, sweep (w8522): ${swept.length} slot item(s) listed, none removed: ${swept.map((l) => `${l.path} (${l.why.slice(0, 300)})`).join('; ')}`);
         // With the sweep on, the slots a build kept busy go to the busy re-check (w6290) from here too.

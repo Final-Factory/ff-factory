@@ -538,8 +538,18 @@ Otherwise:
 | Every pass | the stale units (below): what no workspace unit built within `ffuSlotKeepHours` (48) of the newest one uses, and superseded object files |
 | No running or resumable worker holds the slot and nothing runs from it (released, w5503) | the sweep's window starts at `ffuSlotReleasedKeepHours` (1 h): what the last worker built in its last hour, and the dependencies that used, stay warm; older variants go |
 | Over `ffuSlotTargetCapGB` (16 GB), or a low pass | the sweep's window narrows to 24, 6, 1 h, then 15 min until the target fits. An incremental cache no build wrote for the settle time goes on this pass anyway, so it is not counted (w5503) |
-| Still over the cap | `debug/incremental`; the whole target only when no worker holds the slot and nothing runs from it (a held one is kept and listed) |
-| A low pass (the drive under its soft threshold) | the whole target of a slot no running or resumable worker holds; only `debug/incremental` of a held one |
+| Still over the cap | `debug/incremental`; the whole target only when no worker holds the slot and nothing runs from it (a held one is kept and listed), and, since w8942, not when it is the machine's most recently written slot target (one warm target per machine: kept and listed) |
+| A low pass (the drive under its soft threshold) | since w8942 (`ffuSlotLowMode` "trim"): a released slot's stale units, the window narrowing only until it fits the cap, and its idle `debug/incremental`, never the whole target; only `debug/incremental` of a held one |
+| A critical pass (below the pool's `disk_critical_gb`), or `ffuSlotLowMode` "whole" | the whole target of a slot no running or resumable worker holds, as before w8942 |
+
+**Trim, not whole (w8942).** On m3 every low pass took a released target whole (15.0 GB at 01:33Z, 12.8 GB at 02:53Z and
+9.7 GB at 08:49Z on 2026-12-07, daemon.log), so each next take built cold and wrote 12 to 22 GB within the hour, the disk
+falling about 10 GB in 8 to 16 min (w8725). A dry run of the graph sweep on m3's slot2 (15.7 GB, 2026-12-10) kept 810 of
+1346 units, 13.7 GB, at every window from 48 h to 15 min: one build's live set fits the 16 GB cap. It did not always: the
+over-cap rule took slot2 whole at 19.9 GB on 2026-12-07, so a target still over the cap after its trims is kept when it is
+the machine's most recently written one. Three slots at the cap is 48 GB at most, and below the critical line the whole
+targets still go. daemon.json `ffuSlotLowMode` ("whole") switches back at the next daemon start; the daemon's start line says
+which mode runs.
 
 **The bound (w5503).** A released slot's target goes back to its last worker's last hour of builds within an hour of the
 release, and to nothing after `ffuSlotIdleDays`; any slot over the cap is swept down to that slot's 15 min of builds, and
@@ -577,7 +587,8 @@ any sweep. Setting `ffuBusyRetry` to `off` (portal config `cleanup.staleOutput`)
 **Released targets first (w6044).** A pass plans and removes the released slots' targets before every slower step (the
 `ffu-slots` scope, `cleanupPass`'s `first` step in `server/staleOutput.ts`): a slot no running or resumable worker holds and
 nothing runs from, taken whole only. On a low pass a settled one goes, with no sweep or size walk; on any other pass one idle
-`ffuSlotIdleDays`. Sweeps, trims and over-cap verdicts stay with the later `cap` or `stale` step (and the first step's second
+`ffuSlotIdleDays`. Since w8942 a low pass above the critical line takes none whole here: the first step's second part
+(`ffuFirstSweepMode` on) or the later step trims them. Sweeps, trims and over-cap verdicts stay with the later `cap` or `stale` step (and the first step's second
 part below, w8522), and a held slot is never touched in this part. Right before each rename `ffuSlotBusyNow` (`server/installLeftovers.ts`) reads `slots.json` and
 the process list again: a slot taken since the plan (holder or take time moved), a cargo build or a program in it, or an
 unreadable state keeps the target. With the stale-output mode `dry-run` the step only says its plan; `off` skips it. The
