@@ -33,6 +33,8 @@ export interface StoreState {
   tabs?: ProjectTab[];
   /** w8913 S2c: this login is the portal's admin (the tab bar's "+"). */
   tabsAdmin?: boolean;
+  /** w8937: the login manages the portal itself (the All projects view's Settings): the admin or an owner of the hub's project. */
+  tabsPortal?: boolean;
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -568,7 +570,7 @@ export function refreshTabs() {
   refreshTabsLater();
   void api.projects().then(
     (r) => {
-      set({ tabs: r.projects, tabsAdmin: !!r.admin });
+      set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal });
       forgetProjects(new Set(r.projects.map((p) => p.id)));
     },
     () => (tabsAsked = false),
@@ -839,7 +841,7 @@ export async function logout() {
   } finally {
     forgetPageCache(true);
     tabsAsked = false;
-    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 

@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { GALLERY, expect, openSandbox, openSidebar, signIn, test } from './fixtures.ts';
+import { GALLERY, expect, openSandbox, openPortalSettings, openSidebar, signIn, test } from './fixtures.ts';
 
 // Visual baselines (e2e/__screenshots__/<project>/, Linux renders from CI). Element shots, so the
 // sidebar (which shows what parallel tests create) stays out; the clock is frozen for relative times,
@@ -63,9 +63,19 @@ test('visual: the settings sheet', async ({ page }) => {
   const sheet = page.locator('.modal');
   await expect(sheet.getByTestId('about-version')).toBeAttached();
   await expect(sheet.locator('.form > .field').last()).toBeAttached();
-  // The owner's token vault section (docs/vault.md) loads after the sheet opens.
-  await expect(sheet.getByTestId('vault-key')).toBeVisible();
+  // w8937: no vault in a project's sheet; the way to the portal's settings is (the owner manages the portal).
+  await expect(sheet.getByTestId('portal-settings-link')).toBeVisible();
+  await expect(sheet.getByTestId('vault')).toHaveCount(0);
   await expect(sheet).toHaveScreenshot('settings.png', { mask: [sheet.getByTestId('about-version')] });
+});
+
+test('visual: the portal settings (w8937)', async ({ page }) => {
+  await open(page);
+  const sheet = await openPortalSettings(page);
+  // The portal's token vault section (docs/vault.md) loads after the sheet opens.
+  await expect(sheet.getByTestId('vault-key')).toBeVisible();
+  await expect(sheet.getByTestId('devices')).toBeVisible();
+  await expect(page.locator('.modal')).toHaveScreenshot('portal-settings.png');
 });
 
 test('visual: the new standing agent modal', async ({ page }) => {

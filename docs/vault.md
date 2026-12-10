@@ -160,7 +160,7 @@ so a removed value leaves no copy) under a lock file, and re-read when its modif
   the command line, where any process could read it. Root's writes are handed to the `fff` user. For a person's Claude
   token there is a short form, `sudo fffctl vault add-claude <person> [<name>]` (hidden prompt or stdin; section 12.1), and
   what is added in the VM is copied to the FFBox host at night (section 12.2).
-- The owner's settings dialog (Settings → Token vault), backed by owner-only routes (`/api/vault`). A member gets 403.
+- The owner's settings dialog (Portal settings (Settings at the end of the project tab bar) → Token vault), backed by owner-only routes (`/api/vault`). A member gets 403.
   An API key cannot reach them: `/api` takes only a signed-in browser session.
 
 **One value per variable.** When two entries granted to a run give the same variable (two GitHub tokens), the run's
@@ -537,7 +537,7 @@ so every new job of Ben's would have gone to it and failed the same way. Such a 
   gate, as after a limit. The ops worker is not resumed (a fresh process per job).
 - **Where it shows.** The pool label reads `pool:refused` with "refused by Claude since <time> (<the refusal>)" in the accounts
   list, `fffctl vault list` and system_status's pool lines, and system_status has a `Token refused (w8924): <name> …<last4>:
-  Claude refuses it since ...` line with who is still on it. The vault page (Settings → Token vault) shows each Claude
+  Claude refuses it since ...` line with who is still on it. The vault page (in Portal settings (Settings at the end of the project tab bar) → Token vault) shows each Claude
   token's pool label and line under it, the refusal in red.
 - **Its owner is told once.** The token's owner's orchestrator (the vault entry's `owner`; only one that exists) gets one
   `[token refused]` message per mark, naming the token by vault name and last four only, what refused it and what clears it.
@@ -1136,9 +1136,9 @@ try; the vault's are not ours to use): the token is minted with `user:inference`
 organisation (issue 90298, "no way to verify which org/account a setup-token token is scoped to"); the one owner-naming reply header found (documented for API keys, never seen for a token) is
 `anthropic-organization-id`, an organisation id, not an address (Anthropic's API overview, headers). So the email
 is whatever someone types, and is shown only then (nothing is shown, never a guess, when none is recorded). Set it:
-- when adding: `sudo fffctl vault add-claude <person> [<name>] --email <address>` (on a terminal it asks, Enter skips), or Settings, Token vault,
+- when adding: `sudo fffctl vault add-claude <person> [<name>] --email <address>` (on a terminal it asks, Enter skips), or the portal's Settings, Token vault,
   Add a token, "account email";
-- afterwards, without the token: `sudo fffctl vault grant vault-ben-2 --email <address>` (`--email ''` clears), or Settings, Token vault,
+- afterwards, without the token: `sudo fffctl vault grant vault-ben-2 --email <address>` (`--email ''` clears), or the portal's Settings, Token vault,
   the entry's **Grant**, "account email". `fffctl vault put --email` does the same; `put` without `--email` (the host's sync) leaves it alone.
 The Claude usage sheet and the footer's plan line name a plan by it (`AccountUsage.vaultEmail`, a display field apart from `email`, which usage gates match; w1389), the vault name ("ben-2") when none is recorded; the full address and the vault name are on the row's hover.
 It is on the entry's subtext line on the dashboard and in `system_status` ("- vault-ben-2 …dAAA [ben@example.com; agents on it: …]"), before
@@ -1551,7 +1551,7 @@ the same way. `system_status` shows `RATE LIMITED by GitHub (…)` on the creden
 **Also loud:** a `WARNING: GitHub token …` line per such token in `system_status`, and a `[host]` notice to the dispatcher
 plus the host notification, once when a token turns bad (or what it lacks changes) and once when it has everything again.
 
-**The vault page.** Each GitHub entry on Settings → Token vault has a line under it: the GitHub account it acts as, its
+**The vault page.** Each GitHub entry on Portal settings (Settings at the end of the project tab bar) → Token vault has a line under it: the GitHub account it acts as, its
 expiry with the days left, what it lacks, when it was probed, its last use ("given to a workers run on m3 for lothsahn",
 "CI on Final-Factory/FinalFactory#1372") and its last error; amber when it lacks anything. Below the list: where GitHub
 tokens from the vault are on, the portal login's line, and **Re-check now**. Last use and last error live in the portal's
@@ -1580,7 +1580,7 @@ anyone sees is the new line on the vault page.
    Ben types his own at the second prompt (a shared tmux session), or hands it over outside chat (Cut-over, step 2).
    This needs the portal deployed with w868 (`sudo fff-vm ssh 'sudo fffctl update'`): on an older portal the entries would
    go to every run at once (the pre-w868 behaviour).
-4. **Check before switching:** Settings → Token vault, or `system_status`: each `vault-<person>-github` line shows the
+4. **Check before switching:** Portal settings (Settings at the end of the project tab bar) → Token vault, or `system_status`: each `vault-<person>-github` line shows the
    right GitHub account (lothsahn's has id 10092359), an expiry, and "reads ok on 7 repositories" (or names what is
    missing: fix it in the token's settings; a new or rotated token is probed within 5 minutes, a permission changed on the
    same token shows at its next probe, within 6 hours, or at once after a portal restart).
@@ -1734,7 +1734,7 @@ entirely: `sudo fff-vm ssh 'sudo fffctl machine-credential revoke <id>'`.
 (a hidden prompt); the nightly copies it to the host, or now: `sudo fff-vm vault-pull` (section 12). **Remove for good:** delete the
 host file, then `sudo fff-vm vault-sync` (section 12.5).
 
-**Any other secret** (in the VM): `sudo fffctl vault add … --file FILE`, or Settings → Token vault → Add a token
+**Any other secret** (in the VM): `sudo fffctl vault add … --file FILE`, or Portal settings (Settings at the end of the project tab bar) → Token vault → Add a token
 (owners only). The value is never shown again. `sudo fffctl vault rotate <name> --file FILE` replaces it; runs started
 from then get it.
 
