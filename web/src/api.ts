@@ -161,7 +161,7 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
 const enc = encodeURIComponent;
 
 /** w8913: a project as one person's tab bar shows it (server/projects.ts ProjectTab). */
-export type ProjectTab = { id: string; name: string; role: UserRole; path: string; waiting?: number };
+export type ProjectTab = { id: string; name: string; role: UserRole; path: string; waiting?: number; down?: boolean };
 /** Who this login is: role absent when it holds no grant to this page's project; projects, the ones it may enter. */
 export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
 /** A login with every grant (server/auth.ts AccountInfo). */

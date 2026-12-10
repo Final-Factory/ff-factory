@@ -310,7 +310,8 @@ test("w1602: the Warden question's shape: a message with its clips, then a card 
   };
   const refused = await useTool(page.request, me.orchestratorId!, 'ask_person', bare);
   expect(refused).toMatch(/Not shown: this question is about w000/);
-  expect(refused).toMatch(/!\[[^\]]+\]\(<[^>]*\/review\/w000-[^>]+\.(png|webm)>\)/);
+  // The lines to paste name the files as this OS writes them (server/reviewMedia.ts mediaLine): backslashes on Windows (w8987).
+  expect(refused).toMatch(/!\[[^\]]+\]\(<[^>]*[\\/]review[\\/]w000-[^>]+\.(png|webm)>\)/);
   await expect(page.getByTestId('ask').filter({ hasText: tag })).toHaveCount(0);
   const withMedia = {
     ...bare,
