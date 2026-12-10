@@ -79,6 +79,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuCacheShare: '"off"',
   ffuTakeSweepMode: '"warn"',
   ffuFirstSweepMode: '"warn"',
+  // w8942: unset reads trim (released ffu slot targets trimmed to the cap above the critical line, not deleted whole).
+  ffuSlotLowMode: '"trim"',
   deadSlotCacheMode: '"warn"',
   ffuTakeAdmissionMode: '"warn"',
   runnerTargetMode: '"off"',
