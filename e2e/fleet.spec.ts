@@ -256,7 +256,7 @@ test('fleet: the sidebar groups every computer, with its sandboxes and their age
 
   const beast = sidebar.getByTestId('fl-group-host');
   await expect(beast.locator('.fl-name')).toHaveText('BEAST');
-  await expect(beast.getByTestId('fl-capacity')).toHaveText('1/5 sandboxes · 1/4 editors');
+  await expect(beast.getByTestId('fl-capacity')).toHaveText('1 of 5 sandboxes taken · 1 of 4 editors');
   await expect(beast.getByTestId('fl-agents-sum')).toHaveText('1 agent, 1 busy');
   await expect(beast.getByTestId('meter-CPU')).toHaveText('CPU 38%');
   await expect(beast.getByTestId('meter-GPU')).toHaveText('GPU 45%');
@@ -278,12 +278,13 @@ test('fleet: the sidebar groups every computer, with its sandboxes and their age
   const loth = sidebar.getByTestId('fl-group-lothdesktop');
   await expect(loth.locator('.fl-title')).toContainText('LothDesktop');
   await expect(loth.locator('.fl-title')).toContainText('Windows');
-  await expect(loth.getByTestId('fl-capacity')).toHaveText('1/3 sandboxes · 1/2 editors');
+  await expect(loth.getByTestId('fl-capacity')).toHaveText('1 of 3 sandboxes taken · 1 of 2 editors');
   await expect(loth.getByTestId('fl-agents-sum')).toHaveText('2 agents, 1 busy');
   const sb1 = loth.getByTestId('fl-sandbox-lothdesktop/sb1');
   // Its label is its name (w575); what it is doing is its live agents' titles, the Working one first.
   await expect(sb1.locator('.row-title')).toHaveText('sb1');
-  await expect(sb1.locator('.row-sub')).toContainText('Working · Nightly e2e: Windows leg (+1) · feature/fleet-view');
+  // w8985: both its agents have rows below it, so the line under it names neither.
+  await expect(sb1.locator('.row-sub')).toHaveText('Working · feature/fleet-view');
   await expect(sb1.locator('.fl-unity')).toHaveAttribute('title', 'Unity running');
   // Working first, then Idle (w475).
   await expect(sb1.getByTestId('fl-agent')).toHaveText([/Nightly e2e: Windows leg\s*busy\s*2m/, /Review the nightly report\s*idle\s*25m/]);
@@ -307,7 +308,7 @@ test('fleet: a group folds away, and stays folded after a reload', async ({ page
   await expect(head).toHaveAttribute('aria-expanded', 'false');
   await expect(sidebar.getByTestId('fl-group-lothdesktop').locator('.fl-places')).toHaveCount(0);
   // Folded, the header still says what is there: the counts and what waits on the user.
-  await expect(head.getByTestId('fl-capacity')).toContainText('1/3 sandboxes');
+  await expect(head.getByTestId('fl-capacity')).toContainText('1 of 3 sandboxes taken');
 
   expect(await page.evaluate(() => localStorage.getItem('ffsb.fleet.collapsed'))).toBe('["lothdesktop"]');
 
@@ -335,7 +336,7 @@ test('fleet: the Overview board shows every computer as a card with its live age
   await expect(board.locator('.overview-sum')).toHaveText('3 agents live · 2 busy');
   await expect(board.locator('.board-card')).toHaveCount(4);
   const loth = board.getByTestId('board-lothdesktop');
-  await expect(loth.getByTestId('fl-capacity')).toHaveText('1/3 sandboxes · 1/2 editors');
+  await expect(loth.getByTestId('fl-capacity')).toHaveText('1 of 3 sandboxes taken · 1 of 2 editors');
   await expect(loth.getByTestId('fl-agents-sum')).toHaveText('2 agents, 1 busy');
   // Free sandboxes are one line of chips on the board; the requester shows on each agent.
   await expect(loth.getByTestId('fl-free-line')).toHaveText(/FREE\s*sb2/);
@@ -427,7 +428,7 @@ test("fleet: a computer's page is titled with its name, and lists its sandboxes 
   await expect(panel.getByTestId('machine-purpose')).toBeVisible();
   const places = panel.getByTestId('machine-places');
   // Over two rows "1/3 sandboxes" read as a wrong count: the page says what the rows show, and the room left.
-  await expect(places.getByTestId('machine-capacity')).toHaveText('1 in use, 1 free · room for 1 more · 1 of 2 Unity editors');
+  await expect(places.getByTestId('machine-capacity')).toHaveText('1 taken, 1 free · room for 1 more · 1 of 2 Unity editors');
   // Every sandbox is a row, the free one too, with the agents at work in it.
   await expect(places.getByTestId('fl-sandbox-row')).toHaveCount(2);
   await expect(places.getByTestId('fl-sandbox-lothdesktop/sb1')).toContainText('Nightly e2e: Windows leg');
@@ -435,8 +436,10 @@ test("fleet: a computer's page is titled with its name, and lists its sandboxes 
   // The editor's state stands in words at each row's end, the free one's too, where a phone does not cut it; the line
   // under the name no longer repeats it (a critic: a grey "UNITY" beside "Unity off" claimed nothing a person could read).
   await expect(places.getByTestId('fl-sandbox-lothdesktop/sb1').locator('.fl-unity')).toHaveText('Unity running');
-  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb2').locator('.fl-unity')).toHaveText('Unity off');
-  for (const sb of ['sb1', 'sb2']) {
+  // w8985: an editor that is off has no mark (the sidebar and the Overview the same); the row's hover says it.
+  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb2').locator('.fl-unity')).toHaveCount(0);
+  await expect(places.getByTestId('fl-sandbox-lothdesktop/sb2').getByTestId('fl-sandbox-row')).toHaveAttribute('title', /Unity off/);
+  for (const sb of ['sb1']) {
     const row = places.getByTestId(`fl-sandbox-lothdesktop/${sb}`).getByTestId('fl-sandbox-row');
     await expect(row.locator('.row-sub')).not.toContainText('Unity');
     expect(await row.locator('.fl-unity').evaluate((e) => e.scrollWidth <= e.clientWidth + 1), `${sb}: its editor state is cut`).toBe(true);
@@ -456,7 +459,7 @@ test("fleet: a computer's page is titled with its name, and lists its sandboxes 
   // An offline computer's page says since when, on a phone too, and what that means (a critic: "Offline" alone was a dead end).
   await expect(panel.getByTestId('machine-last-seen')).toHaveText(/last seen 3h ago/);
   await expect(panel.getByTestId('machine-last-seen')).toBeVisible();
-  await expect(panel.getByTestId('machine-no-places')).toContainText('It is offline: nothing starts on m3 until it connects again.');
+  await expect(panel.getByTestId('machine-no-places')).toContainText('Nothing starts on m3 until it connects again.');
   await expect(panel.getByTestId('machine-places')).toHaveCount(0);
   await proof(page, 'computer-page-none');
 });
@@ -483,7 +486,7 @@ test("fleet: BEAST's own daemon holds its sandboxes: they stay under BEAST, and 
   await expect(beast.locator('.fl-name')).toHaveText('BEAST');
   await expect(beast.getByTestId('fl-os')).toHaveText('Windows · host');
   // Its limits are the daemon's pool now (max_sandboxes 5, max_unity 4).
-  await expect(beast.getByTestId('fl-capacity')).toHaveText('1/5 sandboxes · 1/4 editors');
+  await expect(beast.getByTestId('fl-capacity')).toHaveText('1 of 5 sandboxes taken · 1 of 4 editors');
   await expect(beast.getByTestId('fl-agents-sum')).toHaveText('1 agent, 1 busy');
   const play = beast.getByTestId('fl-sandbox-beast/agent-a');
   await expect(play.getByTestId('fl-agent')).toContainText(/Honest co-op: BEAST client\s*busy\s*1m/);
@@ -552,7 +555,9 @@ test('fleet: a slot lists the chats that matter now, no finished ones (w6993), a
   await expect(sb2.getByTestId('fl-sandbox-row').locator('.row-title')).toHaveText('sb2');
   await expect(sb2.locator('.fl-free')).toHaveCount(0);
   // It says the worker asked you, quietly (w1521): "Needs you" and its badge are a permission's.
-  await expect(sb2.getByTestId('fl-sandbox-row').locator('.row-sub')).toContainText(/Asked you · w1325: Radiators/);
+  // w8985: the line under the sandbox names no agent listed below it: it counts the others.
+  await expect(sb2.getByTestId('fl-sandbox-row').locator('.row-sub')).toContainText(/^Asked you · 1 more agent · /);
+  await expect(sb2.getByTestId('fl-sandbox-row').locator('.row-sub')).not.toContainText('Radiators');
   await expect(sb2.getByTestId('fl-sandbox-row').locator('.badge-amber')).toHaveCount(0);
   // A thumb's target on a phone.
   if (isMobile(page)) expect((await sb2.getByTestId('fl-call').boundingBox())!.height).toBeGreaterThanOrEqual(36);
@@ -697,7 +702,9 @@ test('fleet: a worker\'s question to you shows "Asked you" with no Needs-you bad
   await fixedFleet(page, '#/', (s) => permission(waitingInSb2({ live: false })(s)));
   const sidebar = await openSidebar(page);
   const sb2 = sidebar.getByTestId('fl-sandbox-lothdesktop/sb2');
-  await expect(sb2.getByTestId('fl-sandbox-row').locator('.row-sub')).toContainText(/Asked you · w1325: Radiators/);
+  // w8985: the line under the sandbox names no agent listed below it: it counts the others.
+  await expect(sb2.getByTestId('fl-sandbox-row').locator('.row-sub')).toContainText(/^Asked you · 1 more agent · /);
+  await expect(sb2.getByTestId('fl-sandbox-row').locator('.row-sub')).not.toContainText('Radiators');
   await expect(sb2.getByTestId('fl-agent')).toContainText(/w1325: Radiators.*asked you/);
   await expect(sb2.getByTestId('fl-call')).toHaveCount(0);
   await expect(sb2.locator('.badge-amber')).toHaveCount(0);

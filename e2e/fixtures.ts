@@ -10,6 +10,19 @@ export const isMobile = (page: Page) => (page.viewportSize()?.width ?? 1440) <= 
 const sessionCookies = new Map<string, Cookie[]>();
 
 /** Sign in through the API (sets the session cookie on the page's context): the owner, or another login of e2e/server.ts. */
+/**
+ * The hub's tab bar with every project's cell up (w8987): the e2e server runs no Wingman cell, so its tab says `down` and the
+ * All projects view never reads it. A test that answers Wingman's reads itself (page.route on /api/for-me) calls this first.
+ */
+export function cellsUp(page: Page) {
+  return page.route('**/api/projects', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const res = await route.fetch();
+    const body = (await res.json()) as { projects?: { down?: boolean }[] };
+    await route.fulfill({ response: res, json: { ...body, projects: (body.projects ?? []).map(({ down: _down, ...t }) => t) } });
+  });
+}
+
 export async function signIn(page: Page, username = USER, password = PASSWORD) {
   const base = test.info().project.use.baseURL!;
   const key = `${base} ${username}`;
@@ -57,9 +70,20 @@ export async function startWorker(request: APIRequestContext, prompt: string, op
   return r.json();
 }
 
-/** A unique tag per test and project, so parallel tests on one server never read each other's text. */
+let uniqCount = 0;
+/**
+ * A unique tag per test and project, so parallel tests on one server never read each other's text: the time, this worker's
+ * counter and a random part. Never the time alone (w8987): two tests that run in the same millisecond typed the same words.
+ */
 export function uniq(prefix = 't') {
-  return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  return `${prefix}${Date.now().toString(36)}${(uniqCount++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/** `n` random digits, for a tag that must be a number or must stay short (an id of at most 22 characters); w8987. */
+export function uniqDigits(n = 6) {
+  let s = '';
+  while (s.length < n) s += Math.floor(Math.random() * 10);
+  return s;
 }
 
 /** Wait for entrances to finish (a sheet sliding up, a modal scaling in); looping animations are ignored. */

@@ -3,6 +3,7 @@
 // Dollars and tokens are Claude Code's own per-turn usage; what is estimated says so where it is shown.
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { AppState } from '../../../shared/types';
+import { modelName } from '../../../shared/models';
 import { CATEGORY_LABEL, COORDINATION_NOTE, isCoordinatorRole, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
 import { api } from '../api';
 import { onBaseChange } from '../base';
@@ -40,6 +41,8 @@ export const useSpendSummary = (): Summary => useSyncExternalStore(subscribe, ()
 
 const money = (usd: number) => (usd >= 100 ? `$${Math.round(usd)}` : fmtCost(usd));
 const pct = (x: number) => `${Math.round(x * 100)}%`;
+/** w8984: "1 turn", "2 turns": a count with its noun, never "turn(s)" or "1 turns". */
+const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const tokLine = (t: { in: number; out: number; cr: number; cw: number }) => `in ${fmtTokens(t.in)} · out ${fmtTokens(t.out)} · cache read ${fmtTokens(t.cr)} · cache write ${fmtTokens(t.cw)}`;
 
 /** A request's cost so far, small, for its row. */
@@ -48,7 +51,7 @@ export function CostChip({ id, summary }: { id: string; summary: Summary }) {
   if (!c || (c.usd <= 0 && c.coordinationUsd <= 0)) return null;
   // the workers' own cost; the dispatcher's and orchestrators' turns on the request are billed beside it (w1160)
   return (
-    <span className="mono dim" title={`Workers: ${tokLine(c)}${c.estimatedUsd > 0.005 ? ` · ${money(c.estimatedUsd)} of the request's cost estimated` : ''} · ${c.sessions} session(s)${c.coordinationUsd > 0.005 ? ` · Coordination ${money(c.coordinationUsd)}. ${COORDINATION_NOTE}` : ''}`} data-testid={`cost-${id}`}>
+    <span className="mono dim" title={`Workers: ${tokLine(c)}${c.estimatedUsd > 0.005 ? ` · ${money(c.estimatedUsd)} of the request's cost estimated` : ''} · ${count(c.sessions, 'session')}${c.coordinationUsd > 0.005 ? ` · Coordination ${money(c.coordinationUsd)}. ${COORDINATION_NOTE}` : ''}`} data-testid={`cost-${id}`}>
       {' '}
       · {money(c.usd)}
       {c.coordinationUsd > 0.005 ? ` + ${money(c.coordinationUsd)} coord.` : ''}
@@ -82,7 +85,7 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
     <div className="spend-block" data-testid={`spend-${id}`}>
       <p className="small">
         <strong>Workers {money(Math.max(0, q.total.usd - coordUsd))}</strong>
-        {coordUsd > 0.005 ? <span> · <strong>Coordination {money(coordUsd)}</strong></span> : null} · all together {money(q.total.usd)} · {tokLine(q.total)} · {Math.round(q.turns)} turn(s)
+        {coordUsd > 0.005 ? <span> · <strong>Coordination {money(coordUsd)}</strong></span> : null} · all together {money(q.total.usd)} · {tokLine(q.total)} · {count(Math.round(q.turns), 'turn')}
         {q.estimated.usd > 0.005 ? <span className="tone-amber"> · {money(q.estimated.usd)} of it backfilled or estimated: its tokens are estimates</span> : null}
       </p>
       {coordUsd > 0.005 && <p className="small dim">{COORDINATION_NOTE}</p>}
@@ -128,7 +131,7 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
                 {isCoordinatorRole(s.role) ? `coordination (${s.role})` : s.role}
                 {s.machine ? ` on ${s.machine}` : ''}
               </span>{' '}
-              “{s.title}” · {money(s.share.total.usd)} · {tokLine(s.share.total)} · {Math.round(s.share.turns)} turn(s)
+              “{s.title}” · {money(s.share.total.usd)} · {tokLine(s.share.total)} · {count(Math.round(s.share.turns), 'turn')}
               {Object.keys(s.share.how).length ? <span className="dim"> · tied by {Object.entries(s.share.how).map(([h, n]) => `${h} ${Math.round(n)}`).join(', ')}</span> : null}
               <span className="dim"> · {kept}</span>
             </li>
@@ -220,14 +223,17 @@ export function SpendTab() {
         Workers’ own cost on requests <strong>{money(p.workers.usd)}</strong> · coordination on requests <strong>{money(p.coordination.usd)}</strong>
         {p.coordination.by.length ? ` (${p.coordination.by.map((b) => `${b.who} ${money(b.usd)}`).join(', ')})` : ''} · no request’s {money(p.buckets.reduce((a, b) => a + b.usd, 0))}
       </p>
-      <p className="small dim">{COORDINATION_NOTE}</p>
+      <details className="spend-how small">
+        <summary>How is this counted?</summary>
+        <p className="dim">{COORDINATION_NOTE}</p>
+      </details>
       {r.backfill && (
         <p className="small dim">
-          Backfilled {r.backfill.at.slice(0, 10)} from {r.backfill.sessions} transcripts that ran before the record: {r.backfill.turns} turns, {money(r.backfill.usd)} (dollars as recorded then; tokens estimated).
+          Backfilled {r.backfill.at.slice(0, 10)} from {count(r.backfill.sessions, 'transcript')} that ran before the record: {count(r.backfill.turns, 'turn')}, {money(r.backfill.usd)} (dollars as recorded then; tokens estimated).
         </p>
       )}
       <h3 className="small">By model</h3>
-      <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd).map(([m, t]) => ({ key: m, label: m.replace('claude-', ''), pct: t.usd / total, note: `${money(t.usd)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} empty="No spend in this window yet." />
+      <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd).map(([m, t]) => ({ key: m, label: modelName(m) ?? m, title: m, pct: t.usd / total, note: `${money(t.usd)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} empty="No spend in this window yet." />
       <h3 className="small">Top requests by the workers’ own cost</h3>
       {p.top.length === 0 ? (
         <p className="small dim spend-none">No request has spent anything in this window yet.</p>
@@ -248,7 +254,7 @@ export function SpendTab() {
                 <td>
                   <a href={href({ view: 'dispatcher', tab: t.id })}>{t.id}</a> {t.title.slice(0, 70)}
                   <div className="dim">
-                    {t.sessions} session(s){t.person ? ` · ${t.person}` : ''}
+                    {count(t.sessions, 'session')}{t.person ? ` · ${t.person}` : ''}
                     {t.closed ? ' · closed' : ''}
                   </div>
                 </td>
@@ -273,7 +279,7 @@ export function SpendTab() {
           </p>
         </>
       ) : (
-        <p className="small dim spend-none">No context readings in this window yet: they come from agents running this version (a machine’s daemon, once updated).</p>
+        <p className="small dim spend-none">No context readings in this window yet: they come from agents running this version (a computer’s daemon, once updated).</p>
       )}
       {p.buckets.length > 0 && (
         <>
@@ -283,7 +289,7 @@ export function SpendTab() {
       )}
       <h3 className="small">Transcripts</h3>
       <p className="small">
-        {f.files} file(s), {(f.bytes / GB).toFixed(2)} GB, and {f.gzFiles} compressed ({(f.gzBytes / GB).toFixed(2)} GB). About {(f.growthPerDay / GB).toFixed(2)} GB a day; in 7 days {(f.projected7d.plain / GB).toFixed(1)} GB plain
+        {count(f.files, 'file')}, {(f.bytes / GB).toFixed(2)} GB, and {f.gzFiles} compressed ({(f.gzBytes / GB).toFixed(2)} GB). About {(f.growthPerDay / GB).toFixed(2)} GB a day; in 7 days {(f.projected7d.plain / GB).toFixed(1)} GB plain
         {f.gzipRatio ? `, ${(f.projected7d.compressed / GB).toFixed(1)} GB compressed (measured ratio ${f.gzipRatio.toFixed(2)})` : ''}.
         {f.disk ? ` The disk is ${Math.round((f.disk.usedBytes / f.disk.totalBytes) * 100)}% used.` : ''}
       </p>
@@ -294,7 +300,6 @@ export function SpendTab() {
         <button className="link-btn small" onClick={() => navigate({ view: 'dispatcher' })}>
           Back to the requests
         </button>
-        {' · '}Orchestrators read the same with the spend_report tool.
       </p>
     </div>
   );

@@ -3,7 +3,7 @@ import type { AppState, SearchHit } from '../../../shared/types';
 import { api } from '../api';
 import { focusEvent, toastError } from '../store';
 import { sessionRoute } from '../attention';
-import { displayName, navigate, PLAIN_TEXT, sameTitle, useMediaQuery, type Route } from '../util';
+import { computerName, displayName, navigate, PLAIN_TEXT, sameTitle, useMediaQuery, type Route } from '../util';
 import { AttentionButton, DrawerButton } from './ShellButtons';
 import { Icon } from './ui';
 
@@ -24,7 +24,7 @@ function placeOf(h: SearchHit, app: AppState): { route: Route; label: string } {
   }
   if (h.machineId) {
     const m = app.machines.find((x) => x.id === h.machineId);
-    return { route: { view: 'machine', machineId: h.machineId, sessionId: h.sessionId }, label: m ? `${displayName(m)} (${m.id})` : h.machineId };
+    return { route: { view: 'machine', machineId: h.machineId, sessionId: h.sessionId }, label: m ? computerName(m) : h.machineId };
   }
   return { route: { view: 'session', sessionId: h.sessionId }, label: '' };
 }
@@ -123,7 +123,7 @@ export function SearchView({ app, initial }: { app: AppState; initial?: string }
             )}
             {app.machines.map((m) => (
               <option key={m.id} value={`machine:${m.id}`}>
-                {displayName(m)} (machine {m.id})
+                {computerName(m)} (whole computer)
               </option>
             ))}
           </select>

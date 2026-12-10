@@ -2,7 +2,7 @@ import path from 'node:path';
 import os from 'node:os';
 import type { Page } from '@playwright/test';
 import type { Locator } from '@playwright/test';
-import { expect, isMobile, settle, signIn, test } from './fixtures.ts';
+import { cellsUp, expect, isMobile, settle, signIn, test } from './fixtures.ts';
 import type { AppState, ServerEvent, SessionInfo, WorkItem } from '../shared/types.ts';
 import { waitingCases } from '../server/fixtures/waitingCards.ts';
 
@@ -108,6 +108,7 @@ test.use({ serviceWorkers: 'block' });
 test('w8983: the All projects Waiting list', async ({ page }) => {
   const t0 = Date.now();
   const cards = masterCards(t0);
+  await cellsUp(page); // w8987: the e2e server runs no Wingman cell
   await page.route(/\/api\/for-me/, (route) => {
     const wg = new URL(route.request().url()).pathname.includes('/p/wingman/');
     return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: wg ? 'wg-orch' : 'ff-orch', status: 'idle' }, chat: [], cards: wg ? cards.wingman : cards.ff, recent: [] } });
@@ -270,6 +271,7 @@ test('w8983: a long line in the All projects chat says it was cut and shows the 
   const whole = `${'The long report. '.repeat(560)}THE END OF THE REPORT`;
   const cut = `${whole.slice(0, 7999)}…`;
   let asked = '';
+  await cellsUp(page); // w8987: the e2e server runs no Wingman cell
   await page.route(/\/api\/for-me/, (route) => {
     const u = new URL(route.request().url());
     if (u.pathname.endsWith('/for-me/line')) {
