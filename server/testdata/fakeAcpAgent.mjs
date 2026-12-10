@@ -50,6 +50,20 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ok ? 'ran it' : 'not allowed' } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
+  if (text === 'sandboxes3') {
+    // w8998: a coordinator's turn of several portal-tool calls in a row, each asked as agy 1.5.23 asks it.
+    let ran = 0;
+    for (const [i, tool] of ['list_work', 'read_work', 'message_agent'].entries()) {
+      const call = { toolCallId: `s${i}`, title: `Run mcp_sandboxes_${tool}`, kind: 'other', status: 'pending', rawInput: { toolSummary: tool } };
+      update(sid, { sessionUpdate: 'tool_call', ...call });
+      const r = await ask('session/request_permission', { sessionId: sid, toolCall: call, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
+      const ok = r.outcome?.optionId === 'a';
+      if (ok) ran++;
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: ok ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: ok ? 'done' : 'rejected' } }] });
+    }
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ran ${ran}` } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (text === 'slow') {
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } });
     await new Promise((r) => (cancel = r));

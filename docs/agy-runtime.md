@@ -75,7 +75,8 @@ Both are set live with `set_app_config` (owners only): `orchestrator.gemini` is 
 - **The per-turn model.** The routine-turn model (w1158, docs/orchestrators.md) picks Claude models, so it is not applied on agy: every turn runs on the Gemini model.
 - **The memory folder.** agy is given the coordinator's memory folder as an extra workspace folder, and the first 200 lines of its `MEMORY.md` are added to the brief at each start (agents.ts `agyMemoryIndex`). Claude Code loads that index by itself; agy does not.
 - **Compaction.** `/compact [focus]` works on agy too (agyQuery.ts `compact`): agy writes a summary of the conversation in a hidden turn, a new agy conversation starts from that summary, and the chat shows the usual compaction line. If agy writes no summary, the old conversation is kept and the chat says the compaction failed.
-- **Tools.** A coordinator's tool list (`tools`) also limits agy's own tools: a tool outside it is refused before any hook runs. The portal's MCP tools are always asked as before.
+- **Tools.** A coordinator's tool list (`tools`) also limits agy's own tools: a tool outside it is refused before any hook runs.
+- **No prompt per portal-tool call (w8998).** agy asks the portal (`session/request_permission`) before every MCP call, and the portal answers it from the session's own `allowedTools`, as Claude Code does: a coordinator's allow `mcp__sandboxes`, so every `mcp__sandboxes__*` call runs unasked, after the PreToolUse guards. Before #2191 every such call went to canUseTool and a person's Allow card, one call at a time (Ben, 2026-12-10). Nothing is written into agy's profile and agy is not started with `--dangerously-skip-permissions` (agy 1.5.23 `agy acp --help`: "Auto-approve all tool permission requests"): that would also skip the portal's guards and `disallowedTools`, which Claude Code still applies to allowed tools.
 
 ## Skills from the Claude plugin marketplaces
 

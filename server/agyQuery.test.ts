@@ -369,3 +369,28 @@ test("w8996: a session limited to some tools (a coordinator's) gets none of agy'
   assert.deepEqual(asked, ['mcp__machine__read_work']);
   r.q.close();
 });
+
+test("w8998: a coordinator's portal tools (mcp__sandboxes__*) run call after call with nobody asked, as on Claude; others are still asked", async () => {
+  // Ben: "clicking Allow only approves a single call and every subsequent mcp__sandboxes__* call blocks on a permission
+  // prompt". The coordinator's allowedTools name the server (agents.ts orchestratorOptions), and the portal answers agy's
+  // request_permission from them before canUseTool, so no profile setting or --dangerously-skip-permissions is needed.
+  const asked: string[] = [];
+  const r = run({
+    tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'ToolSearch'],
+    allowedTools: ['Read', 'Glob', 'Grep', 'ToolSearch', 'mcp__sandboxes'],
+    mcpServers: { sandboxes: { type: 'stdio', command: 'none' } } as never,
+    canUseTool: async (name, input) => {
+      asked.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  for (let turn = 0; turn < 2; turn++) {
+    r.input.push('sandboxes3');
+    assert.equal(textOf(await r.until(isResult)), 'ran 3');
+  }
+  assert.deepEqual(asked, [], 'six portal-tool calls, no prompt');
+  const names = r.seen.flatMap((m) => (m.type === 'assistant' ? ((m as { message: { content: { type: string; name?: string }[] } }).message.content.filter((c) => c.type === 'tool_use').map((c) => c.name)) : []));
+  assert.deepEqual(names.slice(0, 3), ['mcp__sandboxes__list_work', 'mcp__sandboxes__read_work', 'mcp__sandboxes__message_agent']);
+  r.q.close();
+});

@@ -10,6 +10,8 @@ import { AGY_FALLBACK_MS, Agents, agyMemoryIndex } from './agents.ts';
 import { Identity } from './identity.ts';
 import { Vault, newKeyText, setVaultContext, type VaultContext } from './vault.ts';
 import { poolLimits } from './tokenPool.ts';
+import { permissionRule } from './agyQuery.ts';
+import { withCoordinators } from '../scripts/coordinatorContext.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, UserInfo } from '../shared/types.ts';
 
@@ -154,4 +156,18 @@ test("w8996: a coordinator on agy reads its memory folder's index in its brief",
   assert.match(idx, /- line 0\n/);
   assert.match(idx, /- line 199/);
   assert.doesNotMatch(idx, /- line 200/);
+});
+
+test("w8998: every coordinator's own portal tools are in its allowedTools, so on agy they run unasked like on Claude; nothing else is", async () => {
+  await withCoordinators((agents, kinds) => {
+    for (const [kind, info] of kinds) {
+      const o = agents.orchestratorOptions(info) as { allowedTools: string[]; permissionMode?: string; mcpServers: Record<string, unknown> };
+      assert.ok(o.allowedTools.includes('mcp__sandboxes'), `${kind}: its portal tools are allowed`);
+      assert.deepEqual(Object.keys(o.mcpServers), ['sandboxes'], `${kind}: the one portal server`);
+      assert.notEqual(o.permissionMode, 'bypassPermissions', `${kind}: not every tool`);
+      for (const tool of ['list_work', 'message_agent', 'set_app_config']) assert.equal(permissionRule(`mcp__sandboxes__${tool}`, o), 'allow', `${kind}: ${tool}`);
+      assert.equal(permissionRule('mcp__machine__read_work', o), undefined, `${kind}: another server's tool is still asked`);
+      assert.equal(permissionRule('Bash', o), undefined, `${kind}: no shell`);
+    }
+  });
 });
