@@ -292,3 +292,27 @@ test("settings: Default model and Default Gemini model under Claude pool (w8628)
   await expect.poll(async () => (await appState(page.request)).settings.model).toEqual({});
   await expect.poll(async () => (await appState(page.request)).settings.geminiModel).toEqual({});
 });
+
+test('settings: notifications the browser blocks show a warning with the way to allow them, and the choices dimmed (w8984)', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'an iPhone first needs the Home Screen app, which the sheet says instead');
+  await page.addInitScript(() => {
+    stubPushBlocked();
+    function stubPushBlocked() {
+      Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'denied' });
+      PushManager.prototype.getSubscription = async () => null;
+    }
+  });
+  await signIn(page);
+  await page.goto('/');
+  const sidebar = await openSidebar(page);
+  await sidebar.getByRole('button', { name: 'Settings' }).click();
+  const sheet = page.getByRole('dialog');
+  const status = sheet.getByTestId('notify-status');
+  await expect(status).toHaveClass(/notify-blocked/);
+  await expect(status).toHaveAttribute('role', 'alert');
+  await expect(status).toContainText('set Notifications to Allow, then reload this page');
+  const boxes = sheet.locator('.notify-off input[type=checkbox]');
+  await expect(boxes).toHaveCount(NOTIFY_KINDS.length);
+  for (const box of await boxes.all()) await expect(box).toBeDisabled();
+  await expect(sheet.getByRole('button', { name: 'Turn on' })).toHaveCount(0);
+});

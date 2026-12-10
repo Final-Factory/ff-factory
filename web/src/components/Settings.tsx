@@ -6,7 +6,7 @@ import { attempt, logout, toast, toastError, useStore } from '../store';
 import { SHORTCUT_LABEL, VOICE_PREF_DEFAULTS, refreshVoiceStatus, setVoicePrefs, useVoicePrefs, useVoiceStatus, type TtsEnginePref } from '../voice/dictation';
 import { browserSpeechSupported } from '../voice/browserSpeech';
 import type { VoiceEnginePref } from '../../../shared/voice';
-import { Modal } from './ui';
+import { Icon, Modal } from './ui';
 import { versionLabel } from '../util';
 import { VaultSettings } from './Vault';
 import { DeviceSettings } from './Devices';
@@ -23,12 +23,13 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
   const mode = pushMode(p);
   const on = mode === 'push';
   const inTab = mode === 'tab';
+  const blocked = p.permission === 'denied' && !p.needsHomeScreen;
   const inTabCapable = !p.supported && !p.needsHomeScreen && p.permission !== 'unsupported' && p.permission !== 'denied';
 
   const status = p.needsHomeScreen
     ? `On iPhone and iPad, add ${product} to the Home Screen first (Share → Add to Home Screen), open it from there, then turn notifications on here.`
     : p.permission === 'denied'
-      ? 'Notifications are blocked for this site. Allow them in the browser’s site settings, then come back.'
+      ? 'Notifications are blocked for this site, so nothing below reaches you. To allow them, open the site’s settings (the icon at the left of the address bar), set Notifications to Allow, then reload this page.'
       : on
         ? `On: this device gets notifications even when ${product} is closed.`
         : inTab
@@ -79,12 +80,16 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
       }
     >
       <div className="form">
-        <p className={`small ${on ? 'tone-green' : 'dim'}`}>{status}</p>
-        <div className="field">
+        {/* w8984: blocked is a warning with the way out, and the choices below are dimmed: none of them can reach you. */}
+        <p className={`small ${blocked ? 'notify-blocked' : on ? 'tone-green' : 'dim'}`} role={blocked ? 'alert' : undefined} data-testid="notify-status">
+          {blocked && <Icon name="alert" size={14} />}
+          {status}
+        </p>
+        <div className={`field${blocked ? ' notify-off' : ''}`}>
           <span>Tell me when</span>
           {NOTIFY_KINDS.map((k) => (
             <label key={k.value} className="check">
-              <input type="checkbox" checked={p.prefs[k.value]} onChange={(e) => void setPref(k.value, e.target.checked).catch(toastError)} />
+              <input type="checkbox" checked={p.prefs[k.value]} disabled={blocked} onChange={(e) => void setPref(k.value, e.target.checked).catch(toastError)} />
               <span>
                 {k.label} <small className="dim">{k.hint}</small>
               </span>

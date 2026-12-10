@@ -151,6 +151,20 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
 /** Bars, one per row; with no rows, `empty` says so in one line (w8938: a heading with nothing under it read as broken). */
 function Bars({ rows, empty }: { rows: { key: string; label: string; pct: number; note: string; title?: string }[]; empty?: string }) {
   if (!rows.length && empty) return <p className="small dim spend-none">{empty}</p>;
+  // w8984: one row is all of it; a full bar says nothing, and two full bars on one page read as the same thing twice.
+  if (rows.length === 1 && rows[0].pct >= 0.995)
+    return (
+      <p className="small spend-all" title={rows[0].title} data-testid="spend-all">
+        All of it: <strong>{rows[0].label}</strong>
+        {/* Each figure keeps its label on its line. */}
+        {rows[0].note.split(' · ').map((part) => (
+          <span key={part} className="dim nowrap">
+            {' · '}
+            {part}
+          </span>
+        ))}
+      </p>
+    );
   return (
     <div className="spend-bars">
       {rows.map((r) => (
