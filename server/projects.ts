@@ -34,8 +34,8 @@ export interface ProjectRecord {
   cell?: CellPlace;
   /** The GitHub login its workers push as, and the name of a vault entry in the project's own vault (§3.4); never a token. */
   github?: { login: string; token?: string };
-  /** The computers that take its work, each with a cap and a reserve (§5, §7). */
-  machines?: Record<string, { cap?: number; reserve?: number }>;
+  /** The computers that take its work, each with a cap, a reserve, and optional profile ('light' | 'full', w8946). */
+  machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean }>;
   createdBy?: string;
   createdAt?: string;
   /**
@@ -95,10 +95,10 @@ export function checkCellUrl(raw: unknown): string | undefined {
 }
 
 /** Why a registry record is refused (it is then left out, fail closed), or undefined when it is good (§3.1). */
-export function checkProject(p: unknown): string | undefined {
+export function checkProject(p: unknown, opts?: { allowFinalFactory?: boolean }): string | undefined {
   if (!isObj(p)) return 'not an object';
   if (typeof p.id !== 'string' || !PROJECT_ID.test(p.id)) return 'id is a slug: 2-32 lowercase letters, digits and -';
-  if (p.id === HUB_PROJECT) return `${HUB_PROJECT} is reserved for the hub`;
+  if (p.id === HUB_PROJECT && !opts?.allowFinalFactory) return `${HUB_PROJECT} is reserved for the hub`;
   if (p.id === PORTAL_ENTRY) return `${PORTAL_ENTRY} is reserved for the portal's own entry (w8945)`;
   if (typeof p.name !== 'string' || !p.name.trim()) return 'name is a non-empty string';
   if (p.archived !== undefined && typeof p.archived !== 'boolean') return 'archived is true or false';
@@ -125,6 +125,8 @@ export function checkProject(p: unknown): string | undefined {
     if (!isObj(p.machines)) return 'machines is an object of machine id to { cap, reserve }';
     for (const [id, m] of Object.entries(p.machines)) {
       if (!/^[\w-]{1,64}$/.test(id) || !isObj(m) || !count(m.cap) || !count(m.reserve)) return `machines.${id.slice(0, 40)}: { cap, reserve }, each a whole number`;
+      if (m.profile !== undefined && m.profile !== 'light' && m.profile !== 'full') return `machines.${id.slice(0, 40)}.profile: "light" or "full"`;
+      if (m.pendingAssign !== undefined && typeof m.pendingAssign !== 'boolean') return `machines.${id.slice(0, 40)}.pendingAssign: true or false`;
     }
   }
   if (p.createdBy !== undefined && typeof p.createdBy !== 'string') return 'createdBy is a login name';
@@ -135,23 +137,34 @@ export function checkProject(p: unknown): string | undefined {
 export class Projects {
   private readonly file: string;
   private readonly hubName: () => string;
+  private readonly finalFactoryCell: boolean;
   /** The refusals already logged, so a bad record warns once, not on every read. */
   private readonly warned = new Set<string>();
-  constructor(dataDir: string, hubName: () => string) {
+  constructor(dataDir: string, hubName: () => string, opts?: { finalFactoryCell?: boolean }) {
     this.file = path.join(dataDir, 'projects.json');
     this.hubName = hubName;
+    this.finalFactoryCell = !!opts?.finalFactoryCell;
   }
 
-  /** Every project, the hub's first; the hub's name is always its config.project's. A record that fails checkProject is left out. */
+  /** w8946: true when final-factory is treated as an ordinary project cell (either by config flag or by a record in projects.json). */
+  private ffIsCell(records?: unknown[]): boolean {
+    if (this.finalFactoryCell) return true;
+    const list = records ?? this.raw();
+    return list.some((r) => isObj(r) && r.id === HUB_PROJECT && typeof r.name === 'string');
+  }
+
+  /** Every project, the hub's first (unless final-factory is a cell); a record that fails checkProject is left out. */
   list(): ProjectRecord[] {
     // Read for every request the hub proxies: parsed again only when the file changed (S2a review L7).
     const raw = readJsonCached<{ projects?: unknown[] }>(this.file, { check: checkObject });
+    const rawList = Array.isArray(raw?.projects) ? raw.projects : [];
+    const allowFF = this.finalFactoryCell || rawList.some((p) => isObj(p) && p.id === HUB_PROJECT && typeof p.name === 'string' && isObj(p.cell));
     const rest: ProjectRecord[] = [];
     const seen = new Set<string>();
-    for (const p of Array.isArray(raw?.projects) ? raw.projects : []) {
+    for (const p of rawList) {
       // S1 (before §3.1's fields) left a reserved or malformed id out quietly; it still does.
-      if (!isObj(p) || typeof p.id !== 'string' || !PROJECT_ID.test(p.id) || p.id === HUB_PROJECT || typeof p.name !== 'string') continue;
-      const why = checkProject(p);
+      if (!isObj(p) || typeof p.id !== 'string' || !PROJECT_ID.test(p.id) || (p.id === HUB_PROJECT && !allowFF) || typeof p.name !== 'string') continue;
+      const why = checkProject(p, { allowFinalFactory: allowFF });
       if (why || seen.has(p.id)) {
         const line = `projects.json: project "${p.id}" left out: ${why ?? 'its id is listed twice'}`;
         if (!this.warned.has(line)) {
@@ -163,7 +176,7 @@ export class Projects {
       seen.add(p.id);
       rest.push(p as unknown as ProjectRecord);
     }
-    return [{ id: HUB_PROJECT, name: this.hubName(), builtIn: true }, ...rest];
+    return allowFF ? rest : [{ id: HUB_PROJECT, name: this.hubName(), builtIn: true }, ...rest];
   }
 
   /** The projects a login may enter, in the registry's order, without archived ones. */
@@ -201,8 +214,9 @@ export class Projects {
   add(p: { id: string; name: string; by: string; now?: Date; url?: string; machine?: string }): ProjectRecord {
     const name = p.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
     const records = this.raw();
-    if (p.id === HUB_PROJECT || records.some((r) => isObj(r) && r.id === p.id)) throw new Error(`the project "${p.id}" exists already`);
-    const idWhy = cellIdProblem(p.id);
+    const allowFF = this.finalFactoryCell;
+    if ((p.id === HUB_PROJECT && !allowFF) || records.some((r) => isObj(r) && r.id === p.id)) throw new Error(`the project "${p.id}" exists already`);
+    const idWhy = cellIdProblem(p.id, { allowFinalFactory: allowFF });
     if (idWhy) throw new Error(idWhy);
     if (p.url !== undefined || p.machine !== undefined) {
       if (!p.url || !p.machine) throw new Error('a portal on another computer needs both its address and the machine it runs on');
@@ -210,7 +224,7 @@ export class Projects {
       const taken = records.find((r) => isObj(r) && isObj(r.cell) && typeof r.cell.url === 'string' && r.cell.url.replace(/\/+$/, '') === url);
       if (taken) throw new Error(`that address is the cell of "${String((taken as Record<string, unknown>).id)}" already`);
       const rec: ProjectRecord = { id: p.id, name, cell: { url, machine: p.machine }, importLogins: true, createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
-      const why = checkProject(rec);
+      const why = checkProject(rec, { allowFinalFactory: allowFF });
       if (why) throw new Error(why);
       this.write([...records, rec]);
       return rec;
@@ -220,7 +234,7 @@ export class Projects {
     while (used.has(port) && port <= CELL_PORTS.last) port++;
     if (port > CELL_PORTS.last) throw new Error(`no free cell port in ${CELL_PORTS.first}-${CELL_PORTS.last}`);
     const rec: ProjectRecord = { id: p.id, name, cell: { dir: `${CELL_ROOT}/${p.id}`, port }, createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
-    const why = checkProject(rec);
+    const why = checkProject(rec, { allowFinalFactory: allowFF });
     if (why) throw new Error(why);
     this.write([...records, rec]);
     return rec;
@@ -228,8 +242,9 @@ export class Projects {
 
   /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back. */
   update(id: string, patch: { name?: string; archived?: boolean; importLogins?: boolean }): ProjectRecord {
-    if (id === HUB_PROJECT) throw new Error(`${HUB_PROJECT} is the hub's own project`);
     const records = this.raw();
+    const allowFF = this.ffIsCell(records);
+    if (id === HUB_PROJECT && !allowFF) throw new Error(`${HUB_PROJECT} is the hub's own project`);
     const i = records.findIndex((r) => isObj(r) && r.id === id);
     if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
     const rec = { ...(records[i] as Record<string, unknown>) };
@@ -238,7 +253,7 @@ export class Projects {
     else if (patch.archived === false) delete rec.archived;
     if (patch.importLogins === true) rec.importLogins = true;
     else if (patch.importLogins === false) delete rec.importLogins;
-    const why = checkProject(rec);
+    const why = checkProject(rec, { allowFinalFactory: allowFF });
     if (why) throw new Error(why);
     records[i] = rec;
     this.write(records);
@@ -246,34 +261,51 @@ export class Projects {
   }
 
   /**
-   * S3 (§5, §7): assign a machine to a project with its cap and reserve, or unassign it (`null`). Never Final Factory's: its
-   * machines are every enrolled one, and its daemons are the parents.
+   * S3 (§5, §7): assign a machine to a project with its cap, reserve, and optional profile ('light' | 'full'), or
+   * unassign it (`null`). At most one project per machine may hold `profile: 'full'` (w8946).
    */
-  setMachine(id: string, machine: string, share: { cap: number; reserve: number } | null): ProjectRecord {
-    if (id === HUB_PROJECT) throw new Error(`${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
+  setMachine(id: string, machine: string, share: { cap: number; reserve: number; profile?: 'light' | 'full'; pendingAssign?: boolean } | null): ProjectRecord {
     const records = this.raw();
+    const allowFF = this.ffIsCell(records);
+    if (id === HUB_PROJECT && !allowFF) throw new Error(`${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
     const i = records.findIndex((r) => isObj(r) && r.id === id);
     if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
+    if (share?.profile === 'full') {
+      const other = records.find((r) => isObj(r) && r.id !== id && r.archived !== true && isObj(r.machines) && isObj((r.machines as Record<string, unknown>)[machine]) && ((r.machines as Record<string, Record<string, unknown>>)[machine].profile === 'full'));
+      if (other) throw new Error(`machine ${machine} already holds a full-profile assignment for "${String((other as Record<string, unknown>).id)}" (at most one full-profile project per machine)`);
+    }
     const rec = { ...(records[i] as Record<string, unknown>) };
     const machines = { ...(isObj(rec.machines) ? (rec.machines as Record<string, unknown>) : {}) };
-    if (share) machines[machine] = { cap: share.cap, reserve: share.reserve };
-    else delete machines[machine];
+    if (share) {
+      machines[machine] = {
+        cap: share.cap,
+        reserve: share.reserve,
+        ...(share.profile ? { profile: share.profile } : {}),
+        ...(share.pendingAssign ? { pendingAssign: true } : {}),
+      };
+    } else delete machines[machine];
     if (Object.keys(machines).length) rec.machines = machines;
     else delete rec.machines;
-    const why = checkProject(rec);
+    const why = checkProject(rec, { allowFinalFactory: allowFF });
     if (why) throw new Error(why);
     records[i] = rec;
     this.write(records);
     return rec as unknown as ProjectRecord;
   }
 
-  /** S3: the projects a machine is assigned to, each with its cap and reserve (archived ones left out: their cells are stopped). */
-  assignedTo(machine: string): { project: string; cap: number; reserve: number }[] {
-    const out: { project: string; cap: number; reserve: number }[] = [];
+  /** S3: the projects a machine is assigned to, each with its cap, reserve, and optional profile (archived ones left out: their cells are stopped). */
+  assignedTo(machine: string): { project: string; cap: number; reserve: number; profile?: 'light' | 'full'; pendingAssign?: boolean }[] {
+    const out: { project: string; cap: number; reserve: number; profile?: 'light' | 'full'; pendingAssign?: boolean }[] = [];
     for (const p of this.list()) {
       const m = p.machines?.[machine];
       if (p.builtIn || p.archived || !m) continue;
-      out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE });
+      out.push({
+        project: p.id,
+        cap: m.cap ?? PROJECT_CAP,
+        reserve: m.reserve ?? PROJECT_RESERVE,
+        ...(m.profile ? { profile: m.profile } : {}),
+        ...(m.pendingAssign ? { pendingAssign: true } : {}),
+      });
     }
     return out;
   }
@@ -322,9 +354,9 @@ export const CELL_ID_MAX = 22;
 const VM_RESERVED = new Set(['agent', 'ops', 'build', 'portal', 'cell', 'cells', 'vault', 'backup', 'health', 'update']);
 
 /** Why a new project cannot have this id as a cell, or undefined: the same rules as fff-cell's id_problem. */
-export function cellIdProblem(id: string): string | undefined {
+export function cellIdProblem(id: string, opts?: { allowFinalFactory?: boolean }): string | undefined {
   if (!PROJECT_ID.test(id)) return 'the id is a slug: 2-22 lowercase letters, digits and -';
-  if (id === HUB_PROJECT) return `${HUB_PROJECT} is reserved for the hub`;
+  if (id === HUB_PROJECT && !opts?.allowFinalFactory) return `${HUB_PROJECT} is reserved for the hub`;
   if (id.length > CELL_ID_MAX) return `the id is at most ${CELL_ID_MAX} characters`;
   if (VM_RESERVED.has(id) || id.endsWith('-agent')) return `"${id}" is a name the server keeps for itself`;
   return undefined;
@@ -341,7 +373,7 @@ export const CELL_SECRET = /^[0-9a-f]{64}$/;
  * mode 0600, in a folder of mode 0700. A file that holds anything else is refused, not replaced.
  */
 export function cellSecret(secretsDir: string, id: string): string {
-  if (!PROJECT_ID.test(id) || id === HUB_PROJECT) throw new Error(`no cell "${id.slice(0, 40)}"`);
+  if (!PROJECT_ID.test(id)) throw new Error(`no cell "${id.slice(0, 40)}"`);
   const dir = path.join(secretsDir, 'cells');
   const file = path.join(dir, id);
   const read = () => {
