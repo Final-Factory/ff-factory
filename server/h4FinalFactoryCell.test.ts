@@ -4,8 +4,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { checkState } from './store.ts';
 import { Vault } from './vault.ts';
-import { H4_REPORT, applyH4Split, joinH4Cell, planH4Split } from './h4FinalFactoryCell.ts';
+import { H4_REPORT, applyH4Split, h4CountsProblem, joinH4Cell, planH4Split } from './h4FinalFactoryCell.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
 
 function tmpDir(prefix: string): string {
@@ -39,47 +40,55 @@ function makeFixture(hubRoot: string) {
   const agyBundle = JSON.stringify({ v: 1, files: { '.gemini/oauth.json': Buffer.from('google-refresh-token').toString('base64') } });
   vault.add({ name: 'agy-ben', kind: 'antigravity', value: agyBundle, owner: 'ben' });
 
-  // Work items: 1 portal, 2 game
+  // Work items: 2 portal, 2 game; includes historical pruned session ref + cross-ledger ops ref
   fs.writeFileSync(
     path.join(data, 'work.json'),
     JSON.stringify({
       seq: 9000,
       items: [
-        { id: 'w8946', title: 'H4 portal work', status: 'active', ledger: 'portal', sessionIds: ['s-hub-w1'], notes: [{ text: 'n1' }], log: ['l1'] },
-        { id: 'w8950', title: 'Game bug fix', status: 'active', sessionIds: ['s-ff-w1'], notes: [{ text: 'n2' }, { text: 'n3' }], log: ['l2', 'l3'] },
+        { id: 'w8946', title: 'H4 portal work', status: 'active', ledger: 'portal', sessionIds: ['s-hub-w1', 's-pruned-old'], notes: [{ text: 'n1' }], log: ['l1'] },
+        { id: 'w8950', title: 'Game bug fix', status: 'active', sessionIds: ['s-ff-w1', 's-ops'], notes: [{ text: 'n2' }, { text: 'n3' }], log: ['l2', 'l3'] },
         { id: 'w8951', title: 'Shared historical', status: 'done', sessionIds: ['s-shared'], notes: [], log: [] },
         { id: 'w8952', title: 'Portal shared', status: 'done', ledger: 'portal', sessionIds: ['s-shared'], notes: [], log: [] },
       ],
     }),
   );
 
-  // State: sessions, orchestrator, machines
+  // Real state.json schema (server/store.ts Persisted: arrays of records with .id, kind: 'orchestrator' with orchestratorRole/portal)
   fs.writeFileSync(
     path.join(data, 'state.json'),
     JSON.stringify({
       orchestratorId: 's-disp',
-      sandboxes: { sb1: { id: 'sb1' } },
-      sessions: {
-        's-ops': { id: 's-ops', kind: 'ops' },
-        's-p-hub': { id: 's-p-hub', kind: 'personal', portal: true },
-        's-p-ff': { id: 's-p-ff', kind: 'personal', portal: false },
-        's-disp': { id: 's-disp', kind: 'dispatcher' },
-        's-hub-w1': { id: 's-hub-w1', kind: 'worker' },
-        's-ff-w1': { id: 's-ff-w1', kind: 'worker' },
-        's-shared': { id: 's-shared', kind: 'worker' },
-      },
-      machines: { beast: { id: 'beast', online: true, ssh: { host: '100.1.2.3', user: 'ben' } } },
+      sandboxes: [{ id: 'sb1' }],
+      sessions: [
+        { id: 's-ops', kind: 'ops' },
+        { id: 's-p-hub', kind: 'orchestrator', orchestratorRole: 'personal', portal: true },
+        { id: 's-p-ff', kind: 'orchestrator', orchestratorRole: 'personal' },
+        { id: 's-disp', kind: 'orchestrator', orchestratorRole: 'dispatcher' },
+        { id: 's-stand', kind: 'standing' },
+        { id: 's-hub-w1', kind: 'worker' },
+        { id: 's-ff-w1', kind: 'worker' },
+        { id: 's-shared', kind: 'worker' },
+      ],
+      standingAgents: [{ id: 'sa1' }],
+      delegations: [
+        { id: 'del-hub', workId: 'w8946' },
+        { id: 'del-ff', workId: 'w8950' },
+      ],
+      machines: [{ id: 'beast', online: true, ssh: { host: '100.1.2.3', user: 'ben' } }],
       settings: { heartbeatMinutes: 15, dismissedEvents: ['e1'] },
     }),
   );
 
-  // Transcripts
-  for (const sid of ['s-ops', 's-p-hub', 's-p-ff', 's-disp', 's-hub-w1', 's-ff-w1', 's-shared']) {
+  // Transcripts: plain .jsonl plus compressed .jsonl.gz and .jsonl.gz.tail
+  for (const sid of ['s-ops', 's-p-hub', 's-p-ff', 's-disp', 's-stand', 's-ff-w1', 's-shared']) {
     fs.writeFileSync(path.join(data, 'transcripts', `${sid}.jsonl`), `{"sid":"${sid}"}\n`);
   }
+  fs.writeFileSync(path.join(data, 'transcripts', 's-hub-w1.jsonl.gz'), 'gz-stub');
+  fs.writeFileSync(path.join(data, 'transcripts', 's-hub-w1.jsonl.gz.tail'), 'tail-stub');
 
-  // Timers & wakes
-  fs.writeFileSync(path.join(data, 'timers.json'), JSON.stringify({ timers: [{ id: 't1', sessionId: 's-p-hub' }, { id: 't2', sessionId: 's-p-ff' }] }));
+  // Timers (real TimerRecord.owner) & wakes
+  fs.writeFileSync(path.join(data, 'timers.json'), JSON.stringify({ timers: [{ id: 't1', owner: 's-p-hub' }, { id: 't2', owner: 's-p-ff' }] }));
   fs.writeFileSync(path.join(data, 'wakes.json'), JSON.stringify({ 's-hub-w1': { at: 1 }, 's-ff-w1': { at: 2 } }));
 
   // Reports
@@ -99,7 +108,7 @@ function makeFixture(hubRoot: string) {
 }
 
 describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --apply / --join)', () => {
-  it('dry-run writes nothing; --apply splits data, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', () => {
+  it('dry-run writes nothing; --apply splits real array-shaped state.json, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', () => {
     const base = tmpDir('ff-w8946-mig-');
     const hubRoot = path.join(base, 'hub');
     const ffRoot = path.join(base, 'ff-cell');
@@ -112,6 +121,14 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.deepEqual(dry.problems, []);
       assert.equal(dry.hub.work, 2);
       assert.equal(dry.ff.work, 2);
+      assert.equal(dry.hub.sessions, 4, 'ops + portal personal + hub worker + shared worker');
+      assert.equal(dry.ff.sessions, 5, 'ff personal + dispatcher + standing + ff worker + shared worker');
+      assert.deepEqual(dry.sharedHistoricalWorkers, ['s-shared']);
+      assert.deepEqual(dry.danglingHubSessions, []);
+      assert.deepEqual(dry.danglingFfSessions, []);
+      assert.deepEqual(dry.preExistingMissingSessions, ['s-pruned-old']);
+      assert.equal(dry.hub.timers, 1);
+      assert.equal(dry.ff.timers, 1);
       assert.equal(dry.hub.agyEntries, 1);
       assert.equal(dry.ff.agyEntries, 0);
       assert.equal(fs.existsSync(ffRoot), false, 'dry run must not create ffRoot');
@@ -122,6 +139,23 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.deepEqual(applied.problems, []);
       assert.ok(applied.backupDir && fs.existsSync(applied.backupDir));
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), true);
+
+      // Both hub and ff state.json must pass server/store.ts checkState (arrays of records with .id)
+      const hubStateAfter = JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'state.json'), 'utf8'));
+      const ffStateAfter = JSON.parse(fs.readFileSync(path.join(ffRoot, 'data', 'state.json'), 'utf8'));
+      assert.equal(checkState(hubStateAfter), undefined, 'hub state.json must pass checkState');
+      assert.equal(checkState(ffStateAfter), undefined, 'ff state.json must pass checkState');
+      assert.deepEqual(hubStateAfter.sessions.map((s: any) => s.id).sort(), ['s-hub-w1', 's-ops', 's-p-hub', 's-shared']);
+      assert.deepEqual(ffStateAfter.sessions.map((s: any) => s.id).sort(), ['s-disp', 's-ff-w1', 's-p-ff', 's-shared', 's-stand']);
+      assert.deepEqual(hubStateAfter.delegations.map((d: any) => d.id), ['del-hub']);
+      assert.deepEqual(ffStateAfter.delegations.map((d: any) => d.id), ['del-ff']);
+      assert.equal(ffStateAfter.machines[0].ssh, undefined, 'ff machine records must strip ssh');
+      assert.equal(ffStateAfter.machines[0].online, false);
+
+      // Compressed hub transcript (.jsonl.gz + .tail) stays on hub, not moved to ff cell
+      assert.equal(fs.existsSync(path.join(hubRoot, 'data', 'transcripts', 's-hub-w1.jsonl.gz')), true);
+      assert.equal(fs.existsSync(path.join(hubRoot, 'data', 'transcripts', 's-hub-w1.jsonl.gz.tail')), true);
+      assert.equal(fs.existsSync(path.join(ffRoot, 'data', 'transcripts', 's-hub-w1.jsonl.gz')), false);
 
       // Verify claude-lending.json untouched byte-for-byte
       const lendingShaAfter = createHash('sha256').update(fs.readFileSync(path.join(hubRoot, 'data', 'claude-lending.json'))).digest('hex');
@@ -166,10 +200,15 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
 
       const joined = joinH4Cell(hubRoot, ffRoot);
       assert.equal(joined.mergedWork, 6);
+      assert.equal(joined.mergedSessions, 8);
       assert.equal(joined.mergedVault, 3);
       assert.equal(joined.mergedReports, 2);
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', 'transcripts', 's-post-ff.jsonl')), true);
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false);
+
+      const joinedState = JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'state.json'), 'utf8'));
+      assert.equal(checkState(joinedState), undefined, 'joined state.json must pass checkState');
+      assert.equal(joinedState.machines[0].ssh.host, '100.1.2.3', 'joined hub keeps original machine ssh config');
 
       const joinedWork = JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'work.json'), 'utf8'));
       assert.equal(joinedWork.seq, 9005);
@@ -178,5 +217,12 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  it('h4CountsProblem still fails when a real dangling sessionId is reported', () => {
+    const c = { work: 1, workSeq: 1, notes: 0, logLines: 0, sessions: 1, transcripts: 0, timers: 0, wakes: 0, reports: 0, vaultEntries: 0, agyEntries: 0, apiKeys: 0, claudeLendingSha256: '' };
+    const zero = { ...c, work: 0, sessions: 0 };
+    const problems = h4CountsProblem(c, c, zero, [], ['s-missing'], [], [], [], []);
+    assert.ok(problems.some((p) => p.includes('dangling hub sessionIds: s-missing')));
   });
 });
