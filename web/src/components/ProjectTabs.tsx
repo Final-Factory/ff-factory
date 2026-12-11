@@ -303,6 +303,7 @@ export function ProjectDown() {
   // w8913: one sign-in covers every tab; a cell still taking this login in opens by itself in a few seconds.
   const opening = useStore((s) => s.opening);
   const tabs = useStore((s) => s.tabs);
+  const tabsCurrent = useStore((s) => s.tabsCurrent);
   const admin = useStore((s) => !!s.tabsAdmin);
   const portal = useStore((s) => !!s.tabsPortal);
   // w8984: a way on from here, never a dead end. Who has All projects goes back to it; the admin, who can see why the project
@@ -310,6 +311,14 @@ export function ProjectDown() {
   // wait or sign out.
   const all = !!tabs && (tabs.length >= 2 || portal);
   const fix = admin && portal;
+  const openAll = () => {
+    if (portal) {
+      setMasterOpen(false);
+      switchProject('/', false, tabsCurrent === 'portal' ? '#/' : '#/portal');
+    } else {
+      setMasterOpen(true);
+    }
+  };
   return (
     <div className="login" data-testid="project-down">
       <div className="login-card">
@@ -330,12 +339,20 @@ export function ProjectDown() {
         )}
         <div className="project-down-actions">
           {all && (
-            <button type="button" className="btn btn-outline" data-testid="project-down-all" onClick={() => setMasterOpen(true)}>
+            <button type="button" className="btn btn-outline" data-testid="project-down-all" onClick={openAll}>
               Back to All projects
             </button>
           )}
           {fix && !opening && (
-            <button type="button" className="btn btn-outline" data-testid="project-down-settings" onClick={() => setPortalSettingsOpen(true)}>
+            <button
+              type="button"
+              className="btn btn-outline"
+              data-testid="project-down-settings"
+              onClick={() => {
+                openAll();
+                setPortalSettingsOpen(true);
+              }}
+            >
               See why in portal settings
             </button>
           )}

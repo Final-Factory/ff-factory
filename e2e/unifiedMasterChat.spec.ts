@@ -28,7 +28,7 @@ test.describe('w9008 unified master (All projects) chat', () => {
     await expect(composer).toBeVisible();
     await composer.fill(ffMsg);
     await composer.press('Enter');
-    await expect(page.locator('.orch .transcript').getByText(ffMsg)).toBeVisible();
+    await expect(page.locator('.orch .transcript').getByText(ffMsg, { exact: true })).toBeVisible();
 
     // 2. Switch to All projects ("master") orchestrator.
     await page.getByTestId('project-tab-all').click();
@@ -49,14 +49,14 @@ test.describe('w9008 unified master (All projects) chat', () => {
     const masterComposer = page.locator('.orch .composer-input').first();
     await masterComposer.fill(masterMsg);
     await masterComposer.press('Enter');
-    await expect(page.locator('.orch .transcript').getByText(masterMsg)).toBeVisible();
+    await expect(page.locator('.orch .transcript').getByText(masterMsg, { exact: true })).toBeVisible();
     expect(routeApiCalled).toBe(0);
 
     // 5. Shared standard Sidebar (Orchestrator, Dispatcher, Overview, Computers) on desktop and phone drawer.
     const sidebar = await openSidebar(page);
-    await expect(sidebar.locator('.side-row', { hasText: 'Orchestrator' })).toBeVisible();
-    await expect(sidebar.locator('.side-row', { hasText: 'Dispatcher' })).toBeVisible();
-    await expect(sidebar.locator('.side-row', { hasText: 'Overview' })).toBeVisible();
+    await expect(sidebar.locator('.row', { hasText: 'Orchestrator' })).toBeVisible();
+    await expect(sidebar.locator('.row', { hasText: 'Dispatcher' })).toBeVisible();
+    await expect(sidebar.locator('.row', { hasText: 'Overview' })).toBeVisible();
     await expect(sidebar.getByText('Computers', { exact: true })).toBeVisible();
     if (isMobile(page)) {
       // Close drawer on phone to check main viewport overflow.
@@ -64,13 +64,13 @@ test.describe('w9008 unified master (All projects) chat', () => {
     } else {
       // Desktop >= 1280px shows Waiting on you panel beside the master orchestrator chat, identical to project tabs.
       const wide = await page.evaluate(() => window.innerWidth >= 1280);
-      if (wide) await expect(page.locator('.waiting-panel')).toBeVisible();
+      if (wide) await expect(page.getByTestId('waiting-panel')).toBeVisible();
     }
     await expectNoHorizontalOverflow(page);
 
     // 6. Switch back to Final Factory tab: master chat's message must NOT appear in Final Factory's chat.
     await page.getByTestId('project-tab-final-factory').click();
-    await expect(page.locator('.orch .transcript').getByText(ffMsg)).toBeVisible();
+    await expect(page.locator('.orch .transcript').getByText(ffMsg, { exact: true })).toBeVisible();
     await expect(page.locator('.orch .transcript').getByText(masterMsg)).toHaveCount(0);
   });
 });

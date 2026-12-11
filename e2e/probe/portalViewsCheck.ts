@@ -33,7 +33,7 @@ export async function portalViewsCheck(page: Page, o: { manages: boolean; still:
   };
 
   const side1 = await openSide();
-  await side1.locator('.side-row', { hasText: 'Dispatcher' }).click();
+  await side1.locator('.row', { hasText: 'Dispatcher' }).click();
   await expect(page).toHaveURL(/#\/portal\/dispatcher/);
   const pd = page.getByTestId('dispatcher-portal');
   await expect(pd).toBeVisible();

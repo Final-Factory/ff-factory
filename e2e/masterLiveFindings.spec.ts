@@ -73,7 +73,8 @@ const pinWidths = (page: Page) =>
 const openHub = async (page: Page) => {
   await page.goto('/');
   await page.getByTestId('project-tab-all').click();
-  await expect(page.getByTestId('master-view')).toBeVisible();
+  await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('[data-testid="master-view"], .orch').first()).toBeVisible();
 };
 
 const say = async (page: Page, text: string) => {

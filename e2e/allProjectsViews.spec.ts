@@ -49,7 +49,7 @@ test.describe('w8997 / w9008 All projects Dispatcher and Workers', () => {
 
     // All projects → Dispatcher (via the shared Sidebar): the portal's request only, and All projects stays the lit tab.
     const side1 = await openSidebar(page);
-    await side1.locator('.side-row', { hasText: 'Dispatcher' }).click();
+    await side1.locator('.row', { hasText: 'Dispatcher' }).click();
     await expect(page).toHaveURL(/\/#\/portal\/dispatcher$/);
     const pd = page.getByTestId('dispatcher-portal');
     await expect(pd).toBeVisible();
@@ -64,7 +64,7 @@ test.describe('w8997 / w9008 All projects Dispatcher and Workers', () => {
 
     // All projects → Overview / Workers (via the shared Sidebar): the portal request's worker only.
     const side2 = await openSidebar(page);
-    await side2.locator('.side-row', { hasText: 'Overview' }).click();
+    await side2.locator('.row', { hasText: 'Overview' }).click();
     await expect(page).toHaveURL(/\/#\/portal\/overview$/);
     await page.getByTestId('overview-mode-workers').click();
     const pw = page.getByTestId('portal-workers');
