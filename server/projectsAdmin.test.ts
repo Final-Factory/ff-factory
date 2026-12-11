@@ -85,8 +85,8 @@ test("cell requests: a request file per cell, 0600, replaced by a newer one; roo
   assert.deepEqual(cells.states(), { legal: { pending: 'create' } });
   cells.request({ action: 'archive', id: 'legal', name: 'Legal', port: 7412, publicUrl: 'https://hub.example/p/legal', by: 'ben' });
   assert.deepEqual(cells.states(), { legal: { pending: 'archive' } }, 'the newer request replaces the older');
-  assert.throws(() => cells.request({ action: 'create', id: 'final-factory', name: 'FF', port: 7413, publicUrl: 'x', by: 'ben' }), /no cell/);
   assert.throws(() => cells.request({ action: 'create', id: '../etc', name: 'x', port: 7413, publicUrl: 'x', by: 'ben' }), /no cell/);
+  assert.throws(() => cells.request({ action: 'create', id: 'BAD', name: 'x', port: 7413, publicUrl: 'x', by: 'ben' }), /no cell/);
 
   // Root takes the request and answers.
   fs.rmSync(file);

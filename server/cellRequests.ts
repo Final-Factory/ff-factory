@@ -5,7 +5,7 @@
 // running, and its request waits.
 import fs from 'node:fs';
 import path from 'node:path';
-import { HUB_PROJECT, PROJECT_ID } from './auth.ts';
+import { PROJECT_ID } from './auth.ts';
 
 export type CellAction = 'create' | 'archive';
 
@@ -20,6 +20,10 @@ export interface CellRequest {
   publicUrl: string;
   by: string;
   at: string;
+  /** w8946: optional per-cell systemd MemoryMax override (e.g. "1.5G"). */
+  memoryMax?: string;
+  /** w8946: optional flag to copy the hub's vault key on create. */
+  copyVaultKey?: boolean;
 }
 
 /** What root answered. */
@@ -53,8 +57,22 @@ export class CellRequests {
 
   /** Ask root to create (or repair and start) or archive a cell. A newer request for the same cell replaces an older one. */
   request(r: Omit<CellRequest, 'v' | 'at'> & { at?: Date }): CellRequest {
-    if (!PROJECT_ID.test(r.id) || r.id === HUB_PROJECT) throw new Error(`no cell "${r.id.slice(0, 40)}"`);
-    const req: CellRequest = { v: 1, action: r.action, id: r.id, name: r.name, port: r.port, publicUrl: r.publicUrl, by: r.by, at: (r.at ?? new Date()).toISOString() };
+    if (!PROJECT_ID.test(r.id)) throw new Error(`no cell "${r.id.slice(0, 40)}"`);
+    if (r.memoryMax !== undefined && !/^[0-9]+(?:\.[0-9]+)?[MG]$/.test(r.memoryMax)) {
+      throw new Error(`memoryMax "${String(r.memoryMax).slice(0, 32)}" must match <number>[M|G] (e.g. 1.5G)`);
+    }
+    const req: CellRequest = {
+      v: 1,
+      action: r.action,
+      id: r.id,
+      name: r.name,
+      port: r.port,
+      publicUrl: r.publicUrl,
+      by: r.by,
+      at: (r.at ?? new Date()).toISOString(),
+      ...(r.memoryMax ? { memoryMax: r.memoryMax } : {}),
+      ...(r.copyVaultKey ? { copyVaultKey: true } : {}),
+    };
     fs.mkdirSync(this.reqDir, { recursive: true, mode: 0o700 });
     const file = path.join(this.reqDir, `${r.id}.json`);
     const tmp = path.join(this.reqDir, `.${r.id}.json.tmp`);
