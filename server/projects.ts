@@ -34,7 +34,7 @@ export interface ProjectRecord {
   cell?: CellPlace;
   /** The GitHub login its workers push as, and the name of a vault entry in the project's own vault (§3.4); never a token. */
   github?: { login: string; token?: string };
-  /** The computers that take its work, each with a cap, a reserve, and optional profile ('light' | 'full', w8946). */
+  /** The computers that take its work, each with a cap, reserve, and optional full-profile / pending-assign flags (§5, §7, w8946). */
   machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean }>;
   createdBy?: string;
   createdAt?: string;
@@ -125,8 +125,8 @@ export function checkProject(p: unknown, opts?: { allowFinalFactory?: boolean })
     if (!isObj(p.machines)) return 'machines is an object of machine id to { cap, reserve }';
     for (const [id, m] of Object.entries(p.machines)) {
       if (!/^[\w-]{1,64}$/.test(id) || !isObj(m) || !count(m.cap) || !count(m.reserve)) return `machines.${id.slice(0, 40)}: { cap, reserve }, each a whole number`;
-      if (m.profile !== undefined && m.profile !== 'light' && m.profile !== 'full') return `machines.${id.slice(0, 40)}.profile: "light" or "full"`;
-      if (m.pendingAssign !== undefined && typeof m.pendingAssign !== 'boolean') return `machines.${id.slice(0, 40)}.pendingAssign: true or false`;
+      if (m.profile !== undefined && m.profile !== 'light' && m.profile !== 'full') return `machines.${id.slice(0, 40)}.profile must be "light" or "full"`;
+      if (m.pendingAssign !== undefined && typeof m.pendingAssign !== 'boolean') return `machines.${id.slice(0, 40)}.pendingAssign must be true or false`;
     }
   }
   if (p.createdBy !== undefined && typeof p.createdBy !== 'string') return 'createdBy is a login name';
@@ -293,19 +293,33 @@ export class Projects {
     return rec as unknown as ProjectRecord;
   }
 
-  /** S3: the projects a machine is assigned to, each with its cap, reserve, and optional profile (archived ones left out: their cells are stopped). */
-  assignedTo(machine: string): { project: string; cap: number; reserve: number; profile?: 'light' | 'full'; pendingAssign?: boolean }[] {
-    const out: { project: string; cap: number; reserve: number; profile?: 'light' | 'full'; pendingAssign?: boolean }[] = [];
+  /** w8946: the active project holding profile: 'full' on `machine`, if any. */
+  fullProfileProject(machine: string): string | undefined {
+    for (const p of this.list()) {
+      if (p.builtIn || p.archived) continue;
+      if (p.machines?.[machine]?.profile === 'full') return p.id;
+    }
+    return undefined;
+  }
+
+  /** S3/w8946: the projects a machine is assigned to (excluding pendingAssign, which attaches via onFullProfileHello). */
+  assignedTo(machine: string): { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] {
+    const out: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] = [];
     for (const p of this.list()) {
       const m = p.machines?.[machine];
-      if (p.builtIn || p.archived || !m) continue;
-      out.push({
-        project: p.id,
-        cap: m.cap ?? PROJECT_CAP,
-        reserve: m.reserve ?? PROJECT_RESERVE,
-        ...(m.profile ? { profile: m.profile } : {}),
-        ...(m.pendingAssign ? { pendingAssign: true } : {}),
-      });
+      if (p.builtIn || p.archived || !m || m.pendingAssign) continue;
+      out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}) });
+    }
+    return out;
+  }
+
+  /** w8946: assignments queued for `machine` while it was offline, to issue & send on its next welcome. */
+  pendingFor(machine: string): { project: string; cap: number; reserve: number; profile: 'light' | 'full' }[] {
+    const out: { project: string; cap: number; reserve: number; profile: 'light' | 'full' }[] = [];
+    for (const p of this.list()) {
+      const m = p.machines?.[machine];
+      if (p.builtIn || p.archived || !m?.pendingAssign) continue;
+      out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, profile: m.profile === 'full' ? 'full' : 'light' });
     }
     return out;
   }

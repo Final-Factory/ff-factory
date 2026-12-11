@@ -690,6 +690,32 @@ const cellProxy = cfg.cellMode
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
   machines.projectsFor = (id) => projects.assignedTo(id);
+  // w8946: when a machine reconnects advertising fullProfileChild, automatically issue credentials & send project_assign
+  // for any pending full-profile (or offline-queued) assignments on it.
+  machines.onFullProfileHello = (mid) => {
+    if (!cellProxy) return;
+    const pending = projects.pendingFor(mid);
+    if (!pending.length) return;
+    void (async () => {
+      for (const entry of pending) {
+        const cell = projects.cellOf(entry.project);
+        if (!cell) continue;
+        try {
+          const r = await cellProxy.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap: entry.cap });
+          const token = r.status === 200 ? (JSON.parse(r.body) as { token?: string }).token : undefined;
+          if (typeof token !== 'string' || !token) {
+            console.warn(`w8946: pendingAssign for ${mid} -> "${entry.project}": cell did not issue credential (${r.status || 'unreachable'})`);
+            continue;
+          }
+          machines.post(mid, { type: 'project_assign', project: entry.project, cap: entry.cap, reserve: entry.reserve, token, ...(entry.profile === 'full' ? { profile: entry.profile } : {}) });
+          projects.setMachine(entry.project, mid, { cap: entry.cap, reserve: entry.reserve, ...(entry.profile === 'full' ? { profile: entry.profile } : {}) });
+          console.log(`w8946: attached pending ${entry.profile}-profile assignment of ${mid} to "${entry.project}"`);
+        } catch (e) {
+          console.warn(`w8946: pendingAssign for ${mid} -> "${entry.project}" failed: ${(e as Error).message}`);
+        }
+      }
+    })();
+  };
   // w8913 S5a (§4.6): the hub's secret of each remote cell a machine runs, sent at each welcome of its daemon.
   machines.cellSecretsFor = (id) => projects.remoteOn(id).map((p) => ({ project: p.id, secret: cellSecret(secretsDirOf(configPath()), p.id) }));
   machines.childAlert = (machineId, project, ok, why) => {
@@ -2186,8 +2212,25 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
   const cap = shareOf(body.cap, PROJECT_CAP, 1, 'cap');
   const reserve = shareOf(body.reserve, Math.min(PROJECT_RESERVE, cap), 0, 'reserve');
   if (reserve > cap) throw new HttpError(400, `the reserve (${reserve}) is at most the cap (${cap})`);
-  const why = machines.childDaemonsRefusal(mid);
-  if (why) throw new HttpError(409, why);
+  if (body.profile !== undefined && body.profile !== 'light' && body.profile !== 'full') {
+    throw new HttpError(400, 'profile must be "light" or "full"');
+  }
+  const profile: 'light' | 'full' = body.profile === 'full' ? 'full' : 'light';
+  if (profile === 'full') {
+    const other = projects.fullProfileProject(mid);
+    if (other && other !== id) throw new HttpError(409, `machine ${mid} already has a full-profile project ("${other}")`);
+  }
+  const why = machines.childDaemonsRefusal(mid, profile);
+  if (why) {
+    // w8946: if the machine is enrolled but currently offline and profile === 'full', store pendingAssign so it
+    // seamlessly attaches on its next welcome (once it advertises fullProfileChild).
+    if (profile === 'full' && machines.hasMachine(mid) && !machines.isOnline(mid)) {
+      const p = projects.setMachine(id, mid, { cap, reserve, profile, pendingAssign: true });
+      console.log(`w8946: ${by} queued offline full-profile assignment of ${mid} to "${id}" (cap ${cap}, reserve ${reserve})`);
+      return { project: p, pendingAssign: true };
+    }
+    throw new HttpError(409, why);
+  }
   const r = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap });
   let token: string | undefined;
   try {
@@ -2206,13 +2249,13 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     }
   };
   try {
-    machines.post(mid, { type: 'project_assign', project: id, cap, reserve, token });
+    machines.post(mid, { type: 'project_assign', project: id, cap, reserve, token, ...(profile === 'full' ? { profile } : {}) });
   } catch (e) {
     throw new HttpError(409, `${(e as Error).message}; ${await revoke()}`);
   }
   let p: ProjectRecord;
   try {
-    p = projects.setMachine(id, mid, { cap, reserve });
+    p = projects.setMachine(id, mid, { cap, reserve, ...(profile === 'full' ? { profile } : {}) });
   } catch (e) {
     // The machine took it but the hub could not keep it (review of S3, item 3): the machine lets it go again.
     try {
@@ -2222,7 +2265,7 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     }
     throw new HttpError(400, `${(e as Error).message}; ${await revoke()}`);
   }
-  console.log(`w8913: ${by} assigned machine ${mid} to the project "${id}" (cap ${cap}, reserve ${reserve})`);
+  console.log(`w8913: ${by} assigned machine ${mid} to the project "${id}" (cap ${cap}, reserve ${reserve}${profile === 'full' ? ', profile full' : ''})`);
   return { project: p };
 });
 route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {

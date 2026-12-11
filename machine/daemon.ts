@@ -215,7 +215,7 @@ import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } 
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
-import { askAdmission, reportToParent, type MachineHolds } from './childAdmission.ts';
+import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
@@ -1297,6 +1297,14 @@ export class Daemon {
   /** w2443: what a pause ends here by itself: timed runs at once, every worker's tree, editor and player 90 s after it. */
   readonly pauseStop: PauseStop;
   /** Updates, restarts and unloads on the portal's word over this link (w1596, machine/selfUpdate.ts). */
+  /** w8946: hub sessions reported by parent on a shared root so child's LeftoverReaper spares them. */
+  private parentHubSessions = new Set<string>();
+  /** w8946: true while parent's HostGuard is growing Dev Drive; blocks new sandbox/editor starts in shared-root child. */
+  private parentDevDriveHold = false;
+  /** w8946: true when this daemon owns game sandboxes & Unity slots (false on parent while a full-profile child runs). */
+  private gameOwner(): boolean {
+    return !this.children?.hasFullProfile();
+  }
   readonly selfUpdate: SelfUpdater;
   /** How a restart over the link ends this process (its supervisor starts it again); tests replace it. */
   exitForRestart = () => {
@@ -1409,6 +1417,15 @@ export class Daemon {
         nodeArgs: hostNodeArgs(),
         version: readVersion(),
         holds: () => this.machineHolds(),
+        reportReply: () => ({
+          paused: this.pause.current(),
+          devDriveHold: !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
+          hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
+        }),
+        onFullProfileChange: (active) => {
+          log(`full-profile child ${active ? 'active: parent yielding game sandboxes and Unity slots' : 'inactive: parent resuming game sandboxes and Unity slots'}`);
+          if (!active) void this.pool.tick();
+        },
         send: (msg) => this.send(msg),
         log: (line) => log(line),
       });
@@ -1487,7 +1504,7 @@ export class Daemon {
       // A test's daemon (poolDeps given) shares no mailbox with a real one and never ends its process. Windows only: its
       // supervisor stops on DAEMON_YIELD_EXIT, where launchd or systemd would start the older one again, newest then, and
       // the two would take turns ending.
-      ...(poolDeps || process.platform !== 'win32' ? {} : { onNewerTwin: (pid: number) => this.yieldToNewer(pid) }),
+      ...(poolDeps || process.platform !== 'win32' ? {} : { onNewerTwin: (pid: number) => { if (this.gameOwner()) this.yieldToNewer(pid); } }),
     });
     // A test's daemon (poolDeps given) never kills real processes: its reaper sees none unless the test hands it deps.
     const reaperHands = {
@@ -1585,6 +1602,7 @@ export class Daemon {
       machineId: cfg.id,
       ...(cfg.root ? { root: cfg.root } : {}),
       scope: cfg.project ?? 'hub',
+      sparedSessions: () => this.parentHubSessions,
       procs: real ? () => pd.procs() : async () => [],
       envOf: (pids) => readEnvs(platform, pids),
       inspect: realInspect(platform),
@@ -3422,10 +3440,10 @@ export class Daemon {
     }
     // The sandboxes' editors (state, hang/crash watch), their git status, the disk guard and the idle-editor stop.
     // A first look at once: until it, the portal shows every sandbox's git as "not read yet" (and its editor stopped).
-    this.timers.push(setInterval(loopLabel('timer pool.tick', () => void this.pool.tick()), 30_000));
+    this.timers.push(setInterval(loopLabel('timer pool.tick', () => { if (this.gameOwner()) void this.pool.tick(); }), 30_000));
     // w7132: sample the boot each minute, so a clock step between lock reads cannot move the anchor later (pids.ts bootedAtMs).
     this.timers.push(setInterval(loopLabel('timer bootAnchor', () => void bootedAtMs()), 60_000));
-    void this.pool.tick();
+    if (this.gameOwner()) void this.pool.tick();
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.
     this.timers.push(setInterval(loopLabel('timer offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
@@ -4499,8 +4517,8 @@ export class Daemon {
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
       lightFolders: true,
-      // w8913 S3: it runs child daemons for the other projects the hub assigns this machine to (machine/childDaemons.ts).
-      ...(this.children ? { childDaemons: true } : {}),
+      // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
+      ...(this.children ? { childDaemons: true, fullProfileChild: true } : {}),
       // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
       ...(this.children ? { cellSecrets: true } : {}),
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
@@ -7691,13 +7709,29 @@ export class Daemon {
     return { ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.maxSessions, parentUsed: this.census().midTurn.length };
   }
 
-  /** w8913 S3: a child's census to its parent (and, once its cell welcomed it, that it is linked, on which version). */
+  /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
   private reportToParent(linked: boolean): void {
     const file = this.cfg.parentAdmission;
     if (!file) return;
     const counted = this.census().midTurn.map((a) => a.id);
-    void reportToParent(file, { counted, ...(linked ? { linked: true, version: readVersion() } : {}) }).then((ok) => {
-      if (!ok && linked) log("admission: the parent daemon did not take this child's report; it says so again in 15 s");
+    const liveEditors = this.cfg.sharedRoot ? this.pool.list().filter((s) => this.pool.editorUp(s.id)).length : undefined;
+    const liveSandboxWorkers = this.cfg.sharedRoot ? [...this.entries.values()].filter((e) => e.s.live && !!e.spec?.sandbox).length : 0;
+    const idleForGrow = this.cfg.sharedRoot ? liveEditors === 0 && liveSandboxWorkers === 0 : undefined;
+    void reportToParentFull(file, {
+      counted,
+      ...(linked ? { linked: true, version: readVersion() } : {}),
+      ...(idleForGrow !== undefined ? { idleForGrow } : {}),
+      ...(liveEditors !== undefined ? { unityEditors: liveEditors } : {}),
+    }).then((reply) => {
+      if (!reply) {
+        if (linked) log("admission: the parent daemon did not take this child's report; it says so again in 15 s");
+        return;
+      }
+      if (this.cfg.sharedRoot) {
+        if (reply.paused) this.pauseStop?.update(reply.paused.paused, reply.paused.detail ?? '');
+        if (reply.devDriveHold !== undefined) this.parentDevDriveHold = reply.devDriveHold;
+        if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
+      }
     });
   }
 
@@ -7721,6 +7755,7 @@ export class Daemon {
     // disk clean-up request's worker down to DISK_CLEANUP_FLOOR_GB (w3328: the worker sent to free the space was refused by it).
     const gate = spec.sandbox ? this.guard?.blockReason('agent', { diskCleanup: spec.diskCleanup === true }) : undefined;
     if (gate) return gate;
+    if (spec.sandbox && this.parentDevDriveHold) return 'this machine is growing its Dev Drive (parent hold); send again when it finishes';
     // An old agent host's tree still runs there (w799): the sandbox is not free until it is gone.
     const lingering = lingeringRefusal(spec.sandbox, sessionId, this.lingeringHosts());
     if (lingering) return lingering;
@@ -8116,7 +8151,7 @@ export class Daemon {
         return;
       // w8913 S3: the hub assigns this machine to another project, unassigns it, or says at a welcome which ones it has.
       case 'project_assign':
-        if (this.children) void this.children.assign(msg.project, msg.cap, msg.reserve, msg.token);
+        if (this.children) void this.children.assign(msg.project, msg.cap, msg.reserve, msg.token, msg.profile);
         else this.send({ type: 'project_rollout', project: msg.project, ok: false, why: 'this daemon runs no child daemons (a worker root install does)' });
         return;
       case 'project_unassign':
