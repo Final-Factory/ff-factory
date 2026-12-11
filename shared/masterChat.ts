@@ -1,6 +1,6 @@
 // The All projects view's page-side rules (docs/master-view.md), kept free of the page so `node --test` loads them:
 // how one project's read joins what the page already holds.
-import type { ForMe, ForMeCard, ForMeLine } from './forMe.ts';
+import type { ForMe, ForMeAnswer, ForMeCard, ForMeDecided, ForMeLine } from './forMe.ts';
 
 /** What the page holds of one project's reads (web/src/master.ts adds the tab's name and paths). */
 export interface HeldProject {
@@ -8,6 +8,10 @@ export interface HeldProject {
   chat: ForMeLine[];
   cards: ForMeCard[];
   recent: string[];
+  /** w9012: the permission answers the project's last read named (ForMe.answered). */
+  answered?: ForMeAnswer[];
+  /** w9012: the delegation requests decided lately (ForMe.decided). */
+  decided?: ForMeDecided[];
   error?: string;
   loaded: boolean;
 }
@@ -30,8 +34,10 @@ export function mergeRead<T extends HeldProject>(q: T, r: ForMe, keep: number): 
   const orchestrator = q.orchestrator?.id === r.orchestrator?.id && q.orchestrator?.status === r.orchestrator?.status && !q.orchestrator === !r.orchestrator ? q.orchestrator : r.orchestrator;
   const cards = sameJson(q.cards, r.cards) ? q.cards : r.cards;
   const recent = sameJson(q.recent, r.recent) ? q.recent : r.recent;
-  if (q.loaded && q.error === undefined && chat === q.chat && orchestrator === q.orchestrator && cards === q.cards && recent === q.recent) return q;
-  return { ...q, orchestrator, chat, cards, recent, loaded: true, error: undefined };
+  const answered = sameJson(q.answered ?? [], r.answered ?? []) ? q.answered : r.answered;
+  const decided = sameJson(q.decided ?? [], r.decided ?? []) ? q.decided : r.decided;
+  if (q.loaded && q.error === undefined && chat === q.chat && orchestrator === q.orchestrator && cards === q.cards && recent === q.recent && answered === q.answered && decided === q.decided) return q;
+  return { ...q, orchestrator, chat, cards, recent, answered, decided, loaded: true, error: undefined };
 }
 
 /** `q` after a read that failed: the same object when it already says so. */
@@ -298,8 +304,14 @@ export interface NoticeRef {
  * A notice's card in its project, as the project's cards stand now. `waiting`: the card is in Waiting on you (its key is
  * the one data-testid master-card-<project>-<key> uses), with the prompt a permission answers. `done`: nothing of it waits
  * on the person any more. Undefined: a notice that has no card (another person's message), or a project not read yet.
+ * w9012: a delegation that waits carries its id (it is approved from the notice). One that is done carries its `answer`
+ * (a permission allowed or denied, a delegation approved or rejected), `auto` for a delegation its agent's rules approved,
+ * and `by`, who answered when it was not the person, when its project still knows (ForMe.answered, ForMe.decided).
  */
-export type NoticeLink = { state: 'waiting'; key: string; permission?: { sessionId: string; requestId: string } } | { state: 'done' };
+export type NoticeAnswer = 'allow' | 'deny' | 'approve' | 'reject';
+export type NoticeLink =
+  | { state: 'waiting'; key: string; permission?: { sessionId: string; requestId: string }; delegation?: string }
+  | { state: 'done'; answer?: NoticeAnswer; auto?: true; by?: string };
 
 /** A permission notice comes a moment after its prompt: a prompt made this long after the notice is a later one. */
 export const PROMPT_SLACK_MS = 15_000;
@@ -310,8 +322,15 @@ export const PROMPT_SLACK_MS = 15_000;
  * that worker made by the notice's time (`at`) and after the worker's notice before it (`since`): a worker asks again after an
  * answer, and its older notice must not offer to answer the new prompt.
  */
-export function noticeLink(n: NoticeRef, cards: readonly ForMeCard[] | undefined, at: string, since?: string): NoticeLink | undefined {
+export function noticeLink(
+  n: NoticeRef,
+  cards: readonly ForMeCard[] | undefined,
+  at: string,
+  since?: string,
+  known: { answered?: readonly ForMeAnswer[]; decided?: readonly ForMeDecided[] } = {},
+): NoticeLink | undefined {
   if (!cards) return undefined;
+  const { answered, decided } = known;
   if (n.kind === 'worker-permission') {
     if (!n.sessionId) return undefined;
     const upTo = Date.parse(at) + PROMPT_SLACK_MS;
@@ -321,6 +340,12 @@ export function noticeLink(n: NoticeRef, cards: readonly ForMeCard[] | undefined
       const t = Date.parse(c.at);
       if (t <= upTo && t > from) return { state: 'waiting', key: c.key, permission: { sessionId: c.sessionId, requestId: c.requestId } };
     }
+    // w9012: how it was answered, the newest answer to a prompt of that worker in the same span.
+    for (let i = (answered?.length ?? 0) - 1; i >= 0; i--) {
+      const a = answered![i];
+      const t = Date.parse(a.at);
+      if (a.sessionId === n.sessionId && t <= upTo && t > from) return { state: 'done', answer: a.allow ? 'allow' : 'deny', ...(a.by ? { by: a.by } : {}) };
+    }
     return { state: 'done' };
   }
   if (n.kind === 'needs-you') {
@@ -329,7 +354,11 @@ export function noticeLink(n: NoticeRef, cards: readonly ForMeCard[] | undefined
   }
   if (n.kind === 'delegation-request' && n.requestId) {
     const c = cards.find((x) => x.kind === 'delegation' && x.delegationId === n.requestId);
-    return c ? { state: 'waiting', key: c.key } : { state: 'done' };
+    if (c?.kind === 'delegation') return { state: 'waiting', key: c.key, delegation: c.delegationId };
+    // w9012: how it was decided, when it was decided lately.
+    const d = decided?.find((x) => x.delegationId === n.requestId);
+    if (!d) return { state: 'done' };
+    return { state: 'done', answer: d.approved ? 'approve' : 'reject', ...(d.auto ? { auto: true } : {}), ...(d.by ? { by: d.by } : {}) };
   }
   return undefined;
 }

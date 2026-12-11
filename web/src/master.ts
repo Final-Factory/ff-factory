@@ -5,7 +5,7 @@
 import { useSyncExternalStore } from 'react';
 import { hub, projectApi } from './base';
 import type { ProjectTab } from './api';
-import type { ForMe, ForMeCard, ForMeLine } from '../../shared/forMe';
+import type { ForMe, ForMeAnswer, ForMeCard, ForMeDecided, ForMeLine } from '../../shared/forMe';
 import { FIRST_READ_CAP_MS, atWork, failedRead, legFor, mergeRead, opensAtLoad, readPace, settle, type PendingSend } from '../../shared/masterChat';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, type RouteAnswer } from '../../shared/masterRoute';
 
@@ -26,6 +26,10 @@ export interface MasterProject {
   chat: ForMeLine[];
   cards: ForMeCard[];
   recent: string[];
+  /** w9012: the permission answers its last read named (ForMe.answered), for an answered notice's words. */
+  answered?: ForMeAnswer[];
+  /** w9012: the delegation requests decided lately (ForMe.decided). */
+  decided?: ForMeDecided[];
   /** The last read failed: why, shown on that project's chip. */
   error?: string;
   loaded: boolean;
@@ -348,6 +352,16 @@ export async function answerAsk(id: string, sessionId: string, seq: number, choi
 export async function decidePermission(id: string, sessionId: string, requestId: string, allow: boolean): Promise<void> {
   const p = project(id);
   await call('POST', projectApi(p.base, `/sessions/${encodeURIComponent(sessionId)}/permission`), { requestId, allow });
+  void readOne(id, true);
+}
+
+/**
+ * w9012: a standing agent's delegation request approved in its project, through that project's own route (its own cookie
+ * checks the person there, w8913), as the Approve on the standing agent's page does (api.ts decideDelegation).
+ */
+export async function approveDelegation(id: string, delegationId: string): Promise<void> {
+  const p = project(id);
+  await call('POST', projectApi(p.base, `/delegations/${encodeURIComponent(delegationId)}/approve`), {});
   void readOne(id, true);
 }
 

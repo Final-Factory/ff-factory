@@ -287,6 +287,20 @@ it.
   longer waiting on you" (`…-done`) and offers nothing; a project not read yet draws neither. Every card carries
   `data-card="<pid>:<key>"`. An opened question's "What it is", "After the answer", "Pull requests", "Look at" and "The
   end of its last report" stand as small labels over their text (`labelParts`, shared/notices.ts).
+- **Approve a delegation, and say how a permission was answered (w9012, ben).** A delegation notice whose card waits
+  offers **Approve** (`…-answer-approve`) beside **Answer**: it posts to that project's own
+  `<base>/api/delegations/<id>/approve` (master.ts `approveDelegation`), so that project checks the person's own cookie
+  and records them as the approver, as the Approve on the standing agent's page does; rejecting with a reason stays on
+  the card. Once answered the row says how: "Allowed", "Denied", "Approved", "Rejected", with "by <name>" when someone
+  else answered, or "Approved automatically" (`…-done`, `data-answer="allow|deny|approve|reject"`). Each project's
+  `/api/for-me` sends `answered`, the worker permission prompts answered lately that were the person's to see (their own
+  workers', or answered by them), kept in the server's memory only (`PermissionAnswers`, server/forMePoll.ts: the last 200,
+  for 3 days), and `decided`, the delegations decided in the last 3 days, from the delegations themselves
+  (`decidedDelegations`); `noticeLink` matches one to a notice the way it matches a card. A permission answered before a
+  restart, or anything older, says "No longer waiting on you". **Answer**
+  has no chevron: beside an opened notice's fold mark, two alike chevrons said "open here" and "go there" the same way.
+  The portal owners' All projects chat (OrchestratorView since w9008) has none of these notice actions: its Waiting
+  panel answers them.
 - **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
   is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
   `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project

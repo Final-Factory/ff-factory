@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { Store } from './store.ts';
-import { ChatRead, WAITING_KEEP_MS, WaitingRead, forMe, onYouFrom, type WaitingInputs } from './forMePoll.ts';
+import { ChatRead, PermissionAnswers, WAITING_KEEP_MS, WaitingRead, decidedDelegations, forMe, onYouFrom, type WaitingInputs } from './forMePoll.ts';
 import { CHAT_TAIL, cardsOf, chatLines, recentTitles } from '../shared/forMe.ts';
 import { onYou } from '../shared/waiting.ts';
 import type { TranscriptEvent, WorkItem } from '../shared/types.ts';
@@ -341,4 +341,51 @@ test("w8945: the portal's entry answers its own ledger's requests, the project's
   const sources = { project: 'a-project', chat: new ChatRead(f.store), waiting: p.waiting, orchestratorOf: () => undefined };
   assert.deepEqual(forMe({ ...sources, portal: true }, ME, 0).recent, ['The title of w3']);
   assert.deepEqual(forMe(sources, ME, 0).recent, ['The title of w1']);
+});
+
+test('PermissionAnswers (w9012): each person reads only their own workers\' answers and their own, and old ones go', () => {
+  let now = Date.parse('2026-12-10T04:00:00Z');
+  const a = new PermissionAnswers(() => now);
+  a.record({ sessionId: 's1', requestId: 'r1', at: '2026-12-10T03:59:00Z', allow: true, by: { userId: 'Sam', displayName: 'Sam' }, audience: ['ben'] });
+  a.record({ sessionId: 's2', requestId: 'r2', at: '2026-12-10T03:59:30Z', allow: false, by: { userId: 'ben', displayName: 'Ben' }, audience: ['ben'] });
+  // Ben's worker answered by Sam names Sam; Ben's own answer names nobody.
+  assert.deepEqual(a.of('Ben'), [
+    { sessionId: 's1', requestId: 'r1', at: '2026-12-10T03:59:00Z', allow: true, by: 'Sam' },
+    { sessionId: 's2', requestId: 'r2', at: '2026-12-10T03:59:30Z', allow: false },
+  ]);
+  // Sam answered the first, so sees it; another person sees neither.
+  assert.deepEqual(a.of('sam').map((x) => x.requestId), ['r1']);
+  assert.deepEqual(a.of('juggler'), []);
+  now += 4 * 24 * 60 * 60_000;
+  assert.deepEqual(a.of('ben'), []);
+});
+
+test('forMe (w9012): answers only when there are some', () => {
+  const sources = { project: 'p', chat: { lines: () => [] } as never, waiting: { inputs: () => ({ sessions: [], work: [], delegations: [], reviewers: [] }) } as never, orchestratorOf: () => undefined };
+  const me = { userId: 'ben', displayName: 'Ben', role: 'owner' } as never;
+  assert.equal('answered' in forMe(sources, me, 0), false);
+  const answered = [{ sessionId: 's', requestId: 'r', at: '2026-12-10T04:00:00Z', allow: true }];
+  assert.deepEqual(forMe({ ...sources, answered: () => answered }, me, 0).answered, answered);
+});
+
+test('decidedDelegations (w9012): the delegations decided lately, how, and by whom unless the reader', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+  const base = { agentId: 'a', agentName: 'PR reviewer', title: 't', task: 't', createdAt: '2026-12-10T10:00:00Z' };
+  const ben = { userId: 'Ben', displayName: 'Ben' };
+  const sam = { userId: 'sam', displayName: 'Sam' };
+  const all = [
+    { ...base, id: 'd1', status: 'approved' as const, decidedAt: '2026-12-10T11:00:00Z', approvedBy: ben },
+    { ...base, id: 'd2', status: 'approved' as const, decidedAt: '2026-12-10T10:30:00Z', approvedBy: sam },
+    { ...base, id: 'd3', status: 'approved' as const, decidedAt: '2026-12-10T10:40:00Z', autoApproved: true },
+    { ...base, id: 'd4', status: 'rejected' as const, decidedAt: '2026-12-10T10:50:00Z' },
+    { ...base, id: 'd5', status: 'pending' as const },
+    // Older than the keep: left out.
+    { ...base, id: 'd6', status: 'approved' as const, decidedAt: '2026-12-01T10:00:00Z', approvedBy: sam },
+  ];
+  assert.deepEqual(decidedDelegations(all, 'ben', now), [
+    { delegationId: 'd2', approved: true, by: 'Sam' },
+    { delegationId: 'd3', approved: true, auto: true },
+    { delegationId: 'd4', approved: false },
+    { delegationId: 'd1', approved: true },
+  ]);
 });

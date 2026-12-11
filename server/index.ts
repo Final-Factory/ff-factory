@@ -62,7 +62,7 @@ import { routeMcp } from './mcp.ts';
 import { IMAGE_TYPES, SOCKET_PING_MS, WORK_PRIORITIES, asWorkPriority, priorityIndex, type WorkPriority, type ImageInput, type NotifyPrefs, type AnswerRequest, type ReactRequest, type SendMessageRequest } from '../shared/types.ts';
 import { isOpen } from './work.ts';
 import { CHAT_TAIL } from '../shared/forMe.ts';
-import { ChatRead, WaitingRead, forMe } from './forMePoll.ts';
+import { ChatRead, WaitingRead, decidedDelegations, forMe } from './forMePoll.ts';
 import { listImages, MEDIA_TYPE, openVideo, parseRange, readImage, VIDEO_FILE } from './images.ts';
 import { VideoPreviews } from './videoPreview.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1926,7 +1926,7 @@ route('GET', '/api/for-me', async (req, _p, url) => {
   // w8945: `?ledger=portal`, the portal's own entry (its ledger and the person's portal orchestrator), at the hub for who
   // holds the portal grant.
   const portal = forPortal(url, me.userId);
-  const sources = { project: portal ? PORTAL_ENTRY : (cfg.cellMode?.project ?? HUB_PROJECT), chat: forMeChat, waiting, orchestratorOf: (userId: string) => agents.orchestrators.personalOf(userId, portal)?.info, portal };
+  const sources = { project: portal ? PORTAL_ENTRY : (cfg.cellMode?.project ?? HUB_PROJECT), chat: forMeChat, waiting, orchestratorOf: (userId: string) => agents.orchestrators.personalOf(userId, portal)?.info, portal, answered: (userId: string) => agents.orchestrators.permissionAnswers.of(userId), decided: (userId: string) => decidedDelegations(store.delegations.values(), userId) };
   return forMe(sources, me, Number(url.searchParams.get('after') ?? 0));
 });
 /** w8945: whether a for-me call asks for the portal's own entry; refused to anyone without the portal grant, and in a cell. */
