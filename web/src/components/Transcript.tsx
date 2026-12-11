@@ -1,6 +1,6 @@
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Machine, PendingPermission, SessionInfo, StandingAgent, TranscriptEvent } from '../../../shared/types';
-import { NOTICE_TAG, parseNotice, type Notice, type NoticeKind } from '../../../shared/notices';
+import { labelParts, needsYouForPerson, NOTICE_TAG, parseNotice, type Notice, type NoticeKind } from '../../../shared/notices';
 import { parseReaction, reactionsByMessage } from '../../../shared/replies';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
@@ -947,7 +947,15 @@ function NoticeRow({ ev }: { ev: UserEv }) {
       {open && (
         <div className="notice-body">
           {n.answers && <AnsweredQuotes answers={n.answers} whose={n.toName && n.toName !== chat?.me?.displayName ? `${n.toName}'s` : 'your'} />}
-          {n.kind === 'worker-done' || n.kind === 'auto-finished' || n.kind === 'needs-you' ? <Markdown text={n.body ?? ev.text} /> : <div className="pre-wrap">{n.body ?? ev.text}</div>}
+          {/* w9011: a question reads as the All projects chat words it (shared/notices.ts needsYouForPerson): the person's
+              parts under their labels, not how its orchestrator is to ask it. */}
+          {n.kind === 'needs-you' && n.body ? (
+            <Markdown text={labelParts(needsYouForPerson(n.body))} />
+          ) : n.kind === 'worker-done' || n.kind === 'auto-finished' || n.kind === 'needs-you' ? (
+            <Markdown text={n.body ?? ev.text} />
+          ) : (
+            <div className="pre-wrap">{n.body ?? ev.text}</div>
+          )}
         </div>
       )}
       <Reactions seq={ev.seq} />
