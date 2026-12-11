@@ -84,6 +84,7 @@ import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_ME
 import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
 import { NOTICE_TAG, parseNotice } from '../shared/notices.ts';
 import { MD_IMAGE } from '../shared/imagePaths.ts';
+import { PermissionAnswers } from './forMePoll.ts';
 import { reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
@@ -867,6 +868,8 @@ export const DECISION_WORDS_MIN = 4;
 export class Orchestrators {
   private readonly d: OrchestratorsDeps;
   readonly now: () => Date;
+  /** w9012: the workers' permission prompts people answered lately, for the All projects chat (GET /api/for-me). */
+  readonly permissionAnswers = new PermissionAnswers();
   /** Per personal orchestrator: its filings since its person last wrote. */
   private readonly filed = new Map<string, number>();
   /** w1867: the last message each orchestrator got from its timers, so a turn it opened is known, and which timers sent it. */
@@ -10606,7 +10609,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const access = permissionAccess({ userId: by.userId, role: this.d.identity.get(by.userId)?.role }, s.info, audience);
     const asked = s.info.pendingPermissions.find((p) => p.requestId === requestId);
     if (!s.decide(requestId, allow, message)) throw new PermissionAnswerRefused(404, 'no such pending request');
-    if (asked) this.permissionAnswered(by, s.info, asked, allow, access);
+    if (asked) {
+      this.permissionAnswers.record({ sessionId: s.info.id, requestId, at: asked.createdAt, allow, by, audience: audience.map((r) => r.userId) });
+      this.permissionAnswered(by, s.info, asked, allow, access);
+    }
   }
 
   /**

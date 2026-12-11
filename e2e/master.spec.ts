@@ -391,35 +391,48 @@ test('a notice in the All projects chat reads as a sentence, and opens to the pe
  * leads to its answer. A question's Answer brings its card into view, marked for a moment (on a phone, the Waiting pane
  * first); a permission is allowed or denied from the row itself, through that project's own route.
  */
-test('a notice in the All projects chat leads to its answer: Answer to the card, Allow and Deny on a permission', async ({ page }, info) => {
+test('a notice in the All projects chat leads to its answer: Answer to the card, Allow and Deny on a permission, Approve on a delegation', async ({ page }, info) => {
   const NEEDS_YOU =
     '[needs you] w8013 "Google sign-in for the agy accounts"\nWhat it is: The agy accounts sign in with Google.\n\n' +
     'Question (its worker 6d1c0a52 stopped and waits on Ben):\n\nSign in at accounts.google.com with the agy account, then say "done".';
   const PERMISSION = (sid: string) =>
     `[worker update] agent "Skip a removed station on load" (session ${sid}) (requested by Ben) in sandbox beast/agent4 is waiting for permission to use Bash with ` +
     '{"command":"git push origin HEAD:beta","description":"Push the fix to the beta branch"}. You cannot approve it; tell the user it needs them (the approval card is in that sandbox\'s panel).';
+  const DELEGATION = '[standing agent] "PR reviewer" asks for work (delegation request dl-77): "Fix the flaky login test". It waits for J\'s approval.';
   const t0 = Date.now() - 60 * 60_000;
   const at = (min: number) => new Date(t0 + min * 60_000).toISOString();
   const FF = [
     { seq: 1, at: at(0), from: 'notice', text: NEEDS_YOU },
     { seq: 2, at: at(2), from: 'notice', text: PERMISSION('5c9e2a71') },
     { seq: 3, at: at(3), from: 'notice', text: PERMISSION('7d00aa01') },
+    { seq: 4, at: at(4), from: 'notice', text: PERMISSION('8e11bb02') },
+    { seq: 5, at: at(5), from: 'notice', text: DELEGATION },
   ];
   // Filler so the card for w8013 sits below the fold of the Waiting list.
   const work = (id: string, title: string) => ({ id, title, status: 'open', priority: 2, brief: '', requestedBy: { userId: JUGGLER, displayName: 'J' } });
   const wait = (id: string, title: string, min: number) => ({ kind: 'wait', key: id, at: at(min), holds: true, ask: 'answer', mine: true, on: ['you'], text: `${title}?`, w: { ...work(id, title), question: `${title}?` } });
   const FILL = Array.from({ length: 8 }, (_, i) => wait(`w90${i}`, `Filler question ${i}`, 0));
-  const CARDS = [
+  // w9012: the delegation waits until it is approved; the permission of seq 4 was denied by another person.
+  let approved = false;
+  const CARDS = () => [
     ...FILL,
     wait('w8013', 'Google sign-in for the agy accounts', 0),
     { kind: 'permission', key: 'p:perm-1', at: at(2), holds: true, sessionId: '5c9e2a71', requestId: 'perm-1' },
     { kind: 'permission', key: 'p:perm-2', at: at(3), holds: true, sessionId: '7d00aa01', requestId: 'perm-2' },
+    ...(approved ? [] : [{ kind: 'delegation', key: 'd:dl-77', at: at(5), holds: true, delegationId: 'dl-77' }]),
   ];
+  const ANSWERED = [{ sessionId: '8e11bb02', requestId: 'perm-3', at: at(4), allow: false, by: 'Sam' }];
   await page.route(/\/api\/for-me/, (route) => {
     const u = new URL(route.request().url());
     const after = Number(u.searchParams.get('after') ?? 0);
     const wg = u.pathname.includes('/p/wingman/');
-    return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: 'o', status: 'idle' }, chat: wg ? [] : FF.filter((l) => l.seq > after), cards: wg ? [] : CARDS, recent: [] } });
+    return route.fulfill({ json: { project: wg ? 'wingman' : 'final-factory', orchestrator: { id: 'o', status: 'idle' }, chat: wg ? [] : FF.filter((l) => l.seq > after), cards: wg ? [] : CARDS(), recent: [], ...(wg ? {} : { answered: ANSWERED }), ...(wg || !approved ? {} : { decided: [{ delegationId: 'dl-77', approved: true }] }) } });
+  });
+  const approvals: string[] = [];
+  await page.route(/\/api\/delegations\/[^/]+\/approve$/, async (route) => {
+    approvals.push(new URL(route.request().url()).pathname);
+    approved = true;
+    await route.fulfill({ json: { id: 'dl-77', status: 'approved' } });
   });
   const decided: { url: string; body: { requestId: string; allow: boolean } }[] = [];
   await page.route(/\/api\/sessions\/[^/]+\/permission$/, async (route) => {
@@ -435,6 +448,10 @@ test('a notice in the All projects chat leads to its answer: Answer to the card,
   const go = page.getByTestId('master-line-final-factory-1-answer-go');
   await expect(go).toHaveText(/Answer/);
   await expect(page.getByTestId('master-line-final-factory-1-done')).toHaveCount(0);
+  // w9012: opened, the question shows one chevron (its fold mark), not a second one on Answer, which says where it goes.
+  await page.getByTestId('master-line-final-factory-1').locator('summary').click();
+  await expect(page.getByTestId('master-line-final-factory-1').locator('.master-notice-body')).toBeVisible();
+  await expect(go.locator('svg')).toHaveCount(0);
   await go.click();
   const card = page.getByTestId('master-card-final-factory-w8013');
   if (phone) await expect(page.getByTestId('master-waiting-switch')).toHaveAttribute('aria-selected', 'true');
@@ -456,6 +473,22 @@ test('a notice in the All projects chat leads to its answer: Answer to the card,
   await expect.poll(() => decided.length).toBe(2);
   expect(decided[1].url).toMatch(/\/api\/sessions\/7d00aa01\/permission$/);
   expect(decided[1].body).toMatchObject({ requestId: 'perm-2', allow: false });
+
+  // w9012: a permission answered elsewhere says how, and by whom, with nothing offered.
+  const denied = page.getByTestId('master-line-final-factory-4-done');
+  await expect(denied).toHaveText('Denied by Sam');
+  await expect(denied).toHaveAttribute('data-answer', 'deny');
+  await expect(page.getByTestId('master-line-final-factory-4-answer')).toHaveCount(0);
+
+  // w9012: a delegation is approved from its row, through that project's own route, and then says it was approved.
+  const deleg = page.getByTestId('master-line-final-factory-5-answer');
+  await expect(deleg.getByRole('button')).toHaveText(['Approve', 'Answer']);
+  await page.getByTestId('master-line-final-factory-5-answer-approve').click();
+  await expect.poll(() => approvals).toEqual(['/api/delegations/dl-77/approve']);
+  await expect(page.getByText('Approved in Final Factory.').first()).toBeVisible();
+  await expect(page.getByTestId('master-line-final-factory-5-done')).toHaveText('Approved');
+  await expect(page.getByTestId('master-line-final-factory-5-done')).toHaveAttribute('data-answer', 'approve');
+  await expect(deleg).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 });
 

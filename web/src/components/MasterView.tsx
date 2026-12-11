@@ -4,11 +4,11 @@ import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import { LINE_MAX, type ForMeCard, type ForMeLine } from '../../../shared/forMe';
 import type { ImageRef } from '../../../shared/types';
-import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnswers, noticeLink, stillReading, stillWaiting, unreadNote, unreadSentence, waitingNone, type NoticeLink, type PendingSend } from '../../../shared/masterChat';
+import { andList, atWork, linePhase, masterPlaceholder, masterStarters, noneAnswers, noticeLink, stillReading, stillWaiting, unreadNote, unreadSentence, waitingNone, type NoticeAnswer as AnswerKind, type NoticeLink, type PendingSend } from '../../../shared/masterChat';
 import { portalLean, type RouteAnswer } from '../../../shared/masterRoute';
 import { labelParts, needsYouForPerson, parseNotice, type Notice } from '../../../shared/notices';
 import { projectApi } from '../base';
-import { aimSend, answerAsk, beginSend, decideIntake, decidePermission, dropSend, readAll, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
+import { aimSend, answerAsk, approveDelegation, beginSend, decideIntake, decidePermission, dropSend, readAll, readWholeLine, routeMessage, sendTo, setAddingProject, setMasterOpen, setProjects, startPolling, useAddingProject, useMaster, type MasterProject } from '../master';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
 import { refreshTabs, startReply, switchProject, toast, toastError, useStore } from '../store';
@@ -183,7 +183,7 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
       const worker = n.kind === 'worker-permission' && n.sessionId ? `${p.id}:${n.sessionId}` : '';
       const since = worker ? asked.get(worker) : undefined;
       if (worker) asked.set(worker, l.at);
-      const link = noticeLink(n, p.loaded ? p.cards : undefined, l.at, since);
+      const link = noticeLink(n, p.loaded ? p.cards : undefined, l.at, since, p);
       if (link) out.set(`${p.id}:${l.seq}`, linkWords(link));
     }
     return out;
@@ -851,8 +851,8 @@ function MasterNotice({
     </details>
     {/* w8979: what it stood for is settled: said under it, and nothing offered. */}
     {card?.state === 'done' && (
-      <div className="master-notice-done" data-testid={`${testId}-done`}>
-        <Icon name="check" size={12} /> No longer waiting on you
+      <div className="master-notice-done" data-testid={`${testId}-done`} data-answer={card.answer}>
+        <Icon name={card.answer === 'deny' || card.answer === 'reject' ? 'x' : 'check'} size={12} /> {doneWords(card)}
       </div>
     )}
     {card?.state === 'waiting' && <NoticeAnswer pid={pid} pname={pname} link={card} onAnswer={onAnswer} testId={`${testId}-answer`} />}
@@ -869,17 +869,25 @@ function noticeOf(l: ForMeLine): Notice {
 }
 
 /** A notice's link as plain words for MasterLine's memo, and back. */
-const linkWords = (k: NoticeLink) => (k.state === 'done' ? 'done' : ['waiting', k.key, k.permission?.sessionId ?? '', k.permission?.requestId ?? ''].join('\t'));
-function wordsLink(s: string): NoticeLink {
-  if (s === 'done') return { state: 'done' };
-  const [, key, sessionId, requestId] = s.split('\t');
-  return { state: 'waiting', key, ...(sessionId && requestId ? { permission: { sessionId, requestId } } : {}) };
+const linkWords = (k: NoticeLink) => JSON.stringify(k);
+const wordsLink = (s: string) => JSON.parse(s) as NoticeLink;
+
+/**
+ * w9012: what an answered notice says. A permission says how it was answered, a delegation how it was decided, and who
+ * answered when it was not the person ("Allowed", "Denied by Sam", "Approved automatically"): "No longer waiting on
+ * you" alone left it unsaid once the toast had gone (ben; a fresh critic found the same of an approved delegation).
+ */
+const ANSWER_WORDS: Record<AnswerKind, string> = { allow: 'Allowed', deny: 'Denied', approve: 'Approved', reject: 'Rejected' };
+function doneWords(k: Extract<NoticeLink, { state: 'done' }>): string {
+  if (!k.answer) return 'No longer waiting on you';
+  return `${ANSWER_WORDS[k.answer]}${k.auto ? ' automatically' : k.by ? ` by ${k.by}` : ''}`;
 }
 
 /**
  * What a notice that still waits offers (w8979), under its row: a permission's Allow and Deny, through its project's own
  * route (master.ts decidePermission), or "Answer", which brings its card in Waiting on you into view. A fresh critic found
- * both rows with nothing to press and no way to their answer.
+ * both rows with nothing to press and no way to their answer. w9012: a delegation also offers Approve, through its
+ * project's own route (master.ts approveDelegation); rejecting it, with a reason, stays on its card.
  */
 function NoticeAnswer({ pid, pname, link, onAnswer, testId }: { pid: string; pname: string; link: Extract<NoticeLink, { state: 'waiting' }>; onAnswer: (pid: string, key: string) => void; testId: string }) {
   const [busy, setBusy] = useState(false);
@@ -907,10 +915,30 @@ function NoticeAnswer({ pid, pname, link, onAnswer, testId }: { pid: string; pna
       </div>
     );
   }
+  const delegation = link.delegation;
+  const approve = async () => {
+    if (!delegation) return;
+    setBusy(true);
+    try {
+      await approveDelegation(pid, delegation);
+      // Stays pressed: the next read of the project shows the row answered.
+      toast(`Approved in ${pname}.`);
+    } catch (e) {
+      setBusy(false);
+      toast(`${pname}: ${(e as Error).message}`, 'error');
+    }
+  };
+  // w9012: no chevron on Answer. Under a notice's fold mark, two alike chevrons said "open here" and "go there" the same
+  // way (a critic); its words say where it goes.
   return (
-    <div className="master-notice-act" data-testid={testId}>
-      <button type="button" className="btn btn-sm btn-outline" onClick={() => onAnswer(pid, link.key)} title="Show its card in Waiting on you" data-testid={`${testId}-go`}>
-        Answer <Icon name="chevron" size={12} />
+    <div className="master-notice-act" role={delegation ? 'group' : undefined} aria-label={delegation ? 'Answer the delegation' : undefined} data-testid={testId}>
+      {delegation && (
+        <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void approve()} data-testid={`${testId}-approve`}>
+          <Icon name="check" size={13} /> Approve
+        </button>
+      )}
+      <button type="button" className="btn btn-sm btn-outline" disabled={busy} onClick={() => onAnswer(pid, link.key)} title="Show its card in Waiting on you" data-testid={`${testId}-go`}>
+        Answer
       </button>
     </div>
   );

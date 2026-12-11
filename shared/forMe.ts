@@ -55,7 +55,43 @@ export interface ForMe {
   cards: ForMeCard[];
   /** The titles of their newest open requests here, for the router (docs/master-view.md §3). */
   recent: string[];
+  /**
+   * w9012: the workers' permission prompts answered lately here that were the person's to see (their own workers', or
+   * answered by them), newest last, so an answered notice says whether it was allowed or denied. Kept in the server's
+   * memory only (ANSWERS_KEPT, ANSWER_KEEP_MS): after a restart an answered notice says only that it no longer waits.
+   */
+  answered?: ForMeAnswer[];
+  /**
+   * w9012: the standing agents' delegation requests decided here lately (ANSWER_KEEP_MS, at most ANSWERS_KEPT), newest last,
+   * so a delegation notice says whether it was approved or rejected. From the delegations themselves: kept across restarts.
+   */
+  decided?: ForMeDecided[];
 }
+
+/** One delegation request decided (w9012). */
+export interface ForMeDecided {
+  delegationId: string;
+  approved: boolean;
+  /** Approved by its agent's auto-approve rules, not a person. */
+  auto?: boolean;
+  /** Who approved it, unless it was the person who reads it. */
+  by?: string;
+}
+
+/** One permission prompt of a worker, answered by a person (w9012). */
+export interface ForMeAnswer {
+  sessionId: string;
+  requestId: string;
+  /** When the prompt was made (its card's `at`), matched to a notice the way its card is (shared/masterChat.ts noticeLink). */
+  at: string;
+  allow: boolean;
+  /** Who answered, unless it was the person who reads it. */
+  by?: string;
+}
+
+/** How many answers one project keeps, and for how long (w9012). */
+export const ANSWERS_KEPT = 200;
+export const ANSWER_KEEP_MS = 3 * 24 * 60 * 60_000;
 
 /** At most this many chat lines per answer; the page asks again from the last one's seq. */
 export const CHAT_MAX = 50;
