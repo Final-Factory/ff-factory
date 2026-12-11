@@ -1,4 +1,5 @@
 import { describe, it } from 'node:test';
+import { Projects } from '../server/projects.ts';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -161,6 +162,31 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
     } finally {
       await children.stopAll();
       fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('Projects tracks profile: full, enforces one full-profile project per machine, and queues offline pendingAssign', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-h4-pr6-proj-'));
+    try {
+      const projects = new Projects(dir, () => 'Final Factory');
+      projects.add({ id: 'wingman', name: 'Wingman', by: 'ben' });
+      projects.add({ id: 'other', name: 'Other', by: 'ben' });
+
+      // Queue an offline full-profile assignment
+      projects.setMachine('wingman', 'beast', { cap: 4, reserve: 2, profile: 'full', pendingAssign: true });
+      assert.equal(projects.fullProfileProject('beast'), 'wingman');
+      assert.deepEqual(projects.assignedTo('beast'), []);
+      assert.deepEqual(projects.pendingFor('beast'), [{ project: 'wingman', cap: 4, reserve: 2, profile: 'full' }]);
+
+      // Refuses a second full-profile project on the same machine
+      assert.throws(() => projects.setMachine('other', 'beast', { cap: 2, reserve: 1, profile: 'full' }), /already has a full-profile project/);
+
+      // Clearing pendingAssign moves it from pendingFor into assignedTo with profile: 'full'
+      projects.setMachine('wingman', 'beast', { cap: 4, reserve: 2, profile: 'full' });
+      assert.deepEqual(projects.pendingFor('beast'), []);
+      assert.deepEqual(projects.assignedTo('beast'), [{ project: 'wingman', cap: 4, reserve: 2, profile: 'full' }]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -34,8 +34,8 @@ export interface ProjectRecord {
   cell?: CellPlace;
   /** The GitHub login its workers push as, and the name of a vault entry in the project's own vault (§3.4); never a token. */
   github?: { login: string; token?: string };
-  /** The computers that take its work, each with a cap and a reserve (§5, §7). */
-  machines?: Record<string, { cap?: number; reserve?: number }>;
+  /** The computers that take its work, each with a cap, reserve, and optional full-profile / pending-assign flags (§5, §7, w8946). */
+  machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean }>;
   createdBy?: string;
   createdAt?: string;
   /**
@@ -125,6 +125,8 @@ export function checkProject(p: unknown): string | undefined {
     if (!isObj(p.machines)) return 'machines is an object of machine id to { cap, reserve }';
     for (const [id, m] of Object.entries(p.machines)) {
       if (!/^[\w-]{1,64}$/.test(id) || !isObj(m) || !count(m.cap) || !count(m.reserve)) return `machines.${id.slice(0, 40)}: { cap, reserve }, each a whole number`;
+      if (m.profile !== undefined && m.profile !== 'light' && m.profile !== 'full') return `machines.${id.slice(0, 40)}.profile must be "light" or "full"`;
+      if (m.pendingAssign !== undefined && typeof m.pendingAssign !== 'boolean') return `machines.${id.slice(0, 40)}.pendingAssign must be true or false`;
     }
   }
   if (p.createdBy !== undefined && typeof p.createdBy !== 'string') return 'createdBy is a login name';
@@ -249,15 +251,25 @@ export class Projects {
    * S3 (§5, §7): assign a machine to a project with its cap and reserve, or unassign it (`null`). Never Final Factory's: its
    * machines are every enrolled one, and its daemons are the parents.
    */
-  setMachine(id: string, machine: string, share: { cap: number; reserve: number } | null): ProjectRecord {
+  setMachine(id: string, machine: string, share: { cap: number; reserve: number; profile?: 'light' | 'full'; pendingAssign?: boolean } | null): ProjectRecord {
     if (id === HUB_PROJECT) throw new Error(`${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
+    if (share?.profile === 'full') {
+      const other = this.fullProfileProject(machine);
+      if (other && other !== id) throw new Error(`machine ${machine} already has a full-profile project ("${other}")`);
+    }
     const records = this.raw();
     const i = records.findIndex((r) => isObj(r) && r.id === id);
     if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
     const rec = { ...(records[i] as Record<string, unknown>) };
     const machines = { ...(isObj(rec.machines) ? (rec.machines as Record<string, unknown>) : {}) };
-    if (share) machines[machine] = { cap: share.cap, reserve: share.reserve };
-    else delete machines[machine];
+    if (share) {
+      machines[machine] = {
+        cap: share.cap,
+        reserve: share.reserve,
+        ...(share.profile === 'full' ? { profile: 'full' } : {}),
+        ...(share.pendingAssign ? { pendingAssign: true } : {}),
+      };
+    } else delete machines[machine];
     if (Object.keys(machines).length) rec.machines = machines;
     else delete rec.machines;
     const why = checkProject(rec);
@@ -267,13 +279,33 @@ export class Projects {
     return rec as unknown as ProjectRecord;
   }
 
-  /** S3: the projects a machine is assigned to, each with its cap and reserve (archived ones left out: their cells are stopped). */
-  assignedTo(machine: string): { project: string; cap: number; reserve: number }[] {
-    const out: { project: string; cap: number; reserve: number }[] = [];
+  /** w8946: the active project holding profile: 'full' on `machine`, if any. */
+  fullProfileProject(machine: string): string | undefined {
+    for (const p of this.list()) {
+      if (p.builtIn || p.archived) continue;
+      if (p.machines?.[machine]?.profile === 'full') return p.id;
+    }
+    return undefined;
+  }
+
+  /** S3/w8946: the projects a machine is assigned to (excluding pendingAssign, which attaches via onFullProfileHello). */
+  assignedTo(machine: string): { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] {
+    const out: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] = [];
     for (const p of this.list()) {
       const m = p.machines?.[machine];
-      if (p.builtIn || p.archived || !m) continue;
-      out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE });
+      if (p.builtIn || p.archived || !m || m.pendingAssign) continue;
+      out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile === 'full' ? { profile: 'full' as const } : {}) });
+    }
+    return out;
+  }
+
+  /** w8946: assignments queued for `machine` while it was offline, to issue & send on its next welcome. */
+  pendingFor(machine: string): { project: string; cap: number; reserve: number; profile: 'light' | 'full' }[] {
+    const out: { project: string; cap: number; reserve: number; profile: 'light' | 'full' }[] = [];
+    for (const p of this.list()) {
+      const m = p.machines?.[machine];
+      if (p.builtIn || p.archived || !m?.pendingAssign) continue;
+      out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, profile: m.profile === 'full' ? 'full' : 'light' });
     }
     return out;
   }
