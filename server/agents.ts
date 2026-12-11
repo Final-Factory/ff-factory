@@ -836,6 +836,12 @@ export class Agents {
    * `askerSession`. Wired by index.ts on the hub only.
    */
   askProject?: (a: { username: string; displayName: string; askerSession: string; project: string; question: string }) => Promise<string>;
+  /**
+   * w9008: route_to_project, routing one or more parts of a person's message from their master ("All projects")
+   * orchestrator at the hub to the same person's own orchestrator in a target project; answers at once and relays the
+   * initial reply as a `[routed reply <id>]` line. Wired by index.ts on the hub only.
+   */
+  routeToProject?: (a: { username: string; displayName: string; askerSession: string; askerPortal: boolean; project: string; message: string; personWords?: string }) => Promise<string>;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
   extraStatusLines?: () => string[];
   /**
@@ -11337,6 +11343,30 @@ ${w.repo ?? ''}
         }),
       ),
       tool(
+        'route_to_project',
+        "Route a message (or one part of a multi-part message) from your person in the master (\"All projects\") chat to their own orchestrator in one of their target projects (w9008). Call this once per target project when your person's message belongs to or includes work for one or more projects (e.g. Final Factory, Wingman, Lens Scout): that project's orchestrator receives it to act on (file work, update requests, answer) and its reply comes back as a `[routed reply <id>]` line. Use `ask_project` instead when you only need a read-only fact without changing anything, and use `request_work` directly here for portal-wide work on FF Factory itself.",
+        {
+          project: z.string().min(2).max(64).describe("The target project id or name, e.g. \"final-factory\" or \"wingman\" (portal_action GET /api/projects lists your person's projects)."),
+          message: z.string().min(1).max(6000).describe('The self-contained instruction or part of the message for that project orchestrator to act on.'),
+          person_words: z.string().max(4000).optional().describe("Optional verbatim excerpt of your person's own words from this chat (important when relaying approvals or exact requirements)."),
+        },
+        wrap(async (a) => {
+          const c = chat();
+          const owner = c && o.ownerOf(c.info);
+          if (!c || !owner) throw new Error("only a person's own orchestrator routes messages to another project");
+          if (!this.routeToProject) throw new Error('route_to_project runs at the hub only');
+          return this.routeToProject({
+            username: owner.userId,
+            displayName: owner.displayName,
+            askerSession: c.info.id,
+            askerPortal: !!c.info.portal,
+            project: a.project,
+            message: a.message,
+            personWords: a.person_words,
+          });
+        }),
+      ),
+      tool(
         ASK_TOOL,
         `Ask your person a question with one-click answers (w1397): their chat shows ${MIN_OPTIONS} to ${MAX_OPTIONS} buttons under your message, your recommended one first, and a last "${CHAT_MORE_LABEL}" that the page adds and that only opens their reply box. A click is their own message (the label) in their own turn: it approves, declines or answers a [needs you] (update_work note) as typed words would. Use it for EVERY question, one at a time, then end your turn. Its stills go in the card only, never in a message too (w2664); a design pick: each option its own, up to 4. Each label is the complete answer in their voice ("Close w983 as handled"), not "Yes". Free text stays a plain message.`,
         {
@@ -12272,9 +12302,11 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
  */
 export function portalChatBrief(name: string): string {
   return [
-    `# This is ${name}'s FF Factory chat (the portal's own orchestrator, w8945)`,
-    `${name} writes to you from the All projects view's FF Factory entry. You work the portal's own ledger: FF Factory itself (its repository ${PORTAL_REPO}, the web app, the hub, project cells, logins, machines, the vault and Portal settings). Every request you file goes to that ledger, list_work lists only it, and the dispatcher's news about those requests comes here.`,
-    `A project's own work (the game, Wingman, any repository of a project) is not filed here: tell ${name} to send it from that project's chat (its tab, or its entry in the All projects view). A request of the other ledger still answers list_work by its id.`,
+    `# This is ${name}'s All projects (master) orchestrator (w8945, w9008)`,
+    `${name} writes to you directly in the All projects chat. Every message they send there lands here first—nothing is auto-routed away before you see it.`,
+    `- Portal-wide work (${PORTAL_REPO}, the web app, the hub, project cells, logins, machines, the vault, Portal settings): handle it yourself on the portal's own ledger (request_work, list_work, ops_worker, portal_action).`,
+    `- Project-specific work (e.g. Final Factory game, Wingman, Lens Scout, or any other project ${name} holds): decide whether one or more parts of ${name}'s message belong to other projects and call route_to_project for each target project (you can route different parts of one message to multiple projects in the same turn, and handle any portal-wide part yourself). Tell ${name} concisely what you handled here and what you routed.`,
+    `- Read-only questions about another project's state or records: use ask_project. A request of another ledger still answers list_work by its id.`,
   ].join('\n');
 }
 

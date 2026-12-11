@@ -1,22 +1,22 @@
 import type { Page } from '@playwright/test';
-import { appState, expect, expectNoHorizontalOverflow, isMobile, patchWork, signIn, startWorker, test, uniq, useTool } from './fixtures.ts';
+import { appState, expect, expectNoHorizontalOverflow, isMobile, openSidebar, patchWork, signIn, startWorker, test, uniq, useTool } from './fixtures.ts';
 
 // A login of e2e/server.ts without the portal (importing it would start a server). The test owner (tester) holds it.
 const JUGGLER = 'juggler';
 const JUGGLER_PASSWORD = 'e2e-password-357';
 
-/** w8997: stills of the views for review, written only when ALL_VIEWS_SHOTS names a folder. */
+/** w8997 / w9008: stills of the views for review, written only when ALL_VIEWS_SHOTS names a folder. */
 async function still(page: Page, name: string) {
   const dir = process.env.ALL_VIEWS_SHOTS;
   if (dir) await page.screenshot({ path: `${dir}/all-views-${name}-${isMobile(page) ? 'phone' : 'desktop'}.png`, animations: 'disabled' });
 }
 
 /**
- * w8997 (shared/ledgerScope.ts): the All projects view has its own Dispatcher and Workers, the hub's own views on
- * `#/portal/dispatcher` and `#/portal/workers`, listing the portal ledger's requests and their workers only; the Final
- * Factory tab's Dispatcher and Workers list the project's only. Desktop and phone.
+ * w8997 / w9008 (shared/ledgerScope.ts): All projects reuses the standard orchestrator Shell (Sidebar + OrchestratorView
+ * + WaitingPanel + DispatcherPanel + OverviewBoard) with no duplicated top-bar views switch. Dispatcher and Workers
+ * list the portal ledger's requests and their workers only; the Final Factory tab lists the project's only. Desktop and phone.
  */
-test.describe('w8997 All projects Dispatcher and Workers', () => {
+test.describe('w8997 / w9008 All projects Dispatcher and Workers', () => {
   test.use({ serviceWorkers: 'block' });
 
   test("a portal request and its worker show under All projects, not under Final Factory, and the other way round", async ({ page }) => {
@@ -40,12 +40,16 @@ test.describe('w8997 All projects Dispatcher and Workers', () => {
 
     await page.goto('/');
     await page.getByTestId('project-tab-all').click();
-    const views = page.getByTestId('master-view').getByTestId('all-views');
-    await expect(views.getByTestId('all-view-chat')).toHaveAttribute('aria-current', 'page');
+    await expect(page).toHaveURL(/\/#\/portal$/);
+    await expect(page.getByTestId('all-views')).toHaveCount(0);
+    await expect(page.getByTestId('master-view')).toHaveCount(0);
+    await expect(page.locator('.orch')).toBeVisible();
+    await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
     await still(page, 'chat');
 
-    // All projects → Dispatcher: the portal's request only, and All projects stays the lit tab.
-    await views.getByTestId('all-view-dispatcher').click();
+    // All projects → Dispatcher (via the shared Sidebar): the portal's request only, and All projects stays the lit tab.
+    const side1 = await openSidebar(page);
+    await side1.locator('.side-row', { hasText: 'Dispatcher' }).click();
     await expect(page).toHaveURL(/\/#\/portal\/dispatcher$/);
     const pd = page.getByTestId('dispatcher-portal');
     await expect(pd).toBeVisible();
@@ -53,15 +57,16 @@ test.describe('w8997 All projects Dispatcher and Workers', () => {
     await expect(pd.getByTestId(`work-${game}`)).toHaveCount(0);
     await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByTestId('project-tab-final-factory')).not.toHaveAttribute('aria-current', 'page');
-    await expect(pd.getByTestId('all-view-dispatcher')).toHaveAttribute('aria-current', 'page');
     // Its tabs: the requests and the dispatcher's own conversation (its log).
     await expect(pd.getByRole('tab')).toHaveText([/Requests/, /Conversation/]);
     await expectNoHorizontalOverflow(page);
     await still(page, 'dispatcher');
 
-    // All projects → Workers: the portal request's worker only.
-    await pd.getByTestId('all-view-workers').click();
-    await expect(page).toHaveURL(/\/#\/portal\/workers$/);
+    // All projects → Overview / Workers (via the shared Sidebar): the portal request's worker only.
+    const side2 = await openSidebar(page);
+    await side2.locator('.side-row', { hasText: 'Overview' }).click();
+    await expect(page).toHaveURL(/\/#\/portal\/overview$/);
+    await page.getByTestId('overview-mode-workers').click();
     const pw = page.getByTestId('portal-workers');
     await expect(pw.getByTestId('wc-card').filter({ hasText: `Portal worker ${tag}` })).toBeVisible();
     await expect(pw.getByTestId('wc-card').filter({ hasText: `Game worker ${tag}` })).toHaveCount(0);

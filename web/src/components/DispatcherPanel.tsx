@@ -28,7 +28,6 @@ import { linkedExtra, REVEAL_REQUEST_EVENT, workRowId } from '../../../shared/le
 import { ReportPage, ReportsTab, WorkReports } from './Reports';
 import { inLedger, scopeWork, type LedgerScope } from '../../../shared/ledgerScope';
 import { dispatcherIn, usePortalViews } from '../ledgerScope';
-import { AllProjectsViews } from './AllProjectsViews';
 
 type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'conversation';
 
@@ -141,7 +140,6 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
 
   return (
     <section className={`sb-panel sa-panel dispatcher-panel${portal ? ' dispatcher-portal' : ''}`} data-testid={portal ? 'dispatcher-portal' : 'dispatcher-project'}>
-      {portal && <AllProjectsViews current="dispatcher" />}
       <header className="sb-head">
         <div className="sb-head-top">
           {onClose && (

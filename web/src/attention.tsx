@@ -6,6 +6,7 @@ import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import type { AppState, SessionInfo } from '../../shared/types';
 import { onYou, type OnYou, type OnYouItem, type WaitingItem } from '../../shared/waiting';
 import { summarizeToolInput, toolDisplayName } from './components/toolSummary';
+import { isPortalHash } from '../../shared/ledgerScope';
 import { openWait } from './store';
 import { isOpenWork, navigate, useNow, useWorkLive, type Route } from './util';
 
@@ -26,8 +27,9 @@ export interface AttentionItem {
  * Where a session's conversation is shown: your own orchestrator on the home page, someone else's on theirs, the
  * dispatcher on its page (docs/orchestrators.md).
  */
-export function sessionRoute(s: SessionInfo, app: Pick<AppState, 'orchestratorId'>): Route {
+export function sessionRoute(s: SessionInfo, app: Pick<AppState, 'orchestratorId' | 'portalOrchestratorId'>): Route {
   if (s.id === app.orchestratorId) return { view: 'home' };
+  if (s.id === app.portalOrchestratorId) return { view: 'portal-home' };
   if (s.kind === 'orchestrator' && s.orchestratorRole === 'personal' && !s.portal && s.requestedBy) return { view: 'chat', userId: s.requestedBy.userId };
   if (s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher') return { view: 'dispatcher', tab: 'conversation' };
   if (s.standingId) return { view: 'agent', agentId: s.standingId, tab: 'conversation' };
@@ -42,7 +44,16 @@ export const WIDE_QUERY = '(min-width: 1280px)';
 /** Open the Waiting on you list at this item: the home page's panel when the window is wide, else the list's own page. */
 export function openOnYou(key: string | null) {
   openWait(key);
-  navigate(window.matchMedia(WIDE_QUERY).matches ? { view: 'home' } : { view: 'waiting' });
+  const portal = isPortalHash(location.hash);
+  navigate(
+    window.matchMedia(WIDE_QUERY).matches
+      ? portal
+        ? { view: 'portal-home' }
+        : { view: 'home' }
+      : portal
+        ? { view: 'waiting', portal: true }
+        : { view: 'waiting' },
+  );
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);

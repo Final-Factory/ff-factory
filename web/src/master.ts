@@ -438,9 +438,8 @@ export const useAddingProject = () =>
 
 let settingsOpen = false;
 const settingsListeners = new Set<() => void>();
-/** Open (or close) the portal's settings; opening them shows the All projects view under them, where they belong. */
+/** Open (or close) the portal's settings. */
 export function setPortalSettingsOpen(v: boolean) {
-  if (v) setMasterOpen(true);
   if (v === settingsOpen) return;
   settingsOpen = v;
   for (const l of settingsListeners) l();

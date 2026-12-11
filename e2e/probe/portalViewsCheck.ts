@@ -1,19 +1,17 @@
 import { expect, type Page } from '@playwright/test';
 
 /**
- * w8997: All projects' own Dispatcher and Workers (shared/ledgerScope.ts), shared by the live run (e2e/probe/look.spec.ts,
- * `fffctl user probe --projects final-factory,... --owner --browser look`) and CI's (e2e/portalViewsProbe.spec.ts). Who
- * manages the portal (`manages`: the admin, or an --owner probe's portal grant) gets the Chat / Dispatcher / Workers switch;
- * the requests the Dispatcher lists and the requests of the workers the Workers board shows must all be in the portal's
- * ledger as /api/state holds it (`ledger: 'portal'`). A member gets no switch. Read only: it sends and changes nothing.
- * Returns what it saw, for the run's `measured:` lines.
+ * w8997 / w9008: All projects' unified orchestrator shell (Sidebar + OrchestratorView + WaitingPanel + Dispatcher + Overview),
+ * shared by the live run (`fffctl user probe --projects final-factory,... --owner --browser look`) and CI's
+ * (`e2e/portalViewsProbe.spec.ts`). Portal owners get the standard orchestrator layout (no separate `all-views` top bar,
+ * no `master-view` overlay); Dispatcher and Workers list only the portal ledger (`ledger: 'portal'`). Read only.
  */
 export async function portalViewsCheck(page: Page, o: { manages: boolean; still: (name: string) => Promise<void> }) {
   await page.goto('/');
   await page.getByTestId('project-tab-all').click();
-  await expect(page.getByTestId('master-view')).toBeVisible();
   if (!o.manages) {
-    await expect.soft(page.getByTestId('all-views'), 'a member has no Dispatcher / Workers switch').toHaveCount(0);
+    await expect(page.getByTestId('master-view')).toBeVisible();
+    await expect.soft(page.getByTestId('all-views'), 'a member has no top views bar').toHaveCount(0);
     await o.still('member');
     return { member: true as const };
   }
@@ -21,11 +19,21 @@ export async function portalViewsCheck(page: Page, o: { manages: boolean; still:
   const portal = new Set((state.work ?? []).filter((w) => w.ledger === 'portal').map((w) => w.id));
   const project = (state.work ?? []).length - portal.size;
 
-  const views = page.getByTestId('master-view').getByTestId('all-views');
-  await expect(views, 'All projects has its Chat / Dispatcher / Workers switch').toBeVisible();
+  await expect(page.getByTestId('all-views'), 'w9008: no duplicated top-bar views switch').toHaveCount(0);
+  await expect(page.getByTestId('master-view'), 'w9008: no separate MasterView overlay for portal owners').toHaveCount(0);
+  await expect(page.locator('.orch')).toBeVisible();
+  await expect(page.locator('.sidebar')).toBeAttached();
+  await expect.soft(page.getByTestId('project-tab-all'), 'All projects is lit').toHaveAttribute('aria-current', 'page');
   await o.still('chat');
 
-  await views.getByTestId('all-view-dispatcher').click();
+  const openSide = async () => {
+    const drawerBtn = page.locator('.drawer-btn');
+    if (await drawerBtn.isVisible()) await drawerBtn.click();
+    return page.locator('.sidebar');
+  };
+
+  const side1 = await openSide();
+  await side1.locator('.side-row', { hasText: 'Dispatcher' }).click();
   await expect(page).toHaveURL(/#\/portal\/dispatcher/);
   const pd = page.getByTestId('dispatcher-portal');
   await expect(pd).toBeVisible();
@@ -42,8 +50,7 @@ export async function portalViewsCheck(page: Page, o: { manages: boolean; still:
     await o.still('dispatcher-conversation');
   }
 
-  await pd.getByTestId('all-view-workers').click();
-  await expect(page).toHaveURL(/#\/portal\/workers$/);
+  await page.goto('/#/portal/workers');
   const pw = page.getByTestId('portal-workers');
   await expect(pw).toBeVisible();
   await page.waitForTimeout(1000);

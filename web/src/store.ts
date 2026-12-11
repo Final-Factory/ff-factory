@@ -632,8 +632,6 @@ export function refreshTabs() {
             set({ auth: 'ok', app: null, shell: null });
             return;
           }
-        } else if (!isPortalHash(h) && (!h || h === '#' || h === '#/')) {
-          setMasterOpen(true);
         }
       }
     },

@@ -3980,6 +3980,8 @@ export interface AppState {
   machineStats?: Record<string, MachineStats>;
   /** The signed-in person's own orchestrator: the chat the home page shows (docs/orchestrators.md). */
   orchestratorId: string;
+  /** w9008: the signed-in portal owner's master ("All projects") orchestrator at the hub; absent for non-portal users and cells. */
+  portalOrchestratorId?: string;
   /** The dispatcher; absent from a server older than this field. */
   dispatcherId?: string;
   /** Who this page is signed in as; absent from a server older than this field. */

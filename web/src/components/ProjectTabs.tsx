@@ -28,6 +28,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const admin = useStore((s) => !!s.tabsAdmin);
   // w8937: who manages the portal itself sees the bar and All projects even with one project: the portal's settings are there.
   const portal = useStore((s) => !!s.tabsPortal);
+  const tabsCurrent = useStore((s) => s.tabsCurrent);
   // In web/src/master.ts: the All projects view of a person with no project opens the same form in its own page, and
   // only one of the two is open at a time (w8938).
   const adding = useAddingProject();
@@ -38,13 +39,15 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   // w8937: the page is always under the same wrapper, bar or none, so the bar's arrival (after /api/projects answers)
   // adds the bar and keeps the page mounted: no remount that drops the focus and caret restored at load.
   const bar = !!tabs && (tabs.length >= 2 || admin || portal);
-  // w8925 (docs/master-view.md): "All projects", one chat and one Waiting list across them, for a login of two or more.
+  // w8925 (docs/master-view.md): "All projects", for a login of two or more projects or a portal owner.
   const hasAll = bar && (tabs.length >= 2 || portal);
-  const master = hasAll && masterOpen;
-  // w8997: the All projects view's Dispatcher and Workers are the hub's page at its portal routes (shared/ledgerScope.ts):
-  // the bar lights All projects for them, not Final Factory.
+  // w9008: portal owners use the standard orchestrator Shell (Sidebar + OrchestratorView + WaitingPanel) on the hub
+  // directly—never the separate MasterView aggregator overlay. Non-portal multi-project members keep MasterView.
+  const master = hasAll && !portal && masterOpen;
+  // w8997 / w9008: All projects is lit on the hub's portal routes (and on a portal-only hub's `/`).
   const route = useRoute();
-  const allViews = hasAll && portal && BASE === '' && scopeOf(route) === 'portal';
+  const portalOnly = tabsCurrent === 'portal' && BASE === '';
+  const allViews = hasAll && portal && BASE === '' && (portalOnly || scopeOf(route) === 'portal');
   const allLit = master || allViews;
   const waitingAll = (tabs ?? []).reduce((n, t) => n + (t.waiting ?? 0), 0);
   // w8937: on a phone the strip scrolls; the Settings button at its end scrolls the current tab out of view, so bring it
@@ -133,9 +136,16 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
             <button
               type="button"
               className={`project-tab project-tab-all${allLit ? ' current' : ''}`}
-              onClick={() => setMasterOpen(true)}
+              onClick={() => {
+                if (portal) {
+                  setMasterOpen(false);
+                  switchProject('/', false, tabsCurrent === 'portal' ? '#/' : '#/portal');
+                } else {
+                  setMasterOpen(true);
+                }
+              }}
               aria-current={allLit ? 'page' : undefined}
-              title="Every project: one chat and one Waiting list"
+              title={portal ? 'Master orchestrator (All projects)' : 'Every project: one chat and one Waiting list'}
               data-testid="project-tab-all"
             >
               <span className="project-tab-name">All projects</span>

@@ -30,7 +30,6 @@ test("an owner of one project opens the portal's settings, without the admin's p
   expect(projects.admin).toBe(false);
   await expect(page.getByTestId('project-tab-all')).toBeVisible();
   const sheet = await openPortalSettings(page);
-  await expect(page.getByTestId('master-view')).toBeVisible();
   await expect(sheet.getByTestId('vault')).toBeVisible();
   await expect(sheet.getByTestId('devices')).toBeVisible();
   await expect(sheet.getByTestId('people-admin')).toHaveCount(0);
