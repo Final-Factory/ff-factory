@@ -7,6 +7,13 @@ import { HUB_PROJECT } from './auth.ts';
 import { checkCellMode } from './config.ts';
 import { CellRequests } from './cellRequests.ts';
 import { Projects, cellIdProblem, cellSecret, checkProject } from './projects.ts';
+import { Store } from './store.ts';
+import { SessionManager } from './sessions.ts';
+import { MachineManager } from './machines.ts';
+import { Agents } from './agents.ts';
+import { Identity } from './identity.ts';
+import type { Config } from './config.ts';
+import type { Machine, UserInfo } from '../shared/types.ts';
 
 function tmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -88,5 +95,63 @@ describe('w8946 PR 3: final-factory cell enablement behind flag', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('list_machines exposes childDaemons and fullProfileChild hello flags for online machines', async (t) => {
+    const dir = tmpDir('ff-w8946-caps-');
+    const cfg = {
+      dataDir: dir,
+      sandboxRoot: dir,
+      standingRoot: path.join(dir, '_agents'),
+      repo: { url: path.join(dir, 'base'), basePath: path.join(dir, 'base') },
+      defaultBase: 'origin/master',
+      models: ['opus'],
+      defaultModel: 'opus',
+      protectedPaths: [],
+      limits: { maxSessions: 10, maxUnity: 1, maxSandboxes: 2, minFreeGB: 0, minFreeRamGB: 0 },
+      orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: false },
+      worker: { permissionMode: 'bypassPermissions', effort: 'low' },
+      unity: {},
+    } as unknown as Config;
+    const people: UserInfo[] = [{ userId: 'ben', displayName: 'Ben', role: 'owner' }];
+    const store = new Store(dir);
+    const sessions = new SessionManager(cfg, store);
+    const machines = new MachineManager(cfg, store, sessions);
+    const agents = new Agents(cfg, store, sessions, machines, new Identity(cfg, () => people));
+    agents.boot();
+    t.after(async () => {
+      agents.orchestrators.close();
+      clearInterval(agents.placeAgainTick);
+      agents.close();
+      sessions.stopAll();
+      await new Promise((r) => setTimeout(r, 40));
+      store.flush();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    });
+
+    const online = new Set(['beast', 'biscuit', 'm3']);
+    machines.isOnline = (id: string) => online.has(id);
+    const hellos = (machines as unknown as { hellos: Map<string, { protocol: number; childDaemons?: boolean; fullProfileChild?: boolean }> }).hellos;
+    hellos.set('beast', { protocol: 9, childDaemons: true, fullProfileChild: true });
+    hellos.set('biscuit', { protocol: 9, childDaemons: true });
+    hellos.set('m3', { protocol: 9 });
+
+    const mk = (id: string) =>
+      store.putMachine({ id, host: id, purpose: 'test', status: 'ready', online: online.has(id), repoPath: '/r', home: '/h', portalUrl: 'http://x', sessionIds: [], createdAt: '' } as Machine);
+    mk('beast');
+    mk('biscuit');
+    mk('m3');
+    mk('m5');
+
+    assert.deepEqual(machines.childDaemonCapabilities('beast'), { childDaemons: true, fullProfileChild: true });
+    assert.deepEqual(machines.childDaemonCapabilities('biscuit'), { childDaemons: true, fullProfileChild: false });
+    assert.deepEqual(machines.childDaemonCapabilities('m3'), { childDaemons: false, fullProfileChild: false });
+    assert.equal(machines.childDaemonCapabilities('m5'), undefined);
+
+    const desc = (id: string) => (agents as unknown as { describeMachine: (m: Machine) => string }).describeMachine(store.machines.get(id)!);
+    assert.match(desc('beast'), /child daemons: childDaemons, fullProfileChild/);
+    assert.match(desc('biscuit'), /child daemons: childDaemons \(no fullProfileChild\)/);
+    assert.match(desc('m3'), /child daemons: none/);
+    assert.doesNotMatch(desc('m5'), /child daemons:/);
   });
 });

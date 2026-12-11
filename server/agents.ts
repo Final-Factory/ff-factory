@@ -10312,6 +10312,15 @@ ${w.repo ?? ''}
       ...(detail ? [`  folders: ${describeDirs(m)}${m.protectedPaths?.length ? `; protected: ${m.protectedPaths.join(', ')}` : ''}`] : []),
       // The portal hosts its daemon follows (w5576): online machines only.
       ...(this.machines.isOnline(m.id) ? [`  ${describePortalPin(this.machines.portalPinOf(m.id))}`] : []),
+      // w8946: child daemon hello capability flags (childDaemons / fullProfileChild) for online machines.
+      ...(() => {
+        const caps = this.machines.childDaemonCapabilities?.(m.id);
+        if (!caps) return [];
+        const label = caps.childDaemons
+          ? (caps.fullProfileChild ? 'childDaemons, fullProfileChild' : 'childDaemons (no fullProfileChild)')
+          : 'none';
+        return [`  child daemons: ${label}`];
+      })(),
       sandboxes,
       // Its ffu build slots (w5912): who holds each; the why of each with detail (list_sandboxes always says it).
       ...this.ffuMachineLines(m, detail),
