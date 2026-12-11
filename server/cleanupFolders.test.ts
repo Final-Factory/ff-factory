@@ -182,7 +182,7 @@ test('w1379: the shim hands the facts file to the command', (t) => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w1379-bin-'));
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
   installLeftoversShim(bin, 'node', [], 'leftovers.ts', path.join(bin, 'cleanup-facts.json'));
-  assert.match(fs.readFileSync(path.join(bin, 'ff-leftovers'), 'utf8'), /FF_CLEANUP_FACTS=".*cleanup-facts\.json"\nexport FF_CLEANUP_FACTS\n/);
+  assert.match(fs.readFileSync(path.join(bin, 'ff-leftovers'), 'utf8'), /FF_CLEANUP_FACTS="\$\{FF_CLEANUP_FACTS:-.*cleanup-facts\.json\}"\nexport FF_CLEANUP_FACTS\n/);
   assert.match(fs.readFileSync(path.join(bin, 'ff-leftovers.cmd'), 'utf8'), /set "FF_CLEANUP_FACTS=.*cleanup-facts\.json"/);
 });
 

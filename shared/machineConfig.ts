@@ -97,10 +97,12 @@ export const DERIVED_DAEMON_KEYS: readonly string[] = [
   'sandboxes',
   // Tests only (updateOrigin, w5516's update e2e).
   'updateOrigin',
-  // A child daemon's (w8913 S3): its project and its parent's admission channel, written by the parent's childConfig, never
-  // by the installer; a machine's own daemon.json holds neither.
+  // A child daemon's (w8913 S3 / w8946): its project, its parent's admission channel and its own RPC key file, written by
+  // the parent's childConfig, never by the installer; a machine's own daemon.json holds none of them.
   'project',
   'parentAdmission',
+  'rpcKeyFile',
+  'sharedRoot',
 ];
 
 /** daemon.json keys that hold a secret: never in the config, never printed. */

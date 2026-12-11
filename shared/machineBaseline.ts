@@ -101,7 +101,7 @@ export const NON_FEATURE_KEYS = [
   'env', 'extraRoots', 'portalUrl', 'id', 'token', 'tokenFile', 'root', 'repoPath', 'claude', 'appDir', 'unityEditorRoot',
   'unityPath', 'tempDir', 'maxEventsFile', 'unityMcpServer', 'previousPortalUrl', 'relocatedAt', 'configFile',
   'unitySlotsDir', 'machineStandardKeep', 'slotQueueDir', 'maxSessions', 'sandboxes', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
-  'hostGuard', 'voice', 'ownRunners', 'compileCache', 'updateOrigin', 'project', 'parentAdmission',
+  'hostGuard', 'voice', 'ownRunners', 'compileCache', 'updateOrigin', 'project', 'parentAdmission', 'rpcKeyFile', 'sharedRoot',
 ] as const;
 
 /** Feature keys whose value is sizing (sandboxCacheTrim's kept builds and GB): compared only as on, off or unset. */
