@@ -820,7 +820,7 @@ function cellPath(req: http.IncomingMessage, res: http.ServerResponse, url: URL,
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 404, { error: 'no such endpoint' });
   const brand: WebBrand = project
-    ? { title: project.id === HUB_PROJECT ? FINAL_FACTORY_PRODUCT_NAME : `${PRODUCT_NAME} for ${project.name}`, short: project.name }
+    ? { title: project.id === HUB_PROJECT ? PRODUCT_NAME : `${PRODUCT_NAME} for ${project.name}`, short: project.name }
     : { title: PRODUCT_NAME, short: PRODUCT_NAME };
   servePage(WEB, req, res, brand, brand.title);
 }
