@@ -8,7 +8,7 @@ import path from 'node:path';
 import { gitExecFileSync } from './safeGit.ts';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, FINAL_FACTORY_PRODUCT_NAME, PRODUCT_NAME, brandName, configPath, isPortalOnlyHub, loadConfig, productName, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
+import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
@@ -201,8 +201,8 @@ if (!dryRun()) {
   }
 }
 const cfg = loadConfig();
-/** The page's and the PWA's name on an install that is not Final Factory's (w15); Final Factory's serves the build's. */
-const webBrand: WebBrand | undefined = productName(cfg) === FINAL_FACTORY_PRODUCT_NAME ? undefined : { title: brandName(cfg), short: projectOf(cfg).name };
+/** The page's and the PWA's name on an install that is not Final Factory's (w15); Final Factory's serves the build's ("Ryding Factory", w9003). */
+const webBrand: WebBrand | undefined = isFinalFactoryInstall(cfg) ? undefined : { title: brandName(cfg), short: projectOf(cfg).name };
 // Keys the portal's own sandbox pool, editors and standing agents had (w510), which nothing reads: taken out of config.json
 // at start (w852, Lothsahn: "Yes, remove unused config keys"; config.json.prev keeps the file as it was). A dry run's
 // config is not its own to change, and one that cannot be written keeps them: named once, here and in system_status.
@@ -666,7 +666,7 @@ if (!cfg.cellMode && auth.writeExplicitGrants()) console.log('w8913: wrote every
 // w8944 (§8.1 H2): every login's portal grant written out once, as it read before: Final Factory's owners own the portal.
 if (!cfg.cellMode && auth.writeExplicitPortal()) console.log('w8944: wrote every login\'s portal grant out in users.json');
 /** w8913: the project registry (docs/multi-project.md §3.1); the hub's own project is named by config.project. */
-const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name);
+const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name, { finalFactoryCell: isPortalOnlyHub(cfg) });
 /** w8926 (docs/vault.md §17): each owner's choice of the project cells their Claude entries are lent to. The hub's. */
 const claudeLending = new ClaudeLending(cfg.dataDir);
 /** w8913: the hub's proxy to its project cells (§4.2); answers nothing while projects.json lists no cell. A cell has none. */
@@ -831,7 +831,9 @@ function cellPath(req: http.IncomingMessage, res: http.ServerResponse, url: URL,
     return send(res, 503, { error: 'project not running' });
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 404, { error: 'no such endpoint' });
-  const brand: WebBrand = project ? { title: `${PRODUCT_NAME} for ${project.name}`, short: project.name } : { title: PRODUCT_NAME, short: PRODUCT_NAME };
+  const brand: WebBrand = project
+    ? { title: project.id === HUB_PROJECT ? PRODUCT_NAME : `${PRODUCT_NAME} for ${project.name}`, short: project.name }
+    : { title: PRODUCT_NAME, short: PRODUCT_NAME };
   servePage(WEB, req, res, brand, brand.title);
 }
 {
@@ -2175,7 +2177,6 @@ route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) 
 const PROJECT_PATH = '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/machines/([a-z0-9][a-z0-9-]{0,23})';
 function assignableProject(id: string): { p: ProjectRecord; cell: NonNullable<ReturnType<typeof projects.cellOf>> } {
   if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
-  if (id === HUB_PROJECT) throw new HttpError(400, `${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
   const p = projects.list().find((x) => x.id === id);
   if (!p) throw new HttpError(404, `no project "${id}"`);
   if (p.builtIn) throw new HttpError(400, `${p.name}'s machines are every enrolled machine; none is assigned to it`);
@@ -2256,9 +2257,9 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
 route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
   const by = adminOf(req);
   if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
-  if (id === HUB_PROJECT) throw new HttpError(400, `${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
   const before = projects.list().find((x) => x.id === id);
-  if (!before || before.builtIn) throw new HttpError(404, `no project "${id}"`);
+  if (!before) throw new HttpError(404, `no project "${id}"`);
+  if (before.builtIn) throw new HttpError(400, `${before.name}'s machines are every enrolled machine; none is assigned to it`);
   if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
   // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
   machines.post(mid, { type: 'project_unassign', project: id }, false);

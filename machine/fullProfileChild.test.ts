@@ -179,7 +179,7 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
       assert.deepEqual(projects.pendingFor('beast'), [{ project: 'wingman', cap: 4, reserve: 2, profile: 'full' }]);
 
       // Refuses a second full-profile project on the same machine
-      assert.throws(() => projects.setMachine('other', 'beast', { cap: 2, reserve: 1, profile: 'full' }), /already has a full-profile project/);
+      assert.throws(() => projects.setMachine('other', 'beast', { cap: 2, reserve: 1, profile: 'full' }), /already holds a full-profile assignment/);
 
       // Clearing pendingAssign moves it from pendingFor into assignedTo with profile: 'full'
       projects.setMachine('wingman', 'beast', { cap: 4, reserve: 2, profile: 'full' });

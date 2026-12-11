@@ -106,11 +106,11 @@ export function joinPage(portalUrl: string): string {
   const u = esc(portalUrl);
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Add this PC to FF Factory</title>
+<title>Add this PC to Ryding Factory</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#ddd;background:#16181d}
 a{color:#7cc4ff}code{background:#262a33;padding:.1rem .3rem;border-radius:4px;user-select:all}.btn{display:inline-block;margin:.5rem 0;padding:.6rem 1rem;background:#2d6cdf;color:#fff;border-radius:6px;text-decoration:none}</style>
 </head><body>
-<h1>Add this PC to FF Factory</h1>
+<h1>Add this PC to Ryding Factory</h1>
 <ol>
 <li>Keep this PC connected to Tailscale.</li>
 <li>Get a join code from an owner: the dashboard's <b>Add a machine</b> (it can hand you this installer with the code already in it), or their orchestrator. A code works once, for one hour, on this PC only.</li>

@@ -175,11 +175,11 @@ test('the registry checks its cell fields, and the hub makes each cell secret on
   }
   fs.writeFileSync(path.join(secrets, 'cells', 'remote'), 'not a secret');
   assert.throws(() => cellSecret(secrets, 'remote'), /not a cell secret/, 'refused, not replaced');
-  assert.throws(() => cellSecret(secrets, 'final-factory'), /no cell/);
+  assert.match(cellSecret(secrets, 'final-factory'), /^[0-9a-f]{64}$/, 'w8946: final-factory may be a cell');
   assert.throws(() => cellSecret(secrets, '../x'), /no cell/);
   // config cellMode and the hub's settings for a cell.
   assert.deepEqual(checkCellMode({ project: 'wingman', hubPeer: 'loopback', secretFile: path.resolve('/srv/fff/wingman.secret') }), { project: 'wingman', hubPeer: 'loopback', secretFile: path.resolve('/srv/fff/wingman.secret') });
-  assert.throws(() => checkCellMode({ project: 'final-factory', hubPeer: 'loopback', secretFile: path.resolve('/x') }), /other than final-factory/);
+  assert.deepEqual(checkCellMode({ project: 'final-factory', hubPeer: 'loopback', secretFile: path.resolve('/x') }), { project: 'final-factory', hubPeer: 'loopback', secretFile: path.resolve('/x') });
   assert.throws(() => checkCellMode({ project: 'wingman', hubPeer: '127.0.0.1', secretFile: path.resolve('/x') }), /loopback/);
   assert.throws(() => checkCellMode({ project: 'wingman', hubPeer: 'hub.example', secretFile: path.resolve('/x') }), /hubPeer/);
   assert.throws(() => checkCellMode({ project: 'wingman', hubPeer: 'loopback', secretFile: 'x' }), /absolute/);

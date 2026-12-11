@@ -7,14 +7,39 @@ set -o errexit -o nounset -o pipefail
 . "${FFF_LIB:-/usr/local/lib/fff}/lib.sh"
 need_root
 load_conf
-[ -d "$BASE_PATH/.git" ] || { log "no base clone at $BASE_PATH (fffctl base-clone)"; exit 0; }
 install -d -m 0755 /run/fff
 exec 9>"/run/fff/base-refresh.lock"
 flock -n 9 || { log "a refresh is already running"; exit 0; }
-as_fff git -C "$BASE_PATH" fetch --prune --quiet origin
-if [ -n "$(as_fff git -C "$BASE_PATH" status --porcelain --untracked-files=no)" ]; then
-  warn "the base clone has modified files; HEAD left where it is"
-  exit 0
+if [ -d "$BASE_PATH/.git" ]; then
+  as_fff git -C "$BASE_PATH" fetch --prune --quiet origin
+  if [ -n "$(as_fff git -C "$BASE_PATH" status --porcelain --untracked-files=no)" ]; then
+    warn "the base clone has modified files; HEAD left where it is"
+  else
+    as_fff git -C "$BASE_PATH" checkout --quiet --detach "origin/$BASE_BRANCH"
+    log "base clone at $(as_fff git -C "$BASE_PATH" log -1 --format='%h %cr')"
+  fi
+else
+  log "no hub base clone at $BASE_PATH (fffctl base-clone)"
 fi
-as_fff git -C "$BASE_PATH" checkout --quiet --detach "origin/$BASE_BRANCH"
-log "base clone at $(as_fff git -C "$BASE_PATH" log -1 --format='%h %cr')"
+# w8946: refresh active cells that carry their own base clone (e.g. final-factory cell). Non-fatal per cell.
+for rec in "$FFF_CELLS_ETC"/*/cell.json; do
+  [ -f "$rec" ] || continue
+  [ "$(jq -r '.state // empty' "$rec" 2>/dev/null)" = active ] || continue
+  cid=$(basename "$(dirname "$rec")")
+  cbase=$FFF_ROOT/projects/$cid/base
+  [ -d "$cbase/.git" ] || continue
+  cbranch=$(runuser -u "fff-$cid" -- git -C "$cbase" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "$BASE_BRANCH")
+  if ! runuser -u "fff-$cid" -- git -C "$cbase" fetch --prune --quiet origin; then
+    warn "cell $cid: base clone fetch failed"
+    continue
+  fi
+  if [ -n "$(runuser -u "fff-$cid" -- git -C "$cbase" status --porcelain --untracked-files=no)" ]; then
+    warn "cell $cid: base clone has modified files; HEAD left where it is"
+    continue
+  fi
+  if runuser -u "fff-$cid" -- git -C "$cbase" checkout --quiet --detach "origin/$cbranch"; then
+    log "cell $cid: base clone at $(runuser -u "fff-$cid" -- git -C "$cbase" log -1 --format='%h %cr')"
+  else
+    warn "cell $cid: base clone checkout origin/$cbranch failed"
+  fi
+done

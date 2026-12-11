@@ -99,7 +99,7 @@ export function MaxPanel({ app, max: m, tab, onClose }: { app: AppState; max: Ma
             <span>Check now</span>
           </button>
         </div>
-        <p className="sb-head-purpose">The Discord bot our agents post as. Read-only: FF Factory shows what agents did as Max and whether the bot works; it never posts.</p>
+        <p className="sb-head-purpose">The Discord bot our agents post as. Read-only: Ryding Factory shows what agents did as Max and whether the bot works; it never posts.</p>
         <div className="sb-facts">
           <span className="fact" data-testid="max-health">
             <Icon name="pulse" size={13} />
@@ -162,7 +162,7 @@ function Activity({ list, max: m, sessions }: { list?: MaxEvent[]; max: MaxSumma
         <Icon name="chat" size={28} />
         <p>Nothing recorded yet.</p>
         <p className="small mx-explain">
-          Agents FF Factory starts report each post, reply, thread and close they make with <span className="mono">ffdiscord</span> by appending a line to the file in their{' '}
+          Agents Ryding Factory starts report each post, reply, thread and close they make with <span className="mono">ffdiscord</span> by appending a line to the file in their{' '}
           <span className="mono">FF_MAX_EVENTS</span> variable (on this host <span className="mono">{m.eventsFile}</span>; on a Mac, the daemon forwards its own). It needs the ff-discord plugin version that writes it.
         </p>
       </div>

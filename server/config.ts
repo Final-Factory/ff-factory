@@ -238,22 +238,30 @@ export function privacyGuardsOn(cfg: Partial<Pick<Config, 'project' | 'privacyGu
 }
 
 /**
- * The shared product's name (w15, Ben, 2026-11-14: "Ryding Factory"). Final Factory's own install keeps "FF Factory"
- * for itself; every other install shows "Ryding Factory", e.g. "Ryding Factory for Lens Scout" (docs/project.md).
+ * The shared product's name (w15, Ben, 2026-11-14: "Ryding Factory"), on every install's pages, Final Factory's included
+ * since w9003 (Ben: "change the name of the main thing so its not FF factory but Ryding factory, its confusing with Final
+ * Factory cell"). Another install's title reads "Ryding Factory for Lens Scout" (docs/project.md).
  */
 export const PRODUCT_NAME = 'Ryding Factory';
-/** What Final Factory's install calls the product: its name before w15, kept for it. */
+/**
+ * The product's old name, "FF Factory": still in agents' briefs and tool texts, which Final Factory's install keeps as
+ * they are and every other install reads with "Ryding Factory" in its place (branded). No page shows it since w9003.
+ */
 export const FINAL_FACTORY_PRODUCT_NAME = 'FF Factory';
 
-/** The product's name on this install: "FF Factory" on Final Factory's, "Ryding Factory" on any other. */
-export function productName(cfg: Partial<Pick<Config, 'project'>>): string {
-  return projectOf(cfg).name === PROJECT_DEFAULTS.name ? FINAL_FACTORY_PRODUCT_NAME : PRODUCT_NAME;
+/** The product's name on this install's pages: "Ryding Factory" on every one (w9003; "FF Factory" before on Final Factory's). */
+export function productName(_cfg: Partial<Pick<Config, 'project'>>): string {
+  return PRODUCT_NAME;
 }
 
-/** The install's name as a title: "FF Factory" on Final Factory's, else "Ryding Factory for <project>". */
+/** Whether this install is Final Factory's own (the default project), not another project's portal. */
+export function isFinalFactoryInstall(cfg: Partial<Pick<Config, 'project'>>): boolean {
+  return projectOf(cfg).name === PROJECT_DEFAULTS.name;
+}
+
+/** The install's name as a title: "Ryding Factory" on Final Factory's (the hub), else "Ryding Factory for <project>". */
 export function brandName(cfg: Partial<Pick<Config, 'project'>>): string {
-  const product = productName(cfg);
-  return product === FINAL_FACTORY_PRODUCT_NAME ? product : `${product} for ${projectOf(cfg).name}`;
+  return isFinalFactoryInstall(cfg) ? PRODUCT_NAME : `${PRODUCT_NAME} for ${projectOf(cfg).name}`;
 }
 
 /**
@@ -262,8 +270,7 @@ export function brandName(cfg: Partial<Pick<Config, 'project'>>): string {
  * (the "[FF Factory] PAUSE:" notice, machinePause.ts) or an identifier.
  */
 export function branded(text: string, cfg: Partial<Pick<Config, 'project'>>): string {
-  const product = productName(cfg);
-  return product === FINAL_FACTORY_PRODUCT_NAME ? text : text.replaceAll(FINAL_FACTORY_PRODUCT_NAME, product);
+  return isFinalFactoryInstall(cfg) ? text : text.replaceAll(FINAL_FACTORY_PRODUCT_NAME, PRODUCT_NAME);
 }
 
 /** What the web app shows of the project (AppState.config.project). */
@@ -1345,7 +1352,7 @@ export function checkCellMode(c: unknown): CellModeConfig | undefined {
   if (c === undefined) return undefined;
   if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error('config cellMode is { "project": "<id>", "hubPeer": "loopback" | "<tailnet address of the hub>", "secretFile": "<absolute path>" }');
   const m = c as Record<string, unknown>;
-  if (typeof m.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(m.project) || m.project === 'final-factory') throw new Error('config cellMode.project is the id of a project other than final-factory');
+  if (typeof m.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(m.project)) throw new Error('config cellMode.project is a project id (2-32 lowercase letters, digits and -)');
   if (typeof m.hubPeer !== 'string' || (m.hubPeer !== 'loopback' && !net.isIP(m.hubPeer))) throw new Error('config cellMode.hubPeer is "loopback" or the tailnet IP address of the hub');
   if (m.hubPeer !== 'loopback' && /^(127\.|::1$|::ffff:127\.)/i.test(m.hubPeer)) throw new Error('config cellMode.hubPeer: write "loopback" for a hub on this machine');
   if (typeof m.secretFile !== 'string' || !path.isAbsolute(m.secretFile)) throw new Error('config cellMode.secretFile is the absolute path of the hub secret');

@@ -55,7 +55,7 @@ test('a login with two or more projects sees the tab bar, the current project li
   await expect(bar.getByTestId('project-tab-wingman')).toHaveAttribute('href', '/p/wingman/');
   await expect(bar.getByTestId('project-tab-wingman')).not.toHaveAttribute('aria-current', 'page');
   // Final Factory's page keeps its name under the bar.
-  await expect(page.locator('.sidebar .brand-name')).toHaveText('FF Factory');
+  await expect(page.locator('.sidebar .brand-name')).toHaveText('Ryding Factory');
   await still(page, 'admin-ff');
 });
 

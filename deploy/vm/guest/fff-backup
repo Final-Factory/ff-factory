@@ -78,9 +78,14 @@ install -d -m 0700 "$stage"
 work=$(mktemp -d "$stage/.run.XXXXXX")
 out=$work/$name
 log "archiving ${existing[*]} to $out"
+tar_excludes=(
+  --exclude='data/vault.json.*' --exclude=home/.cache --exclude=home/.npm --exclude=home/.local/share/claude/versions
+  --exclude='projects/*/data/vault.json.*' --exclude='projects/*/home/.cache' --exclude='projects/*/home/.npm'
+  --exclude='projects/*/home/.local/share/claude/versions'
+)
+[ "$BACKUP_INCLUDE_REVIEW" = yes ] || tar_excludes+=(--exclude='projects/*/review')
 set +o pipefail
-tar -C "$FFF_ROOT" --warning=no-file-changed --exclude='data/vault.json.*' --exclude=home/.cache --exclude=home/.npm --exclude=home/.local/share/claude/versions \
-  --exclude='projects/*/data/vault.json.*' --exclude='projects/*/home/.cache' --exclude='projects/*/home/.npm' \
+tar -C "$FFF_ROOT" --warning=no-file-changed "${tar_excludes[@]}" \
   -czf - "${existing[@]}" | age -R "$BACKUP_RECIPIENTS_FILE" -o "$out"
 codes=("${PIPESTATUS[@]}")
 set -o pipefail

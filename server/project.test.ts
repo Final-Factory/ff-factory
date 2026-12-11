@@ -173,7 +173,7 @@ test("a project's home is its own: its config's lines win, Final Factory keeps t
 });
 
 test('the web app sees the project: Final Factory unchanged, another job by name with its own chips', () => {
-  assert.deepEqual(projectView({}), { name: 'Final Factory', custom: false, product: 'FF Factory', community: true });
+  assert.deepEqual(projectView({}), { name: 'Final Factory', custom: false, product: 'Ryding Factory', community: true });
   assert.deepEqual(projectView({ project: { name: 'Ken Martin Audiology', community: false, heading: 'What should the office work on?', suggestions: ["Check tomorrow's benefits"] } }), {
     name: 'Ken Martin Audiology',
     custom: true,
@@ -187,9 +187,9 @@ test('the web app sees the project: Final Factory unchanged, another job by name
 });
 
 // w15 (Ben, 2026-11-14): the shared product is "Ryding Factory"; Final Factory's install keeps "FF Factory" for itself.
-test("the product's name: Final Factory's install keeps FF Factory, another reads Ryding Factory for its project", () => {
-  assert.equal(productName({}), 'FF Factory');
-  assert.equal(brandName({}), 'FF Factory');
+test("the product's name: Final Factory's install (the hub) reads Ryding Factory (w9003), another Ryding Factory for its project", () => {
+  assert.equal(productName({}), 'Ryding Factory');
+  assert.equal(brandName({}), 'Ryding Factory');
   assert.equal(branded('FF Factory ends the rest by itself; FF Factory\'s tools.', {}), 'FF Factory ends the rest by itself; FF Factory\'s tools.');
   const lens = { project: { name: 'Lens Scout' } as ProjectConfig };
   assert.equal(productName(lens), 'Ryding Factory');

@@ -150,7 +150,7 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
             </button>
           )}
           <Dot tone={glance.tone} pulse={isBusy(session)} />
-          <h2 className="ellipsis pane-title">{portal ? 'FF Factory dispatcher' : 'Dispatcher'}</h2>
+          <h2 className="ellipsis pane-title">{portal ? 'Ryding Factory dispatcher' : 'Dispatcher'}</h2>
           <div className="spacer" />
           {session && <ModelChip session={session} />}
           {ctx && (
@@ -202,7 +202,7 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
         <p className="sb-head-purpose">
           {portal ? (
             <>
-              FF Factory’s own requests<span className="hide-phone"> (the portal’s ledger), what was decided,</span> and who is on them.
+              Ryding Factory’s own requests<span className="hide-phone"> (the portal’s ledger), what was decided,</span> and who is on them.
             </>
           ) : (
             <>
@@ -402,7 +402,7 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe,
         <p>No requests yet.</p>
         <p className="dim small">
           {scope === 'portal'
-            ? 'When you ask the All projects chat for work on FF Factory itself, the request shows here with what the dispatcher decided.'
+            ? 'When you ask the All projects chat for work on Ryding Factory itself, the request shows here with what the dispatcher decided.'
             : 'When someone asks their orchestrator for work, the request shows here with what the dispatcher decided.'}
         </p>
       </div>
@@ -742,10 +742,10 @@ function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = 
               </span>
             )}
             {/* w8945: a request in the portal's own ledger is FF Factory's work, not this project's; its news goes to the
-                portal owners' FF Factory chat in the All projects view. */}
+                portal owners' Ryding Factory chat in the All projects view. */}
             {w.ledger === 'portal' && (
-              <span className="work-from-link" title="In the portal's own ledger: FF Factory's work, worked from the All projects view" data-testid={`work-portal-${w.id}`}>
-                FF Factory
+              <span className="work-from-link" title="In the portal's own ledger: Ryding Factory's work, worked from the All projects view" data-testid={`work-portal-${w.id}`}>
+                Ryding Factory
               </span>
             )}
             {w.title}

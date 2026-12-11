@@ -86,7 +86,7 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
           )}
         </div>
         <p className="sb-head-purpose">
-          CPU-only containers on Lothsahn's build server, reached through the connector it runs. Read-only for now: FF Factory shows what FFBox reports and cannot send it work.
+          CPU-only containers on Lothsahn's build server, reached through the connector it runs. Read-only for now: Ryding Factory shows what FFBox reports and cannot send it work.
         </p>
         <div className="sb-facts">
           <span className="fact">
@@ -272,7 +272,7 @@ function Signatures({ groups, now }: { groups?: IntakeGroups; now: number }) {
         </div>
         <p className="small dim">
           FFBox diagnoses crash, desync and hang reports by itself when its <span className="mono">intake.auto</span> is on: a short wait after a report
-          arrives, then an <span className="mono">ffdiagnose</span> conversation, under its own daily cap. FF Factory starts none of them. Its live
+          arrives, then an <span className="mono">ffdiagnose</span> conversation, under its own daily cap. Ryding Factory starts none of them. Its live
           setting and each recent report's conversation: <span className="mono">ffbox_activity show signatures</span>.
         </p>
       </div>

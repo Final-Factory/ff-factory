@@ -410,9 +410,9 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
   // w8997 / w8946: the All projects view's Dispatcher, Workers and Computers (shared/ledgerScope.ts), on the hub's page of a portal owner.
   if ((route.view === 'dispatcher' && (route.portal || portalOnly)) || route.view === 'workers' || route.view === 'computers') {
     if (!portalViews) return { node: <Missing what="page" />, layout: 'single', title: 'Not found' };
-    if (route.view === 'workers') return { layout: 'single', title: 'FF Factory workers', node: <PortalWorkersBoard app={app} /> };
+    if (route.view === 'workers') return { layout: 'single', title: 'Ryding Factory workers', node: <PortalWorkersBoard app={app} /> };
     if (route.view === 'computers') return { layout: 'single', title: 'Computers', node: <PortalComputersBoard app={app} onNewMachine={onNewMachine} /> };
-    return { layout: 'single', title: 'FF Factory dispatcher', node: <DispatcherPanel app={app} tab={route.tab} scope="portal" /> };
+    return { layout: 'single', title: 'Ryding Factory dispatcher', node: <DispatcherPanel app={app} tab={route.tab} scope="portal" /> };
   }
   if (route.view === 'dispatcher') {
     const panel = <DispatcherPanel app={app} tab={route.tab} onClose={() => navigate({ view: 'home' })} />;
@@ -567,7 +567,7 @@ function renderRoute(route: Route, app: AppState, wide: boolean, portalViews: bo
       ),
     };
   }
-  if (portalOnly && portalViews) return { layout: 'single', title: 'FF Factory dispatcher', node: <DispatcherPanel app={app} scope="portal" /> };
+  if (portalOnly && portalViews) return { layout: 'single', title: 'Ryding Factory dispatcher', node: <DispatcherPanel app={app} scope="portal" /> };
   return home(app, wide);
 }
 
