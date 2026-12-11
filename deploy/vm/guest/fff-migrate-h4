@@ -3,7 +3,7 @@
 # Exposed via `fffctl migrate-h4 <dry-run|apply|rollback> [options]`.
 #
 #   fff-migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory]
-#       Safe on a live portal: snapshots /srv/fff/{config,data,secrets,home} into /var/tmp/fff-h4-dryrun, runs
+#       Safe on a live portal: snapshots /srv/fff/{config,data,secrets,home} into $FFF_ROOT/.h4-dryrun.XXXXXX, runs
 #       h4FinalFactoryCell.ts --apply --on-copy, runs vaultCli.ts verify on BOTH vaults against $FFF_VAULT_KEY,
 #       runs --join round-trip verification, and removes the scratch directory. Touches zero live files.
 #   fff-migrate-h4 apply --port N [--public-url URL] [--agy-owner hub|final-factory]
@@ -20,11 +20,16 @@ load_conf
 
 FF_CELL_ID=final-factory
 FF_CELL_ROOT=$FFF_ROOT/projects/$FF_CELL_ID
+DRY_RUN_SCRATCH=""
 
 usage() { sed -n '2,/^set -o/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; }
 
+cleanup_dry_run() {
+  [ -z "${DRY_RUN_SCRATCH:-}" ] || rm -rf "$DRY_RUN_SCRATCH"
+}
+
 cmd_dry_run() {
-  local port=7411 agy_owner=hub scratch=/var/tmp/fff-h4-dryrun
+  local port=7411 agy_owner=hub
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port=${2:-}; shift ;;
@@ -33,24 +38,29 @@ cmd_dry_run() {
     esac
     shift
   done
-  rm -rf "$scratch"
-  trap 'rm -rf "$scratch"' EXIT
-  install -d -m 0700 "$scratch" "$scratch/hub" "$scratch/ff-cell"
-  log "dry-run: snapshotting live $FFF_ROOT/{config,data,secrets,home} into $scratch/hub"
+  # Remove any stale scratch left behind by earlier runs that used /var/tmp/fff-h4-dryrun (w8946).
+  rm -rf "${FFF_H4_LEGACY_SCRATCH:-/var/tmp/fff-h4-dryrun}"
+  # Scratch lives under $FFF_ROOT (main /srv disk and inside fff-ops@.service's ReadWritePaths),
+  # never /var/tmp (which is a 16 MB tmpfs under fff-ops@.service).
+  DRY_RUN_SCRATCH=$(mktemp -d "$FFF_ROOT/.h4-dryrun.XXXXXX")
+  chmod 0700 "$DRY_RUN_SCRATCH"
+  trap cleanup_dry_run EXIT
+  install -d -m 0700 "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell"
+  log "dry-run: snapshotting live $FFF_ROOT/{config,data,secrets,home} into $DRY_RUN_SCRATCH/hub"
   for d in config data secrets; do
-    [ ! -e "$FFF_ROOT/$d" ] || cp -a "$FFF_ROOT/$d" "$scratch/hub/$d"
+    [ ! -e "$FFF_ROOT/$d" ] || cp -a "$FFF_ROOT/$d" "$DRY_RUN_SCRATCH/hub/$d"
   done
   if [ -d "$FFF_ROOT/home/.claude/projects" ]; then
-    mkdir -p "$scratch/hub/home/.claude"
-    cp -a "$FFF_ROOT/home/.claude/projects" "$scratch/hub/home/.claude/projects"
+    mkdir -p "$DRY_RUN_SCRATCH/hub/home/.claude"
+    cp -a "$FFF_ROOT/home/.claude/projects" "$DRY_RUN_SCRATCH/hub/home/.claude/projects"
   fi
-  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$scratch/hub" "$scratch/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner")
+  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner")
   log "dry-run: verifying hub vault and final-factory cell vault against $FFF_VAULT_KEY"
-  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$scratch/hub/config/config.json node server/vaultCli.ts verify --file "$scratch/hub/data/vault.json")
-  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$scratch/ff-cell/config/config.json node server/vaultCli.ts verify --file "$scratch/ff-cell/data/vault.json")
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$DRY_RUN_SCRATCH/hub/config/config.json node server/vaultCli.ts verify --file "$DRY_RUN_SCRATCH/hub/data/vault.json")
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$DRY_RUN_SCRATCH/ff-cell/config/config.json node server/vaultCli.ts verify --file "$DRY_RUN_SCRATCH/ff-cell/data/vault.json")
   log "dry-run: verifying --join round-trip"
-  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join "$scratch/hub" "$scratch/ff-cell")
-  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$scratch/hub/config/config.json node server/vaultCli.ts verify --file "$scratch/hub/data/vault.json")
+  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell")
+  (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$DRY_RUN_SCRATCH/hub/config/config.json node server/vaultCli.ts verify --file "$DRY_RUN_SCRATCH/hub/data/vault.json")
   log "dry-run: ALL CHECKS PASSED (live data untouched)"
 }
 
