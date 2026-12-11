@@ -4410,6 +4410,16 @@ export class MachineManager {
   }
 
   /**
+   * w8946: child-daemon capability flags advertised by this machine's last hello, or undefined when offline.
+   * Exposed in list_machines so operators and ops workers can verify rollout readiness directly.
+   */
+  childDaemonCapabilities(machineId: string): { childDaemons: boolean; fullProfileChild: boolean } | undefined {
+    if (!this.isOnline(machineId)) return undefined;
+    const h = this.hellos.get(machineId);
+    return { childDaemons: !!h?.childDaemons, fullProfileChild: !!h?.fullProfileChild };
+  }
+
+  /**
    * w8913 S3: why the hub cannot assign this machine to a project now, or undefined: its daemon is online and its hello
    * offered `childDaemons` (a worker root install from S3 on).
    */

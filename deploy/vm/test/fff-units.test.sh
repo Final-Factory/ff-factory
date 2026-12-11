@@ -324,6 +324,12 @@ done
 { sed -n '/^cmd_create()/,/^}/p' $G/fff-cell | grep -qF 'agents_up "$id"' && sed -n '/^cmd_archive()/,/^}/p' $G/fff-cell | grep -qF 'agents_down "$id"' &&
   sed -n '/^agents_down()/,/^}/p' $G/fff-cell | grep -qF 'disable --now "$u.socket"'; } || fail "fff-cell create does not make the cell's agents, or archive does not stop them"
 grep -qF 'units/fff-agent@.service.in' $G/lib.sh || fail "install_scripts does not install the agents' unit template fff-cell renders"
+# Every $FFF_LIB/fff-* helper invoked by fffctl must exist in deploy/vm/guest/ and be installed by install_scripts (w8946).
+# shellcheck disable=SC2016 # literal $FFF_LIB in fffctl
+while IFS= read -r h; do
+  [ -x "$G/$h" ] || fail "fffctl invokes \$FFF_LIB/$h but $G/$h is missing or not executable"
+  sed -n '/^install_scripts()/,/^}/p' $G/lib.sh | grep -qE "(^|[[:space:]])$h([[:space:]]|;|$)" || fail "fffctl invokes \$FFF_LIB/$h but install_scripts in $G/lib.sh does not install it"
+done < <(grep -oE '\$FFF_LIB/fff-[a-z0-9-]+' $G/fffctl | sed 's|^\$FFF_LIB/||' | sort -u)
 ok "a cell's agents run as fff-<id>-agent behind its own socket, in the hub agent's hardening with only the cell's views (no /srv/fff/data); fff-cell create makes them and archive stops them; no name matches fff-agent@*"
 
 echo "all unit checks pass"

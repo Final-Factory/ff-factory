@@ -13,7 +13,7 @@ units=0
 scripts=(deploy/vm/host/install.sh deploy/vm/host/uninstall.sh deploy/vm/host/vm-rollback.sh deploy/vm/host/fff-vm deploy/vm/host/lib.sh deploy/vm/host/pathwatch.sh
   deploy/vm/host/answers.sh deploy/vm/host/guest.sh deploy/vm/host/vault.sh deploy/vm/host/machine-ssh.sh deploy/vm/guest/fff-machine-ssh
   deploy/vm/host/fff-vm.conf.example deploy/vm/guest/install.sh deploy/vm/guest/fffctl deploy/vm/guest/fff-update deploy/vm/guest/fff-health
-  deploy/vm/guest/fff-backup deploy/vm/guest/fff-backup-drill deploy/vm/guest/fff-base-refresh deploy/vm/guest/fff-migrate deploy/vm/guest/lib.sh deploy/vm/guest/fff.conf.example
+  deploy/vm/guest/fff-backup deploy/vm/guest/fff-backup-drill deploy/vm/guest/fff-base-refresh deploy/vm/guest/fff-migrate deploy/vm/guest/fff-migrate-h4 deploy/vm/guest/lib.sh deploy/vm/guest/fff.conf.example
   deploy/vm/test/lint.sh deploy/vm/test/ci-vm-e2e.sh deploy/vm/test/fff-vm-nightly.test.sh deploy/vm/test/fff-vm-path.test.sh deploy/vm/test/fff-machine-ssh.test.sh
   deploy/vm/guest/fff-ops-launch deploy/vm/guest/fff-agent-launch deploy/vm/guest/fff-agent-views deploy/vm/guest/fff-cell deploy/vm/guest/fff-ops-priv deploy/vm/guest/fff-ops-ssh deploy/vm/guest/fff-ops-scp-ssh deploy/vm/guest/fff-ops-sync
   deploy/vm/guest/ops-bin/ssh deploy/vm/guest/ops-bin/fffctl deploy/vm/guest/ops-bin/scp deploy/vm/guest/ops-bin/sftp deploy/vm/guest/ops-bin/fff-machine-ssh deploy/vm/test/fff-ops.test.sh
@@ -28,7 +28,7 @@ echo "shellcheck: clean"
 # Every executable script really is executable in git (the installers copy modes from the checkout).
 for f in deploy/vm/host/install.sh deploy/vm/host/uninstall.sh deploy/vm/host/vm-rollback.sh deploy/vm/host/fff-vm deploy/vm/guest/install.sh \
   deploy/vm/guest/fffctl deploy/vm/guest/fff-update deploy/vm/guest/fff-health deploy/vm/guest/fff-backup deploy/vm/guest/fff-backup-drill deploy/vm/guest/fff-base-refresh \
-  deploy/vm/guest/fff-migrate deploy/vm/host/machine-ssh.sh deploy/vm/guest/fff-machine-ssh deploy/vm/test/lint.sh deploy/vm/test/ci-vm-e2e.sh \
+  deploy/vm/guest/fff-migrate deploy/vm/guest/fff-migrate-h4 deploy/vm/host/machine-ssh.sh deploy/vm/guest/fff-machine-ssh deploy/vm/test/lint.sh deploy/vm/test/ci-vm-e2e.sh \
   deploy/vm/test/fff-vm-nightly.test.sh deploy/vm/test/fff-vm-path.test.sh deploy/vm/test/fff-machine-ssh.test.sh deploy/vm/guest/fff-ops-launch deploy/vm/guest/fff-agent-launch deploy/vm/guest/fff-agent-views deploy/vm/guest/fff-cell deploy/vm/guest/fff-ops-priv   deploy/vm/guest/fff-ops-ssh deploy/vm/guest/fff-ops-scp-ssh deploy/vm/guest/fff-ops-sync deploy/vm/guest/ops-bin/ssh deploy/vm/guest/ops-bin/fffctl deploy/vm/guest/ops-bin/scp deploy/vm/guest/ops-bin/sftp deploy/vm/guest/ops-bin/fff-machine-ssh deploy/vm/test/fff-ops.test.sh deploy/vm/test/fff-ops-socket.test.sh deploy/vm/guest/fff-watchdog deploy/vm/test/fff-watchdog.test.sh deploy/vm/test/fff-health.test.sh deploy/vm/test/fff-units.test.sh deploy/vm/test/fff-vault-sync.test.sh deploy/vm/test/fff-vault-add.test.sh deploy/vm/test/fff-conf.test.sh deploy/vm/test/fff-disk-usage.test.sh deploy/vm/test/fff-update.test.sh deploy/vm/test/fff-fence-check.test.sh deploy/vm/test/fff-root-links.test.sh deploy/vm/test/fff-apt-keys.test.sh deploy/vm/test/fff-config-host.test.sh deploy/vm/test/fff-agents.test.sh; do
   [ "$(git ls-files -s "$f" | cut -c1-6)" = 100755 ] || { echo "$f is not executable in git (git update-index --chmod=+x)"; exit 1; }
 done
