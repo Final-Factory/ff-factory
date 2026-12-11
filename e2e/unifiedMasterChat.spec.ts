@@ -54,7 +54,7 @@ test.describe('w9008 unified master (All projects) chat', () => {
 
     // 5. Shared standard Sidebar (Orchestrator, Dispatcher, Overview, Computers) on desktop and phone drawer.
     const sidebar = await openSidebar(page);
-    await expect(sidebar.locator('.row', { hasText: 'Orchestrator' })).toBeVisible();
+    await expect(sidebar.locator('.row', { has: page.locator('.row-title', { hasText: /^Orchestrator$/ }) })).toBeVisible();
     await expect(sidebar.locator('.row', { hasText: 'Dispatcher' })).toBeVisible();
     await expect(sidebar.locator('.row', { hasText: 'Overview' })).toBeVisible();
     await expect(sidebar.getByText('Computers', { exact: true })).toBeVisible();

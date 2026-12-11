@@ -198,7 +198,9 @@ export async function go(page: Page, hash: string) {
 export async function openSidebar(page: Page) {
   if (!isMobile(page)) return page.locator('.sidebar');
   // Conversation pages hide the top bar on a phone (they have their own back button).
-  if (!(await page.getByRole('button', { name: 'Menu' }).isVisible())) await go(page, '#/');
+  if (!(await page.getByRole('button', { name: 'Menu' }).isVisible())) {
+    await go(page, /#\/portal(?:\/|$)/.test(page.url()) ? '#/portal' : '#/');
+  }
   await page.getByRole('button', { name: 'Menu' }).click();
   await expect(page.locator('.shell.drawer-open')).toBeAttached();
   // The drawer slides in: wait until it has arrived before tapping inside it.
