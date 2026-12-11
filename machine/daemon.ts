@@ -135,7 +135,7 @@ import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
 import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
-import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
+import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
@@ -745,6 +745,10 @@ export interface DaemonConfig {
   parentAdmission?: string;
   /** w8913 S3: a child daemon's project (for its log); set with parentAdmission. */
   project?: string;
+  /** w8946: override path for daemon-rpc.key so a child daemon never reads the parent's <root>/secrets. */
+  rpcKeyFile?: string;
+  /** w8946: true when a full-profile child daemon shares its parent's <root> (game sandboxes/Unity in place). */
+  sharedRoot?: boolean;
 }
 
 /** How long a relocated daemon dials only its new URL (tests shorten it). */
@@ -1383,6 +1387,7 @@ export class Daemon {
     this.selfUpdate = new SelfUpdater({
       root: cfg.root,
       appDir: appDirOfConfig(cfg),
+      disabled: !!cfg.parentAdmission,
       portalUrl: () => this.cfg.portalUrl,
       token: cfg.token,
       send: (msg) => {
@@ -1507,10 +1512,12 @@ export class Daemon {
     // What stopped workers left running (w1196, w1197). Only a real daemon (no test session factory, no test pool) ever
     // sees the machine's processes; a test hands it deps.
     const real = !makeSession && !poolDeps && !testRun;
-    if (real && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
+    // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
+    const machineReal = real && !cfg.parentAdmission;
+    if (machineReal && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
       this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(), log: (line) => log(line) }));
     }
-    if (real && noCiRunnersWhy(cfg.id)) {
+    if (machineReal && noCiRunnersWhy(cfg.id)) {
       this.noCiRunners = new NoCiRunners({
         machine: cfg.id,
         platform,
@@ -1557,7 +1564,7 @@ export class Daemon {
     // w5545: the daemon's calls for workers. The key signs each agent's token; it lives in the root's secrets (or, with no
     // root, the daemon's folder), so a token outlives a daemon restart, as the agents in hosts do.
     try {
-      this.rpcKey = loadRpcKey(cfg.root ? rpcKeyFile(cfg.root) : path.join(appDirOfConfig(cfg), 'daemon-rpc.key'));
+      this.rpcKey = loadRpcKey(cfg.rpcKeyFile ?? (cfg.root ? rpcKeyFile(cfg.root) : path.join(appDirOfConfig(cfg), 'daemon-rpc.key')));
     } catch (e) {
       log(`daemon rpc: no key (${(e as Error).message}); agents get no token, so their unity-slot and bench calls run ungated`);
     }
@@ -1577,6 +1584,7 @@ export class Daemon {
       platform,
       machineId: cfg.id,
       ...(cfg.root ? { root: cfg.root } : {}),
+      scope: cfg.project ?? 'hub',
       procs: real ? () => pd.procs() : async () => [],
       envOf: (pids) => readEnvs(platform, pids),
       inspect: realInspect(platform),
@@ -1726,16 +1734,16 @@ export class Daemon {
     // w3112: no CI job beside a timed run (a person's game does not pause them: only a timing needs the machine quiet)
     this.benchRunners = new BenchRunners({
       holder: () => this.timedHolderHere(),
-      procs: real ? () => pd.procs() : async () => [],
+      procs: machineReal ? () => pd.procs() : async () => [],
       // w6837: the check right after a pause reads an uncached listing (pd.procs() is cached up to 5 s); a listener it shows busy is continued (w6846)
-      freshProcs: real ? () => realUnityDeps(platform).procs() : async () => [],
+      freshProcs: machineReal ? () => realUnityDeps(platform).procs() : async () => [],
       // w6837: a stale ci-park hook copy is warned about once a ticket (warn-only)
-      hook: (root) => (real ? readActiveHook(root) : undefined),
+      hook: (root) => (machineReal ? readActiveHook(root) : undefined),
       // w3454: Windows has no SIGSTOP: a listener is suspended and resumed there (NtSuspendProcess), as the load gate does
-      signal: (pid, sig) => (!real ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
-      diag: (root) => (real ? readListenerLog(root) : undefined),
-      opsRunner: (root) => real && isOpsRunner(root),
-      owns: (root) => !real || owners.mine(root, 'bench runners'),
+      signal: (pid, sig) => (!machineReal ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
+      diag: (root) => (machineReal ? readListenerLog(root) : undefined),
+      opsRunner: (root) => machineReal && isOpsRunner(root),
+      owns: (root) => !machineReal || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
       read: () => (cfg.root ? readRunnersFile(cfg.root) : undefined),
@@ -1759,9 +1767,9 @@ export class Daemon {
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
     this.loadGate = new LoadGate({
-      settings: real ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
-      procs: real ? () => pd.procs() : async () => [],
-      freshProcs: real ? () => realUnityDeps(platform).procs() : async () => [],
+      settings: machineReal ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
+      procs: machineReal ? () => pd.procs() : async () => [],
+      freshProcs: machineReal ? () => realUnityDeps(platform).procs() : async () => [],
       cpu: cpuSampler(),
       suspend: async (pid, resume) => {
         if (process.platform !== 'win32') return sendSignal(pid, resume ? 'SIGCONT' : 'SIGSTOP');
@@ -1869,7 +1877,7 @@ export class Daemon {
       });
     }
     this.runnerUnits = new RunnerUnits({
-      units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
+      units: () => (machineReal && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
         try {
           return fs.readFileSync(path.join(userUnits, `${unit}.d`, name), 'utf8');
@@ -1919,7 +1927,7 @@ export class Daemon {
       new Promise<string>((resolve, reject) =>
         execFileOffThread(runnerEnvCmd, args, { timeout: 120_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`${runnerEnvCmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 400)}`)) : resolve(String(stdout)))),
       );
-    if (real && (process.platform === 'darwin' || process.platform === 'win32')) {
+    if (machineReal && (process.platform === 'darwin' || process.platform === 'win32')) {
       const envPlatform = process.platform;
       this.runnerEnv = new RunnerEnv({
         platform: envPlatform,
@@ -2186,7 +2194,7 @@ export class Daemon {
         execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),
       );
     this.ciFirst = new CiFirst({
-      settings: real && process.platform === 'linux' ? CI_FIRST[cfg.id.toLowerCase()] : undefined,
+      settings: machineReal && process.platform === 'linux' ? CI_FIRST[cfg.id.toLowerCase()] : undefined,
       scopes: async () => {
         const units = parseScopeList(await userctl(['list-units', '--type=scope', '--plain', '--no-legend', '--no-pager', 'ffw-*']));
         return units.length ? parseScopeShow(await userctl(['show', '-p', 'Id,ControlGroup,CPUWeight,IOWeight', ...units])) : [];
@@ -2212,7 +2220,7 @@ export class Daemon {
     });
     // w6110: on Windows the agents' processes go below the CI runners' jobs by priority class (machine/ciFirstWin.ts)
     this.winCiFirst = new WinCiFirst({
-      settings: real && process.platform === 'win32' ? WIN_CI_FIRST[cfg.id.toLowerCase()] : undefined,
+      settings: machineReal && process.platform === 'win32' ? WIN_CI_FIRST[cfg.id.toLowerCase()] : undefined,
       procs: () => pd.procs(),
       census: (procs) => runningCensus(runnerCensus(procs)), // w7719: a parked job runs nothing
       // the host writes its own start to its record (agentHost.ts), so a pid Windows gave to another process started later
@@ -3457,7 +3465,10 @@ export class Daemon {
       return bin;
     };
     let shimModes: ShimModeGuard | undefined;
-    try {
+    if (this.cfg.parentAdmission && this.cfg.sharedRoot && this.cfg.root) {
+      // w8946: on a shared root, the parent daemon owns shim creation and guardShimModes; child uses parent's shims dir.
+      this.slotBin = process.platform === 'win32' ? windowsShimsDir(this.cfg.root) : shimDirFor(pf, this.slotMailbox, this.cfg.root);
+    } else try {
       // w5838, w6101: on Windows the shims sit in <root>/tools-medium/shims, labelled Medium (lowIntegrity.ts lowTargets),
       // not in the mailbox's bin, which Low workers write: every agent's PATH starts there, Medium ones included. The old
       // <root>/tools/shims is written too only while agents started before the move have it on their PATH (windowsShims).
@@ -5583,7 +5594,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && this.cfg.ffuCacheShare === 'on' ? { [FFU_CACHE_SHARE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && this.cfg.ffuCacheShare === 'on' ? { [FFU_CACHE_SHARE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**
@@ -6325,7 +6336,7 @@ export class Daemon {
       let why: string | undefined;
       try {
         fence = fenceFor({ setting: this.cfg.workerFence, root: this.cfg.root, home: HOME, workFolders: [this.cfg.tempDir, this.sandboxRoot()], prefDeny: this.cfg.workerPrefFence === true, lockStore: this.storeLock.locked, sharedLock: this.sharedLock === 'on' });
-        if (fence) fence = { ...fence, appDir: appDirOfConfig(this.cfg), secretsDirs: this.secretsDirs };
+        if (fence) fence = { ...fence, appDir: appDirOfConfig(this.cfg), codeAppDir: this.fenceCodeDir, secretsDirs: this.secretsDirs };
         if (this.cfg.workerFence && !fence) why = `"${this.cfg.workerFence}" is set but cannot apply here (macOS with a worker root and ${'/usr/bin/sandbox-exec'} only)`;
         if (fence) {
           const probe = probeFence(fencedArgv(fence, '/usr/bin/true', []));
@@ -6376,7 +6387,10 @@ export class Daemon {
       void this.storeLock;
       // w6322: the Low setup labels the root's worker folders (cache, players, seed, tools among them) and makes the
       // copies and junctions under <root>/tools, once per daemon run: all of it is the daemon's write.
-      if (process.platform === 'win32') await (this.cfg.root ? this.sharedWrite(() => this.lowSetup(), sharedLockedFolders(this.cfg.root)) : this.lowSetup());
+      // w8946: on a shared root, the parent daemon owns Windows NTFS labels & Low setup; child skips root-wide setup.
+      if (process.platform === 'win32' && !(this.cfg.parentAdmission && this.cfg.sharedRoot)) {
+        await (this.cfg.root ? this.sharedWrite(() => this.lowSetup(), sharedLockedFolders(this.cfg.root)) : this.lowSetup());
+      }
       // w5630: a fenced editor that ran through this daemon's restart writes its bridge status only under <root>/home; read
       // that folder from the start, whatever the fence switches say now (an extra folder is harmless: the newest status wins).
       // w5631: so does a fenced Linux editor.
@@ -6901,7 +6915,7 @@ export class Daemon {
 
   /** w5546: the Linux lock's read half (the daemon's folder, secrets, root.json closed; what workers read there given back). */
   private get readLock(): string[] {
-    return this.cfg.root ? readLockArgs({ root: this.cfg.root, appDir: appDirOfConfig(this.cfg), noRead: this.secretsDirs }) : [];
+    return this.cfg.root ? readLockArgs({ root: this.cfg.root, appDir: appDirOfConfig(this.cfg), codeAppDir: this.fenceCodeDir, noRead: this.secretsDirs }) : [];
   }
 
   /** The last read fence probe's verdict: whether it found a path workers need refused (on mode then enforces nothing). */
@@ -6942,7 +6956,7 @@ export class Daemon {
       // w5747 (w5733's review of #1232): the probe runs the owner-secret rules too, as a run that holds a token gets them in
       // on mode (the most closed case: the gh login's folder closed), so a passing probe has run every rule on mode adds.
       const owner = ownerReadDenied({ platform: process.platform, home: os.homedir(), env: process.env, hasToken: true });
-      const t = readFenceProbeTargets({ root, appDir, secrets: this.secretsDirs, tokenFile: this.cfg.tokenFile, allowBack: FENCE_READ_ALLOW, rootBack: fenceRootReadBack(root), owner });
+      const t = readFenceProbeTargets({ root, appDir, codeAppDir: this.fenceCodeDir, secrets: this.secretsDirs, tokenFile: this.cfg.tokenFile, allowBack: FENCE_READ_ALLOW, rootBack: fenceRootReadBack(root), owner });
       // w5749: on Windows the owner's secrets are closed by labels on this machine's system drive, where lothsahn allowed it.
       if (process.platform === 'win32') {
         // The plan first: gh is asked where its login is only on a machine with a plan (w5849's review of #1278), so on every
@@ -7122,7 +7136,7 @@ export class Daemon {
 
   /** The read fence's Windows labels (applyReadLabels), and what the probe's mirror copies (w5957). */
   private readLabelTargets(appDir: string) {
-    return noReadUpTargets({ root: this.cfg.root!, appDir, allowBack: FENCE_READ_ALLOW, extraBack: [ghAppPaths(appDir).sessions, ...fenceRootReadBack(this.cfg.root!)], secrets: this.secretsDirs });
+    return noReadUpTargets({ root: this.cfg.root!, appDir, childAppDirs: this.children?.appDirs(), allowBack: FENCE_READ_ALLOW, extraBack: [ghAppPaths(appDir).sessions, ...fenceRootReadBack(this.cfg.root!)], secrets: this.secretsDirs });
   }
 
   /**

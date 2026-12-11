@@ -1541,7 +1541,7 @@ export interface LabelTarget {
 }
 
 /** The NR labels, closed paths first, then the read-backs. Paths that do not exist are left out. Exported for tests. */
-export function noReadUpTargets(o: { root: string; appDir: string; allowBack: readonly string[]; extraBack?: readonly string[]; secrets?: readonly string[]; stat?: (p: string) => 'dir' | 'file' | undefined; path?: typeof path }): LabelTarget[] {
+export function noReadUpTargets(o: { root: string; appDir: string; childAppDirs?: readonly string[]; allowBack: readonly string[]; extraBack?: readonly string[]; secrets?: readonly string[]; stat?: (p: string) => 'dir' | 'file' | undefined; path?: typeof path }): LabelTarget[] {
   // The host OS's join by default; a test of Windows paths on POSIX passes path.win32 (w5968 review of #1324).
   const P = o.path ?? path;
   const stat =
@@ -1561,11 +1561,14 @@ export function noReadUpTargets(o: { root: string; appDir: string; allowBack: re
   // secrets: every secrets folder (readFence.ts secretsDirs), the Dev Drive host folder's too (B3 of the #1193 lockout review).
   // steam (w5639): steamcmd's cached login and the upload config; the daemon runs the uploads at Medium, which NR leaves alone.
   const daemonOnly = DAEMON_ONLY_CHILDREN.map((c) => P.join(o.root, c));
-  for (const p of [o.appDir, P.join(o.root, 'daemon'), P.join(o.root, 'secrets'), ...(o.secrets ?? []), ...daemonOnly, P.join(o.root, 'root.json')]) add(p, NO_READ_UP);
+  for (const p of [o.appDir, ...(o.childAppDirs ?? []), P.join(o.root, 'daemon'), P.join(o.root, 'secrets'), ...(o.secrets ?? []), ...daemonOnly, P.join(o.root, 'root.json')]) add(p, NO_READ_UP);
   // w5731 (N2 of the #1237 review): steam's secret files by name, so one that kept an explicit Low label (BEAST's steam was
   // Low from 2026-11-24 to 2026-11-25) gets NR of its own; the folder's inherited label would not reach it.
   for (const f of STEAM_SECRET_FILES) add(P.join(o.root, STEAM_CHILD, ...f.split('/')), NO_READ_UP);
   for (const a of [...o.allowBack, ...(o.extraBack ?? [])]) add(P.isAbsolute(a) ? a : P.join(o.appDir, a), READ_BACK);
+  for (const cad of o.childAppDirs ?? []) {
+    for (const a of o.allowBack) if (!P.isAbsolute(a)) add(P.join(cad, a), READ_BACK);
+  }
   return out;
 }
 

@@ -2754,11 +2754,11 @@ export function installFfuSlotShim(bin: string, factsFile: string, max: number, 
   const sh = path.join(bin, 'ffu-slot');
   fs.writeFileSync(
     `${sh}.tmp`,
-    `#!/bin/sh\n# FF Factory: ffu sandboxes with warm cargo targets (machine/ffuSlots.ts, w3764). Written by the machine daemon at start.\nFF_CLEANUP_FACTS=${qq(fwd(factsFile))}\nFF_FFU_SLOTS_MAX=${max}\nexport FF_CLEANUP_FACTS FF_FFU_SLOTS_MAX\nexec ${[fwd(node), ...nodeArgs, fwd(script)].map(qq).join(' ')} "$@"\n`,
+    `#!/bin/sh\n# FF Factory: ffu sandboxes with warm cargo targets (machine/ffuSlots.ts, w3764). Written by the machine daemon at start.\nFF_CLEANUP_FACTS="\${FF_CLEANUP_FACTS:-${fwd(factsFile).replace(/(["$`\\])/g, '\\$1')}}"\nFF_FFU_SLOTS_MAX=${max}\nexport FF_CLEANUP_FACTS FF_FFU_SLOTS_MAX\nexec ${[fwd(node), ...nodeArgs, fwd(script)].map(qq).join(' ')} "$@"\n`,
   );
   fs.chmodSync(`${sh}.tmp`, 0o755);
   fs.renameSync(`${sh}.tmp`, sh);
-  fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: ffu sandboxes (machine/ffuSlots.ts).\r\nset "FF_CLEANUP_FACTS=${factsFile}"\r\nset "FF_FFU_SLOTS_MAX=${max}"\r\n${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
+  fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: ffu sandboxes (machine/ffuSlots.ts).\r\nif not defined FF_CLEANUP_FACTS set "FF_CLEANUP_FACTS=${factsFile}"\r\nset "FF_FFU_SLOTS_MAX=${max}"\r\n${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
 }
 
 /**

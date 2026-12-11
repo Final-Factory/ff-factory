@@ -37,6 +37,8 @@ export interface WorkerFence {
   extraWritable?: string[];
   /** The daemon's folder when it is not `<root>/daemon` (an install whose daemon lives elsewhere): read-denied too. */
   appDir?: string;
+  /** w8946: parent daemon's appDir when running as a child daemon whose app/ code lives in the parent's folder. */
+  codeAppDir?: string;
   /** Per run, more paths no worker may read (resolved; a folder covers all below it): w5548's gh login, for example. */
   readDenied?: string[];
   /** Per run, paths inside a read-denied folder this run may read (its own GitHub App tokens folder, w5547); a folder covers all below it. */
@@ -270,6 +272,8 @@ function readRules(f: WorkerFence): string[] {
     '(allow file-read-data',
     `  (literal ${lit(daemon)})`,
     ...FENCE_READ_ALLOW.map((p) => `  (${spot(p)} ${lit(mac.join(daemon, p))})`),
+    // w8946: when a child daemon's code lives in the parent's appDir, give back parent's app/ so shims & node scripts run.
+    ...(f.codeAppDir && f.codeAppDir !== daemon ? [`  (subpath ${lit(mac.join(f.codeAppDir, 'app'))})`] : []),
     // w5957 (N6): the bench queue in the root's own daemon folder (person.json: unity-slot run's person-play hold).
     ...fenceRootReadBack(f.root, mac.join).map((p) => `  (subpath ${lit(p)})`),
     ...(f.readAllowed ?? []).filter((p) => mac.isAbsolute(p)).map((p) => `  (subpath ${lit(p)})`),
