@@ -204,6 +204,8 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
   const armed = useRef(false);
   const stopWanted = useRef(false);
   const lastClip = useRef<Uint8Array | undefined>(undefined);
+  /** Latest non-empty live/interim transcript shown in the box during this dictation (w9009). */
+  const lastLiveText = useRef('');
   /** Bumped by start and cancel: a transcription that returns after either is dropped. */
   const gen = useRef(0);
 
@@ -212,23 +214,39 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
     setPhase(p);
   };
 
+  const showLive = useCallback((text: string) => {
+    const t = text.trim();
+    if (!t || isEmptyTranscript(t)) return;
+    lastLiveText.current = t;
+    liveRef.current?.show(t);
+  }, []);
+
   const fail = useCallback((msg: string, retry = false) => {
     rec.current?.release();
     rec.current = undefined;
     speech.current?.cancel();
     speech.current = undefined;
+    // When there is no retry (e.g. a BrowserSpeech transient error), commit any words already shown
+    // so neither the pre-existing draft nor the spoken text can be lost (w9009).
+    if (!retry && lastLiveText.current) {
+      lastLiveText.current = '';
+      liveRef.current?.end(true);
+    }
     setError(msg);
     setCanRetry(retry);
     go('error');
   }, []);
 
   const deliver = useCallback((text: string) => {
-    if (isEmptyTranscript(text)) {
+    const liveText = lastLiveText.current;
+    lastLiveText.current = '';
+    const final = isEmptyTranscript(text) ? liveText : text.trim();
+    if (isEmptyTranscript(final)) {
       liveRef.current?.end(false);
       toast('Nothing heard');
       return;
     }
-    onTextRef.current(text.trim(), { autoSend: prefs.autoSend });
+    onTextRef.current(final, { autoSend: prefs.autoSend });
   }, []);
 
   const transcribe = useCallback(
@@ -272,8 +290,12 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
           if (g !== gen.current) return;
           if (clip.seconds >= 0.3) return transcribe(clip.wav);
           go('idle');
-          liveRef.current?.end(false);
-          toast('Too short: hold the mic, or tap once to start and again to stop');
+          if (lastLiveText.current) {
+            deliver('');
+          } else {
+            liveRef.current?.end(false);
+            toast('Too short: hold the mic, or tap once to start and again to stop');
+          }
         },
         (e: Error) => g === gen.current && fail(e.message),
       );
@@ -339,15 +361,16 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
       if (!text) continue;
       shown = true;
       run.firstTextMs ??= Date.now() - startedAt.current;
-      liveRef.current?.show(text);
+      showLive(text);
     }
-  }, []);
+  }, [showLive]);
 
   const start = useCallback(() => {
     const p = phaseRef.current;
     if (p !== 'idle' && p !== 'error') return;
     gen.current++;
     // A failed dictation's live text stays in the box: it is the user's text now.
+    lastLiveText.current = '';
     liveRef.current?.end(true);
     liveRun.current = undefined;
     setError(undefined);
@@ -388,8 +411,14 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
             if (armed.current && Date.now() - pressAt.current > HOLD_MS) continue;
             if (ev === 'end') stop();
             else if (ev === 'nospeech') {
-              cancel();
-              toast('No speech heard: stopped listening');
+              // If live Whisper passes already transcribed words into the box (e.g. the user started
+              // talking during VAD settle or spoke softly), finish and keep them instead of discarding (w9009).
+              if (lastLiveText.current) {
+                stop();
+              } else {
+                cancel();
+                toast('No speech heard: stopped listening');
+              }
             }
           }
         };
@@ -412,18 +441,36 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
         const onInterim = (t: string) => {
           if (g !== gen.current) return;
           setInterim(t);
-          if (t.trim()) liveRef.current?.show(t);
+          showLive(t);
         };
-        speech.current = new BrowserSpeech(onInterim, (err) => fail(micErrorMessage(err, device)));
+        const s = new BrowserSpeech(onInterim, (err) => {
+          if (g !== gen.current || speech.current !== s) return;
+          fail(micErrorMessage(err, device));
+        });
+        speech.current = s;
         go('recording');
+        // Browser speech recognition can end on its own after a few seconds of silence (onend):
+        // commit what was heard instead of leaving the mic stuck or losing the draft (w9009).
+        void s.done().then(
+          (text) => {
+            if (g !== gen.current || speech.current !== s) return;
+            speech.current = undefined;
+            go('idle');
+            deliver(text);
+          },
+          () => {
+            // Errors are already handled by onFail above.
+          },
+        );
       } catch (e) {
         fail((e as Error).message);
       }
     }
-  }, [fail, stop, liveLoop]);
+  }, [deliver, fail, showLive, stop, liveLoop]);
 
   const cancel = useCallback(() => {
     gen.current++;
+    lastLiveText.current = '';
     liveRef.current?.end(false);
     rec.current?.release();
     rec.current = undefined;
@@ -436,7 +483,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
     go('idle');
   }, []);
 
-  // Closing the error bar keeps what the live passes put in the box (cancel and Esc take it out).
+  // Closing the error bar (or pressing Esc on it) keeps what the live passes put in the box (w9009).
   const dismiss = useCallback(() => {
     liveRef.current?.end(true);
     cancel();
@@ -466,7 +513,11 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
   const onKeyDown = useCallback(
     (e: ReactKeyboardEvent) => {
       const p = phaseRef.current;
-      if (e.key === 'Escape' && (p === 'recording' || p === 'starting' || p === 'error')) {
+      if (e.key === 'Escape' && p === 'error') {
+        dismiss();
+        return true;
+      }
+      if (e.key === 'Escape' && (p === 'recording' || p === 'starting')) {
         cancel();
         return true;
       }
@@ -476,7 +527,7 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
       }
       return false;
     },
-    [cancel, press],
+    [cancel, dismiss, press],
   );
 
   const onKeyUp = useCallback(
@@ -502,17 +553,19 @@ export function useDictation(onText: (text: string, opts: { autoSend: boolean })
   }, [phase, stop]);
 
   // While dictating, Esc anywhere cancels it (and only it: a modal around the box stays open).
+  // On an error bar, Esc dismisses it while keeping any live words already in the box (w9009).
   useEffect(() => {
     if (phase === 'idle') return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       e.stopPropagation();
       e.preventDefault();
-      cancel();
+      if (phaseRef.current === 'error') dismiss();
+      else cancel();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [phase, cancel]);
+  }, [phase, cancel, dismiss]);
 
   // Leaving the page (or closing a modal) mid-recording drops the recording and frees the mic.
   useEffect(

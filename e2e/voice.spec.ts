@@ -5,9 +5,10 @@ import { fakeVoice } from './voice.ts';
 // Voice is turned off on the E2E server (no local Whisper, no Kokoro), so voice mode and the mic use
 // the browser's own engines, which e2e/voice.ts replaces with scripted ones: the test is the speaker.
 
-type SpeechWindow = { __speech: { live: unknown[]; say(t: string, final?: boolean): void; end(): void }; __tts: { spoken: string[]; release(): void } };
+type SpeechWindow = { __speech: { live: unknown[]; say(t: string, final?: boolean): void; end(): void; fail(error: string): void }; __tts: { spoken: string[]; release(): void } };
 const say = (page: Page, text: string, final = true) => page.evaluate(([t, f]) => (window as unknown as SpeechWindow).__speech.say(t as string, f as boolean), [text, final] as const);
 const endUtterance = (page: Page) => page.evaluate(() => (window as unknown as SpeechWindow).__speech.end());
+const failSpeech = (page: Page, error: string) => page.evaluate((e) => (window as unknown as SpeechWindow).__speech.fail(e), error);
 const listening = (page: Page) => page.evaluate(() => (window as unknown as SpeechWindow).__speech.live.length);
 
 /** A worker's page with the fakes in place and the server's voice status known (it decides the engine). */
@@ -258,4 +259,99 @@ test('w3712: a question card answer box fills live while talking, then holds the
   await expect(box).toHaveValue(`the newest save first ${tag}`);
   expect(calls.filter((c) => !c.partial)).toHaveLength(1);
   await expect(card.getByTestId('qc-send')).toHaveAccessibleName('Send');
+});
+
+// w9009: pausing speech / silence auto-stop or transient errors must preserve both pre-existing draft text and spoken words.
+test('w9009: browser speech silence auto-stop and transient error preserve draft and spoken text', async ({ page, browserName }) => {
+  const { panel, tag } = await voicePage(page, browserName);
+  const box = panel.locator(BOX);
+  const mic = panel.getByRole('button', { name: 'Dictate' });
+
+  // Pre-existing typed draft in the composer.
+  await box.click();
+  await box.pressSequentially('Draft:');
+  await expect.poll(() => boxText(box)).toBe('Draft:');
+
+  // Speak and pause until the browser fires onend by itself (no Done click).
+  await mic.click();
+  const bar = panel.locator('.dictation-bar');
+  await expect(bar).toBeVisible();
+  await say(page, `spoken before pause ${tag}`, false);
+  await expect.poll(() => boxText(box)).toBe(`Draft: spoken before pause ${tag}`);
+  await endUtterance(page);
+
+  // Dictation stops cleanly and keeps both the pre-existing draft and the spoken text.
+  await expect(bar).toBeHidden();
+  await expect(mic).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(() => boxText(box)).toBe(`Draft: spoken before pause ${tag}`);
+
+  // A second dictation hits a transient error ("network"): spoken words + previous text stay even after Esc.
+  await mic.click();
+  await expect(bar).toBeVisible();
+  await say(page, 'more words', false);
+  await expect.poll(() => boxText(box)).toBe(`Draft: spoken before pause ${tag} more words`);
+  await failSpeech(page, 'network');
+  const err = panel.getByRole('alert');
+  await expect(err).toContainText('speech service is unreachable');
+  await expect.poll(() => boxText(box)).toBe(`Draft: spoken before pause ${tag} more words`);
+  await page.keyboard.press('Escape');
+  await expect(err).toBeHidden();
+  await expect.poll(() => boxText(box)).toBe(`Draft: spoken before pause ${tag} more words`);
+});
+
+test('w9009: local Whisper preserves draft and live words on empty final pass, final error + Esc, and VAD nospeech', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'needs real Web Audio for the recorder (the WebKit run fakes AudioContext)');
+  const { panel, tag } = await voicePage(page, browserName, { engine: 'whisper', dictationAutoStop: true, silenceMs: 1800 });
+
+  // Control what the final pass returns per dictation: first empty, second HTTP 500, third normal.
+  let finalMode: 'empty' | 'error' | 'ok' = 'empty';
+  await page.route(/\/api\/voice(\/warm)?$/, (r) => r.fulfill({ json: { state: 'ready', model: 'large-v3-turbo', device: 'cuda', tts: { state: 'idle', voice: 'af_heart' } } }));
+  await page.route(/\/api\/voice\/transcribe$/, async (r) => {
+    const body = r.request().postDataJSON() as { audio: string; partial?: boolean };
+    const seconds = (Buffer.from(body.audio, 'base64').length - 44) / 32_000;
+    if (body.partial) {
+      await r.fulfill({ json: { text: `live speech ${tag}`, model: 'large-v3-turbo', device: 'cuda', audioSeconds: seconds, seconds: 0.1, totalSeconds: 0.2, engine: 'remote', machine: 'beast' } });
+      return;
+    }
+    if (finalMode === 'empty') {
+      await r.fulfill({ json: { text: '[BLANK_AUDIO]', model: 'large-v3-turbo', device: 'cuda', audioSeconds: seconds, seconds: 0.1, totalSeconds: 0.2, engine: 'remote', machine: 'beast' } });
+    } else if (finalMode === 'error') {
+      await r.fulfill({ status: 500, json: { error: 'whisper busy' } });
+    } else {
+      await r.fulfill({ json: { text: `final after nospeech ${tag}`, model: 'large-v3-turbo', device: 'cuda', audioSeconds: seconds, seconds: 0.1, totalSeconds: 0.2, engine: 'remote', machine: 'beast' } });
+    }
+  });
+
+  const box = panel.locator(BOX);
+  await box.click();
+  await box.pressSequentially('Keep:');
+
+  // 1. Final pass returns empty/blank after live passes already put words in the box -> keeps draft + live words.
+  await panel.getByRole('button', { name: 'Dictate' }).click();
+  const bar = panel.locator('.dictation-bar');
+  await expect.poll(() => boxText(box), { timeout: 3_000 }).toBe(`Keep: live speech ${tag}`);
+  await bar.getByRole('button', { name: 'Done' }).click();
+  await expect(bar).toBeHidden();
+  await expect.poll(() => boxText(box)).toBe(`Keep: live speech ${tag}`);
+
+  // 2. Final pass errors (500) -> pressing Escape dismisses the error bar while keeping draft + live words.
+  finalMode = 'error';
+  await panel.getByRole('button', { name: 'Dictate' }).click();
+  await expect.poll(() => boxText(box), { timeout: 3_000 }).toBe(`Keep: live speech ${tag} live speech ${tag}`);
+  await bar.getByRole('button', { name: 'Done' }).click();
+  const err = panel.getByRole('alert');
+  await expect(err).toContainText('whisper busy');
+  await page.keyboard.press('Escape');
+  await expect(err).toBeHidden();
+  await expect.poll(() => boxText(box)).toBe(`Keep: live speech ${tag} live speech ${tag}`);
+
+  // 3. VAD nospeech timeout (10 s with constant-amplitude oscillator) after live words appeared -> finishes cleanly instead of wiping!
+  finalMode = 'ok';
+  await box.click();
+  await box.fill('Draft2:');
+  await panel.getByRole('button', { name: 'Dictate' }).click();
+  await expect.poll(() => boxText(box), { timeout: 3_000 }).toBe(`Draft2: live speech ${tag}`);
+  // Wait for VAD's 10 s nospeech event to fire and auto-stop dictation.
+  await expect(bar).toBeHidden({ timeout: 15_000 });
+  await expect.poll(() => boxText(box)).toBe(`Draft2: final after nospeech ${tag}`);
 });
