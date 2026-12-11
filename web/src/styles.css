@@ -10009,8 +10009,10 @@ a.wc-pr:hover {
 }
 
 /* w8979: the labels of an opened question ("What it is", "After the answer", "Pull requests"), on lines of their own
-   (shared/notices.ts labelParts) and drawn as labels: run into their text they read as part of it (a fresh critic). */
-.master-notice-body .md h6 {
+   (shared/notices.ts labelParts) and drawn as labels: run into their text they read as part of it (a fresh critic).
+   w9011: the project chat's question notice (.notice-body) the same. */
+.master-notice-body .md h6,
+.notice-body .md h6 {
   margin: var(--s-3) 0 2px;
   font-size: var(--fs-xs);
   font-weight: 600;
@@ -10019,11 +10021,13 @@ a.wc-pr:hover {
   color: var(--text-3);
 }
 
-.master-notice-body .md h6:first-child {
+.master-notice-body .md h6:first-child,
+.notice-body .md h6:first-child {
   margin-top: 0;
 }
 
-.master-notice-body .md h6 + * {
+.master-notice-body .md h6 + *,
+.notice-body .md h6 + * {
   margin-top: 0;
 }
 

@@ -126,3 +126,30 @@ test('a tree with no known ids is left as it was', () => {
   linkIdsInTree(t, wrapKnown);
   assert.equal(t.children![0].children, kids, 'the same children, not a copy');
 });
+
+// w9011: pull requests link like the ids: by their repo ("owner/repo#N") always, by "#N" alone only when the ledger
+// links exactly one PR of that number.
+test('a pull request named with its repo links to GitHub; "#N" only when the ledger knows one PR of it', () => {
+  const prs = buildIdIndex({
+    sessions: [],
+    machines: [],
+    work: [
+      { id: 'w1', prs: [{ repo: 'Final-Factory/ff-factory', number: 2172 }] },
+      { id: 'w2', prs: [{ repo: 'Final-Factory/ff-factory', number: 2172, url: 'https://github.com/Final-Factory/ff-factory/pull/2172' }] },
+      { id: 'w3', prs: [{ repo: 'Final-Factory/ff-factory', number: 9 }, { repo: 'Final-Factory/FinalFactory', number: 9 }] },
+    ],
+  });
+  const url = 'https://github.com/Final-Factory/ff-factory/pull/2172';
+  assert.deepEqual(resolveIdToken('Final-Factory/ff-factory#2172', prs), { kind: 'pr', repo: 'Final-Factory/ff-factory', number: 2172, url });
+  assert.deepEqual(resolveIdToken('Other/repo.js#5', prs), { kind: 'pr', repo: 'Other/repo.js', number: 5, url: 'https://github.com/Other/repo.js/pull/5' });
+  assert.deepEqual(resolveIdToken('#2172', prs), { kind: 'pr', repo: 'Final-Factory/ff-factory', number: 2172, url });
+  // Two repos share #9, and #10 is no PR the ledger links: text.
+  assert.equal(resolveIdToken('#9', prs), undefined);
+  assert.equal(resolveIdToken('#10', prs), undefined);
+  const segs = (t: string) => idSegments(t, prs).filter((s) => s.hit).map((s) => s.text);
+  assert.deepEqual(segs('PR Final-Factory/ff-factory#2172 is green, and #2172.'), ['Final-Factory/ff-factory#2172', '#2172']);
+  assert.deepEqual(segs('PR #2172, w1 and w2'), ['#2172', 'w1', 'w2']);
+  // Inside a URL, a path or a longer word, it stays text.
+  assert.deepEqual(segs('https://github.com/Final-Factory/ff-factory/pull/2172 and a#2172 and ff/x#2172x'), []);
+  assert.ok(isIdCandidate('#2172', new Set()) && isIdCandidate('Final-Factory/ff-factory#2172', new Set()));
+});

@@ -460,3 +460,28 @@ and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | C
   relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
 - Tests: `server/projectRoute.test.ts`, `server/ledgerScope.test.ts`, `e2e/unifiedMasterChat.spec.ts`,
   `e2e/allProjectsViews.spec.ts`, `e2e/portalViewsProbe.spec.ts`.
+
+## 15. Reply to a person, links in a line, and the project chat's question (w9011)
+
+Ben (w9011): the All projects chat (`MasterView`, the chat of a member with no portal grant, §14) should offer Reply on
+another person's message, link the request ids and pull requests its lines name as the project chat does, and the
+project chat's own question notice should read as All projects words it.
+
+- **Reply on a person's message.** A relayed person-message notice (`[person message] …`) shows a **Reply** button under
+  its quote (`master-line-<pid>-<seq>-reply`, named "Reply to <who> in <project>"). It is a button under the notice, not a
+  hover action, because a tap on the notice's summary opens and shuts it, and a phone has no hover. Reply starts the same
+  reply as a project line's (`startReply`): the box shows "Replying to <who>" and the To pill is set to that project and
+  locked while the reply stands. The person's own words stay plain text, as in the project chat.
+- **Links in a line.** Each line is drawn inside its own project's link scope (`IdLinkScopeContext`,
+  web/src/components/IdLink.tsx): a `wNNN` opens that project's Dispatcher at the request (`<base>/#/dispatcher/<id>`,
+  without a page load when the person stays in the portal, as `RequestLink` did), and a pull request named with its repo
+  ("Final-Factory/ff-factory#2117") opens on GitHub in a new tab. A bare "#2117" stays text in All projects: the page
+  does not hold each project's ledger, so it cannot tell which repo's PR it is. In the project chat it links when that
+  project's ledger knows exactly one PR of that number (`resolveIdToken`, shared/idLinks.ts). Machine names and session
+  ids are not linked in All projects, since their pages belong to the project.
+- **The project chat's question.** A needs-you notice in the project chat (`NoticeRow`, web/src/components/Transcript.tsx)
+  opens to `labelParts(needsYouForPerson(body))`, the same words All projects shows (§10, w8979): the person's parts under
+  small labels, without the lines written for the orchestrator (how to ask it, the card's buttons, what not to do).
+- Tests: `server/idLinks.test.ts`, and in `e2e/master.spec.ts` "another person's message takes a Reply, and ids in a
+  line link into its own project" and "the project chat's question notice opens to the person's part of it only, as in
+  All projects" (desktop-chromium and mobile-safari).

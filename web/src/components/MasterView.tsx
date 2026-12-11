@@ -17,6 +17,7 @@ import { fmtClock, fmtDay, href } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { ImageStrip, MentionedImages } from './Images';
+import { IdLinkScopeContext, type IdLinkScope } from './IdLink';
 import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
 import { QuestionCard } from './QuestionCard';
@@ -342,7 +343,15 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
       toast(`Not sent: ${(e as Error).message}`, 'error');
     }
   };
-  const reply = useCallback((l: ForMeLine, pid: string, pname: string) => startReply(CHAT_ID, { seq: l.seq, from: `${pname}'s orchestrator`, excerpt: glance(splitForYou(l.text).text), key: pid }), []);
+  // w9011: another person's message is answered the same way, through the line's project; its quote names them.
+  const reply = useCallback(
+    (l: ForMeLine, pid: string, pname: string, who?: { from: string; excerpt: string }) =>
+      startReply(CHAT_ID, { seq: l.seq, from: who?.from ?? `${pname}'s orchestrator`, excerpt: who?.excerpt ?? glance(splitForYou(l.text).text), key: pid }),
+    [],
+  );
+  // w9011: each project's ids link in its own lines (IdLinkScope); kept while its name and place stay, so the lines' memo holds.
+  const scopeKey = projects.map((p) => [p.id, p.name, p.path, p.ledger ?? ''].join('\t')).join('\n');
+  const scopes = useMemo(() => new Map(projects.map((p) => [p.id, requestScope(p)])), [scopeKey]);
 
   // A reply goes to its message's project: the chip says so, and is not a choice until the reply is cancelled. With one
   // project there is nothing to pick, and the box names it: no chip.
@@ -469,7 +478,9 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
                       <span>{fmtDay(l.at, now)}</span>
                     </div>
                   )}
-                  <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} link={links.get(k)} onAnswer={onAnswer} />
+                  <IdLinkScopeContext.Provider value={scopes.get(p.id)}>
+                    <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} link={links.get(k)} onAnswer={onAnswer} />
+                  </IdLinkScopeContext.Provider>
                 </Fragment>
               );
             })}
@@ -660,7 +671,9 @@ function useWhole(base: string, l: ForMeLine) {
   return { text: whole ?? l.text, note };
 }
 
-const MasterLine = memo(function MasterLine({ l: sent, pid, pname, base, sid, head, onReply, link, onAnswer }: { l: ForMeLine; pid: string; pname: string; base: string; sid: string; head: boolean; onReply: (l: ForMeLine, pid: string, pname: string) => void; link?: string; onAnswer: (pid: string, key: string) => void }) {
+type OnReply = (l: ForMeLine, pid: string, pname: string, who?: { from: string; excerpt: string }) => void;
+
+const MasterLine = memo(function MasterLine({ l: sent, pid, pname, base, sid, head, onReply, link, onAnswer }: { l: ForMeLine; pid: string; pname: string; base: string; sid: string; head: boolean; onReply: OnReply; link?: string; onAnswer: (pid: string, key: string) => void }) {
   const cut = useWhole(base, sent);
   const l = cut.text === sent.text ? sent : { ...sent, text: cut.text };
   const host = useActionsHost(l.from === 'orchestrator');
@@ -705,7 +718,7 @@ const MasterLine = memo(function MasterLine({ l: sent, pid, pname, base, sid, he
   if (l.from === 'notice') {
     return (
       <>
-        <MasterNotice text={l.text} pid={pid} pname={pname} testId={testId} where={where} src={pics.src} link={link} onAnswer={onAnswer}>
+        <MasterNotice text={l.text} pid={pid} pname={pname} testId={testId} where={where} src={pics.src} link={link} onAnswer={onAnswer} onReply={(who) => onReply(l, pid, pname, who)}>
           {time}
         </MasterNotice>
         {cut.note}
@@ -790,6 +803,7 @@ function MasterNotice({
   src,
   link,
   onAnswer,
+  onReply,
   children,
 }: {
   text: string;
@@ -800,6 +814,8 @@ function MasterNotice({
   src: (path: string) => string;
   link?: string;
   onAnswer: (pid: string, key: string) => void;
+  /** w9011: answer another person's message, through this project's orchestrator. */
+  onReply: (who: { from: string; excerpt: string }) => void;
   children: ReactNode;
 }) {
   const n = useMemo(() => parseNotice(text), [text]);
@@ -856,6 +872,22 @@ function MasterNotice({
       </div>
     )}
     {card?.state === 'waiting' && <NoticeAnswer pid={pid} pname={pname} link={card} onAnswer={onAnswer} testId={`${testId}-answer`} />}
+    {/* w9011: another person's message takes a Reply, as a project's lines do; it goes to this project's orchestrator,
+        which relays it to them (message_person). Shown, not on hover: the row's own tap opens and shuts it. */}
+    {person && (
+      <div className="master-notice-act">
+        <button
+          type="button"
+          className="btn btn-sm btn-outline master-notice-reply"
+          onClick={() => onReply({ from: n.fromName!, excerpt: glance(n.body!) })}
+          title={`Your answer goes to ${n.fromName} through your orchestrator in ${pname}`}
+          aria-label={`Reply to ${n.fromName} in ${pname}`}
+          data-testid={`${testId}-reply`}
+        >
+          <Icon name="reply" size={13} /> Reply
+        </button>
+      </div>
+    )}
     </div>
   );
 }
@@ -926,10 +958,23 @@ const APPROVE_ASK: Ask = {
   ],
 };
 
-function open(p: MasterProject, hash?: string) {
+function open(p: Pick<MasterProject, 'path' | 'ledger'>, hash?: string) {
   setMasterOpen(false);
   // w8997: FF Factory's own entry has no project page of its own: its place is the All projects view's Dispatcher.
   switchProject(p.path, false, hash ?? (p.ledger === 'portal' ? portalHash({ view: 'dispatcher' }) : undefined));
+}
+
+/**
+ * Where a project's request opens (w8983): its own project's Dispatcher, with no load. w8997: FF Factory's own request
+ * opens in the All projects view's Dispatcher (the hub's page at its portal route). w9011: the chat's ids link the same way.
+ */
+function requestScope(p: Pick<MasterProject, 'name' | 'path' | 'ledger'>): IdLinkScope {
+  return {
+    request: (id) => {
+      const to = href({ view: 'dispatcher', tab: id, ...(p.ledger === 'portal' ? { portal: true as const } : {}) });
+      return { href: `${p.path}${to}`, title: p.ledger === 'portal' ? `Open ${id} in All projects' Dispatcher` : `Open ${id} in ${p.name}`, open: () => open(p, to) };
+    },
+  };
 }
 
 /**
@@ -937,20 +982,19 @@ function open(p: MasterProject, hash?: string) {
  * stood beside the project's name with nothing to say what it was.
  */
 function RequestLink({ p, id, extra }: { p: MasterProject; id: string; extra?: string }) {
-  // w8997: FF Factory's own request opens in the All projects view's Dispatcher (the hub's page at its portal route).
-  const to = href({ view: 'dispatcher', tab: id, ...(p.ledger === 'portal' ? { portal: true as const } : {}) });
+  const r = requestScope(p).request(id);
   return (
     <span className="small dim master-req">
       Request{' '}
       <a
         className="mono qc-id"
-        href={`${p.path}${to}`}
-        title={p.ledger === 'portal' ? `Open ${id} in All projects' Dispatcher` : `Open ${id} in ${p.name}`}
+        href={r.href}
+        title={r.title}
         data-testid={`master-req-${id}`}
         onClick={(e) => {
           if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
           e.preventDefault();
-          open(p, to);
+          r.open();
         }}
       >
         {id}
