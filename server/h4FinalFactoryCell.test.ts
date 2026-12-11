@@ -1,0 +1,182 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Vault } from './vault.ts';
+import { H4_REPORT, applyH4Split, joinH4Cell, planH4Split } from './h4FinalFactoryCell.ts';
+import { W8945_REPORT } from './w8945PortalLedger.ts';
+
+function tmpDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeFixture(hubRoot: string) {
+  const data = path.join(hubRoot, 'data');
+  const cfgDir = path.join(hubRoot, 'config');
+  const secrets = path.join(hubRoot, 'secrets');
+  fs.mkdirSync(path.join(data, 'transcripts'), { recursive: true });
+  fs.mkdirSync(path.join(data, 'reports', 'r10'), { recursive: true });
+  fs.mkdirSync(path.join(data, 'reports', 'r11'), { recursive: true });
+  fs.mkdirSync(path.join(data, 'orchestrator-memory', 'portal-person-ben'), { recursive: true });
+  fs.mkdirSync(path.join(data, 'orchestrator-memory', 'person-ben'), { recursive: true });
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.mkdirSync(secrets, { recursive: true });
+
+  // H3 marker
+  fs.writeFileSync(path.join(data, W8945_REPORT), '# w8945 done\n');
+  fs.writeFileSync(path.join(data, 'claude-lending.json'), JSON.stringify({ choices: { ben: { wingman: true } } }, null, 2));
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ port: 8787, publicUrl: 'https://hub.example', repo: { url: '', basePath: path.join(hubRoot, 'base') }, providers: { ffbox: { enabled: true } } }, null, 2));
+
+  // Real sealed vault with a real key (claude, env, antigravity)
+  const keyFile = path.join(hubRoot, 'vault.key');
+  fs.writeFileSync(keyFile, randomBytes(32).toString('base64') + '\n', { mode: 0o600 });
+  const vault = new Vault({ file: path.join(data, 'vault.json'), key: () => ({ file: keyFile }) });
+  const claudeTok = 'sk-ant-oat01-' + 'a'.repeat(80);
+  vault.add({ name: 'claude-ben', kind: 'claude', value: claudeTok, owner: 'ben' });
+  vault.add({ name: 'steam-build', kind: 'env', env: 'FFSTEAM_PASSWORD', value: 'steam-password-secret', owner: 'ben' });
+  const agyBundle = JSON.stringify({ v: 1, files: { '.gemini/oauth.json': Buffer.from('google-refresh-token').toString('base64') } });
+  vault.add({ name: 'agy-ben', kind: 'antigravity', value: agyBundle, owner: 'ben' });
+
+  // Work items: 1 portal, 2 game
+  fs.writeFileSync(
+    path.join(data, 'work.json'),
+    JSON.stringify({
+      seq: 9000,
+      items: [
+        { id: 'w8946', title: 'H4 portal work', status: 'active', ledger: 'portal', sessionIds: ['s-hub-w1'], notes: [{ text: 'n1' }], log: ['l1'] },
+        { id: 'w8950', title: 'Game bug fix', status: 'active', sessionIds: ['s-ff-w1'], notes: [{ text: 'n2' }, { text: 'n3' }], log: ['l2', 'l3'] },
+        { id: 'w8951', title: 'Shared historical', status: 'done', sessionIds: ['s-shared'], notes: [], log: [] },
+        { id: 'w8952', title: 'Portal shared', status: 'done', ledger: 'portal', sessionIds: ['s-shared'], notes: [], log: [] },
+      ],
+    }),
+  );
+
+  // State: sessions, orchestrator, machines
+  fs.writeFileSync(
+    path.join(data, 'state.json'),
+    JSON.stringify({
+      orchestratorId: 's-disp',
+      sandboxes: { sb1: { id: 'sb1' } },
+      sessions: {
+        's-ops': { id: 's-ops', kind: 'ops' },
+        's-p-hub': { id: 's-p-hub', kind: 'personal', portal: true },
+        's-p-ff': { id: 's-p-ff', kind: 'personal', portal: false },
+        's-disp': { id: 's-disp', kind: 'dispatcher' },
+        's-hub-w1': { id: 's-hub-w1', kind: 'worker' },
+        's-ff-w1': { id: 's-ff-w1', kind: 'worker' },
+        's-shared': { id: 's-shared', kind: 'worker' },
+      },
+      machines: { beast: { id: 'beast', online: true, ssh: { host: '100.1.2.3', user: 'ben' } } },
+      settings: { heartbeatMinutes: 15, dismissedEvents: ['e1'] },
+    }),
+  );
+
+  // Transcripts
+  for (const sid of ['s-ops', 's-p-hub', 's-p-ff', 's-disp', 's-hub-w1', 's-ff-w1', 's-shared']) {
+    fs.writeFileSync(path.join(data, 'transcripts', `${sid}.jsonl`), `{"sid":"${sid}"}\n`);
+  }
+
+  // Timers & wakes
+  fs.writeFileSync(path.join(data, 'timers.json'), JSON.stringify({ timers: [{ id: 't1', sessionId: 's-p-hub' }, { id: 't2', sessionId: 's-p-ff' }] }));
+  fs.writeFileSync(path.join(data, 'wakes.json'), JSON.stringify({ 's-hub-w1': { at: 1 }, 's-ff-w1': { at: 2 } }));
+
+  // Reports
+  fs.writeFileSync(path.join(data, 'reports', 'r10', 'meta.json'), JSON.stringify({ id: 'r10', request: 'w8946' }));
+  fs.writeFileSync(path.join(data, 'reports', 'r11', 'meta.json'), JSON.stringify({ id: 'r11', request: 'w8950' }));
+
+  // API keys: 1 user MCP key + 1 nightly scoped key
+  fs.writeFileSync(
+    path.join(data, 'api-keys.json'),
+    JSON.stringify([
+      { name: 'ben-mcp', sha256: 'a'.repeat(64), createdAt: '2026-12-01T00:00:00Z', user: 'ben' },
+      { name: 'nightly', sha256: 'b'.repeat(64), createdAt: '2026-12-01T00:00:00Z', scope: 'nightly' },
+    ]),
+  );
+
+  return { keyFile };
+}
+
+describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --apply / --join)', () => {
+  it('dry-run writes nothing; --apply splits data, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', () => {
+    const base = tmpDir('ff-w8946-mig-');
+    const hubRoot = path.join(base, 'hub');
+    const ffRoot = path.join(base, 'ff-cell');
+    try {
+      const { keyFile } = makeFixture(hubRoot);
+      const lendingShaBefore = createHash('sha256').update(fs.readFileSync(path.join(hubRoot, 'data', 'claude-lending.json'))).digest('hex');
+
+      // 1. Dry run writes nothing
+      const dry = planH4Split(hubRoot, ffRoot, { agyOwner: 'hub' });
+      assert.deepEqual(dry.problems, []);
+      assert.equal(dry.hub.work, 2);
+      assert.equal(dry.ff.work, 2);
+      assert.equal(dry.hub.agyEntries, 1);
+      assert.equal(dry.ff.agyEntries, 0);
+      assert.equal(fs.existsSync(ffRoot), false, 'dry run must not create ffRoot');
+      assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false, 'dry run must not write H4 marker');
+
+      // 2. Apply split
+      const applied = applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true });
+      assert.deepEqual(applied.problems, []);
+      assert.ok(applied.backupDir && fs.existsSync(applied.backupDir));
+      assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), true);
+
+      // Verify claude-lending.json untouched byte-for-byte
+      const lendingShaAfter = createHash('sha256').update(fs.readFileSync(path.join(hubRoot, 'data', 'claude-lending.json'))).digest('hex');
+      assert.equal(lendingShaAfter, lendingShaBefore);
+
+      // Verify Vault opens BOTH sides with the exact same copied key and decrypts every entry identically!
+      const ffKeyFile = path.join(base, 'ff-vault.key');
+      fs.copyFileSync(keyFile, ffKeyFile);
+      const hubVault = new Vault({ file: path.join(hubRoot, 'data', 'vault.json'), key: () => ({ file: keyFile }) });
+      const ffVault = new Vault({ file: path.join(ffRoot, 'data', 'vault.json'), key: () => ({ file: ffKeyFile }) });
+      const expectedClaude = 'sk-ant-oat01-' + 'a'.repeat(80);
+      assert.equal(hubVault.reveal('claude-ben'), expectedClaude);
+      assert.equal(ffVault.reveal('claude-ben'), expectedClaude);
+      const expectedAgy = JSON.stringify({ v: 1, files: { '.gemini/oauth.json': Buffer.from('google-refresh-token').toString('base64') } });
+      assert.equal(hubVault.reveal('agy-ben'), expectedAgy);
+      assert.equal(ffVault.list().some((e) => e.name === 'agy-ben'), false, 'agy-ben must live on hub only');
+      assert.equal(ffVault.reveal('steam-build'), 'steam-password-secret');
+      assert.equal(hubVault.list().some((e) => e.name === 'steam-build'), false, 'env secret moves to FF cell only');
+
+      // Verify FF api-keys has ONLY scoped nightly key (zero user MCP keys)
+      const ffKeys = JSON.parse(fs.readFileSync(path.join(ffRoot, 'data', 'api-keys.json'), 'utf8'));
+      assert.deepEqual(ffKeys.map((k: any) => k.name), ['nightly']);
+
+      // Verify hub config & projects.json updated
+      const hubCfg = JSON.parse(fs.readFileSync(path.join(hubRoot, 'config', 'config.json'), 'utf8'));
+      assert.equal(hubCfg.hub.finalFactoryCell, true);
+      const ffCfg = JSON.parse(fs.readFileSync(path.join(ffRoot, 'config', 'config.json'), 'utf8'));
+      assert.equal(ffCfg.cellMode.project, 'final-factory');
+      assert.equal(ffCfg.port, 7411);
+
+      // 3. Simulate post-cutover activity on BOTH sides, then run --join!
+      const hubWork = JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'work.json'), 'utf8'));
+      hubWork.seq = 9002;
+      hubWork.items.push({ id: 'w9001', title: 'New hub req', status: 'active', ledger: 'portal', sessionIds: [], notes: [], log: [] });
+      fs.writeFileSync(path.join(hubRoot, 'data', 'work.json'), JSON.stringify(hubWork));
+
+      const ffWork = JSON.parse(fs.readFileSync(path.join(ffRoot, 'data', 'work.json'), 'utf8'));
+      ffWork.seq = 9005;
+      ffWork.items.push({ id: 'w9005', title: 'New FF req', status: 'active', sessionIds: [], notes: [], log: [] });
+      fs.writeFileSync(path.join(ffRoot, 'data', 'work.json'), JSON.stringify(ffWork));
+      fs.writeFileSync(path.join(ffRoot, 'data', 'transcripts', 's-post-ff.jsonl'), '{"post":true}\n');
+
+      const joined = joinH4Cell(hubRoot, ffRoot);
+      assert.equal(joined.mergedWork, 6);
+      assert.equal(joined.mergedVault, 3);
+      assert.equal(joined.mergedReports, 2);
+      assert.equal(fs.existsSync(path.join(hubRoot, 'data', 'transcripts', 's-post-ff.jsonl')), true);
+      assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false);
+
+      const joinedWork = JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'work.json'), 'utf8'));
+      assert.equal(joinedWork.seq, 9005);
+      const joinedCfg = JSON.parse(fs.readFileSync(path.join(hubRoot, 'config', 'config.json'), 'utf8'));
+      assert.equal(joinedCfg.hub.finalFactoryCell, false);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
