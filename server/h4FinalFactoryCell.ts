@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
+import { checkState } from './store.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
 
 /** Marker and report written to `<hubRoot>/data/` once H4 has been applied. */
@@ -75,6 +76,7 @@ export interface H4PlanResult {
   sharedHistoricalWorkers: string[];
   danglingHubSessions: string[];
   danglingFfSessions: string[];
+  preExistingMissingSessions: string[];
   agyOwner: AgyOwner;
   backupDir?: string;
   problems: string[];
@@ -99,15 +101,35 @@ interface VaultFileRaw {
   entries: VaultEntryRaw[];
 }
 
+interface StateRecord {
+  id: string;
+  [k: string]: unknown;
+}
+
 interface StateFileRaw {
-  sandboxes?: Record<string, unknown>;
-  sessions?: Record<string, Record<string, unknown>>;
+  sandboxes?: StateRecord[];
+  sessions?: StateRecord[];
   orchestratorId?: string;
-  standingAgents?: Record<string, unknown>;
-  delegations?: Record<string, Record<string, unknown>>;
-  machines?: Record<string, Record<string, unknown>>;
+  standingAgents?: StateRecord[];
+  delegations?: StateRecord[];
+  machines?: StateRecord[];
   settings?: Record<string, unknown>;
   [k: string]: unknown;
+}
+
+function asIdList(raw: unknown): StateRecord[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((x): x is StateRecord => !!x && typeof x === 'object' && typeof (x as { id?: unknown }).id === 'string');
+  }
+  return [];
+}
+
+function transcriptSessionId(filename: string): string {
+  return filename.replace(/(\.jsonl(\.gz(\.tail)?)?|\.json)$/, '');
+}
+
+function listTranscriptFiles(dir: string): string[] {
+  return listFiles(dir).filter((f) => f.endsWith('.jsonl') || f.endsWith('.jsonl.gz'));
 }
 
 interface WorkFileRaw {
@@ -167,7 +189,7 @@ function listDirs(dir: string): string[] {
 
 /** Deterministic session ownership rule (r441 PR 7 table). */
 export function classifySessions(
-  sessions: Record<string, Record<string, unknown>>,
+  sessions: readonly StateRecord[],
   hubWork: readonly WorkItem[],
   ffWork: readonly WorkItem[],
   spendSessions?: Record<string, unknown>,
@@ -177,13 +199,14 @@ export function classifySessions(
   const map = new Map<string, Side>();
   const shared: string[] = [];
 
-  for (const [id, s] of Object.entries(sessions)) {
+  for (const s of sessions) {
+    const id = s.id;
     const kind = String(s.kind ?? 'worker');
     if (kind === 'ops') {
       map.set(id, 'hub');
-    } else if (kind === 'personal') {
+    } else if (kind === 'orchestrator') {
       map.set(id, s.portal === true ? 'hub' : 'ff');
-    } else if (kind === 'dispatcher' || kind === 'standing') {
+    } else if (kind === 'standing') {
       map.set(id, 'ff');
     } else {
       const inHub = hubWorkSids.has(id);
@@ -230,7 +253,7 @@ function countSide(dataDir: string): H4Counts {
   const workFile = readJson<WorkFileRaw>(path.join(dataDir, 'work.json')) ?? { seq: 0, items: [] };
   const items = Array.isArray(workFile.items) ? workFile.items : [];
   const state = readJson<StateFileRaw>(path.join(dataDir, 'state.json')) ?? {};
-  const sessions = state.sessions && typeof state.sessions === 'object' ? state.sessions : {};
+  const sessions = asIdList(state.sessions);
   const timersRaw = readJson<{ timers?: unknown[] }>(path.join(dataDir, 'timers.json'));
   const wakesRaw = readJson<Record<string, unknown>>(path.join(dataDir, 'wakes.json'));
   const vaultRaw = readJson<VaultFileRaw>(path.join(dataDir, 'vault.json')) ?? { version: 1, entries: [] };
@@ -244,8 +267,8 @@ function countSide(dataDir: string): H4Counts {
     workSeq: typeof workFile.seq === 'number' ? workFile.seq : 0,
     notes: items.reduce((n, w) => n + (w.notes?.length ?? 0), 0),
     logLines: items.reduce((n, w) => n + (w.log?.length ?? 0), 0),
-    sessions: Object.keys(sessions).length,
-    transcripts: listFiles(path.join(dataDir, 'transcripts'), '.jsonl').length,
+    sessions: sessions.length,
+    transcripts: listTranscriptFiles(path.join(dataDir, 'transcripts')).length,
     timers: Array.isArray(timersRaw?.timers) ? timersRaw.timers.length : 0,
     wakes: wakesRaw && typeof wakesRaw === 'object' ? Object.keys(wakesRaw).length : 0,
     reports: reportIds.length,
@@ -312,45 +335,57 @@ function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
   const ffWorkIds = new Set(ffWorkItems.map((w) => w.id));
 
   const stateRaw = readJson<StateFileRaw>(path.join(hubData, 'state.json')) ?? {};
-  const sessionsRaw = stateRaw.sessions && typeof stateRaw.sessions === 'object' ? stateRaw.sessions : {};
+  const sessionsRaw = asIdList(stateRaw.sessions);
+  const preExistingSessionIds = new Set(sessionsRaw.map((s) => s.id));
   const spendRaw = readJson<Record<string, any>>(path.join(hubData, 'spend.json'));
   const { map: sessionOwners, sharedHistoricalWorkers } = classifySessions(sessionsRaw, hubWorkItems, ffWorkItems, spendRaw?.sessions);
 
-  const hubSessions: Record<string, Record<string, unknown>> = {};
-  const ffSessions: Record<string, Record<string, unknown>> = {};
-  for (const [id, s] of Object.entries(sessionsRaw)) {
-    const owner = sessionOwners.get(id) ?? 'ff';
-    if (owner === 'hub' || owner === 'both') hubSessions[id] = s;
-    if (owner === 'ff' || owner === 'both') ffSessions[id] = s;
+  const hubSessions: StateRecord[] = [];
+  const ffSessions: StateRecord[] = [];
+  const hubSessionIds = new Set<string>();
+  const ffSessionIds = new Set<string>();
+  for (const s of sessionsRaw) {
+    const owner = sessionOwners.get(s.id) ?? 'ff';
+    if (owner === 'hub' || owner === 'both') {
+      hubSessions.push(s);
+      hubSessionIds.add(s.id);
+    }
+    if (owner === 'ff' || owner === 'both') {
+      ffSessions.push(s);
+      ffSessionIds.add(s.id);
+    }
   }
 
-  const hubDelegations: Record<string, Record<string, unknown>> = {};
-  const ffDelegations: Record<string, Record<string, unknown>> = {};
-  for (const [id, d] of Object.entries(stateRaw.delegations ?? {})) {
+  const hubDelegations: StateRecord[] = [];
+  const ffDelegations: StateRecord[] = [];
+  for (const d of asIdList(stateRaw.delegations)) {
     const wid = typeof d.workId === 'string' ? d.workId : '';
-    if (hubWorkIds.has(wid)) hubDelegations[id] = d;
-    else ffDelegations[id] = d;
+    if (hubWorkIds.has(wid)) hubDelegations.push(d);
+    else ffDelegations.push(d);
   }
 
-  const ffMachines: Record<string, Record<string, unknown>> = {};
-  for (const [mid, m] of Object.entries(stateRaw.machines ?? {})) {
+  const ffMachines: StateRecord[] = [];
+  for (const m of asIdList(stateRaw.machines)) {
     const { ssh: _ssh, daemonExtras: _de, ...rest } = m;
-    ffMachines[mid] = { ...rest, online: false };
+    ffMachines.push({ ...rest, id: m.id, online: false });
   }
 
   const settings = stateRaw.settings ?? {};
   const hubState: StateFileRaw = {
     ...stateRaw,
-    sandboxes: {},
+    sandboxes: [],
     sessions: hubSessions,
     orchestratorId: undefined,
-    standingAgents: {},
+    standingAgents: [],
     delegations: hubDelegations,
+    machines: asIdList(stateRaw.machines),
     settings: { ...settings, heartbeatMinutes: null },
   };
   const ffState: StateFileRaw = {
     ...stateRaw,
+    sandboxes: asIdList(stateRaw.sandboxes),
     sessions: ffSessions,
+    standingAgents: asIdList(stateRaw.standingAgents),
     delegations: ffDelegations,
     machines: ffMachines,
     settings: (() => {
@@ -374,11 +409,12 @@ function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
   const apiKeysRaw = readJson<{ scope?: string; [k: string]: unknown }[]>(path.join(hubData, 'api-keys.json')) ?? [];
   const ffApiKeys = apiKeysRaw.filter((k) => k.scope === 'nightly' || k.scope === 'ffbox');
 
-  // Timers & wakes split
-  const timersRaw = readJson<{ timers?: { sessionId?: string; workIds?: string[]; [k: string]: unknown }[]; [k: string]: unknown }>(path.join(hubData, 'timers.json'));
+  // Timers & wakes split (TimerRecord.owner is the session id; fall back to legacy sessionId)
+  const timersRaw = readJson<{ timers?: { owner?: string; sessionId?: string; workIds?: string[]; [k: string]: unknown }[]; [k: string]: unknown }>(path.join(hubData, 'timers.json'));
   const timersList = Array.isArray(timersRaw?.timers) ? timersRaw.timers : [];
   const hubTimers = timersList.filter((t) => {
-    if (t.sessionId && sessionOwners.get(t.sessionId) === 'hub') return true;
+    const ownerSid = t.owner ?? t.sessionId;
+    if (ownerSid && sessionOwners.get(ownerSid) === 'hub') return true;
     return Array.isArray(t.workIds) && t.workIds.length > 0 && t.workIds.every((id) => hubWorkIds.has(id));
   });
   const hubTimerSet = new Set(hubTimers);
@@ -404,9 +440,18 @@ function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
     else ffReportIds.push(rId);
   }
 
-  // Check for dangling sessionIds
-  const danglingHub = [...new Set(hubWorkItems.flatMap((w) => w.sessionIds ?? []))].filter((s) => !hubSessions[s]);
-  const danglingFf = [...new Set(ffWorkItems.flatMap((w) => w.sessionIds ?? []))].filter((s) => !ffSessions[s]);
+  // Check for dangling worker sessionIds: only flag worker sessions that existed in pre-split state.json and went
+  // missing from their side after the split. Fixed-side system sessions (ops, orchestrator, standing) stay strictly
+  // on their designated side even if an older cross-ledger work item mentions them, and historical pruned/removed
+  // sessions already absent from pre-split state.json are tracked separately for reporting.
+  const preExistingWorkerIds = new Set(
+    sessionsRaw.filter((s) => !s.kind || s.kind === 'worker').map((s) => s.id),
+  );
+  const hubRefSids = [...new Set(hubWorkItems.flatMap((w) => w.sessionIds ?? []))];
+  const ffRefSids = [...new Set(ffWorkItems.flatMap((w) => w.sessionIds ?? []))];
+  const danglingHub = hubRefSids.filter((s) => preExistingWorkerIds.has(s) && !hubSessionIds.has(s));
+  const danglingFf = ffRefSids.filter((s) => preExistingWorkerIds.has(s) && !ffSessionIds.has(s));
+  const preExistingMissingSessions = [...new Set([...hubRefSids, ...ffRefSids].filter((s) => !preExistingSessionIds.has(s)))].sort();
 
   return {
     workRaw,
@@ -436,6 +481,7 @@ function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
     spendRaw,
     danglingHub,
     danglingFf,
+    preExistingMissingSessions,
   };
 }
 
@@ -446,11 +492,11 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
   const before = countSide(hubData);
   const split = buildSplitData(hubRoot, agyOwner);
 
-  const tFiles = listFiles(path.join(hubData, 'transcripts'), '.jsonl');
+  const tFiles = listTranscriptFiles(path.join(hubData, 'transcripts'));
   let hubTranscripts = 0;
   let ffTranscripts = 0;
   for (const f of tFiles) {
-    const sid = f.replace(/\.jsonl$/, '');
+    const sid = transcriptSessionId(f);
     const o = split.sessionOwners.get(sid) ?? 'ff';
     if (o === 'hub' || o === 'both') hubTranscripts++;
     if (o === 'ff' || o === 'both') ffTranscripts++;
@@ -461,7 +507,7 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
     workSeq: split.workRaw.seq,
     notes: split.hubWorkItems.reduce((n, w) => n + (w.notes?.length ?? 0), 0),
     logLines: split.hubWorkItems.reduce((n, w) => n + (w.log?.length ?? 0), 0),
-    sessions: Object.keys(split.hubState.sessions ?? {}).length,
+    sessions: (split.hubState.sessions ?? []).length,
     transcripts: hubTranscripts,
     timers: split.hubTimers.length,
     wakes: Object.keys(split.hubWakes).length,
@@ -476,7 +522,7 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
     workSeq: split.workRaw.seq,
     notes: split.ffWorkItems.reduce((n, w) => n + (w.notes?.length ?? 0), 0),
     logLines: split.ffWorkItems.reduce((n, w) => n + (w.log?.length ?? 0), 0),
-    sessions: Object.keys(split.ffState.sessions ?? {}).length,
+    sessions: (split.ffState.sessions ?? []).length,
     transcripts: ffTranscripts,
     timers: split.ffTimers.length,
     wakes: Object.keys(split.ffWakes).length,
@@ -498,6 +544,10 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
     split.hubVaultEntries,
     split.ffVaultEntries,
   );
+  const hubStateErr = checkState(split.hubState);
+  if (hubStateErr) problems.push(`hub state.json failed checkState: ${hubStateErr}`);
+  const ffStateErr = checkState(split.ffState);
+  if (ffStateErr) problems.push(`ff state.json failed checkState: ${ffStateErr}`);
 
   return {
     before,
@@ -506,6 +556,7 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
     sharedHistoricalWorkers: split.sharedHistoricalWorkers,
     danglingHubSessions: split.danglingHub,
     danglingFfSessions: split.danglingFf,
+    preExistingMissingSessions: split.preExistingMissingSessions,
     agyOwner,
     problems,
   };
@@ -587,7 +638,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     const srcDir = path.join(hubData, sub);
     if (!fs.existsSync(srcDir)) continue;
     for (const f of listFiles(srcDir)) {
-      const sid = f.replace(/\.(jsonl|json)$/, '');
+      const sid = transcriptSessionId(f);
       const owner = split.sessionOwners.get(sid) ?? 'ff';
       if (owner === 'ff' || owner === 'both') copyIfExists(path.join(srcDir, f), path.join(ffData, sub, f));
       if (owner === 'ff') fs.rmSync(path.join(srcDir, f), { force: true });
@@ -611,7 +662,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
 
   // 9. Copy Claude CLI transcripts (home/.claude/projects/*/<sdkSessionId>.jsonl) for FF sessions
   const ffSdkIds = new Set(
-    Object.values(split.ffState.sessions ?? {})
+    (split.ffState.sessions ?? [])
       .map((s) => (typeof s.sdkSessionId === 'string' ? s.sdkSessionId : ''))
       .filter(Boolean),
   );
@@ -713,6 +764,13 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     ffVaultAfter,
   );
 
+  const hubStateAfter = readJson<StateFileRaw>(path.join(hubData, 'state.json'));
+  const ffStateAfter = readJson<StateFileRaw>(path.join(ffData, 'state.json'));
+  const hubStateErr = checkState(hubStateAfter);
+  if (hubStateErr) problems.push(`hub state.json failed checkState: ${hubStateErr}`);
+  const ffStateErr = checkState(ffStateAfter);
+  if (ffStateErr) problems.push(`ff state.json failed checkState: ${ffStateErr}`);
+
   const result: H4PlanResult = {
     before,
     hub: hubAfter,
@@ -720,6 +778,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     sharedHistoricalWorkers: split.sharedHistoricalWorkers,
     danglingHubSessions: split.danglingHub,
     danglingFfSessions: split.danglingFf,
+    preExistingMissingSessions: split.preExistingMissingSessions,
     agyOwner,
     backupDir,
     problems,
@@ -748,17 +807,29 @@ export function joinH4Cell(hubRoot: string, ffCellRoot: string): { mergedWork: n
   }
   writeJson(path.join(hubData, 'work.json'), { seq: Math.max(hubWork.seq ?? 0, ffWork.seq ?? 0), items: [...workById.values()] });
 
-  // 2. Merge state.json
+  // 2. Merge state.json (arrays of records keyed by id, matching server/store.ts Persisted)
   const hubState = readJson<StateFileRaw>(path.join(hubData, 'state.json')) ?? {};
   const ffState = readJson<StateFileRaw>(path.join(ffData, 'state.json')) ?? {};
-  const mergedSessions = { ...(ffState.sessions ?? {}), ...(hubState.sessions ?? {}) };
+  const mergeById = (base: readonly StateRecord[], override: readonly StateRecord[]): StateRecord[] => {
+    const byId = new Map<string, StateRecord>();
+    for (const item of base) byId.set(item.id, item);
+    for (const item of override) {
+      const prev = byId.get(item.id);
+      if (!prev || String(item.lastActivityAt ?? '') >= String(prev.lastActivityAt ?? '')) byId.set(item.id, item);
+    }
+    return [...byId.values()];
+  };
+  const mergedSessions = mergeById(asIdList(ffState.sessions), asIdList(hubState.sessions));
+  const mergedDelegations = mergeById(asIdList(ffState.delegations), asIdList(hubState.delegations));
+  const mergedMachines = asIdList(hubState.machines).length ? asIdList(hubState.machines) : asIdList(ffState.machines);
   writeJson(path.join(hubData, 'state.json'), {
     ...hubState,
-    sandboxes: ffState.sandboxes ?? hubState.sandboxes ?? {},
+    sandboxes: asIdList(ffState.sandboxes).length ? asIdList(ffState.sandboxes) : asIdList(hubState.sandboxes),
     sessions: mergedSessions,
     orchestratorId: ffState.orchestratorId ?? hubState.orchestratorId,
-    standingAgents: ffState.standingAgents ?? hubState.standingAgents ?? {},
-    delegations: { ...(ffState.delegations ?? {}), ...(hubState.delegations ?? {}) },
+    standingAgents: asIdList(ffState.standingAgents).length ? asIdList(ffState.standingAgents) : asIdList(hubState.standingAgents),
+    delegations: mergedDelegations,
+    machines: mergedMachines,
     settings: { ...(ffState.settings ?? {}), ...(hubState.settings ?? {}), heartbeatMinutes: ffState.settings?.heartbeatMinutes ?? hubState.settings?.heartbeatMinutes },
   });
 
@@ -825,7 +896,7 @@ export function joinH4Cell(hubRoot: string, ffCellRoot: string): { mergedWork: n
 
   return {
     mergedWork: workById.size,
-    mergedSessions: Object.keys(mergedSessions).length,
+    mergedSessions: mergedSessions.length,
     mergedVault: vaultById.size,
     mergedReports,
   };
@@ -839,6 +910,7 @@ export function formatH4Report(r: H4PlanResult): string {
     `- Antigravity (\`agy-ben\`) owner: \`${r.agyOwner}\``,
     ...(r.backupDir ? [`- Backup: \`${r.backupDir}\``] : []),
     `- Shared historical workers: ${r.sharedHistoricalWorkers.length}`,
+    `- Pre-existing pruned session refs (already absent from pre-split state.json): ${r.preExistingMissingSessions.length}`,
     `- Problems: ${r.problems.length ? r.problems.join('; ') : 'none'}`,
     '',
     '| Metric | Before | Hub (portal) | Final Factory cell |',
