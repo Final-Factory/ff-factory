@@ -93,8 +93,9 @@ export function Sidebar({
             <circle cx="24" cy="22" r="3" fill="var(--accent)" />
           </svg>
         </div>
-        {/* w15: another job's install reads "Ryding Factory" over "for <project>"; Final Factory's keeps its host name beside. */}
-        <div className={`brand-text${project?.custom ? ' brand-stacked' : ''}`} title={brandOf(project)}>
+        {/* w15: another job's install reads "Ryding Factory" over "for <project>". w9003: Final Factory's too reads "Ryding
+            Factory" over its project or host name, stacked: beside the longer name the host was squeezed a letter a line. */}
+        <div className="brand-text brand-stacked" title={brandOf(project)}>
           <span className="brand-name">{productOf(project)}</span>
           {project?.custom ? (
             <span className="brand-host">{project.product ? `for ${project.name}` : project.name}</span>
