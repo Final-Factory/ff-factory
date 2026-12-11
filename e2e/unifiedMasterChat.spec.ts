@@ -54,13 +54,15 @@ test.describe('w9008 unified master (All projects) chat', () => {
 
     // 5. Shared standard Sidebar (Orchestrator, Dispatcher, Overview, Computers) on desktop and phone drawer.
     const sidebar = await openSidebar(page);
-    await expect(sidebar.locator('.row', { has: page.locator('.row-title', { hasText: /^Orchestrator$/ }) })).toBeVisible();
+    const orchRow = sidebar.locator('.row', { has: page.locator('.row-title', { hasText: /^Orchestrator$/ }) });
+    await expect(orchRow).toBeVisible();
     await expect(sidebar.locator('.row', { hasText: 'Dispatcher' })).toBeVisible();
     await expect(sidebar.locator('.row', { hasText: 'Overview' })).toBeVisible();
     await expect(sidebar.getByText('Computers', { exact: true })).toBeVisible();
     if (isMobile(page)) {
-      // Close drawer on phone to check main viewport overflow.
-      await page.locator('.scrim').click();
+      // Close drawer on phone by picking the Orchestrator row (scrim center sits under the wide drawer).
+      await orchRow.click();
+      await expect(page.locator('.shell.drawer-open')).toHaveCount(0);
     } else {
       // Desktop >= 1280px shows Waiting on you panel beside the master orchestrator chat, identical to project tabs.
       const wide = await page.evaluate(() => window.innerWidth >= 1280);
