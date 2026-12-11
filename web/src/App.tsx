@@ -1,4 +1,4 @@
-import { Activity, memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Activity, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { dismissedUserKey, undismissed, unitEventKey } from '../../shared/dismissals';
 import type { AppState, HostStatus } from '../../shared/types';
 import { OnYouProvider, useAttention } from './attention';
@@ -55,6 +55,10 @@ function ProjectPage() {
     if (project !== first.current && !getState().app) document.title = brandOf(undefined);
   }, [project]);
   const base = project ? `/p/${project}` : '';
+  // w8989: where a tab switch's time goes, for the live tabs probe (e2e/probe/tabs.spec.ts): React's commit of the page
+  // shown (its layout effects, then its passive ones) after the store's switch (store.ts enterProject's marks).
+  useLayoutEffect(() => void performance.mark('fff:tab-layout'), [base]);
+  useEffect(() => void performance.mark('fff:tab-effects'), [base]);
   return pages.map((b) => (
     <Activity key={b} mode={b === base ? 'visible' : 'hidden'}>
       <KeptPage base={b} />
