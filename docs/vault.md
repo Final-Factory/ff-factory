@@ -2037,3 +2037,9 @@ inside the tailnet's WireGuard), and `cell.machine` is a label the admin types.
 lend it and what their machines grants allow on its machine, and the hub takes nothing from it (the push is one way; the
 cell's answer is names and counts, logged by the hub as counts). A cell compromised on its machine holds the tokens it was
 lent, as it held the pasted copies before: switching the project off, or rotating the entry on the hub, is the way back.
+
+**Final Factory cell vault key and `agy-ben` single-owner rule (w8946, H4).** When Final Factory moves into `/p/final-factory/`:
+
+- **No re-sealing (`--copy-vault-key`):** Vault AES-256-GCM AAD binds only to `ffvault1|id|kind` (`server/vault.ts`), not to file path or portal. `fff-cell create final-factory --copy-vault-key` copies `/etc/fff/vault.key` to `/etc/fff/cells/final-factory/vault.key` (`0600 root:root`), so `server/h4FinalFactoryCell.ts` splits `vault.json` entries byte-for-byte without unsealing any secret.
+- **Plain Claude copies:** Migrated Claude tokens stay plain entries (no `fromHub`, `claude-lending.json` untouched). `Vault.syncFromHub` only manages `fromHub` entries, so lending stays off unless an owner turns it on later (at which point fingerprint adoption takes over cleanly).
+- **`agy-ben` single owner:** `server/agyAccounts.ts` runs `agy usage` and rotates Google's refresh token when `!entry.fromHub`, so two plain copies would race each other. `h4FinalFactoryCell.ts` places `agy-ben` in one vault only (`--agy-owner hub|final-factory`, default `hub`; lending can still share it to cells with `fromHub` if enabled later).
