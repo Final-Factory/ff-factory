@@ -11,22 +11,34 @@ export type LedgerScope = 'portal' | 'project';
 export const PORTAL_ROUTE = 'portal';
 
 /** Which of the All projects views a route's parts (`portal/dispatcher/w12` → `['portal','dispatcher','w12']`) name. */
-export type PortalView = { view: 'dispatcher'; tab?: string } | { view: 'workers' } | { view: 'computers' };
+export type PortalView =
+  | { view: 'chat' }
+  | { view: 'dispatcher'; tab?: string }
+  | { view: 'workers' }
+  | { view: 'computers' }
+  | { view: 'overview' }
+  | { view: 'waiting' };
 
 /** The All projects view a hash's parts name, or undefined when they name none (a project page's own route). */
 export function portalViewOf(parts: readonly string[]): PortalView | undefined {
   if (parts[0] !== PORTAL_ROUTE) return undefined;
+  if (!parts[1] || parts[1] === 'chat') return { view: 'chat' };
   if (parts[1] === 'dispatcher') return { view: 'dispatcher', tab: parts[2] };
   if (parts[1] === 'workers') return { view: 'workers' };
-  if (parts[1] === 'computers' || parts[1] === 'machines' || parts[1] === 'overview') return { view: 'computers' };
-  // `#/portal` alone, or a part this build does not know: the Dispatcher, the first of the views.
-  return { view: 'dispatcher' };
+  if (parts[1] === 'computers' || parts[1] === 'machines') return { view: 'computers' };
+  if (parts[1] === 'overview') return { view: 'overview' };
+  if (parts[1] === 'waiting') return { view: 'waiting' };
+  // Unknown `#/portal/<other>`: the master orchestrator home.
+  return { view: 'chat' };
 }
 
 /** The hash of an All projects view. */
 export function portalHash(v: PortalView): string {
+  if (v.view === 'chat') return `#/${PORTAL_ROUTE}`;
   if (v.view === 'workers') return `#/${PORTAL_ROUTE}/workers`;
   if (v.view === 'computers') return `#/${PORTAL_ROUTE}/computers`;
+  if (v.view === 'overview') return `#/${PORTAL_ROUTE}/overview`;
+  if (v.view === 'waiting') return `#/${PORTAL_ROUTE}/waiting`;
   return `#/${PORTAL_ROUTE}/dispatcher${v.tab ? '/' + encodeURIComponent(v.tab) : ''}`;
 }
 

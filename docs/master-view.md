@@ -435,3 +435,28 @@ work, `ledger: 'portal'`, w8945); the Final Factory tab's Dispatcher and Workers
   projects as before, and `#/portal/...` is a missing page for them. A login without the portal still sees the hub's
   Dispatcher unscoped, as before.
 - Tests: `server/ledgerScope.test.ts` (routes, scoping both ways), `e2e/allProjectsViews.spec.ts` (desktop and phone).
+
+## 14. Unified master orchestrator (w9008)
+
+Ben (w9008): every message sent in the master ("All projects") chat should go directly into the master orchestrator chat
+itself—no pre-send auto-routing bypass—the master chat feed should not mix in messages from other projects' chats, and
+the master view should reuse the standard orchestrator layout (Sidebar with Computers/Overview/Dispatcher, OrchestratorView,
+and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | Computers` layout (`AllProjectsViews`).
+
+- **Standard orchestrator Shell for portal owners.** For any login holding the portal grant (`tabsPortal`), clicking
+  **All projects** opens the hub's standard `Shell` (`#/` on a portal-only hub, `#/portal` on a legacy hub), rendering the
+  same `Sidebar` (Orchestrator, Dispatcher, Overview, Computers, AttentionList, Standing agents), `OrchestratorView`
+  connected directly to `app.portalOrchestratorId`, and `WaitingPanel` (`>=1280px` side panel, or `#/portal/waiting` /
+  `#/waiting` on narrow/phone). `AllProjectsViews`, `PortalWorkersBoard`, and `PortalComputersBoard` are removed;
+  `OverviewBoard` and `DispatcherPanel` handle both `'portal'` and `'project'` scopes. Non-portal multi-project members
+  (who have no portal orchestrator on the hub) keep `MasterView`.
+- **Isolated master chat feed.** `OrchestratorView` displays only the master orchestrator's own transcript; messages from
+  other projects' chats are never merged into it.
+- **Orchestrator-driven routing (`route_to_project`, `shared/projectRoute.ts`, `server/projectRoute.ts`).** Every message
+  sent in All projects lands directly in the master orchestrator with zero pre-send `POST /api/master/route` calls. The
+  master orchestrator decides whether to handle portal-wide work itself (`request_work`) and/or route one or more parts of
+  a message to target projects via `route_to_project` (`POST /internal/route` + `POST /internal/route-reply` on cells, or
+  in-process delivery for a built-in hub project on legacy hubs), enforcing per-person grants (`projects.tabsFor`) and
+  relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
+- Tests: `server/projectRoute.test.ts`, `server/ledgerScope.test.ts`, `e2e/unifiedMasterChat.spec.ts`,
+  `e2e/allProjectsViews.spec.ts`, `e2e/portalViewsProbe.spec.ts`.

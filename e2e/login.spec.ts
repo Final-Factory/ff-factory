@@ -31,8 +31,8 @@ test('login: a wrong password is refused, the right one opens the app', async ({
   await pass.fill(PASSWORD);
   await submitUntil(() => expect(page.locator('.sidebar')).toBeAttached({ timeout: 1500 }));
   await expect(page.locator('input[name="password"]')).toHaveCount(0);
-  // w8946: a sign-in lands on All projects (the tester holds the portal grant), not on one project's page.
-  await expect(page.getByTestId('master-view')).toBeVisible();
+  // w9008: portal owners use the standard orchestrator Shell (never the separate MasterView overlay).
+  await expect(page.getByTestId('master-view')).toHaveCount(0);
 
   // The session survives a reload (cookie), and signing out returns to the login form.
   await page.reload();

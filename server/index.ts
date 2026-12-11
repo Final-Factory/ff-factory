@@ -149,8 +149,10 @@ import { NoticeLog } from './cellNotices.ts';
 import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
+import { checkRouteBody, routeLine, routeReplyTo } from '../shared/projectRoute.ts';
 import { accessView } from '../shared/portalAccess.ts';
 import { ProjectAsks } from './projectAsk.ts';
+import { ProjectRoutes } from './projectRoute.ts';
 import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
@@ -1757,7 +1759,8 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   // w5861: without the fields the page never reads; w5907: only the sessions the page shows on open (server/pageState.ts).
   // w6993: a sandbox's newest agents from its whole history, not only the ones at work machineView lists: its tabs, details
   // sheet, Max's activity rows and the Waiting cards read those sessions from the state (the overview lists only machineView's).
-  const named = pageNamedSessions({ work, ids: [mine.info.id, agents.dispatcherId], standing: standingAgents, machines: machines.list(), live });
+  const portalMine = !cfg.cellMode && auth.ownsPortal(me.userId) ? (isPortalOnlyHub(cfg) ? mine : agents.orchestrators.personalFor(me, true)) : undefined;
+  const named = pageNamedSessions({ work, ids: [mine.info.id, portalMine?.info.id, agents.dispatcherId], standing: standingAgents, machines: machines.list(), live });
   const kept = pageSessions(store.sessions.values(), named, Date.now(), pageSessionsCache);
   const sessions = sessionsPart(kept.sessions, sessionRevs, sessionRevs.since(have));
   lap('sessions');
@@ -1797,6 +1800,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     accounts,
     machineStats,
     orchestratorId: mine.info.id,
+    ...(portalMine ? { portalOrchestratorId: portalMine.info.id } : {}),
     dispatcherId: agents.dispatcherId,
     me,
     work,
@@ -3655,6 +3659,26 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
           return { status: 200, body: replyTo(store.readTranscript(mine.info.id, CHAT_TAIL), b.id) };
         },
+        // w9008 (shared/projectRoute.ts): a routed part of a person's message from their master ("All projects")
+        // orchestrator at the hub, delivered to the same person's own orchestrator here to act on.
+        route: (body) => {
+          const b = checkRouteBody(body);
+          if (typeof b === 'string') return { status: 400, body: { error: b } };
+          const me = auth.userInfo(b.person);
+          if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
+          const mine = agents.orchestrators.personalFor(me, false);
+          sessions.send(mine.info.id, routeLine({ id: b.id, displayName: me.displayName, message: b.message, personWords: b.personWords }), 'system', undefined, { requestedBy: me });
+          console.log(`w9008: routed ${b.id} from ${me.userId}'s master orchestrator at the hub, to their orchestrator ${mine.info.id}`);
+          return { status: 200, body: { ok: true } };
+        },
+        routeReply: (body) => {
+          const b = checkRouteBody(body, false);
+          if (typeof b === 'string') return { status: 400, body: { error: b } };
+          const me = auth.userInfo(b.person);
+          const mine = me && agents.orchestrators.personalOf(me.userId, false);
+          if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
+          return { status: 200, body: routeReplyTo(store.readTranscript(mine.info.id, CHAT_TAIL), b.id) };
+        },
         census: (body) => {
           const c = checkCensus(body);
           if (typeof c === 'string') return { status: 400, body: { error: c } };
@@ -4684,6 +4708,37 @@ if (cellProxy) {
     log: (line) => console.log(line),
   });
   agents.askProject = (a) => asks.ask(a);
+  // w9008: route_to_project, at the hub only: route one or more parts of a person's message from their master
+  // ("All projects") orchestrator to the same person's own orchestrator in target project(s).
+  const routes = new ProjectRoutes({
+    tabs: (u) => projects.tabsFor(auth, u),
+    call: async (project, p, body) => {
+      const cell = projects.cellOf(project);
+      return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
+    },
+    localRoute: (a) => {
+      const me = auth.userInfo(a.person);
+      if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
+      const mine = agents.orchestrators.personalFor(me, false);
+      sessions.send(mine.info.id, routeLine({ id: a.id, displayName: me.displayName, message: a.message, personWords: a.personWords }), 'system', undefined, { requestedBy: me });
+      return { status: 200, body: { ok: true } };
+    },
+    localReply: (a) => {
+      const me = auth.userInfo(a.person);
+      const mine = me && agents.orchestrators.personalOf(me.userId, false);
+      if (!mine) return { done: false, text: '', missing: true };
+      return routeReplyTo(store.readTranscript(mine.info.id, CHAT_TAIL), a.id);
+    },
+    send: (session, text) => {
+      try {
+        sessions.send(session, text, 'system');
+      } catch (e) {
+        console.warn(`w9008: could not hand a routed reply to ${session}: ${(e as Error).message}`);
+      }
+    },
+    log: (line) => console.log(line),
+  });
+  agents.routeToProject = (a) => routes.route(a);
 }
 // w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
 agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');

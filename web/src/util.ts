@@ -552,11 +552,12 @@ export type Route =
   /** A sandbox on a machine (docs/machines.md, "Machine sandboxes"): #/machine/lothdesktop/sandbox/sb1. */
   | { view: 'msandbox'; machineId: string; sandboxId: string; sessionId?: string }
   /** Every computer and what it is working on, as a board. */
-  | { view: 'overview' }
+  | { view: 'overview'; portal?: true }
   /**
-   * w8997 (shared/ledgerScope.ts): the All projects view's Workers, on the hub's page (`#/portal/workers`): the workers on
-   * the portal's own requests. Its Dispatcher is `{ view: 'dispatcher', portal: true }` (`#/portal/dispatcher[/<tab>]`).
+   * w9008 / w8997 (shared/ledgerScope.ts): the All projects view's master orchestrator home (`#/portal`),
+   * Dispatcher (`#/portal/dispatcher[/<tab>]`), Overview/Workers/Computers, and Waiting on you.
    */
+  | { view: 'portal-home' }
   | { view: 'workers'; portal: true }
   | { view: 'computers'; portal: true }
   /** item: the tab's one thing, e.g. #/provider/ffbox/conversation/812 (w426). */
@@ -566,12 +567,19 @@ export type Route =
   | { view: 'live'; sessionId: string }
   | { view: 'search'; q?: string }
   /** w6825: the Waiting on you list as a page, below 1280 px (from 1280 px it is the home page's right panel). */
-  | { view: 'waiting' };
+  | { view: 'waiting'; portal?: true };
 
 export function parseRoute(hash: string): Route {
   const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   const portal = portalViewOf(parts);
-  if (portal) return portal.view === 'workers' ? { view: 'workers', portal: true } : portal.view === 'computers' ? { view: 'computers', portal: true } : { view: 'dispatcher', tab: portal.tab, portal: true };
+  if (portal) {
+    if (portal.view === 'chat') return { view: 'portal-home' };
+    if (portal.view === 'workers') return { view: 'workers', portal: true };
+    if (portal.view === 'computers') return { view: 'computers', portal: true };
+    if (portal.view === 'overview') return { view: 'overview', portal: true };
+    if (portal.view === 'waiting') return { view: 'waiting', portal: true };
+    return { view: 'dispatcher', tab: portal.tab, portal: true };
+  }
   if (parts[0] === 'chat' && parts[1]) return { view: 'chat', userId: parts[1] };
   if (parts[0] === 'dispatcher') return { view: 'dispatcher', tab: parts[1] };
   if (parts[0] === 'sandbox' && parts[1]) return { view: 'sandbox', sandboxId: parts[1], sessionId: parts[2] };
@@ -602,6 +610,8 @@ export function href(r: Route): string {
   switch (r.view) {
     case 'home':
       return '#/';
+    case 'portal-home':
+      return portalHash({ view: 'chat' });
     case 'chat':
       return `#/chat/${encodeURIComponent(r.userId)}`;
     case 'dispatcher':
@@ -621,7 +631,7 @@ export function href(r: Route): string {
     case 'msandbox':
       return `#/machine/${encodeURIComponent(r.machineId)}/sandbox/${encodeURIComponent(r.sandboxId)}${r.sessionId ? '/' + encodeURIComponent(r.sessionId) : ''}`;
     case 'overview':
-      return '#/overview';
+      return r.portal ? portalHash({ view: 'overview' }) : '#/overview';
     case 'agent':
       return `#/agent/${encodeURIComponent(r.agentId)}${r.tab ? '/' + encodeURIComponent(r.tab) : ''}`;
     case 'provider':
@@ -631,7 +641,7 @@ export function href(r: Route): string {
     case 'live':
       return `#/live/${encodeURIComponent(r.sessionId)}`;
     case 'waiting':
-      return '#/waiting';
+      return r.portal ? portalHash({ view: 'waiting' }) : '#/waiting';
   }
 }
 

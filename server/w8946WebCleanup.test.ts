@@ -24,10 +24,12 @@ test('w8946: resolvePageProject preserves Final Factory ProjectView on /p/final-
   assert.equal(resolvePageProject('', undefined), undefined);
 });
 
-test('w8946: shared/ledgerScope supports #/portal/computers (and machines/overview aliases)', () => {
+test('w8946 / w9008: shared/ledgerScope supports #/portal/computers (machines alias) and #/portal/overview', () => {
   assert.deepEqual(portalViewOf(['portal', 'computers']), { view: 'computers' });
   assert.deepEqual(portalViewOf(['portal', 'machines']), { view: 'computers' });
-  assert.deepEqual(portalViewOf(['portal', 'overview']), { view: 'computers' });
+  assert.deepEqual(portalViewOf(['portal', 'overview']), { view: 'overview' });
   assert.equal(portalHash({ view: 'computers' }), '#/portal/computers');
+  assert.equal(portalHash({ view: 'overview' }), '#/portal/overview');
   assert.equal(isPortalHash('#/portal/computers'), true);
+  assert.equal(isPortalHash('#/portal/overview'), true);
 });

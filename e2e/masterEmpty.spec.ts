@@ -168,65 +168,46 @@ test.describe('the All projects view with nothing in it', () => {
     await expectNoHorizontalOverflow(page);
   });
 
-  test('a login with no project gets a way on, and no box that goes nowhere', async ({ page }) => {
+  test('a portal owner with no project gets the unified master orchestrator and the bar + button', async ({ page }) => {
     // The hub's own answer with the projects taken out (the fixture gives every login at least one).
     await page.route('**/api/projects', async (route) => {
       if (route.request().method() !== 'GET') return route.continue();
       const res = await route.fetch();
       await route.fulfill({ response: res, json: { ...((await res.json()) as object), projects: [] } });
     });
-    // The portal's admin, who may add a project.
+    // The portal's admin (portal owner) uses the unified master orchestrator chat even with 0 projects, and can add one via +.
     await signIn(page, 'boss', 'e2e-password-975');
     await page.goto('/');
     await page.getByTestId('project-tab-all').click();
-    const start = page.getByTestId('master-empty');
-    await expect(start.getByRole('heading', { name: 'No project yet' })).toBeVisible();
-    await expect(page.locator('.master-composer').locator(BOX)).toHaveCount(0);
-
-    // Nothing waits, and no project is said to be watched.
-    await toWaiting(page);
-    await expect(page.getByTestId('master-none').locator('p')).toHaveText('Questions, approvals and permission prompts land here once you have a project.');
-    const chat = page.getByRole('tab', { name: 'Chat' });
-    if (await chat.isVisible()) await chat.click();
-
-    // The way on is a button in the screen itself, and the form opens where it was pressed, not under the bar's +.
-    await start.getByTestId('master-add-project').click();
-    const form = start.getByTestId('master-add-form');
-    await expect(form.getByLabel('Project name')).toBeFocused();
-    await expect(page.getByRole('dialog', { name: 'Add a project' })).toHaveCount(0);
-    // The form has its own button; the screen's is back when the form is closed.
-    await expect(start.getByTestId('master-add-project')).toHaveCount(0);
+    await expect(page).toHaveURL(/\/#\/portal$/);
+    await expect(page.getByTestId('master-view')).toHaveCount(0);
+    await expect(page.getByTestId('master-empty')).toHaveCount(0);
+    await expect(page.locator('.orch')).toBeVisible();
     await expectNoHorizontalOverflow(page);
-    await form.getByRole('button', { name: 'Cancel' }).click();
-    await expect(start.getByTestId('master-add-project')).toBeVisible();
-    // The bar's + opens the same form under itself, and the screen then offers no second one.
+
+    // The bar's + opens the Add a project dialog cleanly.
     await page.getByTestId('project-tab-add').click();
     await expect(page.getByRole('dialog', { name: 'Add a project' })).toBeVisible();
-    await expect(start.getByTestId('master-add-project')).toHaveCount(0);
-    await expect(start.getByTestId('master-add-form')).toHaveCount(0);
     await expectNoHorizontalOverflow(page);
     await page.getByTestId('project-tab-add').click();
-    await expect(start.getByTestId('master-add-project')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Add a project' })).toHaveCount(0);
   });
 
-  test('one project: the screen and the box name it, and there is no project to pick', async ({ page }) => {
-    // First: the route set last answers first, and this one's tab bar is the one with one project.
-    await reads(page, { ff: 'empty', wingman: 'empty' });
+  test('one project: portal owner uses unified master orchestrator with no project picker', async ({ page }) => {
     await page.route('**/api/projects', async (route) => {
       if (route.request().method() !== 'GET') return route.continue();
       const res = await route.fetch();
       const body = (await res.json()) as { projects: { id: string }[] };
       await route.fulfill({ response: res, json: { ...body, projects: body.projects.filter((p) => p.id === 'final-factory') } });
     });
-    // The portal's admin sees the bar and All projects with one project too.
+    // The portal's admin sees the bar and All projects with one project too, opening the unified master orchestrator.
     await signIn(page, 'boss', 'e2e-password-975');
     await page.goto('/');
     await page.getByTestId('project-tab-all').click();
-    const start = page.getByTestId('master-empty');
-    await expect(start.getByRole('heading', { name: 'What should Final Factory work on?' })).toBeVisible();
-    await expect(page.locator('.master-composer').locator(BOX)).toHaveAttribute('data-placeholder', 'Message Final Factory');
-    // "To Any project" beside a box that names the one project had nothing to pick.
+    await expect(page).toHaveURL(/\/#\/portal$/);
+    await expect(page.getByTestId('master-view')).toHaveCount(0);
     await expect(page.getByTestId('master-to')).toHaveCount(0);
+    await expect(page.locator('.orch .composer-input').first()).toBeVisible();
     await expectNoHorizontalOverflow(page);
   });
 });

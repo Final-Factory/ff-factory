@@ -120,6 +120,9 @@ test("a project's tab opens its own page, which says when the project is not run
   await page.getByTestId('project-tab-wingman').click();
   await down.getByTestId('project-down-all').click();
   await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
+  // Go back to Wingman so the next step tests returning across projects (/p/wingman/ → /) from the kept page cache.
+  await page.getByTestId('project-tab-wingman').click();
+  await expect(down).toBeVisible();
   // Back to Final Factory by its tab: its chat is drawn at once from what the page kept, never "Loading the conversation…"
   // again (stills of the live tabs probe on 0e5c88a showed it on every return), and its newest events are fetched behind it.
   await page.evaluate(() => {

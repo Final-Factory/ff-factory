@@ -35,6 +35,8 @@ import { usePortalViews } from '../ledgerScope';
 export function Sidebar({
   app,
   route,
+  portalScope,
+  portalOnly,
   onNewSandbox,
   onNewStanding,
   onNewMachine,
@@ -42,6 +44,8 @@ export function Sidebar({
 }: {
   app: AppState;
   route: Route;
+  portalScope?: boolean;
+  portalOnly?: boolean;
   onNewSandbox: () => void;
   onNewStanding: () => void;
   onNewMachine: () => void;
@@ -53,21 +57,23 @@ export function Sidebar({
   const [settings, setSettings] = useState(false);
   const attention = useAttention(app);
   const sessionsById = sessionIndex(app.sessions);
-  const orch = sessionsById.get(app.orchestratorId);
+  const orchId = portalScope && app.portalOrchestratorId ? app.portalOrchestratorId : app.orchestratorId;
+  const orch = sessionsById.get(orchId);
   // Messages from people still unread in your chat, and your orchestrator's own "[for you]" ones (w3253): those its bubble
   // cleared and can still undo are not counted (w1546).
-  const clearing = useStore((s) => s.clearing[app.orchestratorId]);
+  const clearing = useStore((s) => s.clearing[orchId]);
   const unread = unreadHere(bubbleItems(orch), clearing);
   // The other people's own orchestrators (read only here), and the dispatcher with its open requests (docs/orchestrators.md).
-  const others = app.sessions.filter((s) => s.id !== app.orchestratorId && chatOwner(s)).sort((a, b) => a.title.localeCompare(b.title));
+  const others = app.sessions.filter((s) => s.id !== orchId && chatOwner(s)).sort((a, b) => a.title.localeCompare(b.title));
   const dispatcher = app.dispatcherId ? sessionsById.get(app.dispatcherId) : undefined;
   // The one orchestration worker in the portal VM (w597, docs/ops-worker.md): its own row, never game capacity.
   const ops = app.sessions.find((s) => s.kind === 'ops');
   // The same live states the Dispatcher page counts (w1089): one workLiveAll map, so the row and the page always agree.
   const live = useWorkLive(app, app.work ?? [], now);
-  // w8997: the project's own requests; the portal's are the All projects view's Dispatcher's (shared/ledgerScope.ts).
+  // w8997 / w9008: scope the Dispatcher row to the portal ledger in All projects, and the project ledger in a project tab.
   const portalViews = usePortalViews();
-  const ledger = dispatcherGlance(dispatcher, (portalViews ? scopeWork(app.work, 'project') : (app.work ?? [])).filter(isOpenWork), live, app.me?.userId);
+  const scopedWork = portalScope ? scopeWork(app.work, 'portal') : portalViews ? scopeWork(app.work, 'project') : (app.work ?? []);
+  const ledger = dispatcherGlance(dispatcher, scopedWork.filter(isOpenWork), live, app.me?.userId);
   // Something waits on this person at the dispatcher (w1228): its row opens the page that clears it.
   const waitsOnMe = attention.some((i) => i.kind === 'wait');
   const selection = selectionOf(route, sessionsById);
@@ -122,15 +128,15 @@ export function Sidebar({
       <div className="side-scroll">
         {orch && (
           <Row
-            active={route.view === 'home'}
+            active={portalScope ? (portalOnly ? route.view === 'home' : route.view === 'portal-home') : route.view === 'home'}
             icon="chat"
             tone={agentView(orch).tone}
             pulse={orch.status === 'running'}
             title="Orchestrator"
             sub={<span className={`tone-${agentView(orch).tone}`}>{agentView(orch).text}</span>}
-            hint={ctxHint('Your own orchestrator', orch)}
+            hint={ctxHint(portalScope ? 'Your master (All projects) orchestrator' : 'Your own orchestrator', orch)}
             badge={unread.length ? { count: unread.length, hint: `Unread: ${peopleMessagesHint(unread)}` } : undefined}
-            onClick={() => go({ view: 'home' })}
+            onClick={() => go(portalScope && !portalOnly ? { view: 'portal-home' } : { view: 'home' })}
           />
         )}
         {others.map((s) => {
@@ -156,14 +162,20 @@ export function Sidebar({
         })}
         {dispatcher && (
           <Row
-            active={route.view === 'dispatcher' && !route.portal}
+            active={route.view === 'dispatcher' && (portalScope ? portalOnly || !!route.portal : !route.portal)}
             icon="inbox"
             tone={ledger.tone}
             pulse={isBusy(dispatcher)}
             title="Dispatcher"
             sub={<span className={`tone-${ledger.tone}`}>{ledger.label}</span>}
             hint={ctxHint(waitsOnMe ? 'Requests that wait on you to approve, decline or answer' : 'Everyone’s requests for work and what became of them', dispatcher)}
-            onClick={() => go({ view: 'dispatcher', ...(waitsOnMe ? { tab: 'waiting' } : {}) })}
+            onClick={() =>
+              go(
+                portalScope && !portalOnly
+                  ? { view: 'dispatcher', portal: true }
+                  : { view: 'dispatcher', ...(waitsOnMe ? { tab: 'waiting' } : {}) },
+              )
+            }
           />
         )}
         {ops && (
@@ -185,12 +197,12 @@ export function Sidebar({
         )}
 
         <Row
-          active={route.view === 'overview'}
+          active={portalScope ? route.view === 'overview' || route.view === 'workers' || route.view === 'computers' : route.view === 'overview' && !route.portal}
           icon="monitor"
           tone={fleet.some((c) => c.busy > 0) ? 'blue' : 'grey'}
           title="Overview"
           sub={<span>{overviewLine(fleet)}</span>}
-          onClick={() => go({ view: 'overview' })}
+          onClick={() => go(portalScope && !portalOnly ? { view: 'overview', portal: true } : { view: 'overview' })}
         />
 
         {attention.length > 0 && <AttentionList items={attention} onPick={onNavigate} />}

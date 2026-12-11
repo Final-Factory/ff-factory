@@ -140,8 +140,8 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
         <ModelChip session={session} />
         {ctxChip}
         <TimersButton sessionId={session.id} />
-        {!compact && <WaitingButton />}
-        {!compact && <AttentionButton />}
+        {!compact && <WaitingButton portal={!!session.portal} />}
+        {!compact && <AttentionButton portal={!!session.portal} />}
         <Menu label="Conversation options" className="orch-menu">
           {(close) => (
             <>
@@ -217,7 +217,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           confirmLabel="New conversation"
           body="Your orchestrator starts fresh. Your requests, sandboxes and worker agents carry on."
           onConfirm={async () => {
-            const ok = await attempt(api.resetOrchestrator('mine'));
+            const ok = await attempt(api.resetOrchestrator(session.portal ? 'portal' : 'mine'));
             if (ok !== undefined) reloadTranscript(ok.id);
           }}
           onClose={() => setConfirmReset(false)}

@@ -1,7 +1,7 @@
 // Every computer and what it is working on (shared/fleet.ts), drawn twice: as collapsible groups in the
 // sidebar, and as one card per computer on the Overview board. A group is its header (name, online, load,
 // sandbox and editor counts) and its sandboxes with their live agents (every worker runs in one, w536).
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { AppState, HostHealth, Provider, SessionInfo, UserInfo } from '../../../shared/types';
 import { benchGlance } from '../../../shared/benchGlance';
 import { BenchStopButtons } from './BenchStop';
@@ -18,9 +18,8 @@ import { Dot, Icon } from './ui';
 import { useKeepScroll } from '../scrollKeep';
 import { OVERVIEW_MODE_KEY, cardsSummary, readMode, writeMode, type OverviewMode } from '../../../shared/workerCards';
 import { WorkerBoard, useWorkerCards } from './WorkerCards';
-import { scopeCards } from '../../../shared/ledgerScope';
+import { scopeCards, type LedgerScope } from '../../../shared/ledgerScope';
 import { usePortalViews } from '../ledgerScope';
-import { AllProjectsViews } from './AllProjectsViews';
 
 type Variant = 'side' | 'board';
 
@@ -631,27 +630,31 @@ ${disksHint(m)}` }] : []),
 
 // ---------------------------------------------------------------- the Overview board
 
-export function OverviewBoard({ app }: { app: AppState }) {
-  const keep = useKeepScroll('overview');
-  const keepCards = useKeepScroll('overview:workers');
+export function OverviewBoard({ app, scope = 'project', initialMode, onNewMachine }: { app: AppState; scope?: LedgerScope; initialMode?: OverviewMode; onNewMachine?: () => void }) {
+  const isPortal = scope === 'portal';
+  const keep = useKeepScroll(isPortal ? 'portal:overview' : 'overview');
+  const keepCards = useKeepScroll(isPortal ? 'portal:workers' : 'overview:workers');
   const now = useNow(15_000);
   const fleet = fleetFor(app);
   const live = fleet.reduce((n, c) => n + c.live, 0);
   const busy = fleet.reduce((n, c) => n + c.busy, 0);
   const waiting = useAttention(app).length;
-  // The machine view, or one card per worker (w1837); remembered in this browser.
-  const [mode, setModeState] = useState<OverviewMode>(() => readMode(lsGet(OVERVIEW_MODE_KEY)));
+  // The machine view, or one card per worker (w1837); remembered in this browser unless the route names one.
+  const [mode, setModeState] = useState<OverviewMode>(() => initialMode ?? readMode(lsGet(OVERVIEW_MODE_KEY)));
+  useEffect(() => {
+    if (initialMode) setModeState(initialMode);
+  }, [initialMode]);
   const setMode = (m: OverviewMode) => {
     setModeState(m);
     lsSet(OVERVIEW_MODE_KEY, writeMode(m));
   };
   const all = useWorkerCards(app, fleet, now, mode === 'workers');
-  // w8997: the workers on the portal's own requests are All projects' (PortalWorkersBoard), not this project's.
+  // w8997 / w9008: scope worker cards to the portal ledger in All projects, and the project ledger in a project tab.
   const portalViews = usePortalViews();
-  const cards = useMemo(() => (portalViews ? scopeCards(all, app.work, 'project') : all), [portalViews, all, app.work]);
+  const cards = useMemo(() => (portalViews || isPortal ? scopeCards(all, app.work, scope) : all), [portalViews, isPortal, scope, all, app.work]);
   const go = (r: Route) => navigate(r);
   return (
-    <section className="overview" data-testid="overview" data-mode={mode}>
+    <section className={`overview${isPortal ? ' overview-portal' : ''}`} data-testid={isPortal && mode === 'workers' ? 'portal-workers' : 'overview'} data-mode={mode}>
       <header className="page-head">
         <DrawerButton />
         <span className="page-title">Overview</span>
@@ -659,6 +662,11 @@ export function OverviewBoard({ app }: { app: AppState }) {
           {mode === 'workers' ? cardsSummary(cards) : `${live} ${live === 1 ? 'agent' : 'agents'} live · ${busy} busy${waiting ? ` · ${waiting} waiting on you` : ''}`}
         </span>
         <span className="spacer" />
+        {isPortal && mode === 'machines' && onNewMachine && (
+          <button type="button" className="btn btn-sm btn-outline" data-testid="portal-add-machine" onClick={onNewMachine}>
+            Add a computer
+          </button>
+        )}
         <span className="ov-mode" role="group" aria-label="Show the Overview by" data-testid="overview-mode">
           {(['machines', 'workers'] as const).map((m) => (
             <button key={m} type="button" className={`ov-mode-btn${mode === m ? ' on' : ''}`} aria-pressed={mode === m} onClick={() => setMode(m)} title={m === 'machines' ? 'One column per computer, with its sandboxes' : 'One card per worker: what it is doing and where'} data-testid={`overview-mode-${m}`}>
@@ -666,10 +674,15 @@ export function OverviewBoard({ app }: { app: AppState }) {
             </button>
           ))}
         </span>
-        <AttentionButton />
+        <AttentionButton portal={isPortal} />
       </header>
       {mode === 'workers' ? (
-        <WorkerBoard cards={cards} now={now} scrollRef={keepCards} />
+        <WorkerBoard
+          cards={cards}
+          now={now}
+          scrollRef={keepCards}
+          empty={isPortal ? "No worker is on Ryding Factory's own requests now. Ask the All projects chat for work on Ryding Factory and its workers show here." : undefined}
+        />
       ) : (
         <div className="board" ref={keep}>
           {fleet.map((c) => (
@@ -701,83 +714,6 @@ export function OverviewBoard({ app }: { app: AppState }) {
           ))}
         </div>
       )}
-    </section>
-  );
-}
-
-/**
- * w8997 (shared/ledgerScope.ts): the All projects view's Workers (`#/portal/workers`), on the hub's page: the Overview's
- * Workers cards (one per worker, the same filters) of the workers on the portal's own requests, FF Factory's work.
- */
-export function PortalWorkersBoard({ app }: { app: AppState }) {
-  const keepCards = useKeepScroll('portal:workers');
-  const now = useNow(15_000);
-  const fleet = fleetFor(app);
-  const all = useWorkerCards(app, fleet, now, true);
-  const cards = useMemo(() => scopeCards(all, app.work, 'portal'), [all, app.work]);
-  return (
-    <section className="overview portal-workers" data-testid="portal-workers" data-mode="workers">
-      <AllProjectsViews current="workers" />
-      <header className="page-head">
-        <span className="page-title">Ryding Factory workers</span>
-        <span className="overview-sum dim small">{cardsSummary(cards)}</span>
-        <span className="spacer" />
-      </header>
-      <WorkerBoard cards={cards} now={now} scrollRef={keepCards} empty="No worker is on Ryding Factory's own requests now. Ask the All projects chat for work on Ryding Factory and its workers show here." />
-    </section>
-  );
-}
-
-/**
- * w8946: the All projects view's Computers (`#/portal/computers`), on the hub's page: the hub's enrolled computers and
- * fleet overview, with machine enrollment ("Add a computer") at the hub rather than inside a project tab.
- */
-export function PortalComputersBoard({ app, onNewMachine }: { app: AppState; onNewMachine: () => void }) {
-  const keep = useKeepScroll('portal:computers');
-  const now = useNow(15_000);
-  const fleet = fleetFor(app);
-  const live = fleet.reduce((n, c) => n + c.live, 0);
-  const busy = fleet.reduce((n, c) => n + c.busy, 0);
-  const go = (r: Route) => navigate(r);
-  return (
-    <section className="overview portal-computers" data-testid="portal-computers">
-      <AllProjectsViews current="computers" />
-      <header className="page-head">
-        <span className="page-title">Computers</span>
-        <span className="overview-sum dim small">
-          {fleet.length} {fleet.length === 1 ? 'computer' : 'computers'} · {live} {live === 1 ? 'agent' : 'agents'} live · {busy} busy
-        </span>
-        <span className="spacer" />
-        <button type="button" className="btn btn-sm btn-outline" data-testid="portal-add-machine" onClick={onNewMachine}>
-          Add a computer
-        </button>
-      </header>
-      <div className="board" ref={keep}>
-        {fleet.map((c) => (
-          <article key={c.key} className="board-card" data-testid={`board-${c.key}`}>
-            <header className="board-head">
-              {c.machine ? (
-                <button className="board-head-link" onClick={() => go({ view: 'machine', machineId: c.machine!.id })} title={`Open ${c.name}`}>
-                  <Head c={c} now={now} bench={false} />
-                </button>
-              ) : c.daemon ? (
-                <button className="board-head-link" onClick={() => go({ view: 'machine', machineId: c.daemon!.id })} title={`Open ${c.name}'s daemon (${c.daemon.id})`}>
-                  <Head c={c} health={app.host?.health} now={now} bench={false} />
-                </button>
-              ) : (
-                <div className="board-head-link">
-                  <Head c={c} health={app.host?.health} now={now} bench={false} />
-                </div>
-              )}
-            </header>
-            <div className="board-bench">
-              <BenchLine c={c} now={now} />
-              <BenchStopButtons machineId={(c.machine ?? c.daemon)?.id} bench={c.online ? c.bench : undefined} exclusiveOnly />
-            </div>
-            <Places c={c} viewer={viewerOf(app)} now={now} sel={{}} variant="board" go={go} />
-          </article>
-        ))}
-      </div>
     </section>
   );
 }

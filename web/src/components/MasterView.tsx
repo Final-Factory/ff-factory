@@ -24,7 +24,6 @@ import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 import { NothingWaits } from './NothingWaits';
-import { AllProjectsViews } from './AllProjectsViews';
 import { portalHash } from '../../../shared/ledgerScope';
 
 /**
@@ -71,9 +70,7 @@ export function MasterView() {
     return () => clearTimeout(t);
   }, [marked]);
   return (
-    <div className={`master${portal ? ' with-views' : ''}`} data-testid="master-view">
-      {/* w8997: FF Factory's own Dispatcher and Workers, for who holds the portal (AllProjectsViews). */}
-      {portal && <AllProjectsViews current="chat" />}
+    <div className="master" data-testid="master-view">
       <div className="master-switch" role="tablist" aria-label="Chat or Waiting">
         <button type="button" role="tab" aria-selected={pane === 'chat'} className={pane === 'chat' ? 'on' : ''} onClick={() => setPane('chat')}>
           Chat

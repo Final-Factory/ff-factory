@@ -311,6 +311,12 @@ export interface CellInternalDeps {
    */
   ask?: (body: unknown) => { status: number; body: unknown };
   askAnswer?: (body: unknown) => { status: number; body: unknown };
+  /**
+   * w9008 (shared/projectRoute.ts): POST /internal/route, a routed part of a person's message from their master
+   * orchestrator at the hub for the same person's own orchestrator here; POST /internal/route-reply, its reply so far.
+   */
+  route?: (body: unknown) => { status: number; body: unknown };
+  routeReply?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
@@ -361,6 +367,14 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/ask-answer' && req.method === 'POST' && d.askAnswer) {
     const r = d.askAnswer(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/route' && req.method === 'POST' && d.route) {
+    const r = d.route(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/route-reply' && req.method === 'POST' && d.routeReply) {
+    const r = d.routeReply(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

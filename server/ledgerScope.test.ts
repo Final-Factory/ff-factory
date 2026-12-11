@@ -6,15 +6,21 @@ import { inLedger, isPortalHash, portalHash, portalViewOf, scopeCards, scopeWork
 
 const parts = (hash: string) => hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 
-test('the All projects routes: #/portal/dispatcher[/<tab>] and #/portal/workers, and back to the same hash', () => {
+test('the All projects routes: #/portal, #/portal/dispatcher[/<tab>], #/portal/workers, #/portal/overview, #/portal/waiting, and back to the same hash', () => {
+  assert.deepEqual(portalViewOf(parts('#/portal')), { view: 'chat' });
+  assert.deepEqual(portalViewOf(parts('#/portal/chat')), { view: 'chat' });
   assert.deepEqual(portalViewOf(parts('#/portal/dispatcher')), { view: 'dispatcher', tab: undefined });
   assert.deepEqual(portalViewOf(parts('#/portal/dispatcher/w8997')), { view: 'dispatcher', tab: 'w8997' });
   assert.deepEqual(portalViewOf(parts('#/portal/dispatcher/conversation')), { view: 'dispatcher', tab: 'conversation' });
   assert.deepEqual(portalViewOf(parts('#/portal/workers')), { view: 'workers' });
-  // `#/portal` alone, or a view this build does not know: the Dispatcher, not a project page.
-  assert.deepEqual(portalViewOf(parts('#/portal')), { view: 'dispatcher' });
-  assert.deepEqual(portalViewOf(parts('#/portal/later')), { view: 'dispatcher' });
-  for (const h of ['#/portal/dispatcher', '#/portal/dispatcher/w12', '#/portal/workers']) assert.equal(portalHash(portalViewOf(parts(h))!), h);
+  assert.deepEqual(portalViewOf(parts('#/portal/computers')), { view: 'computers' });
+  assert.deepEqual(portalViewOf(parts('#/portal/overview')), { view: 'overview' });
+  assert.deepEqual(portalViewOf(parts('#/portal/waiting')), { view: 'waiting' });
+  // Unknown `#/portal/<other>`: the master orchestrator home, not a project page.
+  assert.deepEqual(portalViewOf(parts('#/portal/later')), { view: 'chat' });
+  for (const h of ['#/portal', '#/portal/dispatcher', '#/portal/dispatcher/w12', '#/portal/workers', '#/portal/computers', '#/portal/overview', '#/portal/waiting']) {
+    assert.equal(portalHash(portalViewOf(parts(h))!), h);
+  }
 });
 
 test("a project page's own routes are no All projects view", () => {

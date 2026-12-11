@@ -632,8 +632,6 @@ export function refreshTabs() {
             set({ auth: 'ok', app: null, shell: null });
             return;
           }
-        } else if (!isPortalHash(h) && (!h || h === '#' || h === '#/')) {
-          setMasterOpen(true);
         }
       }
     },
@@ -917,7 +915,14 @@ export function switchProject(path: string, replace = false, hash?: string) {
     // The page's own project: only the route moves (a card's request link in the All projects view, w8983). w8997: from
     // the All projects view's Dispatcher or Workers, the project's tab goes back to its own page, where it was left.
     const to = hash ?? (isPortalHash(location.hash) ? (lastRoute.get(path) ?? '#/') : undefined);
-    if (to !== undefined) location.hash = to;
+    if (to !== undefined) {
+      if (to === '') {
+        history.pushState(null, '', path);
+        dispatchEvent(new HashChangeEvent('hashchange'));
+      } else {
+        location.hash = to;
+      }
+    }
     return;
   }
   const url = path + (hash ?? lastRoute.get(path) ?? '');

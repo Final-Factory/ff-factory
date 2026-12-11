@@ -342,8 +342,8 @@ export const api = {
     request<unknown>('POST', at(`/api/sessions/${enc(sessionId)}/mode`), { mode }),
   startSession: (req: StartSessionRequest) => request<SessionInfo>('POST', at('/api/sessions'), req),
   deleteSession: (sessionId: string) => request<unknown>('DELETE', at(`/api/sessions/${enc(sessionId)}`)),
-  /** A fresh conversation: your own orchestrator's, or the dispatcher's (the owner only). */
-  resetOrchestrator: (which: 'mine' | 'dispatcher' = 'mine') => request<{ id: string }>('POST', at('/api/orchestrator/reset'), { which }),
+  /** A fresh conversation: your own orchestrator's (the default), your portal orchestrator's, or the dispatcher's (owner only). */
+  resetOrchestrator: (which: 'mine' | 'dispatcher' | 'portal' = 'mine') => request<{ id: string }>('POST', at('/api/orchestrator/reset'), { which }),
   // An orchestrator's timers (docs/orchestrators.md "Timers"): your own orchestrator's, and the dispatcher's for owners.
   timers: (sessionId: string) => request<TimersAnswer>('GET', at(`/api/timers/${encodeURIComponent(sessionId)}`)),
   timerAction: (sessionId: string, timerId: string, action: 'pause' | 'resume' | 'cancel') =>
