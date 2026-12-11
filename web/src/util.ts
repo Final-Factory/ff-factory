@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { agentState, type AgentState, type WaitKind } from '../../shared/agentState.ts';
 import { PAUSED_STATE, unavailableAs } from '../../shared/availability.ts';
 import { portalHash, portalViewOf } from '../../shared/ledgerScope.ts';
@@ -647,8 +647,28 @@ function subscribeHash(cb: () => void) {
   return () => window.removeEventListener('hashchange', cb);
 }
 
+/**
+ * w8989: the project whose page a component is in (`BASE` of it), set by App's page for each project it keeps mounted.
+ * A page kept hidden reads the state it was left with, never the project now on screen, so nothing of the other project
+ * draws in it, and on its return the state is that same object again: no selector moves and nothing draws anew.
+ * Outside any page (the tab bar, All projects): undefined, the live state. (store.ts useStore and useRoute read it.)
+ */
+export const PageBaseContext = createContext<string | undefined>(undefined);
+
+/** The route a page kept hidden shows, by its base (store.ts: where it was left); undefined for the page on screen. */
+let keptHash: (base: string) => string | undefined = () => undefined;
+export function setKeptHash(of: (base: string) => string | undefined) {
+  keptHash = of;
+}
+
+/**
+ * The route of the page the component is in. w8989 (the live tabs probe on c72ab8e: Final Factory opened again was on
+ * screen 169 ms after its click): a page kept hidden keeps the route it was left on, not the other project's in the URL,
+ * so its return finds the route it last drew and nothing in it renders again (its sidebar's rows, its chat).
+ */
 export function useRoute(): Route {
-  const hash = useSyncExternalStore(subscribeHash, () => location.hash);
+  const base = useContext(PageBaseContext);
+  const hash = useSyncExternalStore(subscribeHash, () => (base === undefined ? undefined : keptHash(base)) ?? location.hash);
   return parseRoute(hash);
 }
 

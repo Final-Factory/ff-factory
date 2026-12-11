@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 
@@ -49,6 +50,17 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
       const w = window as unknown as { tabClicked?: number; tabDrawn?: number; drawnWatch?: MutationObserver };
       w.tabClicked = w.tabDrawn = undefined;
       w.drawnWatch?.disconnect();
+      // w8989: the long frames (over 50 ms) between the click and its page on screen, for the switch's breakdown.
+      const l = w as unknown as { loafs?: PerformanceEntry[]; loafWatch?: PerformanceObserver };
+      l.loafWatch?.disconnect();
+      l.loafs = [];
+      try {
+        l.loafWatch = new PerformanceObserver((list) => l.loafs!.push(...list.getEntries()));
+        l.loafWatch.observe({ type: 'long-animation-frame' });
+      } catch {
+        // no Long Animation Frames API in this browser: the breakdown has the marks only
+      }
+      for (const m of ['fff:tab-switch', 'fff:tab-switched', 'fff:tab-layout', 'fff:tab-effects']) performance.clearMarks(m);
       addEventListener('click', () => (w.tabClicked = performance.now()), { capture: true, once: true });
       const up = () =>
         !!document.querySelector(`[data-testid="project-tab-${p}"][aria-current="page"]`) &&
@@ -62,6 +74,36 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
       }));
       watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'style'] });
     }, p);
+  // w8989: where a switch's time went, by the page's own clock from its click: the store's switch (fff:tab-switch to
+  // fff:tab-switched, store.ts enterProject), React's commit of the page shown (fff:tab-layout, fff:tab-effects, App.tsx
+  // ProjectPage), then each long frame (over 50 ms) in the way: its length, its style and layout, and its longest scripts.
+  const breakdown = async () =>
+    await page.evaluate(async () => {
+      const w = window as unknown as { tabClicked?: number; tabDrawn?: number; loafs?: PerformanceEntry[]; loafWatch?: PerformanceObserver };
+      await new Promise((r) => setTimeout(r, 100)); // a long frame is reported after it ends
+      const t0 = w.tabClicked ?? 0;
+      const at = (n: number) => Math.round(n - t0);
+      const marks = ['fff:tab-switch', 'fff:tab-switched', 'fff:tab-layout', 'fff:tab-effects']
+        .map((m) => [m, performance.getEntriesByName(m, 'mark').at(-1)?.startTime] as const)
+        .map(([m, t]) => `${m.slice(4)} ${t === undefined ? '?' : at(t)}`)
+        .join(', ');
+      w.loafWatch?.disconnect();
+      type Script = { duration: number; sourceFunctionName?: string; sourceURL?: string; invoker?: string; forcedStyleAndLayoutDuration?: number };
+      type Loaf = PerformanceEntry & { blockingDuration: number; renderStart: number; styleAndLayoutStart: number; scripts: Script[] };
+      const end = w.tabDrawn ?? performance.now();
+      const frames = ((w.loafs ?? []) as Loaf[])
+        .filter((f) => f.startTime + f.duration >= t0 - 5 && f.startTime <= end)
+        .map((f) => {
+          const style = f.styleAndLayoutStart ? Math.round(f.startTime + f.duration - f.styleAndLayoutStart) : 0;
+          const render = f.renderStart ? Math.round(f.styleAndLayoutStart - f.renderStart) : 0;
+          const scripts = [...f.scripts]
+            .sort((a, b) => b.duration - a.duration)
+            .slice(0, 3)
+            .map((s) => `${s.invoker ?? '?'} ${s.sourceFunctionName || '(anon)'}@${(s.sourceURL ?? '').split('/').pop()} ${Math.round(s.duration)} ms (forced layout ${Math.round(s.forcedStyleAndLayoutDuration ?? 0)})`);
+          return `frame at ${at(f.startTime)} for ${Math.round(f.duration)} ms (render ${render}, style+layout ${style}): ${scripts.join('; ') || 'no script'}`;
+        });
+      return `${marks}; ${frames.length ? frames.join(' | ') : 'no long frame'}`;
+    });
   const sawLoading = async () =>
     await page.evaluate(() => {
       const w = window as unknown as { sawLoading?: boolean; loadingWatch?: MutationObserver };
@@ -95,6 +137,7 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
         return w.tabClicked !== undefined && w.tabDrawn !== undefined ? Math.round(w.tabDrawn - w.tabClicked) : undefined;
       });
       console.log(`measured: ${p}${again ? ' again' : ''}: its page up ${shown} ms and its chat ${chat} ms after its tab was clicked; in the page, on screen ${inPage ?? '?'} ms after the click`);
+      console.log(`measured: ${p}${again ? ' again' : ''}: breakdown (ms after the click): ${await breakdown()}`);
       if (again) expect(await sawLoading(), `${p}: its chat drawn at once, no "Loading the conversation…"`).toBe(false);
       await still(`tab-${p}`);
     }
@@ -113,6 +156,34 @@ test(`project tabs switch in the page, signed in, as a member of ${projects.join
       heap: (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize,
     }));
     console.log(`measured: memory: ${held.pages} project pages mounted, ${held.nodes} DOM elements, JS heap ${held.heap === undefined ? '?' : `${Math.round(held.heap / 1e6)} MB`}`);
+    // w8989: one more return to the first tab under the CPU profiler, for where its time goes by function. A diagnostic:
+    // the profiler slows the page, so its time is not the switch's (the measured lines above are).
+    await page.getByTestId(`project-tab-${projects[1]}`).click();
+    await signedIn(projects[1]);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Profiler.enable');
+    await cdp.send('Profiler.setSamplingInterval', { interval: 200 });
+    await watchDrawn(projects[0]);
+    await cdp.send('Profiler.start');
+    await page.getByTestId(`project-tab-${projects[0]}`).click();
+    await signedIn(projects[0]);
+    await page.waitForFunction(() => (window as unknown as { tabDrawn?: number }).tabDrawn !== undefined);
+    const { profile } = await cdp.send('Profiler.stop');
+    await cdp.detach();
+    if (out) writeFileSync(path.join(out, `${info.project.name}-return.cpuprofile`), JSON.stringify(profile));
+    const self = new Map<string, number>();
+    const byId = new Map(profile.nodes.map((n) => [n.id, n]));
+    (profile.samples ?? []).forEach((id, i) => {
+      const f = byId.get(id)!.callFrame;
+      const key = `${f.functionName || '(anon)'}@${f.url.split('/').pop()}:${f.lineNumber + 1}`;
+      self.set(key, (self.get(key) ?? 0) + (profile.timeDeltas?.[i] ?? 0) / 1000);
+    });
+    const top = [...self].filter(([k]) => !k.startsWith('(idle)') && !k.startsWith('(program)')).sort((a, b) => b[1] - a[1]).slice(0, 12);
+    const inPage = await page.evaluate(() => {
+      const w = window as unknown as { tabClicked?: number; tabDrawn?: number };
+      return Math.round((w.tabDrawn ?? 0) - (w.tabClicked ?? 0));
+    });
+    console.log(`measured: ${projects[0]} again, profiled (diagnostic, slowed by the profiler): on screen ${inPage} ms; self time by function: ${top.map(([k, ms]) => `${k} ${ms.toFixed(1)} ms`).join(', ')}`);
 
     expect(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed), 'the page was never loaded again').toBe(1);
     expect(loads, 'no page load on a tab switch').toEqual([]);

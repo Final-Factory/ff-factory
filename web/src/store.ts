@@ -1,9 +1,9 @@
-import { createContext, useContext, useSyncExternalStore } from 'react';
+import { useContext, useSyncExternalStore } from 'react';
 import type { AppState, ServerEvent, SessionInfo, TranscriptEvent } from '../../shared/types';
 import { api, connectSocket, setNoAccessHandler, setProjectDownHandler, setUnauthorizedHandler, UnauthorizedError, type Me, type ProjectTab, type WsStatus } from './api';
 import { noteServedBuild } from './freshness';
 import { initNotifications, onNotice } from './notify';
-import { noteMachineStats } from './util';
+import { noteMachineStats, PageBaseContext, setKeptHash } from './util';
 import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
 import { sessionsHave } from '../../shared/pageSessions';
 import { afterLogin } from '../../shared/afterLogin';
@@ -207,13 +207,7 @@ function subscribe(l: () => void) {
 /** Outside React (voice mode watches for a turn's reply): called after every change. */
 export const subscribeStore = subscribe;
 
-/**
- * w8989: the project whose page a component is in (`BASE` of it), set by App's page for each project it keeps mounted.
- * A page kept hidden reads the state it was left with, never the project now on screen, so nothing of the other project
- * draws in it, and on its return the state is that same object again: no selector moves and nothing draws anew.
- * Outside any page (the tab bar, All projects): undefined, the live state.
- */
-export const PageBaseContext = createContext<string | undefined>(undefined);
+export { PageBaseContext };
 
 export function useStore<T>(selector: (s: StoreState) => T): T {
   const base = useContext(PageBaseContext);
@@ -906,6 +900,8 @@ const keepRoute = () => {
 };
 keepRoute();
 addEventListener('hashchange', keepRoute);
+// w8989: a page kept hidden shows where it was left, which is where its tab opens it again (switchProject): lastRoute.
+setKeptHash((base) => (base === BASE ? undefined : (lastRoute.get(`${base}/`) ?? '')));
 
 /**
  * w8913 (ben, 2026-12-09: "when i click a tab the whole app seems to reload. it should be more like claude app and feel
@@ -1067,7 +1063,8 @@ function returnTo(live: LivePage) {
     ...live.state,
     // The hub's own (the login and its tab bar) are the page's now, not as they were when it was left.
     me: state.me,
-    tabs: state.tabs,
+    // As it was left when the bar did not change meanwhile: a new copy would draw the page's shell again (Shell reads it).
+    tabs: JSON.stringify(live.state.tabs) === JSON.stringify(state.tabs) ? live.state.tabs : state.tabs,
     tabsAdmin: state.tabsAdmin,
     tabsPortal: state.tabsPortal,
     tabsCurrent: state.tabsCurrent,
@@ -1076,13 +1073,22 @@ function returnTo(live: LivePage) {
     shell: live.state.shell ?? live.leftAt,
   });
   mountOnly(BASE);
-  requestAnimationFrame(() => setTimeout(() => (shellDrawnAt ??= performance.now()), 0));
   dispatchEvent(new HashChangeEvent('hashchange'));
-  void boot();
+  // w8989 (the live tabs probe on c72ab8e: 169 ms to the screen): the socket starts after the page is drawn, not in the
+  // click's task. Its URL carries what the page has (partsHave: the whole ledger as JSON, hashed), megabytes on this one.
+  const my = epoch;
+  requestAnimationFrame(() =>
+    setTimeout(() => {
+      shellDrawnAt ??= performance.now();
+      if (my === epoch) void boot();
+    }, 0),
+  );
 }
 
 /** The page's URL now names another project: leave this one (its copy saved) and open that one. */
 function enterProject() {
+  // w8989: the live tabs probe's breakdown of a switch (e2e/probe/tabs.spec.ts): the store's part, from here to switched.
+  performance.mark('fff:tab-switch');
   // Saved under the project being left: the key is read before the base moves.
   savePageNow();
   stopSocket();
@@ -1120,6 +1126,7 @@ function enterProject() {
   for (const id of order) staleChats.add(id);
   if (live) {
     returnTo(live);
+    performance.mark('fff:tab-switched');
     return;
   }
   mountOnly(BASE);
@@ -1245,7 +1252,8 @@ export function clearReply(sessionId: string) {
 }
 
 export function setDrawer(open: boolean) {
-  set({ drawer: open });
+  // w8989: a page shown again runs its effects again, each closing the drawer: closed already, nothing to wake.
+  if (state.drawer !== open) set({ drawer: open });
 }
 
 /** Jump to an event in a session's transcript, loading older history if it is not there yet. */
