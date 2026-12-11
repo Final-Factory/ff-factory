@@ -55,6 +55,9 @@ FFF_LIB=$PWD/$G FFF_TEST_NOROOT=1 FFF_UNITS_DIR=$out FFF_SYSTEMCTL=true FFF_CELL
 # w8946: final-factory is now a valid cell id too (fff-final-factory-agent is 23 chars <= 32).
 FFF_LIB=$PWD/$G FFF_TEST_NOROOT=1 FFF_UNITS_DIR=$out FFF_SYSTEMCTL=true FFF_CELL_LOCKED=1 bash $G/fff-cell agent-units final-factory >/dev/null ||
   fail "fff-cell agent-units final-factory failed"
+# w8946: --memory-max rejects out-of-range values before touching any units.
+! FFF_LIB=$PWD/$G FFF_TEST_NOROOT=1 FFF_UNITS_DIR=$out FFF_SYSTEMCTL=true FFF_CELL_LOCKED=1 bash $G/fff-cell create final-factory --port 3120 --memory-max 99G >/dev/null 2>&1 ||
+  fail "fff-cell create accepted out-of-range --memory-max 99G"
 sed -i "s#$PWD/$G#$FFF_LIB#g" "$out"/fff-e2e-cell-agent* "$out"/fff-final-factory-agent*
 ! grep -E '@[A-Z_]+@' "$out"/* >/dev/null || fail "a template left a token: $(grep -HE '@[A-Z_]+@' "$out"/*)"
 mkdir -p "$out/tailscaled.service.d"
