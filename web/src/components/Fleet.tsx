@@ -719,11 +719,11 @@ export function PortalWorkersBoard({ app }: { app: AppState }) {
     <section className="overview portal-workers" data-testid="portal-workers" data-mode="workers">
       <AllProjectsViews current="workers" />
       <header className="page-head">
-        <span className="page-title">FF Factory workers</span>
+        <span className="page-title">Ryding Factory workers</span>
         <span className="overview-sum dim small">{cardsSummary(cards)}</span>
         <span className="spacer" />
       </header>
-      <WorkerBoard cards={cards} now={now} scrollRef={keepCards} empty="No worker is on FF Factory's own requests now. Ask the All projects chat for work on FF Factory and its workers show here." />
+      <WorkerBoard cards={cards} now={now} scrollRef={keepCards} empty="No worker is on Ryding Factory's own requests now. Ask the All projects chat for work on Ryding Factory and its workers show here." />
     </section>
   );
 }

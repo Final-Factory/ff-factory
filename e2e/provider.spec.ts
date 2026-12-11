@@ -75,7 +75,7 @@ test('FFBox: the card follows the connector, and its page lists capacity, conver
     await expect(page).toHaveURL(/#\/provider\/ffbox\/signatures$/);
     const budget = panel.getByTestId('provider-budget');
     await expect(budget).toContainText('Automatic diagnosis');
-    await expect(budget).toContainText('FF Factory starts none of them');
+    await expect(budget).toContainText('Ryding Factory starts none of them');
     await expect(budget).not.toContainText('not live yet');
     const sigs = panel.getByTestId('provider-signatures').locator('.run-row');
     await expect(sigs).toHaveCount(2);

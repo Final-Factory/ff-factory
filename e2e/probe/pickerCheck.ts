@@ -38,7 +38,7 @@ export async function pickerCheck(page: Page, o: { hub: string; still: (name: st
   const choices = ask.locator('.master-ask-choices button');
   await expect(choices.first(), 'the portal is the first choice').toHaveAttribute('data-testid', 'master-ask-portal');
   const portal = page.getByTestId('master-ask-portal');
-  await expect(portal, 'the portal choice is recommended').toHaveText(/FF Factory \(the portal\).*recommended/i);
+  await expect(portal, 'the portal choice is recommended').toHaveText(/Ryding Factory \(the portal\).*recommended/i);
   await expect(portal, 'the portal choice is the highlighted one (tinted, w8981)').toHaveClass(/btn-rec/);
   const projects = ask.locator('.master-ask-choices [data-testid^="master-ask-"]:not([data-testid="master-ask-portal"])');
   expect(await projects.count(), 'the projects are offered too').toBeGreaterThan(0);

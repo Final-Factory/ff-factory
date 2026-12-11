@@ -8,7 +8,7 @@ import path from 'node:path';
 import { gitExecFileSync } from './safeGit.ts';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, FINAL_FACTORY_PRODUCT_NAME, PRODUCT_NAME, brandName, configPath, isPortalOnlyHub, loadConfig, productName, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
+import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
@@ -201,8 +201,8 @@ if (!dryRun()) {
   }
 }
 const cfg = loadConfig();
-/** The page's and the PWA's name on an install that is not Final Factory's (w15); Final Factory's serves the build's. */
-const webBrand: WebBrand | undefined = productName(cfg) === FINAL_FACTORY_PRODUCT_NAME ? undefined : { title: brandName(cfg), short: projectOf(cfg).name };
+/** The page's and the PWA's name on an install that is not Final Factory's (w15); Final Factory's serves the build's ("Ryding Factory", w9003). */
+const webBrand: WebBrand | undefined = isFinalFactoryInstall(cfg) ? undefined : { title: brandName(cfg), short: projectOf(cfg).name };
 // Keys the portal's own sandbox pool, editors and standing agents had (w510), which nothing reads: taken out of config.json
 // at start (w852, Lothsahn: "Yes, remove unused config keys"; config.json.prev keeps the file as it was). A dry run's
 // config is not its own to change, and one that cannot be written keeps them: named once, here and in system_status.

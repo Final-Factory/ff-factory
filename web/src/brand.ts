@@ -1,5 +1,5 @@
-// The product's name on this install (w15, docs/project.md): "FF Factory" on Final Factory's own install, "Ryding Factory"
-// on every other, whose page reads "Ryding Factory for <project>". The server says which (AppState.config.project.product).
+// The product's name on this install (w15, docs/project.md): "Ryding Factory" on every install (Final Factory's too since
+// w9003); another project's page reads "Ryding Factory for <project>". The server says which (AppState.config.project.product).
 import type { ProjectView } from '../../shared/types';
 import { FINAL_FACTORY_PRODUCT, resolvePageProject } from '../../shared/pageBrand.ts';
 import { PROJECT } from './base';
@@ -12,7 +12,7 @@ const served = typeof document !== 'undefined' && document.title ? document.titl
 
 /**
  * w8913 / w8946: the project this page shows. A cell's page preserves its server-supplied ProjectView (so `/p/final-factory/`
- * keeps `custom: false, product: 'FF Factory'`); only when `p` is absent (pre-load or a legacy cell) does it synthesize a
+ * keeps `custom: false, product: 'Ryding Factory'`); only when `p` is absent (pre-load or a legacy cell) does it synthesize a
  * custom Ryding Factory view from its tab name.
  */
 export function pageProject(p: ProjectView | undefined): ProjectView | undefined {
@@ -22,7 +22,7 @@ export function pageProject(p: ProjectView | undefined): ProjectView | undefined
 
 export const productOf = (p: ProjectView | undefined): string => pageProject(p)?.product ?? FINAL_FACTORY_PRODUCT;
 
-/** The install's title: "FF Factory", or "Ryding Factory for Lens Scout" (the project's name alone from an older server). */
+/** The install's title: "Ryding Factory", or "Ryding Factory for Lens Scout" (the project's name alone from an older server). */
 export const brandOf = (p: ProjectView | undefined): string => {
   const q = pageProject(p);
   return q?.custom ? (q.product ? `${q.product} for ${q.name}` : q.name) : productOf(q);
