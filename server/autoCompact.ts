@@ -37,7 +37,7 @@
 // worker update, a dispatch, a timer) waits in the saved send queue and goes after it, so a stop or a restart in the
 // middle loses none; a message that comes while a retry waits starts the retry at once.
 import type { Config } from './config.ts';
-import type { CompactionOwed, SessionInfo } from '../shared/types.ts';
+import type { CompactionOwed, Requester, SessionInfo } from '../shared/types.ts';
 import { COMPACT_FOCUS_CHARS, isMidTurn, type AutoCompaction, type CompactEnd, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
 
 /** The defaults: the context in tokens, and a turn's cost in USD (with the context at COST_TRIGGER_MIN_TOKENS or more). */
@@ -265,6 +265,20 @@ export function atHardLimit(info: Pick<SessionInfo, 'contextTokens'>, s: AutoCom
   return (s.idleSeconds ?? 0) > 0 && hard > s.atTokens && s.atTokens > 0 && (info.contextTokens ?? 0) >= hard;
 }
 
+/** How much of the stopped turn's message the continuation note quotes (w9038). */
+export const MID_TURN_QUOTE_CHARS = 1_500;
+
+/**
+ * w9038: the message that goes after a compaction that stopped a turn at a tool boundary: carry on with that turn, and what
+ * it was answering (quoted as data: who sent it is said, and the words stay theirs).
+ */
+export function midTurnNote(ctx: number, hard: number, starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Pick<Requester, 'displayName'> }): string {
+  const who = starter.from === 'human' ? `${starter.requestedBy?.displayName ?? 'a person'}'s message` : starter.from === 'orchestrator' ? "the orchestrator's message" : 'an FF Factory notice';
+  const text = starter.text.trim();
+  const quote = text ? `\n\nThe turn was answering ${who}, which began:\n\n> ${(text.length > MID_TURN_QUOTE_CHARS ? `${text.slice(0, MID_TURN_QUOTE_CHARS)}…` : text).replace(/\n/g, '\n> ')}` : '';
+  return `[FF Factory] Your last turn was stopped at a tool boundary at ${num(ctx)} tokens, past the hard compaction limit of ${num(hard)}, and the conversation was compacted (w9038). Carry on with that turn's work from where it stopped; check what its tool calls already did before repeating any.${quote}`;
+}
+
 /**
  * The reason a token-triggered compaction names once it really starts: the limit that fired it, not the one crossed first.
  * With a quiet wait in force (hard over the soft atTokens, idleSeconds set), a context at hardAtTokens or more compacts at
@@ -377,7 +391,41 @@ export class AutoCompactor {
       if (e.ok) this.finished(s);
       else if (e.auto) this.failed(s.info.id, e.why ?? 'no reason given');
     });
+    // w9038: a coordinator on agy grows inside one long turn too (the dispatcher f8862ae9 to 228,468 tokens in turns of up
+    // to 34 tool calls, 2026-12-12), and agy compacts nothing by itself: at a tool boundary at the hard limit it stops there.
+    sessions.events.on('toolBoundary', (s: SessionHandle) => {
+      try {
+        this.midTurn(s);
+      } catch (e) {
+        console.warn(`auto-compact ${s.info.id}: ${(e as Error).message}`);
+      }
+    });
     sessions.compactHold = (s, incoming) => this.hold(s, incoming);
+  }
+
+  /**
+   * w9038: a tool of an agy orchestrator's turn answered with the context at the hard limit: the turn stops there, the
+   * compaction starts at once, and a note behind it (held until it is done) tells the agent to carry on with that turn.
+   * Only when the compaction would go at the turn's end now (due, no retry owed, the last attempt not just cut off).
+   */
+  private midTurn(s: SessionHandle & { compactingNow?: boolean }) {
+    if (this.stopped || s.info.kind !== 'orchestrator' || !s.stopToCompact || s.compactingNow) return;
+    const set = autoCompactSettings(this.cfg);
+    if (!atHardLimit(s.info, set) || !compactionDue(s.info, set) || retrying(s.info)) return;
+    const id = s.info.id;
+    const now = Date.now();
+    const tried = this.attempts.get(id);
+    const finished = tried !== undefined && s.info.lastCompaction && Date.parse(s.info.lastCompaction.at) >= tried;
+    if (tried !== undefined && !finished && now - tried < RETRY_AFTER_MS) return;
+    const ctx = s.info.contextTokens ?? 0;
+    const hard = set.hardAtTokens ?? 0;
+    s.stopToCompact(`at a tool boundary at ${num(ctx)} tokens, past the hard limit of ${num(hard)}`, (starter) => {
+      clearTimeout(this.timers.get(id));
+      this.timers.delete(id);
+      const did = this.check(id, now, true);
+      console.log(`auto-compact ${id} (${s.info.title}): its turn stopped at a tool boundary at ${num(ctx)} tokens (w9038): ${did}`);
+      this.sessions.send(id, midTurnNote(ctx, hard, starter), 'system', undefined, starter.requestedBy ? { requestedBy: starter.requestedBy } : {});
+    });
   }
 
   /**

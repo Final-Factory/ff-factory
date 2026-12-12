@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { COMPACT_FOCUS_CHARS, SessionManager, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
-import { AUTO_COMPACT_DEFAULTS, AutoCompactor, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, withToolNames, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, firedReason, quietWaitMs } from './autoCompact.ts';
+import { COMPACT_FOCUS_CHARS, SessionManager, setAgyQueryForTesting, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
+import { AUTO_COMPACT_DEFAULTS, AutoCompactor, MID_TURN_QUOTE_CHARS, midTurnNote, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, withToolNames, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, firedReason, quietWaitMs } from './autoCompact.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
@@ -381,6 +381,42 @@ for (const first of ['human', 'system'] as const) {
     assert.equal(o.info.contextTokens, 18_000 + 5 * 5_000);
   });
 }
+
+for (const agy of [true, false]) {
+  test(`w9038: ${agy ? 'on agy a long turn stops at the tool boundary past the hard limit, compacts and carries on' : 'on Claude Code the long turn runs on (its CLI compacts by itself) and compacts at its end'}`, async (t) => {
+    setAgyQueryForTesting(fakeQuery({ stepMs: 1, slowStepMs: 25 }) as never);
+    t.after(() => setAgyQueryForTesting(undefined));
+    const { store, sessions, compactions, ends, say } = quietSetup(t, 60);
+    const o = sessions.create({ kind: 'orchestrator', title: 'Dispatcher', permissionMode: 'default', options: () => ({ model: 'opus', ...(agy ? { env: { FF_AGY_BUNDLE: 'test' } } : {}) }), orchestratorRole: 'dispatcher' });
+    // 25,000 tokens at its start (the fake's 20,000 and 5,000 for the message), then 10,000 more with each of 30 Read calls.
+    say(o.info.id, '#steps 30');
+    await until(() => ends.some((e) => e.text.startsWith(agy ? 'Echo: [FF Factory] Your last turn was stopped' : 'Did 30 steps.')) && compactions.length === 1 && !o.compactingNow, 'the turn, and the compaction', 8000);
+    const lines = store.readTranscript(o.info.id);
+    const results = lines.filter((e) => e.kind === 'tool_result').length;
+    assert.match(compactions[0].auto!.reason, /^the context reached the hard limit of 100,000 tokens/);
+    if (!agy) {
+      assert.equal(results, 30, 'every call ran');
+      assert.ok(!systemLines(store, o.info.id).some((l) => l.startsWith('FF Factory stopped this turn')));
+      return;
+    }
+    // The 8th call brought it to 105,000: the turn stopped after it, not at its end (325,000 tokens).
+    assert.equal(results, 8, `stopped at the first tool boundary past 100,000 (${results} calls ran)`);
+    assert.ok(systemLines(store, o.info.id).includes('FF Factory stopped this turn at a tool boundary at 105,000 tokens, past the hard limit of 100,000 to compact the conversation; it goes on after the compaction (w9038).'));
+    assert.match(compactions[0].auto!.reason, /\(105,000 tokens now/);
+    const note = ends.at(-1)!.text;
+    assert.match(note, /^Echo: \[FF Factory\] Your last turn was stopped at a tool boundary at 105,000 tokens, past the hard compaction limit of 100,000/);
+    assert.match(note, /The turn was answering Lothsahn's message, which began:\n\n> #steps 30$/);
+    assert.equal(o.info.contextTokens, 18_000 + 5_000, 'the note was answered after the compaction');
+    assert.equal(compactions.length, 1);
+  });
+}
+
+test('w9038: midTurnNote quotes the stopped turn\'s message, clipped, and says whose it was', () => {
+  assert.equal(midTurnNote(160_000, 150_000, { from: 'system', text: '' }), '[FF Factory] Your last turn was stopped at a tool boundary at 160,000 tokens, past the hard compaction limit of 150,000, and the conversation was compacted (w9038). Carry on with that turn\'s work from where it stopped; check what its tool calls already did before repeating any.');
+  assert.match(midTurnNote(1, 1, { from: 'system', text: '[dispatch] a\nb' }), /answering an FF Factory notice, which began:\n\n> \[dispatch\] a\n> b$/);
+  const long = midTurnNote(1, 1, { from: 'human', text: 'x'.repeat(MID_TURN_QUOTE_CHARS + 10), requestedBy: LOTHSAHN });
+  assert.ok(long.endsWith(`> ${'x'.repeat(MID_TURN_QUOTE_CHARS)}…`) && long.includes("Lothsahn's message"));
+});
 
 test('w1538: below the soft threshold, quiet changes nothing', async (t) => {
   const { auto, compactions, make, say } = quietSetup(t, 0.2);
