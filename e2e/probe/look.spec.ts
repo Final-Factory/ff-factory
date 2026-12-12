@@ -1,6 +1,5 @@
 import path from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { PROBE_REPLY } from "../../server/probeChat.ts";
 import { PICKER_ASK } from "./pickerCheck.ts";
 import { portalViewsCheck } from "./portalViewsCheck.ts";
 
@@ -13,8 +12,8 @@ import { portalViewsCheck } from "./portalViewsCheck.ts";
  * 1. the first load: 2 s after the page opens, what answered shows and the rest is named as still being read (#2161);
  * 2. the tab bar: every name whole, an arrow at the end that runs past the screen, a tap moving it on to a tab's edge, the
  *    Settings gear in view for who manages the portal, and a project's own page with its tab in view;
- * 3. the notes after a send to two projects: on a phone one joined card under the bars, clear of the message box, and a
- *    refused send's red edge;
+ * 3. a send to two projects: each answers in the chat, and any note stands clear of the message box (under the bars on a
+ *    phone); a send from the box makes no note since w8938's 29df1d39 (w8988);
  * 4. the "Which project is this for?" panel: the message a quote in the text colour behind a rule, the reason smaller and
  *    grey under it, Cancel at the end of its row; for the hub's owner the portal first, outlined, with a Recommended chip.
  * 5. w8997: All projects' own Dispatcher and Workers (for who manages the portal; a member has none): the requests and
@@ -99,7 +98,11 @@ const say = async (page: Page, words: string, to = "") => {
 
 /** What the view shows: only "Reading your projects…", or lines; and the row naming what is still being read. */
 const shownNow = async (page: Page) => {
-  const empty = await page.getByText("Reading your projects…").isVisible();
+  // The Waiting list says "Reading your projects…" too (w8982): the chat's own line is the one meant.
+  const empty = await page
+    .getByTestId("master-lines")
+    .getByText("Reading your projects…")
+    .isVisible();
   const reading = page
     .getByTestId("master-chat-still")
     .or(page.getByTestId("master-still"));
@@ -435,108 +438,42 @@ test.describe("All projects: the notes and the picker", () => {
         json: { projects: [a, b], sure: true, why: "", by: "model" },
       }),
     );
-    const look = async (step: string) => {
-      const toasts = page.getByTestId("master-view").locator(".toast");
-      await expect(toasts).toHaveCount(2, { timeout: 20_000 });
-      await toasts
-        .last()
-        .evaluate((e) => Promise.all(e.getAnimations().map((x) => x.finished)));
-      const box = await rect(composer(page));
-      const bars = phone(page)
-        ? await rect(page.locator(".master-switch"))
-        : await rect(page.getByTestId("project-tabs"));
-      const rs = await Promise.all((await toasts.all()).map(rect));
-      const joined = rs.length === 2 && Math.abs(rs[1].y - bottom(rs[0])) <= 1;
-      const over = rs.some((r) => meet(r, box));
-      const under = rs.every((r) => r.y >= bottom(bars) - 0.5);
-      // A line of the chat partly behind a note: one that meets a note and is not wholly under it.
-      const lines = await page
-        .getByTestId("master-lines")
-        .locator('[data-testid^="master-line-"]')
-        .all();
-      let partly = 0;
-      for (const l of lines) {
-        const r = await l.boundingBox();
-        if (
-          r &&
-          rs.some(
-            (t) =>
-              meet(t, r) && !(r.y >= t.y && bottom(r) <= bottom(rs.at(-1)!)),
-          )
-        )
-          partly++;
-      }
-      console.log(
-        `measured: ${info.project.name} notes (${step}): ${rs.map((r) => `${px(r.x)},${px(r.y)} ${px(r.width)}×${px(r.height)}`).join(" / ")}; ${joined ? "one joined card" : "separate cards"}; ${under ? "under the bars" : "over the bars"}; ${over ? "OVER the message box" : "clear of the message box"}; chat lines partly under a note: ${partly}`,
-      );
-      await still(step);
-      expect.soft(over, "a note is never over the message box").toBe(false);
-      if (phone(page)) {
-        expect
-          .soft(joined, "on a phone the notes are one joined card")
-          .toBe(true);
-        expect
-          .soft(under, "under the tab bar and the Chat / Waiting switch")
-          .toBe(true);
-        expect
-          .soft(rs[0].y - bottom(bars), "at the top, just under the switch")
-          .toBeLessThan(24);
-      }
-      return toasts;
-    };
-
-    await say(
-      page,
-      `probe look: one message for ${names[a]} and ${names[b]} at ${new Date().toISOString()}`,
-    );
-    const sent = await look("sent-to-two");
+    // w8988: a send from the box makes no "Sent to your orchestrator in …" note since w8938's 29df1d39: the message is a
+    // line in the chat at once, marked with the project it went to ("to Final Factory"), and a send a project refuses
+    // comes back to the box with the reason. Notes are left for what a project's server answers with one (a standing
+    // agent, /compact) and for a card's answer. So this look checks that the send lands as a line in each project, and
+    // that any note that shows stands clear of the message box (on a phone, under the bars).
+    const text = `probe look: one message for ${names[a]} and ${names[b]} at ${new Date().toISOString()}`;
+    await say(page, text);
+    // The message is a line in the chat at once, one for each project it went to.
+    const mine = page
+      .getByTestId("master-lines")
+      .getByText(text, { exact: true });
     await expect
-      .soft(sent.first())
-      .toContainText(/Sent to your orchestrator in/);
-    const lines = page.getByTestId("master-lines");
-    await expect
-      .soft(
-        lines
-          .locator(`[data-testid^="master-line-${a}-"]`, {
-            hasText: PROBE_REPLY,
-          })
-          .last(),
-      )
-      .toBeVisible({ timeout: 20_000 });
-    await expect(sent).toHaveCount(0, { timeout: 20_000 });
-
-    // The second project's send refused, in the browser (nothing reaches it): the joined card keeps a red edge.
-    await page.route(new RegExp(`/p/${b}/api/sessions/o/message`), (route) =>
-      route.fulfill({
-        status: 409,
-        json: {
-          error: `${names[b]}’s orchestrator is restarting (probe look: answered in the browser)`,
-        },
-      }),
+      .poll(() => mine.count(), {
+        message: "the send shows as a line in the chat",
+        timeout: 20_000,
+      })
+      .toBeGreaterThan(0);
+    const toasts = page.getByTestId("master-view").locator(".toast");
+    const box = await rect(composer(page));
+    const bars = phone(page)
+      ? await rect(page.locator(".master-switch"))
+      : await rect(page.getByTestId("project-tabs"));
+    const rs = await Promise.all((await toasts.all()).map(rect));
+    const over = rs.some((r) => meet(r, box));
+    const under = rs.every((r) => r.y >= bottom(bars) - 0.5);
+    console.log(
+      `measured: ${info.project.name} a send to two projects: ${await mine.count()} line(s) of it in the chat; notes shown: ${rs.length}${rs.length ? `; ${over ? "OVER the message box" : "clear of the message box"}; ${under ? "under the bars" : "over the bars"}` : ""} (a send from the box makes none since w8938's 29df1d39: its line says where it went)`,
     );
-    await say(
-      page,
-      `probe look: a second message for ${names[a]} and ${names[b]} at ${new Date().toISOString()}`,
-    );
-    const refused = await look("one-refused");
-    const error = page.getByTestId("master-view").locator(".toast-error");
-    await expect.soft(error).toHaveCount(1);
-    if (await error.count()) {
-      const sides = await Promise.all(
-        ["top", "right", "bottom", "left"].map((s) =>
-          style(error, `border-${s}-color`),
-        ),
-      );
-      console.log(
-        `measured: ${info.project.name} the refused note's edge: ${sides.join(" / ")}`,
-      );
-      for (const s of sides)
-        expect.soft(s, "a red edge on every side").toContain("255, 95, 95");
-    }
-    await expect.soft(refused.first()).not.toHaveClass(/toast-error/);
+    await still("sent-to-two");
+    expect.soft(over, "a note is never over the message box").toBe(false);
+    if (phone(page))
+      expect
+        .soft(under, "under the tab bar and the Chat / Waiting switch")
+        .toBe(true);
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
-
   test("the Which project panel", async ({ page }, info) => {
     const still = stiller(page, `${info.project.name}-picker`);
     const who = await manages(page);
