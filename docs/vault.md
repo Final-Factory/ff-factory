@@ -1964,6 +1964,31 @@ It touches `eligible`/`forRun` (an `antigravity` entry for that runtime's runs o
 config (agy's own), `server/guard.ts`'s hooks, and `server/spend.ts` (plan quota, not dollars). Two runs sharing one sign-in
 may race on a refresh; that needs a lock or one sign-in per machine.
 
+**One vault, one way for every subscription** (w9028; lothsahn, 2026-12-12, asking why the Gemini plan sat apart from
+Ben's pool: "let's store both within the same vault and not have separate vaults. We can leave the \"all orchestrators on
+Ben's neon\" for now, but let's change the storage so all subscriptions are stored in the same way"). What the code held
+then (read, not guessed): an `antigravity` entry was already an ordinary entry of `vault.json`, in the same `VaultEntry`
+shape as a Claude token, sealed with the same key and AAD (`ffvault1|id|kind`), with the same owner, share, roles and
+machines fields, lent to cells by the same §17 push (w8912). No second vault or file ever held one. What set it apart was
+how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) listed Claude tokens only, and
+`orchestrator.agySignIn` took a bare entry name where `claudeAccounts` takes `vault:<name>` or `pool:<login>`. So:
+
+- `SUBSCRIPTION_KINDS` (`claude`, `antigravity`) are a person's plan subscriptions, and `Vault.subscriptions()` lists each
+  owner's enabled ones together, Claude first. `fffctl vault list` shows each person's Antigravity sign-ins under their
+  pool, and system_status has one line per pool that holds one, marking the sign-in the coordinators run on. Metadata
+  only: no value leaves the vault through either.
+- `orchestrator.agySignIn` takes `vault:<entry name>`, `pool:<login>` (the oldest sign-in that person owns; never someone
+  else's shared one) or the bare name. `Vault.agyForPin` reads it for every coordinator (`coordinatorAgyEnv`).
+- Nothing migrates: the live file needed no change, so the deploy rewrites no byte of it, and a rollback reads it as
+  before (tested on a copy of the live layout, `server/vaultSubscriptions.test.ts`). The live setting stays `agy-ben`, and
+  `agy-ben` keeps `share: anyone`. Routing is unchanged: every coordinator on Gemini still runs on Ben's sign-in, and a
+  person's agy worker with no sign-in of their own still falls back to it (`agyFor`).
+- Usage stays where each kind's check puts it: Claude's meters in `usage.json` by fingerprint, an Antigravity sign-in's
+  `agy usage` lines on its check (`AgyAccounts`), which w9018 shows on the subscription panel. Both are keyed by the vault
+  entry (its fingerprint or name), so the panel reads both from the one vault's list.
+- Left as it was: H4's split (w8946) still puts `agy-ben` in one vault only. Each side refreshes its own copy, so two
+  copies would race. A cell that needs it gets it through §17's lending, which carries both kinds.
+
 ## 17. Claude sign-ins lent from the main portal to project cells (w8926)
 
 ben, 2026-12-09 (w8926): an owner signs in to Claude once, on the main portal (the hub), and each project cell they own runs

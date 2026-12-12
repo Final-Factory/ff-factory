@@ -425,8 +425,9 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
  */
 export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; payer?: string; home: string }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
-  const got = run.signIn ? ctx.vault.agyByName(run.signIn) : ctx.vault.agyFor(run.payer);
-  if (!got) throw new PoolHeldError(run.signIn ? `the vault has no usable Antigravity sign-in named ${run.signIn} (config orchestrator.agySignIn)` : `the vault holds no Antigravity sign-in of ${run.payer ?? 'the system payer'}'s (set config orchestrator.agySignIn to one)`);
+  // w9028: "vault:<name>", "pool:<login>" or a bare name (w8996's, the live "agy-ben"), as claudeAccounts reads a pin
+  const got = run.signIn ? ctx.vault.agyForPin(run.signIn) : ctx.vault.agyFor(run.payer);
+  if (!got) throw new PoolHeldError(run.signIn ? `the vault has no usable Antigravity sign-in for ${run.signIn} (config orchestrator.agySignIn)` : `the vault holds no Antigravity sign-in of ${run.payer ?? 'the system payer'}'s (set config orchestrator.agySignIn to one)`);
   const agy = ctx.agyPath?.();
   if (!agy) throw new PoolHeldError("this portal's Antigravity CLI is not in place yet (it downloads at the start)", new Date(Date.now() + 60_000).toISOString());
   return {
