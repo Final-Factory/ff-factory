@@ -24,7 +24,8 @@ export const LIBRARY_CACHES = ['BuildCache', 'BurstCache'];
  *   newest build wrote (within an hour of the newest write), then the newest folders up to `buildCacheGB`, like that prune's
  *   least-recently-used order (V: keeps no access times: a file's access time is its write time, measured 2026-11-01).
  * - Never: BurstCache/JIT (the editor's own Burst code; an entry of an unchanged package assembly is old and still in use,
- *   and nothing on disk tells which by its write time; `ff-leftovers` alone goes by access time, idleJitEntries, w5280), PlayerDataCache and EntitySceneBundles (a build trusts them whole), Artifacts, Bee,
+ *   and nothing on disk tells which by its write time; it goes by access time instead, idleJitEntries, w5280: in `ff-leftovers` and,
+ *   since w9081, the daemon's hourly and low passes, rule `sandbox-lib-jit-idle`), PlayerDataCache and EntitySceneBundles (a build trusts them whole), Artifacts, Bee,
  *   ScriptAssemblies, PackageCache. Those go only as a last resort (cleanup.ts, `sandbox-lib-cache-last-resort`).
  *
  * Never while an editor or a batchmode build has the project open (Temp/UnityLockfile).

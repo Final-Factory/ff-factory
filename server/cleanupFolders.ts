@@ -9,8 +9,9 @@ import { idleJitEntries, LIBRARY_CACHES, projectOpen, staleCacheEntries, type St
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
 import type { PublishedRecord } from './published.ts';
-import { leaseLive, mentions, OWN_LEFTOVER_DEFAULTS, type SlotLease } from './ownLeftovers.ts';
+import { leaseLive, mentions, OWN_LEFTOVER_DEFAULTS, real, type SlotLease } from './ownLeftovers.ts';
 import { apfsPrivateBytes } from './apfsPrivate.ts';
+import type { ProcPlace } from './procPlaces.ts';
 
 /**
  * The folders a clean-up worker may delete, judged against the ledger (w1379). On 2026-10-15 w1374, LothDesktop's low-disk
@@ -189,6 +190,12 @@ export interface SlotContext {
   hosts?: string[];
   /** The same processes with their pids (w5235): an FFU runner's Runner.Worker and listener are found by pid and parent. */
   procList?: ProcLite[];
+  /**
+   * Where those processes run (server/procPlaces.ts: executable and working folder; Windows gives no working folder), read once
+   * when first asked (w9081: a sandbox's Library cache entry is kept for a process working inside the sandbox). Undefined: not
+   * asked for (tests); a reader answering undefined: could not be read, and the entry is kept.
+   */
+  places?: () => Promise<readonly ProcPlace[] | undefined>;
   /** The platform a runner job folder's row is written for (w5929: on Windows it says how the daemon takes it); tests give their own. */
   platform?: NodeJS.Platform;
   /** A runner's newest listener _diag log tail (machine/benchRunners.ts readListenerLog); tests give their own. */
@@ -374,7 +381,8 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
  * trim judges it (cacheTrim.ts staleCacheEntries: superseded Burst player builds and old BuildCache folders; the newest builds,
  * JIT, Artifacts, Bee and the rest stay), or undefined for a path outside them (w5240: biscuit's slot1 and slot2 held 24 and
  * 25 GB of BurstCache that no clean-up row reached). Kept: a sandbox a worker is in or waits on, one with an editor or a
- * batchmode build open (Temp/UnityLockfile), one a running process names, and everything the trim keeps. Never the cache whole:
+ * batchmode build open (Temp/UnityLockfile), one a Unity process names or a process works inside (projectHolder, w9081: not any
+ * command line that merely names its path), and everything the trim keeps. Never the cache whole:
  * a cold Unity start is slow (lothsahn, 2026-11-01).
  */
 export async function judgeSandboxLibraryPath(p: string, f: CleanupFacts, ctx?: SlotContext, now = Date.now()): Promise<FolderRow | undefined> {
@@ -388,8 +396,8 @@ export async function judgeSandboxLibraryPath(p: string, f: CleanupFacts, ctx?: 
     if (owner.verdict === 'keep') return row('keep', owner.why);
     if (projectOpen(sb.path)) return row('keep', `an editor or a batchmode build has ${sb.id}'s project open (Temp/UnityLockfile)`);
     if (!ctx?.procs) return row('keep', 'the running processes could not be read to see that nothing builds in the sandbox');
-    const user = ctx.procs.find((c) => mentions(c, sb.path));
-    if (user) return row('keep', `a running process names ${sb.id} (${user.slice(0, 160)})`);
+    const holder = await projectHolder(sb.path, ctx);
+    if (holder) return row('keep', `${sb.id}'s project is held open: ${holder}`);
     if (rel.length < 3) return row('keep', `${sb.id}'s Library/${rel[1]} as a whole: a cold Unity start is slow, only its stale entries are candidates`);
     const { hit, inside } = staleHit(p, await memoStale('sandbox', sb.path, now, () => sandboxLibraryStale(sb.path)));
     if (inside) return row('keep', insideEntryWhy(inside));
@@ -400,6 +408,33 @@ export async function judgeSandboxLibraryPath(p: string, f: CleanupFacts, ctx?: 
 }
 
 const JIT_IDLE_DAYS_TEXT = '14 days';
+
+/**
+ * A Unity editor, a batchmode build or one of the editor's own helpers (the Bee build backend, the shader compiler, the IL
+ * post-processing runner, Burst's bcl): the program a command line starts, or a -projectPath / -batchmode flag (w9081).
+ */
+const UNITY_PROC = /(?:^["']?|[\\/])(?:unity|bee_backend|unityshadercompiler|unity\.ilpp\.runner|bcl)(?:\.exe|\.dll)?(?:["'\s]|$)|\s-(?:projectpath|batchmode)(?:\s|$)/i;
+
+/**
+ * What holds a sandbox's project open, or undefined (w9081): a Unity editor, batchmode build or editor helper whose command
+ * line names the sandbox, or a process whose working folder is inside it (where the system gives one: not on Windows). Not any
+ * command line that merely names the sandbox's path: on biscuit (w9073, 2026-12-12) a worker in sandbox agent12 ran
+ * `scripts/bench/bench_queue.py` from sandboxes/slot1 for hours and kept slot1's 20.7 GB of idle JIT libraries, and even a
+ * `git status` or the cleaning worker's own `du` of the path did. A Unity process without its project on the command line
+ * still leaves Temp/UnityLockfile, checked before this.
+ */
+export async function projectHolder(project: string, ctx: Pick<SlotContext, 'procs' | 'procList' | 'places'>): Promise<string | undefined> {
+  const unity = (ctx.procs ?? []).find((c) => UNITY_PROC.test(c) && mentions(c, project));
+  if (unity) return `a Unity process names it (${unity.slice(0, 160)})`;
+  if (!ctx.places) return undefined;
+  const places = await ctx.places().catch(() => undefined);
+  if (!places) return "the processes' working folders could not be read to see that none works in it";
+  const roots = [...new Set([project, real(project)])];
+  const cwd = places.find((x) => x.cwd && roots.some((r) => within(x.cwd!, r)));
+  if (!cwd) return undefined;
+  const cmd = ctx.procList?.find((p) => p.pid === cwd.pid)?.cmd;
+  return `a process works inside it (pid ${cwd.pid}, working folder ${cwd.cwd}${cmd ? `: ${cmd.slice(0, 120)}` : ''})`;
+}
 
 /** An idle sandbox's stale Library cache entries: the daemon trim's (staleCacheEntries) and JIT bundles idle 14 days (w5280). */
 async function sandboxLibraryStale(project: string): Promise<StaleEntry[]> {

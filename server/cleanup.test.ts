@@ -490,7 +490,7 @@ test("a sandbox's Library caches (w898, w2752): only stale entries routinely, ne
   const all = [idle, recent, busy, open];
 
   const rules = cleanupRules({ platform: 'win32', home, tmp: path.join(w.root, 'Temp'), cacheRoots: [sandboxes] }, DEFAULT_CLEANUP).map((r) => ({ ...r, dir: r.dir.replace(/[\/]/g, path.sep) }));
-  assert.deepEqual(rules.filter((r) => r.id.startsWith('sandbox-lib-cache')).map((r) => [r.id, r.when ?? 'always']), [['sandbox-lib-cache-stale', 'always'], ['sandbox-lib-cache-last-resort', 'critical']]);
+  assert.deepEqual(rules.filter((r) => r.id.startsWith('sandbox-lib-')).map((r) => [r.id, r.when ?? 'always']), [['sandbox-lib-cache-stale', 'always'], ['sandbox-lib-jit-idle', 'always'], ['sandbox-lib-cache-last-resort', 'critical']]);
   assert.ok(!cleanupRules({ platform: 'win32', home, tmp: 'C:\T' }, DEFAULT_CLEANUP).some((r) => r.id.startsWith('sandbox-lib-cache')), 'only where there are sandboxes');
   const guard: CleanupGuard = { home, keep: [sandboxes], inUse: [] };
   const plan = async (o: { low?: boolean; critical?: boolean; guard?: CleanupGuard } = {}) => (await planCleanup({ rules, guard: o.guard ?? guard, low: o.low, critical: o.critical, now: w.now })).map((i) => i.path).sort();
