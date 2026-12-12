@@ -242,6 +242,18 @@ export class Timers {
     return t;
   }
 
+  /** w9082: cancel every active timer owned by a session (e.g. a user removed from a project). */
+  cancelAll(owner: string): number {
+    let n = 0;
+    for (const t of this.of(owner)) {
+      if (t.endedAt) continue;
+      this.end(t, 'cancelled');
+      n++;
+    }
+    if (n) this.changed(owner);
+    return n;
+  }
+
   /**
    * The orchestrator started a new conversation ("New conversation": a new session in place of the old one): its timers
    * go with it, as its person's standing jobs. How many moved.

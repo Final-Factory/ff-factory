@@ -259,14 +259,14 @@ Documentation=https://github.com/Final-Factory/ff-factory/blob/main/docs/multi-p
 
 [Socket]
 # Only the cell's portal account connects (0600, fff-$id). One connection per agent process; one over the cap is dropped,
-# and the cell's portal then starts nothing and alerts (no fallback). 32 a guess: half the hub's, for one project.
+# and the cell's portal then starts nothing and alerts (no fallback). w9082: 128 so projects with many users do not hit a low cap.
 ListenStream=/run/$u/claude.sock
 SocketUser=fff-$id
 SocketGroup=fff-$id
 SocketMode=0600
 DirectoryMode=0755
 Accept=yes
-MaxConnections=32
+MaxConnections=128
 RemoveOnStop=yes
 
 [Install]

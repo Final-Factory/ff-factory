@@ -141,27 +141,31 @@ export function Sidebar({
             onClick={() => go(portalScope && !portalOnly ? { view: 'portal-home' } : { view: 'home' })}
           />
         )}
-        {others.map((s) => {
-          const who = chatOwner(s)!;
-          return (
-            <Row
-              key={s.id}
-              active={route.view === 'chat' && route.userId.toLowerCase() === who.userId.toLowerCase()}
-              icon="chat"
-              tone={agentView(s).tone}
-              pulse={s.status === 'running'}
-              title={who.displayName}
-              sub={
-                <>
-                  <span className="row-prefix">Orchestrator · </span>
-                  <span className={`tone-${agentView(s).tone}`}>{agentView(s).text}</span>
-                </>
-              }
-              hint={ctxHint(`${who.displayName}’s own orchestrator (read only)`, s)}
-              onClick={() => go({ view: 'chat', userId: who.userId })}
-            />
-          );
-        })}
+        {others.length <= 2 ? (
+          others.map((s) => {
+            const who = chatOwner(s)!;
+            return (
+              <Row
+                key={s.id}
+                active={route.view === 'chat' && route.userId.toLowerCase() === who.userId.toLowerCase()}
+                icon="chat"
+                tone={agentView(s).tone}
+                pulse={s.status === 'running'}
+                title={who.displayName}
+                sub={
+                  <>
+                    <span className="row-prefix">Orchestrator · </span>
+                    <span className={`tone-${agentView(s).tone}`}>{agentView(s).text}</span>
+                  </>
+                }
+                hint={ctxHint(`${who.displayName}’s own orchestrator (read only)`, s)}
+                onClick={() => go({ view: 'chat', userId: who.userId })}
+              />
+            );
+          })
+        ) : (
+          <OtherPeopleChats others={others} route={route} go={go} />
+        )}
         {dispatcher && (
           <Row
             active={route.view === 'dispatcher' && (portalScope ? portalOnly || !!route.portal : !route.portal)}
@@ -411,6 +415,88 @@ function AttentionList({ items, onPick }: { items: AttentionItem[]; onPick: () =
         </button>
       )}
     </section>
+  );
+}
+
+/**
+ * w9082: when a project has 4+ users (3+ other people), group other people's personal orchestrators behind a compact
+ * collapsible row so Dispatcher, Overview, Computers and Standing agents stay above the fold on desktop and phone.
+ */
+function OtherPeopleChats({ others, route, go }: { others: SessionInfo[]; route: Route; go: (r: Route) => void }) {
+  const viewingOther = route.view === 'chat' && others.some((s) => chatOwner(s)?.userId.toLowerCase() === route.userId.toLowerCase());
+  const [open, setOpen] = useState(viewingOther);
+  const [filter, setFilter] = useState('');
+  const running = others.filter((s) => s.status === 'running').length;
+  const shown = open || viewingOther;
+  const q = filter.trim().toLowerCase();
+  const visible = q ? others.filter((s) => {
+    const who = chatOwner(s);
+    return !!who && (who.displayName.toLowerCase().includes(q) || who.userId.toLowerCase().includes(q));
+  }) : others;
+  return (
+    <div className="side-people" data-testid="sidebar-other-people">
+      <button
+        type="button"
+        className={`row side-people-toggle${viewingOther ? ' active' : ''}`}
+        aria-expanded={shown}
+        data-testid="sidebar-other-people-toggle"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Icon name="chat" size={16} />
+        <span className="row-body">
+          <span className="row-top">
+            <span className="row-title">Other people</span>
+            <span className="side-people-meta">
+              {running > 0 && <Dot tone="blue" pulse title={`${running} working`} />}
+              <span className="row-badge">{others.length}</span>
+              <span className={shown ? 'side-people-chev rot-90' : 'side-people-chev'}>
+                <Icon name="chevron" size={12} />
+              </span>
+            </span>
+          </span>
+          <span className="row-sub dim">
+            {running > 0 ? `${running} working` : `${others.length} orchestrators`}
+          </span>
+        </span>
+      </button>
+      {shown && (
+        <div className="side-people-list" data-testid="sidebar-other-people-list">
+          {others.length >= 6 && (
+            <input
+              type="search"
+              className="input input-sm side-people-filter"
+              aria-label="Filter people"
+              data-testid="sidebar-people-filter"
+              placeholder="Filter people…"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+          )}
+          {visible.map((s) => {
+            const who = chatOwner(s)!;
+            return (
+              <Row
+                key={s.id}
+                active={route.view === 'chat' && route.userId.toLowerCase() === who.userId.toLowerCase()}
+                icon="chat"
+                tone={agentView(s).tone}
+                pulse={s.status === 'running'}
+                title={who.displayName}
+                sub={
+                  <>
+                    <span className="row-prefix">Orchestrator · </span>
+                    <span className={`tone-${agentView(s).tone}`}>{agentView(s).text}</span>
+                  </>
+                }
+                hint={ctxHint(`${who.displayName}’s own orchestrator (read only)`, s)}
+                onClick={() => go({ view: 'chat', userId: who.userId })}
+              />
+            );
+          })}
+          {visible.length === 0 && <p className="small dim side-people-empty">No match.</p>}
+        </div>
+      )}
+    </div>
   );
 }
 

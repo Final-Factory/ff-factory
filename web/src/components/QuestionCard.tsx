@@ -454,7 +454,7 @@ export function QuestionCard(p: QuestionCardProps) {
         <>
           {p.onBehalfOf && p.mine && (
             <p className="small qc-behalf" data-testid="qc-behalf">
-              <span className="chip chip-blue">For {p.onBehalfOf}</span> You may answer it as {p.onBehalfOf} would (you are both owners). {p.onBehalfOf} is told who answered and what.
+              <span className="chip chip-blue">For {p.onBehalfOf}</span> You may answer it as {p.onBehalfOf} would (owners may answer for one another). {p.onBehalfOf} is told who answered and what.
             </p>
           )}
           {optionButtons}

@@ -237,6 +237,8 @@ export const SETTABLE_KEYS = [
   // and how long after a turn on orchestrator.model they stay on it.
   'orchestrator.routineModel',
   'orchestrator.routineAfterMinutes',
+  // w9082: minutes of inactivity before an idle personal orchestrator process stops (0 disables; default 60).
+  'orchestrator.idleReapMinutes',
   // w8996: every coordinator on Gemini through the Antigravity CLI ("neon", "neon-xhigh", a gemini-* id, or "off"), and the
   // vault sign-in they run on. The owners' only.
   'orchestrator.gemini',
@@ -408,7 +410,7 @@ export function checkReviewers(value: unknown, users: readonly string[]): string
   if (!Array.isArray(list) || list.some((id) => typeof id !== 'string')) throw new Error('intake.reviewers is a list of user ids, e.g. ["ben", "lothsahn"]');
   const ids = (list as string[]).map((id) => id.trim()).filter(Boolean);
   if (!ids.length) throw new Error('intake.reviewers needs at least one user id; use null to remove it (then only the owner decides)');
-  if (ids.length > 20) throw new Error('intake.reviewers: at most 20 user ids');
+  if (ids.length > 200) throw new Error('intake.reviewers: at most 200 user ids');
   const out: string[] = [];
   const unknown: string[] = [];
   for (const id of ids) {
@@ -867,6 +869,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'orchestrator.routineAfterMinutes': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 0 || n > 1440) throw new Error('orchestrator.routineAfterMinutes is a whole number of minutes from 0 to 1440');
+      return n;
+    }
+    case 'orchestrator.idleReapMinutes': {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 0 || n > 1440) throw new Error('orchestrator.idleReapMinutes is a whole number of minutes from 0 to 1440 (0 turns idle reaping off)');
       return n;
     }
     case 'orchestrator.filingsPerMessage':
@@ -1383,6 +1390,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'orchestrator.quietChat') cfg.orchestrator = { ...cfg.orchestrator, quietChat: v as Record<string, boolean> | undefined };
   else if (key === 'orchestrator.routineModel') cfg.orchestrator = { ...cfg.orchestrator, routineModel: v as string | undefined };
   else if (key === 'orchestrator.routineAfterMinutes') cfg.orchestrator = { ...cfg.orchestrator, routineAfterMinutes: v as number | undefined };
+  else if (key === 'orchestrator.idleReapMinutes') cfg.orchestrator = { ...cfg.orchestrator, idleReapMinutes: v as number | undefined };
   // Live: each coordinator's next start reads them (Agents.orchestratorEnv), and one running on the other runtime is stopped
   // between turns within 30 s (Agents.applyAccountConfig), its conversation kept.
   else if (key === 'orchestrator.gemini') cfg.orchestrator = { ...cfg.orchestrator, gemini: v as string | undefined };

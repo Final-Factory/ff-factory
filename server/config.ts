@@ -857,6 +857,12 @@ export interface Config {
     /** Minutes after a turn on `model` during which routine turns stay on `model` too (w1158), default 60: switching back and forth rewrites the conversation into each model's cache. */
     routineAfterMinutes?: number;
     /**
+     * w9082: minutes of inactivity before an idle personal orchestrator process is stopped to keep memory bounded when a
+     * project has many users (history is kept and the next message resumes it). Default 60; 0 disables idle reaping.
+     * Never stops the dispatcher.
+     */
+    idleReapMinutes?: number;
+    /**
      * w8996 (ben, 2026-12-10: "I want Neon to be our orchestrator agent for everything"): every coordinator of this portal (each
      * person's orchestrator, the portal's own chats and the dispatcher) runs on Gemini through the Antigravity CLI: "neon"
      * (gemini-4-neon), "neon-xhigh", or a gemini-* model id. Absent or "off": on Claude (`model`). The sign-in is
