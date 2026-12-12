@@ -9,7 +9,8 @@ import { portalViewsCheck } from "./portalViewsCheck.ts";
  * size, as who manages the portal (--owner: the Settings gear is theirs; the admin's bar adds only "+") or as a member.
  * Five looks, each with its stills and `measured:` lines:
  *
- * 1. the first load: 2 s after the page opens, what answered shows and the rest is named as still being read (#2161);
+ * 1. the first load: about 2 s after the view opens with its projects known, what answered shows and the rest is named
+ *    as still being read (#2161); when that came, from the page's start and from the view's, is measured;
  * 2. the tab bar: every name whole, an arrow at the end that runs past the screen, a tap moving it on to a tab's edge, the
  *    Settings gear in view for who manages the portal, and a project's own page with its tab in view;
  * 3. a send to two projects: each answers in the chat, and any note stands clear of the message box (under the bars on a
@@ -114,6 +115,20 @@ const shownNow = async (page: Page) => {
   };
 };
 
+/**
+ * w8988: All projects shows what answered 2 s after the view is open with its projects known (shared/masterChat.ts
+ * FIRST_READ_CAP_MS), not 2 s after the page began to load; on the live portal the page's own load comes first. So the
+ * look waits for the first content, up to `within` ms, and says when it came, from the page's start and from the view's.
+ */
+const firstShown = async (page: Page, t0: number, within: number) => {
+  for (;;) {
+    const now = await shownNow(page);
+    if (!now.empty || Date.now() - t0 >= within)
+      return { ...now, ms: Date.now() - t0 };
+    await page.waitForTimeout(100);
+  }
+};
+
 test.skip(projects.length < 2, "All projects needs two projects or more");
 
 test.afterEach(async ({}, info) => {
@@ -145,15 +160,24 @@ test("first load: what answered after 2 s, and what is still being read", async 
   await page.goto("/");
   await page.getByTestId("project-tab-all").click();
   await expect(page.getByTestId("master-view")).toBeVisible();
+  const view = Date.now() - t0;
   await page.waitForTimeout(Math.max(0, 2000 - (Date.now() - t0)));
   const plain = await shownNow(page);
   console.log(
     `measured: ${info.project.name} first load at 2 s: ${plain.empty ? 'still only "Reading your projects…"' : "lines shown"}${plain.still ? `, "${plain.still}"` : ", nothing named as still being read"}`,
   );
   await still("as-it-comes");
+  const shown = plain.empty
+    ? await firstShown(page, t0, 15000)
+    : { ...plain, ms: 0 };
+  console.log(
+    `measured: ${info.project.name} first load: view open at ${view} ms; ${shown.empty ? "nothing shown by 15 s" : shown.ms ? `first content at ${shown.ms} ms (${shown.ms - view} ms after the view)` : "content by 2 s"}${shown.still ? `, "${shown.still}"` : ""}`,
+  );
+  if (shown.ms) await still("first-content");
+  expect.soft(shown.empty, "the view shows what has answered").toBe(false);
   expect
-    .soft(plain.empty, "after 2 s the view shows what has answered")
-    .toBe(false);
+    .soft(shown.ms - view, "it shows about 2 s after the view is open")
+    .toBeLessThan(3000);
 });
 
 test("the tab bar: whole names, its arrows, a tap, the gear", async ({
@@ -389,8 +413,9 @@ test.describe("All projects: the notes and the picker", () => {
     await page.goto("/");
     await page.getByTestId("project-tab-all").click();
     await expect(page.getByTestId("master-view")).toBeVisible();
-    await page.waitForTimeout(Math.max(0, 2300 - (Date.now() - t1)));
-    const held = await shownNow(page);
+    const view = Date.now() - t1;
+    // The late one is held 8 s: what shows before then is what the cap let through.
+    const held = await firstShown(page, t1, 7500);
     const name =
       (
         await page
@@ -400,13 +425,13 @@ test.describe("All projects: the notes and the picker", () => {
           .textContent()
       )?.trim() || late;
     console.log(
-      `measured: ${info.project.name} first load at 2 s with ${late} held back: ${held.empty ? 'still only "Reading your projects…"' : "lines shown"}, "${held.still}"`,
+      `measured: ${info.project.name} first load with ${late} held back: view open at ${view} ms; ${held.empty ? 'still only "Reading your projects…" at 7.5 s' : `lines shown at ${held.ms} ms (${held.ms - view} ms after the view)`}, "${held.still}"`,
     );
     await still("one-held-back");
     expect
       .soft(
         held.empty,
-        "with one project late, the view shows the rest after 2 s",
+        "with one project late, the view shows the rest before the late one answers",
       )
       .toBe(false);
     expect
