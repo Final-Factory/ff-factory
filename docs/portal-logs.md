@@ -32,7 +32,7 @@ portal_logs {source: "journal", grep: "fff-ops", offset: 200}     # the next pag
 | `update_result`, `update_verified`, `update_prepared`, `update_verifying`, `machine_rollout`, `auto_deploy`, `unit_watchdog` | the JSON files of the same names (`update.result.json` …, `machine-rollout.json`, `auto-deploy.json`, `unit-watchdog.json`), pretty-printed, in order | the file as it is; `since` and `until` do not apply |
 | `path_health` | the FFBox host's path watch (`deploy/vm/host/pathwatch.sh`, w4729) as of its last pass: `/run/fff/path-health.json` in the VM, pretty-printed, every layer's verdict and line and its **last repair** with its time. A tailscaled restart by layer 2, 8 or 9 shows here even after it fixed things, when the portal's journal said nothing | the file as it is |
 | `bench_hours` | what each machine's exclusive bench tickets cost it, per UTC hour (w1996): below. `machine` picks one; none: every machine | `since` / `until` pick the hours that overlap them; 14 days are kept |
-| `coordinator_context` | how the coordinators' conversations (the dispatcher's and each person's orchestrator's) grow between compactions (w1866), computed from Claude Code's own transcripts of them as counts only, never their text: below | the last 8 cycles of each; `since` / `until` pick the cycles that overlap them (at most 30) |
+| `coordinator_context` | how the coordinators' conversations (the dispatcher's and each person's orchestrator's) grow between compactions (w1866), computed from Claude Code's own transcripts of them (the portal's own for an agy one, w9068) as counts only, never their text: below | the last 8 cycles of each; `since` / `until` pick the cycles that overlap them (at most 30) |
 
 `grep` is a substring, any case. `regex` is any case too and refuses a quantified group, a backreference, a lookaround and
 more than 100 characters (the pattern runs on the portal). `limit` is 200 by default, 2000 at most, and a page stops at 48,000
@@ -95,6 +95,18 @@ one) and prints, every line starting with the coordinator's name (so `grep` pick
 Measured: every model call's context (input + cache read + cache write) and output, from its own usage; a cycle's growth is
 the sum of the differences between consecutive calls. Estimated: the split among sources, by characters ÷ 2.3 (the meter's
 calibration, docs/spend.md). Tests: `server/contextGrowth.test.ts`.
+
+**agy coordinators (w9068).** An agy-backed coordinator (server/agyQuery.ts) writes no Claude Code transcript, so before
+w9068 the source answered `<label>: no transcript on this host` for it (204dd77f and f8862ae9 on 2026-12-12, w9025). Now a
+coordinator with no Claude Code transcript on the portal's host is read from the portal's own transcript instead (its last
+20,000 events, `Store.readTranscript`; `portalCycles` in `server/contextGrowth.ts`): its messages, tool calls and results,
+and the compaction lines the portal writes (`Compacted: …`, `Claude Code compacted this conversation by itself …`). The
+report's header line for it says so. It differs from a Claude Code one in two ways:
+- the context is measured once a turn (the meter's last call of each turn, the result's `usage.meter.ctxEnd`), not once a
+  call, so `calls` counts turns that made a call, and a turn agy cancelled (w9038's stop at the hard limit) adds its growth
+  to the next one;
+- the coordinator's own output is estimated by characters (its text, thinking and tool inputs; a subagent's calls are left
+  out), not exact, since the portal keeps no output tokens per call (its row says "estimated").
 
 **First reading, lothsahn's orchestrator, 2026-10-23 11:50Z to 16:30Z** (8 cycles, 7 complete, 157 turns): a cycle started
 at about 40,000 tokens (measured; estimated: system prompt and tools 23,600, of which the system prompt 14,900; summary

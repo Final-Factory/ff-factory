@@ -56,7 +56,7 @@ import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from '
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
-import { readPortalLogs, realJournal, type PortalLogsInput } from './portalLogs.ts';
+import { CONTEXT_PORTAL_EVENTS, readPortalLogs, realJournal, type PortalLogsInput } from './portalLogs.ts';
 import { PATH_HEALTH_FILE, filePathHealth } from './pathHealth.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 
@@ -2791,10 +2791,12 @@ export class Agents {
         coordinators: () =>
           [...this.sessions.sessions.values()]
             .map((h) => h.info)
-            .filter((i) => i.kind === 'orchestrator' && i.sdkSessionId && (this.orchestrators.isDispatcher(i) || this.orchestrators.isPersonal(i)))
+            .filter((i) => i.kind === 'orchestrator' && (this.orchestrators.isDispatcher(i) || this.orchestrators.isPersonal(i)))
             .map((i) => ({
               label: this.orchestrators.isDispatcher(i) ? 'dispatcher' : `${this.orchestrators.ownerOf(i)?.displayName ?? i.title}'s orchestrator`,
-              file: cliTranscriptPath(fs.existsSync(this.cfg.repo.basePath) ? this.cfg.repo.basePath : path.resolve('.'), i.sdkSessionId!),
+              ...(i.sdkSessionId ? { file: cliTranscriptPath(fs.existsSync(this.cfg.repo.basePath) ? this.cfg.repo.basePath : path.resolve('.'), i.sdkSessionId) } : {}),
+              // w9068: an agy coordinator has no Claude Code transcript; its cycles come from the portal's own
+              portal: () => this.store.readTranscript(i.id, CONTEXT_PORTAL_EVENTS),
             })),
       },
       a as PortalLogsInput,
