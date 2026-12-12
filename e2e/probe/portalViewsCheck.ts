@@ -15,7 +15,8 @@ export async function portalViewsCheck(page: Page, o: { manages: boolean; still:
     await o.still('member');
     return { member: true as const };
   }
-  const state = (await (await page.request.get('/api/state')).json()) as { work?: { id: string; ledger?: string }[] };
+  // w8988: the live portal's state is large and a busy portal answers it slowly (20 s ran out on build f5fda53).
+  const state = (await (await page.request.get('/api/state', { timeout: 90_000 })).json()) as { work?: { id: string; ledger?: string }[] };
   const portal = new Set((state.work ?? []).filter((w) => w.ledger === 'portal').map((w) => w.id));
   const project = (state.work ?? []).length - portal.size;
 
@@ -33,7 +34,8 @@ export async function portalViewsCheck(page: Page, o: { manages: boolean; still:
   };
 
   const side1 = await openSide();
-  await side1.locator('.row', { hasText: 'Dispatcher' }).click();
+  // w8988: the row whose own title is Dispatcher, in the sidebar in view (on a phone, live, a second row also read "Dispatcher").
+  await side1.locator('.row:visible').filter({ has: page.locator('.row-title', { hasText: /^Dispatcher$/ }) }).first().click();
   await expect(page).toHaveURL(/#\/portal\/dispatcher/);
   const pd = page.getByTestId('dispatcher-portal');
   await expect(pd).toBeVisible();
