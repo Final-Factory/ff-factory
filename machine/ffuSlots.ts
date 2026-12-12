@@ -913,8 +913,15 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   if (s.holder === d.session) return { free: true, why: `yours${s.branch ? ` (on ${s.branch})` : ''}` };
   const f = d.facts;
   if (!f || !f.at || d.now() - Date.parse(f.at) > FACTS_FRESH_MS) return { free: false, why: `held by ${s.holder} (whether it runs is not known: no fresh cleanup-facts.json)` };
-  const live = f.live.includes(s.holder);
-  const state = holderState(f, s.holder);
+  // w9027: facts written before this hold began cannot speak of its holder. On biscuit, 2026-12-12, 30177eae (w8839) took
+  // slot1 at 08:04:34Z as a new session the portal had not yet listed among the machine's owners, and e5576da7's take 3 s
+  // later freed it as "held by 30177eae, which is on no open request": both then wrote in one checkout. A holder whose take
+  // is newer than the facts' list of running sessions counts as running, and one newer than the portal's owners is not
+  // judged finished (its request is not known yet); the idle limits still free it.
+  const taken = Date.parse(s.takenAt ?? '') || 0;
+  const live = f.live.includes(s.holder) || taken > Date.parse(f.at);
+  const said = holderState(f, s.holder);
+  const state = said === 'finished' && taken > (Date.parse(f.ownersAt ?? f.at) || 0) ? 'unknown' : said;
   const idle = d.now() - slotLastUsed(d, s);
   // w7548: the checkout's git status is read only when the answer needs it: a running holder using its slot (the usual
   // answer while workers wait) costs no git, so a refused take holds the lock for less.
