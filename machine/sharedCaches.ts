@@ -527,6 +527,21 @@ export class UvCachePruner {
   /** Starts a prune when one is due and returns it (the bytes freed, undefined when it did not run); the caller need not wait. */
   maybe(low: boolean): Promise<number | undefined> | undefined {
     if (!this.due(low)) return undefined;
+    return this.start();
+  }
+
+  /**
+   * w9062: a prune that ended no more than `maxAgeMs` ago, run now when there is none (the one in progress waited for), so
+   * the slot caches clone a seed without the garbage a day of uv runs leaves (biscuit, 2026-12-12: a prune of cache/uv
+   * freed 6.10 GB, which every clone made before it had copied). The bytes freed, undefined when it did not run.
+   */
+  async fresh(maxAgeMs: number): Promise<number | undefined> {
+    if (this.running) return this.running;
+    if (this.lastAt > 0 && this.now() - this.lastAt < maxAgeMs) return undefined;
+    return this.start();
+  }
+
+  private start(): Promise<number | undefined> | undefined {
     // No cache folder yet is not a prune: the next pass looks again (w5281: m5's first pass after the deploy ran seconds
     // before the first uv run made the folder, and the day's slot went with it).
     if (!fs.existsSync(this.d.dir)) return undefined;

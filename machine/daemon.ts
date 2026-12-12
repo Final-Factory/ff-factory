@@ -601,6 +601,13 @@ export interface DaemonConfig {
    */
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
+   * w9062: daemon.json `slotCacheLinks`, Linux only: "off" makes every slot cache clone a full copy again where the disk has
+   * no block clone (ext4). Unset or anything else: the seeds' content-addressed entries (uv archive-v0, npm content-v2,
+   * Playwright revisions) are hard-linked into each clone there, never under sharedLock "on" (machine/slotCaches.ts
+   * linkedCopy). Takes effect at the daemon's next start.
+   */
+  slotCacheLinks?: 'off' | 'on';
+  /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
    * after a decline only when something new is missing; "warn" only says where it is off; "off" says nothing. Read by the updater (scripts/worker/worker.ts), not the
@@ -6141,6 +6148,15 @@ export class Daemon {
               // w8623: a worker resumed in an idle light folder gets no ensure(); under sharedLock "on" it would run on missing clones
               ...(this.sharedLock === 'on' ? { keepIdleListed: 'sharedLock "on": a worker resumed in its folder would start with empty caches until the clones\' next pass' } : {}),
               inUse: (id) => this.sandboxInUse(id),
+              // w9062: hard links where a Linux disk has no block clone; the uv seed pruned before it is cloned; no clone
+              // while the disk is short of space (the clean-up's soft threshold, or the pool's disk at warn or worse)
+              hardLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off',
+              ...(this.uvPruner ? { pruneSeedUv: (ms: number) => this.uvPruner!.fresh(ms) } : {}),
+              lowDisk: () => {
+                const level = this.pool?.diskState().level ?? 'ok';
+                if (level !== 'ok') return `the pool's disk is at ${level}`;
+                return this.cleaner?.last?.belowSoft ? 'the last clean-up pass ended below its soft free-space threshold' : undefined;
+              },
               log: (l) => log(l),
             })
           : null;
