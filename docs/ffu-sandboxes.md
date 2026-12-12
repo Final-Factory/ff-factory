@@ -903,7 +903,9 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
      `finishConversion`, shared with the game repo's slot repos, w5614); a pointer file left beside a `.git` folder
      (`.git.worktree`, from a run before) is removed before any look at the checkout's changes (`dropLeftoverPointer`), so
      no rescue takes it for work. The branch's commits origin lacks are copied into the clone's own objects (a bundle of
-     `<branch> --not --remotes=origin`), so a shared clone made again loses none of them (review of #2066, F4).
+     `<branch> --not --remotes=origin`), so a shared clone made again loses none of them (review of #2066, F4). Its pack
+     is marked kept (`.keep`): the slot's gc repacks `--local`, leaving out what an alternate holds, and would drop the
+     copy again (review of #2135, R2).
    - Each take copies origin's refs from the shared clone into the slot (`fetch --prune` of `refs/remotes/origin/*`, no
      objects move) and sets the slot's `core.hooksPath` and `core.autocrlf=input` again. A take for a new holder writes the
      slot's whole config again as a fresh clone's, keeping only each branch's upstream on origin (`resetSlotConfig`; review
@@ -918,7 +920,14 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
    - The shared clone keeps every object a slot borrows: `ensureRepo` sets `gc.pruneExpire=never` on it at every take,
      before its fetch (gc then repacks unreachable objects instead of pruning them). Forced, since workers write that
      config (w6099). Deleting the shared clone still loses what only it holds: a commit a slot borrowed and origin no
-     longer has (a force-pushed branch), and a worktree's detached commits from before.
+     longer has (a force-pushed branch), and a worktree's detached commits from before. Its unpushed work is under
+     `refs/ffu-slot-legacy/` too, which `git log --branches --not --remotes` and the rescues' checks (`refs/heads`
+     only) do not show: look there as well before removing it (review of #2135, R3).
+   - A take for a new holder keeps an upstream only for a plain branch name (`slotBranchName`: nothing a config
+     subsection needs quoted), and `configText` writes a subsection with only `\` and `"` escaped and leaves out a key
+     with a newline or NUL (review of #2135, R1: a crafted subsection had closed its quote early and written
+     `[core] fsmonitor` into the next holder's config). The new config goes through a fresh random temp file
+     (`writeFresh`), never through a link at a fixed name (R4).
    - The checkout pin (`server/checkoutPin.ts`) accepts the slot's alternates only into `repo/objects`
      (`slotStores`), and the move rescue passes the same (`RescueTarget.stores`).
    The take itself still writes the shared clone (its fetch from origin, a rescue's branch); a worker's git in its slot no

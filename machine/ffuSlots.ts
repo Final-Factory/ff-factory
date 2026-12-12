@@ -52,6 +52,7 @@ import { WORK_OPEN, priorityRank, type FfuSlotsReport, type FfuSlotView } from '
 import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
 import { workerCargoHome } from './sharedCaches.ts';
 import { guardRemoteSync } from '../server/remoteGuard.ts';
+import { writeFresh } from '../server/fsLink.ts';
 import { CHECKOUT_PIN_VAR, checkoutPin, liveCheckoutPinMode, pinCheckout, pinRefusal, readPinEnv, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { isMainModule } from './isMain.ts';
 import { COPIED_KEYS, configText, finishConversion, gitPathForm, isWorktree, worktreeRecordOf } from './slotRepo.ts';
@@ -1428,16 +1429,38 @@ function resetSlotConfig(d: FfuSlotDeps, wt: string): boolean {
   const plain = fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
   let kept: [string, string][] = [];
   try {
-    if (plain) kept = readGitConfig(d, file).filter(([k, v]) => (/^branch\..+\.remote$/i.test(k) && v === 'origin') || (/^branch\..+\.merge$/i.test(k) && v.startsWith('refs/heads/')));
+    if (plain) kept = readGitConfig(d, file).filter(keptUpstream);
   } catch {
     // a config git cannot read keeps nothing
   }
   const text = configText(slotConfigEntries(d, readGitConfig(d, path.join(repoDir(d.root), 'config')), kept));
   if (plain && fs.readFileSync(file, 'utf8') === text) return false;
-  const tmp = `${file}.ffu-slot`;
-  fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  // A random new name, opened exclusive, then renamed over: a link the last holder left at a fixed temp name is never written
+  // through (review of #2135, R4).
+  writeFresh(file, text, true);
   return true;
+}
+
+/**
+ * Review of #2135, R1: the upstream entries resetSlotConfig keeps, `branch.<b>.remote = origin` and `branch.<b>.merge =
+ * refs/heads/<b'>`, only where both names are plain branch names (slotBranchName): a subsection is the one part of a key a
+ * holder writes freely, and nothing else of the old config is carried.
+ */
+export function keptUpstream([k, v]: [string, string]): boolean {
+  const m = /^branch\.(.+)\.(remote|merge)$/i.exec(k);
+  if (!m || !slotBranchName(m[1])) return false;
+  return m[2].toLowerCase() === 'remote' ? v === 'origin' : v.startsWith('refs/heads/') && slotBranchName(v.slice('refs/heads/'.length));
+}
+
+/**
+ * A branch name as `git check-ref-format --branch` takes it, with nothing that needs quoting in a config subsection: no
+ * `"`, `\`, space or control character, `..`, `@{`, `~^:?*[`, a part starting with `.` or ending `.lock`, `//`, or a
+ * leading `-` or `/`, a trailing `/` or `.`; never `@` alone.
+ */
+export function slotBranchName(b: string): boolean {
+  if (!b || b === '@' || b.length > 255) return false;
+  if (/["\\\s\x00-\x1f\x7f~^:?*[]|\.\.|@\{|\/\/|^[-/]|[/.]$/.test(b)) return false;
+  return b.split('/').every((part) => part !== '' && !part.startsWith('.') && !part.endsWith('.lock'));
 }
 
 /**
@@ -1562,9 +1585,15 @@ function copyUnpushed(d: FfuSlotDeps, gd: string, branch: string): void {
   const bundle = path.join(gd, 'unpushed.bundle');
   const made = d.git(['bundle', 'create', '--quiet', bundle, `refs/heads/${branch}`, '--not', '--remotes=origin'], repoDir(d.root));
   // A copy that fails leaves the commits borrowed, as before this: said, never a failed take.
+  const packDir = path.join(gd, 'objects', 'pack');
+  const packs = () => new Set(fs.readdirSync(packDir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.pack')).map((e) => e.name));
   try {
+    const before = made.code === 0 ? packs() : new Set<string>();
     const got = made.code === 0 ? d.git(['--git-dir', gd, 'bundle', 'unbundle', bundle]) : made;
     if (got.code !== 0 && !(got === made && /empty bundle/i.test(made.err))) d.say(`ffu-slot: ${branch}'s unpushed commits stay borrowed from the shared clone, not copied: ${got.err.trim()}\n`);
+    // Review of #2135, R2: gc repacks with --local, which leaves out every object an alternate also has, so the copied pack
+    // is kept (`.keep`) or the slot's first gc would drop the copy again.
+    if (got.code === 0) for (const p of packs()) if (!before.has(p)) fs.writeFileSync(path.join(packDir, p.replace(/\.pack$/, '.keep')), 'ffu-slot: unpushed commits copied from the shared clone (w5616)\n');
   } finally {
     fs.rmSync(bundle, { force: true });
   }

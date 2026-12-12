@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, FREED_FRESH_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, sessionPriority, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, FREED_FRESH_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, sessionPriority, keptUpstream, slotBranchName, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -13,6 +13,7 @@ import type { ProcPlace } from './procPlaces.ts';
 import { busySlotsOf } from '../machine/ffuBusyRetry.ts';
 import { FfuSlotAutoSweep, staleSlotsOf } from '../machine/ffuSlotAutoSweep.ts';
 import { priorityRank } from '../shared/types.ts';
+import { configText } from '../machine/slotRepo.ts';
 
 /**
  * w3764: ffu slots, per-machine ffu worktrees with warm cargo targets (machine/ffuSlots.ts), and the clean-up rule for their
@@ -2429,8 +2430,10 @@ test('w5616 (review of #2066, F4, F6): a converted worktree\'s unpushed commits 
   // F4: with the shared clone's objects out of reach, the slot still has the commit it took in, and only that one.
   const alt = path.join(wt, '.git', 'objects', 'info', 'alternates');
   const has = (sha: string) => spawnSync('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: wt, env: GIT_ENV }).status === 0;
+  // Review of #2135, R2: gc repacks --local (it leaves out what an alternate has), so the copy is kept through it.
+  git(['-c', 'gc.auto=0', 'gc', '--quiet', '--prune=now'], wt);
   fs.renameSync(alt, `${alt}.off`);
-  assert.ok(has(legacy), 'the branch taken in is the slot\'s own');
+  assert.ok(has(legacy), 'the branch taken in is the slot\'s own, after a gc too');
   assert.ok(!has(wip), 'a branch it did not take stays in the shared clone');
   fs.renameSync(`${alt}.off`, alt);
   assert.ok(!fs.existsSync(path.join(wt, '.git', 'unpushed.bundle')), 'the bundle is gone');
@@ -2458,12 +2461,20 @@ test('w5616 (review of #2066, F7): a take for a new holder writes the slot\'s gi
   assert.doesNotMatch(a.said.join(''), /written again/);
   git(['config', 'core.alternateRefsCommand', `touch '${marker}'`], wt);
   git(['config', 'include.path', path.join(root, 'elsewhere.cfg')], wt);
+  // Review of #2135, R1: a subsection made to close its quote early when written again; R4: a link at the old temp name.
+  git(['config', `branch.x\\n"] [core] fsmonitor = touch '${marker}' #.remote`, 'origin'], wt);
+  git(['config', 'branch.q"x.merge', 'refs/heads/q'], wt);
+  const victim = path.join(root, 'victim.txt');
+  fs.writeFileSync(victim, 'mine\n');
+  fs.symlinkSync(victim, path.join(wt, '.git', 'config.ffu-slot'));
   assert.deepEqual(releaseSlot(a), ['slot1']);
   const b = deps(root, 'bbbb2222', { live: ['bbbb2222'] });
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
   assert.match(b.said.join(''), /git config was written again for its new holder/);
   const cfg = git(['config', '--file', path.join(wt, '.git', 'config'), '--list']);
-  assert.doesNotMatch(cfg, /alternaterefscommand|include\.path|alias\.st/i, cfg);
+  assert.doesNotMatch(cfg, /alternaterefscommand|include\.path|alias\.st|fsmonitor|branch\.q/i, cfg);
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'mine\n', 'a link at the old temp name is not written through');
+  assert.ok(fs.lstatSync(path.join(wt, '.git', 'config')).isFile(), 'the config is a plain file');
   assert.match(cfg, /^branch\.extra\.merge=refs\/heads\/extra$/m, 'an upstream on origin stays');
   assert.match(cfg, /^branch\.feat\.remote=origin$/m);
   assert.doesNotMatch(cfg, /branch\.odd/, 'one elsewhere goes');
@@ -2471,6 +2482,29 @@ test('w5616 (review of #2066, F7): a take for a new holder writes the slot\'s gi
   git(['fetch', '-q', 'origin'], wt);
   assert.ok(!fs.existsSync(marker), 'the last holder\'s command did not run');
   assert.equal(git(['rev-parse', '--abbrev-ref', 'feat@{upstream}'], wt), 'origin/feat');
+});
+
+test('w5616 (review of #2135, R1): configText writes a crafted subsection as data, and resetSlotConfig keeps only plain branch names', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfgtext-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cfg = path.join(dir, 'cfg');
+  const odd: [string, string][] = [
+    ['branch.x\\n"] [core] fsmonitor = touch /tmp/PWNED #.remote', 'origin'],
+    ['branch.a\\"b\tc[core].merge', 'refs/heads/a'],
+    ['branch.sandbox/a.b.merge', 'refs/heads/sandbox/a.b'],
+  ];
+  fs.writeFileSync(cfg, configText(odd));
+  const back = spawnSync('git', ['config', '--file', cfg, '--list', '-z'], { encoding: 'utf8', env: GIT_ENV }).stdout.split('\0').filter(Boolean).map((e) => e.split('\n'));
+  assert.deepEqual(back, odd, 'every key reads back as written, and no core key appears');
+  assert.equal(configText([['branch.a\nb.remote', 'origin'], ['branch.a\0b.remote', 'origin'], ['core.bare', 'false']]), '[core]\n\tbare = "false"\n', 'a newline or NUL in a key is left out');
+  for (const b of ['feat', 'sandbox/slot1-w6257', 'a.b', 'w5616-review-f3-f7']) assert.ok(slotBranchName(b), b);
+  for (const b of ['', '@', 'a"b', 'a\\b', 'a b', 'a..b', 'a@{1}', '-a', '/a', 'a/', 'a.', 'a//b', 'a/.b', 'a.lock', 'a~1', 'a:b', 'a\tb']) assert.ok(!slotBranchName(b), JSON.stringify(b));
+  assert.ok(keptUpstream(['branch.feat.remote', 'origin']));
+  assert.ok(keptUpstream(['branch.feat.merge', 'refs/heads/feat']));
+  assert.ok(!keptUpstream(['branch.feat.remote', '/elsewhere']));
+  assert.ok(!keptUpstream(['branch.feat.merge', 'refs/heads/a"b']));
+  assert.ok(!keptUpstream(['branch.x\\n"] [core] fsmonitor = x #.remote', 'origin']));
+  assert.ok(!keptUpstream(['branch.feat.pushremote', 'origin']));
 });
 
 test('w5616 (review of #2066, F3): a peer slot whose checkout the pin warns about is not fetched from; its branch is taken at origin\'s tip', (t) => {
