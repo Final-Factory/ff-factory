@@ -345,6 +345,8 @@ export function useWorkLive(app: AppState, work: readonly WorkItem[], now: numbe
     const holds = app.buildHolds;
     return workLiveAll(work, {
       session: (id) => byId.get(id),
+      // w9032: one spelling of each person, as the server writes them.
+      ...(app.owners ? { people: app.owners } : {}),
       ...(app.room ? { room: app.room } : {}),
       ...(app.agentRoom ? { agentRoom: app.agentRoom } : {}),
       ...(app.heldRoom ? { heldRoom: app.heldRoom } : {}),
@@ -358,7 +360,7 @@ export function useWorkLive(app: AppState, work: readonly WorkItem[], now: numbe
       queueWaits: waits,
       now,
     });
-  }, [app.sessions, app.room, app.agentRoom, app.heldRoom, app.reservedRoom, app.roomFit, app.roomSince, app.roomSlots, app.buildHolds, app.machines, locks, waits, work, now]);
+  }, [app.sessions, app.owners, app.room, app.agentRoom, app.heldRoom, app.reservedRoom, app.roomFit, app.roomSince, app.roomSlots, app.buildHolds, app.machines, locks, waits, work, now]);
 }
 
 /**

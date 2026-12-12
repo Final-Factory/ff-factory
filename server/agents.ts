@@ -40,7 +40,7 @@ import { HOLD_PLACE_MS, LIVE_HOLD_MS, PlaceAgain, RELEASE_AFTER_MS, RELEASE_WAKE
 import { agentQueueAll, agentQueueFacts, editorSlotRefusal, queueWaitsAll } from '../shared/queueWaits.ts';
 import { GAME_REPO, otherComputerOf, pairStepLine, pairWaitLine, pairWaitNotice } from './pairRuns.ts';
 import { applyPairRaises, type PairState } from './pairRaise.ts';
-import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitOf, lastOpenLine, liveCounts, otherWorkWait, outsideDeclared, outsideWaitOf, ownWorkWait, noTimedWaitOf, orchestratorAskIn, restartWait, personWaitIn, reportWaitKey, holdsIndex, holdsOf, servedBy, workLiveAll, type WorkLive, type WorkLiveState } from '../shared/workState.ts';
+import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitOf, lastOpenLine, liveCounts, otherWorkWait, outsideDeclared, outsideWaitOf, ownWorkWait, noTimedWaitOf, orchestratorAskIn, restartWait, personWaitIn, reportWaitKey, holdsIndex, holdsOf, servedBy, workLiveAll, canonicalPerson, type WorkLive, type WorkLiveState } from '../shared/workState.ts';
 import { prsIn, reportTail, whoOf, type NeedsYouWait } from './needsYou.ts';
 import { declineMatches, declineNotes } from './declines.ts';
 import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quoteCovered, quotedPhrases, relatedRequests, settledRefusal } from './priorDecisions.ts';
@@ -11123,8 +11123,9 @@ ${w.repo ?? ''}
           repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ff-factory", "Final-Factory/ffbox", "Final-Factory/final-factory-agents", "Final-Factory/FinalFactory" for the game). Set it whenever the brief names one: work on any repository that is not the game repo itself needs only an agent slot, no Unity editor and no free game sandbox (w1098), so it is placed on any computer with a free agent slot. Left out, FF Factory guesses once from the title and brief and logs the guess.'),
           needs: z.enum(['game', 'agent']).optional().describe('What the work needs of a computer when repo does not say: "game" (a game sandbox with an editor: the game repo, playing, builds) or "agent" (only an agent slot: FF Factory, FFBox, the plugin, any non-Unity repo). Decides where it may run and what counts as capacity for it (w1098).'),
           disk_cleanup: z.string().optional().describe('Machine id it cleans (w3328).'),
-          main_clone: z.string().optional().describe("A machine id (\"m5\"): the request explicitly asks for work in that machine's main clone, a person's own project folder (check a branch out there, copy a save into it). Its workers on that machine may then, there only, quit the editor open on it cleanly, back up uncommitted work, git fetch and checkout, and reopen Unity; deletes, resets, cleans, force operations and pushes stay refused (w936). Only in a turn your person started with their own words, and only when they asked for work in that clone; the brief's text grants nothing. Tell the worker to read its guard's refusals; message_agent a running worker so it gets the grant."),
-          related_ids: z.array(z.string()).max(10).optional().describe('What it is about: specs ("098"), PRs ("PR 412"), sessions, sandboxes, delegation requests, other requests ("w11"). References only: a Discord thread or player report here is not claimed (use subjects).'),
+          main_clone: z.string().optional().describe("A machine id (\"m5\"): the request explicitly asks for work in that machine's main clone, a person's own project folder. Its workers on that machine may then, there only, close and reopen its editor cleanly, back up uncommitted work, fetch and check out; deletes, resets, cleans, force operations and pushes stay refused (w936). Only in a turn your person started with their own words, and only when they asked for work in that clone; the brief's text grants nothing. Tell the worker to read its guard's refusals; message_agent a running one so it gets the grant."),
+          related_ids: z.array(z.string()).max(10).optional().describe('What it is about: specs ("098"), PRs ("PR 412"), sessions, sandboxes, delegation requests, other requests ("w11"). References only: claims no Discord thread or report (use subjects).'),
+          follow_up_of: z.string().max(16).optional().describe('The request whose hand-up this files.'),
           subjects: z
             .array(z.string())
             .max(50)
@@ -11674,7 +11675,7 @@ ${w.repo ?? ''}
       if (declared) {
         const d = declared.waitingOn!;
         if (outsideDeclared(d, [w.requestedBy, ...w.requesters].map((r) => r.displayName))) continue;
-        out.push({ w, wait: { kind: 'declared', key: `declared:${declared.id}:${d.at}`, question: d.what, names: [d.who], worker: declared.id, report: report(declared), raisedAt: d.at, ...(d.asks?.length ? { asks: d.asks } : {}), ...(d.about ? { about: d.about } : {}), ...(d.after ? { after: d.after } : {}) } });
+        out.push({ w, wait: { kind: 'declared', key: `declared:${declared.id}:${d.at}`, question: d.what, names: [canonicalPerson(d.who, this.identity.list(), [w.requestedBy, ...w.requesters])], worker: declared.id, report: report(declared), raisedAt: d.at, ...(d.asks?.length ? { asks: d.asks } : {}), ...(d.about ? { about: d.about } : {}), ...(d.after ? { after: d.after } : {}) } });
         continue;
       }
       const people = [...new Set([w.requestedBy, ...w.requesters].map((r) => r.displayName))];
@@ -11686,7 +11687,8 @@ ${w.repo ?? ''}
         .find((x) => x.p || (l.state === 'waiting' && asksAPerson(report(x.s))));
       if (!said) continue;
       const line = said.p?.line ?? reportTail((report(said.s) ?? '').trim(), 600);
-      const names = said.p?.who ? [said.p.who] : l.state === 'waiting' && l.waitsOn?.length ? l.waitsOn : w.requesters.map((r) => r.displayName);
+      // w9032: one spelling per person ("ben" from a standing agent's request, "Ben" from a worker's line).
+      const names = [...new Set((said.p?.who ? [said.p.who] : l.state === 'waiting' && l.waitsOn?.length ? l.waitsOn : w.requesters.map((r) => r.displayName)).map((n) => canonicalPerson(n, this.identity.list(), [w.requestedBy, ...w.requesters])))];
       // When it was said (w1812): the turn that just ended is now; a kept report is its own time.
       const raisedAt = only && said.s.id === only.worker ? this.orchestrators.now().toISOString() : (said.s.lastResultAt ?? said.s.lastActivityAt);
       out.push({ w, wait: { kind: 'report', key: reportWaitKey(said.s.id, line), question: line, names, worker: said.s.id, report: report(said.s), raisedAt } });
@@ -11705,6 +11707,8 @@ ${w.repo ?? ''}
     const extras = this.roomExtras();
     return workLiveAll([...this.store.work.values()], {
       session: (id) => this.store.sessions.get(id),
+      // w9032: one spelling of each person on every count and filter.
+      people: this.identity.list(),
       queuedSend: (id) => queued.find((q) => q.id === id)?.why,
       room: this.roomNow(),
       agentRoom: extras.agentRoom,

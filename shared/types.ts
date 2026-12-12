@@ -3195,6 +3195,13 @@ export interface WorkHandedUp {
    */
   card?: string;
   /**
+   * w9032 (w8829: "is active: question_for hands on a question it waits on" refused): the person they were handed on to
+   * (update_work question_for): the card and its Waiting on input are theirs from then on (handUpPerson).
+   */
+  for?: Requester;
+  /** w9032: when its card closed with its person's question about it; a card again HAND_UP_CARD_MS after (handUpStep). */
+  cardDeferredAt?: string;
+  /**
    * w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps), or w6581 their orchestrator did
    * (file_follow_ups drop, with a reason quoting the person or naming what made them outdated): nothing is pending after it.
    */
@@ -3517,6 +3524,8 @@ export interface WorkStalled {
   reason: string;
   /** superseded: the finished request that probably covers it. */
   by?: string;
+  /** w9032: blocked: the gates it had when what it waited on stalled, to be Blocked on again once that moves (BlockerWatch). */
+  gates?: WorkBlocker[];
 }
 
 /** Why and how the intake closed a request on its own: its branch or PR merged, or the request it is linked to is done. */

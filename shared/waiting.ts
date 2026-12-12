@@ -283,7 +283,8 @@ export function ownerAnswersFor(
   if (on.some((n) => !ownerNamed(n))) return undefined;
   const meName = owners.find((o) => same(o.userId, me.userId))?.displayName;
   if (on.some((n) => same(n, meName) || same(n, me.userId))) return undefined;
-  return asked.map((r) => r.displayName);
+  // w9032: grouped by this name (WaitingTab), so one spelling per owner: a requester a standing agent recorded as "ben" is Ben.
+  return asked.map((r) => owners.find((o) => same(o.userId, r.userId))?.displayName ?? r.displayName);
 }
 
 /**
@@ -366,7 +367,12 @@ export function onYou(input: OnYouInput): OnYou {
       if (w && askedByItsCard(a, w)) askedOf.add(w.id);
     }
   }
-  const mine = queue.filter((i) => i.mine || askedOf.has(i.w.id));
+  // w9032 (w8954, w8638): a hand-up's card and the viewer's orchestrator's open question about that same request are one
+  // wait: the question shows (it carries the orchestrator's words), the raw "N follow-up requests handed up" card does not.
+  // Answering or closing the question closes the card too (Orchestrators.handUpCardAnswered).
+  const askedAbout = new Set(asks.flatMap((a) => (a.w && !a.closedRequest ? [a.w.id] : [])));
+  const foldedHandUp = (i: WaitingItem) => !!i.live.handUpCard && askedAbout.has(i.w.id) && !i.w.question && !i.w.flag && !(i.w.needsYou && !i.w.needsYou.answered);
+  const mine = queue.filter((i) => (i.mine || askedOf.has(i.w.id)) && !foldedHandUp(i));
   const others = queue.filter((i) => !(i.mine || askedOf.has(i.w.id)));
   const cards: Exclude<OnYouItem, { kind: 'permission' } | { kind: 'delegation' }>[] = [];
   for (const i of mine) {
@@ -384,4 +390,16 @@ export function onYou(input: OnYouInput): OnYou {
   const perms = items.filter((i) => i.kind === 'permission').sort((x, y) => x.at.localeCompare(y.at));
   const dels = items.filter((i) => i.kind === 'delegation').sort((x, y) => x.at.localeCompare(y.at));
   return { items: [...perms, ...dels, ...waitOrder(cards)], queue, others };
+}
+
+/**
+ * w9032: the tab bar with the shown project's badge set to `waiting`, the count its own page works out from the live state
+ * (onYou, the list /api/projects counts too), so the badge moves when cards close rather than at the next minute's poll.
+ * `base` is the page's base path ('' for the hub's own project, "/p/<id>" for another). Undefined: nothing to change.
+ */
+export function tabsWithWaiting<T extends { path: string; waiting?: number }>(tabs: readonly T[] | undefined, base: string, waiting: number): T[] | undefined {
+  const path = base ? `${base}/` : '/';
+  const t = tabs?.find((x) => x.path === path);
+  if (!tabs || !t || (t.waiting ?? 0) === waiting) return undefined;
+  return tabs.map((x) => (x === t ? { ...x, waiting } : x));
 }

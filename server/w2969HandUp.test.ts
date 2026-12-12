@@ -86,7 +86,7 @@ test('w2969: the [follow-ups to file] message carries the line, the report and t
   );
   assert.match(text, /^\[follow-ups to file\] w2194 "Ancient Dragon design"\nIts worker c68864ef wrote 5 follow-up requests to file/);
   assert.match(text, /Ben's newest note on w2194 \(2026-10-28 09:50 UTC\): "Build it in the five stages as designed/);
-  assert.match(text, /request_work, related_ids \["w2194"\]/);
+  assert.match(text, /request_work, follow_up_of "w2194" and related_ids \["w2194"\]/);
   assert.match(text, /If Ben already decided against them, or they are outdated, drop them: file_follow_ups request "w2194" drop true, reason quoting Ben.s words/);
 });
 
