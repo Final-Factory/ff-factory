@@ -10804,11 +10804,31 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const reason = clip(`blocked on ${blockerName(g, this.now().getTime())} (${g.what}): ${why}`, 400);
     const at = this.now().toISOString();
     w.status = 'stalled';
-    w.stalled = { at, kind: 'blocked', reason };
+    w.stalled = { at, kind: 'blocked', reason, gates: gatesOf(w) };
     this.stamp(w, `stalled by the ledger: ${reason}`);
     this.store.putWork(w);
     console.log(`ledger: stalled ${w.id}: ${reason}`);
     this.toPeople(w.requesters, dispatchNotice(w, `stalled: ${reason}. Close it, or reopen it (update_work) once what it waits for is moving again`));
+  }
+
+  /**
+   * w9032: the request(s) a request stalled on (blockerStuck) move again: it is Blocked on them again, not left Stalled with a
+   * reason that quotes their old wait (w8486 read as waiting on lothsahn through w8965's line after w8965 was answered and
+   * ran). Its gates are kept as they were, so the next look clears them when they close. Returns whether it changed it.
+   */
+  blockerMoving(id: string, why: string): boolean {
+    const w = this.store.work.get(id);
+    const gates = w?.stalled?.kind === 'blocked' ? (w.stalled.gates ?? gatesOf(w)) : [];
+    if (!w || w.status !== 'stalled' || !gates.length) return false;
+    const was = w.stalled!.reason;
+    w.status = 'blocked';
+    w.stalled = undefined;
+    w.blocked = gates[0];
+    w.alsoBlocked = gates.length > 1 ? gates.slice(1) : undefined;
+    this.stamp(w, `blocked again, no longer stalled: what it waits on moves again (${clip(why, 200)}); it was stalled: ${clip(was, 160)} (w9032)`);
+    this.store.putWork(w);
+    console.log(`ledger: ${w.id} blocked again: ${clip(why, 160)} (w9032)`);
+    return true;
   }
 
   /**

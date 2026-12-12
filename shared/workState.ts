@@ -1227,11 +1227,15 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // Its last report says a person must act (w691, the backstop): the check-in it set does not make it Working. A job
   // still running (CI, a build) does: work goes on meanwhile.
   const people = team;
+  // w9032 (w8486): blocked only on other requests since after a worker's report, that report's person-wait is spent: the
+  // request was handed on to wait for them (blocked_on, decide_work block), so it is Blocked, never Waiting on that person.
+  const gatedSince = w.status === 'blocked' && gates.length && gates.every((g) => g.kind === 'request') ? Math.max(...gates.map((g) => Date.parse(g.at) || 0)) : 0;
+  const spent = (s: SessionInfo) => gatedSince > 0 && reportAt(s) <= gatedSince;
   const said = mine
     .map((s) => ({ s, p: personWaitIn(s.lastResult, w.id, people) }))
     .find((x) => {
       // w1841: a line that waits on the reporter or a player is theirs (outsider, below), not a person's of the team.
-      if (!x.p || outsideWaitOf(x.p.line, people)) return false;
+      if (!x.p || outsideWaitOf(x.p.line, people) || spent(x.s)) return false;
       // w1812: the same line on another request this worker holds is the same question.
       const share = questionShareKey(reportWaitKey(x.s.id, x.p.line));
       const others = heldWith(x.s).filter((o) => {
@@ -1312,7 +1316,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   }
   if (coming) return withMachines({ state: 'working', why: `${coming.a.state === 'stopped' ? `${coming.s.id} stopped until its ${coming.a.resumes}` : `${coming.s.id} between turns: ${coming.a.waitsOn}`}${sharedWith([coming.s])}` }, [coming.s]);
 
-  const decide = serving.find((s) => asksAPerson(s.lastResult) && stands(reportAt(s), names(w.requesters), (s.lastResult ?? '').trim().slice(-600)));
+  const decide = serving.find((s) => !spent(s) && asksAPerson(s.lastResult) && stands(reportAt(s), names(w.requesters), (s.lastResult ?? '').trim().slice(-600)));
   if (decide) {
     const line = askingLine(decide.lastResult);
     return { state: 'waiting', why: `${decide.id} stopped asking for a decision${line ? `: "${line}"` : ''}`, waitsOn: names(w.requesters), worker: decide.id };

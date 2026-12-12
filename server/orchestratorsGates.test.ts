@@ -272,6 +272,37 @@ test('w754: a gate that stalls stalls the request, naming that gate; one closed 
   assert.deepEqual([w4.blocked, w4.alsoBlocked], [undefined, undefined]);
 });
 
+test('w9032: a request stalled because the request it waits on stalled is Blocked on it again once that one moves, never left Waiting on a person', async (t) => {
+  const { store, agents, o, dispatcher, call } = setup(t);
+  agentsRoom(agents, []);
+  putRequests(store, [{ id: 'w1', status: 'active' }, { id: 'w2', status: 'active' }, { id: 'w3' }]);
+  await call(dispatcher().info, 'decide_work', { id: 'w3', action: 'block', note: 'x', blockers: [{ kind: 'request', ref: 'w1', what: 'w1 first' }, { kind: 'request', ref: 'w2', what: 'w2 first' }] });
+  const watch = new BlockerWatch({ store, orchestrators: o });
+  store.work.get('w2')!.status = 'stalled';
+  store.work.get('w2')!.stalled = { at: T0, kind: 'idle', reason: 'no activity for 24 hours; its worker said: w2: still open: waiting on lothsahn to pick' };
+  await watch.tick();
+  assert.equal(store.work.get('w3')!.status, 'stalled');
+  assert.deepEqual(store.work.get('w3')!.stalled!.gates!.map((g) => g.ref), ['w1', 'w2'], 'the stall keeps the gates it had');
+  // w2 is answered and resumed: w3 waits on it again, on both its gates.
+  store.work.get('w2')!.status = 'active';
+  store.work.get('w2')!.stalled = undefined;
+  await watch.tick();
+  const w3 = store.work.get('w3')!;
+  assert.equal(w3.status, 'blocked');
+  assert.equal(w3.stalled, undefined);
+  assert.deepEqual([w3.blocked?.ref, w3.alsoBlocked?.map((g) => g.ref)], ['w1', ['w2']]);
+  assert.match(w3.log.at(-1)!, /blocked again, no longer stalled.*\(w9032\)/);
+  const live = agents.workLive().get('w3')!;
+  assert.notEqual(live.state, 'waiting', live.why);
+  // While w2 is still stalled, nothing moves.
+  store.work.get('w2')!.status = 'stalled';
+  store.work.get('w2')!.stalled = { at: T0, kind: 'idle', reason: 'idle' };
+  await watch.tick();
+  assert.equal(store.work.get('w3')!.status, 'stalled');
+  await watch.tick();
+  assert.equal(store.work.get('w3')!.status, 'stalled', 'still stalled while w2 is');
+});
+
 test('w754: a worker whose request waits only on a PR and another request calls blocked_on: Blocked, its check-in cancelled, no polling; cancel_wake and decide_work block cancel check-ins too; the gates clear one by one and resume it', async (t) => {
   const { store, machines, agents, o, dispatcher, call, heard } = await setupOnMachine(t);
   agentsRoom(agents, ['pc']);

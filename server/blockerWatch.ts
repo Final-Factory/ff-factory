@@ -88,7 +88,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 
 export interface BlockerWatchDeps {
   store: Store;
-  orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
+  orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
     Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
@@ -508,6 +508,17 @@ export class BlockerWatch {
         this.d.orchestrators.noteReadPaused?.(ref, f ? `paused: GitHub's rate limit refused the read of ${ref} (${f.why}); FF Factory keeps waiting and reads it again when the limit refills` : undefined);
       }
       const facts = this.facts(ci, pr, health);
+      // w9032: a request the ledger stalled because a request it waits on stalled (blockerStuck) is Blocked on it again once
+      // that one moves: w8486 sat Stalled, read as waiting on lothsahn through w8965's old "waiting on lothsahn to pick" line,
+      // after lothsahn answered w8965 and it ran again. Only request gates: theirs is the only stall that can end so.
+      for (const w of this.d.store.work.values()) {
+        if (w.status !== 'stalled' || w.stalled?.kind !== 'blocked') continue;
+        const gates = w.stalled.gates ?? gatesOf(w);
+        if (!gates.length || !gates.every((g) => g.kind === 'request')) continue;
+        const verdicts = gates.map((g) => blockerVerdict(g, facts, w.id));
+        if (verdicts.some((v) => v.state === 'stuck' || v.state === 'decide')) continue;
+        if (this.d.orchestrators.blockerMoving(w.id, verdicts.map((v) => v.why).join('; '))) did.set(w.id, `moving: ${verdicts.map((v) => v.why).join('; ')}`);
+      }
       for (const [id, why] of this.oneWakePerPr(blocked, facts)) did.set(id, why);
       // w7760: a request that left Blocked by any route forgets the incident its log named.
       for (const id of this.incidentNoted.keys()) if (!blocked.some((w) => w.id === id)) this.incidentNoted.delete(id);

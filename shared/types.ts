@@ -3517,6 +3517,8 @@ export interface WorkStalled {
   reason: string;
   /** superseded: the finished request that probably covers it. */
   by?: string;
+  /** w9032: blocked: the gates it had when what it waited on stalled, to be Blocked on again once that moves (BlockerWatch). */
+  gates?: WorkBlocker[];
 }
 
 /** Why and how the intake closed a request on its own: its branch or PR merged, or the request it is linked to is done. */
