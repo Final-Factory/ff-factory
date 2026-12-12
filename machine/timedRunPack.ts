@@ -126,6 +126,34 @@ export interface TimedRunCall {
   key?: string;
   /** w2928: answer the agent within this long of the call's start, the sending going on behind (default ANSWER_WITHIN_MS). */
   answerWithinMs?: number;
+  /** w9066: the waits between tries of a failed run's abort, while the portal cannot be reached (default ABORT_RETRY_MS). */
+  abortRetryMs?: readonly number[];
+}
+
+/**
+ * w9066: a failed sending tells the portal through the same portal that may be down. On 2026-12-12 beast's piece uploads
+ * for tr_8f9cfc171f failed with HTTP 502 while the portal was unreachable (09:56Z to about 10:15Z); the one abort call failed
+ * too, and the run sat "uploading" in timed_place status for hours. The abort is tried again on these waits (about 48 min).
+ */
+export const ABORT_RETRY_MS: readonly number[] = [30_000, 60_000, 120_000, 300_000, 600_000, 600_000, 600_000, 600_000];
+
+/** Tell the portal a run's sending failed, trying again while it cannot be reached; a refusal it answers ends the tries. */
+export async function abortRun(c: TimedRunCall, a: Record<string, unknown>): Promise<void> {
+  const waits = c.abortRetryMs ?? ABORT_RETRY_MS;
+  for (let i = 0; ; i++) {
+    try {
+      await c.rpc({ phase: 'abort', ...a });
+      if (i) c.log?.(`timed_run ${String(a.runId)}: the portal was told of the failed sending on try ${i + 1}`);
+      return;
+    } catch (e) {
+      const msg = (e as Error).message;
+      if (/no such timed run/.test(msg) || i >= waits.length) {
+        c.log?.(`timed_run ${String(a.runId)}: could not tell the portal (try ${i + 1}): ${msg}`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, waits[i]));
+    }
+  }
 }
 
 /**
@@ -246,7 +274,8 @@ export async function timedRunFromMachine(c: TimedRunCall): Promise<string> {
   const wait = Math.max(0, startedAt + (c.answerWithinMs ?? ANSWER_WITHIN_MS) - Date.now());
   const first = await Promise.race([work, new Promise<typeof late>((resolve) => (timer = setTimeout(() => resolve(late), wait)))]).catch(async (e: Error) => {
     // Failed while the agent still waits: the portal forgets the run quietly, the agent gets the error as before
-    await c.rpc({ phase: 'abort', runId: plan.runId, error: e.message }).catch(() => undefined);
+    // w9066: the agent has the error, but an abort the portal never got left the run "uploading": told in the background
+    void abortRun(c, { runId: plan.runId, error: e.message });
     throw e;
   }).finally(() => clearTimeout(timer));
   if (first !== late) return first;
@@ -256,7 +285,7 @@ export async function timedRunFromMachine(c: TimedRunCall): Promise<string> {
     (e: Error) => {
       c.log?.(`timed_run ${plan.runId}: sending failed after its call answered: ${e.message}`);
       // The portal fails the run and tells the worker why (its call answered long ago)
-      void c.rpc({ phase: 'abort', runId: plan.runId, error: e.message, tell: true }).catch((e2: Error) => c.log?.(`timed_run ${plan.runId}: could not tell the portal: ${e2.message}`));
+      void abortRun(c, { runId: plan.runId, error: e.message, tell: true });
     },
   );
   const minutes = Math.round((Date.now() - startedAt) / 60_000);

@@ -495,11 +495,16 @@ export function siblingWaitOf(line: string, siblings: readonly { id: string; nam
   return undefined;
 }
 
-/** w1841 (a): "waiting on BEAST's bench lock", "waits on the beast timed-run lock": the machine named, or '' for its own. */
-const BENCH_WAIT = /\b(?:waiting|waits|wait) (?:for|on) (?:the |a )?(?:(\w+)(?:'s)? )?(?:bench(?:[- ]lock| queue)|timed[- ]runs?(?:[- ]lock)?)\b/i;
+/**
+ * w1841 (a): "waiting on BEAST's bench lock", "waits on the beast timed-run lock", "waiting on the bench lock on beast": the
+ * machine named, or '' for its own. w9066: a wait on one timed run by its id ("waiting on timed run tr_bb9d7d3ff0 on
+ * lothdesktop", w8831's worker on beast, 2026-12-12) is a wait for that run's result, which FF Factory delivers by itself:
+ * no bench lock wait, and never one on the worker's own computer (it was told "beast's bench lock is free" five times).
+ */
+const BENCH_WAIT = /\b(?:waiting|waits|wait) (?:for|on) (?:the |a )?(?:(\w+)(?:'s)? )?(?:bench(?:[- ]lock| queue)|timed[- ]runs?(?:[- ]lock)?)\b(?! tr_)(?: on (?!(?:the|a|an|its|my|this|that)\b)(\w+))?/i;
 export function benchWaitOf(line: string): string | undefined {
   const m = BENCH_WAIT.exec(line);
-  return m ? (m[1] ?? '').toLowerCase() : undefined;
+  return m ? (m[1] ?? m[2] ?? '').toLowerCase() : undefined;
 }
 
 /** w1841 (d): "waiting on the orchestrator to run the two-machine check": a wait on the orchestrator or the dispatcher. */
