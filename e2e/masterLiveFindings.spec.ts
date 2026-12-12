@@ -337,6 +337,45 @@ test.describe('the All projects view: what the live probe found', () => {
       expect(await arrowsTakeNoRoom(page, strip)).toEqual(atRest);
     });
 
+    test("w8988: a sliver of a tab left beside the arrow at the bar's end is covered, a wider part is not", async ({ page }) => {
+      await signIn(page, JUGGLER, JUGGLER_PASSWORD);
+      await tabsOf(page);
+      await reads(page);
+      await openHub(page);
+      await expect(tab(page, 'wingman')).toBeAttached();
+      const strip = await phoneBar(page);
+      // The live phone's case: the bar's end leaves 18 px of All projects beside the 28 px arrow (452 px of tabs in 390).
+      const widths = (last: number) =>
+        page.addStyleTag({
+          content: `[data-testid="project-tab-all"]{width:100px !important}${['final-factory', 'lens-scout'].map((id) => `[data-testid="project-tab-${id}"]{width:110px !important}`).join('')}[data-testid="project-tab-wingman"]{width:${last}px !important}`,
+        });
+      await widths(110);
+      await expect(strip).not.toHaveAttribute('data-cover', /.*/);
+      await press(strip, more(page));
+      await expect(earlier(page)).toBeVisible();
+      await expect(strip).toHaveAttribute('data-cover', '');
+      const e = await rect(earlier(page));
+      const all = await rect(tab(page, 'all'));
+      const seen = right(all) - right(e);
+      expect(seen).toBeGreaterThan(10);
+      expect(seen).toBeLessThan(32);
+      // What stands over the sliver is the arrow's own cover, not the tab: no letter or lit edge shows there.
+      const over = await page.evaluate(
+        ([x, y]) => document.elementFromPoint(x, y)?.closest('[data-testid]')?.getAttribute('data-testid'),
+        [right(e) + seen / 2, all.y + all.height / 2],
+      );
+      expect(over).toBe('project-tabs-earlier');
+      expect((await rect(tab(page, 'final-factory'))).x).toBeGreaterThan(right(all));
+      // Back at the start no cover is left.
+      await press(strip, earlier(page));
+      await expect(strip).not.toHaveAttribute('data-cover', /.*/);
+      // A wider part (a shorter last tab: 68 px of All projects beside the arrow at the end) is a name, and stays in sight.
+      await widths(60);
+      await press(strip, more(page));
+      await expect(earlier(page)).toBeVisible();
+      await expect(strip).not.toHaveAttribute('data-cover', /.*/);
+    });
+
     test('a longer bar: a press stops at a tab\'s edge, and the current tab is brought clear of the arrows', async ({ page }) => {
       const gear = page.getByTestId('portal-settings-open');
       await signIn(page, ADMIN, ADMIN_PASSWORD);
