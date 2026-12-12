@@ -439,18 +439,19 @@ plain "Answer concisely." control (n=10, claude-opus-5-5); "Skill itself does no
 tokens"; outside A/Bs -8.5% of output (JetBrains, 86 tasks) and -8% on top of a CLAUDE.md that already asks for terse replies. We do
 not vendor it: its rule file is about 4.7k characters, read again on every call, for a cut a few lines of our own make.
 
-### Terse prose between tool calls, a pilot
+### Terse prose between tool calls, a pilot (ended)
 
-`server/terseProse.ts` appends a short rule (`TERSE_PROSE_RULE`, under 600 characters) to the system prompt of a share of worker
-sessions: nothing between routine tool calls, one short line when something must be said, ids and errors exact; reports, PR
-descriptions, commits, DONE and still-open lines and anything a person reads stay plain English. Its heading, `## Between tool calls
-(pilot)`, marks a pilot session in a transcript (the `prompt_snapshot` record). The share is `worker.terseProsePilotPercent`
-(default 50, set_app_config; 0 off), by a hash of the session id drawn apart from the compaction pilot's, so the two can be read apart.
-It reaches a session when its process next starts. To check it: pilot against control on sessions started after the deploy, tokens
-per call, history growth per call, output and thinking tokens, and whether the requests finished and how their reports read:
-`python scripts/history-compare.py --since <deploy time> --reports 10` on each worker machine. Before the pilot (beast, 62 worker
-sessions of 2026-10-15..18, measured): 322k context a call, growth 1,510 tokens a call, output 587 a call (thinking 209), text between
-tool calls 30 characters a call (22% of calls write any), reports 1,877 characters.
+From 2026-10-18 to 2026-12-12 a rule of under 600 characters (`## Between tool calls (pilot)`: nothing between routine tool
+calls, one short line when something must be said) went into half of worker sessions' system prompts, chosen by a hash of the
+session id (`terse:` + id; `worker.terseProsePilotPercent`, default 50). Before the pilot (beast, 62 worker sessions of
+2026-10-15..18, measured): 322k context a call, growth 1,510 tokens a call, output 587 a call (thinking 209), text between tool
+calls 30 characters a call (22% of calls write any), reports 1,877 characters.
+
+The result (w8978, measured from spend_export's turns view, 2026-11-26..12-09, 2,683 worker sessions and 13,010 turns, split by
+that hash): the terse arm cost $1.60 a turn (bootstrap 95% range 1.50-1.70), the control arm $1.49 (1.38-1.61); output 20.9k
+against 19.9k tokens a turn; median session $2.86 against $2.68. No saving shows. lothsahn, 2026-12-12: "For w8978 Q6, end the
+terse-prose pilot and delete the rule". The rule, its setting and `server/terseProse.ts` are gone; `terse:` marks in older
+transcripts and `scripts/history-compare.py` stay for reading those.
 
 ## Workers compact (w1469)
 

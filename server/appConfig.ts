@@ -216,8 +216,6 @@ export const SETTABLE_KEYS = [
   'worker.earlyCompactPilotPercent',
   'worker.earlyCompactAtTokens',
   'worker.earlyCompactMidTurnTokens',
-  // The share of workers that write terse prose between tool calls (w1480, server/terseProse.ts).
-  'worker.terseProsePilotPercent',
   // The share of workers nudged to hand a long read/search chain to a subagent (w2014, server/readChain.ts).
   'worker.readChainPilotPercent',
   // The share of requests whose green PRs FF Factory merges itself, filing the report the worker left (w2045, server/mergeOnGreen.ts).
@@ -833,7 +831,6 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'worker.compactPilotPercent':
     case 'worker.earlyCompactPilotPercent':
-    case 'worker.terseProsePilotPercent':
     case 'worker.readChainPilotPercent':
     case 'worker.mergeOnGreenPilotPercent':
     case 'worker.freshAfterMergePilotPercent': {
@@ -1370,7 +1367,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'machines.cleanup.staleOutput') cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, staleOutput: v as Partial<StaleOutputSettings> | undefined } };
   else if (key === 'hostGuard.cleanup.ageRules') cfg.hostGuard.cleanup.ageRules = (v as { path: string; olderThanDays: number }[] | undefined) ?? [];
   else if (key === 'orchestrator.compactAtTokens') cfg.orchestrator = { ...cfg.orchestrator, compactAtTokens: v as number | undefined };
-  else if (key === 'worker.compactAtTokens' || key === 'worker.compactBeforeWaitTokens' || key === 'worker.compactPilotPercent' || key === 'worker.earlyCompactPilotPercent' || key === 'worker.earlyCompactAtTokens' || key === 'worker.earlyCompactMidTurnTokens' || key === 'worker.terseProsePilotPercent' || key === 'worker.readChainPilotPercent' || key === 'worker.freshAfterMergePilotPercent' || key === 'worker.mergeOnGreenPilotPercent') cfg.worker = { ...cfg.worker, [key.slice('worker.'.length)]: v as number | undefined };
+  else if (key === 'worker.compactAtTokens' || key === 'worker.compactBeforeWaitTokens' || key === 'worker.compactPilotPercent' || key === 'worker.earlyCompactPilotPercent' || key === 'worker.earlyCompactAtTokens' || key === 'worker.earlyCompactMidTurnTokens' || key === 'worker.readChainPilotPercent' || key === 'worker.freshAfterMergePilotPercent' || key === 'worker.mergeOnGreenPilotPercent') cfg.worker = { ...cfg.worker, [key.slice('worker.'.length)]: v as number | undefined };
   // Live: each worker's launch spec reads it when its session starts (agents.ts machineSandboxSpec, standing.ts).
   else if (key === 'worker.effort') cfg.worker = { ...cfg.worker, effort: (v as Config['worker']['effort'] | undefined) ?? DEFAULT_WORKER_EFFORT };
   else if (key === 'orchestrator.compactAtTurnUsd') cfg.orchestrator = { ...cfg.orchestrator, compactAtTurnUsd: v as number | undefined };
