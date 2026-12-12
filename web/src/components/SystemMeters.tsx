@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { noSessionLimit, type AccountUsage, type AppState, type CleanupSummary, type HostHealth, type HostStats, type OtherProjectCount, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
+import { noSessionLimit, type AccountUsage, type AgyPlan, type AppState, type CleanupSummary, type HostHealth, type HostStats, type OtherProjectCount, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
 import { resetClock, resetText, resetWhen } from '../../../shared/resetText';
 import { unitySlotsLine } from '../../../shared/fleet';
+import { agyPlanView } from '../../../shared/agyPlanView';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
 import { memUsed as memUsedOf } from '../../../shared/stats';
 import { fmtBytes, fmtClock, fmtCost, fmtRelative, lsGet, lsSet, useNow } from '../util';
@@ -145,12 +146,12 @@ export function SystemFooter({ app }: { app: AppState }) {
   const short = (label: string) => label.replace(/^Weekly\s+/i, '').replace(/^Session \(5 h\)$/i, '5h');
   const Val = ({ pct, children, warn, crit, lvl }: { pct: number; children: ReactNode; warn?: number; crit?: number; lvl?: Lvl }) => <b className={`lvl-${lvl ?? level(pct, warn, crit)}`}>{children}</b>;
   const vram = gpuPct(sys);
-  const hasPlan = !!app.usage || !!app.accounts?.length;
+  const hasPlan = !!app.usage || !!app.accounts?.length || !!app.antigravity?.length;
   return (
     <div className={`sys-foot${open ? ' open' : ''}${many ? ' many' : ''}`}>
       {open && (
         <div className="sys-sheet-head" data-testid="sys-sheet-head">
-          <span className="sys-sheet-title">Computers &amp; Claude usage</span>
+          <span className="sys-sheet-title">Computers &amp; plan usage</span>
           <button className="sys-close" onClick={toggle} aria-label="Close the meters" title="Close the meters">
             <Icon name="x" size={14} />
           </button>
@@ -160,6 +161,7 @@ export function SystemFooter({ app }: { app: AppState }) {
         <div className="sys-detail">
           {hasPlan && <UsageRefresh />}
           {app.accounts ? <PlanList rows={planRows(app, now)} now={now} /> : app.usage && <PlanMeters usage={app.usage} />}
+          {!!app.antigravity?.length && <AgyPlans plans={app.antigravity} now={now} />}
           {many ? (
             <MachineTable computers={computers} providers={providers} health={app.host?.health} />
           ) : (
@@ -167,7 +169,7 @@ export function SystemFooter({ app }: { app: AppState }) {
           )}
         </div>
       )}
-      <button className="sys-toggle" onClick={toggle} aria-expanded={open} title={many ? 'Every computer and Claude account. Tap for the meters.' : `${sys.cpuModel} · ${sys.cpuCount} threads. Tap for the meters.`}>
+      <button className="sys-toggle" onClick={toggle} aria-expanded={open} title={many ? 'Every computer, Claude account and Antigravity sign-in. Tap for the meters.' : `${sys.cpuModel} · ${sys.cpuCount} threads. Tap for the meters.`}>
         <span className="sys-cells">
             {many && computers.map((c) => <MiniBars key={c.name} c={c} />)}
             {many && providers.map((l) => <ProviderMiniBars key={l.p.id} l={l} />)}
@@ -677,6 +679,42 @@ function PlanMeters({ usage: u }: { usage?: PlanUsage }) {
         Claude {u.plan ?? 'plan'} · {asOf}
         {u.source ? ` · from ${u.source}` : ''}
       </div>
+    </div>
+  );
+}
+
+/**
+ * w9018: each Antigravity CLI sign-in's plan (Gemini 4 Neon on agy) under the Claude accounts: its 5-hour and weekly windows
+ * per quota group as `agy usage` printed them at its last check, "unknown" where the check read none, and the agents on it.
+ */
+function AgyPlans({ plans, now }: { plans: AgyPlan[]; now: number }) {
+  return (
+    <div className="meters agy-plans" data-testid="agy-plans">
+      <div className="plan-refresh-title">Antigravity (Gemini)</div>
+      {plans.map((p) => {
+        const v = agyPlanView(p);
+        return (
+          <div key={v.name} className="agy-plan" data-testid={`agy-${v.name}`}>
+            <div className="acct-head">
+              <span className="acct-label">{v.name}</span>
+              <span className="acct-agents">{v.sub}</span>
+            </div>
+            {v.groups.map((g) => (
+              <div key={g.name} className="agy-group" data-testid={`agy-group-${g.name}`}>
+                <div className="agy-group-name">{g.name}</div>
+                <div className="plan-grid">
+                  {g.meters.map((m) => (
+                    <Meter key={m.label} label={m.label} pct={m.pct ?? 0} value={m.value} title={`${g.name} ${m.label}: ${m.pct === undefined ? 'unknown' : `${m.value} used`}. ${resetText(m.resetsAt, now)}`} note={m.resetsAt ? (Date.parse(m.resetsAt) <= now ? 'reset since the check' : `resets ${localTime(m.resetsAt, now)}`) : undefined} />
+                  ))}
+                </div>
+              </div>
+            ))}
+            {v.unknown && <div className="plan-asof agy-unknown">{v.unknown}</div>}
+            {v.error && <div className="plan-asof acct-spent" title={v.error}>{v.error}</div>}
+            <div className="plan-asof">{v.checkedAt ? `checked ${fmtRelative(new Date(v.checkedAt).toISOString(), now)}` : 'not checked yet'}</div>
+          </div>
+        );
+      })}
     </div>
   );
 }

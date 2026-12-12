@@ -1948,6 +1948,15 @@ keeps what it shows (the plan and the quota lines) and the account's email; at s
 word (`agy -p ... --output-format json`) and keeps which model answered. When agy refreshed the token, the new files replace
 the sealed ones (a vault rotate). system_status shows one line per sign-in, or a `WARNING:` when agy says to sign in again.
 
+**On the usage sheet** (w9018): the sidebar's "Computers & plan usage" sheet lists each sign-in under the Claude accounts, as
+"Antigravity (Gemini)": per quota group a 5-hour and a weekly bar of the share used, with its reset time, whose sign-in it is,
+how many of the portal's agents run on it now (sessions whose account is `agy:<its fingerprint>`), and when it was checked.
+agy 1.5.23 prints the lines as "Gemini Models Weekly Limit Remaining 83% 2026-12-17T05:36:48Z" (measured: the hub's check of
+agy-ben, 2026-12-11); `parseAgyUsage` turns remaining into used. A window it cannot read shows "unknown", and a sign-in with
+no readable quota says why (not checked yet, the check failed, or no quota lines). The figures are as of the last check
+(daily); "Refresh usage" also runs every sign-in's check (`agy usage` only, no prompt). The email and the files never reach
+the browser.
+
 **Next step toward running agents on it** (not built): an agy runtime for one role. At launch it restores the entry's files
 into the worker's HOME with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, runs `agy -p` headless, and writes refreshed files back.
 It touches `eligible`/`forRun` (an `antigravity` entry for that runtime's runs only), `server/launch.ts` and

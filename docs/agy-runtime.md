@@ -50,7 +50,7 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 - **Reads are not asked about.** agy's default mode (`toolPermission: request-review`) asks only before writes, shell commands, web access and MCP tools. So the portal's read fences (secretGuard on Read) do not see agy's own file reads. agy's own rule still applies: it does not read outside the workspace (`allowNonWorkspaceAccess` is false by default), and shell commands, the usual way out, are guarded.
 - **A refusal's reason.** ACP has no field for it. agy learns only that the tool was rejected. The reason is shown in the portal's transcript.
 - **Claude Code's transcript file.** agy keeps its own. There is no transcript seal (w5563), no tool-schema refresh on resume (w2626), and no rebuild of the tally from a Claude transcript. The portal's own transcript of the chat is kept as usual.
-- **Tokens and cost.** ACP reports context size and, when it has one, a cost. It reports no per-turn input/output counts. A Google AI plan has a quota, not a price per token, so spend shows US$0 and no tokens. The quota is read with `agy usage` by the daily sign-in check (agyAccounts.ts).
+- **Tokens and cost.** ACP reports context size and, when it has one, a cost. It reports no per-turn input/output counts. A Google AI plan has a quota, not a price per token, so spend shows US$0 and no tokens. The quota is read with `agy usage` by the daily sign-in check (agyAccounts.ts) and shown on the usage sheet (w9018, docs/vault.md section 16).
 - **Rate limits.** agy sends no `rate_limit_event`, so the token switch and pool caps do not apply to agy runs. When agy refuses for quota, the turn ends in an error with agy's words.
 - **Claude Code only features.**
   - Subagents (Task)

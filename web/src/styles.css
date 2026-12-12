@@ -10736,3 +10736,26 @@ a.wc-pr:hover {
     min-height: 44px;
   }
 }
+
+/* w9018: the Antigravity sign-ins under the Claude accounts on the usage sheet. */
+.agy-plans {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.agy-plan {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+
+.agy-plan .plan-asof {
+  text-align: left;
+}
+
+.agy-group-name {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  margin-bottom: 2px;
+}

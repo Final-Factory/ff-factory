@@ -24,7 +24,7 @@ import {
   type VaultEntryMeta,
 } from "./vault.ts";
 import { PINNED_AGY } from "./uvGhPin.ts";
-import type { AgyAccountHealth, AgySignInView } from "../shared/types.ts";
+import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter } from "../shared/types.ts";
 
 export const AGY_CHECK_EVERY_MS = 24 * 60 * 60_000;
 export const AGY_SIGNIN_TTL_MS = 15 * 60_000;
@@ -428,10 +428,51 @@ export function readPrintJson(out: string): { model?: string; reply?: string } {
   return { ...(model ? { model } : {}), ...(reply ? { reply } : {}) };
 }
 
+const WINDOW =
+  /^(.*?)\s*\b(weekly|five[\s-]*hours?|5[\s-]*h(?:ours?)?)\b(?:\s*limit)?\b(.*)$/i;
+const PCT = /(\d{1,3}(?:\.\d+)?)\s*%/;
+const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/;
+
+/**
+ * w9018: `agy usage`'s quota lines as meters. agy 1.5.23 prints one line per group and window (measured on the hub, the
+ * daily check of agy-ben, 2026-12-11): "Gemini Models Weekly Limit Remaining 83% 2026-12-17T05:36:48Z", "Gemini Models Five
+ * Hour Limit Remaining 90% 2026-12-11T23:13:26Z", "Claude and GPT models Weekly Limit Remaining 100%". The share is what
+ * remains unless the line says "used"; the meter holds the share used, as the Claude meters do. Table rules and column bars
+ * are ignored; a line without a window and a percent is not a meter, so a format agy changes reads as no quota, not a wrong one.
+ */
+export function parseAgyUsage(lines: string[]): AgyQuotaGroup[] {
+  const groups = new Map<string, AgyQuotaGroup>();
+  for (const raw of lines) {
+    const line = raw.replace(/[│┃|║]/g, " ").replace(/\s+/g, " ").trim();
+    const w = WINDOW.exec(line);
+    const pct = PCT.exec(line);
+    if (!w || !pct) continue;
+    const name = w[1].replace(/[\s:,-]+$/, "").trim() || "Plan";
+    const weekly = /^weekly$/i.test(w[2]);
+    const n = Math.max(0, Math.min(100, Number(pct[1])));
+    const used = /\bused\b/i.test(line) && !/\bremaining\b|\bleft\b/i.test(line);
+    const reset = ISO.exec(line)?.[0];
+    const at = reset ? Date.parse(reset) : NaN;
+    const meter: UsageMeter = {
+      label: `${name} ${weekly ? "weekly" : "5-hour"}`,
+      percent: used ? n : 100 - n,
+      ...(Number.isFinite(at) ? { resetsAt: new Date(at).toISOString() } : {}),
+    };
+    const key = name.toLowerCase();
+    const g = groups.get(key) ?? { group: name };
+    if (weekly) g.weekly ??= meter;
+    else g.fiveHour ??= meter;
+    groups.set(key, g);
+  }
+  return [...groups.values()];
+}
+
 /** The daily check of every Antigravity CLI sign-in in the vault. */
 export class AgyAccounts {
   private readonly health = new Map<string, AgyAccountHealth>();
   private readonly seen = new Map<string, string>();
+  /** w9018: every fingerprint each sign-in had in this process: a session keeps the one it started on after a refresh rotates it. */
+  private readonly prints = new Map<string, Set<string>>();
   private timer?: ReturnType<typeof setInterval>;
   private busy = false;
   readonly runner: AgyRunner;
@@ -469,8 +510,12 @@ export class AgyAccounts {
   }
 
   private base(e: VaultEntryMeta): AgyAccountHealth {
+    const seen = this.prints.get(e.name) ?? new Set<string>();
+    seen.add(e.fingerprint);
+    this.prints.set(e.name, seen);
     return {
       name: e.name,
+      fingerprint: e.fingerprint,
       checkedAt: 0,
       ok: false,
       ...(e.owner ? { owner: e.owner } : {}),
@@ -531,6 +576,8 @@ export class AgyAccounts {
         .map((l) => l.trim())
         .filter(Boolean);
       h.usage = lines.slice(0, 20);
+      const quota = parseAgyUsage(h.usage);
+      if (quota.length) h.quota = quota;
       if (u.code !== 0 || /sign in|not logged|not signed/i.test(u.out)) {
         h.error = `agy usage: ${lines.slice(-2).join(" ").slice(0, 200) || `exit ${u.code}`}`;
         return h;
@@ -583,6 +630,31 @@ export class AgyAccounts {
       // a throw here was an unhandled rejection that lost the check's result
       if (home && !rmQuietly(home)) this.d.log?.(`agy sign-in check: could not remove its private home ${path.basename(home)} yet`);
     }
+  }
+
+  /**
+   * w9018: each sign-in for the usage sheet: its last check's quota and the portal's agents on it, by the account key their
+   * process started on (`agy:<fingerprint>`, server/usage.ts accountKeyOf). Nothing that names the Google account or opens it.
+   */
+  plans(
+    sessions: { id: string; source: string; live: boolean }[],
+  ): AgyPlan[] {
+    return this.list().map((h) => {
+      const fps = this.prints.get(h.name) ?? new Set<string>();
+      const on = sessions.filter(
+        (s) => s.source.startsWith("agy:") && fps.has(s.source.slice(4)),
+      );
+      return {
+        name: h.name,
+        ...(h.owner ? { owner: h.owner } : {}),
+        checkedAt: h.checkedAt,
+        ok: h.ok,
+        ...(h.error ? { error: h.error } : {}),
+        ...(h.quota ? { quota: h.quota } : {}),
+        sessionIds: on.map((s) => s.id),
+        live: on.filter((s) => s.live).length,
+      };
+    });
   }
 
   statusLines(): string[] {

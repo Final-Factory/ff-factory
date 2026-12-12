@@ -1798,6 +1798,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     host: hostNow,
     usage: usage.usage,
     accounts,
+    antigravity: agyAccounts.plans(sessionSources()),
     machineStats,
     orchestratorId: mine.info.id,
     ...(portalMine ? { portalOrchestratorId: portalMine.info.id } : {}),
@@ -2652,6 +2653,8 @@ route('GET', '/api/spend/report', async (_r, _m, url) => {
 // readings; a token Claude still refuses is marked again at its next refusal (docs/vault.md "When a token runs out").
 route('POST', '/api/usage/refresh', async () => {
   const cleared = usage.clearOuts('all', 'Refresh usage').map((x) => x.label);
+  // w9018: and each Antigravity sign-in's quota (`agy usage` only, no prompt): its daily check, now
+  if (!isDryRun) void agyAccounts.tick(true).catch((e) => console.warn(`antigravity: usage refresh failed: ${String(e)}`));
   return { started: usage.refreshNow(), machines: machines.requestUsage(), cleared };
 });
 
@@ -4603,6 +4606,9 @@ function accountClear(name: string): boolean | undefined {
   if (!u?.available) return undefined;
   return [u.weekly, u.session, ...u.models].filter((m): m is NonNullable<typeof m> => !!m).every((m) => m.percent < 90);
 }
+function sessionSources() {
+  return [...store.sessions.values()].map((s) => ({ id: s.id, source: sourceOf(s), live: s.status !== 'stopped' && s.status !== 'error' }));
+}
 function accountsNow() {
   // Every machine's runs are on vault tokens (w1078): no Mac login, no host token.
   const machineList = machines.list().map((m) => ({ id: m.id, usesToken: false, onVault: true }));
@@ -4617,7 +4623,7 @@ function accountsNow() {
     vault: vault.claudeTokens().map((v) => ({ key: `token:${v.fingerprint}`, label: v.label, ...(v.email ? { email: v.email } : {}) })),
     machines: machineList,
     inUse: { hostLogin: false, hostToken: false, vault: true },
-    sessions: [...store.sessions.values()].map((s) => ({ id: s.id, source: sourceOf(s), live: s.status !== 'stopped' && s.status !== 'error' })),
+    sessions: sessionSources(),
   });
   return built.map((a) => {
     const pool = a.sources.map((k) => poolOf.get(k)).find((x) => !!x);
