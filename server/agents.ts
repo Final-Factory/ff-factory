@@ -93,7 +93,6 @@ import { inReadChainPilot, withReadChainMark } from './readChain.ts';
 import { tempSizeLedgerLine } from './tempSizeHook.ts';
 import { capLedgerLine } from '../machine/workerCaps.ts';
 import { junctionRmSignalLine } from './junctionRmWarn.ts';
-import { withTerseProse } from './terseProse.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
 import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, scheduleText, type TimerView } from './timers.ts';
@@ -7717,11 +7716,10 @@ A report is for a person who asked for one, and people want very few. File one w
       model: info.model,
       effort: info.effort ?? this.cfg.worker.effort,
       settingSources: ['user', 'project', 'local'],
-      // w1480: a share of workers also get the terse-prose rule (server/terseProse.ts).
       // w2002: and a share compacts earlier, marked in the prompt (server/autoCompact.ts withEarlyCompactMark).
       // w2014: and a share gets the read-chain nudge, marked in the prompt (server/readChain.ts).
       // w15: "Ryding Factory" in place of "FF Factory" on an install that is not Final Factory's (config.ts branded).
-      append: branded(withReadChainMark(withEarlyCompactMark(withTerseProse(this.machineSandboxBrief(m, sb, run.account, run.github, clone, this.workflowMachines(), this.readGrantLines(info)), info.id, this.cfg), info.id, this.cfg), info.id, this.cfg), this.cfg),
+      append: branded(withReadChainMark(withEarlyCompactMark(this.machineSandboxBrief(m, sb, run.account, run.github, clone, this.workflowMachines(), this.readGrantLines(info)), info.id, this.cfg), info.id, this.cfg), this.cfg),
       ...(inReadChainPilot(info.id, this.cfg) ? { readChainNudge: true } : {}),
       strictMcp: false,
       // The Unity bridge of this sandbox's editor only (machine/unityMcp.ts): Claude Code has none registered for a new worktree.
