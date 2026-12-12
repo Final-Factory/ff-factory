@@ -36,7 +36,7 @@ import { LOGIN_DELETE_DIR, type LoginDeleteAnswer } from './loginDelete.ts';
 import { DEVICE_COOKIE, Devices, newDeviceId } from './devices.ts';
 import { Projects } from './projects.ts';
 import { liveScript, runLive } from './liveBrowser.ts';
-import { PROBE_STILLS_DIR, type ProbeStillsAnswer, type ProbeStillsRequest } from './probeStills.ts';
+import { PROBE_STILLS_DIR, stillsWaitSeconds, type ProbeStillsAnswer, type ProbeStillsRequest } from './probeStills.ts';
 import { describeProbe, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
 
 const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN [--owner] [--browser NAME] | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
@@ -225,12 +225,13 @@ async function handStills(id: string, files: string[], by: string): Promise<stri
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(request), { mode: 0o600 });
   fs.renameSync(`${file}.tmp`, file);
   const result = path.join(dir, `${id}.result.json`);
-  const until = Date.now() + waitSeconds * 1000;
+  const wait = stillsWaitSeconds(waitSeconds, files.length);
+  const until = Date.now() + wait * 1000;
   while (!fs.existsSync(result) && Date.now() < until) await new Promise((r) => setTimeout(r, 250));
   if (!fs.existsSync(result)) {
     fs.rmSync(file, { force: true });
     fs.rmSync(path.join(dir, id), { recursive: true, force: true });
-    return [`stills: the portal did not take them in ${waitSeconds} s (fffctl status)`];
+    return [`stills: the portal did not take them in ${wait} s (fffctl status)`];
   }
   const answer = JSON.parse(fs.readFileSync(result, 'utf8')) as ProbeStillsAnswer;
   fs.rmSync(result, { force: true });
