@@ -3282,7 +3282,11 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   until the conversation has had no turn for `orchestrator.compactIdleSeconds` (default 120): no message from its person,
   no harness message (a worker's report, a dispatch, a timer, a wake_me), and nothing mid-turn. Every message opens a
   turn, so anything that arrives starts the wait again from that turn's end. From the hard threshold on, it compacts
-  after the turn as below, however busy the conversation is. A hard threshold at or under `compactAtTokens` (or 0), or
+  after the turn as below, however busy the conversation is: at the turn's end itself, with `/compact` put ahead of any
+  message its process has not read yet (w9025). Checked 2 s later instead, a burst never let it in: an orchestrator on agy
+  answers one message per turn and says idle after each, so the next turn of a burst started within milliseconds, and
+  lothsahn's (204dd77f) ran from under its soft trigger (quiet at 07:21 UTC, no compaction) to 284,524 tokens through the 150,000 hard limit while 37 Sunday-hold lifts
+  sent it dispatch notices (2026-12-12). A hard threshold at or under `compactAtTokens` (or 0), or
   0 seconds, compacts at once, as before w1538: with this portal's `compactAtTokens` 80,000 the defaults give "after 2
   quiet minutes from 80k, at once from 100k", and with the code's default 200,000 they change nothing. Both are set live
   with `set_app_config` (seconds 0-3,600; tokens 0 or 50,000-900,000) and read at each check. On the portal VM,

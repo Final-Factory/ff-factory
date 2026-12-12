@@ -155,6 +155,16 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
     } else this.items.push(msg);
   }
 
+  /**
+   * w9025: a text message ahead of every message still waiting here (the process has not read them). A query that reads one
+   * message per turn (agy, server/agyQuery.ts) answers it next, before the burst already in its input.
+   */
+  pushFirst(text: string, uuid: string) {
+    const msg: SDKUserMessage = { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid: uuid as SDKUserMessage['uuid'] };
+    if (this.waiter) this.pushMessage(msg);
+    else this.items.unshift(msg);
+  }
+
   /** w5563: puts `note` ahead of the first message waiting (a text block first when it carries images); none waiting: false. */
   prefix(note: string): boolean {
     const m = this.items[0];
@@ -910,7 +920,9 @@ export class AgentSession implements SessionHandle {
     this.compactUuids.add(uuid);
     // An automatic one (w535) leaves one line, when it is done; a person's says at once that it started.
     if (!auto) this.store.append(this.info.id, { kind: 'system', text: `Compacting this conversation${by ? ` (asked by ${by.displayName})` : ''}${focus ? `, with the focus: ${focus}` : ''}. Messages that arrive meanwhile are answered after it.` });
-    this.input!.push(`/compact${focus ? ` ${focus}` : ''}`, uuid);
+    // w9025: ahead of the messages its process has not read yet. agy reads one message per turn and says idle after each, so a
+    // burst sent mid-turn ran turn after turn ahead of a /compact pushed behind it (204dd77f: 284,524 tokens at the hard limit).
+    this.input!.pushFirst(`/compact${focus ? ` ${focus}` : ''}`, uuid);
     this.update({ status: 'running', statusDetail: COMPACTING });
     return 'Compacting the conversation; the chat says when it is done.';
   }
