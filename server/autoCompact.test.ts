@@ -348,6 +348,40 @@ test('w1538: at the hard threshold it compacts at the turn end, however busy the
   assert.ok(compactedAt[0] - turnEnds[1] < 2000, `at the turn end (${compactedAt[0] - turnEnds[1]} ms), not after a minute`);
 });
 
+/**
+ * w9025: 204dd77f (lothsahn's orchestrator on agy) compacted at 284,524 tokens past a 150,000 hard limit. A burst of messages
+ * (37 Sunday-hold lifts, each a dispatch notice) kept the next turn starting within milliseconds of each end: agy, like the fake
+ * agent here, answers one message per turn and says idle after each, so the check SETTLE_MS later found it running every time.
+ */
+for (const first of ['human', 'system'] as const) {
+  test(`w9025: at the hard threshold it compacts at the turn end ahead of a burst already waiting (a ${first} turn)`, async (t) => {
+    const { store, sessions, compactions, ends, turnEnds, compactedAt, make } = quietSetup(t, 60);
+    const o = make();
+    // A person's turn holds the harness messages for its end (w5931); a harness turn has them in its input already.
+    sessions.send(o.info.id, '#slow big #ctx 120000', first, undefined, first === 'human' ? { requestedBy: LOTHSAHN } : {});
+    await until(() => o.info.status === 'running', 'the slow turn');
+    for (let i = 1; i <= 5; i++) sessions.send(o.info.id, `[dispatch] notice ${i}`, 'system');
+    // What each turn of the burst found: the compaction done already or not.
+    const doneBefore: boolean[] = [];
+    sessions.events.on('turnEnd', (_h: SessionHandle, _text: string, meta?: TurnEndMeta) => {
+      if (!meta?.compaction) doneBefore.push(compacted(store, o.info.id).length === 1);
+    });
+    await until(() => compacted(store, o.info.id).length === 1 && ends.at(-1)?.text === 'Echo: [dispatch] notice 5', 'the compaction and the burst');
+    assert.equal(compactions.length, 1);
+    assert.match(compactions[0].auto!.reason, /^the context reached the hard limit of 100,000 tokens \(120,000 tokens now/, 'at the first turn end, not after the burst grew it');
+    assert.ok(compactedAt[0] < turnEnds[1] && Math.abs(compactedAt[0] - turnEnds[0]) < 1000, `it started at the first turn end (${compactedAt[0] - turnEnds[0]} ms after it)`);
+    // (A message delivered after a /compact makes the compaction's own turn end look like a turn, w535: hence the last five.)
+    assert.deepEqual(doneBefore.slice(-5), [true, true, true, true, true], 'every waiting message is answered after it');
+    assert.deepEqual(
+      ends.slice(-5).map((e) => e.text),
+      [1, 2, 3, 4, 5].map((i) => `Echo: [dispatch] notice ${i}`),
+      'in order',
+    );
+    // The fake leaves 18,000 and adds 5,000 a turn: the burst ran on the compacted conversation, not on top of 120,000.
+    assert.equal(o.info.contextTokens, 18_000 + 5 * 5_000);
+  });
+}
+
 test('w1538: below the soft threshold, quiet changes nothing', async (t) => {
   const { auto, compactions, make, say } = quietSetup(t, 0.2);
   const o = make();

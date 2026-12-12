@@ -12,7 +12,8 @@
 // orchestrator.compactHardAtTokens (default 100,000) an orchestrator due by its context or a turn's cost compacts only
 // once its conversation has been quiet for orchestrator.compactIdleSeconds (default 120): no turn has ended, and none is
 // running or waiting, for that long. Every message, a person's or the harness's, opens a turn, so anything that arrives
-// starts the wait again from that turn's end. At the hard threshold it compacts at the turn's end, as before. A hard
+// starts the wait again from that turn's end. At the hard threshold it compacts at the turn's end, as before: at the end
+// itself, ahead of what its process has not read yet (w9025: a burst on agy never left the 2 s settle idle). A hard
 // threshold at or under compactAtTokens, or 0 seconds, compacts at once, as before w1538. The wait is this file's own
 // per-session timer, and its clock is the session's saved lastResultAt, so a portal restart loses nothing: the next turn's
 // end (a stopped orchestrator is never started just to compact) arms it again.
@@ -254,6 +255,17 @@ export function quietWaitMs(info: Pick<SessionInfo, 'contextTokens'>, s: AutoCom
 const num = (n: number) => n.toLocaleString('en-US');
 
 /**
+ * Whether the context is at the hard limit (w9025): the quiet wait in force (w1538) and hardAtTokens reached. There the compaction goes at the turn's end
+ * itself, ahead of messages already waiting for the next turn, instead of SETTLE_MS later.
+ */
+export function atHardLimit(info: Pick<SessionInfo, 'contextTokens'>, s: AutoCompactSettings): boolean {
+  const hard = s.hardAtTokens ?? 0;
+  // Without the quiet wait (idleSeconds 0, or hard at or under atTokens) there is no hard limit: it compacts SETTLE_MS after
+  // the turn, never ahead of a message sent with its end, as before w1538.
+  return (s.idleSeconds ?? 0) > 0 && hard > s.atTokens && s.atTokens > 0 && (info.contextTokens ?? 0) >= hard;
+}
+
+/**
  * The reason a token-triggered compaction names once it really starts: the limit that fired it, not the one crossed first.
  * With a quiet wait in force (hard over the soft atTokens, idleSeconds set), a context at hardAtTokens or more compacts at
  * the turn's end (the hard limit, while a person may be talking), else after the idle spell (the soft limit). Other
@@ -347,6 +359,17 @@ export class AutoCompactor {
         if (retrying(s.info) && !this.timers.has(s.info.id)) this.soon(s.info.id);
         return;
       }
+      // w9025: at the hard limit an orchestrator compacts at this turn's end itself, not SETTLE_MS later: a burst of messages
+      // starts the next turn within milliseconds (agy runs each as a turn of its own and says idle after each), so the later
+      // check found it running every time and 204dd77f grew to 284,524 tokens past a 150,000 hard limit.
+      if (s.info.kind === 'orchestrator' && atHardLimit(s.info, autoCompactSettings(this.cfg))) {
+        try {
+          // Started, or an attempt failed and its retry is timed already (failed): no settle check over it.
+          if (/^(compacting|not compacted)/.test(this.check(s.info.id, Date.now(), true))) return;
+        } catch (e) {
+          console.warn(`auto-compact ${s.info.id}: ${(e as Error).message}`);
+        }
+      }
       this.soon(s.info.id);
     });
     sessions.events.on('compactEnd', (s: SessionHandle, e: CompactEnd) => {
@@ -438,12 +461,13 @@ export class AutoCompactor {
    * Compact this orchestrator now when it is due and between turns: what it did ("compacting: <why>"), or why not. For
    * the turn-end check and tests.
    */
-  check(id: string, now = Date.now()): string {
+  check(id: string, now = Date.now(), turnEnd = false): string {
     const s = this.sessions.sessions.get(id) as (SessionHandle & { compactingNow?: boolean }) | undefined;
     if (!s) return 'no such session';
-    // w1749: an orchestrator of this portal is started for it; the messages held for it are no message ahead of it.
+    // w1749: an orchestrator of this portal is started for it; the messages held for it are no message ahead of it. w9025: at
+    // the turn's end at the hard limit, neither is a message waiting in the send queue: it goes after the compaction (hold).
     const orch = owesOn(s.info);
-    const blocked = compactBlocker(s, this.sessions.queued().some((q) => q.id === id && !q.compaction), orch);
+    const blocked = compactBlocker(s, !turnEnd && this.sessions.queued().some((q) => q.id === id && !q.compaction), orch);
     if (blocked) return `not now: ${blocked}`;
     const worker = s.info.kind === 'worker';
     let ws: WorkerCompactSettings | undefined;
