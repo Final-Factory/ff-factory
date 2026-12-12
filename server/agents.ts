@@ -2493,10 +2493,26 @@ export class Agents {
     }
     const to = route.to;
     const moved = route.moved ? `[for ${route.work.map((w) => w.id).join(', ')}] This timed run was filed by worker ${session}, which ${route.work.length > 1 ? 'these requests were' : 'the request was'} moved off since; its result is yours.\n` : '';
-    const cancelled = this.cancelWake(to);
+    const cancelled = run?.result && this.timedCheckInEnds(to, run) ? this.cancelWake(to) : undefined;
     const uuid = await this.sendWithAttachments(to, `${moved}${text}${cancelled ? `\nYour check-in (${cancelled}) was cancelled with this message.` : ''}`, 'system', { attachments: files });
     if (run?.result) for (const w of route.work) this.orchestrators.noteMove(w.id, `${what} went to worker ${to}${route.moved ? `, which holds ${w.id} now (filed by worker ${session}, moved off since)` : ', which filed it'}`);
     return { to, moved: route.moved, ...(uuid ? { uuid } : {}) };
+  }
+
+  /**
+   * w9066: whether run `run`'s result ends worker `to`'s check-in. Only a result does (a notice never did its job), and only
+   * for a check-in that names this run, or one that names no run while none of the run's requests has another live run:
+   * w8831's retries tr_666612e059 and tr_54dd8cea95 failed after the live tr_bb9d7d3ff0 had started, and each took its
+   * check-in back.
+   */
+  private timedCheckInEnds(to: string, run: { id: string; requests: string[] }): boolean {
+    const note = this.waker.pending(to)?.note ?? '';
+    if (note.includes(run.id)) return true;
+    if (/\btr_[0-9a-f]{6,}\b/.test(note)) return false;
+    const live = (this.timedRuns?.list() ?? []).some(
+      (r) => r.id !== run.id && r.state !== 'done' && r.state !== 'failed' && (r.session === to || r.requests.some((id) => run.requests.includes(id))),
+    );
+    return !live;
   }
 
   /** The cancel_wake tool (w754): a worker takes back its own pending check-in. */
@@ -7404,6 +7420,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const named = l && !l.logged ? benchWaitOf(l.line) : undefined;
         if (named === undefined) continue;
         const machine = named || s.machineId?.split('/')[0].trim().toLowerCase();
+        // w9066: a request whose timed run plays on another computer waits for that run's result, not its own lock
+        if (!named && this.timedRuns?.list().some((r) => r.state !== 'done' && r.state !== 'failed' && r.machine !== machine && (r.session === s.id || r.requests.includes(w.id)))) continue;
         const stats = machine ? this.machines.statsOf(machine) : undefined;
         // w3294: free means no lock file and no ticket running or waiting in the queue; a waiting ticket starts by itself.
         if (!machine || !stats || stats.benchLock || (stats.bench && (stats.bench.mode !== 'free' || stats.bench.waiting > 0))) continue;

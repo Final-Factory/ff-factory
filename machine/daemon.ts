@@ -1569,6 +1569,8 @@ export class Daemon {
         portalUrl: cfg.portalUrl,
         token: cfg.token,
         send: (m) => this.send(m),
+        // w9066: a run's end and its logs' outcome wait out a dropped link (a portal restart) and go after the next hello
+        sendKept: (m) => this.out(m),
         log: (line) => log(line),
         personBusy: () => this.personStartGate(),
         // w6316 finding 2: its layouts and leases in players/<slot> are the daemon's writes for the shared-lock watch.
