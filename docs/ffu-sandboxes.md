@@ -946,11 +946,16 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
      dashboard shows it off the standard ("on") until it becomes the standard.
    - The portal marks an ffu request's worker (`isCargoRepo` on the request's repo) with `ffuWorker` in its launch spec
      (`server/agents.ts` machineSandboxSpec). The daemon's `send`, for an agent not yet running, after its admission and
-     before its first message, runs `ffuLeaseAtStart` (`machine/daemon.ts`): a take with no branch through the same `ffu/slot`
-     handler a worker's own take asks, so it is seeded and logged alike. A session that holds a slot already (a resumed
+     before its first message, runs `ffuLeaseAtStart` (`machine/daemon.ts`; the gate is `wantsLeaseAtStart`): a take through the
+     same `ffu/slot` handler a worker's own take asks, so it is seeded and logged alike. It asks for the branch this worker
+     last had a slot on (`lastBranchOf`: the newest free slot whose `lastHolder` it is), so a worker started again gets its
+     warm slot back on that branch (review w9084 L4); a new worker's take has no branch. A session that holds a slot already (a resumed
      worker) takes none. It waits at most `LEASE_AT_START_BOUND_MS` (2 min); a slower take goes on and is logged when it
      ends. A refusal never stops the start. The agent's first message says which slot it got, or that none was free.
-   - The slot is taken on no branch. The worker's first `ffu-slot take --branch <b>` switches that slot (when it holds no
+   - A start refused after the take (the agent cap, admission, or attachments that could not be fetched) gives the slot back
+     (`startLease`, `ffuReleaseLeased`: `release --slot` through the same handler), whether the take ended before the refusal or
+     after it (review w9084 L2).
+   - A new worker's slot is taken on no branch. The worker's first `ffu-slot take --branch <b>` switches that slot (when it holds no
      work: `checkoutWork`) instead of leasing a second one beside it (`takeLocked`, the `mine` pick).
    - `slotWriteSet` takes the held slots (`ffuSlots`: each `<root>/ffu-sandboxes/<slot>`). Passing them from slots.json, and
      restaging a session's host when it takes or gives one back (`HostedSession.restageIfOther` compares only the lock env
