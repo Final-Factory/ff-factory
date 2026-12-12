@@ -464,6 +464,10 @@ and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | C
   `#/waiting` on narrow/phone). `AllProjectsViews`, `PortalWorkersBoard`, and `PortalComputersBoard` are removed;
   `OverviewBoard` and `DispatcherPanel` handle both `'portal'` and `'project'` scopes. Non-portal multi-project members
   (who have no portal orchestrator on the hub) keep `MasterView`.
+- **Other people's rows: one per person (w9026).** A portal owner has two personal orchestrators (project and
+  `portal: true`). `chatOwner` (`web/src/chatRows.ts`) names only the project one, and the Sidebar's other-people rows
+  come from `otherChats`: deduplicated by `userId`, and never the viewer's own sessions, so in All projects the viewer's
+  project orchestrator does not show as a second row (`server/sidebarChats.test.ts`).
 - **Isolated master chat feed.** `OrchestratorView` displays only the master orchestrator's own transcript; messages from
   other projects' chats are never merged into it.
 - **Orchestrator-driven routing (`route_to_project`, `shared/projectRoute.ts`, `server/projectRoute.ts`).** Every message

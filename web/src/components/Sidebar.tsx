@@ -7,6 +7,7 @@ import { useAttention, type AttentionItem } from '../attention';
 import {
   contextGlance,
   chatOwner,
+  otherChats,
   dispatcherGlance,
   fmtCost,
   isBusy,
@@ -64,7 +65,8 @@ export function Sidebar({
   const clearing = useStore((s) => s.clearing[orchId]);
   const unread = unreadHere(bubbleItems(orch), clearing);
   // The other people's own orchestrators (read only here), and the dispatcher with its open requests (docs/orchestrators.md).
-  const others = app.sessions.filter((s) => s.id !== orchId && chatOwner(s)).sort((a, b) => a.title.localeCompare(b.title));
+  // w9026: one row per person, never the viewer's own project orchestrator (All projects) nor anyone's portal one.
+  const others = otherChats(app.sessions, [orchId, app.orchestratorId], app.me?.userId);
   const dispatcher = app.dispatcherId ? sessionsById.get(app.dispatcherId) : undefined;
   // The one orchestration worker in the portal VM (w597, docs/ops-worker.md): its own row, never game capacity.
   const ops = app.sessions.find((s) => s.kind === 'ops');
