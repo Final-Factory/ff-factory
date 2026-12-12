@@ -86,6 +86,8 @@ test('w9022: each Waiting card leads with its request and question, whole, and a
   // The hand-up of one: its request said in words, not "For tester."
   const one = tab.getByTestId('wait-w5768');
   await expect(one.getByTestId('qc-followup')).toHaveCount(1);
+  await expect(one.getByTestId('qc-option').first()).toContainText('File it');
+  await expect(gap.getByTestId('qc-option').first()).toContainText('File them');
   await expect(one.getByTestId('qc-what')).not.toHaveText(/^For /);
 
   // The long question, whole, with its context above it.

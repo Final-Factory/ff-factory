@@ -4,7 +4,7 @@ import type { Ask } from '../../../shared/ask';
 import { answerMessage, answersText, cardMedia, cardParts, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, partCardId, partTestId, plainQuestion, type CardPart } from '../../../shared/questionCard';
 import { FLAG_LABEL, type AppState, type WorkDigest, type WorkItem } from '../../../shared/types';
 import { holdsWorker, intakeRecommendation, ownerAnswersFor, receiptFor, waitAge, waitOrder, type AskItem, type WaitingItem } from '../../../shared/waiting';
-import { APPROVE_LABEL, DECLINE_LABEL, FILE_HANDUPS_LABEL, approveAsk, handUpAsk, waitSummary, waitedFor, whatOf, type WaitSummary } from '../../../shared/waitSummary';
+import { APPROVE_LABEL, DECLINE_LABEL, approveAsk, handUpAsk, waitSummary, waitedFor, whatOf, type WaitSummary } from '../../../shared/waitSummary';
 import { digestCaption, digestHeading, digestMissing, digestRows } from '../../../shared/intakeDigest';
 import { namesReporter, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
 import { api } from '../api';
@@ -358,13 +358,14 @@ export function ApproveCard({ app, w, mine, reviewers, details, testId, summary 
  */
 function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: boolean; details: ReactNode; testId: string; summary?: CardSummary }) {
   const onAnswer = async (text: string) => {
-    if (text === FILE_HANDUPS_LABEL) {
+    const [file, drop] = handUpAsk(w).options;
+    if (text === file!.label) {
       const r = await attempt(api.fileHandUps(w.id));
       if (r === undefined) return false;
       toast(r.left ? `${w.id}: not all filed (${r.left} left): ${r.text.slice(0, 200)}` : `${w.id}'s follow-ups are filed.`);
       return true;
     }
-    const ok = await attempt(api.dropHandUps(w.id, text.startsWith('Drop them') ? undefined : text.slice(0, 300)));
+    const ok = await attempt(api.dropHandUps(w.id, text === drop!.label ? undefined : text.slice(0, 300)));
     if (ok !== undefined) toast(`${w.id}'s follow-ups dropped.`);
     return ok !== undefined;
   };

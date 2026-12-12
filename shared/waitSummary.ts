@@ -236,8 +236,8 @@ export function approveAsk(w: Pick<WorkItem, 'source'>, recommendation: string |
   };
 }
 
-export const FILE_HANDUPS_LABEL = 'File them: each becomes your request, like one you asked for';
-export const DROP_HANDUPS_LABEL = 'Drop them: nothing is filed';
+export const FILE_HANDUPS_LABEL = 'File them';
+export const DROP_HANDUPS_LABEL = 'Drop them';
 
 /**
  * w9022: a long question as its lead-in and the ask itself (from the last sentence that opens a question to the end), so
@@ -291,8 +291,9 @@ export function handUpAsk(w: Pick<WorkItem, 'id' | 'handedUp'>): Ask {
   return {
     question: n === 1 ? `File this follow-up as a new request?` : `File these ${n} follow-ups as new requests?`,
     options: [
-      { label: FILE_HANDUPS_LABEL, description: `Your orchestrator files ${them}${listed ? ` with the brief${n === 1 ? '' : 's'} shown above` : ''}.` },
-      { label: DROP_HANDUPS_LABEL, description: `${w.id} stops waiting on ${them} and can close.` },
+      // w9022: "File it" or "File them" as the card has one or more (WaitingTab matches the label this gives).
+      { label: n === 1 ? 'File it' : FILE_HANDUPS_LABEL, description: `Your orchestrator files ${them} as your request${n === 1 ? '' : 's'}${listed ? `, with the brief${n === 1 ? '' : 's'} shown above` : ''}.` },
+      { label: n === 1 ? 'Drop it' : DROP_HANDUPS_LABEL, description: `Nothing is filed; ${w.id} stops waiting on ${them} and can close.` },
     ],
   };
 }
