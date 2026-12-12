@@ -8,7 +8,7 @@ import { DEFAULT_CLEANUP, DEFAULT_WORKER_EFFORT, HOST_GUARD_DEFAULTS, DEFAULT_US
 import { coordinatorGeminiModel } from './modelPrefs.ts';
 import { SECRET_KEYS, maskSecret } from './secrets.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash, secretsDirOf, writeFfboxTokenHash } from './configMigration.ts';
-import { vaultContext } from './vault.ts';
+import { parseAgyPin, vaultContext } from './vault.ts';
 import { PROVIDER_TOKEN, tokenSha256 } from './providerProtocol.ts';
 import { USER_ID } from './identity.ts';
 import { writeFileDurable } from './durable.ts';
@@ -860,7 +860,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'orchestrator.agySignIn': {
       const n = String(value).trim();
-      if (!/^[A-Za-z0-9._-]{1,64}$/.test(n)) throw new Error('orchestrator.agySignIn is the name of a vault Antigravity sign-in, e.g. "agy-ben"');
+      // w9028: the forms claudeAccounts takes for a Claude pin, and w8996's bare entry name
+      if (!parseAgyPin(n)) throw new Error('orchestrator.agySignIn names a vault Antigravity sign-in as claudeAccounts names a Claude one: "vault:<entry name>" (e.g. "vault:agy-ben"), "pool:<login>" (the sign-in in that person\'s pool, e.g. "pool:ben"), or the bare entry name ("agy-ben")');
       return n;
     }
     case 'orchestrator.routineAfterMinutes': {

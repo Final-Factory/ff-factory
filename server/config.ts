@@ -864,7 +864,11 @@ export interface Config {
      * answers on `model` for an hour, and its chat says so (docs/agy-runtime.md "Coordinators on Neon").
      */
     gemini?: string | null;
-    /** w8996: the vault's Antigravity sign-in (its entry name, e.g. "agy-ben") every coordinator on `gemini` runs on; absent: the system payer's own. */
+    /**
+     * w8996: the vault's Antigravity sign-in every coordinator on `gemini` runs on; absent: the system payer's own. w9028: written
+     * as claudeAccounts writes a Claude pin, "vault:<entry name>" or "pool:<login>" (the sign-in in that person's pool); a bare
+     * entry name ("agy-ben", the live value) is still read as "vault:<name>".
+     */
     agySignIn?: string | null;
   };
   worker: {

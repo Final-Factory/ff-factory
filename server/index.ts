@@ -4797,6 +4797,14 @@ function tokenReport(now = Date.now()): { lines: string[]; warnings: TokenWarnin
     // For this person's own pages only (broadcast and appState filter on `person`): nobody else's top banner shows it.
     if (banner) warnings.push({ id: `pool:${person}`, kind: banner.kind, person, text: banner.text });
   }
+  // w9028: a person's Antigravity CLI sign-ins belong to their pool as their Claude tokens do (one vault, one owner field); the
+  // check's own line (agyAccounts.statusLines) carries the quota. Names only, never a value.
+  const agyPin = cfg.orchestrator.agySignIn ?? undefined;
+  const coordinatorsOn = agyPin ? vault.agyForPin(agyPin)?.entry.id : undefined;
+  for (const [person, list] of [...vault.subscriptions()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const agy = list.filter((e) => e.kind === 'antigravity');
+    if (agy.length) lines.push(`Antigravity CLI sign-ins in ${person}'s pool: ${agy.map((e) => `${e.name} …${e.last4}${e.id === coordinatorsOn ? ` (every coordinator on Gemini, config orchestrator.agySignIn "${agyPin}")` : ''}`).join(', ')}`);
+  }
   // A per-token cap (w2785) whose name is no Claude token of any pool does nothing: say so, so a typo shows.
   const named = new Set([...pools.values()].flat().map((t) => t.entry.name));
   const stray = Object.keys(poolLimits(cfg).weeklyCaps ?? {}).filter((n) => !named.has(n));

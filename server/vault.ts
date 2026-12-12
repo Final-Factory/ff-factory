@@ -79,6 +79,27 @@ export function agyBundleProblem(value: string): string | undefined {
   }
   return undefined;
 }
+/**
+ * w9028 (lothsahn: "let's change the storage so all subscriptions are stored in the same way"): the kinds that are a
+ * person's plan subscriptions. Both live in vault.json as ordinary entries, sealed with the one key, owned by a person and
+ * listed in that person's pool (Vault.subscriptions); there is no second store for either.
+ */
+export const SUBSCRIPTION_KINDS = ['claude', 'antigravity'] as const;
+export type SubscriptionKind = (typeof SUBSCRIPTION_KINDS)[number];
+
+/**
+ * w9028: config orchestrator.agySignIn as claudeAccounts writes a pin: "vault:<entry name>", "pool:<login>", or a bare entry
+ * name (w8996's form, the same as "vault:<name>"). Undefined when it is none of them.
+ */
+export function parseAgyPin(pin: string): { name?: string; pool?: string } | undefined {
+  const v = pin.trim();
+  if (v.startsWith('pool:')) {
+    const pool = v.slice(5);
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/.test(pool) ? { pool } : undefined;
+  }
+  const name = v.startsWith('vault:') ? v.slice(6) : v;
+  return NAME.test(name) ? { name } : undefined;
+}
 const GITHUB = /^(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})$/;
 const ENV_NAME = /^[A-Z][A-Z0-9_]{1,63}$/;
 const ENV_SUFFIX = /_(?:TOKEN|KEY|SECRET|PASSWORD)$/;
@@ -1022,6 +1043,38 @@ export class Vault {
   /** w8996: the enabled Antigravity sign-in of that entry name (config orchestrator.agySignIn), with its value, or undefined. */
   agyByName(name: string): { entry: VaultEntryMeta; token: string } | undefined {
     return this.agySignIns().find((x) => x.entry.name === name);
+  }
+
+  /**
+   * w9028: the Antigravity sign-in config orchestrator.agySignIn names, read the way claudeAccounts reads a Claude pin:
+   * "vault:<entry name>" (that one entry), "pool:<login>" (the oldest sign-in in that person's own pool: one they own, never
+   * a shared one of someone else's), or a bare entry name (w8996's form, read as "vault:<name>" so the live "agy-ben" keeps
+   * working with no config change). Undefined when it names none the key opens.
+   */
+  agyForPin(pin: string): { entry: VaultEntryMeta; token: string } | undefined {
+    const p = parseAgyPin(pin);
+    if (!p) return undefined;
+    if (p.pool) return this.agySignIns().find((x) => same(x.entry.owner, p.pool));
+    return this.agyByName(p.name!);
+  }
+
+  /**
+   * w9028: every person's subscriptions, Claude tokens and Antigravity sign-ins alike: the enabled entries of a subscription
+   * kind they own, keyed by owner (lower case), each kind oldest first. One store (vault.json), one shape (VaultEntry), one
+   * owner field: what `fffctl vault list` and system_status show as a person's pool. Entries with no owner are left out (no
+   * pool holds them). Values are never read here.
+   */
+  subscriptions(): Map<string, VaultEntryMeta[]> {
+    this.reload();
+    const out = new Map<string, VaultEntryMeta[]>();
+    for (const e of this.data.entries) {
+      if (!(SUBSCRIPTION_KINDS as readonly string[]).includes(e.kind) || e.disabled || !e.owner) continue;
+      const list = out.get(e.owner.toLowerCase()) ?? [];
+      list.push(this.meta(e));
+      out.set(e.owner.toLowerCase(), list);
+    }
+    for (const list of out.values()) list.sort((a, b) => SUBSCRIPTION_KINDS.indexOf(a.kind as SubscriptionKind) - SUBSCRIPTION_KINDS.indexOf(b.kind as SubscriptionKind));
+    return out;
   }
 
   /** Every enabled Gemini entry the key opens, with its value: the daily check's list (server/geminiAccounts.ts, w8013). */
