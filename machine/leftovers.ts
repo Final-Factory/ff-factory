@@ -49,6 +49,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
 import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, type CleanupFacts, type FolderRow, type SlotContext } from '../server/cleanupFolders.ts';
+import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
 import { runnerWorkRoute } from '../server/installLeftovers.ts';
@@ -1469,14 +1470,18 @@ export function slotProcList(procs: Proc[], self: number, callers: number[] = []
 }
 
 /** The player slots' context for `folders`, `check` and `remove-slot` (w2796): this host, live pids and the running processes' command lines. */
-export async function slotContext(o: { procs?: () => Promise<Proc[]>; self?: number; callers?: number[]; session?: string } = {}): Promise<SlotContext> {
+export async function slotContext(o: { procs?: () => Promise<Proc[]>; places?: () => Promise<ProcPlace[] | undefined>; self?: number; callers?: number[]; session?: string } = {}): Promise<SlotContext> {
   const platform: UnityPlatform = process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin';
   const list = o.procs ?? workerCensus(platform, procsMailbox(slotsDir(), process.env.FF_SANDBOX_ID));
   const all = await list().catch(() => undefined);
   const procList = all && slotProcList(all, o.self ?? process.pid, o.callers ?? callerPids(process.env.FF_LEFTOVERS_CALLERS));
   const procs = procList?.map((p) => p.cmd);
   const self = o.session ?? process.env.FF_SESSION_ID;
-  return { host: os.hostname().toLowerCase(), alive: isAlive, procs, ...(procList ? { procList } : {}), ...(self ? { self } : {}), ...(all ? { hosts: hostSessionsIn(all.map((p) => p.cmd)) } : {}) };
+  // w9081: where the processes work, read once when a sandbox's Library entry asks (projectHolder), the caller's own left out.
+  let placesRead: Promise<ProcPlace[] | undefined> | undefined;
+  const pids = procList && new Set(procList.map((p) => p.pid));
+  const places = () => (placesRead ??= (o.places ?? procPlaces)().then((p) => (p && pids ? p.filter((x) => pids.has(x.pid)) : p)));
+  return { host: os.hostname().toLowerCase(), alive: isAlive, procs, ...(procList ? { procList, places } : {}), ...(self ? { self } : {}), ...(all ? { hosts: hostSessionsIn(all.map((p) => p.cmd)) } : {}) };
 }
 
 /** An agent's host command line, with its session (hostSessionsIn, censusLine). */
