@@ -3286,7 +3286,15 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   message its process has not read yet (w9025). Checked 2 s later instead, a burst never let it in: an orchestrator on agy
   answers one message per turn and says idle after each, so the next turn of a burst started within milliseconds, and
   lothsahn's (204dd77f) ran from under its soft trigger (quiet at 07:21 UTC, no compaction) to 284,524 tokens through the 150,000 hard limit while 37 Sunday-hold lifts
-  sent it dispatch notices (2026-12-12). A hard threshold at or under `compactAtTokens` (or 0), or
+  sent it dispatch notices (2026-12-12). On agy it does not even wait for the turn's end (w9038): agy compacts nothing
+  inside a turn, and the dispatcher (f8862ae9) grew to 228,468 tokens the same morning in turns of up to 34 tool calls.
+  So when a tool of an agy coordinator's turn answers with the context at the hard limit and a compaction due (the
+  same rules as at a turn's end: none retried or just cut off), FF Factory stops the turn there, as a person's stop
+  does (the transcript says "FF Factory stopped this turn at a tool boundary at N tokens …"), compacts at once, and
+  sends a `[FF Factory] Your last turn was stopped …` note behind the compaction: carry on with that turn's work,
+  quoting the message the turn was answering (who sent it, its first 1,500 characters). A Claude Code orchestrator's
+  CLI compacts inside a turn by itself and is never stopped (server/autoCompact.ts `midTurn`, SessionHandle
+  `stopToCompact`; e2e/fakeAgent.ts `#steps` is the long turn the tests run). A hard threshold at or under `compactAtTokens` (or 0), or
   0 seconds, compacts at once, as before w1538: with this portal's `compactAtTokens` 80,000 the defaults give "after 2
   quiet minutes from 80k, at once from 100k", and with the code's default 200,000 they change nothing. Both are set live
   with `set_app_config` (seconds 0-3,600; tokens 0 or 50,000-900,000) and read at each check. On the portal VM,

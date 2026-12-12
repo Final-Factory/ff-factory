@@ -446,6 +446,8 @@ export interface SessionHandle {
    * Returns what to tell the person; throws why it cannot. Only sessions in this process have it.
    */
   compact?(instructions?: string, by?: Requester, auto?: AutoCompaction): string;
+  /** w9038: stop the turn at a tool boundary to compact (SessionHandle.stopToCompact); sessions in this process only. */
+  stopToCompact?(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Requester }) => void): boolean;
   setMode(mode: PermissionMode): Promise<void>;
   /** `onPurpose` false: the server is stopping, not a person or the orchestrator; the restart marks stay. */
   stop(onPurpose?: boolean): void;
@@ -1265,6 +1267,9 @@ export class AgentSession implements SessionHandle {
             this.store.append(id, { kind: 'tool_result', toolUseId: b.tool_use_id, isError: !!b.is_error, text: clip(textOf(b.content), MAX_TOOL_RESULT), ...(images.length ? { images } : {}) });
           }
         }
+        // w9038: a coordinator on agy has no compaction of its own inside a turn; at each tool boundary the AutoCompactor
+        // may stop the turn at the hard limit and compact (SessionHandle.stopToCompact).
+        if (!m.parent_tool_use_id && this.agyRun && this.info.kind === 'orchestrator' && this.info.turnOpenSince && !this.compacting && content.some((b) => b.type === 'tool_result')) this.events.emit('toolBoundary', this);
         return;
       }
       case 'rate_limit_event':
@@ -1381,6 +1386,29 @@ export class AgentSession implements SessionHandle {
     const first = this.turnStarter ? this.outstanding.get(this.turnStarter.uuid) : undefined;
     this.events.emit('turnBudget', this, { calls, tokensRead, cap, since: this.info.turnOpenSince, ...(first ? { starter: { from: first.from, text: first.text } } : {}) } satisfies TurnBudgetHit);
     this.interrupt().catch((e) => console.warn(`sessions: the budget stop of ${this.info.id} failed: ${(e as Error).message}`));
+  }
+
+  /**
+   * w9038: stop this turn at a tool boundary to compact (the AutoCompactor, at the hard limit on agy, which compacts only
+   * between turns). Like a person's stop, but no stop on purpose: `then` runs once the turn is closed (it starts the
+   * compaction and queues the turn's continuation behind it), before the harness messages held for the turn go, and is
+   * handed the message that started the turn. False, and nothing done, when no turn is open or it compacts already.
+   */
+  stopToCompact(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Requester }) => void): boolean {
+    if (!this.q || !this.info.turnOpenSince || this.compacting) return false;
+    const first = this.turnStarter ? this.outstanding.get(this.turnStarter.uuid) : undefined;
+    this.denyAllPending('stopped to compact');
+    this.q.interrupt().catch((e) => console.warn(`sessions: the compaction stop of ${this.info.id} failed: ${(e as Error).message}`));
+    this.clearOutstanding();
+    this.store.append(this.info.id, { kind: 'system', text: `FF Factory stopped this turn ${why} to compact the conversation; it goes on after the compaction (w9038).` });
+    this.update({ status: 'idle', turnOpenSince: undefined });
+    try {
+      then({ from: first?.from ?? 'system', text: first?.text ?? '', ...(first?.requestedBy ? { requestedBy: first.requestedBy } : {}) });
+    } finally {
+      this.store.flushSoon?.();
+      this.flushHeld();
+    }
+    return true;
   }
 
   /**
