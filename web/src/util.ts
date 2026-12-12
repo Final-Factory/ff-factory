@@ -314,8 +314,7 @@ export function workTone(s: WorkStatus): Tone {
 
 export const isOpenWork = (w: Pick<WorkItem, 'status'>) => w.status === 'new' || w.status === 'question' || w.status === 'queued' || w.status === 'blocked' || w.status === 'active';
 
-/** Whose orchestrator a session is (a person's own), or undefined for the dispatcher and every other session. */
-export const chatOwner = (s: SessionInfo | undefined) => (s?.kind === 'orchestrator' && s.orchestratorRole === 'personal' ? s.requestedBy : undefined);
+export { chatOwner, otherChats } from './chatRows.ts';
 
 /**
  * What each open or stalled request is doing now (shared/workState.ts, w418), from the page's own sessions: it follows them
