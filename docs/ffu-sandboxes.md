@@ -937,8 +937,24 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
      (`slotStores`), and the move rescue passes the same (`RescueTarget.stores`).
    The take itself still writes the shared clone (its fetch from origin, a rescue's branch); a worker's git in its slot no
    longer does, which is what lets stage 3 leave `repo` out of a worker's write set.
-3. **The lease at worker start**: the daemon takes a slot for an FFU worker when it starts it, and the slot it holds is
-   in that worker's write set from its next turn (Seatbelt and Landlock are fixed at spawn).
+3. **The lease at worker start** (w5616 stage 3, `ffuSlotLease` "start"): the daemon takes a slot for an FFU worker when it
+   starts it, and the slot it holds is in that worker's write set from its next turn (Seatbelt and Landlock are fixed at spawn).
+   - "start" is "on" plus this take (`ffuLeaseOn` in `machine/ffuSlots.ts`; every check of the lease reads it, so the
+     `ffu/slot` call, `FF_FFU_SLOT_LEASE` and the slot-fence watch all run as under "on"). It is set by hand, LothDesktop first
+     (lothsahn: "Prototype worker changes in LothDesktop for now."): `machine_update ffu_slot_lease: start`, install.sh
+     `--ffu-slot-lease start`, install.ps1 `-FfuSlotLease start`. The heal leaves it (it raises only unset and `off`); the
+     dashboard shows it off the standard ("on") until it becomes the standard.
+   - The portal marks an ffu request's worker (`isCargoRepo` on the request's repo) with `ffuWorker` in its launch spec
+     (`server/agents.ts` machineSandboxSpec). The daemon's `send`, for an agent not yet running, after its admission and
+     before its first message, runs `ffuLeaseAtStart` (`machine/daemon.ts`): a take with no branch through the same `ffu/slot`
+     handler a worker's own take asks, so it is seeded and logged alike. A session that holds a slot already (a resumed
+     worker) takes none. It waits at most `LEASE_AT_START_BOUND_MS` (2 min); a slower take goes on and is logged when it
+     ends. A refusal never stops the start. The agent's first message says which slot it got, or that none was free.
+   - The slot is taken on no branch. The worker's first `ffu-slot take --branch <b>` switches that slot (when it holds no
+     work: `checkoutWork`) instead of leasing a second one beside it (`takeLocked`, the `mine` pick).
+   - `slotWriteSet` takes the held slots (`ffuSlots`: each `<root>/ffu-sandboxes/<slot>`). Passing them from slots.json, and
+     restaging a session's host when it takes or gives one back (`HostedSession.restageIfOther` compares only the lock env
+     today), come with the fence that enforces the set (docs/worker-fence.md "Per-slot fence").
 
 ## Cargo's home on the worker fence
 

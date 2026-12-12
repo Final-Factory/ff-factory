@@ -72,6 +72,11 @@ export interface SlotWriteSetInput {
    * mark machine/longRuns.ts checks): the slot also writes `<root>/nightly-history`, the night's history and lab lock.
    */
   nightly?: boolean;
+  /**
+   * w5616 (lease stage 3): the ffu slots (`slot<N>`) its sessions hold under daemon.json `ffuSlotLease` (slots.json, ffuSlots.ts
+   * heldSlots): each is `<root>/ffu-sandboxes/<slot>`, its checkout, target and cargo home. A name that is no slot id adds nothing.
+   */
+  ffuSlots?: string[];
 }
 
 /** A sandbox id as the portal makes them (server/machines.ts SANDBOX_ID): lower case, digits and `-`, at most 40. */
@@ -114,6 +119,9 @@ export const NIGHTLY_HISTORY_CHILD = 'nightly-history';
  * w5616: and, always, the slot's own claims folder of the ffu build gate, `ffu-sandboxes/build-gate/claims/<slot>`
  * (buildGate.ts): its ffu builds' gate (ffu #1572) keeps its claims there and opens the gate's lock files read-only, so
  * nothing else of `build-gate` is in the set. buildGate.ts ensureBuildGateFiles makes the folder and the lock files.
+ *
+ * w5616 (lease stage 3): and the ffu slots its sessions hold (`ffuSlots`), "writable by that worker only" (lothsahn on r406). Who
+ * passes them, and the restage when a session takes or gives one back, come with the fence that enforces this set.
  */
 export function slotWriteSet(i: SlotWriteSetInput): string[] {
   if (!SLOT_WRITE_ID.test(i.sandbox) || i.sandbox === LIGHT_DIR) return [];
@@ -140,6 +148,7 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
     ...(gateClaims ? [gateClaims] : []),
     ...mailboxes,
     ...(i.nightly ? [path.join(root, NIGHTLY_HISTORY_CHILD)] : []),
+    ...(i.ffuSlots ?? []).filter((s) => /^slot\d{1,3}$/.test(s)).map((s) => path.join(root, 'ffu-sandboxes', s)),
   ];
 }
 
