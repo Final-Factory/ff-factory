@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { readToken, rootEnv, withRootDefaults } from '../machine/daemon.ts';
 import { workerToolCacheEnv } from '../machine/sharedCaches.ts';
@@ -1523,6 +1524,19 @@ test('w5616: worker update --ffu-slot-lease writes ffuSlotLease to daemon.json o
   assert.equal(ffuSlotLeaseFlag(undefined), undefined);
   for (const m of ['off', 'on', 'start']) assert.equal(ffuSlotLeaseFlag(m), m);
   for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuSlotLeaseFlag(bad), /--ffu-slot-lease is off, on or start/);
+});
+
+test('review w9084 L5: install.sh and install.ps1 take the same --ffu-slot-lease values as worker update', () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const sh = fs.readFileSync(path.join(dir, 'worker', 'install.sh'), 'utf8');
+  const ps = fs.readFileSync(path.join(dir, 'worker', 'install.ps1'), 'utf8');
+  const shSet = /--ffu-slot-lease\) case "\$\{2:-\}" in ([a-z|]+)\)/.exec(sh)?.[1]?.split('|');
+  const psSet = /\[ValidateSet\(([^)]*)\)\]\[string\]\$FfuSlotLease/.exec(ps)?.[1]?.split(',').map((v) => v.trim().replace(/'/g, ''));
+  for (const [name, set] of [['install.sh', shSet], ['install.ps1', psSet]] as const) {
+    assert.ok(set, `${name}: the --ffu-slot-lease check is found`);
+    assert.deepEqual([...set].sort(), ['off', 'on', 'start'], name);
+    for (const m of set) assert.equal(ffuSlotLeaseFlag(m), m, `${name} ${m}: worker update takes it too`);
+  }
 });
 
 test('w8814: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off or on is refused', () => {

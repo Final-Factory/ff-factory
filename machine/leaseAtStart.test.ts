@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ffuLeaseOn, leaseAtStart } from './ffuSlots.ts';
+import { ffuLeaseOn, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart } from './ffuSlots.ts';
 
 /**
  * w5616 (lease stage 3, lothsahn on r406: "Lease one ffu slot to an FFU worker when it starts, writable by that worker
@@ -57,4 +57,62 @@ test('w5616 stage 3: a take slower than the bound lets the agent start, goes on,
   finish({ code: 0, slot: 'slot2', say: '' });
   await new Promise((r) => setImmediate(r));
   assert.match(logged.join('\n'), /finished after the agent started: exit 0, slot2/);
+});
+
+test('review w9084 L1: the daemon leases at start only for an ffu worker in a sandbox, under "start", not already running', () => {
+  const w = { sandbox: 'slot1', ffuWorker: true };
+  assert.equal(wantsLeaseAtStart(w, 'start', false), true);
+  assert.equal(wantsLeaseAtStart(w, 'on', false), false, '"on" leases only when the worker asks');
+  assert.equal(wantsLeaseAtStart(w, undefined, false), false);
+  assert.equal(wantsLeaseAtStart(w, 'start', true), false, 'a running agent took its slot when it started');
+  assert.equal(wantsLeaseAtStart({ sandbox: 'slot1' }, 'start', false), false, 'the worker of a game request');
+  assert.equal(wantsLeaseAtStart({ ffuWorker: true }, 'start', false), false, 'no sandbox');
+});
+
+test('review w9084 L4: the take at start asks for the branch this worker last had a slot on, and says so', async () => {
+  const st = {
+    slots: [
+      { id: 'slot1', lastHolder: 'me', branch: 'old', usedAt: '2026-12-01T00:00:00Z' },
+      { id: 'slot2', lastHolder: 'me', branch: 'w1-fix', usedAt: '2026-12-10T00:00:00Z' },
+      { id: 'slot3', holder: 'other', lastHolder: 'me', branch: 'newest', usedAt: '2026-12-11T00:00:00Z' },
+      { id: 'slot4', lastHolder: 'other', branch: 'theirs', usedAt: '2026-12-12T00:00:00Z' },
+    ],
+  };
+  assert.equal(lastBranchOf(st, 'me'), 'w1-fix', 'the newest free one it held; one another worker holds now is passed over');
+  assert.equal(lastBranchOf(st, 'new'), undefined);
+  assert.equal(lastBranchOf({ slots: [{ id: 'slot1', lastHolder: 'me' }] }, 'me'), undefined, 'a slot left detached names no branch');
+  const asked: (string | undefined)[] = [];
+  const note = await leaseAtStart({ held: () => [], take: async (b) => (asked.push(b), ok('slot2')()), branch: 'w1-fix', boundMs: 60_000, log: () => {} });
+  assert.deepEqual([...asked], ['w1-fix']);
+  assert.match(note ?? '', /leased you ffu slot slot2 on w1-fix, the branch you last had a slot on,/);
+  await leaseAtStart({ held: () => [], take: async (b) => (asked.push(b), ok('slot3')()), boundMs: 60_000, log: () => {} });
+  assert.deepEqual([...asked], ['w1-fix', undefined], 'no branch known: a branchless take');
+});
+
+test('review w9084 L2: a start refused after its lease took a slot gives that slot back, whether the take ended first or after', async () => {
+  const back: string[] = [];
+  let l = startLease((s) => void back.push(s));
+  const note = await leaseAtStart({ held: () => [], take: ok('slot2'), taken: l.taken, boundMs: 60_000, log: () => {} });
+  assert.match(note ?? '', /slot2/);
+  assert.deepEqual([...back], [], 'nothing given back while the start may still go on');
+  l.refused();
+  assert.deepEqual([...back], ['slot2']);
+  l.refused();
+  assert.deepEqual([...back], ['slot2'], 'given back once');
+  // a take past the bound that ends after the refusal
+  let finish!: (v: { code: number; slot?: string; say: string }) => void;
+  l = startLease((s) => void back.push(s));
+  await leaseAtStart({ held: () => [], take: () => new Promise((r) => (finish = r)), taken: l.taken, boundMs: 1, sleep: async () => {}, log: () => {} });
+  l.refused();
+  assert.deepEqual([...back], ['slot2']);
+  finish({ code: 0, slot: 'slot5', say: '' });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual([...back], ['slot2', 'slot5']);
+  // a start that went on keeps its slot; a take that got none gives nothing back
+  l = startLease((s) => void back.push(s));
+  await leaseAtStart({ held: () => [], take: ok('slot6'), taken: l.taken, boundMs: 60_000, log: () => {} });
+  l = startLease((s) => void back.push(s));
+  await leaseAtStart({ held: () => [], take: async () => ({ code: 4, say: '' }), taken: l.taken, boundMs: 60_000, log: () => {} });
+  l.refused();
+  assert.deepEqual([...back], ['slot2', 'slot5']);
 });
