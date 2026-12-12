@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cardsOf, chatLines, recentTitles, slimWork } from '../shared/forMe.ts';
+import { cardsOf, chatLines, LINE_MAX, recentTitles, slimWork, wholeLine } from '../shared/forMe.ts';
 import type { TranscriptEvent, WorkItem } from '../shared/types.ts';
 import type { OnYouItem } from '../shared/waiting.ts';
 
@@ -43,6 +43,17 @@ test('chatLines: only after the seq asked, at most max, and a [for you] mark is 
   assert.equal(chatLines(evs, 0, 1)[0].text, 'second');
 });
 
+test('chatLines: a line carries its pictures, the ones the person sent and the kept copies of what the orchestrator showed (w8938)', () => {
+  n = 0;
+  const shot = { id: 'img-1', mediaType: 'image/png' };
+  const kept = { id: 'img-2', mediaType: 'image/png', path: '/srv/fff/review/w12/after.png' };
+  const evs = [{ ...user('see this', 'human'), images: [shot] }, { ...say('After: ![after](</srv/fff/review/w12/after.png>)'), images: [kept] }, done(), user('plain', 'human'), say('No pictures here.'), done()] as TranscriptEvent[];
+  const lines = chatLines(evs, 0);
+  assert.deepEqual(lines[0].images, [shot]);
+  assert.deepEqual(lines[1].images, [kept]);
+  assert.ok(!('images' in lines[2]) && !('images' in lines[3]), 'a line without pictures carries no field');
+});
+
 test('slimWork keeps what a card needs and drops the log', () => {
   const s = slimWork(work({ brief: 'x'.repeat(5000) }));
   assert.equal(s.id, 'w1');
@@ -78,4 +89,29 @@ test("recentTitles: the person's own open requests, newest first", () => {
   ];
   assert.deepEqual(recentTitles(list, 'Ben'), ['new', 'old']);
   assert.deepEqual(recentTitles(list, 'cassidy'), []);
+});
+
+// w8983 (ben: "a long line is cut at 8,000 characters with nothing said"): a cut line carries its whole length, and the
+// whole text is read back by its seq, as the chat draws it (its [for you] mark off), but not cut.
+test('chatLines: a line over LINE_MAX is cut and says how long it was; wholeLine gives it back whole', () => {
+  n = 0;
+  const long = 'a'.repeat(LINE_MAX + 500);
+  const evs = [user(long, 'human'), say(`[for you] ${long}`), done(), user('short', 'human'), tool('Bash')];
+  const lines = chatLines(evs, 0);
+  assert.deepEqual(
+    lines.map((l) => [l.from, l.text.length, l.full]),
+    [
+      ['person', LINE_MAX, LINE_MAX + 500],
+      ['orchestrator', LINE_MAX, LINE_MAX + 500],
+      ['person', 5, undefined],
+    ],
+  );
+  assert.equal(lines[0].text.at(-1), '…');
+  assert.equal(wholeLine(evs, 1), long);
+  assert.equal(wholeLine(evs, 2), long);
+  assert.equal(wholeLine(evs, 4), 'short');
+  // A tool call, a result and a seq that is not there are no chat line.
+  assert.equal(wholeLine(evs, 5), undefined);
+  assert.equal(wholeLine(evs, 3), undefined);
+  assert.equal(wholeLine(evs, 99), undefined);
 });

@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { noSessionLimit, type AccountUsage, type AppState, type CleanupSummary, type HostHealth, type HostStats, type OtherProjectCount, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
+import { noSessionLimit, type AccountUsage, type AgyPlan, type AppState, type CleanupSummary, type HostHealth, type HostStats, type OtherProjectCount, type PlanUsage, type Provider, type ProviderMetrics, type SessionInfo, type SystemStats, type UnitySlotsReport, type UsageMeter } from '../../../shared/types';
 import { resetClock, resetText, resetWhen } from '../../../shared/resetText';
 import { unitySlotsLine } from '../../../shared/fleet';
+import { agyPlanView, type AgyPlanView } from '../../../shared/agyPlanView';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
 import { memUsed as memUsedOf } from '../../../shared/stats';
 import { fmtBytes, fmtClock, fmtCost, fmtRelative, lsGet, lsSet, useNow } from '../util';
@@ -145,12 +146,12 @@ export function SystemFooter({ app }: { app: AppState }) {
   const short = (label: string) => label.replace(/^Weekly\s+/i, '').replace(/^Session \(5 h\)$/i, '5h');
   const Val = ({ pct, children, warn, crit, lvl }: { pct: number; children: ReactNode; warn?: number; crit?: number; lvl?: Lvl }) => <b className={`lvl-${lvl ?? level(pct, warn, crit)}`}>{children}</b>;
   const vram = gpuPct(sys);
-  const hasPlan = !!app.usage || !!app.accounts?.length;
+  const hasPlan = !!app.usage || !!app.accounts?.length || !!app.antigravity?.length;
   return (
     <div className={`sys-foot${open ? ' open' : ''}${many ? ' many' : ''}`}>
       {open && (
         <div className="sys-sheet-head" data-testid="sys-sheet-head">
-          <span className="sys-sheet-title">Computers &amp; Claude usage</span>
+          <span className="sys-sheet-title">Computers &amp; plan usage</span>
           <button className="sys-close" onClick={toggle} aria-label="Close the meters" title="Close the meters">
             <Icon name="x" size={14} />
           </button>
@@ -159,7 +160,8 @@ export function SystemFooter({ app }: { app: AppState }) {
       {open && (
         <div className="sys-detail">
           {hasPlan && <UsageRefresh />}
-          {app.accounts ? <PlanList rows={planRows(app, now)} now={now} /> : app.usage && <PlanMeters usage={app.usage} />}
+          {app.accounts ? <PlanList rows={planRows(app, now)} agy={app.antigravity} now={now} /> : app.usage && <PlanMeters usage={app.usage} />}
+          {!app.accounts && !!app.antigravity?.length && <PlanList rows={[]} agy={app.antigravity} now={now} />}
           {many ? (
             <MachineTable computers={computers} providers={providers} health={app.host?.health} />
           ) : (
@@ -167,7 +169,7 @@ export function SystemFooter({ app }: { app: AppState }) {
           )}
         </div>
       )}
-      <button className="sys-toggle" onClick={toggle} aria-expanded={open} title={many ? 'Every computer and Claude account. Tap for the meters.' : `${sys.cpuModel} · ${sys.cpuCount} threads. Tap for the meters.`}>
+      <button className="sys-toggle" onClick={toggle} aria-expanded={open} title={many ? 'Every computer, Claude account and Antigravity sign-in. Tap for the meters.' : `${sys.cpuModel} · ${sys.cpuCount} threads. Tap for the meters.`}>
         <span className="sys-cells">
             {many && computers.map((c) => <MiniBars key={c.name} c={c} />)}
             {many && providers.map((l) => <ProviderMiniBars key={l.p.id} l={l} />)}
@@ -533,7 +535,7 @@ function UsageRefresh() {
   return (
     <div className="plan-refresh">
       <span className="plan-refresh-title">Plan usage</span>
-      <button className="btn btn-ghost btn-sm" onClick={() => void refresh()} disabled={busy} title="Ask every Claude account for its usage now, here and on each machine" data-testid="usage-refresh">
+      <button className="btn btn-ghost btn-sm" onClick={() => void refresh()} disabled={busy} title="Ask every Claude account for its usage now, here and on each computer" data-testid="usage-refresh">
         <Icon name="refresh" size={12} /> {busy ? 'Refreshing…' : 'Refresh usage'}
       </button>
     </div>
@@ -553,11 +555,11 @@ export const planTone = (r: PlanRow): PlanTone => {
  * thats it. make it red if its used up, yellow if its at 80+% and blue otherwise"). The resets, the agents on it and the
  * rest are each line's hover.
  */
-function PlanList({ rows, now }: { rows: PlanRow[]; now: number }) {
-  const [tip, setTip] = useState<{ row: PlanRow; at: DOMRect; list: DOMRect; sheet: DOMRect } | null>(null);
+function PlanList({ rows, agy = [], now }: { rows: PlanRow[]; agy?: AgyPlan[]; now: number }) {
+  const [tip, setTip] = useState<{ row: PlanRow | AgyPlan; at: DOMRect; list: DOMRect; sheet: DOMRect } | null>(null);
   // The hover is a card of its own, drawn like the account's block on the main tab before it was condensed (w1389): a bar per
   // limit with its reset under it. A browser's own title tooltip cannot hold that, and never shows on a phone or in a screenshot.
-  const show = (e: { currentTarget: HTMLElement }, row: PlanRow) => {
+  const show = (e: { currentTarget: HTMLElement }, row: PlanRow | AgyPlan) => {
     const sheet = e.currentTarget.closest('.sys-foot') ?? e.currentTarget;
     const list = e.currentTarget.closest('.plan-list') ?? e.currentTarget;
     setTip({ row, at: e.currentTarget.getBoundingClientRect(), list: list.getBoundingClientRect(), sheet: sheet.getBoundingClientRect() });
@@ -579,11 +581,29 @@ function PlanList({ rows, now }: { rows: PlanRow[]; now: number }) {
             </div>
           );
         })}
+        {agy.map((p) => {
+          // w9069: an Antigravity sign-in is one more line of the list, read as an account's is; its hover says what kind it is.
+          const v = agyPlanView(p);
+          const tipText = agyTipText(v, now);
+          return (
+            <div key={`agy-${v.name}`} className={`plan-item pl-${v.tone}`} role="listitem" tabIndex={0} data-testid={`agy-${v.name}`} data-tip={tipText} aria-label={tipText.replace(/\n/g, '. ')} onMouseEnter={(e) => show(e, p)} onMouseLeave={() => setTip(null)} onFocus={(e) => show(e, p)} onBlur={() => setTip(null)}>
+              <span className="plan-item-name">{v.name}</span>
+              <span className="plan-item-tail">
+                <span className="plan-item-sep">{' - '}</span>
+                {v.line}
+              </span>
+            </div>
+          );
+        })}
       </div>
-      <div className="plan-asof" title={rows.map((r) => (r.a.usage?.source ? `${r.name}: from ${r.a.usage.source}` : '')).filter(Boolean).join('\n') || undefined}>
+      {rows.length > 0 && <div className="plan-asof" title={rows.map((r) => (r.a.usage?.source ? `${r.name}: from ${r.a.usage.source}` : '')).filter(Boolean).join('\n') || undefined}>
         {asOf ? `as of ${fmtClock(asOf)}` : 'not fetched yet'}
-      </div>
-      {tip && <PlanCard row={tip.row} at={tip.at} list={tip.list} sheet={tip.sheet} now={now} />}
+      </div>}
+      {tip && (
+        <TipCard at={tip.at} list={tip.list} sheet={tip.sheet}>
+          {'sessionIds' in tip.row && !('a' in tip.row) ? <AgyCard plan={tip.row} now={now} /> : <PlanCard row={tip.row as PlanRow} now={now} />}
+        </TipCard>
+      )}
     </div>
   );
 }
@@ -593,7 +613,7 @@ function PlanList({ rows, now }: { rows: PlanRow[]; now: number }) {
  * each per-model weekly limit, as the main tab drew them before w1389), whether it is spent or in use, and where it is used.
  * Fixed to the window and kept inside the open sheet: beside the row it hovers over, below it when it fits, else above.
  */
-function PlanCard({ row: r, at, list, sheet, now }: { row: PlanRow; at: DOMRect; list: DOMRect; sheet: DOMRect; now: number }) {
+function TipCard({ at, list, sheet, children }: { at: DOMRect; list: DOMRect; sheet: DOMRect; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number; width: number } | null>(null);
   useLayoutEffect(() => {
@@ -613,13 +633,21 @@ function PlanCard({ row: r, at, list, sheet, now }: { row: PlanRow; at: DOMRect;
     const top = below + h <= hi ? below : at.top - 4 - h >= lo ? at.top - 4 - h : Math.max(lo, hi - h);
     setPos({ left, top, width });
   }, [at, list, sheet]);
+  return (
+    <div ref={ref} className="plan-tip" role="tooltip" data-testid="plan-tip" style={pos ?? { left: list.left + 8, top: 0, visibility: 'hidden', width: Math.min(list.width - 16, 360, sheet.width - 12) }}>
+      {children}
+    </div>
+  );
+}
+
+function PlanCard({ row: r, now }: { row: PlanRow; now: number }) {
   const a = r.a;
   const u = a.usage?.available ? a.usage : undefined;
   const limits = u ? [{ label: u.weekly?.label ?? 'Weekly', m: u.weekly }, { label: u.session?.label ?? 'Session (5 h)', m: u.session }, ...u.models.map((m) => ({ label: m.label, m }))] : [];
   const state = r.spentUntil !== undefined ? `Spent${r.spentUntil ? ` until ${resetClock(r.spentUntil, now)}` : ''}` : r.live ? `In use now: ${r.live} agent${r.live === 1 ? '' : 's'}` : 'Not in use';
   const where = [...(a.vaultEmail ? [a.label] : []), ...a.where.filter((w) => w !== a.vaultEmail)];
   return (
-    <div ref={ref} className="plan-tip" role="tooltip" data-testid="plan-tip" style={pos ?? { left: list.left + 8, top: 0, visibility: 'hidden', width: Math.min(list.width - 16, 360, sheet.width - 12) }}>
+    <>
       <div className="acct-head">
         <span className="acct-label">{a.vaultEmail ?? a.label}</span>
         <span className={`acct-agents${r.spentUntil !== undefined ? ' acct-spent' : ''}`}>{state}</span>
@@ -631,7 +659,7 @@ function PlanCard({ row: r, at, list, sheet, now }: { row: PlanRow; at: DOMRect;
       ) : (
         <div className="plan-asof">{a.usage ? `Usage unavailable${a.usage.why ? `: ${a.usage.why}` : ''}` : 'Usage not fetched yet'}</div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -678,6 +706,44 @@ function PlanMeters({ usage: u }: { usage?: PlanUsage }) {
         {u.source ? ` · from ${u.source}` : ''}
       </div>
     </div>
+  );
+}
+
+/** The hover names a window as the line does: "session (5 h)", "weekly". */
+const agyLabel = (l: string) => (l === '5h' ? 'session (5 h)' : l.toLowerCase());
+
+/** w9069: an Antigravity sign-in's hover as plain text (the row's screen-reader label): its type, who runs on it, each window. */
+function agyTipText(v: AgyPlanView, now: number): string {
+  return [
+    `${v.name}: ${v.type}`,
+    v.sub,
+    ...v.groups.flatMap((g) => g.meters.map((m) => `${g.name} ${agyLabel(m.label)}: ${m.pct === undefined ? 'unknown' : `${m.value}. ${resetText(m.resetsAt, now)}`}`)),
+    ...(v.unknown ? [v.unknown] : []),
+    ...(v.error ? [v.error] : []),
+    v.checkedAt ? `checked ${fmtRelative(new Date(v.checkedAt).toISOString(), now)}` : 'not checked yet',
+  ].join('\n');
+}
+
+/**
+ * w9018, w9069: an Antigravity CLI sign-in's hover card (Gemini 4 Neon on agy), drawn as a Claude account's: its type, who runs
+ * on it, a bar per quota group's 5-hour and weekly window as `agy usage` printed them at its last check, "unknown" where it read none.
+ */
+function AgyCard({ plan, now }: { plan: AgyPlan; now: number }) {
+  const v = agyPlanView(plan);
+  return (
+    <>
+      <div className="acct-head">
+        <span className="acct-label">{v.name}</span>
+        <span className="acct-agents">{v.sub}</span>
+        <div className="acct-where" data-testid="plan-tip-type">{v.type}</div>
+      </div>
+      {v.groups.flatMap((g) =>
+        g.meters.map((m) => <Meter key={`${g.name}-${m.label}`} label={`${g.name} ${agyLabel(m.label)}`} pct={m.pct ?? 0} value={m.value} note={m.resetsAt ? <ResetNote text={resetText(m.resetsAt, now)} /> : undefined} />),
+      )}
+      {v.unknown && <div className="plan-asof">{v.unknown}</div>}
+      {v.error && <div className="plan-asof acct-spent">{v.error}</div>}
+      <div className="plan-asof">{v.checkedAt ? `checked ${fmtRelative(new Date(v.checkedAt).toISOString(), now)}` : 'not checked yet'}</div>
+    </>
   );
 }
 

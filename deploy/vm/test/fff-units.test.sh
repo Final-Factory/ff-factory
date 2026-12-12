@@ -52,7 +52,13 @@ done
 # A project cell's agents' units (w8913 S2c), as fff-cell create writes them, for the e2e's cell; their paths as on the VM.
 FFF_LIB=$PWD/$G FFF_TEST_NOROOT=1 FFF_UNITS_DIR=$out FFF_SYSTEMCTL=true FFF_CELL_LOCKED=1 bash $G/fff-cell agent-units e2e-cell >/dev/null ||
   fail "fff-cell agent-units e2e-cell failed"
-sed -i "s#$PWD/$G#$FFF_LIB#g" "$out"/fff-e2e-cell-agent*
+# w8946: final-factory is now a valid cell id too (fff-final-factory-agent is 23 chars <= 32).
+FFF_LIB=$PWD/$G FFF_TEST_NOROOT=1 FFF_UNITS_DIR=$out FFF_SYSTEMCTL=true FFF_CELL_LOCKED=1 bash $G/fff-cell agent-units final-factory >/dev/null ||
+  fail "fff-cell agent-units final-factory failed"
+# w8946: --memory-max rejects out-of-range values before touching any units.
+! FFF_LIB=$PWD/$G FFF_TEST_NOROOT=1 FFF_UNITS_DIR=$out FFF_SYSTEMCTL=true FFF_CELL_LOCKED=1 bash $G/fff-cell create final-factory --port 3120 --memory-max 99G >/dev/null 2>&1 ||
+  fail "fff-cell create accepted out-of-range --memory-max 99G"
+sed -i "s#$PWD/$G#$FFF_LIB#g" "$out"/fff-e2e-cell-agent* "$out"/fff-final-factory-agent*
 ! grep -E '@[A-Z_]+@' "$out"/* >/dev/null || fail "a template left a token: $(grep -HE '@[A-Z_]+@' "$out"/*)"
 mkdir -p "$out/tailscaled.service.d"
 cp "$U/tailscaled-restart.conf" "$out/tailscaled.service.d/10-fff-restart.conf"
@@ -318,6 +324,12 @@ done
 { sed -n '/^cmd_create()/,/^}/p' $G/fff-cell | grep -qF 'agents_up "$id"' && sed -n '/^cmd_archive()/,/^}/p' $G/fff-cell | grep -qF 'agents_down "$id"' &&
   sed -n '/^agents_down()/,/^}/p' $G/fff-cell | grep -qF 'disable --now "$u.socket"'; } || fail "fff-cell create does not make the cell's agents, or archive does not stop them"
 grep -qF 'units/fff-agent@.service.in' $G/lib.sh || fail "install_scripts does not install the agents' unit template fff-cell renders"
+# Every $FFF_LIB/fff-* helper invoked by fffctl must exist in deploy/vm/guest/ and be installed by install_scripts (w8946).
+# shellcheck disable=SC2016 # literal $FFF_LIB in fffctl
+while IFS= read -r h; do
+  [ -x "$G/$h" ] || fail "fffctl invokes \$FFF_LIB/$h but $G/$h is missing or not executable"
+  sed -n '/^install_scripts()/,/^}/p' $G/lib.sh | grep -qE "(^|[[:space:]])$h([[:space:]]|;|$)" || fail "fffctl invokes \$FFF_LIB/$h but install_scripts in $G/lib.sh does not install it"
+done < <(grep -oE '\$FFF_LIB/fff-[a-z0-9-]+' $G/fffctl | sed 's|^\$FFF_LIB/||' | sort -u)
 ok "a cell's agents run as fff-<id>-agent behind its own socket, in the hub agent's hardening with only the cell's views (no /srv/fff/data); fff-cell create makes them and archive stops them; no name matches fff-agent@*"
 
 echo "all unit checks pass"

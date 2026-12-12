@@ -1,0 +1,1 @@
+- w8993: the live voice probe (`fffctl user probe --browser voice`) dictates its recorded clip on the phone size too, pressing the mic with touch taps as a phone does; no probe check is left out of the phone's run any more.

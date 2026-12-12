@@ -22,7 +22,7 @@ load_conf
 cell=${2:-}
 if [ -n "$cell" ]; then
   # The id is fff-cell's (id_problem): checked again here, and a cell must have root's record.
-  if ! [[ $cell =~ ^[a-z0-9][a-z0-9-]{1,21}$ ]] || [ "$cell" = final-factory ]; then die "fff-agent-views: $cell is not a cell's id"; fi
+  if ! [[ $cell =~ ^[a-z0-9][a-z0-9-]{1,21}$ ]]; then die "fff-agent-views: $cell is not a cell's id"; fi
   [ -f "$FFF_CELLS_ETC/$cell/cell.json" ] || die "fff-agent-views: there is no cell $cell ($FFF_CELLS_ETC/$cell/cell.json)"
   OWNER=fff-$cell
   VIEWER=fff-$cell-agent

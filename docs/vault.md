@@ -1900,6 +1900,14 @@ address (`codeFromPaste` takes the `code` from it and refuses an address whose `
 goes from their browser to the portal only, never through a chat, a ledger or a log; pasting it stays the person's
 (`portal_action` refuses the code route). The page then shows the account, the model that answered and `agy usage`.
 
+The page is opened on a phone as often as on a desk, and often in a browser that is not logged in to the portal (w8938).
+Its card fits the screen. A person who is not logged in gets one link, "Log in to the portal", to the portal's login with
+`?next=/agy-sign-in/<id>`; the login goes straight back to the page (`afterLogin`, `shared/afterLogin.ts`), which honours
+that one path shape and nothing else, so `next` can send a fresh login to no other page, on this site or off it. A page
+left open while the person logs in in another tab carries on when it shows again. A link whose sign-in is gone (a newer
+one replaced it, the portal restarted, it expired) and a person who is no owner each get the page's own sentence, and a
+link on to the portal, instead of the API's error text.
+
 **Why one paste is left** (2026-12-09): the sign-in link's redirect is `https://antigravity.google/oauth-callback`, a page of
 Google's, fixed by agy's Google client (measured on m5, 2026-12-05). Google sends the code to that page, in the person's
 browser, and nowhere the portal can listen; the PKCE verifier that turns the code into tokens stays inside agy. That page
@@ -1940,12 +1948,48 @@ keeps what it shows (the plan and the quota lines) and the account's email; at s
 word (`agy -p ... --output-format json`) and keeps which model answered. When agy refreshed the token, the new files replace
 the sealed ones (a vault rotate). system_status shows one line per sign-in, or a `WARNING:` when agy says to sign in again.
 
+**On the usage sheet** (w9018, w9069): the sidebar's "Computers & plan usage" sheet lists each sign-in as one more line of
+Plan usage, after the Claude accounts and in their format ("agy-ben - weekly 17%, session 10%": the fullest quota group's
+windows, red when one is full, yellow from 80%). Its hover is the accounts' card: its type ("Antigravity (Gemini) sign-in"),
+whose sign-in it is, how many of the portal's agents run on it now (sessions whose account is `agy:<its fingerprint>`), per
+quota group a session (5 h) and a weekly bar of the share used with its reset time, and when it was checked.
+agy 1.5.23 prints the lines as "Gemini Models Weekly Limit Remaining 83% 2026-12-17T05:36:48Z" (measured: the hub's check of
+agy-ben, 2026-12-11); `parseAgyUsage` turns remaining into used. A window it cannot read shows "unknown", and a sign-in with
+no readable quota says why (not checked yet, the check failed, or no quota lines). The figures are as of the last check
+(daily); "Refresh usage" also runs every sign-in's check (`agy usage` only, no prompt). The email and the files never reach
+the browser.
+
 **Next step toward running agents on it** (not built): an agy runtime for one role. At launch it restores the entry's files
 into the worker's HOME with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, runs `agy -p` headless, and writes refreshed files back.
 It touches `eligible`/`forRun` (an `antigravity` entry for that runtime's runs only), `server/launch.ts` and
 `machine/agentHost.ts` (start agy, not claude), `server/sessions.ts` and the transcript store (agy's event format), the MCP
 config (agy's own), `server/guard.ts`'s hooks, and `server/spend.ts` (plan quota, not dollars). Two runs sharing one sign-in
 may race on a refresh; that needs a lock or one sign-in per machine.
+
+**One vault, one way for every subscription** (w9028; lothsahn, 2026-12-12, asking why the Gemini plan sat apart from
+Ben's pool: "let's store both within the same vault and not have separate vaults. We can leave the \"all orchestrators on
+Ben's neon\" for now, but let's change the storage so all subscriptions are stored in the same way"). What the code held
+then (read, not guessed): an `antigravity` entry was already an ordinary entry of `vault.json`, in the same `VaultEntry`
+shape as a Claude token, sealed with the same key and AAD (`ffvault1|id|kind`), with the same owner, share, roles and
+machines fields, lent to cells by the same §17 push (w8912). No second vault or file ever held one. What set it apart was
+how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) listed Claude tokens only, and
+`orchestrator.agySignIn` took a bare entry name where `claudeAccounts` takes `vault:<name>` or `pool:<login>`. So:
+
+- `SUBSCRIPTION_KINDS` (`claude`, `antigravity`) are a person's plan subscriptions, and `Vault.subscriptions()` lists each
+  owner's enabled ones together, Claude first. `fffctl vault list` shows each person's Antigravity sign-ins under their
+  pool, and system_status has one line per pool that holds one, marking the sign-in the coordinators run on. Metadata
+  only: no value leaves the vault through either.
+- `orchestrator.agySignIn` takes `vault:<entry name>`, `pool:<login>` (the oldest sign-in that person owns; never someone
+  else's shared one) or the bare name. `Vault.agyForPin` reads it for every coordinator (`coordinatorAgyEnv`).
+- Nothing migrates: the live file needed no change, so the deploy rewrites no byte of it, and a rollback reads it as
+  before (tested on a copy of the live layout, `server/vaultSubscriptions.test.ts`). The live setting stays `agy-ben`, and
+  `agy-ben` keeps `share: anyone`. Routing is unchanged: every coordinator on Gemini still runs on Ben's sign-in, and a
+  person's agy worker with no sign-in of their own still falls back to it (`agyFor`).
+- Usage stays where each kind's check puts it: Claude's meters in `usage.json` by fingerprint, an Antigravity sign-in's
+  `agy usage` lines on its check (`AgyAccounts`), which w9018 shows on the subscription panel. Both are keyed by the vault
+  entry (its fingerprint or name), so the panel reads both from the one vault's list.
+- Left as it was: H4's split (w8946) still puts `agy-ben` in one vault only. Each side refreshes its own copy, so two
+  copies would race. A cell that needs it gets it through §17's lending, which carries both kinds.
 
 ## 17. Claude sign-ins lent from the main portal to project cells (w8926)
 
@@ -2029,3 +2073,9 @@ inside the tailnet's WireGuard), and `cell.machine` is a label the admin types.
 lend it and what their machines grants allow on its machine, and the hub takes nothing from it (the push is one way; the
 cell's answer is names and counts, logged by the hub as counts). A cell compromised on its machine holds the tokens it was
 lent, as it held the pasted copies before: switching the project off, or rotating the entry on the hub, is the way back.
+
+**Final Factory cell vault key and `agy-ben` single-owner rule (w8946, H4).** When Final Factory moves into `/p/final-factory/`:
+
+- **No re-sealing (`--copy-vault-key`):** Vault AES-256-GCM AAD binds only to `ffvault1|id|kind` (`server/vault.ts`), not to file path or portal. `fff-cell create final-factory --copy-vault-key` copies `/etc/fff/vault.key` to `/etc/fff/cells/final-factory/vault.key` (`0600 root:root`), so `server/h4FinalFactoryCell.ts` splits `vault.json` entries byte-for-byte without unsealing any secret.
+- **Plain Claude copies:** Migrated Claude tokens stay plain entries (no `fromHub`, `claude-lending.json` untouched). `Vault.syncFromHub` only manages `fromHub` entries, so lending stays off unless an owner turns it on later (at which point fingerprint adoption takes over cleanly).
+- **`agy-ben` single owner:** `server/agyAccounts.ts` runs `agy usage` and rotates Google's refresh token when `!entry.fromHub`, so two plain copies would race each other. `h4FinalFactoryCell.ts` places `agy-ben` in one vault only (`--agy-owner hub|final-factory`, default `hub`; lending can still share it to cells with `fromHub` if enabled later).

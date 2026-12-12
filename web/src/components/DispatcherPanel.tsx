@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { FLAG_LABEL, type AppState, type IntakeSummary, type WorkItem, type WorkPriority } from '../../../shared/types';
 
 /** The priorities the dashboard sets (w2049), highest first. */
@@ -14,7 +14,7 @@ import { FFBOX_LAN_LABEL, ffboxConversationHref, isFfboxConversationId } from '.
 import { sessionRoute, useOnYou } from '../attention';
 import { attempt, focusWait, reloadTranscript, sessionsByIds, toast } from '../store';
 import { CostChip, RequestSpendBlock, SpendTab, useSpendSummary } from './Spend';
-import { contextGlance, dispatcherGlance, useWorkLive, fmtCost, fmtRelative, href, isBusy, isOpenWork, lsGet, lsSet, navigate, useNow, workLabel, workTone, type Tone } from '../util';
+import { contextGlance, dispatcherGlance, useWorkLive, fmtCost, fmtRelative, href, isBusy, isOpenWork, lsGet, lsSet, navigate, shownEl, useNow, workLabel, workTone, type Tone } from '../util';
 import { Markdown } from './Markdown';
 import { SessionView } from './SessionView';
 import { PermissionCard } from './Transcript';
@@ -26,6 +26,8 @@ import { ownerAnswersFor } from '../../../shared/waiting';
 import { useKeepScroll } from '../scrollKeep';
 import { linkedExtra, REVEAL_REQUEST_EVENT, workRowId } from '../../../shared/ledgerLink';
 import { ReportPage, ReportsTab, WorkReports } from './Reports';
+import { inLedger, scopeWork, type LedgerScope } from '../../../shared/ledgerScope';
+import { dispatcherIn, usePortalViews } from '../ledgerScope';
 
 type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'conversation';
 
@@ -95,20 +97,34 @@ function revealRow(row: HTMLElement | null) {
   row.scrollIntoView({ block: 'nearest' });
 }
 
-export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: string; onClose?: () => void }) {
+export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app: AppState; tab?: string; onClose?: () => void; scope?: LedgerScope }) {
   const now = useNow(15_000);
   const [confirmReset, setConfirmReset] = useState(false);
   const session = app.sessions.find((s) => s.id === app.dispatcherId);
+  const portalViews = usePortalViews();
+  const portal = scope === 'portal';
+  // w8997: a request named in the address is listed in its own ledger's Dispatcher: the All projects one for a portal
+  // request, the project's for the others. A login without All projects' views sees a portal request in the project's.
+  const named = tab && /^w\d+$/.test(tab) ? app.work?.find((w) => w.id === tab) : undefined;
+  const elsewhere = !!named && !inLedger(named, scope) && (portal || portalViews);
+  useEffect(() => {
+    if (elsewhere && named) navigate(dispatcherIn(portal ? 'project' : 'portal', named.id), true);
+  }, [elsewhere, named, portal]);
   // Open requests first (questions, new, queued, active), then the closed ones; the viewer's own first within each (shared/workOrder.ts).
-  const work = ledgerOrder(app.work ?? [], app.me?.userId);
+  // w8997: only this scope's ledger (shared/ledgerScope.ts), with the one request the address names when it has no other place.
+  const scoped = portalViews || portal ? scopeWork(app.work, scope) : (app.work ?? []);
+  const work = ledgerOrder(named && !scoped.includes(named) && !elsewhere ? [...scoped, named] : scoped, app.me?.userId);
   const open = work.filter(isOpenWork);
   const stalled = work.filter((w) => w.status === 'stalled');
   const closed = work.filter((w) => !isOpenWork(w) && w.status !== 'stalled');
   // A report's page (w2541) is "rN", under the Reports tab.
   const reportId = tab && /^r\d+$/.test(tab) ? tab : undefined;
-  const current: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : 'requests';
-  const focus = tab && /^w\d+$/.test(tab) ? tab : undefined;
-  const setTab = (t: Tab) => navigate({ view: 'dispatcher', tab: t === 'requests' ? undefined : t }, true);
+  const picked: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : 'requests';
+  // w8997: the All projects Dispatcher lists the portal's requests and the dispatcher's own conversation (its log); the
+  // tabs of the whole page (everyone's waits, intake, reports, spend) stay on the project's.
+  const current: Tab = portal && picked !== 'conversation' ? 'requests' : picked;
+  const focus = tab && /^w\d+$/.test(tab) && !elsewhere ? tab : undefined;
+  const setTab = (t: Tab) => navigate(dispatcherIn(scope, t === 'requests' ? undefined : t), true);
   const owner = app.me?.role === 'owner';
   const live = useWorkLive(app, work, now);
   const glance = dispatcherGlance(session, open, live, app.me?.userId);
@@ -123,7 +139,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
   const waiting = work.filter((w) => w.source && pendingApproval(w)).length;
 
   return (
-    <section className="sb-panel sa-panel dispatcher-panel">
+    <section className={`sb-panel sa-panel dispatcher-panel${portal ? ' dispatcher-portal' : ''}`} data-testid={portal ? 'dispatcher-portal' : 'dispatcher-project'}>
       <header className="sb-head">
         <div className="sb-head-top">
           {onClose && (
@@ -132,7 +148,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
             </button>
           )}
           <Dot tone={glance.tone} pulse={isBusy(session)} />
-          <h2 className="ellipsis pane-title">Dispatcher</h2>
+          <h2 className="ellipsis pane-title">{portal ? 'Ryding Factory dispatcher' : 'Dispatcher'}</h2>
           <div className="spacer" />
           {session && <ModelChip session={session} />}
           {ctx && (
@@ -182,7 +198,15 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
         </div>
         {/* A phone reads the short form on one line (w8938): there the long one took two of the few lines above the list. */}
         <p className="sb-head-purpose">
-          Everyone’s requests<span className="hide-phone"> for work, what was decided,</span> and who is on them.
+          {portal ? (
+            <>
+              Ryding Factory’s own requests<span className="hide-phone"> (the portal’s ledger), what was decided,</span> and who is on them.
+            </>
+          ) : (
+            <>
+              Everyone’s requests<span className="hide-phone"> for work, what was decided,</span> and who is on them.
+            </>
+          )}
         </p>
       </header>
 
@@ -190,6 +214,7 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
         <button role="tab" aria-selected={current === 'requests'} className={`tab${current === 'requests' ? ' active' : ''}`} onClick={() => setTab('requests')}>
           Requests <span className="dim">{open.length}</span>
         </button>
+        {!portal && (
         <button role="tab" aria-selected={current === 'waiting'} className={`tab${current === 'waiting' ? ' active' : ''}`} onClick={() => setTab('waiting')} data-testid="tab-waiting" title="Waiting on input">
           {/* A narrow row shows "Waiting" alone (TabRow's .tab-tail): beside the chat the six tabs then fit (w8938). The
               label is one element: the tab is a flex row, and a tail put straight in it would hold a gap open. */}
@@ -202,23 +227,29 @@ export function DispatcherPanel({ app, tab, onClose }: { app: AppState; tab?: st
             </span>
           )}
         </button>
-        {app.intake && (
+        )}
+        {app.intake && !portal && (
           <button role="tab" aria-selected={current === 'intake'} className={`tab${current === 'intake' ? ' active' : ''}`} onClick={() => setTab('intake')}>
             Intake {waiting > 0 && <span className="tone-amber" title="Needs a human">{waiting}</span>}
           </button>
         )}
-        <button role="tab" aria-selected={current === 'reports'} className={`tab${current === 'reports' ? ' active' : ''}`} onClick={() => setTab('reports')} data-testid="tab-reports">
-          Reports {app.reports?.length ? <span className="dim">{app.reports.length}</span> : null}
-        </button>
-        <button role="tab" aria-selected={current === 'spend'} className={`tab${current === 'spend' ? ' active' : ''}`} onClick={() => setTab('spend')}>
-          Spend
-        </button>
+        {!portal && (
+          <>
+            <button role="tab" aria-selected={current === 'reports'} className={`tab${current === 'reports' ? ' active' : ''}`} onClick={() => setTab('reports')} data-testid="tab-reports">
+              Reports {app.reports?.length ? <span className="dim">{app.reports.length}</span> : null}
+            </button>
+            <button role="tab" aria-selected={current === 'spend'} className={`tab${current === 'spend' ? ' active' : ''}`} onClick={() => setTab('spend')}>
+              Spend
+            </button>
+          </>
+        )}
         <button role="tab" aria-selected={current === 'conversation'} className={`tab${current === 'conversation' ? ' active' : ''}`} onClick={() => setTab('conversation')}>
           Conversation
         </button>
       </TabRow>
 
-      {current === 'requests' && <Requests app={app} work={work} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={totals.total} onMe={onMe} />}
+      {current === 'requests' && focus && <RequestNotFound work={app.work} id={focus} scope={scope} />}
+      {current === 'requests' && <Requests app={app} work={work} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={portal ? 0 : totals.total} onMe={onMe} scope={scope} />}
       {current === 'waiting' && <WaitingTab app={app} now={now} />}
       {current === 'intake' && app.intake && <IntakeTab app={app} intake={app.intake} work={work} now={now} />}
       {current === 'reports' && (reportId ? <ReportPage key={reportId} app={app} id={reportId} now={now} /> : <ReportsTab app={app} now={now} />)}
@@ -295,12 +326,43 @@ function StateFilter({ live, picked, onChange, testId }: { live: ReadonlyMap<str
 
 const pickedLabel = (picked: ReadonlySet<WorkLiveState>) => WORK_LIVE_STATES.filter((s) => picked.has(s)).map((s) => WORK_LIVE_LABEL[s].toLowerCase()).join(' or ');
 
-function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe }: { app: AppState; work: WorkItem[]; open: WorkItem[]; stalled: WorkItem[]; closed: WorkItem[]; focus?: string; now: number; waiting: number; onMe: number }) {
+/**
+ * w8984: the address of a request the page does not hold (`#/dispatcher/w99999`) says so, once the ledger is in, rather
+ * than showing the list as if the link had worked. The page holds every open request and those closed in the last 3 days
+ * (AppState.work), so an older closed one is "not here", and only a number past the newest is "no such request".
+ */
+function RequestNotFound({ work, id, scope }: { work?: WorkItem[]; id: string; scope: LedgerScope }) {
+  if (!work || work.some((w) => w.id === id)) return null;
+  const n = Number(id.slice(1));
+  const newest = work.reduce((m, w) => Math.max(m, Number(w.id.slice(1)) || 0), 0);
+  const never = work.length > 0 && n > newest;
+  return (
+    <div className="request-not-found" role="status" data-testid="request-not-found">
+      <Icon name="search" size={16} />
+      <p>
+        {never ? (
+          <>
+            There is no request <b>{id}</b> yet.
+          </>
+        ) : (
+          <>
+            Request <b>{id}</b> was not found: it is not open, and did not close in the last 3 days.
+          </>
+        )}
+      </p>
+      <button type="button" className="btn btn-sm btn-outline" onClick={() => navigate(dispatcherIn(scope), true)}>
+        Show all requests
+      </button>
+    </div>
+  );
+}
+
+function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe, scope }: { app: AppState; work: WorkItem[]; open: WorkItem[]; stalled: WorkItem[]; closed: WorkItem[]; focus?: string; now: number; waiting: number; onMe: number; scope: LedgerScope }) {
   // Opened from a link, the list goes to the request, not back to where it was last scrolled (w7954): the kept place
   // was put back for 1.5 s as rows drew, undoing the scroll to the row.
-  const keep = useKeepScroll('dispatcher:requests', !focus);
+  const keep = useKeepScroll(scope === 'portal' ? 'dispatcher:portal' : 'dispatcher:requests', !focus);
   const live = useWorkLive(app, work, now);
-  const [picked, setPicked] = usePickedStates('requests');
+  const [picked, setPicked] = usePickedStates(scope === 'portal' ? 'portal' : 'requests');
   const only = picked.size > 0;
   const [expanded, setExpanded] = useState<string | null>(focus ?? null);
   const [showClosed, setShowClosed] = useState(false);
@@ -317,7 +379,7 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe 
       setExpanded(id);
       setFlash(id);
       // Two frames: the extra row and the opened detail are drawn first, then scrolled to.
-      requestAnimationFrame(() => requestAnimationFrame(() => revealRow(document.getElementById(workRowId(id)))));
+      requestAnimationFrame(() => requestAnimationFrame(() => revealRow(shownEl(`[id="${CSS.escape(workRowId(id))}"]`))));
       window.setTimeout(() => setFlash((f) => (f === id ? undefined : f)), 2400);
     };
     if (focus) reveal(focus);
@@ -336,7 +398,11 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe 
       <div className="panel-empty">
         <Icon name="inbox" size={28} />
         <p>No requests yet.</p>
-        <p className="dim small">When someone asks their orchestrator for work, the request shows here with what the dispatcher decided.</p>
+        <p className="dim small">
+          {scope === 'portal'
+            ? 'When you ask the All projects chat for work on Ryding Factory itself, the request shows here with what the dispatcher decided.'
+            : 'When someone asks their orchestrator for work, the request shows here with what the dispatcher decided.'}
+        </p>
       </div>
     );
   }
@@ -417,6 +483,26 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe 
 
 const onOff = (on: boolean) => (on ? 'on' : 'off');
 
+/** w8984: a source's state that no click changes: a dot and its words, not a chip that looks like the switches beside it. */
+function SourceState({ on, children }: { on: boolean; children: ReactNode }) {
+  return (
+    <span className={`intake-state${on ? ' on' : ''}`} data-testid="intake-state">
+      <span className="intake-state-dot" aria-hidden />
+      {children}
+    </span>
+  );
+}
+
+/** w8984: a source's settings in full, folded under its plain line (they are the "intake" settings in config.json). */
+function SourceMore({ children }: { children: ReactNode }) {
+  return (
+    <details className="intake-more small">
+      <summary>Details</summary>
+      <span className="dim">{children}</span>
+    </details>
+  );
+}
+
 /**
  * The intake (docs/intake.md): what is switched on, today's numbers, the Discord and FFBox requests waiting for a
  * person's approval (Approve / Decline), those already in the ledger with their state and how the fix reaches players,
@@ -456,24 +542,27 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
     <div className="sa-scroll intake-tab" data-testid="intake-tab" ref={keep}>
       <section className="intake-settings" data-testid="intake-settings">
         <div className="intake-source">
-          <Chip tone={d.enabled ? 'green' : 'grey'}>Discord {onOff(d.enabled)}</Chip>
-          <span className="dim small">
+          <SourceState on={d.enabled}>Discord {onOff(d.enabled)}</SourceState>
+          <span className="small">{d.enabled ? 'Files bug reports, and requests to Max, from Discord.' : 'Files nothing from Discord.'}</span>
+          <SourceMore>
             bug reports from {d.bugChannels.map((c) => `#${c.replace(/_/g, '-')}`).join(', ') || 'no channel'}{d.ffboxOwned?.length ? ` (${d.ffboxOwned.map((c) => `#${c.replace(/_/g, '-')}`).join(', ')}: FFBox's, never filed from)` : ''}; requests to Max in {d.requestChannels.map((c) => `#${c.replace(/_/g, '-')}`).join(', ') || 'no channel'} from {d.trustedPeople.length ? d.trustedPeople.join(', ') : 'nobody trusted yet'}; at most {d.dailyCap} a day, {d.perReporterPerDay} per reporter; auto-approve {d.autoApprove.enabled ? `on, ${d.autoApprove.maxPerDay} a day${!d.autoApprove.bugs ? ', not bug reports' : ''}${!d.autoApprove.requests ? ', not requests' : ''}` : 'off'}
             {d.polledAt ? `; checked ${fmtRelative(d.polledAt, now)}` : ''}
-          </span>
+          </SourceMore>
         </div>
         <div className="intake-source">
-          <Chip tone={f.enabled ? 'green' : 'grey'}>FFBox {onOff(f.enabled)}</Chip>
-          <span className="dim small">
+          <SourceState on={f.enabled}>FFBox {onOff(f.enabled)}</SourceState>
+          <span className="small">{f.enabled ? 'Takes fixes and diagnoses from FFBox, the game’s build server.' : 'Takes nothing from FFBox, the game’s build server.'}</span>
+          <SourceMore>
             fix branches {onOff(f.branches)}, diagnoses {onOff(f.diagnoses)}, its own requests {onOff(f.requests)}, its ledger check {onOff(f.boardCheck)}, sending it work {onOff(f.sendWork)}; at most {f.dailyCap} a day; auto-approve {f.autoApprove.enabled ? `on, ${f.autoApprove.maxPerDay} a day` : 'off'}
             {f.desync ? `; desync PRs ${f.desync.enabled ? `approved at once under the desync PR policy, ${f.desync.maxPerDay} a day` : 'off (the usual triage)'}` : ''}
-          </span>
+          </SourceMore>
         </div>
         <div className="intake-source">
-          <Chip tone={s.release.enabled ? 'green' : 'grey'}>Release follow-ups {onOff(s.release.enabled)}</Chip>
-          <span className="dim small">
+          <SourceState on={s.release.enabled}>Release follow-ups {onOff(s.release.enabled)}</SourceState>
+          <span className="small">{s.release.enabled ? 'Tells each reporter when the release with their fix is out.' : 'Tells no reporter when their fix ships.'}</span>
+          <SourceMore>
             a “live in {s.release.lastVersion ?? '<version>'}” reply {s.release.delayMinutes} min after the release that carries each fix{s.release.checkedAt ? `; checked ${fmtRelative(s.release.checkedAt, now)}` : ''}
-          </span>
+          </SourceMore>
         </div>
         {n && (
           <div className="intake-source">
@@ -486,10 +575,11 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
             >
               File regressions based on Nightly run: {onOff(n.enabled)}
             </ToggleChip>
-            <span className="dim small">
+            <span className="small">Files the lab’s new regressions as requests.</span>
+            <SourceMore>
               new regressions, and scenarios flaky {n.flakyNights} nights running, from the lab's report; more than {n.batchOver} in a night become one request; at most {n.dailyCap} a day; auto-approve {n.autoApprove.enabled ? `on, ${n.autoApprove.maxPerDay} a day` : 'off'}
               {n.last ? `; last report ${n.last.date} from ${n.last.lab} (master ${n.last.sha.slice(0, 9)}): ${n.last.filed} filed, ${n.last.attached} added to open requests, ${n.last.skipped} skipped` : ''}
-            </span>
+            </SourceMore>
           </div>
         )}
         {n?.run && (
@@ -499,14 +589,15 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
               testId="nightly-run-toggle"
               disabled={busy === 'nightly-run'}
               onClick={() => flip('run', !n.run!.enabled)}
-              title={`Click to turn ${n.run.enabled ? 'off' : 'on'}: whether the portal starts the nightly lab run on its schedule (config intake.nightly.run, enabled). The time, zone, machine and person stay as they are.`}
+              title={`Click to turn ${n.run.enabled ? 'off' : 'on'}: whether the portal starts the nightly lab run on its schedule (config intake.nightly.run, enabled). The time, zone, computer and person stay as they are.`}
             >
               Nightly run {onOff(n.run.enabled)}
             </ToggleChip>
-            <span className="dim small">
+            <span className="small">Runs the game’s test lab every night at {n.run.time}.</span>
+            <SourceMore>
               the portal starts the lab every night at {n.run.time} {n.run.tz} on {n.run.machine}
               {n.run.person ? ` for ${n.run.person}` : ''}; no report within {n.run.reportWithinHours} h is an alarm{n.run.next ? `; next ${fmtRelative(n.run.next, now)}` : ''}
-            </span>
+            </SourceMore>
           </div>
         )}
         {n?.review && (
@@ -516,16 +607,17 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
               testId="nightly-review-toggle"
               disabled={busy === 'nightly-review'}
               onClick={() => flip('review', !n.review!.enabled)}
-              title={`Click to turn ${n.review.enabled ? 'off' : 'on'}: whether the portal starts the nightly merge review (the Nightly Regression Sentry's duties) on its schedule (config intake.nightly.review, enabled). The time, zone, machine and person stay as they are.`}
+              title={`Click to turn ${n.review.enabled ? 'off' : 'on'}: whether the portal starts the nightly merge review (the Nightly Regression Sentry's duties) on its schedule (config intake.nightly.review, enabled). The time, zone, computer and person stay as they are.`}
             >
               Nightly merge review {onOff(n.review.enabled)}
             </ToggleChip>
-            <span className="dim small">
+            <span className="small">Checks the day’s risky merges at {n.review.time}.</span>
+            <SourceMore>
               regression checks on risky merges and a guarding test for every merged fix, filed every day at {n.review.time} {n.review.tz} on {n.review.machine}
               {n.review.person ? ` for ${n.review.person}` : ''}
               {n.review.next ? `; next ${fmtRelative(n.review.next, now)}` : ''}
               {n.reviews?.[0] ? `; last ${n.reviews[0].date}: ${n.reviews[0].status}${n.reviews[0].jobs?.length ? `, filed ${n.reviews[0].jobs.join(', ')}` : ''}${n.reviews[0].cause ? ` (${n.reviews[0].cause})` : ''}` : ''}
-            </span>
+            </SourceMore>
           </div>
         )}
         {!!n?.nights?.length && (
@@ -546,7 +638,7 @@ function IntakeTab({ app, intake: s, work, now }: { app: AppState; intake: Intak
         )}
         <p className="dim small">
           Today: {s.today.filed} filed, {s.today.autoApproved} auto-approved, {s.today.skipped} skipped, {s.today.pending} need a human. Reviewers (approve, decline, answer design questions): {s.reviewers.join(', ') || 'the owner'}. Only obvious bugs and nightly regressions are ever worked without them, and only with their auto-approve on.{' '}
-          {anyOn ? 'Settings live in config.json, "intake".' : 'Everything is off: switch it on in config.json, "intake" (docs/intake.md).'}
+          {anyOn ? 'To change the rest, ask the orchestrator.' : 'Everything is off: ask the orchestrator to turn a source on.'}
         </p>
         {d.error && <p className="small tone-red">Last problem: {d.error}</p>}
         {d.enabled && (
@@ -630,6 +722,7 @@ function deliveryLine(w: WorkItem): string {
 function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = false }: { app: AppState; w: WorkItem; live?: WorkLive; open: boolean; onToggle: () => void; now: number; flash?: boolean; fromLink?: boolean }) {
   const workers = sessionsByIds(app.sessions, w.sessionIds);
   const spend = useSpendSummary();
+  const portalViews = usePortalViews();
   const tone = live ? LIVE_TONE[live.state] : w.approval?.state === 'pending' && isOpenWork(w) ? 'amber' : workTone(w.status);
   const s = w.source;
   const delivery = deliveryLine(w);
@@ -644,6 +737,13 @@ function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = 
             {fromLink && (
               <span className="work-from-link" data-testid="work-from-link">
                 shown from link
+              </span>
+            )}
+            {/* w8945: a request in the portal's own ledger is FF Factory's work, not this project's; its news goes to the
+                portal owners' Ryding Factory chat in the All projects view. */}
+            {w.ledger === 'portal' && (
+              <span className="work-from-link" title="In the portal's own ledger: Ryding Factory's work, worked from the All projects view" data-testid={`work-portal-${w.id}`}>
+                Ryding Factory
               </span>
             )}
             {w.title}
@@ -844,7 +944,7 @@ function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = 
             </p>
           )}
           {w.mergedInto && (
-            <button className="link-btn small" onClick={() => navigate({ view: 'dispatcher', tab: w.mergedInto })}>
+            <button className="link-btn small" onClick={() => navigate(dispatcherIn(w.ledger === 'portal' && portalViews ? 'portal' : 'project', w.mergedInto))}>
               Continues as {w.mergedInto}
             </button>
           )}

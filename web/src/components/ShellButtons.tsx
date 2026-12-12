@@ -9,14 +9,14 @@ import { Icon } from './ui';
 export function DrawerButton() {
   const count = useAttention(useStore((s) => s.app)).length;
   return (
-    <button className="btn btn-ghost btn-icon drawer-btn show-phone" onClick={() => setDrawer(true)} aria-label="Menu" title="Sandboxes, machines and agents">
+    <button className="btn btn-ghost btn-icon drawer-btn show-phone" onClick={() => setDrawer(true)} aria-label="Menu" title="Sandboxes, computers and agents">
       <Icon name="menu" />
       {count > 0 && <span className="drawer-dot" aria-hidden />}
     </button>
   );
 }
 
-export function AttentionButton() {
+export function AttentionButton({ portal }: { portal?: boolean } = {}) {
   const items = useAttention(useStore((s) => s.app));
   if (!items.length) return null;
   return (
@@ -24,7 +24,7 @@ export function AttentionButton() {
       className="needs-you show-phone"
       onClick={() => {
         openWait(null);
-        navigate({ view: 'waiting' });
+        navigate(portal ? { view: 'waiting', portal: true } : { view: 'waiting' });
       }}
       title={items.length === 1 ? `${items[0].title}: ${items[0].detail}` : `${items.length} things wait on you`}
       data-testid="needs-you-bell"
@@ -36,7 +36,7 @@ export function AttentionButton() {
 }
 
 /** Between 861 and 1279 px: the orchestrator's header's "N waiting on you", which opens the list as a page (w6825). */
-export function WaitingButton() {
+export function WaitingButton({ portal }: { portal?: boolean } = {}) {
   const items = useAttention(useStore((s) => s.app));
   if (!items.length) return null;
   return (
@@ -45,7 +45,7 @@ export function WaitingButton() {
       data-testid="waiting-button"
       onClick={() => {
         openWait(null);
-        navigate({ view: 'waiting' });
+        navigate(portal ? { view: 'waiting', portal: true } : { view: 'waiting' });
       }}
       title={`${items.length} ${items.length === 1 ? 'thing waits' : 'things wait'} on you: open the list`}
     >

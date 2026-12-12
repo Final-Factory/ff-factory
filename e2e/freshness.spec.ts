@@ -9,7 +9,7 @@ import { ALPHA, appState, BOX, boxText, expect, openSandbox, openSidebar, sendMe
 test.use({ serviceWorkers: 'block' });
 
 const DEPLOYED = 'deployed0001';
-const BAR = (page: Page) => page.locator('.gbar', { hasText: 'A new version of FF Factory is ready' });
+const BAR = (page: Page) => page.locator('.gbar', { hasText: 'A new version of Ryding Factory is ready' });
 
 interface Deploy {
   /** The server now serves the DEPLOYED build, and the socket reconnects to tell the page. */

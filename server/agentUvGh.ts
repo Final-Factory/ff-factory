@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fetchBytes, type AgentGitDeps } from './agentGit.ts';
 import { labelProblem, readProblem } from './agentNode.ts';
 import { isLink, openRegular, readRegularFile } from './fsLink.ts';
-import { PINNED_AGY, PINNED_GH, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
 
 /**
  * The uv and gh on a Windows worker root (w7004 step 2, docs/worker-install.md "The agent tools"): `<root>\tools\uv`
@@ -31,14 +31,14 @@ export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'plat
 /** What one of the two tools is on Windows. */
 interface Spec {
   /** The folder's name in `<root>\tools`, and the stamp's (`<name>.json`). */
-  name: 'uv' | 'gh' | 'agy';
+  name: 'uv' | 'gh' | 'agy' | 'shellcheck' | 'gitleaks';
   label: string;
   pin: PinnedTool;
   /** The programs, relative to the folder: each is hashed into the stamp; the first says the version. */
   exes: string[];
   /** The version a `--version` line says, or undefined. */
   says: (stdout: string) => string | undefined;
-  /** Lays the unpacked archive out as `exes` name it, before anything is checked or run (agy: antigravity.exe to bin\agy.exe). */
+  /** Lays the unpacked archive out as `exes` name it, before anything is checked or run (agy: antigravity.exe to bin\agy.exe; shellcheck and gitleaks: their .exe into bin). */
   arrange?: (unpacked: string) => void;
   /** What the placed line says it is for. */
   use?: string;
@@ -62,6 +62,33 @@ const AGY: Spec = {
   },
   use: 'on agents\' PATH, w8014',
 };
+/**
+ * ShellCheck and gitleaks (w8987, `npm run prepush`'s two checks): each zip holds the program at its top (beside the licence and
+ * a readme), moved to bin\<name>.exe so PATH gets that folder and nothing else. `shellcheck --version` prints four lines, the
+ * second `version: 0.11.0`; `gitleaks --version` prints `gitleaks version 8.30.1`.
+ */
+const moveIntoBin = (u: string, name: string) => {
+  fs.mkdirSync(path.join(u, 'bin'), { recursive: true });
+  fs.renameSync(path.join(u, `${name}.exe`), path.join(u, 'bin', `${name}.exe`));
+};
+const SHELLCHECK: Spec = {
+  name: 'shellcheck',
+  label: 'Agent shellcheck',
+  pin: PINNED_SHELLCHECK,
+  exes: [path.join('bin', 'shellcheck.exe')],
+  says: (s) => /^version:\s*(\S+)/m.exec(s)?.[1],
+  arrange: (u) => moveIntoBin(u, 'shellcheck'),
+  use: "on agents' PATH, w8987",
+};
+const GITLEAKS: Spec = {
+  name: 'gitleaks',
+  label: 'Agent gitleaks',
+  pin: PINNED_GITLEAKS,
+  exes: [path.join('bin', 'gitleaks.exe')],
+  says: (s) => /^gitleaks version (\S+)/.exec(s.trim())?.[1],
+  arrange: (u) => moveIntoBin(u, 'gitleaks'),
+  use: "on agents' PATH, w8987",
+};
 
 export const agentUvDir = (root: string) => path.join(root, 'tools', 'uv');
 export const agentGhDir = (root: string) => path.join(root, 'tools', 'gh');
@@ -69,6 +96,10 @@ export const agentUvStamp = (root: string) => path.join(root, 'tools', 'uv.json'
 export const agentGhStamp = (root: string) => path.join(root, 'tools', 'gh.json');
 export const agentAgyDir = (root: string) => path.join(root, 'tools', 'agy');
 export const agentAgyStamp = (root: string) => path.join(root, 'tools', 'agy.json');
+export const agentShellcheckDir = (root: string) => path.join(root, 'tools', 'shellcheck');
+export const agentShellcheckStamp = (root: string) => path.join(root, 'tools', 'shellcheck.json');
+export const agentGitleaksDir = (root: string) => path.join(root, 'tools', 'gitleaks');
+export const agentGitleaksStamp = (root: string) => path.join(root, 'tools', 'gitleaks.json');
 
 /** What a placement leaves: where the tool is, and whether this run put it there. */
 export type AgentUvGhResult = { dir: string; status: 'current' | 'installed' };
@@ -419,6 +450,12 @@ export const ensureAgentGh = (root: string, d: AgentUvGhDeps): Promise<AgentUvGh
 /** Put Google's pinned Antigravity CLI at `<root>\tools\agy` (bin\agy.exe), unless it is there already (w8014). Windows only; never throws. */
 export const ensureAgentAgy = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, AGY);
 
+/** Put the pinned ShellCheck at `<root>\tools\shellcheck` (bin\shellcheck.exe), unless it is there already (w8987). Windows only; never throws. */
+export const ensureAgentShellcheck = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, SHELLCHECK);
+
+/** Put the pinned gitleaks at `<root>\tools\gitleaks` (bin\gitleaks.exe), unless it is there already (w8987). Windows only; never throws. */
+export const ensureAgentGitleaks = (root: string, d: AgentUvGhDeps): Promise<AgentUvGhResult | undefined> => ensure(root, d, GITLEAKS);
+
 /**
  * Whether the uv at `<root>\tools\uv` is the pinned one right now, for the daemon to run it (w7004 step 3b, machine/sharedCaches.ts
  * pinnedUv): the stamp check `ensure` starts from, with the archive digest it would compute (`arch` is process.arch by
@@ -444,3 +481,9 @@ function ready(spec: Spec, dir: string, stamp: string, arch: string): { ok: bool
 
 /** The same for the agy at `<root>\tools\agy` (w8014, machine/sharedCaches.ts pinnedAgy). Never throws. */
 export const pinnedAgyReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(AGY, agentAgyDir(root), agentAgyStamp(root), arch);
+
+/** The same for the shellcheck at `<root>\tools\shellcheck` (w8987, machine/sharedCaches.ts pinnedShellcheck). Never throws. */
+export const pinnedShellcheckReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(SHELLCHECK, agentShellcheckDir(root), agentShellcheckStamp(root), arch);
+
+/** The same for the gitleaks at `<root>\tools\gitleaks` (w8987, machine/sharedCaches.ts pinnedGitleaks). Never throws. */
+export const pinnedGitleaksReady = (root: string, arch: string = process.arch): { ok: boolean; why: string } => ready(GITLEAKS, agentGitleaksDir(root), agentGitleaksStamp(root), arch);

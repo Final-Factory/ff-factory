@@ -358,6 +358,19 @@ cmd_request() {
   log "built ${sha:0:12}; asked the server to drain (up to $drain min) and restart"
 }
 
+# check_release_compat DIR: w8946 / docs/multi-project.md §9 rollback guard: refuse switching to a release
+# that cannot read active cells in projects.json (or final-factory cell once H4 has run).
+check_release_compat() {
+  local dir=$1 pf=$DATA/projects.json
+  [ -f "$pf" ] || return 0
+  if jq -e '(.projects // []) | any(.archived != true and .cell != null)' "$pf" >/dev/null 2>&1; then
+    [ -f "$dir/server/projects.ts" ] || die "refusing release $(basename "$dir"): active cells in $pf require server/projects.ts"
+  fi
+  if jq -e '(.projects // []) | any(.id == "final-factory" and .archived != true)' "$pf" >/dev/null 2>&1; then
+    grep -q 'isPortalOnlyHub' "$dir/server/config.ts" 2>/dev/null || die "refusing release $(basename "$dir"): final-factory cell in $pf requires an H4 release"
+  fi
+}
+
 cmd_activate() {
   local req=$DATA/update.request dir="" sha="" p before after err=""
   [ -f "$req" ] || exit 0
@@ -380,6 +393,7 @@ cmd_activate() {
   fi
   clear_prepared
   if [ -n "$dir" ]; then
+    check_release_compat "$dir"
     switch_to "$dir"
     refresh_scripts "$dir"
     after=$(release_sha "$dir")
@@ -447,6 +461,7 @@ cmd_rollback() {
   # Only to a root's release that passes the checks (one fff built before w5505 does not).
   root_owned "$PREVIOUS" || die "$PREVIOUS is not root's; not going back through it"
   release_ok "$prev" || die "the previous release $(basename "$prev") is not fit to run: $(release_problem "$prev" "$(cat "$prev.ready" 2>/dev/null)")"
+  check_release_compat "$prev"
   cur_sha=$(release_sha "$cur"); prev_sha=$(release_sha "$prev")
   ln -sfn "$prev" "$CURRENT.new" && mv -Tf "$CURRENT.new" "$CURRENT"
   ln -sfn "$cur" "$PREVIOUS.new" && mv -Tf "$PREVIOUS.new" "$PREVIOUS"

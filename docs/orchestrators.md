@@ -122,6 +122,10 @@ Sonnet for workers. A coordinator's turn that no person's own message started ru
 (default `claude-sonnet-5-5`); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
 standing agents and the ops worker are never switched (`server/turnModel.ts` returns nothing for them).
 
+With `orchestrator.gemini` set (w8996), every coordinator runs on that Gemini model through the Antigravity CLI and this
+per-turn switch is not applied; when agy fails it answers on `orchestrator.model` for a while and the chat says so
+(docs/agy-runtime.md "Coordinators on Neon").
+
 - **A person's turn**: any message sent as `human`: the person's chat, their words matched by FFBox
   (`[via FFBox: …]`, w831), a remote session (`[via …]`), voice. One that arrives mid-turn moves the rest of that turn
   to `orchestrator.model` at once.
@@ -2535,7 +2539,10 @@ worker on the request while `pendingOn` finds work pending on it: a wake_me chec
 machine going offline made (`stoppedOffline`, `shared/agentState.ts`; not one on purpose). Such a worker is resumed by its
 check-in, its gate or the ledger cleanup (which resumes, re-places or escalates, w1870), or waits on its person; another
 worker's DONE records only its own part. And `workerEnded` never closes a request on the orchestration worker's DONE
-alone: that DONE is for its job (a deploy, a restart), so the request waits for its own worker's DONE.
+alone: that DONE is for its job (a deploy, a restart), so the request waits for its own worker's DONE. Nor do
+`doneMarkers` or `recheckDone` (the "its PRs have merged or closed since" pass) close it on that DONE while another
+worker of it has work left (`opsHeldBy`, w8991), even one the dispatcher has since sent other work, which `stillOn` no
+longer counts: w8913 closed so at 17:16 UTC on 2026-12-10.
 
 **A worker stopped on a paused or offline computer does not hold a finished request open** (w2566, lothsahn: "When a
 request has moved off a worker, that worker must no longer count as still on it"). On 2026-10-29 w2542 moved off
@@ -3275,7 +3282,19 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   until the conversation has had no turn for `orchestrator.compactIdleSeconds` (default 120): no message from its person,
   no harness message (a worker's report, a dispatch, a timer, a wake_me), and nothing mid-turn. Every message opens a
   turn, so anything that arrives starts the wait again from that turn's end. From the hard threshold on, it compacts
-  after the turn as below, however busy the conversation is. A hard threshold at or under `compactAtTokens` (or 0), or
+  after the turn as below, however busy the conversation is: at the turn's end itself, with `/compact` put ahead of any
+  message its process has not read yet (w9025). Checked 2 s later instead, a burst never let it in: an orchestrator on agy
+  answers one message per turn and says idle after each, so the next turn of a burst started within milliseconds, and
+  lothsahn's (204dd77f) ran from under its soft trigger (quiet at 07:21 UTC, no compaction) to 284,524 tokens through the 150,000 hard limit while 37 Sunday-hold lifts
+  sent it dispatch notices (2026-12-12). On agy it does not even wait for the turn's end (w9038): agy compacts nothing
+  inside a turn, and the dispatcher (f8862ae9) grew to 228,468 tokens the same morning in turns of up to 34 tool calls.
+  So when a tool of an agy coordinator's turn answers with the context at the hard limit and a compaction due (the
+  same rules as at a turn's end: none retried or just cut off), FF Factory stops the turn there, as a person's stop
+  does (the transcript says "FF Factory stopped this turn at a tool boundary at N tokens …"), compacts at once, and
+  sends a `[FF Factory] Your last turn was stopped …` note behind the compaction: carry on with that turn's work,
+  quoting the message the turn was answering (who sent it, its first 1,500 characters). A Claude Code orchestrator's
+  CLI compacts inside a turn by itself and is never stopped (server/autoCompact.ts `midTurn`, SessionHandle
+  `stopToCompact`; e2e/fakeAgent.ts `#steps` is the long turn the tests run). A hard threshold at or under `compactAtTokens` (or 0), or
   0 seconds, compacts at once, as before w1538: with this portal's `compactAtTokens` 80,000 the defaults give "after 2
   quiet minutes from 80k, at once from 100k", and with the code's default 200,000 they change nothing. Both are set live
   with `set_app_config` (seconds 0-3,600; tokens 0 or 50,000-900,000) and read at each check. On the portal VM,

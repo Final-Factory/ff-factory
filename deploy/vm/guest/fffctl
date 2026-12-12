@@ -1346,6 +1346,7 @@ case "${1:-status}" in
   fence-check) shift; cmd_fence_check "$@" ;;
   agents) shift; cmd_agents "$@" ;;
   cell) shift; exec "$FFF_LIB/fff-cell" "$@" ;;
+  migrate-h4) shift; exec "$FFF_LIB/fff-migrate-h4" "$@" ;;
   state) cmd_state ;;
   migrate) shift; exec "$FFF_LIB/fff-migrate" "$@" ;;
   vault) shift; cmd_vault "$@" ;;

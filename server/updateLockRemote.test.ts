@@ -246,8 +246,15 @@ test('w7189 Windows: a portal that dies mid-deploy (its session killed) leaves t
 test('w7189 Windows: a deploy that renews keeps the lock past the stale time, then lets go on release', { skip: process.platform !== 'win32' && 'PowerShell 5.1 runs on Windows only' }, async () => {
   const dir = scratch();
   const renewFile = lockRemote.renewFileFor('deploy-r');
+  // Each renewal starts a PowerShell 5.1. On a busy CI runner one start took over 3 s, so a fixed 3 s stale time saw 1
+  // renewal in 6 s and the lock went stale between two renewals (w8987, #2175's Windows tests, 2026-12-10). The stale
+  // time is set from a renewal timed here: four of them, and never under 3 s.
+  const t = Date.now();
+  const warm = await win.psScript(win.LOCAL, lockRemote.winRenewScript(dir, renewFile), { timeoutMs: 60_000 });
+  assert.equal(warm.code, 0, win.failureDetail(warm));
+  const staleMs = Math.max(3_000, 4 * (Date.now() - t));
   const s = winSession(dir, 'deploy R');
-  s.stdin = win.stdinOf(lockRemote.winHoldScript({ appDir: dir, node: process.execPath, flag, what: 'deploy R', renewFile, staleMs: 3_000 }), code());
+  s.stdin = win.stdinOf(lockRemote.winHoldScript({ appDir: dir, node: process.execPath, flag, what: 'deploy R', renewFile, staleMs }), code());
   let renewals = 0;
   s.renew = async () => {
     const r = await win.psScript(win.LOCAL, lockRemote.winRenewScript(dir, renewFile), { timeoutMs: 60_000 });
@@ -256,8 +263,8 @@ test('w7189 Windows: a deploy that renews keeps the lock past the stale time, th
   };
   const lock = await lockRemote.holdLock(s, () => undefined, { renewMs: 700 });
   assert.equal(lock.held, true);
-  await new Promise((r) => setTimeout(r, 6_000));
-  assert.ok(fs.existsSync(updateLockFile(dir)), `still held after twice the stale time (${renewals} renewals)`);
+  await new Promise((r) => setTimeout(r, 2 * staleMs));
+  assert.ok(fs.existsSync(updateLockFile(dir)), `still held after twice the stale time, ${staleMs} ms (${renewals} renewals)`);
   assert.ok(renewals >= 2);
   await lock.release();
   assert.equal(fs.existsSync(updateLockFile(dir)), false);

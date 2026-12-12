@@ -10,7 +10,7 @@ import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON, DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER, GIT_LFS } from '../../server/gitLfsPin.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP } from '../../server/rustPin.ts';
-import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_UV } from '../../server/uvGhPin.ts';
+import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV, type PinnedTool } from '../../server/uvGhPin.ts';
 import { FENCE_READ_ALLOW } from '../../server/daemonReads.ts';
 import { tmpDir } from '../../server/testTmp.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
@@ -784,3 +784,86 @@ test('w8014: ff_place_agy puts the archive\'s antigravity at <root>/daemon/agy-<
   assert.ok(!fs.existsSync(agy));
   fs.rmSync(t, { recursive: true, force: true });
 });
+
+// w8987: ShellCheck and gitleaks (`npm run prepush`'s two checks), pinned the same way, each program alone in bin/.
+const w8987 = [
+  { name: 'shellcheck', Name: 'SHELLCHECK', pin: PINNED_SHELLCHECK, folder: DAEMON_SHELLCHECK_FOLDER, inner: `shellcheck-v${PINNED_SHELLCHECK.version}`, prefix: 'shellcheck-v' },
+  { name: 'gitleaks', Name: 'GITLEAKS', pin: PINNED_GITLEAKS, folder: DAEMON_GITLEAKS_FOLDER, inner: '', prefix: 'gitleaks_' },
+] satisfies { name: string; Name: string; pin: PinnedTool; folder: string; inner: string; prefix: string }[];
+
+for (const t of w8987) {
+  test(`w8987: tools.sh pins ${t.name} by the same version, archive and SHA-256 as server/uvGhPin.ts, and workers can read it`, () => {
+    const sh = fs.readFileSync(TOOLS, 'utf8');
+    assert.equal(new RegExp(`^FF_${t.Name}_VERSION=(\\S+)$`, 'm').exec(sh)?.[1], t.pin.version, `tools.sh FF_${t.Name}_VERSION follows server/uvGhPin.ts`);
+    assert.equal(t.folder, `${t.name}-${t.pin.version}`);
+    assert.ok(FENCE_READ_ALLOW.includes(t.folder), 'workers can read and run it (daemonReads.ts)');
+    // tools.sh spells the version through its variable; the pin spells it out.
+    const spelled = (file: string) => file.replaceAll(t.pin.version, t.name === 'shellcheck' ? '$FF_SHELLCHECK_VERSION' : '${v}');
+    for (const k of ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64'] as const) {
+      const a = t.pin.assets[k];
+      assert.match(a.sha256, /^[0-9a-f]{64}$/);
+      assert.ok(sh.includes(`"${spelled(a.file)} ${a.sha256}"`), `${a.file} ${a.sha256} (${k}) is pinned in tools.sh`);
+      assert.equal(a.inner, t.inner);
+      assert.ok(a.file.endsWith('.tar.gz'), 'a tar.gz: tools.sh unpacks with tar -z only');
+    }
+    assert.equal(sh.match(new RegExp(`^ {4}(Darwin|Linux)/[A-Za-z0-9_ |/]+\\) echo "${t.prefix}`, 'gm'))?.length, 4, 'tools.sh pins exactly those four archives');
+    assert.ok(t.pin.assets['win32-x64'].file.endsWith('.zip') && t.pin.assets['win32-x64'].inner === '');
+    assert.ok(!sh.includes(t.pin.assets['win32-x64'].sha256), "the Windows digest is server/agentUvGh.ts's alone");
+    assert.ok(sh.includes(`ff_place_${t.name} "$1" || true`), 'ff_place_pinned places it');
+    assert.match(sh, new RegExp(`\\n {2}ff_place_${t.name} "\\$root" \\|\\| true\\n`), 'ff_tools places it');
+  });
+}
+
+test('w8987: the pinned digests are the ones GitHub and the publisher list (ShellCheck: asset digests, read 2026-12-10; gitleaks: its checksums.txt)', () => {
+  const sums = new Map([
+    ['shellcheck-v0.11.0.darwin.aarch64.tar.gz', '339b930feb1ea764467013cc1f72d09cd6b869ebf1013296ba9055ab2ffbd26f'],
+    ['shellcheck-v0.11.0.darwin.x86_64.tar.gz', 'c2c15e08df0e8fbc374c335b230a7ee958c313fa5714817a59aa59f1aa594f51'],
+    ['shellcheck-v0.11.0.linux.aarch64.tar.gz', '68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc'],
+    ['shellcheck-v0.11.0.linux.x86_64.tar.gz', 'b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6'],
+    ['shellcheck-v0.11.0.zip', '8a4e35ab0b331c85d73567b12f2a444df187f483e5079ceffa6bda1faa2e740e'],
+    ['gitleaks_8.30.1_darwin_arm64.tar.gz', 'b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5'],
+    ['gitleaks_8.30.1_darwin_x64.tar.gz', 'dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709'],
+    ['gitleaks_8.30.1_linux_arm64.tar.gz', 'e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080'],
+    ['gitleaks_8.30.1_linux_x64.tar.gz', '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'],
+    ['gitleaks_8.30.1_windows_x64.zip', 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e'],
+  ]);
+  const pinned = [...Object.values(PINNED_SHELLCHECK.assets), ...Object.values(PINNED_GITLEAKS.assets)];
+  assert.equal(pinned.length, sums.size);
+  for (const a of pinned) assert.equal(a.sha256, sums.get(a.file), a.file);
+});
+
+for (const t of w8987) {
+  test(`w8987: ff_place_${t.name} puts the archive's program at <root>/daemon/${t.name}-<v>/bin/${t.name}, keeps it on the next run, and refuses a wrong digest`, { skip: process.platform === 'win32' }, () => {
+    const d = tmpDir(`ff-${t.name}-`);
+    const src = path.join(d, 'src');
+    fs.mkdirSync(path.join(src, t.inner), { recursive: true });
+    // What each prints for its version: ShellCheck four lines; gitleaks `version` the bare number (and --version a longer line).
+    const body =
+      t.name === 'shellcheck'
+        ? `#!/bin/sh\nprintf 'ShellCheck - shell script analysis tool\\nversion: ${t.pin.version}\\nlicense: GPL\\nwebsite: x\\n'\n`
+        : `#!/bin/sh\n[ "$1" = version ] && echo ${t.pin.version} || echo "gitleaks version ${t.pin.version}"\n`;
+    fs.writeFileSync(path.join(src, t.inner, t.name), body, { mode: 0o755 });
+    const archive = `${t.name}_test.tar.gz`;
+    spawnSync('tar', ['-czf', path.join(d, archive), '-C', src, ...(t.inner ? [t.inner] : [t.name])]);
+    const sha = crypto.createHash('sha256').update(fs.readFileSync(path.join(d, archive))).digest('hex');
+    const root = path.join(d, 'root');
+    fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+    const place = (asset: string) =>
+      spawnSync('bash', ['-c', `source "${TOOLS}"; ff_place_${t.name} "${root}"`], { encoding: 'utf8', env: { ...process.env, [`FF_TOOLS_${t.Name}_BASE`]: d, [`FF_TOOLS_${t.Name}_ASSET`]: asset } });
+    const first = place(`${archive} ${sha}`);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
+    const exe = path.join(root, 'daemon', t.folder, 'bin', t.name);
+    assert.match(spawnSync(exe, ['--version'], { encoding: 'utf8' }).stdout, new RegExp(t.pin.version.replaceAll('.', '\\.')));
+    assert.ok(!fs.existsSync(path.join(root, 'daemon', t.folder, t.name)), 'moved into bin, not copied');
+    const again = place(`${archive} ${sha}`);
+    assert.equal(again.status, 0);
+    assert.match(again.stdout + again.stderr, /\(kept\)/);
+    fs.rmSync(path.join(root, 'daemon', t.folder), { recursive: true });
+    fs.rmSync(path.join(root, 'daemon', `${t.name}-package`), { recursive: true });
+    const bad = place(`${archive} ${'0'.repeat(64)}`);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stdout + bad.stderr, /not the pinned/);
+    assert.ok(!fs.existsSync(exe));
+    fs.rmSync(d, { recursive: true, force: true });
+  });
+}

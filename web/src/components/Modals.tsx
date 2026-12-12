@@ -15,7 +15,8 @@ function slugify(s: string) {
     .replace(/^-+|-+$/g, '');
 }
 
-export function NewSandboxModal({ app, onClose }: { app: AppState; onClose: () => void }) {
+/** `machine`: the computer whose page asked (w8985), else this host's own daemon. */
+export function NewSandboxModal({ app, machine, onClose }: { app: AppState; machine?: { id: string; name: string }; onClose: () => void }) {
   const [name, setName] = useState('');
   const [branch, setBranch] = useState('');
   const [base, setBase] = useState('');
@@ -36,6 +37,7 @@ export function NewSandboxModal({ app, onClose }: { app: AppState; onClose: () =
         base: base.trim() || undefined,
         seedLibrary,
         startUnity,
+        machine: machine?.id,
       }),
     );
     setBusy(false);
@@ -48,7 +50,7 @@ export function NewSandboxModal({ app, onClose }: { app: AppState; onClose: () =
 
   return (
     <Modal
-      title="New sandbox"
+      title={machine ? `New sandbox on ${machine.name}` : 'New sandbox'}
       onClose={onClose}
       footer={
         <>

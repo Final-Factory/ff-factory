@@ -104,11 +104,16 @@ What standing up Ben's Light Tree portal on BEAST, m5, m3 and biscuit beside the
   goes to the ops worker (or a person's own shell) as the user, not elevated. Ssh from another machine would step
   around that fence, so a worker hands the step up instead.
 
-## The product's name: Ryding Factory, and FF Factory on Final Factory's install
+## The product's name: Ryding Factory
 
 The shared product is called **Ryding Factory** (Ben, 2026-11-14, Lens Scout's request w15: "Ryding Factory"). Final
-Factory's own install, the one with `project` unset, keeps calling it **FF Factory**, unchanged. Every other install
-reads "Ryding Factory for `<name>`" (server/config.ts `productName`, `brandName`, `branded`):
+Factory's own install, the one with `project` unset, is the hub and has shown **Ryding Factory** on its pages since
+w9003 (Ben: "change the name of the main thing so its not FF factory but Ryding factory, its confusing with Final Factory
+cell"): the page title, the login page, the sidebar, the PWA manifest, push notifications, the All projects view's portal
+entry ("Ryding Factory (the portal)") and its Dispatcher and Workers views. The Final Factory project keeps its own name,
+"Final Factory", on its tab. Final Factory's agents' briefs and tool texts still say FF Factory (`branded` leaves them as
+they are there). Every other install reads "Ryding Factory for `<name>`" (server/config.ts `productName`, `brandName`,
+`branded`, `isFinalFactoryInstall`):
 
 - **The page:** the sidebar's name ("Ryding Factory" over the project's name), the tab title, the login page, the About
   line, the banners and tooltips that name the product (web/src/brand.ts, from `AppState.config.project.product`).

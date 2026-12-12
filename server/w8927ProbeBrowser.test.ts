@@ -7,11 +7,11 @@ import { EventEmitter } from 'node:events';
 import { setQueryForTesting } from './sessions.ts';
 import { Auth } from './auth.ts';
 import { BEN, PEOPLE, setup } from './orchestratorsTestKit.ts';
-import { PROBE_ANSWERED, PROBE_OPTIONS, PROBE_QUESTION, PROBE_REPLY, isProbeLogin } from './probeChat.ts';
-import { PROBE_STILLS_DIR, serveProbeStills } from './probeStills.ts';
+import { PROBE_ANSWERED, PROBE_OPTIONS, PROBE_QUESTION, PROBE_REPLY, goneProbeChats, isProbeLogin } from './probeChat.ts';
+import { MAX_STILLS, PROBE_STILLS_DIR, pickStills, serveProbeStills, stillsWaitSeconds } from './probeStills.ts';
 import { LIVE_DIR, liveScript, reportChecks, runLive, storageState } from './liveBrowser.ts';
 import { ASK_TOOL } from '../shared/ask.ts';
-import type { Requester, TranscriptEvent } from '../shared/types.ts';
+import type { Requester, SessionInfo, TranscriptEvent } from '../shared/types.ts';
 
 /** w8927: `fffctl user probe --browser` (server/liveBrowser.ts): the probe login's chat, its stills, the browser run. */
 
@@ -59,6 +59,22 @@ test("a probe login's own orchestrator never starts: its message gets the probe'
   assert.ok(!['starting', 'running'].includes(env.sessions.get(sid).info.status), env.sessions.get(sid).info.status);
   // A person's own login is not a probe: Ben's message goes to a real orchestrator (here, the stub that refuses).
   assert.equal(isProbeLogin(BEN.userId), false);
+});
+
+// w8913: a cell drops its chats of probe logins the hub no longer lists (stills on 3c0d870 showed old ones in four sidebars).
+test("a cell's chats of probe logins go once the hub's people list no longer names them; nobody else's do", () => {
+  const chat = (id: string, userId: string | undefined, role: SessionInfo['orchestratorRole'] = 'personal') =>
+    ({ id, kind: 'orchestrator', orchestratorRole: role, requestedBy: userId ? { userId, displayName: 'w8913 probe' } : undefined }) as SessionInfo;
+  const sessions = [
+    chat('old-probe', 'probe-0a1b2c3d'),
+    chat('live-probe', 'probe-11112222'),
+    chat('ben', 'ben'),
+    chat('gone-person', 'scott'),
+    chat('dispatcher', undefined, 'dispatcher'),
+    { id: 'worker', kind: 'agent', requestedBy: { userId: 'probe-0a1b2c3d', displayName: 'x' } } as unknown as SessionInfo,
+  ];
+  assert.deepEqual(goneProbeChats(sessions, new Set(['ben', 'probe-11112222'])), ['old-probe']);
+  assert.deepEqual(goneProbeChats(sessions, new Set(['ben', 'probe-0a1b2c3d', 'probe-11112222'])), []);
 });
 
 test('a probe-shaped name is reserved for fffctl user probe', async (t) => {
@@ -114,7 +130,7 @@ test('--browser takes only a script of the release (e2e/probe/NAME.spec.ts)', ()
   assert.equal(liveScript(root, 'master-view'), `${LIVE_DIR}/master-view.spec.ts`);
   for (const bad of ['../master-view', 'master-view.spec', 'Master', '', undefined, 'a/b']) assert.ok(liveScript(root, bad) instanceof Error, String(bad));
   const none = liveScript(root, 'no-such-check');
-  assert.ok(none instanceof Error && /there are: master-view/.test(none.message), String(none));
+  assert.ok(none instanceof Error && /there are: .*master-view/.test(none.message), String(none));
 });
 
 test("the browser gets the probe's session as a storage state, and each test of the report becomes a check", () => {
@@ -145,6 +161,44 @@ test("the browser gets the probe's session as a storage state, and each test of 
     { what: 'browser, desktop: All projects', want: 'passed', got: 'passed', ok: true },
     { what: 'browser, phone: All projects', want: 'passed', got: 'failed: Error: final-factory: its card is on the Waiting list', ok: false },
   ]);
+  // w8913: what the script printed as `measured: ...` is shown with its test's check; other output is not.
+  const timed = reportChecks({
+    suites: [
+      {
+        specs: [
+          {
+            title: 'tabs',
+            tests: [{ projectName: 'phone', results: [{ status: 'passed', stdout: [{ text: 'measured: wingman: its page up 412 ms\nnoise\n' }, { text: '\u001b[2mmeasured: legal: 380 ms\u001b[22m\n' }] }] }],
+          },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(timed, [
+    { what: 'browser, phone: tabs', want: 'passed', got: 'passed', ok: true },
+    { what: 'browser, phone: measured', want: 'a number', got: 'wingman: its page up 412 ms', ok: true },
+    { what: 'browser, phone: measured', want: 'a number', got: 'legal: 380 ms', ok: true },
+  ]);
+  // w8993: a skipped test checked nothing: it fails, with the skip's reason (the voice probe's phone clip read "skipped" as a PASS).
+  const skipped = reportChecks({
+    suites: [
+      {
+        specs: [
+          {
+            title: 'a clip',
+            tests: [
+              { projectName: 'phone', annotations: [{ type: 'skip', description: 'one size is enough' }], results: [{ status: 'skipped' }] },
+              { projectName: 'desktop', results: [{ status: 'skipped', annotations: [] }] },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(skipped, [
+    { what: 'browser, phone: a clip', want: 'passed', got: 'skipped: one size is enough', ok: false },
+    { what: 'browser, desktop: a clip', want: 'passed', got: 'skipped: no reason given', ok: false },
+  ]);
 });
 
 test('a browser run that writes no report, or runs over its limit, fails with the reason; its scratch goes either way', async (t) => {
@@ -170,4 +224,18 @@ test('a browser run that writes no report, or runs over its limit, fails with th
   const slow = await run('slow', fake(null), 50);
   assert.match(slow.checks.at(-1)!.got, /stopped at the limit/);
   assert.equal(fs.existsSync(path.join(base, 'slow', 'tmp')), false);
+});
+
+// w8988: the live look probe took about twenty stills at each size; the first 20 by name were all the desktop's, and a busy
+// portal took longer than 30 s to keep twenty, so the run came back with no stills at all.
+test('a run with more stills than the portal keeps hands over some of every size, and waits as long as their count needs', () => {
+  const names = [...Array(30)].flatMap((_, i) => [`desktop-${String(i).padStart(2, '0')}.png`, `phone-${String(i).padStart(2, '0')}.png`]);
+  const kept = pickStills(names);
+  assert.equal(kept.length, MAX_STILLS);
+  assert.equal(kept.filter((n) => n.startsWith('phone-')).length, MAX_STILLS / 2);
+  assert.ok(kept.includes('desktop-00.png') && kept.includes('phone-00.png'));
+  assert.deepEqual(pickStills(['phone-a.png', 'desktop-b.png']), ['desktop-b.png', 'phone-a.png']);
+  assert.deepEqual(pickStills(['a-1.png', 'a-2.png', 'a-3.png', 'b-1.png'], 3), ['a-1.png', 'a-2.png', 'b-1.png']);
+  assert.equal(stillsWaitSeconds(30, 0), 30);
+  assert.ok(stillsWaitSeconds(30, 20) >= 60);
 });

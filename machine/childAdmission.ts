@@ -38,6 +38,8 @@ export interface MachineHolds {
   paused?: string;
   /** An exclusive bench ticket granted on this machine, or undefined. */
   bench?: string;
+  /** w8946: Dev Drive grow hold active on parent HostGuard; blocks new child starts until grow completes. */
+  devDriveHold?: string;
   /** The machine's agent total (its agent cap, max_sandbox_agents). */
   total: number;
   /** The parent's own agents mid-turn (Final Factory's). */
@@ -127,6 +129,7 @@ export class Admission {
     // Its own start asked again (a retry after a lost answer) holds the slot it has.
     if (mine.has(sessionId)) return undefined;
     if (holds.paused) return `this machine is paused: ${holds.paused}; send again when it runs ${ADMISSION_TAG}`;
+    if (holds.devDriveHold) return `this machine is growing its Dev Drive (${holds.devDriveHold}); send again when it finishes ${ADMISSION_TAG}`;
     if (holds.bench) return `this machine is held by an exclusive bench ticket (${holds.bench}); send again when it ends ${ADMISSION_TAG}`;
     if (mine.size >= p.cap) return `already ${mine.size} agents mid-turn for project ${project} on this machine (its cap ${p.cap}) ${ADMISSION_TAG}`;
     const all = holds.parentUsed + this.childrenUsed(now);
@@ -161,11 +164,23 @@ export interface AdmissionChannel {
   token: string;
 }
 
-/** What a child reports: its census, and (once its cell welcomed it) that it is linked and on which daemon version. */
+/** What a child reports: its census, link status, and (w8946) full-profile grow/editor coordination. */
 export interface ChildReport {
   counted: string[];
   linked?: boolean;
   version?: string;
+  /** w8946: true when a full-profile child has 0 live Unity editors and 0 live sandbox workers (safe for Dev Drive grow). */
+  idleForGrow?: boolean;
+  /** w8946: number of live Unity editors owned by this child. */
+  unityEditors?: number;
+}
+
+/** w8946: parent state returned in POST /report answers so a shared-root child stays in sync with parent pause/grow/sessions. */
+export interface ChildReportReply {
+  ok: boolean;
+  paused?: { paused: boolean; reason?: string; detail?: string };
+  devDriveHold?: boolean;
+  hubSessions?: string[];
 }
 
 export interface AdmissionServerDeps {
@@ -175,6 +190,8 @@ export interface AdmissionServerDeps {
   holds(): MachineHolds;
   /** A child's report (after its census is taken). */
   reported?(project: string, r: ChildReport): void;
+  /** w8946: optional parent state piggybacked onto POST /report responses. */
+  reportReply?(project: string): Omit<ChildReportReply, 'ok'>;
   log(line: string): void;
   now?(): number;
 }
@@ -224,8 +241,15 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
       if (!counted) return reply(400, { ok: false, why: 'counted is a list of session ids' });
       d.admission.report(project, counted);
       if (req.url === '/report') {
-        d.reported?.(project, { counted, ...(body.linked === true ? { linked: true } : {}), ...(typeof body.version === 'string' ? { version: body.version.slice(0, 80) } : {}) });
-        return reply(200, { ok: true });
+        d.reported?.(project, {
+          counted,
+          ...(body.linked === true ? { linked: true } : {}),
+          ...(typeof body.version === 'string' ? { version: body.version.slice(0, 80) } : {}),
+          ...(typeof body.idleForGrow === 'boolean' ? { idleForGrow: body.idleForGrow } : {}),
+          ...(typeof body.unityEditors === 'number' && Number.isInteger(body.unityEditors) && body.unityEditors >= 0 ? { unityEditors: body.unityEditors } : {}),
+        });
+        const extra = d.reportReply?.(project) ?? {};
+        return reply(200, { ok: true, ...extra });
       }
       const sessionId = typeof body.sessionId === 'string' && body.sessionId.length <= 200 ? body.sessionId : undefined;
       if (!sessionId) return reply(400, { ok: false, why: 'no sessionId' });
@@ -257,7 +281,7 @@ export function readChannel(file: string): AdmissionChannel | undefined {
 }
 
 /** One call to the parent's channel; its JSON answer. */
-async function call(file: string, what: '/admit' | '/report', body: unknown, timeoutMs: number): Promise<{ ok: boolean; why?: string }> {
+async function call(file: string, what: '/admit' | '/report', body: unknown, timeoutMs: number): Promise<ChildReportReply & { why?: string }> {
   const c = readChannel(file);
   if (!c) throw new Error(`no admission channel in ${file}`);
   const r = await fetch(`${c.url}${what}`, {
@@ -266,9 +290,15 @@ async function call(file: string, what: '/admit' | '/report', body: unknown, tim
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const j = (await r.json().catch(() => ({}))) as { ok?: boolean; why?: string };
-  if (r.status !== 200) throw new Error(`the parent answered ${r.status}${j.why ? `: ${j.why}` : ''}`);
-  return { ok: j.ok === true, ...(typeof j.why === 'string' ? { why: j.why } : {}) };
+  const j = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+  if (r.status !== 200) throw new Error(`the parent answered ${r.status}${typeof j.why === 'string' ? `: ${j.why}` : ''}`);
+  return {
+    ok: j.ok === true,
+    ...(typeof j.why === 'string' ? { why: j.why } : {}),
+    ...(j.paused && typeof j.paused === 'object' ? { paused: j.paused as ChildReportReply['paused'] } : {}),
+    ...(typeof j.devDriveHold === 'boolean' ? { devDriveHold: j.devDriveHold } : {}),
+    ...(Array.isArray(j.hubSessions) ? { hubSessions: j.hubSessions.filter((s): s is string => typeof s === 'string') } : {}),
+  };
 }
 
 /**
@@ -290,5 +320,15 @@ export async function reportToParent(file: string, r: ChildReport, timeoutMs = A
     return (await call(file, '/report', r, timeoutMs)).ok;
   } catch {
     return false;
+  }
+}
+
+/** w8946: report to parent and return its full control reply (paused, devDriveHold, hubSessions), or undefined on error. */
+export async function reportToParentFull(file: string, r: ChildReport, timeoutMs = ADMISSION.ASK_TIMEOUT_MS): Promise<ChildReportReply | undefined> {
+  try {
+    const ans = await call(file, '/report', r, timeoutMs);
+    return ans.ok ? ans : undefined;
+  } catch {
+    return undefined;
   }
 }

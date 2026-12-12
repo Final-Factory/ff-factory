@@ -1,0 +1,7 @@
+- **Five timed-run faults from 2026-12-12 fixed** (w9066, lothsahn).
+  - **Results survive a portal restart.** A timing computer now queues a run's end and its logs' outcome while its link to the portal is down, and sends them after it reconnects. It asks for the logs' upload up to 3 times, 10 minutes each. Before this, tr_71f0a0562c's results were lost.
+  - **A run whose pieces stop arriving fails.** The sending computer keeps telling the portal that its sending failed for about 48 minutes while the portal cannot be reached. The portal also fails an uploading run whose pieces add no byte for 30 minutes, and tells its worker. Before this, tr_8f9cfc171f stayed "uploading" for hours after HTTP 502 errors.
+  - **A FAILED or done message cancels only its own run's check-in.** It cancels a check-in that names its run, or one that names no run while its request has no other live run. A notice cancels none. Before this, the stale failed runs tr_666612e059 and tr_54dd8cea95 cancelled the check-in set for the live run tr_bb9d7d3ff0.
+  - **The "bench lock is free now" nudge fires only for a wait on that computer's lock.** It no longer fires for "waiting on timed run tr_… on lothdesktop", which read as a wait on the worker's own computer's lock and sent "beast's bench lock is free now" five times.
+  - The game repo's bench queue change, which bounds how long an exclusive ticket can wait behind the nightly, ships in its own pull request.
+  - Tests: `w9066TimedRunFaults.test.ts`.

@@ -350,6 +350,12 @@ case "${1:-help}" in
     [ $# -eq 2 ] && [ "$2" = --help ] || refuse "migrate --help (the migration itself, and migrate --key, which trusts a new host key, are a person's)"
     exec "$FFFCTL" migrate --help
     ;;
+  migrate-h4)
+    case "${2:-}" in
+      dry-run | help) [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"; exec "$FFFCTL" migrate-h4 "$2" ;;
+      *) refuse "migrate-h4 dry-run | help (apply and rollback are a person's)" ;;
+    esac
+    ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;
   logs)
     n=${2:-200}

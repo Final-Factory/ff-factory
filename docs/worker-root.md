@@ -1699,6 +1699,28 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
     - `"off"` is the way back: nothing is judged or listed, as before w8594.
 
     Turning it `"on"` is lothsahn's call.
+  - *Clones on a disk with no block clones* (w9062): on Linux ext4 (biscuit) `cp -a --reflink=auto` makes a full copy, so
+    15 light folders' clones took 86 GB, about 8 GB each, most of it the seed's uv. Four things bound that:
+    - **Hard links for content-addressed entries.** On Linux, when a probe copy with `COPYFILE_FICLONE_FORCE` in the slot
+      folder fails (ext4: EOPNOTSUPP), the clone hard-links (`cp -al`) only the entries a tool replaces by rename and never
+      writes in place: uv's `archive-v<N>`, npm's `_cacache/content-v<N>` and Playwright's browser revisions. The rest
+      (uv's wheel pointers and indexes, cacache's `index-v5`, which it appends to in place, Playwright's `.links`, all of
+      cargo and the Unity package cache) is copied as before. The marker lists the linked tools (`linked`) and the clone
+      line ends `hard-linked the seed's content-addressed entries of ...`. A link `cp` refuses is copied instead and named.
+      Residual: uv itself hard-links archive files into a project's `.venv` on Linux (its default `link-mode`), so a
+      program that edits an installed file in place, instead of reinstalling, would change the seed's copy and every
+      linked slot's. uv's own cache has this property on any machine with one shared cache; a reinstall replaces the file.
+    - **Never under `sharedLock` `"on"`.** Its fence (lockIn.ts) requires the seed's files to have one link each, since a
+      link is a way in. Under `"on"` a linked tool counts as missing: `sharedLockBlockers` names the folder, and the
+      clones' pass remakes it as a copy once the sandbox is idle. daemon.json `slotCacheLinks: "off"` turns linking off
+      everywhere (default on; Linux only).
+    - **The uv seed is pruned before it is cloned** (`UvCachePruner.fresh`, unless a prune ran in the last 6 h), so its
+      garbage (6.1 GB freed on biscuit at one prune) is never copied into a new clone.
+    - **No clone while the disk is short of space.** While the pool's disk state is not `ok`, or the last clean-up pass
+      ended below its soft threshold, the clones' pass and `ensure()` make and refresh nothing (said once when it starts
+      and once when it ends); tools run on cold caches meanwhile.
+    - **Lazy clones under `sharedLock` `"warn"`** too: an idle light folder with no cache folder waits for `ensure()` or its
+      first worker, as it already did under `deadSlotCacheMode` `"on"`.
   - *An idle listed slot's uv clone* (`pruneUvClones`): each environment a slot builds unpacks wheels into `archive-v0`
     (slot4's held 8.5 GB in 214k files a day after its clone, against the 2.4 GB seed).
     - Once a day per slot, counted from its clone or its last prune, while the sandbox is idle (no agent, editor or

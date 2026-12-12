@@ -1055,7 +1055,9 @@ export class MachineManager {
    */
   linkRefusedAlert?: (machineId: string, title: string, text: string) => void;
   /** w8913 S3: the projects a machine is assigned to (server/projects.ts assignedTo), sent as project_sync at each hello that offers childDaemons. Wired by index.ts on the hub. */
-  projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number }[];
+  projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[];
+  /** w8946: called when a machine connects advertising fullProfileChild, so pending full-profile assignments can attach. */
+  onFullProfileHello?: (machineId: string) => void;
   /**
    * w8913 S5a: the remote cells a machine runs (server/projects.ts remoteOn) with the hub's secret of each, sent as
    * cell_secret at each hello that offers cellSecrets. Wired by index.ts on the hub.
@@ -1571,6 +1573,8 @@ export class MachineManager {
         await this.backstop(m, now, reachable, done);
         continue;
       }
+      // w8913: a project cell installs no daemon of its own (deployMachine refuses): its offline machines wait for the hub's.
+      if (this.cellDeployRefusal(m.id)) continue;
       const why = redeployDue({ status: m.status, deploying: this.deploying.has(m.id), liveAgents: this.liveCount(m.id) }, now - this.offlineSince.get(m.id)!, now - (this.lastAutoDeploy.get(m.id) ?? 0));
       if (!why) continue;
       // The portal's own host needs no ssh: it is always there when this code runs.
@@ -1729,7 +1733,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; childDaemons?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; childDaemons?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2431,6 +2435,20 @@ export class MachineManager {
   deployWaitMs = { settle: 3000, poll: 1000 };
 
   /**
+   * w8913: why this portal may not install a daemon on `id` itself: it is a project's cell (config cellMode), and a cell's
+   * computers are the hub's, each running the cell's child daemon under the hub's own install (docs/multi-project.md §5).
+   * A cell's own deploy installs the default daemon, the FFFactoryDaemon task in %USERPROFILE%\.ff-factory (a Mac's
+   * com.fffactory.daemon), which is the hub's task on every computer it has: on 2026-12-10 the Wingman cell's add_machine of
+   * its own host BEAST re-pointed BEAST's FFFactoryDaemon task every 30 minutes (its offline redeploy), and BEAST's daemon
+   * update refused from then on. Only a record a worker installer fills (worker_install) is still made here.
+   */
+  cellDeployRefusal(id: string, workerInstall?: boolean): string | undefined {
+    const cell = this.cfg.cellMode?.project;
+    if (!cell || workerInstall) return undefined;
+    return `this portal is the cell of the project "${cell}": it installs no daemon on ${id} itself, since its own would take the place of the hub's (the FFFactoryDaemon task). Give the project the computer from the hub: PUT /api/admin/projects/${cell}/machines/${id} there (w8913, docs/multi-project.md)`;
+  }
+
+  /**
    * Add a machine, or redeploy one (same id): mint a token, install the daemon over ssh and wait for
    * it to connect. Returns at once; progress shows on the record (status/statusDetail).
    */
@@ -2444,6 +2462,8 @@ export class MachineManager {
     // A worker root install (w513) is installed and updated on its computer, never over ssh: add_machine changes only
     // its settings (w576: "lower LothDesktop to 5"; a redeploy would have put an old-style daemon into its root).
     if (prev?.root) return this.setRootSettings(prev, opts);
+    const cellRefusal = this.cellDeployRefusal(id, opts.workerInstall);
+    if (cellRefusal) throw new Error(cellRefusal);
     if (opts.workerInstall || prev?.awaitingInstall) return this.addInstallRecord(typed, prev, opts);
     const local = opts.local ?? prev?.local ?? false;
     if (prev && !!prev.local !== local) throw new Error(`${id} is ${prev.local ? "the portal's own host" : 'a machine reached over ssh'}; remove it first to change that`);
@@ -3354,12 +3374,13 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
         // unassigned while the link was down stops.
         if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
+        if (msg.fullProfileChild && this.onFullProfileHello) this.onFullProfileHello(id);
         // w8913 S5a: the hub's secret of each remote cell this machine runs, at each link (its daemon writes it only when changed).
         if (msg.cellSecrets && this.cellSecretsFor) {
           try {
@@ -4389,13 +4410,24 @@ export class MachineManager {
   }
 
   /**
+   * w8946: child-daemon capability flags advertised by this machine's last hello, or undefined when offline.
+   * Exposed in list_machines so operators and ops workers can verify rollout readiness directly.
+   */
+  childDaemonCapabilities(machineId: string): { childDaemons: boolean; fullProfileChild: boolean } | undefined {
+    if (!this.isOnline(machineId)) return undefined;
+    const h = this.hellos.get(machineId);
+    return { childDaemons: !!h?.childDaemons, fullProfileChild: !!h?.fullProfileChild };
+  }
+
+  /**
    * w8913 S3: why the hub cannot assign this machine to a project now, or undefined: its daemon is online and its hello
    * offered `childDaemons` (a worker root install from S3 on).
    */
-  childDaemonsRefusal(machineId: string): string | undefined {
+  childDaemonsRefusal(machineId: string, profile: 'light' | 'full' = 'light'): string | undefined {
     if (!this.store.machines.has(machineId)) return `no machine "${machineId}"`;
     if (!this.isOnline(machineId)) return `machine ${machineId} is offline: its daemon takes an assignment over its link`;
     if (!this.hellos.get(machineId)?.childDaemons) return `machine ${machineId}'s daemon does not run child daemons (a worker root install updated to S3 does)`;
+    if (profile === 'full' && !this.hellos.get(machineId)?.fullProfileChild) return `machine ${machineId}'s daemon does not support full-profile child daemons yet (update it to H4 PR 6)`;
     return undefined;
   }
 

@@ -22,6 +22,13 @@ export const CLAUDE_MODEL_IDS: Readonly<Record<Exclude<ClaudeModelChoice, 'auto'
  */
 export const GEMINI_MODEL_CHOICES = ['auto', 'neon', 'neon-xhigh'] as const;
 export type GeminiModelChoice = (typeof GEMINI_MODEL_CHOICES)[number];
+/** w8996: config orchestrator.gemini's model id ("neon" → gemini-4-neon), or undefined when coordinators run on Claude. */
+export function coordinatorGeminiModel(setting: string | null | undefined): string | undefined {
+  const v = (setting ?? '').trim();
+  if (!v || v === 'off') return undefined;
+  return (GEMINI_MODEL_IDS as Record<string, string>)[v] ?? (/^gemini-[a-z0-9.-]{1,60}$/.test(v) ? v : undefined);
+}
+
 export const GEMINI_MODEL_IDS: Readonly<Record<Exclude<GeminiModelChoice, 'auto'>, string>> = {
   neon: 'gemini-4-neon',
   'neon-xhigh': 'gemini-4-neon-xhigh',

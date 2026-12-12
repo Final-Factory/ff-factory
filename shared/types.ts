@@ -129,6 +129,8 @@ export type UserRole = 'owner' | 'member';
 
 export interface UserInfo extends Requester {
   role: UserRole;
+  /** w8945: holds the portal grant (auth.ts portalRole): has a portal orchestrator at the hub. Only the hub sets it. */
+  portal?: true;
 }
 
 export type SessionStatus =
@@ -225,6 +227,12 @@ export interface SessionInfo {
   /** The Claude Code session id, used to resume after a restart. */
   sdkSessionId?: string;
   /**
+   * w8996: the runtime a coordinator's sdkSessionId belongs to ("agy": an Antigravity CLI conversation; absent: Claude Code's),
+   * and its conversation on the other one, kept while it runs here, so a fall back to Claude and the move back each resume theirs.
+   */
+  runtime?: 'agy';
+  otherRuntimeSession?: string;
+  /**
    * The Claude account its current process started on, as an account source key (server/usage.ts
    * accountKeyOf: "token:<sha256 prefix>" or "host:login"). Set by this host's own sessions only; a Mac's
    * follow the config (sessionSource).
@@ -275,6 +283,11 @@ export interface SessionInfo {
   requestedBy?: Requester;
   /** Kind 'orchestrator' only: the dispatcher or a person's own. Absent on an orchestrator older than this field. */
   orchestratorRole?: OrchestratorRole;
+  /**
+   * w8945 (docs/multi-project.md §8.1 H3): a person's own orchestrator for the portal (FF Factory's own work, the portal's
+   * ledger), beside their orchestrator for the hub's project. Role 'personal'; personalOf finds it only when asked for it.
+   */
+  portal?: true;
   /** Who the latest message a person (or the orchestrator for a person) sent this session came from. */
   lastRequestedBy?: Requester;
   /**
@@ -3089,6 +3102,11 @@ export interface WorkItem {
    */
   repo?: string;
   /**
+   * w8945 (docs/multi-project.md §8.1 H3): the ledger the request is in. 'portal': the portal's own (FF Factory's work),
+   * listed and answered at the All projects view's FF Factory entry; absent: the hub's project's (Final Factory's).
+   */
+  ledger?: 'portal';
+  /**
    * w4553: the files an ffu row is expected to edit, the paths its start_agent prompt named. With the paths its
    * title and brief name, they are checked before another ffu row starts (server/ffuOverlap.ts).
    */
@@ -3176,6 +3194,13 @@ export interface WorkHandedUp {
    * request_work limit included) or Drop them. Nothing files them by itself.
    */
   card?: string;
+  /**
+   * w9032 (w8829: "is active: question_for hands on a question it waits on" refused): the person they were handed on to
+   * (update_work question_for): the card and its Waiting on input are theirs from then on (handUpPerson).
+   */
+  for?: Requester;
+  /** w9032: when its card closed with its person's question about it; a card again HAND_UP_CARD_MS after (handUpStep). */
+  cardDeferredAt?: string;
   /**
    * w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps), or w6581 their orchestrator did
    * (file_follow_ups drop, with a reason quoting the person or naming what made them outdated): nothing is pending after it.
@@ -3499,6 +3524,8 @@ export interface WorkStalled {
   reason: string;
   /** superseded: the finished request that probably covers it. */
   by?: string;
+  /** w9032: blocked: the gates it had when what it waited on stalled, to be Blocked on again once that moves (BlockerWatch). */
+  gates?: WorkBlocker[];
 }
 
 /** Why and how the intake closed a request on its own: its branch or PR merged, or the request it is linked to is done. */
@@ -3958,10 +3985,14 @@ export interface AppState {
   usage?: PlanUsage;
   /** Every Claude account in use, with its plan usage; absent from a server older than this field. */
   accounts?: AccountUsage[];
+  /** w9018: every Antigravity CLI sign-in in the vault with its quota (Gemini 4 Neon); absent from a server older than this field. */
+  antigravity?: AgyPlan[];
   /** Each online machine's load, by machine id; absent from a server older than this field. */
   machineStats?: Record<string, MachineStats>;
   /** The signed-in person's own orchestrator: the chat the home page shows (docs/orchestrators.md). */
   orchestratorId: string;
+  /** w9008: the signed-in portal owner's master ("All projects") orchestrator at the hub; absent for non-portal users and cells. */
+  portalOrchestratorId?: string;
   /** The dispatcher; absent from a server older than this field. */
   dispatcherId?: string;
   /** Who this page is signed in as; absent from a server older than this field. */
@@ -4161,6 +4192,8 @@ export interface CreateSandboxRequest {
   /** Copy the warm Library seed into the worktree (needed for a fast Unity start). Default true. */
   seedLibrary?: boolean;
   startUnity?: boolean;
+  /** The computer to make it on (w8985: a computer's page offers one there). Defaults to this host's own daemon. */
+  machine?: string;
 }
 
 export interface StartSessionRequest {
@@ -4313,10 +4346,14 @@ export interface AgyAccountHealth {
   name: string;
   owner?: string;
   email?: string;
+  /** The vault entry's fingerprint: a session on it has the account `agy:<fingerprint>` (server/usage.ts accountKeyOf). */
+  fingerprint?: string;
   checkedAt: number;
   ok: boolean;
   /** What `agy usage` printed (quota lines), secrets masked, at most 20 lines. */
   usage?: string[];
+  /** w9018: those lines read as meters (server/agyAccounts.ts parseAgyUsage); absent when none could be read. */
+  quota?: AgyQuotaGroup[];
   /** The one-word prompt's model and answer (a sign-in or a forced check only). */
   model?: string;
   reply?: string;
@@ -4324,6 +4361,33 @@ export interface AgyAccountHealth {
   /** agy refreshed the sign-in during the check and the vault now holds the new files. */
   refreshed?: boolean;
   error?: string;
+}
+
+/**
+ * w9018: one quota group of an Antigravity plan as `agy usage` prints it (agy 1.5.23: "Gemini Models", "Claude and GPT
+ * models"), each window as a meter of the share used (agy prints the share remaining). A window agy did not print is absent.
+ */
+export interface AgyQuotaGroup {
+  group: string;
+  weekly?: UsageMeter;
+  fiveHour?: UsageMeter;
+}
+
+/**
+ * w9018: an Antigravity CLI sign-in on the usage sheet, beside the Claude accounts: its quota from the last check, and the
+ * portal's agents on it. No email, no token, no file of the sign-in.
+ */
+export interface AgyPlan {
+  name: string;
+  owner?: string;
+  /** When `agy usage` last ran for it (ms), 0 while not checked yet. */
+  checkedAt: number;
+  ok: boolean;
+  error?: string;
+  quota?: AgyQuotaGroup[];
+  /** The portal's agents whose process started on this sign-in, and how many of them are running. */
+  sessionIds: string[];
+  live: number;
 }
 
 /** The vault page's Antigravity sign-in in progress (server/agySignIn.ts): never holds a code or a token. */

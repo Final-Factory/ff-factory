@@ -160,6 +160,7 @@ function poolSection() {
   const orphans = vault.list().filter((e) => e.kind === 'claude' && !e.disabled && !e.owner);
   if (orphans.length) console.log(`
 not in any pool (a Claude token with no owner is used by nobody; grant it to a person with --owner): ${orphans.map((e) => `${e.name} …${e.last4}`).join(', ')}`);
+  agyPoolSection();
   if (!pools.size) return;
   const lim = poolLimits(cfg);
   console.log(`
@@ -172,6 +173,25 @@ Claude token pools (5-hour >= ${lim.sessionHold}%: held; weekly >= ${lim.onePerW
 ${' '.repeat(8)}${v.why}`}`);
     }
   }
+}
+
+/**
+ * w9028: each person's Antigravity CLI sign-ins, listed under their pool as their Claude tokens are (one vault, one owner
+ * field), and the one config orchestrator.agySignIn runs every coordinator on. Names and last four only, never a value.
+ */
+function agyPoolSection() {
+  const agy = [...vault.subscriptions()].map(([person, list]) => [person, list.filter((e) => e.kind === 'antigravity')] as const).filter(([, list]) => list.length);
+  const orphans = vault.list().filter((e) => e.kind === 'antigravity' && !e.disabled && !e.owner);
+  if (!agy.length && !orphans.length) return;
+  const pin = cfg.orchestrator?.agySignIn ?? undefined;
+  const coordinators = pin ? vault.agyForPin(pin)?.entry.id : undefined;
+  console.log(`
+Antigravity CLI sign-ins, by pool${pin ? ` (config orchestrator.agySignIn "${pin}": every coordinator on Gemini runs on the one marked)` : ''}:`);
+  for (const [person, list] of agy.sort((a, b) => a[0].localeCompare(b[0]))) {
+    console.log(`  ${person}`);
+    for (const e of list) console.log(`    ${e.name.padEnd(24)} …${e.last4}  shared with ${e.share}${e.id === coordinators ? '  coordinators' : ''}`);
+  }
+  if (orphans.length) console.log(`  in no pool (no owner): ${orphans.map((e) => `${e.name} …${e.last4}`).join(', ')}`);
 }
 
 const keyFile = process.env.FFF_VAULT_KEY_FILE;

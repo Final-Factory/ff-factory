@@ -40,19 +40,20 @@ test('w1868: every card of today’s real cases renders the six parts', () => {
     const words = s.asks.length ? s.asks.map((a) => splitMedia(a.question).text).join(' ') : s.question;
     assert.ok(words.length > 10, `${id}: the question`);
     assert.doesNotMatch(words, /…$/, `${id}: the question is whole`);
-    // 4. The answers with one recommended, or the one step for an input.
+    // 4. The answers with one recommended, or (w9022) a free-text question the answer box takes, with no step that says so.
     const picks = s.asks.length > 0 && s.asks.every((a) => a.options.length >= 2);
-    assert.ok(picks || !!s.step, `${id}: answers or a step`);
+    assert.doesNotMatch(s.step ?? '', /Type your answer below/, `${id}: no typing step`);
     if (picks) assert.ok(s.asks.every((a) => a.options.filter((o) => o.recommended).length <= 1), `${id}: one recommended at most`);
     // 5. Media: a visual question carries its stills and clips, or is flagged.
     // A question about a look (not "still open", nor "what it saves per frame": w1820).
     const visual = /\bclips?\b|\bstills\b|\bthe still\b|\bframe look\b|\blooks? right\b/i.test(words);
     if (visual) assert.ok(mediaCount(s.asks, s.previews) > 0 || s.noMedia, `${id}: media shown, or flagged`);
-    // 6. What happens after the answer.
-    assert.ok(s.after.length > 20, `${id}: what follows`);
+    // 6. What happens after the answer, when it says more than "your answer is sent" (w9022).
+    if (s.after) assert.ok(s.after.length > 20, `${id}: what follows`);
+    assert.doesNotMatch(s.after ?? '', /^Your answer goes to your orchestrator/, `${id}: no generic after`);
     // And the text list_work and the [needs you] message carry, every part on its line.
     const text = summaryText(s, NOW);
-    for (const part of ['What it is:', 'Who acts:', 'Question', 'After the answer:']) assert.ok(text.includes(part), `${id}: ${part} in the text`);
+    for (const part of ['What it is:', 'Who acts:', 'Question', ...(s.after ? ['After the answer:'] : [])]) assert.ok(text.includes(part), `${id}: ${part} in the text`);
   }
 });
 
@@ -80,7 +81,7 @@ test('w1868: the cases lothsahn named read as he asked', () => {
   assert.deepEqual(w1821.asks.map((a) => a.question), [STRIP_ASK.question]);
   // w7369: the worker's line only repeats the title, so the request's own first sentence says what it is.
   assert.match(w1821.what, /^PR #2255 lets game windows stack on top of each other again\./);
-  assert.match(w1821.after, /bring you their clips/);
+  assert.match(w1821.after ?? '', /bring you their clips/);
 });
 
 test('w1868: intake cards say what the item is, and what Approve and Decline do', () => {
@@ -94,7 +95,7 @@ test('w1868: intake cards say what the item is, and what Approve and Decline do'
     // What Approve sets in motion for this request (w3602): a nightly's worker starts; an FFBox branch is reviewed and merged.
     assert.match(s.asks[0].options[0].description, id === 'w1842' ? /^A worker reviews FFBox’s fix “circular placement log once” against the code, opens a pull request and merges it on green/ : /a worker starts at the next free sandbox/);
     assert.match(s.asks[0].options[1].description, /closes as declined/);
-    assert.match(s.after, /^Approve: .* Decline: /);
+    assert.equal(s.after, undefined, 'w9022: each answer box says what it does; no line repeats it');
   }
   assert.match(intakeWhat(cases.find((x) => x.w.id === 'w1853')!.w)!, /^The nightly game tests of 2026-10-23: 6 scenarios failed on master \(commit ff44324f2\), already shipped in 1\.0\.0\.10\.$/);
   assert.match(intakeWhat(cases.find((x) => x.w.id === 'w1842')!.w)!, /^FFBox's diagnosis of a player's report \(version 1\.0\.0\.9, OSXPlayer\), root cause found, with a fix branch nobody has reviewed/);

@@ -112,7 +112,6 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'worker.earlyCompactPilotPercent': 50,
   'worker.earlyCompactAtTokens': 120000,
   'worker.earlyCompactMidTurnTokens': 150000,
-  'worker.terseProsePilotPercent': 50,
   'worker.readChainPilotPercent': 50,
   'worker.mergeOnGreenPilotPercent': 50,
   'worker.freshAfterMergePilotPercent': 50,
@@ -124,6 +123,8 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'orchestrator.quietChat': { ben: true },
   'orchestrator.routineModel': 'sonnet',
   'orchestrator.routineAfterMinutes': 30,
+  'orchestrator.gemini': 'neon',
+  'orchestrator.agySignIn': 'agy-ben',
 };
 
 /** Keys that take a machine id (they are kept per machine). */

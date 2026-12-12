@@ -554,6 +554,8 @@ export interface SelfUpdaterDeps {
    * Where a commit must be published before it is checked out (w5516): GitHub's ff-factory main unless daemon.json's
    * `updateOrigin` names another (the link end-to-end test's local repository). Read at each update.
    */
+  /** w8946: true in child daemons so a child never advertises selfUpdate or runs self_update/daemon_control. */
+  disabled?: boolean;
   published?: () => PublishedOrigin | undefined;
 }
 
@@ -642,8 +644,9 @@ export class SelfUpdater {
     return `this daemon is not a worker root install whose root.json names its service: ${path.join(this.deps.root, 'root.json')} is missing or unreadable, and ${rootBackupOf(this.deps.appDir)} holds no copy to put back (a daemon from w1918 on keeps one; an install or update writes both)`;
   }
 
-  /** Whether the hello offers `selfUpdate`: a worker root install whose service is known. */
+  /** Whether the hello offers `selfUpdate`: a worker root install whose service is known (never in a child daemon). */
   offered(): boolean {
+    if (this.deps.disabled) return false;
     return !!this.install();
   }
 
@@ -665,6 +668,7 @@ export class SelfUpdater {
       this.deps.log(`update over the link refused: ${error}`);
       this.answer({ type: 'self_update_ack', id: msg.id, ok: false, error });
     };
+    if (this.deps.disabled) return refuse('child daemons do not self-update; update the parent daemon instead');
     const inst = this.install();
     if (!inst) return refuse(this.noInstall());
     const why = selfUpdateProblem(msg);
@@ -696,6 +700,7 @@ export class SelfUpdater {
     const answer = (ok: boolean, error?: string) => {
       this.answer({ type: 'daemon_control_result', id: msg.id, ok, ...(error ? { error } : {}) });
     };
+    if (this.deps.disabled) return answer(false, 'child daemons do not accept daemon_control; control the parent daemon instead');
     if (msg.action === 'read-fence-off' || msg.action === 'read-fence-warn' || msg.action === 'read-fence-on') {
       if (!this.deps.readFence) return answer(false, 'this daemon has no read fence switch');
       try {

@@ -3,12 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { CELL_PORTS, CELL_ROOT, Projects } from './projects.ts';
 import { CellRequests } from './cellRequests.ts';
+import { tmpDir } from './testTmp.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-s2c-'));
+const tmp = () => tmpDir('w8913-s2c-');
 
 test('add: a new project gets a local cell on the lowest free port; a used, reserved or bad id is refused', () => {
   const dir = tmp();
@@ -85,8 +85,8 @@ test("cell requests: a request file per cell, 0600, replaced by a newer one; roo
   assert.deepEqual(cells.states(), { legal: { pending: 'create' } });
   cells.request({ action: 'archive', id: 'legal', name: 'Legal', port: 7412, publicUrl: 'https://hub.example/p/legal', by: 'ben' });
   assert.deepEqual(cells.states(), { legal: { pending: 'archive' } }, 'the newer request replaces the older');
-  assert.throws(() => cells.request({ action: 'create', id: 'final-factory', name: 'FF', port: 7413, publicUrl: 'x', by: 'ben' }), /no cell/);
   assert.throws(() => cells.request({ action: 'create', id: '../etc', name: 'x', port: 7413, publicUrl: 'x', by: 'ben' }), /no cell/);
+  assert.throws(() => cells.request({ action: 'create', id: 'BAD', name: 'x', port: 7413, publicUrl: 'x', by: 'ben' }), /no cell/);
 
   // Root takes the request and answers.
   fs.rmSync(file);

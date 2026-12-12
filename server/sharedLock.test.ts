@@ -157,8 +157,8 @@ test('Linux: "on" leaves players and seed out and opens only the other children 
   };
   assert.deepEqual(children('cache'), ['cargo', 'dotnet', 'ms-playwright', 'npm', 'nuget', 'pip', 'sccache-ports', 'upm', 'uv']);
   assert.deepEqual(children('cache/nuget'), ['packages']);
-  // w7004: uv, gh, python and rust (w8273: and agy) are named though this root has none (Mac and Linux keep theirs in the daemon's folder): ff-landlock.py only skips a name it is given.
-  assert.deepEqual(children('tools'), ['agy', 'gh', 'git-session', 'low', 'node', 'python', 'rust', 'sccache-0.20.1', 'unity-low', 'uv']);
+  // w7004: uv, gh, python and rust (w8273: and agy; w8987: and shellcheck and gitleaks) are named though this root has none (Mac and Linux keep theirs in the daemon's folder): ff-landlock.py only skips a name it is given.
+  assert.deepEqual(children('tools'), ['agy', 'gh', 'git-session', 'gitleaks', 'low', 'node', 'python', 'rust', 'sccache-0.20.1', 'shellcheck', 'unity-low', 'uv']);
   assert.ok(!off.includes('--rw-children') || !off.includes(path.join(root, 'cache')));
 });
 

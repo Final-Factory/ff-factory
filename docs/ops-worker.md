@@ -43,7 +43,13 @@ the report after the restart), or `<id>: still open: <what>`. At its turn's end 
 worker's would (`Orchestrators.opsTurnEnded`, with every check of a DONE: [orchestrators.md](orchestrators.md),
 "Ledger cleanup"), both the request's people and the job's person hear a close, and the `[ops worker]` message ends with
 what the ledger did (`[ledger] w605 closed as done on its DONE line`, or why a DONE was not accepted). A DONE for a
-request the job was not sent for is refused. A portal deploy or a machine update closes the requests that waited only on
+request the job was not sent for is refused, and a job sent without `work_ids` (nor given them by a follow-up) counts no
+DONE line at all. **Its DONE closes a request only when no other worker of that request still has work on it** (w8991):
+a check-in, a wait on a person, a gate, a question, or a last report on that request that says it is still open,
+waiting or blocked, whether or not that worker has since moved on to other work. Otherwise it counts for the job's part
+only ("said DONE for its part; still on it: <session>"), and the later "its PRs have merged or closed since" recheck
+does not close it on that DONE either (`opsHeldBy`); the request's own worker closes it. w8913 closed twice on the
+ops worker's DONE for a probe its worker had asked for. A portal deploy or a machine update closes the requests that waited only on
 it even without this, once the portal or every connected daemon runs their merge (the PR pass's deploy re-check).
 
 In its shell, the worker types ordinary commands:

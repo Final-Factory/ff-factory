@@ -135,7 +135,7 @@ import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
 import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
-import { LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
+import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
@@ -208,14 +208,14 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedRust, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
-import { PINNED_AGY, PINNED_GH, PINNED_UV } from '../server/uvGhPin.ts';
+import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, priorityRank, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
-import { askAdmission, reportToParent, type MachineHolds } from './childAdmission.ts';
+import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
@@ -601,6 +601,13 @@ export interface DaemonConfig {
    */
   deadSlotCacheMode?: 'off' | 'warn' | 'on';
   /**
+   * w9062: daemon.json `slotCacheLinks`, Linux only: "off" makes every slot cache clone a full copy again where the disk has
+   * no block clone (ext4). Unset or anything else: the seeds' content-addressed entries (uv archive-v0, npm content-v2,
+   * Playwright revisions) are hard-linked into each clone there, never under sharedLock "on" (machine/slotCaches.ts
+   * linkedCopy). Takes effect at the daemon's next start.
+   */
+  slotCacheLinks?: 'off' | 'on';
+  /**
    * w6913: the helper heal (machine/helperBaseline.ts): "on" (unset) makes an unattended Windows update that finds the
    * computer off what the installer gives every Windows worker make it again in one administrator prompt, asked again
    * after a decline only when something new is missing; "warn" only says where it is off; "off" says nothing. Read by the updater (scripts/worker/worker.ts), not the
@@ -745,6 +752,10 @@ export interface DaemonConfig {
   parentAdmission?: string;
   /** w8913 S3: a child daemon's project (for its log); set with parentAdmission. */
   project?: string;
+  /** w8946: override path for daemon-rpc.key so a child daemon never reads the parent's <root>/secrets. */
+  rpcKeyFile?: string;
+  /** w8946: true when a full-profile child daemon shares its parent's <root> (game sandboxes/Unity in place). */
+  sharedRoot?: boolean;
 }
 
 /** How long a relocated daemon dials only its new URL (tests shorten it). */
@@ -1233,6 +1244,8 @@ export class Daemon {
   private resumable = new Set<string>();
   /** Every session here with a request not closed, and its requests, as the portal last said (w1379); undefined: it never did. */
   private owners?: Record<string, SessionOwner>;
+  /** w9027: when the portal last sent owners (cleanup facts' ownersAt). */
+  private ownersAt?: string;
   private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
@@ -1293,6 +1306,14 @@ export class Daemon {
   /** w2443: what a pause ends here by itself: timed runs at once, every worker's tree, editor and player 90 s after it. */
   readonly pauseStop: PauseStop;
   /** Updates, restarts and unloads on the portal's word over this link (w1596, machine/selfUpdate.ts). */
+  /** w8946: hub sessions reported by parent on a shared root so child's LeftoverReaper spares them. */
+  private parentHubSessions = new Set<string>();
+  /** w8946: true while parent's HostGuard is growing Dev Drive; blocks new sandbox/editor starts in shared-root child. */
+  private parentDevDriveHold = false;
+  /** w8946: true when this daemon owns game sandboxes & Unity slots (false on parent while a full-profile child runs). */
+  private gameOwner(): boolean {
+    return !this.children?.hasFullProfile();
+  }
   readonly selfUpdate: SelfUpdater;
   /** How a restart over the link ends this process (its supervisor starts it again); tests replace it. */
   exitForRestart = () => {
@@ -1383,6 +1404,7 @@ export class Daemon {
     this.selfUpdate = new SelfUpdater({
       root: cfg.root,
       appDir: appDirOfConfig(cfg),
+      disabled: !!cfg.parentAdmission,
       portalUrl: () => this.cfg.portalUrl,
       token: cfg.token,
       send: (msg) => {
@@ -1404,6 +1426,15 @@ export class Daemon {
         nodeArgs: hostNodeArgs(),
         version: readVersion(),
         holds: () => this.machineHolds(),
+        reportReply: () => ({
+          paused: this.pause.current(),
+          devDriveHold: !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
+          hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
+        }),
+        onFullProfileChange: (active) => {
+          log(`full-profile child ${active ? 'active: parent yielding game sandboxes and Unity slots' : 'inactive: parent resuming game sandboxes and Unity slots'}`);
+          if (!active) void this.pool.tick();
+        },
         send: (msg) => this.send(msg),
         log: (line) => log(line),
       });
@@ -1482,7 +1513,7 @@ export class Daemon {
       // A test's daemon (poolDeps given) shares no mailbox with a real one and never ends its process. Windows only: its
       // supervisor stops on DAEMON_YIELD_EXIT, where launchd or systemd would start the older one again, newest then, and
       // the two would take turns ending.
-      ...(poolDeps || process.platform !== 'win32' ? {} : { onNewerTwin: (pid: number) => this.yieldToNewer(pid) }),
+      ...(poolDeps || process.platform !== 'win32' ? {} : { onNewerTwin: (pid: number) => { if (this.gameOwner()) this.yieldToNewer(pid); } }),
     });
     // A test's daemon (poolDeps given) never kills real processes: its reaper sees none unless the test hands it deps.
     const reaperHands = {
@@ -1507,10 +1538,12 @@ export class Daemon {
     // What stopped workers left running (w1196, w1197). Only a real daemon (no test session factory, no test pool) ever
     // sees the machine's processes; a test hands it deps.
     const real = !makeSession && !poolDeps && !testRun;
-    if (real && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
+    // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
+    const machineReal = real && !cfg.parentAdmission;
+    if (machineReal && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
       this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(), log: (line) => log(line) }));
     }
-    if (real && noCiRunnersWhy(cfg.id)) {
+    if (machineReal && noCiRunnersWhy(cfg.id)) {
       this.noCiRunners = new NoCiRunners({
         machine: cfg.id,
         platform,
@@ -1536,6 +1569,8 @@ export class Daemon {
         portalUrl: cfg.portalUrl,
         token: cfg.token,
         send: (m) => this.send(m),
+        // w9066: a run's end and its logs' outcome wait out a dropped link (a portal restart) and go after the next hello
+        sendKept: (m) => this.out(m),
         log: (line) => log(line),
         personBusy: () => this.personStartGate(),
         // w6316 finding 2: its layouts and leases in players/<slot> are the daemon's writes for the shared-lock watch.
@@ -1557,7 +1592,7 @@ export class Daemon {
     // w5545: the daemon's calls for workers. The key signs each agent's token; it lives in the root's secrets (or, with no
     // root, the daemon's folder), so a token outlives a daemon restart, as the agents in hosts do.
     try {
-      this.rpcKey = loadRpcKey(cfg.root ? rpcKeyFile(cfg.root) : path.join(appDirOfConfig(cfg), 'daemon-rpc.key'));
+      this.rpcKey = loadRpcKey(cfg.rpcKeyFile ?? (cfg.root ? rpcKeyFile(cfg.root) : path.join(appDirOfConfig(cfg), 'daemon-rpc.key')));
     } catch (e) {
       log(`daemon rpc: no key (${(e as Error).message}); agents get no token, so their unity-slot and bench calls run ungated`);
     }
@@ -1577,6 +1612,8 @@ export class Daemon {
       platform,
       machineId: cfg.id,
       ...(cfg.root ? { root: cfg.root } : {}),
+      scope: cfg.project ?? 'hub',
+      sparedSessions: () => this.parentHubSessions,
       procs: real ? () => pd.procs() : async () => [],
       envOf: (pids) => readEnvs(platform, pids),
       inspect: realInspect(platform),
@@ -1726,16 +1763,16 @@ export class Daemon {
     // w3112: no CI job beside a timed run (a person's game does not pause them: only a timing needs the machine quiet)
     this.benchRunners = new BenchRunners({
       holder: () => this.timedHolderHere(),
-      procs: real ? () => pd.procs() : async () => [],
+      procs: machineReal ? () => pd.procs() : async () => [],
       // w6837: the check right after a pause reads an uncached listing (pd.procs() is cached up to 5 s); a listener it shows busy is continued (w6846)
-      freshProcs: real ? () => realUnityDeps(platform).procs() : async () => [],
+      freshProcs: machineReal ? () => realUnityDeps(platform).procs() : async () => [],
       // w6837: a stale ci-park hook copy is warned about once a ticket (warn-only)
-      hook: (root) => (real ? readActiveHook(root) : undefined),
+      hook: (root) => (machineReal ? readActiveHook(root) : undefined),
       // w3454: Windows has no SIGSTOP: a listener is suspended and resumed there (NtSuspendProcess), as the load gate does
-      signal: (pid, sig) => (!real ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
-      diag: (root) => (real ? readListenerLog(root) : undefined),
-      opsRunner: (root) => real && isOpsRunner(root),
-      owns: (root) => !real || owners.mine(root, 'bench runners'),
+      signal: (pid, sig) => (!machineReal ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
+      diag: (root) => (machineReal ? readListenerLog(root) : undefined),
+      opsRunner: (root) => machineReal && isOpsRunner(root),
+      owns: (root) => !machineReal || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
       read: () => (cfg.root ? readRunnersFile(cfg.root) : undefined),
@@ -1759,9 +1796,9 @@ export class Daemon {
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
     this.loadGate = new LoadGate({
-      settings: real ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
-      procs: real ? () => pd.procs() : async () => [],
-      freshProcs: real ? () => realUnityDeps(platform).procs() : async () => [],
+      settings: machineReal ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
+      procs: machineReal ? () => pd.procs() : async () => [],
+      freshProcs: machineReal ? () => realUnityDeps(platform).procs() : async () => [],
       cpu: cpuSampler(),
       suspend: async (pid, resume) => {
         if (process.platform !== 'win32') return sendSignal(pid, resume ? 'SIGCONT' : 'SIGSTOP');
@@ -1869,7 +1906,7 @@ export class Daemon {
       });
     }
     this.runnerUnits = new RunnerUnits({
-      units: () => (real && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
+      units: () => (machineReal && process.platform === 'linux' ? ownedUnits(findRunnerUnits(userUnits), owners) : []),
       readDropin: (unit, name = DROPIN_NAME) => {
         try {
           return fs.readFileSync(path.join(userUnits, `${unit}.d`, name), 'utf8');
@@ -1919,7 +1956,7 @@ export class Daemon {
       new Promise<string>((resolve, reject) =>
         execFileOffThread(runnerEnvCmd, args, { timeout: 120_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`${runnerEnvCmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 400)}`)) : resolve(String(stdout)))),
       );
-    if (real && (process.platform === 'darwin' || process.platform === 'win32')) {
+    if (machineReal && (process.platform === 'darwin' || process.platform === 'win32')) {
       const envPlatform = process.platform;
       this.runnerEnv = new RunnerEnv({
         platform: envPlatform,
@@ -2186,7 +2223,7 @@ export class Daemon {
         execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),
       );
     this.ciFirst = new CiFirst({
-      settings: real && process.platform === 'linux' ? CI_FIRST[cfg.id.toLowerCase()] : undefined,
+      settings: machineReal && process.platform === 'linux' ? CI_FIRST[cfg.id.toLowerCase()] : undefined,
       scopes: async () => {
         const units = parseScopeList(await userctl(['list-units', '--type=scope', '--plain', '--no-legend', '--no-pager', 'ffw-*']));
         return units.length ? parseScopeShow(await userctl(['show', '-p', 'Id,ControlGroup,CPUWeight,IOWeight', ...units])) : [];
@@ -2212,7 +2249,7 @@ export class Daemon {
     });
     // w6110: on Windows the agents' processes go below the CI runners' jobs by priority class (machine/ciFirstWin.ts)
     this.winCiFirst = new WinCiFirst({
-      settings: real && process.platform === 'win32' ? WIN_CI_FIRST[cfg.id.toLowerCase()] : undefined,
+      settings: machineReal && process.platform === 'win32' ? WIN_CI_FIRST[cfg.id.toLowerCase()] : undefined,
       procs: () => pd.procs(),
       census: (procs) => runningCensus(runnerCensus(procs)), // w7719: a parked job runs nothing
       // the host writes its own start to its record (agentHost.ts), so a pid Windows gave to another process started later
@@ -3088,7 +3125,7 @@ export class Daemon {
       sandboxes: this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })),
       live: sessionIds,
       resumable: [...this.resumable],
-      ...(this.owners ? { owners: this.owners } : {}),
+      ...(this.owners ? { owners: this.owners, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
       open: this.staleCtx?.open ?? [],
       closed: this.staleCtx?.closed ?? [],
       ...(this.staleCtx ? { contextAt: this.staleCtx.at } : {}),
@@ -3414,10 +3451,10 @@ export class Daemon {
     }
     // The sandboxes' editors (state, hang/crash watch), their git status, the disk guard and the idle-editor stop.
     // A first look at once: until it, the portal shows every sandbox's git as "not read yet" (and its editor stopped).
-    this.timers.push(setInterval(loopLabel('timer pool.tick', () => void this.pool.tick()), 30_000));
+    this.timers.push(setInterval(loopLabel('timer pool.tick', () => { if (this.gameOwner()) void this.pool.tick(); }), 30_000));
     // w7132: sample the boot each minute, so a clock step between lock reads cannot move the anchor later (pids.ts bootedAtMs).
     this.timers.push(setInterval(loopLabel('timer bootAnchor', () => void bootedAtMs()), 60_000));
-    void this.pool.tick();
+    if (this.gameOwner()) void this.pool.tick();
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.
     this.timers.push(setInterval(loopLabel('timer offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
@@ -3457,7 +3494,10 @@ export class Daemon {
       return bin;
     };
     let shimModes: ShimModeGuard | undefined;
-    try {
+    if (this.cfg.parentAdmission && this.cfg.sharedRoot && this.cfg.root) {
+      // w8946: on a shared root, the parent daemon owns shim creation and guardShimModes; child uses parent's shims dir.
+      this.slotBin = process.platform === 'win32' ? windowsShimsDir(this.cfg.root) : shimDirFor(pf, this.slotMailbox, this.cfg.root);
+    } else try {
       // w5838, w6101: on Windows the shims sit in <root>/tools-medium/shims, labelled Medium (lowIntegrity.ts lowTargets),
       // not in the mailbox's bin, which Low workers write: every agent's PATH starts there, Medium ones included. The old
       // <root>/tools/shims is written too only while agents started before the move have it on their PATH (windowsShims).
@@ -4488,8 +4528,8 @@ export class Daemon {
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
       lightFolders: true,
-      // w8913 S3: it runs child daemons for the other projects the hub assigns this machine to (machine/childDaemons.ts).
-      ...(this.children ? { childDaemons: true } : {}),
+      // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
+      ...(this.children ? { childDaemons: true, fullProfileChild: true } : {}),
       // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
       ...(this.children ? { cellSecrets: true } : {}),
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
@@ -4708,6 +4748,10 @@ export class Daemon {
     // w8014: and Google's pinned Antigravity CLI's folder (tools\agy\bin, the daemon's agy-<version>/bin), so `agy` runs the
     // pinned one; nothing routes an agent to it.
     const agyExe = this.pinnedAgyDecision();
+    // w8987: and the pinned ShellCheck's and gitleaks' folders, which `npm run prepush` finds there (it skips a check whose tool it
+    // cannot run); nothing routes an agent to them either.
+    const shellcheckExe = this.pinnedShellcheckDecision();
+    const gitleaksExe = this.pinnedGitleaksDecision();
     // w7004 step 6: and the agents' python's folder, so `python` (and on Mac and Linux `python3`) and uv's own interpreter
     // search find it first. With none placed yet, the python on PATH, as before.
     // w7183: and the pinned Rust's toolchain bin (rustc, cargo, clippy, rustfmt 1.94.0 themselves, no rustup proxy), named in
@@ -4736,7 +4780,7 @@ export class Daemon {
     // w7462: and the pinned claude's folder (pinnedClaudeDir), so a plain `claude` in their shells (plugin scripts, `claude
     // -p`) is the one they run, not the profile's self-updating copy that PATH's npm or ~/.local/bin folder holds. With none,
     // or a folder that holds anything else, PATH stays as it was and the daemon's log says why (warn-only: nothing removed).
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()].filter((d): d is string => !!d);
+    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe), shellcheckExe && path.dirname(shellcheckExe), gitleaksExe && path.dirname(gitleaksExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -5579,7 +5623,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && this.cfg.ffuCacheShare === 'on' ? { [FFU_CACHE_SHARE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && this.cfg.ffuCacheShare === 'on' ? { [FFU_CACHE_SHARE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**
@@ -5878,6 +5922,8 @@ export class Daemon {
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedGhMemo?: string | null;
   private pinnedAgyMemo?: string | null;
+  private pinnedShellcheckMemo?: string | null;
+  private pinnedGitleaksMemo?: string | null;
   private pinnedRustMemo?: { rustc: string; cargo: string } | null;
   private pinnedRustMissAt = 0;
   private pinnedRustWhy = 'not looked for yet';
@@ -5979,6 +6025,26 @@ export class Daemon {
       log(found ? `agy: the pinned Antigravity CLI ${PINNED_AGY.version} at ${found} (w8014)` : `agy: the pinned Antigravity CLI is not placed here yet (${why})`);
     }
     return this.pinnedAgyMemo ?? undefined;
+  }
+  /** w8987: the pinned ShellCheck, decided once (sharedCaches.ts pinnedShellcheck) and logged, as pinnedAgyDecision: its folder goes on agents' PATH once it is placed. */
+  private pinnedShellcheckDecision(): string | undefined {
+    if (this.pinnedShellcheckMemo === undefined) {
+      let why = 'not found';
+      const found = pinnedShellcheck(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedShellcheckMemo = found ?? null;
+      log(found ? `shellcheck: the pinned ShellCheck ${PINNED_SHELLCHECK.version} at ${found} (w8987)` : `shellcheck: the pinned ShellCheck is not placed here yet (${why})`);
+    }
+    return this.pinnedShellcheckMemo ?? undefined;
+  }
+  /** w8987: the pinned gitleaks, the same way (sharedCaches.ts pinnedGitleaks). */
+  private pinnedGitleaksDecision(): string | undefined {
+    if (this.pinnedGitleaksMemo === undefined) {
+      let why = 'not found';
+      const found = pinnedGitleaks(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      this.pinnedGitleaksMemo = found ?? null;
+      log(found ? `gitleaks: the pinned gitleaks ${PINNED_GITLEAKS.version} at ${found} (w8987)` : `gitleaks: the pinned gitleaks is not placed here yet (${why})`);
+    }
+    return this.pinnedGitleaksMemo ?? undefined;
   }
   /**
    * w7004: the rustc and cargo the baseline probe runs (sharedCaches.ts pinnedRust), decided once and logged: the pinned
@@ -6084,6 +6150,15 @@ export class Daemon {
               // w8623: a worker resumed in an idle light folder gets no ensure(); under sharedLock "on" it would run on missing clones
               ...(this.sharedLock === 'on' ? { keepIdleListed: 'sharedLock "on": a worker resumed in its folder would start with empty caches until the clones\' next pass' } : {}),
               inUse: (id) => this.sandboxInUse(id),
+              // w9062: hard links where a Linux disk has no block clone; the uv seed pruned before it is cloned; no clone
+              // while the disk is short of space (the clean-up's soft threshold, or the pool's disk at warn or worse)
+              hardLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off',
+              ...(this.uvPruner ? { pruneSeedUv: (ms: number) => this.uvPruner!.fresh(ms) } : {}),
+              lowDisk: () => {
+                const level = this.pool?.diskState().level ?? 'ok';
+                if (level !== 'ok') return `the pool's disk is at ${level}`;
+                return this.cleaner?.last?.belowSoft ? 'the last clean-up pass ended below its soft free-space threshold' : undefined;
+              },
               log: (l) => log(l),
             })
           : null;
@@ -6299,7 +6374,7 @@ export class Daemon {
       let why: string | undefined;
       try {
         fence = fenceFor({ setting: this.cfg.workerFence, root: this.cfg.root, home: HOME, workFolders: [this.cfg.tempDir, this.sandboxRoot()], prefDeny: this.cfg.workerPrefFence === true, lockStore: this.storeLock.locked, sharedLock: this.sharedLock === 'on' });
-        if (fence) fence = { ...fence, appDir: appDirOfConfig(this.cfg), secretsDirs: this.secretsDirs };
+        if (fence) fence = { ...fence, appDir: appDirOfConfig(this.cfg), codeAppDir: this.fenceCodeDir, secretsDirs: this.secretsDirs };
         if (this.cfg.workerFence && !fence) why = `"${this.cfg.workerFence}" is set but cannot apply here (macOS with a worker root and ${'/usr/bin/sandbox-exec'} only)`;
         if (fence) {
           const probe = probeFence(fencedArgv(fence, '/usr/bin/true', []));
@@ -6350,7 +6425,10 @@ export class Daemon {
       void this.storeLock;
       // w6322: the Low setup labels the root's worker folders (cache, players, seed, tools among them) and makes the
       // copies and junctions under <root>/tools, once per daemon run: all of it is the daemon's write.
-      if (process.platform === 'win32') await (this.cfg.root ? this.sharedWrite(() => this.lowSetup(), sharedLockedFolders(this.cfg.root)) : this.lowSetup());
+      // w8946: on a shared root, the parent daemon owns Windows NTFS labels & Low setup; child skips root-wide setup.
+      if (process.platform === 'win32' && !(this.cfg.parentAdmission && this.cfg.sharedRoot)) {
+        await (this.cfg.root ? this.sharedWrite(() => this.lowSetup(), sharedLockedFolders(this.cfg.root)) : this.lowSetup());
+      }
       // w5630: a fenced editor that ran through this daemon's restart writes its bridge status only under <root>/home; read
       // that folder from the start, whatever the fence switches say now (an extra folder is harmless: the newest status wins).
       // w5631: so does a fenced Linux editor.
@@ -6875,7 +6953,7 @@ export class Daemon {
 
   /** w5546: the Linux lock's read half (the daemon's folder, secrets, root.json closed; what workers read there given back). */
   private get readLock(): string[] {
-    return this.cfg.root ? readLockArgs({ root: this.cfg.root, appDir: appDirOfConfig(this.cfg), noRead: this.secretsDirs }) : [];
+    return this.cfg.root ? readLockArgs({ root: this.cfg.root, appDir: appDirOfConfig(this.cfg), codeAppDir: this.fenceCodeDir, noRead: this.secretsDirs }) : [];
   }
 
   /** The last read fence probe's verdict: whether it found a path workers need refused (on mode then enforces nothing). */
@@ -6916,7 +6994,7 @@ export class Daemon {
       // w5747 (w5733's review of #1232): the probe runs the owner-secret rules too, as a run that holds a token gets them in
       // on mode (the most closed case: the gh login's folder closed), so a passing probe has run every rule on mode adds.
       const owner = ownerReadDenied({ platform: process.platform, home: os.homedir(), env: process.env, hasToken: true });
-      const t = readFenceProbeTargets({ root, appDir, secrets: this.secretsDirs, tokenFile: this.cfg.tokenFile, allowBack: FENCE_READ_ALLOW, rootBack: fenceRootReadBack(root), owner });
+      const t = readFenceProbeTargets({ root, appDir, codeAppDir: this.fenceCodeDir, secrets: this.secretsDirs, tokenFile: this.cfg.tokenFile, allowBack: FENCE_READ_ALLOW, rootBack: fenceRootReadBack(root), owner });
       // w5749: on Windows the owner's secrets are closed by labels on this machine's system drive, where lothsahn allowed it.
       if (process.platform === 'win32') {
         // The plan first: gh is asked where its login is only on a machine with a plan (w5849's review of #1278), so on every
@@ -7096,7 +7174,7 @@ export class Daemon {
 
   /** The read fence's Windows labels (applyReadLabels), and what the probe's mirror copies (w5957). */
   private readLabelTargets(appDir: string) {
-    return noReadUpTargets({ root: this.cfg.root!, appDir, allowBack: FENCE_READ_ALLOW, extraBack: [ghAppPaths(appDir).sessions, ...fenceRootReadBack(this.cfg.root!)], secrets: this.secretsDirs });
+    return noReadUpTargets({ root: this.cfg.root!, appDir, childAppDirs: this.children?.appDirs(), allowBack: FENCE_READ_ALLOW, extraBack: [ghAppPaths(appDir).sessions, ...fenceRootReadBack(this.cfg.root!)], secrets: this.secretsDirs });
   }
 
   /**
@@ -7651,13 +7729,29 @@ export class Daemon {
     return { ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.maxSessions, parentUsed: this.census().midTurn.length };
   }
 
-  /** w8913 S3: a child's census to its parent (and, once its cell welcomed it, that it is linked, on which version). */
+  /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
   private reportToParent(linked: boolean): void {
     const file = this.cfg.parentAdmission;
     if (!file) return;
     const counted = this.census().midTurn.map((a) => a.id);
-    void reportToParent(file, { counted, ...(linked ? { linked: true, version: readVersion() } : {}) }).then((ok) => {
-      if (!ok && linked) log("admission: the parent daemon did not take this child's report; it says so again in 15 s");
+    const liveEditors = this.cfg.sharedRoot ? this.pool.list().filter((s) => this.pool.editorUp(s.id)).length : undefined;
+    const liveSandboxWorkers = this.cfg.sharedRoot ? [...this.entries.values()].filter((e) => e.s.live && !!e.spec?.sandbox).length : 0;
+    const idleForGrow = this.cfg.sharedRoot ? liveEditors === 0 && liveSandboxWorkers === 0 : undefined;
+    void reportToParentFull(file, {
+      counted,
+      ...(linked ? { linked: true, version: readVersion() } : {}),
+      ...(idleForGrow !== undefined ? { idleForGrow } : {}),
+      ...(liveEditors !== undefined ? { unityEditors: liveEditors } : {}),
+    }).then((reply) => {
+      if (!reply) {
+        if (linked) log("admission: the parent daemon did not take this child's report; it says so again in 15 s");
+        return;
+      }
+      if (this.cfg.sharedRoot) {
+        if (reply.paused) this.pauseStop?.update(reply.paused.paused, reply.paused.detail ?? '');
+        if (reply.devDriveHold !== undefined) this.parentDevDriveHold = reply.devDriveHold;
+        if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
+      }
     });
   }
 
@@ -7681,6 +7775,7 @@ export class Daemon {
     // disk clean-up request's worker down to DISK_CLEANUP_FLOOR_GB (w3328: the worker sent to free the space was refused by it).
     const gate = spec.sandbox ? this.guard?.blockReason('agent', { diskCleanup: spec.diskCleanup === true }) : undefined;
     if (gate) return gate;
+    if (spec.sandbox && this.parentDevDriveHold) return 'this machine is growing its Dev Drive (parent hold); send again when it finishes';
     // An old agent host's tree still runs there (w799): the sandbox is not free until it is gone.
     const lingering = lingeringRefusal(spec.sandbox, sessionId, this.lingeringHosts());
     if (lingering) return lingering;
@@ -7947,7 +8042,10 @@ export class Daemon {
       case 'resumable':
         this.resumable = new Set(msg.sessionIds);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
-        if (msg.owners) this.owners = msg.owners;
+        if (msg.owners) {
+          this.owners = msg.owners;
+          this.ownersAt = new Date().toISOString();
+        }
         this.writeCleanupFacts();
         return;
       case 'welcome': {
@@ -7955,7 +8053,10 @@ export class Daemon {
         this.maxSessions = msg.maxSessions;
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
-        if (msg.owners) this.owners = msg.owners;
+        if (msg.owners) {
+          this.owners = msg.owners;
+          this.ownersAt = new Date().toISOString();
+        }
         this.portalSessions = new Set(msg.sessions.map((s) => s.id));
         this.welcomed = true;
         this.welcomedLink = this.ws;
@@ -8076,7 +8177,7 @@ export class Daemon {
         return;
       // w8913 S3: the hub assigns this machine to another project, unassigns it, or says at a welcome which ones it has.
       case 'project_assign':
-        if (this.children) void this.children.assign(msg.project, msg.cap, msg.reserve, msg.token);
+        if (this.children) void this.children.assign(msg.project, msg.cap, msg.reserve, msg.token, msg.profile);
         else this.send({ type: 'project_rollout', project: msg.project, ok: false, why: 'this daemon runs no child daemons (a worker root install does)' });
         return;
       case 'project_unassign':

@@ -161,15 +161,17 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
 const enc = encodeURIComponent;
 
 /** w8913: a project as one person's tab bar shows it (server/projects.ts ProjectTab). */
-export type ProjectTab = { id: string; name: string; role: UserRole; path: string; waiting?: number };
+export type ProjectTab = { id: string; name: string; role: UserRole; path: string; waiting?: number; down?: boolean };
 /** Who this login is: role absent when it holds no grant to this page's project; projects, the ones it may enter. */
 export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
 /** A login with every grant (server/auth.ts AccountInfo). */
-export type Account = { userId: string; displayName: string; admin: boolean; projects: Record<string, UserRole> };
-export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number }> };
+export type Account = { userId: string; displayName: string; admin: boolean; portal: boolean; projects: Record<string, UserRole> };
+export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full' }> };
 /** w8913 S2c: a cell's request root has not taken yet, and root's last answer. */
 export type CellState = { pending?: 'create' | 'archive'; last?: { action: 'create' | 'archive'; ok: boolean; error?: string; at: string } };
-export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState> };
+/** w8986: an enrolled computer, and why it cannot take a project now (offline, no child daemons). */
+export type EnrolledMachine = { id: string; refusal?: string };
+export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState>; machines?: EnrolledMachine[] };
 
 /** One of a machine's sandboxes (the portal holds none itself, w510; a machine alone, its main clone, is refused, w536). */
 export type BranchTarget = { machine: string; sandbox?: string };
@@ -240,13 +242,14 @@ export const api = {
   /** The hub's own view of this login (w8913): the same from every tab, for a cell's page its cell cannot answer. */
   hubMe: () => request<Me>('GET', hub('/api/me')),
   /** The projects this login can open, for the tab bar (w8913, server/projects.ts tabsFor). */
-  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean }>('GET', hub('/api/projects')),
+  /** `user`: the login the hub answered, which the page keeps the bar's copy under (shared/tabsCopy.ts, w8938). */
+  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean; user?: string }>('GET', hub('/api/projects')),
   /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
   people: () => request<PeopleView>('GET', hub('/api/admin/people')),
   /** A new login with its grants; the answer carries a one-time link to set its password. */
   addPerson: (p: { username: string; displayName?: string; admin?: boolean; projects: Record<string, UserRole> }) =>
     request<{ person: Account; link: string; expires: number }>('POST', hub('/api/admin/people'), p),
-  updatePerson: (username: string, p: { displayName?: string; admin?: boolean; projects?: Record<string, UserRole> }) =>
+  updatePerson: (username: string, p: { displayName?: string; admin?: boolean; portal?: boolean; projects?: Record<string, UserRole> }) =>
     request<{ person: Account }>('PUT', hub(`/api/admin/people/${enc(username)}`), p),
   /** w8913 S2c: the admin adds a project (its cell is made on the VM), renames, archives or brings one back. */
   addProject: (p: { id: string; name: string; url?: string; machine?: string }) => request<{ project: AdminProject; warning?: string }>('POST', hub('/api/admin/projects'), p),
@@ -339,8 +342,8 @@ export const api = {
     request<unknown>('POST', at(`/api/sessions/${enc(sessionId)}/mode`), { mode }),
   startSession: (req: StartSessionRequest) => request<SessionInfo>('POST', at('/api/sessions'), req),
   deleteSession: (sessionId: string) => request<unknown>('DELETE', at(`/api/sessions/${enc(sessionId)}`)),
-  /** A fresh conversation: your own orchestrator's, or the dispatcher's (the owner only). */
-  resetOrchestrator: (which: 'mine' | 'dispatcher' = 'mine') => request<{ id: string }>('POST', at('/api/orchestrator/reset'), { which }),
+  /** A fresh conversation: your own orchestrator's (the default), your portal orchestrator's, or the dispatcher's (owner only). */
+  resetOrchestrator: (which: 'mine' | 'dispatcher' | 'portal' = 'mine') => request<{ id: string }>('POST', at('/api/orchestrator/reset'), { which }),
   // An orchestrator's timers (docs/orchestrators.md "Timers"): your own orchestrator's, and the dispatcher's for owners.
   timers: (sessionId: string) => request<TimersAnswer>('GET', at(`/api/timers/${encodeURIComponent(sessionId)}`)),
   timerAction: (sessionId: string, timerId: string, action: 'pause' | 'resume' | 'cancel') =>
@@ -385,12 +388,12 @@ export const api = {
   runStanding: (id: string) => request<{ note: string }>('POST', at(`/api/standing/${enc(id)}/run`)),
   stopStanding: (id: string) => request<{ note: string }>('POST', at(`/api/standing/${enc(id)}/stop`)),
   pauseStanding: (id: string, pause: boolean) => request<StandingAgent>('POST', at(`/api/standing/${enc(id)}/${pause ? 'pause' : 'resume'}`)),
-  voiceStatus: () => request<VoiceStatus>('GET', at('/api/voice')),
+  voiceStatus: () => request<VoiceStatus>('GET', hub('/api/voice')),
   /** `tts`: voice mode is starting; load text-to-speech as well. */
-  voiceWarm: (tts = false) => request<VoiceStatus>('POST', at('/api/voice/warm'), { tts }),
+  voiceWarm: (tts = false) => request<VoiceStatus>('POST', hub('/api/voice/warm'), { tts }),
   /** Text -> WAV bytes from local Kokoro. */
   voiceSpeak: async (text: string, voice?: string, speed?: number, signal?: AbortSignal): Promise<ArrayBuffer> => {
-    const res = await fetch(at('/api/voice/tts'), {
+    const res = await fetch(hub('/api/voice/tts'), {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -407,9 +410,9 @@ export const api = {
     }
     return res.arrayBuffer();
   },
-  voiceInstall: () => request<VoiceStatus>('POST', at('/api/voice/install')),
+  voiceInstall: () => request<VoiceStatus>('POST', hub('/api/voice/install')),
   /** `audio`: base64 of a 16 kHz mono 16-bit WAV. */
-  voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', at('/api/voice/transcribe'), { audio, ...opts }),
+  voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', hub('/api/voice/transcribe'), { audio, ...opts }),
   decideDelegation: (id: string, approve: boolean, note?: string) =>
     request<DelegationRequest>('POST', at(`/api/delegations/${enc(id)}/${approve ? 'approve' : 'reject'}`), { note }),
   /** "Start now" (w527): approves a pending one, and asks the dispatcher to start its ledger request ahead of the queue. */

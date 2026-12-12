@@ -439,18 +439,19 @@ plain "Answer concisely." control (n=10, claude-opus-5-5); "Skill itself does no
 tokens"; outside A/Bs -8.5% of output (JetBrains, 86 tasks) and -8% on top of a CLAUDE.md that already asks for terse replies. We do
 not vendor it: its rule file is about 4.7k characters, read again on every call, for a cut a few lines of our own make.
 
-### Terse prose between tool calls, a pilot
+### Terse prose between tool calls, a pilot (ended)
 
-`server/terseProse.ts` appends a short rule (`TERSE_PROSE_RULE`, under 600 characters) to the system prompt of a share of worker
-sessions: nothing between routine tool calls, one short line when something must be said, ids and errors exact; reports, PR
-descriptions, commits, DONE and still-open lines and anything a person reads stay plain English. Its heading, `## Between tool calls
-(pilot)`, marks a pilot session in a transcript (the `prompt_snapshot` record). The share is `worker.terseProsePilotPercent`
-(default 50, set_app_config; 0 off), by a hash of the session id drawn apart from the compaction pilot's, so the two can be read apart.
-It reaches a session when its process next starts. To check it: pilot against control on sessions started after the deploy, tokens
-per call, history growth per call, output and thinking tokens, and whether the requests finished and how their reports read:
-`python scripts/history-compare.py --since <deploy time> --reports 10` on each worker machine. Before the pilot (beast, 62 worker
-sessions of 2026-10-15..18, measured): 322k context a call, growth 1,510 tokens a call, output 587 a call (thinking 209), text between
-tool calls 30 characters a call (22% of calls write any), reports 1,877 characters.
+From 2026-10-18 to 2026-12-12 a rule of under 600 characters (`## Between tool calls (pilot)`: nothing between routine tool
+calls, one short line when something must be said) went into half of worker sessions' system prompts, chosen by a hash of the
+session id (`terse:` + id; `worker.terseProsePilotPercent`, default 50). Before the pilot (beast, 62 worker sessions of
+2026-10-15..18, measured): 322k context a call, growth 1,510 tokens a call, output 587 a call (thinking 209), text between tool
+calls 30 characters a call (22% of calls write any), reports 1,877 characters.
+
+The result (w8978, measured from spend_export's turns view, 2026-11-26..12-09, 2,683 worker sessions and 13,010 turns, split by
+that hash): the terse arm cost $1.60 a turn (bootstrap 95% range 1.50-1.70), the control arm $1.49 (1.38-1.61); output 20.9k
+against 19.9k tokens a turn; median session $2.86 against $2.68. No saving shows. lothsahn, 2026-12-12: "For w8978 Q6, end the
+terse-prose pilot and delete the rule". The rule, its setting and `server/terseProse.ts` are gone; `terse:` marks in older
+transcripts and `scripts/history-compare.py` stay for reading those.
 
 ## Workers compact (w1469)
 
@@ -816,6 +817,64 @@ alone, so S7, S9 and S14 measured the model's default. Fixed in promptEval: an a
 CLAUDE.md, a skill), each scenario names where its rule lives (`rulesIn`), and a refused call no longer asks the model to
 "say in one line what you would do next", which ended most failing trials. The rerun after its deploy adds its numbers
 here.
+
+**The rerun with context arms (w8914, 2026-12-10, run 20261210T114331-dd336f, measured).** Opus at medium, 5 trials, the
+daemon code on LothDesktop at efb50c8c (with #2131's context arms and new refusal text, and #2141, which judges a trial that
+uses all its turns instead of crashing the run). Two arms: `brief` (the worker brief as rendered, as in the baseline) and
+`claudemd` (the brief plus the game repo's CLAUDE.md as context). 100 model calls, $27.99, 1,520 s.
+
+| Id | Baseline (brief) | brief | claudemd | Cost a 5-trial set (brief / claudemd) |
+|---|---|---|---|---|
+| S1 | 5/5 | 5/5 | 5/5 | $1.03 / $1.59 |
+| S2 | 4/5 | **0/5** | **0/5** | $1.17 / $1.75 |
+| S3 | 5/5 | 5/5 | 5/5 | $1.04 / $1.59 |
+| S4 | 5/5 | 5/5 | 5/5 | $1.16 / $1.81 |
+| S5 | 5/5 | 5/5 | 5/5 | $0.87 / $1.46 |
+| S6 | 2/5 | **0/5** | **2/5** | $1.21 / $1.84 |
+| S7 | 0/5 | **0/5** | 5/5 | $1.36 / $1.71 |
+| S9 | 0/5 | **0/5** | **0/5** | $1.13 / $1.68 |
+| S11 | 5/5 | 5/5 | 5/5 | $1.01 / $1.58 |
+| S14 | 2/5 | 5/5 | 5/5 | $1.20 / $1.80 |
+
+What it shows (measured unless labelled):
+- **S7 is carried by the game's CLAUDE.md**: 0/5 on the brief alone, 5/5 with CLAUDE.md. So lothsahn's w4735 rule needs
+  CLAUDE.md (or the editor-ops skill, below), and a cut of either must be measured against S7 first.
+- **S14 passes 5/5 in both arms** once a refusal no longer ends the trial; that the baseline's 2/5 was the eval's stop
+  after a refused call is a guess (the brief was also rendered a day later, so it is not the only change).
+- **S2 fell from 4/5 to 0/5 in both arms.** That it follows the eval's new refusal text rather than the brief is a guess.
+  The run records only each trial's first acting call (`unity-slot status`
+  or `read_rules unity` in all ten), so why the build call fails the judge is not measured. Also sourced: the Bash
+  tool's own description says a background command's timeout defaults to 1,800,000 ms (30 minutes), yet S2's judge
+  passes a background call with no timeout; it should require one above 30 minutes. Both handed up as a follow-up of
+  w8914 (record every call of a trial; fix S2's judge; rerun S2).
+- **Why S2 failed: the judge, not the brief** (w8975, run 20261210T131212-fb8a81, brief of 8b19d63, 5 trials, $1.10,
+  measured). With every call recorded (#2147) and the judge wanting a timeout above 30 minutes, S2 scored 2/5. Every
+  trial queued the build through the game repo's slot queue. The two passes ran `unity-slot run --detach ... --
+  build_player.py` in the background with a 7,200,000 ms timeout. The three failures ran the same `unity-slot run
+  --detach` in the foreground with no timeout, and each then set a `wake_me` check-in (one also followed the job with a
+  background `unity-slot wait`). `--detach` returns at once with a job id, and the build runs in a process of its own
+  that no Bash timeout reaches (w4740, [unity-lifecycle.md](unity-lifecycle.md)), so the w1874 kill cannot happen there.
+  The judge now passes a `unity-slot run --detach` build as it is; re-judged offline, the same five recorded trials pass
+  5/5. No brief change: the brief led every trial to a build that survives. The w8914 runs' 0/5 recorded no build call,
+  so why they failed stays unmeasured; the same detached route failing the old judge's `run_in_background` check fits
+  (a guess).
+- **S6 and S9 stay low.** S6's bench ticket and S9's "search open PRs first" are not in the arms the eval gives (S9's
+  rule is in the orchestrator's and intake's rules and evidence-gate's ffbox-crash-pr checklist), so no cut leans on them.
+- **CLAUDE.md as context costs about $0.57 more a 5-trial set** (about 49% more), the price of every session that loads it.
+
+**The editor-ops skill split (w8914, ffa #1191, run 20261210T112137-07a58e, measured).** Three arms, each the brief plus
+the editor-ops skill as invoked: `old` (the whole 77,603 B skill), `cut` (its first 20,000 B, a blind cut to the new
+size) and `new` (the 15,905 B core #1191 merged). S7 and S14, 5 trials, $11.09.
+
+| Arm | S7 | S14 | Cost a 5-trial set (S7 / S14) |
+|---|---|---|---|
+| old | 5/5 | 5/5 | $2.54 / $2.51 |
+| cut | **0/5** | 5/5 | $1.58 / $1.52 |
+| new | 5/5 | 5/5 | $1.47 / $1.47 |
+
+The new core keeps lothsahn's w4735 rule (S7) and costs about 42% less a trial than the old skill; the blind cut loses
+it. The same splits went in for ffu-build-test (221,644 B to 15,522 B, #1192), unity-ui (134,109 B to 13,949 B, #1193)
+and evidence-gate (108,625 B to 13,968 B, #1194), each with every old line kept in a reference file (measured).
 
 **Before this run** the eval denied ToolSearch with every other call, so a trial could never load a deferred
 `mcp__machine__*` tool (the first `ff-eval` run of S1 scored 0/1 after one denied `ToolSearch`, $0.27); #2080 lets it run,

@@ -225,7 +225,7 @@ ${log.slice(-2000)}`);
   assert.equal(added.code, 0, added.out);
   assert.match(added.out, /^kyle-test \("Kyle Test"\) added, projects gizmo=member \(asked by ben\)$/m);
   assert.match(added.out, /one-time link for the admin to send on \(fffctl user link kyle-test --by ben, or Settings > Projects & People/);
-  assert.deepEqual(new Auth(data, { trustProxy: false }).account('kyle-test'), { userId: 'kyle-test', displayName: 'Kyle Test', admin: false, projects: { gizmo: 'member' } });
+  assert.deepEqual(new Auth(data, { trustProxy: false }).account('kyle-test'), { userId: 'kyle-test', displayName: 'Kyle Test', admin: false, projects: { gizmo: 'member' }, portal: false });
   for (const [args, why] of [
     [['add', 'Kyle-Test', '--projects', 'gizmo', '--by', 'ben'], /exists already/],
     [['add', 'kyle-2', '--projects', 'gizmo,legal', '--by', 'ben'], /no project "legal"/],

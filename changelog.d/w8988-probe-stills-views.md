@@ -1,0 +1,1 @@
+- The live browser probe (`fffctl user probe --browser`) keeps up to 48 stills, some of every size (the phone's were all dropped at 20), and waits for the portal to keep them as long as their number needs (a busy portal took more than 30 s). Its All projects Dispatcher check waits up to 90 s for the portal's state and clicks the row titled Dispatcher in view (w8988).

@@ -254,7 +254,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // admin is told its daemon needs an update; an older portal drops the hello field and cell_secret_saved, and never sends one.
 // w8934 (no bump): LaunchSpec.guard ownerOnlyRepos (portal to daemon, optional). An older daemon ignores it, so its member-driven
 // workers are not refused FF Factory pushes until it updates (the automatic update after a deploy); an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '4fea7ef3fc17a028' };
+// w8946 (no bump): `fullProfileChild` on hello (daemon to portal, optional) and `profile` on `project_assign` (portal to daemon,
+// optional). An older portal ignores fullProfileChild and never sends profile; an older daemon sends no fullProfileChild, so the
+// hub refuses/defers full-profile assignment until the daemon updates.
+const DECIDED = { protocol: 9, fingerprint: 'b8baeb8180acc86b' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

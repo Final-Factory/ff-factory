@@ -1,0 +1,1 @@
+- Ticking Portal or Admin in Projects & People no longer reorders the people list: a grant that moved a login between the hub's users file and people.json slid the next person's card under the pointer (w8944).

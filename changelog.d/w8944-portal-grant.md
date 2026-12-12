@@ -1,0 +1,1 @@
+- The portal has its own owner grant, apart from the Final Factory role: the vault, devices, push and Portal settings check it, every Final Factory owner keeps it by a one-time migration, and the admin gives or takes it with the Portal box in Projects & People (w8944).

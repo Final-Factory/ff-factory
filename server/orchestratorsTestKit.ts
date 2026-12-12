@@ -74,7 +74,7 @@ export function shortSlowTurns(t: { after: (fn: () => void) => void }) {
 export const BEN: Requester = { userId: 'ben', displayName: 'Ben' };
 export const LOTH: Requester = { userId: 'lothsahn', displayName: 'Lothsahn' };
 export const PEOPLE: UserInfo[] = [
-  { ...BEN, role: 'owner' },
+  { ...BEN, role: 'owner', portal: true },
   { ...LOTH, role: 'member' },
 ];
 /** Someone who is neither owner (w627: the message_person count still holds for her). */
@@ -189,7 +189,7 @@ export async function setupOnMachine(t: { after: (fn: () => void | Promise<void>
 
 // ---------------------------------------------------------------- w677: owners work across each other's requests
 
-export const OWNERS: UserInfo[] = [{ ...BEN, role: 'owner' }, { ...LOTH, role: 'owner' }, { ...CARA, role: 'member' }];
+export const OWNERS: UserInfo[] = [{ ...BEN, role: 'owner', portal: true }, { ...LOTH, role: 'owner', portal: true }, { ...CARA, role: 'member' }];
 export type UserEv = Extract<TranscriptEvent, { kind: 'user' }>;
 
 // ---------------------------------------------------------------- w343: which threads and reports a request claims
@@ -259,7 +259,7 @@ export const firstSaid = (store: Store, id: string) => (store.readTranscript(id)
 
 /** Each person has a Claude token of their own (config userClaudeEnv), so a process records whose it started on (ranFor). */
 export async function setupTwoAccounts(t: Parameters<typeof setupOnMachine>[0]) {
-  const env = await setupOnMachine(t, { people: [{ ...BEN, role: 'owner' }, { ...LOTH, role: 'owner' }] });
+  const env = await setupOnMachine(t, { people: [{ ...BEN, role: 'owner', portal: true }, { ...LOTH, role: 'owner', portal: true }] });
   (env.cfg as { userClaudeEnv?: Record<string, Record<string, string>> }).userClaudeEnv = {
     ben: { CLAUDE_CODE_OAUTH_TOKEN: `sk-ant-oat01-${'b'.repeat(40)}` },
     lothsahn: { CLAUDE_CODE_OAUTH_TOKEN: `sk-ant-oat01-${'l'.repeat(40)}` },

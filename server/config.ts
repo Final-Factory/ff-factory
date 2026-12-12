@@ -226,8 +226,10 @@ export const PROJECT_DEFAULTS: ProjectConfig = {
 };
 
 /** This portal's project with the defaults filled in. */
-export function projectOf(cfg: Partial<Pick<Config, 'project'>>): ProjectConfig {
-  return { ...PROJECT_DEFAULTS, ...cfg.project };
+export function projectOf(cfg: Partial<Pick<Config, 'project' | 'cellMode'>>): ProjectConfig {
+  // w8946: non-Final-Factory cells default community to false unless explicitly set true in config.json.
+  const communityDefault = cfg.cellMode && cfg.cellMode.project !== 'final-factory' ? false : PROJECT_DEFAULTS.community;
+  return { ...PROJECT_DEFAULTS, community: communityDefault, ...cfg.project };
 }
 
 /** w17: whether this portal's privacy guards are on (config privacyGuards; by default every factory but Final Factory). */
@@ -236,22 +238,30 @@ export function privacyGuardsOn(cfg: Partial<Pick<Config, 'project' | 'privacyGu
 }
 
 /**
- * The shared product's name (w15, Ben, 2026-11-14: "Ryding Factory"). Final Factory's own install keeps "FF Factory"
- * for itself; every other install shows "Ryding Factory", e.g. "Ryding Factory for Lens Scout" (docs/project.md).
+ * The shared product's name (w15, Ben, 2026-11-14: "Ryding Factory"), on every install's pages, Final Factory's included
+ * since w9003 (Ben: "change the name of the main thing so its not FF factory but Ryding factory, its confusing with Final
+ * Factory cell"). Another install's title reads "Ryding Factory for Lens Scout" (docs/project.md).
  */
 export const PRODUCT_NAME = 'Ryding Factory';
-/** What Final Factory's install calls the product: its name before w15, kept for it. */
+/**
+ * The product's old name, "FF Factory": still in agents' briefs and tool texts, which Final Factory's install keeps as
+ * they are and every other install reads with "Ryding Factory" in its place (branded). No page shows it since w9003.
+ */
 export const FINAL_FACTORY_PRODUCT_NAME = 'FF Factory';
 
-/** The product's name on this install: "FF Factory" on Final Factory's, "Ryding Factory" on any other. */
-export function productName(cfg: Partial<Pick<Config, 'project'>>): string {
-  return projectOf(cfg).name === PROJECT_DEFAULTS.name ? FINAL_FACTORY_PRODUCT_NAME : PRODUCT_NAME;
+/** The product's name on this install's pages: "Ryding Factory" on every one (w9003; "FF Factory" before on Final Factory's). */
+export function productName(_cfg: Partial<Pick<Config, 'project'>>): string {
+  return PRODUCT_NAME;
 }
 
-/** The install's name as a title: "FF Factory" on Final Factory's, else "Ryding Factory for <project>". */
+/** Whether this install is Final Factory's own (the default project), not another project's portal. */
+export function isFinalFactoryInstall(cfg: Partial<Pick<Config, 'project'>>): boolean {
+  return projectOf(cfg).name === PROJECT_DEFAULTS.name;
+}
+
+/** The install's name as a title: "Ryding Factory" on Final Factory's (the hub), else "Ryding Factory for <project>". */
 export function brandName(cfg: Partial<Pick<Config, 'project'>>): string {
-  const product = productName(cfg);
-  return product === FINAL_FACTORY_PRODUCT_NAME ? product : `${product} for ${projectOf(cfg).name}`;
+  return isFinalFactoryInstall(cfg) ? PRODUCT_NAME : `${PRODUCT_NAME} for ${projectOf(cfg).name}`;
 }
 
 /**
@@ -260,8 +270,7 @@ export function brandName(cfg: Partial<Pick<Config, 'project'>>): string {
  * (the "[FF Factory] PAUSE:" notice, machinePause.ts) or an identifier.
  */
 export function branded(text: string, cfg: Partial<Pick<Config, 'project'>>): string {
-  const product = productName(cfg);
-  return product === FINAL_FACTORY_PRODUCT_NAME ? text : text.replaceAll(FINAL_FACTORY_PRODUCT_NAME, product);
+  return isFinalFactoryInstall(cfg) ? text : text.replaceAll(FINAL_FACTORY_PRODUCT_NAME, PRODUCT_NAME);
 }
 
 /** What the web app shows of the project (AppState.config.project). */
@@ -467,6 +476,15 @@ export interface Config {
    * (default 5) and when it is busy (default 60); between, it grows with the load.
    */
   timing?: { unavailableIdleMinutes?: number; unavailableBusyMinutes?: number };
+  /**
+   * w8946 (docs/multi-project.md §8.1 H4): hub-level switches for running Final Factory in its own project cell
+   * (`/p/final-factory/`) while the hub at `/` is portal-only. All default false (legacy pre-cutover behavior).
+   */
+  hub?: {
+    finalFactoryCell?: boolean;
+    forwardLegacyFinalFactory?: boolean;
+    forwardUnboundMcp?: boolean;
+  };
   masterBatch?: { enabled?: boolean; autoApprove?: { enabled?: boolean; maxPerDay?: number }; repo?: string; workflow?: string; branches?: string[] };
   /** ffu's post-merge revert verdicts, handed to the reverted PR's request (w4930, server/ffuPostMerge.ts): on, Final-Factory/ffu, ci.yml by default; culpritWorkflow, ffu's culprit.yml (w8162), is read beside it. */
   ffuPostMerge?: { enabled?: boolean; repo?: string; workflow?: string; culpritWorkflow?: string };
@@ -838,6 +856,20 @@ export interface Config {
     routineModel?: string | null;
     /** Minutes after a turn on `model` during which routine turns stay on `model` too (w1158), default 60: switching back and forth rewrites the conversation into each model's cache. */
     routineAfterMinutes?: number;
+    /**
+     * w8996 (ben, 2026-12-10: "I want Neon to be our orchestrator agent for everything"): every coordinator of this portal (each
+     * person's orchestrator, the portal's own chats and the dispatcher) runs on Gemini through the Antigravity CLI: "neon"
+     * (gemini-4-neon), "neon-xhigh", or a gemini-* model id. Absent or "off": on Claude (`model`). The sign-in is
+     * `agySignIn`'s, whoever the coordinator is for. When agy cannot start or its quota or sign-in is refused, the coordinator
+     * answers on `model` for an hour, and its chat says so (docs/agy-runtime.md "Coordinators on Neon").
+     */
+    gemini?: string | null;
+    /**
+     * w8996: the vault's Antigravity sign-in every coordinator on `gemini` runs on; absent: the system payer's own. w9028: written
+     * as claudeAccounts writes a Claude pin, "vault:<entry name>" or "pool:<login>" (the sign-in in that person's pool); a bare
+     * entry name ("agy-ben", the live value) is still read as "vault:<name>".
+     */
+    agySignIn?: string | null;
   };
   worker: {
     permissionMode: PermissionMode;
@@ -864,12 +896,6 @@ export interface Config {
     earlyCompactPilotPercent?: number;
     earlyCompactAtTokens?: number;
     earlyCompactMidTurnTokens?: number;
-    /**
-     * The share of worker sessions (by a hash of their id, apart from the compaction pilot's) that write terse prose between
-     * tool calls, 0-100 (w1480's pilot, server/terseProse.ts, docs/spend.md "Terse prose between tool calls"): default 50.
-     * It reaches a session when its process next starts.
-     */
-    terseProsePilotPercent?: number;
     /**
      * The share of worker sessions (by a hash of their id, apart from the other pilots') whose agent host adds the read-chain
      * nudge after five reads or searches in a row, 0-100 (w2014's pilot, server/readChain.ts, docs/spend.md "Read chains handed
@@ -1324,7 +1350,7 @@ export function checkCellMode(c: unknown): CellModeConfig | undefined {
   if (c === undefined) return undefined;
   if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error('config cellMode is { "project": "<id>", "hubPeer": "loopback" | "<tailnet address of the hub>", "secretFile": "<absolute path>" }');
   const m = c as Record<string, unknown>;
-  if (typeof m.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(m.project) || m.project === 'final-factory') throw new Error('config cellMode.project is the id of a project other than final-factory');
+  if (typeof m.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(m.project)) throw new Error('config cellMode.project is a project id (2-32 lowercase letters, digits and -)');
   if (typeof m.hubPeer !== 'string' || (m.hubPeer !== 'loopback' && !net.isIP(m.hubPeer))) throw new Error('config cellMode.hubPeer is "loopback" or the tailnet IP address of the hub');
   if (m.hubPeer !== 'loopback' && /^(127\.|::1$|::ffff:127\.)/i.test(m.hubPeer)) throw new Error('config cellMode.hubPeer: write "loopback" for a hub on this machine');
   if (typeof m.secretFile !== 'string' || !path.isAbsolute(m.secretFile)) throw new Error('config cellMode.secretFile is the absolute path of the hub secret');
@@ -1333,6 +1359,23 @@ export function checkCellMode(c: unknown): CellModeConfig | undefined {
 
 /** w8913: whether this portal runs as a project's cell (config cellMode); every §4.8 service checks it where it is built. */
 export const isCell = (cfg: Pick<Config, 'cellMode'>): boolean => !!cfg.cellMode;
+
+/** w8946 (H4): true when this process is the portal-only hub (Final Factory lives in its own cell). */
+export const isPortalOnlyHub = (cfg: Partial<Pick<Config, 'cellMode' | 'hub'>>): boolean => !cfg.cellMode && cfg.hub?.finalFactoryCell === true;
+
+/**
+ * w8946 (H4): whether Final-Factory-style project features (Max, FFBox provider, intake, bug threads, lab fixtures,
+ * batch reverts, master batch watch, ffu post-merge watch, CI test history, gate tuning) run in this process.
+ * - Legacy hub (pre-H4): true.
+ * - Portal-only hub (post-H4): false (those live in the final-factory cell).
+ * - Cell: true for `final-factory`, or when `config.project.community === true` is explicitly set; false for other cells.
+ */
+export function projectFeaturesOn(cfg: Partial<Pick<Config, 'cellMode' | 'hub' | 'project'>>): boolean {
+  if (isPortalOnlyHub(cfg)) return false;
+  if (!cfg.cellMode) return true;
+  if (cfg.cellMode.project === 'final-factory') return true;
+  return cfg.project?.community === true;
+}
 
 export function loadConfig(): Config {
   const file = configPath();

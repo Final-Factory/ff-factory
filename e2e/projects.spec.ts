@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { expect, isMobile, signIn, test } from './fixtures.ts';
+import { expect, isMobile, signIn, test, uniqDigits } from './fixtures.ts';
 
 // Logins of e2e/server.ts (importing it would start a server).
 const OUTSIDER = 'outsider';
@@ -47,14 +47,15 @@ test('a login with two or more projects sees the tab bar, the current project li
   await expect(bar).toBeVisible();
   // The first two: the test that adds a project may run beside this one in another browser.
   await expect(bar.locator('a.project-tab').nth(0)).toHaveText('Final Factory', { useInnerText: true });
-  await expect(bar.locator('a.project-tab').nth(1)).toHaveText('Wingman', { useInnerText: true });
+  // w8984: Wingman has no cell in e2e, so its tab also says "not running".
+  await expect(bar.locator('a.project-tab').nth(1).locator('.project-tab-name')).toHaveText('Wingman');
   await expect(bar.getByTestId('project-tab-add')).toBeVisible();
   await expect(bar.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
   await expect(bar.getByTestId('project-tab-final-factory')).toHaveAttribute('href', '/');
   await expect(bar.getByTestId('project-tab-wingman')).toHaveAttribute('href', '/p/wingman/');
   await expect(bar.getByTestId('project-tab-wingman')).not.toHaveAttribute('aria-current', 'page');
   // Final Factory's page keeps its name under the bar.
-  await expect(page.locator('.sidebar .brand-name')).toHaveText('FF Factory');
+  await expect(page.locator('.sidebar .brand-name')).toHaveText('Ryding Factory');
   await still(page, 'admin-ff');
 });
 
@@ -64,6 +65,12 @@ test('a login with one project sees no tab bar', async ({ page }) => {
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
   await expect(page.getByTestId('project-down')).toBeVisible();
   await expect.poll(async () => (await (await page.request.get('/api/projects')).json()).projects.length).toBe(1);
+  // w8984: its one way on is the app's own button, never the browser's; no All projects or Portal settings to go to.
+  const down = page.getByTestId('project-down');
+  await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-outline/);
+  await expect(down.getByTestId('project-down-all')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-settings')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-why')).toHaveText("The portal's admin can start it.");
   await expect(page.getByTestId('project-tabs')).toHaveCount(0);
   await still(page, 'member-one');
 });
@@ -73,23 +80,86 @@ test("a project's tab opens its own page, which says when the project is not run
   await signIn(page, ADMIN, ADMIN_PASSWORD);
   await page.goto('/');
   await expect(page.locator('.sidebar')).toBeAttached();
+  await expect(page.locator('.transcript')).toBeAttached();
+  await expect(page.locator('.transcript-loading')).toHaveCount(0);
   // w8913 (ben: "when i click a tab the whole app seems to reload"): a tab switches in the page, never loads it again.
   await page.evaluate(() => ((window as unknown as { stayed: number }).stayed = 1));
   const loads: string[] = [];
   page.on('load', () => loads.push(page.url()));
+  // w8989: Final Factory's page stays mounted, hidden, while another tab is up: the very same sidebar comes back.
+  await page.evaluate(() => ((document.querySelector('.sidebar') as unknown as { kept: number }).kept = 1));
+  // And a hidden page's socket is closed: one socket open at a time.
+  const sockets = new Set<string>();
+  let most = 0;
+  page.on('websocket', (ws) => {
+    sockets.add(ws.url() + Math.random());
+    const key = [...sockets].at(-1)!;
+    most = Math.max(most, sockets.size);
+    ws.on('close', () => sockets.delete(key));
+  });
   await page.getByTestId('project-tab-wingman').click();
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
+  await expect(page.locator('.project-page[data-project="final-factory"] .sidebar'), "Final Factory's page kept, hidden").toBeHidden();
+  await expect(page.locator('.project-page[data-project="final-factory"] .sidebar')).toHaveCount(1);
   const down = page.getByTestId('project-down');
   await expect(down).toBeVisible();
   await expect(down.locator('h1')).toHaveText('Wingman is not running', { useInnerText: true });
   await expect(page.getByTestId('project-tab-wingman')).toHaveAttribute('aria-current', 'page');
   await expect(page).toHaveTitle('Ryding Factory for Wingman');
   await still(page, 'admin-wingman');
-  // Back to Final Factory by its tab.
-  await page.getByTestId('project-tab-final-factory').click();
+  // w8984: never a dead end. The admin goes back to All projects, or to Portal settings, which says why the project is down
+  // and where it runs; Sign out stays, quieter.
+  await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-ghost/);
+  await expect(down.getByTestId('project-down-why')).toContainText('If it stays down, restart it on the computer that runs it');
+  await down.getByTestId('project-down-settings').click();
+  await expect(page.getByTestId('portal-settings')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('portal-settings')).toHaveCount(0);
+  // Portal settings open over All projects (web/src/master.ts); the tab leads back to the card.
+  await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
+  await page.getByTestId('project-tab-wingman').click();
+  await down.getByTestId('project-down-all').click();
+  await expect(page.getByTestId('project-tab-all')).toHaveAttribute('aria-current', 'page');
+  // Go back to Wingman so the next step tests returning across projects (/p/wingman/ → /) from the kept page cache.
+  await page.getByTestId('project-tab-wingman').click();
+  await expect(down).toBeVisible();
+  // Back to Final Factory by its tab: its chat is drawn at once from what the page kept, never "Loading the conversation…"
+  // again (stills of the live tabs probe on 0e5c88a showed it on every return), and its newest events are fetched behind it.
+  await page.evaluate(() => {
+    const w = window as unknown as { sawLoading?: boolean };
+    w.sawLoading = false;
+    new MutationObserver(() => {
+      if (document.querySelector('.transcript-loading')) w.sawLoading = true;
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  const refetched = page.waitForRequest((r) => /\/api\/sessions\/[^/]+\/events\?limit=/.test(r.url()));
+  // And its page is drawn in the same task as the click, from what the page kept of it: the live probe on 3c0d870 showed
+  // it up 330-400 ms after the click, the boot's wait for its saved copy in IndexedDB. IndexedDB is stalled here, so only
+  // the kept state can draw it that soon.
+  const drawnAtOnce = await page.evaluate(async () => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function () {
+      return { onsuccess: null, onerror: null } as unknown as IDBRequest;
+    };
+    try {
+      document.querySelector<HTMLElement>('[data-testid="project-tab-final-factory"]')!.click();
+      await new Promise((r) => setTimeout(r, 0));
+      return !!document.querySelector('.sidebar') && !document.querySelector('[data-testid="project-down"]');
+    } finally {
+      IDBObjectStore.prototype.get = get;
+    }
+  });
+  expect(drawnAtOnce, "Final Factory's page drawn at once from what the page kept").toBe(true);
+  expect(
+    await page.evaluate(() => (document.querySelector('.project-page[data-project="final-factory"] .sidebar') as unknown as { kept?: number } | null)?.kept),
+    "Final Factory's own page shown again, not drawn anew",
+  ).toBe(1);
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator('.sidebar')).toBeAttached();
   await expect(page.getByTestId('project-tab-final-factory')).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('.transcript')).toBeAttached();
+  await refetched;
+  expect(await page.evaluate(() => (window as unknown as { sawLoading?: boolean }).sawLoading), 'no "Loading the conversation…" on the way back').toBe(false);
   // And the browser's back and forward move between them the same way.
   await page.goBack();
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
@@ -98,13 +168,32 @@ test("a project's tab opens its own page, which says when the project is not run
   await expect(page.locator('.sidebar')).toBeAttached();
   expect(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed)).toBe(1);
   expect(loads, 'no page load on a tab switch').toEqual([]);
+  expect(most, "one socket open at a time: a hidden project's is closed").toBeLessThanOrEqual(1);
+});
+
+// w8989: the pages kept mounted are this login's: signing out leaves only the login card, none of them hidden behind it.
+test('signing out forgets the project pages kept mounted', async ({ page }) => {
+  // A session of its own: signIn's is shared with the other tests, and this one ends it.
+  await expect(async () => {
+    const r = await page.request.post('/api/login', { data: { username: ADMIN, password: ADMIN_PASSWORD } });
+    expect(r.ok(), await r.text()).toBeTruthy();
+  }).toPass({ intervals: [100, 200, 400, 800], timeout: 15_000 });
+  await page.goto('/');
+  await expect(page.locator('.sidebar')).toBeAttached();
+  await page.getByTestId('project-tab-wingman').click();
+  await expect(page.getByTestId('project-down')).toBeVisible();
+  await expect(page.locator('.project-page')).toHaveCount(2);
+  await page.getByTestId('project-down-signout').click();
+  await expect(page.locator('.login-card')).toBeVisible();
+  await expect(page.locator('.project-page')).toHaveCount(1);
+  await expect(page.locator('.sidebar')).toHaveCount(0);
 });
 
 // w8913 S2c: the admin's "+" adds a project. Off the VM nothing makes its cell, so its page says it is not running and its
 // request to root waits; archiving it takes its tab away. Only the admin sees the "+".
 test('the admin adds a project from the tab bar, and archives it', async ({ page }, info) => {
   // A cell id is at most 22 characters (server/projects.ts cellIdProblem): a short name per browser.
-  const name = `E2E ${info.project.name.startsWith('mobile') ? 'phone' : 'desk'} ${Date.now() % 1_000_000}`;
+  const name = `E2E ${info.project.name.startsWith('mobile') ? 'phone' : 'desk'} ${uniqDigits(6)}`;
   const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   await signIn(page, ADMIN, ADMIN_PASSWORD);
   await page.goto('/');
@@ -114,20 +203,27 @@ test('the admin adds a project from the tab bar, and archives it', async ({ page
   await expect(form.getByLabel('Project id')).toHaveValue(id);
   await still(page, 'admin-add');
   await form.getByRole('button', { name: 'Add project' }).click();
-  await expect(page).toHaveURL(new RegExp(`/p/${id}/$`));
-  await expect(page.getByTestId('project-down').locator('h1')).toHaveText(`${name} is not running`, { useInnerText: true });
-  await expect(page.getByTestId(`project-tab-${id}`)).toHaveAttribute('aria-current', 'page');
-  const view = await (await page.request.get('/api/admin/people')).json();
-  expect(view.cells[id]).toEqual({ pending: 'create' });
-  expect(view.projects.find((p: { id: string }) => p.id === id).cell.port).toBeGreaterThanOrEqual(7411);
-  // The same id again is refused.
-  expect((await page.request.post('/api/admin/projects', { data: { id, name } })).status()).toBe(400);
-  // Archived: no tab, and the request to root is now to stop it.
-  expect((await page.request.put(`/api/admin/projects/${id}`, { data: { archived: true } })).status()).toBe(200);
-  await page.goto('/');
-  await expect(page.getByTestId('project-tabs')).toBeVisible();
-  await expect(page.getByTestId(`project-tab-${id}`)).toHaveCount(0);
-  expect((await (await page.request.get('/api/admin/people')).json()).cells[id]).toEqual({ pending: 'archive' });
+  // w8987: the server keeps it across runs; a run cut off before the archive below left a live project in the admin's bar.
+  let archived = false;
+  try {
+    await expect(page).toHaveURL(new RegExp(`/p/${id}/$`));
+    await expect(page.getByTestId('project-down').locator('h1')).toHaveText(`${name} is not running`, { useInnerText: true });
+    await expect(page.getByTestId(`project-tab-${id}`)).toHaveAttribute('aria-current', 'page');
+    const view = await (await page.request.get('/api/admin/people')).json();
+    expect(view.cells[id]).toEqual({ pending: 'create' });
+    expect(view.projects.find((p: { id: string }) => p.id === id).cell.port).toBeGreaterThanOrEqual(7411);
+    // The same id again is refused.
+    expect((await page.request.post('/api/admin/projects', { data: { id, name } })).status()).toBe(400);
+    // Archived: no tab, and the request to root is now to stop it.
+    expect((await page.request.put(`/api/admin/projects/${id}`, { data: { archived: true } })).status()).toBe(200);
+    archived = true;
+    await page.goto('/');
+    await expect(page.getByTestId('project-tabs')).toBeVisible();
+    await expect(page.getByTestId(`project-tab-${id}`)).toHaveCount(0);
+    expect((await (await page.request.get('/api/admin/people')).json()).cells[id]).toEqual({ pending: 'archive' });
+  } finally {
+    if (!archived) await page.request.put(`/api/admin/projects/${id}`, { data: { archived: true } }).catch(() => undefined);
+  }
 });
 
 test('only the admin adds projects', async ({ page }) => {

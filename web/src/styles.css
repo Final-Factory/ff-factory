@@ -310,7 +310,10 @@ code,
 }
 
 .btn:disabled {
-  opacity: 0.45;
+  /* w8981: no dimming: a disabled button keeps its shape, its words go to --text-3 (4.8:1 or better on every surface; the
+     old 45 % opacity left them at 2.7 to 3.7:1). Filled kinds turn grey below. */
+  color: var(--text-3);
+  cursor: default;
 }
 
 .btn-primary {
@@ -320,6 +323,35 @@ code,
 
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-2);
+}
+
+/* w8981: a primary that cannot be pressed yet is a quiet grey button, its words at 4.8:1 (text-3 on panel-3), not a dimmed
+   orange block (2.7:1 at the old 45 % opacity). One solid orange per view, and only when it can be pressed. */
+.btn-primary:disabled,
+.btn-danger:disabled,
+.btn-voice-mode:disabled {
+  background: var(--panel-3);
+  border-color: var(--border-2);
+  color: var(--text-3);
+  opacity: 1;
+}
+
+/* w8981: a recommended choice among several (the "Which project" panel) is tinted, not a block of orange: the soft accent
+   fill and line, the text colour, and a small "recommended" tag (.btn-tag), the same look as a card's recommended answer. */
+.btn-rec {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.btn-rec:hover:not(:disabled) {
+  background: rgba(255, 159, 28, 0.2);
+  border-color: var(--accent);
+}
+
+.btn-tag {
+  font-size: var(--fs-xs);
+  padding: 1px 7px;
 }
 
 .btn-ghost {
@@ -1858,6 +1890,8 @@ select.input {
 }
 
 .orch-empty h1 {
+  /* Two even lines on a phone, never one word alone on the second (w8938: "… work / on?"). */
+  text-wrap: balance;
   font-size: var(--fs-2xl);
   font-weight: 680;
   letter-spacing: -0.01em;
@@ -1865,6 +1899,8 @@ select.input {
 }
 
 .orch-empty p {
+  /* Even lines: "pretty" still left a lone "A" at a line's end (w8938's second critic). */
+  text-wrap: balance;
   color: var(--text-2);
   margin: 0 auto var(--s-6);
   max-width: 460px;
@@ -1904,10 +1940,13 @@ select.input {
   transition: background 0.15s, color 0.15s, border-color 0.15s;
 }
 
-.suggest:hover {
-  border-color: var(--text-3);
-  color: var(--text);
-  background: var(--hover);
+/* Only where a pointer hovers (w8982): a tap left a starter lit after its words went into the box, as if still picked. */
+@media (hover: hover) {
+  .suggest:hover {
+    border-color: var(--text-3);
+    color: var(--text);
+    background: var(--hover);
+  }
 }
 
 /* ---------- transcript ---------- */
@@ -2237,7 +2276,7 @@ button.react-chip:hover {
   overflow-wrap: anywhere;
 }
 
-/* What the request is and why it is asked now (w7369): under the question, above the buttons; the Waiting tab's .qc-subject look. */
+/* What the request is and why it is asked now (w7369): under the question, above the buttons. */
 .ask-about {
   margin: 0;
   font-size: var(--fs-base);
@@ -2455,6 +2494,8 @@ button.react-chip:hover {
 }
 
 .composer-reply-text {
+  /* text-2, not the strip's text-3: on the strip's amber tint text-3 measured 4.25:1, under the 4.5:1 of body text (w8982). */
+  color: var(--text-2);
   font-size: var(--fs-sm);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2955,8 +2996,9 @@ button.react-chip:hover {
 
 .jump-pill {
   position: absolute;
+  z-index: 2;
   left: 50%;
-  bottom: var(--s-3);
+  bottom: var(--s-2);
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
@@ -3160,6 +3202,11 @@ button.react-chip:hover {
   border-left: 3px solid var(--border-2);
   padding-left: var(--s-3);
   color: var(--text-2);
+}
+
+/* w8983: a quote's last paragraph kept its own gap inside the quote's, so a quoted answer ended on a double gap. */
+.md blockquote > :last-child {
+  margin-bottom: 0;
 }
 
 .md hr {
@@ -3442,14 +3489,16 @@ button.react-chip:hover {
 }
 
 .btn-voice-mode {
-  color: var(--accent-ink);
-  background: var(--accent);
-  border: none;
+  /* w8981: tinted, not solid: an empty composer shows no block of orange; Send turns solid once there is something to send. */
+  color: var(--accent-2);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
   touch-action: manipulation;
 }
 
 .btn-voice-mode:hover:not(:disabled) {
-  background: var(--accent-2);
+  background: rgba(255, 159, 28, 0.2);
+  border-color: var(--accent);
 }
 
 .btn-stop-main {
@@ -3464,10 +3513,6 @@ button.react-chip:hover {
 .btn-stop-mini:hover:not(:disabled) {
   color: var(--red);
   background: var(--red-soft);
-}
-
-.composer .btn-send:disabled {
-  opacity: 0.6;
 }
 
 .composer-images {
@@ -4331,7 +4376,7 @@ button.react-chip:hover {
   align-items: center;
   justify-content: center;
   gap: var(--s-3);
-  padding: 40px var(--s-4);
+  padding: 49px var(--s-4) 40px; /* on the same row as the chat's line on a desktop */
   color: var(--text-3);
   text-align: center;
 }
@@ -4710,6 +4755,38 @@ button.react-chip:hover {
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--s-1) var(--s-2);
+}
+
+/* w8984: a source's state no click changes: a dot and its words, not a chip like the switches. */
+.intake-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.intake-state-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.intake-state.on .intake-state-dot {
+  background: var(--green);
+}
+
+/* Its settings in full, folded under its plain line. */
+.intake-more {
+  flex-basis: 100%;
+}
+
+.intake-more > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
 }
 
 .intake-h {
@@ -5384,6 +5461,14 @@ button.react-chip:hover {
 .login-err {
   color: var(--red);
   font-size: var(--fs-md);
+  /* One line kept while empty (w8984), so the card does not jump when an error appears. */
+  min-height: 1.5em;
+  line-height: 1.5;
+}
+
+.login-forgot {
+  margin: 0;
+  text-align: center;
 }
 
 .login-pending {
@@ -5418,6 +5503,67 @@ button.react-chip:hover {
 .toast-error {
   border-color: rgba(255, 95, 95, 0.45);
   color: #ffc4c4;
+}
+
+/* w8938: on a phone a toast at the foot lay over the message box (a live probe's still: two "Sent to your orchestrator
+   in …" over the box's first line). Up to the width at which the All projects view is one pane, toasts show at the top:
+   under the project tab bar (38 px) when there is one, and in the All projects view under its Chat / Waiting switch too
+   (48 px: e2e/masterLiveFindings.spec.ts measures both). A tap goes through one. It may lie over the first line of a
+   page for its few seconds, never over what a person types in or the bars they steer with. This replaces the phone rule
+   that lifted them 80 px off the foot: that cleared a one-line message box and no taller one.
+
+   There they lie over a page's own text, so a stack reads as one floating note, not as cards of the page: the toasts are
+   joined (no gap for the page to show through, square corners and one hairline where two meet), the note is a lighter
+   slate than the page's cards and the person's own bubble with a light edge, and it has a dark rim and a short shadow:
+   on the near-black page a shadow shows only over what is lighter than the page, and a longer one greyed the line of
+   chat under the note as if it were switched off. The shadow is the stack's, so it is drawn only while there is a
+   toast. An error keeps its red edge whole. */
+@media (max-width: 899px) {
+  .toasts {
+    top: calc(env(safe-area-inset-top, 0px) + var(--s-2));
+    bottom: auto;
+    left: var(--s-3);
+    right: var(--s-3);
+    max-width: none;
+    pointer-events: none;
+    gap: 0;
+    border-radius: var(--radius);
+  }
+
+  .toasts:not(:empty) {
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5), 0 4px 10px rgba(0, 0, 0, 0.55);
+  }
+
+  .toast {
+    pointer-events: none;
+    background: var(--border-2);
+    border-color: var(--grey);
+    box-shadow: none;
+  }
+
+  .toast:not(:first-child) {
+    margin-top: -1px;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  .toast:not(:last-child) {
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .toast-error {
+    position: relative;
+    border-color: rgba(255, 95, 95, 0.6);
+  }
+
+  body:has(.project-tabs) .toasts {
+    top: calc(env(safe-area-inset-top, 0px) + 38px + var(--s-2));
+  }
+
+  body:has(.master-switch) .toasts {
+    top: calc(env(safe-area-inset-top, 0px) + 38px + 48px + var(--s-2));
+  }
 }
 
 /* ---------- voice input (components/Mic.tsx) ---------- */
@@ -5841,10 +5987,6 @@ button.react-chip:hover {
     text-overflow: ellipsis;
   }
 
-  .model-chip-mark {
-    display: none;
-  }
-
   .menu-pop {
     position: fixed;
     top: calc(env(safe-area-inset-top) + 60px);
@@ -5982,12 +6124,6 @@ button.react-chip:hover {
 
   .tool-nested {
     margin-left: var(--s-2);
-  }
-
-  .toasts {
-    left: var(--s-4);
-    right: var(--s-4);
-    bottom: calc(80px + env(safe-area-inset-bottom));
   }
 }
 
@@ -6278,11 +6414,7 @@ body {
   font-weight: 500;
 }
 .ext-cell b {
-  font-family: var(--mono);
   font-weight: 500;
-}
-.ext-detail {
-  font-family: var(--mono);
 }
 
 /* ---- the Max page (components/MaxPanel.tsx) ---- */
@@ -6309,6 +6441,29 @@ body {
 }
 .mx-failed {
   box-shadow: inset 3px 0 0 var(--red);
+}
+/* w8984: the time, what happened and where, always on the row's first line; a long thread name ends in an ellipsis. */
+.mx-row > .pv-line {
+  flex-wrap: nowrap;
+}
+.mx-row .mx-channel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.mx-row > .pv-line > .run-when,
+.mx-row > .pv-line > .chip {
+  flex: none;
+}
+.mx-row .mx-msg {
+  margin: 2px 0 0;
+  font-size: var(--fs-sm);
+}
+.mx-who {
+  margin-top: 2px;
+  overflow-wrap: anywhere;
 }
 .mx-unread {
   box-shadow: inset 3px 0 0 var(--amber);
@@ -6373,6 +6528,17 @@ body {
   margin: 0 0 var(--s-3);
   color: var(--text-2);
 }
+/* w8984: a setup step's how-to, folded under its line. */
+.pv-step-more {
+  margin-top: 2px;
+}
+
+.pv-step-more > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
 .pv-steps {
   list-style: none;
   margin: 0 0 var(--s-3);
@@ -6660,6 +6826,18 @@ body {
   min-height: 44px;
 }
 
+/* w8985: a row on a computer's page opens the sandbox's page: a chevron at its end says so. */
+.fl-place-go {
+  flex: none;
+  align-self: center;
+  display: flex;
+  color: var(--text-3);
+}
+
+.row.fl-place:hover .fl-place-go {
+  color: var(--text);
+}
+
 .fl-place-title {
   display: flex;
   align-items: center;
@@ -6705,7 +6883,8 @@ body {
 .fl-agents {
   display: flex;
   flex-direction: column;
-  margin: 0 0 4px 16px;
+  /* w8985: an agent's dot lines up under its sandbox's name, not 5 px left of it. */
+  margin: 0 0 4px 21px;
 }
 
 .fl-agent {
@@ -6745,6 +6924,17 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.fl-agent-for {
+  /* w8985: on every board row, so the names stand in one column; an empty one gives its width to the title. */
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fl-agent-for:empty {
+  display: none;
 }
 
 .fl-agent-for,
@@ -6884,9 +7074,29 @@ body {
 }
 
 .overview-sum {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* w8984: on a phone the summary takes its own line under the title, so the title keeps its room and the Machines and
+   Workers switch keeps the page's edge inset. */
+@media (max-width: 860px) {
+  .overview > .page-head {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 56px;
+    row-gap: 0;
+    padding-block: var(--s-2);
+    padding-right: var(--s-3);
+  }
+
+  .overview-sum {
+    order: 10;
+    flex: 1 0 100%;
+    padding-left: 48px;
+  }
 }
 
 .board {
@@ -6922,6 +7132,11 @@ body {
   text-align: left;
 }
 
+.board-head {
+  /* w8985: the link takes the card's width, so the agent count stands at the row's end, not mid-row. */
+  display: flex;
+}
+
 button.board-head-link:hover {
   background: var(--hover);
 }
@@ -6934,6 +7149,71 @@ button.board-head-link:hover {
   padding-left: 0;
   margin-left: 0;
   border-left: none;
+}
+
+/* A computer's own page (w8938): its sandboxes and their agents, the Overview's rows at the page's width. */
+.machine-places {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--s-3) var(--s-3) var(--s-6);
+}
+
+.machine-places-head {
+  margin: 0;
+  /* A long line of facts wraps under the heading on a narrow phone. */
+  height: auto;
+  min-height: 28px;
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+/* On a wide page a row's state stays near its name. */
+.machine-places > * {
+  max-width: 760px;
+}
+
+/* w8985: what the computer is, as the sidebar's card has it: OS, CPU, RAM, GPU and disk, then the live meters. */
+.machine-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  /* The sandboxes' heading's inset: the list's 12 px and the heading's own 12 px. */
+  padding: var(--s-2) var(--s-3) 0 calc(var(--s-3) * 2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+/* Packed as the cards pack them, not spread over the page's width. */
+.machine-facts .fl-meters {
+  flex: none;
+  justify-content: start;
+  gap: 12px;
+}
+
+.machine-places-add {
+  margin-left: auto;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* "1 taken, 1 free · room for 1 more": a fact beside the heading, in plain letters. */
+.machine-places-cap {
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.machine-places .fl-places {
+  padding-left: 0;
+  margin-left: 0;
+  border-left: none;
+}
+
+/* The header's second line: the label gives way first, the branch after it keeps its width. */
+.ph-facts-fixed {
+  flex: none;
 }
 
 .fl-free-line {
@@ -7364,6 +7644,30 @@ a.wc-pr:hover {
 .vault-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .vault-row { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
 .vault-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+/* w8986: Remove cannot be undone: red, and set apart at the row's end from the routine actions. */
+.vault-actions .vault-remove { margin-left: auto; }
+/* w8986: the sheet's row of sections stays at its top while it scrolls, set off from the sections' own buttons. */
+.settings-nav {
+  position: sticky;
+  top: -4px;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: 0 -18px;
+  padding: var(--s-2) 18px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 -24px 0 var(--panel);
+}
+.settings-nav .btn { color: var(--accent); }
+.settings-intro { display: flex; flex-direction: column; gap: 4px; }
+.settings-intro > p { margin: 0; }
+.btn-danger-quiet { background: transparent; color: var(--red); border-color: rgba(255, 95, 95, 0.45); }
+.btn-danger-quiet:hover:not(:disabled) { background: var(--red-soft); border-color: var(--red); }
+/* w8986: a device's buttons sit on its first line, at the card's right edge (they floated mid-card in a half-width grid). */
+.vault-row.device-row { flex-direction: row; align-items: flex-start; justify-content: space-between; gap: var(--s-3); }
+.device-row .device-actions { flex: none; justify-content: flex-end; }
 .vault-add { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
 
 /* What work costs (w859): a request's spend block, and the dispatcher's Spend tab. */
@@ -7434,7 +7738,8 @@ a.wc-pr:hover {
   font-size: var(--fs-sm);
 }
 /* A section with nothing to show says so in one line under its heading. */
-.spend-none {
+.spend-none,
+.spend-all {
   margin: var(--s-1) 0 var(--s-2);
 }
 @media (max-width: 640px) {
@@ -8059,10 +8364,6 @@ a.wc-pr:hover {
   background: var(--panel);
 }
 
-.qc.mine {
-  border-color: var(--accent-line);
-}
-
 .qc p {
   margin: 0;
 }
@@ -8074,7 +8375,71 @@ a.wc-pr:hover {
   overflow-wrap: anywhere;
 }
 
-/* w1868: what it is, then who acts and since when; under the answers since w2856 (the question leads the card). */
+/* w9022: the request it is about (its number and whole title), the card's first line, small above the question. */
+.qc-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.qc-req {
+  min-width: 0;
+  font-size: var(--fs-base);
+  overflow-wrap: anywhere;
+}
+
+.qc-req .qc-title {
+  font-size: var(--fs-base);
+  color: var(--text);
+}
+
+.qc-req .qc-id {
+  margin-right: 6px;
+  color: var(--text-3);
+}
+
+.qc-head .qc-holds {
+  margin-right: 0;
+}
+
+/* w9022: a hand-up's follow-ups, each whole: its title, what it does, its brief one click away. */
+.qc-followups {
+  display: grid;
+  gap: var(--s-2);
+  margin: 0;
+  padding-left: 1.4em;
+}
+
+.qc-followup {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.qc-followup-title {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.qc-followup-gist {
+  color: var(--text-2);
+}
+
+.qc-followup-brief > summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.qc-followup-brief > p {
+  margin-top: 2px;
+  color: var(--text-2);
+  white-space: pre-wrap;
+}
+
+/* w1868: who acts and since when, under the answers. */
 .qc-context {
   display: grid;
   gap: 2px;
@@ -8084,15 +8449,8 @@ a.wc-pr:hover {
 }
 
 .qc-what {
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--text-2);
-  overflow-wrap: anywhere;
-}
-
-/* The thing an intake question's "this" means, right under the question (w2856). */
-.qc-subject {
   font-size: var(--fs-base);
+  line-height: 1.45;
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
@@ -8134,6 +8492,8 @@ a.wc-pr:hover {
 /* A card whose answer lets a worker go on (w2856): marked down its left edge, to be seen while scanning the list. */
 .qc.qc-holding {
   border-left: 3px solid var(--amber);
+  /* w8983: the 2 px the edge adds come off the padding, so its text lines up with the cards under it. */
+  padding-left: 12px;
 }
 
 .qc-holds {
@@ -8141,7 +8501,8 @@ a.wc-pr:hover {
   vertical-align: 1px;
 }
 
-.qc-meta .qc-id {
+.qc-meta .qc-id,
+.master-req .qc-id {
   color: inherit;
 }
 
@@ -8180,6 +8541,18 @@ a.wc-pr:hover {
   line-height: 1.4;
   color: var(--text);
   overflow-wrap: anywhere;
+}
+
+/* w9022: a long question's reasons read as text, its ask in bold after them. */
+.qc-q-split .qc-q-lead {
+  font-size: var(--fs-base);
+  font-weight: 400;
+  color: var(--text-2);
+}
+
+.qc-q-split .qc-q-ask {
+  display: block;
+  margin-top: 6px;
 }
 
 .qc-q-legacy {
@@ -8226,7 +8599,8 @@ a.wc-pr:hover {
   display: block;
   padding: 0;
   border: 1px solid var(--border-2);
-  border-radius: var(--radius-sm);
+  /* w8983: one corner on a card, its stills' as its answers'. */
+  border-radius: var(--radius);
   overflow: hidden;
   background: var(--bg-2);
   cursor: zoom-in;
@@ -8283,7 +8657,8 @@ a.wc-pr:hover {
   min-height: 40px;
   padding: 8px 12px;
   border: 1px solid var(--border-2);
-  border-radius: var(--radius-sm);
+  /* The card's own corner (w8983): a smaller one inside it read as a different kind of box. */
+  border-radius: var(--radius);
   background: transparent;
   color: var(--text);
   text-align: left;
@@ -8332,7 +8707,8 @@ a.wc-pr:hover {
   font-size: var(--fs-md);
   font-weight: 600;
   overflow-wrap: anywhere;
-  text-wrap: pretty;
+  /* Plain wrapping (w8982): "pretty" broke a phone's answer at 74% of its button, so it read cut short. */
+  text-wrap: wrap;
 }
 
 .qc-opt-desc {
@@ -8363,7 +8739,8 @@ a.wc-pr:hover {
   max-width: none;
   margin: 0;
   padding: 6px 6px 6px var(--s-3);
-  border-radius: 16px;
+  /* w8983: the card's and its answers' corner (it was 16 px, the chat box's, inside a 10 px card). */
+  border-radius: var(--radius);
 }
 
 .qc-free-text {
@@ -8395,13 +8772,6 @@ a.wc-pr:hover {
   min-width: 34px;
   padding: 0;
   border-radius: 50%;
-}
-
-/* Nothing to send yet: a quiet grey circle, not a dimmed orange one. */
-.qc-free .btn-send:disabled {
-  color: var(--text-3);
-  background: var(--border-2);
-  opacity: 1;
 }
 
 /* A touch screen: finger-sized buttons, and 16 px text so iOS does not zoom into the field (as the chat box). */
@@ -8648,10 +9018,16 @@ a.wc-pr:hover {
   scroll-margin-top: var(--s-2);
 }
 
-/* The open card: an amber bar down its left edge. */
+/* The open card. Amber down the left edge means a worker waits on it (w8983 item 3), as in All projects, so the open
+   card has it only when one does (QuestionCard's .qc-holding), not for being open. */
 .wp-open > * {
   margin: 0;
-  border-left: 3px solid var(--amber) !important;
+}
+
+/* A shut row a worker waits on: the same amber edge as its open card, the 2 px it adds taken off the padding. */
+.wp-row.wp-row-holding {
+  border-left: 3px solid var(--amber);
+  padding-left: calc(var(--s-3) - 2px);
 }
 
 .wp-deleg {
@@ -8868,6 +9244,7 @@ a.wc-pr:hover {
   flex: 1 1 130px;
   width: auto;
   min-width: 0;
+  max-width: 100%;
 }
 .project-machine-new label {
   display: inline-flex;
@@ -8899,7 +9276,7 @@ a.wc-pr:hover {
   .person-head {
     justify-content: flex-end;
   }
-  .person-admin {
+  .person-portal {
     margin-right: auto;
   }
   /* A phone's inputs are 16 px text (no zoom on iOS): "no access" needs the width. */
@@ -8961,6 +9338,95 @@ a.wc-pr:hover {
 
 .project-tabs::-webkit-scrollbar {
   display: none;
+}
+
+/* w8938: the strip scrolls sideways with no scrollbar, so on a phone a tab cut at the screen's edge ("W" for Wingman, a
+   live probe's still) was the only sign of more. An end with tabs out of sight shows an arrow (ProjectTabs.tsx measures
+   it), as the portal's other tab rows do (.tab-row).
+
+   A cap stands at each end of the strip and stays in sight while the tabs scroll under it (`position: sticky`). It takes
+   no room in the row: it has no width, and its margin takes back the row's gap, so the tabs stand where they do with no
+   cap, and an arrow, which lies over the tabs from its cap, moves none when it shows or goes. A sticky box stops at the
+   bar's content edge, its padding short of the screen's (measured in Chromium and WebKit), so each arrow reaches over
+   that padding. The caps are elements of the real bar only: the empty bar that keeps its place before the tabs are
+   known (w8980) has neither. */
+.project-tabs-cap {
+  position: sticky;
+  z-index: 1;
+  flex: none;
+  align-self: stretch;
+  display: flex;
+  align-items: flex-end;
+}
+
+.project-tabs-cap-start {
+  left: 0;
+  margin-right: -2px;
+}
+
+.project-tabs-cap-end {
+  right: 0;
+  margin-left: -2px;
+}
+
+/* The arrow: the bar's colour behind it, with a short fade on the side the tabs come from. 32 px for a pointer; a phone's
+   is narrower below, since there the strip itself swipes and the arrow is a cue first. The width is a variable because
+   ProjectTabs.tsx reads it, to bring the current tab clear of an arrow. The padding at the top is the room above the
+   tabs (the bar is 38 px, a tab 31): the sign stands level with the tabs' names. */
+.project-tabs {
+  --project-tabs-arrow: 32px;
+}
+
+.project-tabs-arrow {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--project-tabs-arrow);
+  padding: 6px 0 0;
+  border: 0;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.project-tabs-arrow:hover {
+  color: var(--text);
+}
+
+.project-tabs-arrow:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: -2px;
+}
+
+.project-tabs-earlier {
+  left: calc(-1 * max(var(--s-2), env(safe-area-inset-left)));
+  padding-right: 14px;
+  background: linear-gradient(to left, transparent, var(--bg-2) 14px);
+}
+
+.project-tabs-more {
+  right: calc(-1 * var(--s-2));
+  padding-left: 14px;
+  background: linear-gradient(to right, transparent, var(--bg-2) 14px);
+}
+
+/* w8988: where the strip's end leaves only a sliver of a tab beside the "Earlier projects" arrow (narrower than two
+   letters; ProjectTabs.tsx measures it), the arrow's background runs on over it: no fade, so no stray stroke or lit edge
+   shows, just the bar and then the next whole name. A tap on the covered part is the arrow's. */
+.project-tabs[data-cover] .project-tabs-earlier {
+  background: var(--bg-2);
+}
+
+.project-tabs[data-cover] .project-tabs-earlier::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 100%;
+  width: var(--project-tabs-cover);
+  background: var(--bg-2);
 }
 
 .project-tab {
@@ -9044,6 +9510,20 @@ a.wc-pr:hover {
   width: min(360px, calc(100vw - 2 * var(--s-2)));
 }
 
+/* On a phone the form takes the bar's width, with the same edge on both sides (w8938: it stood 8 px from the left and 22 px
+   from the right). */
+@media (max-width: 480px) {
+  .project-add-pop {
+    right: var(--s-2);
+    width: auto;
+  }
+
+  .project-add-pop .project-new {
+    max-width: none;
+  }
+
+}
+
 .project-add-pop h3 {
   margin: 0 0 var(--s-2);
   font-size: var(--fs-md);
@@ -9067,6 +9547,15 @@ a.wc-pr:hover {
 
 .project-new label:not(.check) .input {
   min-width: 0;
+}
+
+/* On a phone, each name over its input, as wide as the form (w8982: beside it, the inputs got two thirds of a phone's
+   form). After the rule above, which it overrides. */
+@media (max-width: 480px) {
+  .project-new label:not(.check) {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
 }
 
 .project-new p {
@@ -9116,9 +9605,15 @@ a.wc-pr:hover {
 
 .tabs-body > .login,
 .tabs-body > .splash,
-.tabs-project > .login,
-.tabs-project > .splash {
+.project-page > .login,
+.project-page > .splash {
   height: 100%;
+}
+
+/* w8989: one project's page among those kept mounted (App.tsx ProjectPage): no box of its own, so its page lays out as
+   the tab body's own child; a hidden one is display: none (React's <Activity>). */
+.project-page {
+  display: contents;
 }
 
 /* w8925: the project's own page, kept under the "All projects" view. */
@@ -9130,6 +9625,28 @@ a.wc-pr:hover {
 .project-down-text {
   margin: 0;
   text-align: center;
+}
+
+/* w8984: the not-running page's ways on, the app's own buttons, at a finger's size on a phone. */
+/* One centred column of equal buttons at every size, so two or three never wrap unevenly. */
+.project-down-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--s-2);
+  width: min(260px, 100%);
+  margin: 0 auto;
+}
+
+.project-down-actions .btn {
+  min-height: 40px;
+  justify-content: center;
+}
+
+@media (max-width: 860px) {
+  .project-down-actions .btn {
+    min-height: 44px;
+  }
 }
 
 /* w8925 (docs/master-view.md): "All projects", one chat and one Waiting list across a person's projects. */
@@ -9153,9 +9670,12 @@ a.wc-pr:hover {
   border-right: 1px solid var(--border);
 }
 
+/* w8983: the project's own Waiting panel's inset (.wp-scroll, 16 px), so a card sits alike in both. */
 .master-waiting {
+  /* w8983: the cards stand as far in as the chat's lines beside them (.transcript-large, 24 px; 16 px on a phone). */
+  --pad: var(--s-6);
   overflow-y: auto;
-  padding: 0 var(--s-3) var(--s-3);
+  padding: 0 var(--pad) var(--s-4);
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
@@ -9163,12 +9683,19 @@ a.wc-pr:hover {
 
 /* The Waiting column's title sits on the same 56 px line as the chat's (.orch-head). */
 .master-head {
-  margin: 0 calc(-1 * var(--s-3));
-  padding: 0 var(--s-4);
+  margin: 0 calc(-1 * var(--pad));
+  /* On the cards' own left edge (w8938: it stood 4 px to their right). */
+  padding: 0 var(--pad);
   height: 56px;
   flex: none;
+  /* w8983: the title and its count stay in view while the cards scroll under it, as the project's panel's header does. */
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
   display: flex;
   align-items: center;
+  gap: var(--s-2);
   border-bottom: 1px solid var(--border);
   font-size: var(--fs-lg);
   font-weight: 650;
@@ -9181,7 +9708,7 @@ a.wc-pr:hover {
   gap: var(--s-3);
   min-width: 0;
   overflow: hidden;
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--fs-sm);
 }
 
@@ -9192,8 +9719,9 @@ a.wc-pr:hover {
   white-space: nowrap;
 }
 
+/* A project that does not answer reads quieter than the ones that do; its red dot says why (w8938: it read brighter). */
 .master-head-project.down {
-  color: var(--text-2);
+  color: var(--text-3);
 }
 
 .master-empty {
@@ -9201,6 +9729,110 @@ a.wc-pr:hover {
   max-width: 440px;
   margin: 0 auto;
   line-height: 1.6;
+}
+
+/* w8980: the quiet row for projects whose first read is still out after the cap, in the chat and the Waiting list. */
+.master-still {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+}
+.master-still .spinner {
+  width: 10px;
+  height: 10px;
+  flex: none;
+}
+
+/* w8938: the chat with nothing in it is the project chat's own first screen (.orch-empty). */
+.master-start {
+  margin-top: 8vh;
+}
+
+/* The "new project" form in the page itself, where its button was pressed (the bar's + opens the same form under itself). */
+.master-add {
+  max-width: calc(360px + 2 * var(--s-3));
+  margin: 0 auto;
+  padding: var(--s-3);
+  text-align: left;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+/* The form's own small notes, not the first screen's centred paragraph. */
+.master-add p {
+  max-width: none;
+  margin: 0;
+  color: var(--text-3);
+  text-wrap: wrap;
+}
+
+/* Its title, as under the bar's + (.project-add-pop h3). */
+.master-add h3 {
+  margin: 0 0 var(--s-2);
+  font-size: var(--fs-md);
+}
+
+/* The Waiting list with no card: the project's own "Nothing waits on you" (.wp-empty). The green check is kept for
+   "every project answered": a plain check while one could not be read (the title is still good news, of the others),
+   amber when none could, so green is never shown for a project nobody heard from. */
+/* While the projects are read, the list says so as the chat beside it does (w8982): one grey line with the spinner before
+   it, not a bold title under a round badge. Two styles of the same "Reading your projects…" side by side read as two
+   different states. */
+.master-none.reading {
+  flex-direction: row;
+  justify-content: center;
+  gap: 10px;
+  padding: 49px var(--s-4) 40px; /* on the chat's own line beside it, on a desktop */
+  color: var(--text-3);
+  font-size: var(--fs-lg);
+}
+
+.master-none.reading .wp-empty-icon {
+  width: auto;
+  height: auto;
+  margin: 0;
+  background: none;
+}
+
+.master-none.reading strong {
+  font-weight: 400;
+}
+
+.master-none.partial .wp-empty-icon {
+  background: var(--panel-2);
+  color: var(--text-2);
+}
+
+.master-none.unread .wp-empty-icon {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+/* No project at all: nothing was checked, so no tick (w8938's critic: an "all clear" for a login with no project). */
+.master-none.empty .wp-empty-icon {
+  background: var(--panel-2);
+  color: var(--text-3);
+}
+
+.master-none p,
+.master-unread {
+  text-wrap: balance;
+}
+
+.master-none.reading .wp-empty-icon {
+  background: none;
+}
+
+.master-unread {
+  margin: 0;
+  text-align: center;
+}
+
+/* A project that does not answer, said over the chat on a phone, where the chat's head (which names it) is hidden. */
+.master-down {
+  display: none;
 }
 
 /* A project's name, plain like a sender in the project chat (critic r2: one colour per project clashed with the portal's
@@ -9359,19 +9991,20 @@ a.wc-pr:hover {
   pointer-events: none;
 }
 
-/* A harness line: one quiet centred row, opened for its text. */
+/* A harness line (w8938): a quiet row on the chat's own left edge. Its mark stands where a speaker's initials stand, then
+   the project, the time and the sentence, as a speaker's head reads; a notice with more to read ends in a fold mark.
+   It was a centred grey line whose opened rest hung at a third edge, and a phone cut it to its first words. */
 .master-notice {
   font-size: var(--fs-sm);
-  color: var(--text-3);
+  color: var(--text-2);
 }
 
 .master-notice > summary {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 4px var(--s-2);
+  align-items: flex-start;
+  gap: var(--s-2);
+  padding: 4px var(--s-3);
+  margin-inline: calc(-1 * var(--s-3));
   border-radius: var(--radius);
   cursor: pointer;
   list-style: none;
@@ -9383,33 +10016,176 @@ a.wc-pr:hover {
 
 .master-notice > summary:hover {
   background: var(--hover);
-  color: var(--text-2);
 }
 
-.master-notice > summary > .icon,
-.master-notice time {
+/* Nothing more to read: nothing to open. */
+.master-notice-plain > summary {
+  cursor: default;
+}
+
+.master-notice-plain > summary:hover {
+  background: none;
+}
+
+/* Only what needs the person reaches this chat (shared/forMe.ts): its mark is a notice's amber, the row stays quiet. */
+.master-notice-mark {
   flex: none;
-  font-size: var(--fs-xs);
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--amber-soft);
+  color: var(--amber);
 }
 
-.master-notice .master-project {
-  flex: none;
-}
-
-.master-notice-text {
+/* One line while shut (two on a phone), cut with an ellipsis: the rest is a tap away. A notice with nothing to open
+   shows all of its sentence, and so does an open one. */
+.master-notice-line {
+  flex: 1 1 auto; /* the fold mark stands at the row's end, on a desktop and a phone alike (w8982: it followed a short
+                     sentence on a desktop and stood at the edge on a phone, where two lines fill the row) */
   min-width: 0;
+  padding: 2px 0;
+  line-height: 20px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.master-notice[open] .master-notice-text {
+.master-notice-plain .master-notice-line,
+.master-notice[open] .master-notice-line {
   white-space: normal;
+  overflow-wrap: anywhere;
 }
 
+.master-notice-line time {
+  margin-inline: 4px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.master-notice-fold {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 24px;
+  color: var(--text-3);
+  transition: transform 0.15s var(--ease);
+}
+
+.master-notice[open] .master-notice-fold {
+  transform: rotate(90deg);
+}
+
+/* Another person's message: "Sam: its first words" while shut, "Sam wrote to you" over the words when open. */
+.master-notice-open,
+.master-notice[open] .master-notice-shut {
+  display: none;
+}
+
+.master-notice[open] .master-notice-open {
+  display: inline;
+}
+
+/* The rest of it: chat-sized text under the project's name, its rule under the mark, at its full height (w8979: a
+   notice scrolling inside the chat hid its last lines behind a second scrollbar on a phone, a fresh critic). */
 .master-notice-body {
-  padding: var(--s-1) var(--s-3) var(--s-2);
+  box-sizing: border-box;
+  margin: var(--s-1) 0 var(--s-2) 11px;
+  padding: 2px 0 2px 19px;
+  border-left: 2px solid var(--border-2);
+  font-size: var(--fs-md);
   color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+/* w8979: the labels of an opened question ("What it is", "After the answer", "Pull requests"), on lines of their own
+   (shared/notices.ts labelParts) and drawn as labels: run into their text they read as part of it (a fresh critic).
+   w9011: the project chat's question notice (.notice-body) the same. */
+.master-notice-body .md h6,
+.notice-body .md h6 {
+  margin: var(--s-3) 0 2px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.master-notice-body .md h6:first-child,
+.notice-body .md h6:first-child {
+  margin-top: 0;
+}
+
+.master-notice-body .md h6 + *,
+.notice-body .md h6 + * {
+  margin-top: 0;
+}
+
+/* w8979: what a notice that waits offers (Answer, or a permission's Allow and Deny), under it, in line with its text;
+   and the quiet note of one that no longer waits. */
+.master-notice-act {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: var(--s-1) 0 0 calc(24px + var(--s-2));
+}
+
+.master-notice-done {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 0 0 calc(24px + var(--s-2));
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+@media (max-width: 860px) {
+  /* A phone's line holds a few words: a shut notice keeps two lines of its sentence. */
+  .master-notice:not([open]):not(.master-notice-plain) .master-notice-line {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* The chat's foot (w8982: one design for the project chat and the All projects chat). While the last line is out of
+   view (data-off-end, set by markFoot), the list fades out at its foot: the words AND the bubbles under it go
+   transparent onto the page (a mask, not a strip of the page's colour drawn over them: that left a faded bubble's navy
+   fill as a blank slab), so a line the edge cuts fades instead of losing the lower half of its letters. 16 px, about
+   half a line, when no jump button shows; with the button (scrolled up), the words are gone just above the button's top
+   edge (36 px tall, 8 px up), so it never sits on readable text, on a phone either (a first try that
+   reached 15% only halfway down the button left letters readable beside it on a phone).
+   The scrollbar's strip on the right is left out of the mask. */
+.transcript-scroll[data-off-end] {
+  --foot: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
+  --sb: 10px;
+  -webkit-mask: linear-gradient(#000, #000) right / var(--sb) 100% no-repeat, var(--foot) left / calc(100% - var(--sb)) 100% no-repeat;
+  mask: linear-gradient(#000, #000) right / var(--sb) 100% no-repeat, var(--foot) left / calc(100% - var(--sb)) 100% no-repeat;
+}
+
+.transcript.is-up .transcript-scroll[data-off-end] {
+  --foot: linear-gradient(to bottom, #000 calc(100% - 92px), rgb(0 0 0 / 0.1) calc(100% - 60px), transparent calc(100% - 46px));
+}
+
+/* A still in it is a thumbnail, and stills on lines of their own sit in a row (w8938): the card beside the chat carries
+   the same ones, and three pictures as wide as the column in a block that scrolls hid the rest of it. A click opens one
+   full size, with the others on the arrows. */
+.master-notice-body .md .md-img img {
+  max-height: 120px;
+}
+
+.master-notice-body .md p:has(> .md-img:only-child),
+.master-notice-body .md li:has(> .md-img:only-child) {
+  display: inline-block;
+  /* Two fit a phone's row: half of it, less the gap and the space between two inline blocks. */
+  max-width: calc(50% - var(--s-2) - 4px);
+  margin: 0 var(--s-2) var(--s-2) 0;
+  vertical-align: top;
 }
 
 /* The question when the router is not sure, and the line after a send: over the box, as wide as it. */
@@ -9452,11 +10228,14 @@ a.wc-pr:hover {
   color: var(--accent);
 }
 
+/* w8938: the person's own words are what the panel is about, so they read as text at the question's size, set off by a
+   rule on their left; they were the reason's grey and smaller than it (a live probe's still). */
 .master-ask-quote {
   display: block;
-  margin-top: 2px;
-  color: var(--text-3);
-  font-size: var(--fs-sm);
+  margin-top: 6px;
+  padding-left: var(--s-2);
+  border-left: 2px solid var(--accent-line);
+  color: var(--text);
   /* w8936: the whole message, wrapped; a long one scrolls in its own box instead of being cut off. */
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -9464,11 +10243,25 @@ a.wc-pr:hover {
   overflow-y: auto;
 }
 
+/* Why the panel asks, on a line of its own under the message: the aside. */
+.master-ask-why {
+  display: block;
+  margin-top: 6px;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
 .master-ask-choices {
   display: flex;
   flex-wrap: wrap;
   gap: var(--s-2);
   padding-left: 23px;
+}
+
+/* w8938: Cancel has one place, the trailing end of the row it lands on: it stood beside the last project in one panel and
+   alone at the start of a row of its own in the next. */
+.master-ask-cancel {
+  margin-left: auto;
 }
 
 .master-sent {
@@ -9522,29 +10315,47 @@ a.wc-pr:hover {
 
 .master-to.locked select {
   cursor: default;
-  opacity: 1;
+}
+
+/* A reply's chip is not a choice: no chevron, and the pill hugs the name (w8982: a hidden chevron left 26 px of
+   blank room after it). */
+.master-to.locked {
+  padding-right: 12px;
 }
 
 .master-to.locked > .icon {
-  visibility: hidden;
+  display: none;
 }
 
 .master-to-label {
   color: var(--text-3);
 }
 
+/* The name the pill shows. The pill is as wide as this, not as its select's longest option (w8938: on a phone "To Any
+   project" was 190 px wide for an 80 px label, and wider still once a project was marked "(not running)"). */
+.master-to-value {
+  min-width: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+/* The select itself lies over the whole pill, unseen, so a click or a tap anywhere on the pill opens it. */
 .master-to select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   appearance: none;
   -webkit-appearance: none;
   border: none;
   background: transparent;
   color: inherit;
   font: inherit;
-  font-weight: 600;
   padding: 0;
-  min-width: 0;
-  max-width: 160px;
-  text-overflow: ellipsis;
+  opacity: 0;
   cursor: pointer;
   outline: none;
 }
@@ -9559,6 +10370,19 @@ a.wc-pr:hover {
   transform: rotate(90deg);
   color: var(--text-3);
   pointer-events: none;
+}
+
+/* Three stills fit one row of a card in this narrow column (w8938): at their usual width the third wrapped under the
+   first, so three candidates never sat side by side. */
+.master-waiting .qc-still-fig {
+  width: calc((100% - 2 * var(--s-2)) / 3 - 0.5px);
+  max-width: 130px;
+}
+
+.master-waiting .qc-still-fig .qc-thumb img {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 8 / 5;
 }
 
 /* In the Waiting column the project is a pill with w8925's warm tint; the chat names it in its colour instead. */
@@ -9579,6 +10403,41 @@ a.wc-pr:hover {
 
 .master-card > p {
   margin: 0;
+}
+
+/* w8979: a card a notice's "Answer" led to glows amber for a moment, so the eye finds it in the list: a wash, not a
+   ring (a fresh critic: a ring pressed on the project's tag and doubled the card's own border). */
+.master-card {
+  border-radius: var(--radius);
+  scroll-margin: var(--s-4, 16px);
+}
+
+.master-card:focus {
+  outline: none;
+}
+
+.master-card-marked {
+  animation: master-card-mark 2s var(--ease) both;
+}
+
+@keyframes master-card-mark {
+  0%,
+  55% {
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 16%, transparent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .master-card-marked {
+    animation: none;
+    background: color-mix(in srgb, var(--amber) 16%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 16%, transparent);
+  }
 }
 
 .master-card .master-line-head {
@@ -9617,22 +10476,56 @@ a.wc-pr:hover {
     border-bottom-color: var(--accent);
   }
 
+  .master-switch .wp-count {
+    margin-left: 2px;
+  }
+
+  /* Room for a second line in the box, and for the line that names a stopped project, before the first screen has to
+     scroll (w8938's critics: a 10 px scroll, then 5 px). */
+  .master-start {
+    margin-top: 2vh;
+  }
+
   /* The switch over it names the pane: the chat's own head would be a third bar. */
   .master-chat-head {
     display: none;
   }
 
-  /* On a phone the Waiting pane keeps its plain title over the cards (w8925), not the desktop's bar. */
+  .master-down {
+    display: flex;
+    align-items: center;
+    gap: var(--s-2);
+    flex: none;
+    margin: 0;
+    padding: var(--s-2) var(--s-4);
+    border-bottom: 1px solid var(--border);
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+  }
+
+  /* In the chat's column (w8982): the dot centred where the avatars are (24 px from the 16 px edge), the words where
+     the names start. */
+  .master-down > .dot {
+    margin-inline: 8px;
+  }
+
   .master-waiting {
+    --pad: var(--s-4);
     padding-top: var(--s-3);
   }
 
+  /* The switch over the pane already says "Waiting on you": the pane's own title said it a second time 100 px lower
+     (w8925 kept it plain; w8938's critic read the pair as a bug). It stays in the page for a screen reader. */
   .master-head {
-    margin: 0;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
     padding: 0;
-    height: auto;
-    border-bottom: none;
-    font-size: var(--fs-md);
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .master-composer > .master-ask,
@@ -9664,12 +10557,32 @@ a.wc-pr:hover {
   }
 }
 
+/* w8938: after an arrow's press the tab that slid under the still pointer keeps its resting look, as .tab-row's does: lit,
+   it read as the tab the press had picked. The strip's own tabs only: the gear in the end cap keeps its ground. */
+.project-tabs.quiet > .project-tab:hover:not(.current) {
+  background: none;
+  color: var(--text-3);
+}
+
 /* w8937: the portal's settings, at the bar's far end for who manages the portal. */
 .project-tab-settings {
-  margin-left: auto;
-  background: none;
+  background: var(--bg-2);
   cursor: pointer;
   font-family: inherit;
+}
+
+/* w8938: the gear stands in the strip's end cap, so it stays at the bar's end while the strip scrolls: on a phone it was
+   scrolled out of sight with nothing to say so. The cap has the gear's width, at the far right when the row fits. Tabs
+   pass under it, and under the bar's own padding to its right, which the shadow paints over. The arrow stands on the
+   gear's left. */
+.project-tabs-cap-gear {
+  margin-left: auto;
+  background: var(--bg-2);
+  box-shadow: var(--s-2) 0 0 var(--bg-2);
+}
+
+.project-tabs-cap-gear .project-tabs-more {
+  right: 100%;
 }
 
 /* w8925: "All projects" is a button in the bar (no page of its own to link to). */
@@ -9677,4 +10590,242 @@ a.wc-pr:hover {
   background: none;
   cursor: pointer;
   font-family: inherit;
+}
+
+/* w8937: on a phone Portal settings is its gear alone (its aria-label names it). w8938: the tabs stand closer (8 px a
+   side, 12 px before), so a 390 px phone shows three names whole, then the arrow and the gear; "+" keeps its width,
+   which is all there is to tap. The arrow is 28 px there, its fade 8 px: the next tab's name starts 8.6 px into the
+   arrow (measured), and a longer fade let its first stroke through as a stray mark. */
+@media (max-width: 640px) {
+  .project-tabs { --project-tabs-arrow: 28px; }
+  .project-tab { padding: 0 var(--s-2); }
+  .project-tab-add { padding: 0 var(--s-3); }
+  .project-tab-settings .project-tab-name { display: none; }
+  .project-tabs-earlier { padding-right: 8px; background: linear-gradient(to left, transparent, var(--bg-2) 8px); }
+  .project-tabs-more { padding-left: 8px; background: linear-gradient(to right, transparent, var(--bg-2) 8px); }
+}
+
+/* w8937: Portal settings' sections (the vault, people, devices) are headed above their own cards' titles. */
+.portal-settings > .field > span {
+  font-size: var(--fs-lg);
+  color: var(--text);
+}
+
+/* w8984: notifications the browser blocks: a warning with the way to allow them, and the choices it makes moot dimmed. */
+.notify-blocked {
+  display: flex;
+  gap: var(--s-2);
+  align-items: flex-start;
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  color: var(--text);
+}
+
+.notify-blocked .icon,
+.notify-blocked svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--amber);
+}
+
+.notify-off .check {
+  opacity: 0.5;
+}
+
+/* w8985: on a phone the Overview's Machines/Workers switch kept 4 px from the screen's edge: the page's own margin. */
+@media (max-width: 860px) {
+  .overview > .page-head {
+    padding-right: max(var(--s-3), env(safe-area-inset-right));
+  }
+}
+
+/* w8979: a notice whose card is gone no longer calls for the person: its mark goes quiet (a fresh critic: a lit amber
+   bell over "No longer waiting on you" still read as a call). */
+.master-notice-row:has(> .master-notice-done) .master-notice-mark {
+  filter: grayscale(1);
+  opacity: 0.6;
+}
+
+/* "Nothing waits on you" as one line under its heading, while others wait (w8983 item 8): the same check and words as the
+   empty panel, set in a row and left, where the full state would push the others' cards down a screen. */
+.wp-empty.wp-empty-line {
+  flex-direction: row;
+  justify-content: flex-start;
+  text-align: left;
+  gap: var(--s-2);
+  padding: var(--s-1) 0 var(--s-2);
+}
+
+.wp-empty.wp-empty-line .wp-empty-icon {
+  width: 24px;
+  height: 24px;
+  margin-bottom: 0;
+}
+
+/* w8984: an address naming a request the page does not hold says so above the list. */
+.request-not-found {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--s-2) var(--s-3);
+  margin: var(--s-3) var(--s-4) 0;
+  padding: var(--s-3);
+  border: 1px solid var(--border-2);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.request-not-found p {
+  margin: 0;
+}
+
+/* On a phone the button goes under the words, lined up with them rather than with the icon. */
+@media (max-width: 860px) {
+  .request-not-found {
+    grid-template-columns: auto 1fr;
+  }
+
+  .request-not-found .btn {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+
+.request-not-found b {
+  color: var(--text);
+}
+
+/* w8984: the Spend tab's counting rules, folded under one line. */
+.spend-how > summary {
+  cursor: pointer;
+  color: var(--text-3);
+  width: fit-content;
+}
+
+.spend-how > p {
+  margin: var(--s-1) 0 0;
+}
+
+/* w8984: a project that is not running says so after its name, in small grey words (a red dot on a phone, below). */
+.project-tab-down {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* w8984: the drawer's project name is for a phone, where the tab bar is under the drawer; a wide screen shows the host. */
+.brand-host-wide {
+  display: none;
+}
+@media (min-width: 861px) {
+  .brand-project {
+    display: none;
+  }
+  .brand-host-wide {
+    display: inline;
+  }
+}
+
+/* w8984 (the w8938 walk): on a phone each tab is a 46 px tap target: the tab looks as it did, and the gap above it is
+   part of it. The "+" and the gear keep w8938's widths, which its arrows are laid out against. Names stay whole: a bar wider than the phone scrolls under w8938's
+   arrows, with the gear held in its end cap. A project that is not running is a red dot, as in All projects, so its tab
+   is no wider for it. */
+@media (max-width: 860px) {
+  .project-tabs {
+    height: 46px;
+  }
+
+  .project-tab {
+    position: relative;
+    height: 38px;
+  }
+
+  .project-tab::before {
+    content: '';
+    position: absolute;
+    inset: -8px 0 0;
+  }
+
+  .project-tab-down {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--red);
+    font-size: 0;
+  }
+
+  .project-add-pop {
+    top: 48px;
+  }
+}
+
+/* w8984: what a default model choice means, on its own line under the select. */
+.model-pick-note {
+  flex-basis: 100%;
+}
+
+/* w8997: the All projects view's Chat, Dispatcher and Workers (AllProjectsViews), the same row at the top of each. */
+.all-views {
+  display: flex;
+  gap: var(--s-1, 4px);
+  padding: 0 var(--s-3, 12px);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  flex: none;
+}
+
+.all-view {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 10px 12px 8px;
+  min-height: 40px;
+  color: var(--text-3);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.all-view:hover {
+  color: var(--text);
+}
+
+.all-view.on {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+  cursor: default;
+}
+
+.master.with-views {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.master.with-views > .all-views {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 899px) {
+  .master.with-views {
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 860px) {
+  .all-views {
+    padding: 0 var(--s-2, 8px);
+  }
+
+  .all-view {
+    flex: 1;
+    min-height: 44px;
+  }
 }

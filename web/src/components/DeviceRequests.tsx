@@ -10,8 +10,8 @@ import { startDevicePoll } from '../../../shared/devicePoll';
  * bar per waiting browser, above every page, and approve or deny it here. Polled: every 20 seconds while approval is on,
  * every 5 minutes while it is off (an owner may turn it on meanwhile), and at once when the tab comes back into view (w10).
  */
-export function DeviceRequests({ app }: { app: AppState }) {
-  const owner = app.me?.role === 'owner';
+export function DeviceRequests({ app, active }: { app?: AppState; active?: boolean }) {
+  const owner = active ?? (app?.me?.role === 'owner');
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [on, setOn] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);

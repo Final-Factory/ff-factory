@@ -3,7 +3,7 @@ import type { AppState, SearchHit } from '../../../shared/types';
 import { api } from '../api';
 import { focusEvent, toastError } from '../store';
 import { sessionRoute } from '../attention';
-import { displayName, navigate, PLAIN_TEXT, sameTitle, useMediaQuery, type Route } from '../util';
+import { computerName, displayName, navigate, PLAIN_TEXT, sameTitle, useMediaQuery, type Route } from '../util';
 import { AttentionButton, DrawerButton } from './ShellButtons';
 import { Icon } from './ui';
 
@@ -24,7 +24,7 @@ function placeOf(h: SearchHit, app: AppState): { route: Route; label: string } {
   }
   if (h.machineId) {
     const m = app.machines.find((x) => x.id === h.machineId);
-    return { route: { view: 'machine', machineId: h.machineId, sessionId: h.sessionId }, label: m ? `${displayName(m)} (${m.id})` : h.machineId };
+    return { route: { view: 'machine', machineId: h.machineId, sessionId: h.sessionId }, label: m ? computerName(m) : h.machineId };
   }
   return { route: { view: 'session', sessionId: h.sessionId }, label: '' };
 }
@@ -101,7 +101,7 @@ export function SearchView({ app, initial }: { app: AppState; initial?: string }
       >
         <div className="search-input">
           <Icon name="search" size={16} />
-          <input ref={input} {...PLAIN_TEXT} type="search" className="input" value={q} onChange={(e) => setQ(e.target.value)} placeholder='Search every transcript… ("quoted phrase" works)' enterKeyHint="search" />
+          <input ref={input} {...PLAIN_TEXT} type="search" className="input" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search every transcript" enterKeyHint="search" />
           <button className="btn btn-primary" disabled={!q.trim() || busy}>
             {busy ? <span className="spinner spinner-dark" /> : 'Search'}
           </button>
@@ -123,7 +123,7 @@ export function SearchView({ app, initial }: { app: AppState; initial?: string }
             )}
             {app.machines.map((m) => (
               <option key={m.id} value={`machine:${m.id}`}>
-                {displayName(m)} (machine {m.id})
+                {computerName(m)} (whole computer)
               </option>
             ))}
           </select>
@@ -147,6 +147,12 @@ export function SearchView({ app, initial }: { app: AppState; initial?: string }
         </div>}
       </form>
       <div className="search-results">
+        {/* w8984: the hint was in the placeholder, cut on a phone; it reads in full here until the first search. */}
+        {!result && (
+          <p className="dim small" data-testid="search-hint">
+            A conversation matches when it has every word; put a phrase in "quotes" to keep its words together.
+          </p>
+        )}
         {result && (
           <p className="dim small">
             {result.hits.length ? `${result.hits.length}${result.hits.length >= 100 ? '+' : ''} ${result.hits.length === 1 ? 'match' : 'matches'}` : 'No matches'} in {result.scanned} {result.scanned === 1 ? 'conversation' : 'conversations'}.

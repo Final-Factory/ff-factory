@@ -315,9 +315,10 @@ function sharedLockLabels(i: LowTargetsInput, dirs: string[], medium: string[]):
  * w7864 the pinned sccache the Medium runners and Low slots run: server/agentSccache.ts, its folder named by sccachePin.ts SCCACHE_FOLDER, checked equal by a test;
  * w8273 the pinned Antigravity CLI, server/agentUvGh.ts: w8014 placed it without a place here, so the fence labelled it Low and every
  * update's label check put it there again, a 250 MB swap whose put-aside copy a running agy.exe keeps from being removed;
+ * w8987 the pinned ShellCheck and gitleaks, server/agentUvGh.ts, placed the same way and kept Medium from the start;
  * w8269 git-session, each Low session's own Git, made by the daemon, whose junctions a worker must not be able to swap: server/sessionGit.ts).
  */
-export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'agy', 'git-session'];
+export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', 'rust', 'sccache-0.20.1', 'agy', 'shellcheck', 'gitleaks', 'git-session'];
 
 /**
  * w6101: `<root>/tools/shims`, the Windows shims folder from w5838 until the move to `<root>/tools-medium/shims`. Out of
@@ -326,11 +327,11 @@ export const MEDIUM_TOOLS = ['node', 'low', 'unity-low', 'uv', 'gh', 'python', '
  */
 export const OLD_TOOLS_SHIMS = 'shims';
 /**
- * w7004: the stages and put-aside copies of the placed uv, gh, (w8273) agy, rust and (w7864) sccache (server/agentUvGh.ts, `uv-<version>.part-<ts>`,
+ * w7004: the stages and put-aside copies of the placed uv, gh, (w8273) agy, (w8987) shellcheck, gitleaks, rust and (w7864) sccache (server/agentUvGh.ts, `uv-<version>.part-<ts>`,
  * `gh.old-<ts>`; server/agentRust.ts), left out of the walk: one it labelled Low mid-placement would carry that label into `tools\uv` with the
  * rename. Left alone, they inherit Medium from `tools`.
  */
-const UV_GH_PASSING = /^(?:uv|gh|agy|python|rust|sccache)(?:-\d[\w.]*\.part(?:-\d+)?|\.old-\d+)$/i;
+const UV_GH_PASSING = /^(?:uv|gh|agy|shellcheck|gitleaks|python|rust|sccache)(?:-\d[\w.]*\.part(?:-\d+)?|\.old-\d+)$/i;
 /** A tools child the fence keeps Medium: MEDIUM_TOOLS, uv's and gh's stages (w7004), and the old shims folder while it is there (w6101). */
 const keptMediumTool = (name: string) => MEDIUM_TOOLS.includes(name.toLowerCase()) || name.toLowerCase() === OLD_TOOLS_SHIMS || UV_GH_PASSING.test(name);
 
@@ -1540,7 +1541,7 @@ export interface LabelTarget {
 }
 
 /** The NR labels, closed paths first, then the read-backs. Paths that do not exist are left out. Exported for tests. */
-export function noReadUpTargets(o: { root: string; appDir: string; allowBack: readonly string[]; extraBack?: readonly string[]; secrets?: readonly string[]; stat?: (p: string) => 'dir' | 'file' | undefined; path?: typeof path }): LabelTarget[] {
+export function noReadUpTargets(o: { root: string; appDir: string; childAppDirs?: readonly string[]; allowBack: readonly string[]; extraBack?: readonly string[]; secrets?: readonly string[]; stat?: (p: string) => 'dir' | 'file' | undefined; path?: typeof path }): LabelTarget[] {
   // The host OS's join by default; a test of Windows paths on POSIX passes path.win32 (w5968 review of #1324).
   const P = o.path ?? path;
   const stat =
@@ -1560,11 +1561,14 @@ export function noReadUpTargets(o: { root: string; appDir: string; allowBack: re
   // secrets: every secrets folder (readFence.ts secretsDirs), the Dev Drive host folder's too (B3 of the #1193 lockout review).
   // steam (w5639): steamcmd's cached login and the upload config; the daemon runs the uploads at Medium, which NR leaves alone.
   const daemonOnly = DAEMON_ONLY_CHILDREN.map((c) => P.join(o.root, c));
-  for (const p of [o.appDir, P.join(o.root, 'daemon'), P.join(o.root, 'secrets'), ...(o.secrets ?? []), ...daemonOnly, P.join(o.root, 'root.json')]) add(p, NO_READ_UP);
+  for (const p of [o.appDir, ...(o.childAppDirs ?? []), P.join(o.root, 'daemon'), P.join(o.root, 'secrets'), ...(o.secrets ?? []), ...daemonOnly, P.join(o.root, 'root.json')]) add(p, NO_READ_UP);
   // w5731 (N2 of the #1237 review): steam's secret files by name, so one that kept an explicit Low label (BEAST's steam was
   // Low from 2026-11-24 to 2026-11-25) gets NR of its own; the folder's inherited label would not reach it.
   for (const f of STEAM_SECRET_FILES) add(P.join(o.root, STEAM_CHILD, ...f.split('/')), NO_READ_UP);
   for (const a of [...o.allowBack, ...(o.extraBack ?? [])]) add(P.isAbsolute(a) ? a : P.join(o.appDir, a), READ_BACK);
+  for (const cad of o.childAppDirs ?? []) {
+    for (const a of o.allowBack) if (!P.isAbsolute(a)) add(P.join(cad, a), READ_BACK);
+  }
   return out;
 }
 

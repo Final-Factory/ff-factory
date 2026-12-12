@@ -114,12 +114,17 @@ export const LEFTOVER = {
 export type LeftoverKind = 'player' | 'display' | 'unity-batch' | 'unity-worker' | 'editor' | 'server' | 'process';
 
 /** The FF Factory variables of a process's environment that say who started it. */
+/** w8946: daemon ownership scope in worker environments ('hub' for parent, '<project>' for child daemons). */
+export const DAEMON_SCOPE_ENV = 'FF_DAEMON_SCOPE';
+
 export interface ProcEnv {
   session?: string;
   sandbox?: string;
   machine?: string;
   /** FF_WORKER_ROOT: the worker install folder of the daemon whose worker started it (w3714). */
   root?: string;
+  /** FF_DAEMON_SCOPE: which daemon on a shared root spawned this worker ('hub' or project id, w8946). */
+  scope?: string;
   /** FF_FOR_PERSON: the session that started it for a person with `ff-leftovers launch` (w4047); never a leftover. */
   person?: string;
   /**
@@ -163,6 +168,10 @@ export interface LeftoverDeps {
    * the same computer has the same machine id and another root: its workers' processes are never this one's.
    */
   root?: string;
+  /** w8946: this daemon's ownership scope ('hub' for parent, project id for child) so shared-root daemons never reap each other. */
+  scope?: string;
+  /** w8946: sessions owned by a sibling/parent daemon on a shared root to spare even when env-less (path/arg match). */
+  sparedSessions?: () => ReadonlySet<string>;
   procs(): Promise<Proc[]>;
   /** FF_SESSION_ID, FF_SANDBOX_ID and FF_MACHINE_ID of the given processes, where the machine lets them be read. */
   envOf(pids: number[]): Promise<Map<number, ProcEnv>>;
@@ -767,7 +776,9 @@ export class LeftoverReaper {
       if (e?.session) {
         // Ours: a process of this machine's workers, or of a session this machine runs or ran.
         // w3714: a process another daemon's worker started (another FF Factory on this computer, same machine id) is not.
-        const ours = sameRoot(e.root, d.root, d.platform) && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
+        // w8946: on a shared root, only processes matching our daemon scope (or untagged legacy ones) are ours.
+        const scopeOk = !e.scope || !d.scope || e.scope === d.scope;
+        const ours = sameRoot(e.root, d.root, d.platform) && scopeOk && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
         if (!ours) continue;
         c = { p, kind, session: e.session, sandbox: e.sandbox, via: 'env', slot };
       } else {
@@ -782,6 +793,7 @@ export class LeftoverReaper {
         // w2994: every slot player is the pool's, never a person's (personGames), so one with no lease of its own is judged
         // as an orphan whether or not a person's game is looked for (w1196: kept while its starter runs).
         else if (kind === 'player' && slot) c = { p, kind, slot, sandbox: leaseSandbox(lease?.sandbox) ?? slotSandbox(slot) };
+        if (c?.session && d.sparedSessions?.().has(c.session)) c = undefined;
       }
       if (c) cands.push(c);
     }
@@ -948,7 +960,7 @@ export class LeftoverReaper {
 
 // ---------------------------------------------------------------- the real machine
 
-const WANT = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$/;
+const WANT = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$/;
 
 /**
  * w3714: whether a process's FF_WORKER_ROOT is this daemon's root. Either unknown (a process of a worker from before
@@ -978,6 +990,8 @@ export function envFrom(entries: Iterable<string>): ProcEnv {
       if (m[2]) o.run = m[2];
     } else if (m[1] === 'FF_UNITY_MCP') {
       if (m[2]) o.mcp = m[2];
+    } else if (m[1] === 'FF_DAEMON_SCOPE') {
+      if (m[2]) o.scope = m[2];
     } else if (m[2]) o.root = m[2];
   }
   return o;
@@ -992,7 +1006,7 @@ export function macEnvLine(line: string): { pid: number; env: ProcEnv } | undefi
   const m = /^\s*(\d+)\s+(.*)$/.exec(line);
   if (!m) return undefined;
   const env: ProcEnv = {};
-  for (const x of m[2].matchAll(/(?:^|\s)(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(\S+)/g)) Object.assign(env, envFrom([`${x[1]}=${x[2]}`]));
+  for (const x of m[2].matchAll(/(?:^|\s)(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(\S+)/g)) Object.assign(env, envFrom([`${x[1]}=${x[2]}`]));
   return { pid: Number(m[1]), env };
 }
 
@@ -1046,7 +1060,7 @@ export function winEnvScript(pids: number[], ci = false, unread = false): string
   const unreadArm = unread ? " elseif (-not $b -and (Get-Process -Id $id -ErrorAction SilentlyContinue)) { [pscustomobject]@{ pid = [int]$id; unread = $true } }" : '';
   return [
     `Add-Type -TypeDefinition @'\n${WIN_ENV_CS}\n'@`,
-    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=')${ciTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']${ciField} } }${unreadArm} }`,
+    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=')${ciTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; scope = $m['FF_DAEMON_SCOPE']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']${ciField} } }${unreadArm} }`,
     `@($out) | ConvertTo-Json -Compress`,
   ].join('\n');
 }
@@ -1891,7 +1905,7 @@ export function unmountText(r: { cleared: string[]; left: Mount[] }, out: (s: st
 }
 
 /** A worker's variables that say it owns a process, or hold its credentials: never handed to a person's program (w4047). */
-const NOT_FOR_PERSON = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_LEFTOVERS_\w+|FF_CLEANUP_FACTS|CLAUDECODE|(CLAUDE|ANTHROPIC)_\w+|GH_TOKEN|GITHUB_TOKEN)$/i;
+const NOT_FOR_PERSON = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_LEFTOVERS_\w+|FF_CLEANUP_FACTS|CLAUDECODE|(CLAUDE|ANTHROPIC)_\w+|GH_TOKEN|GITHUB_TOKEN)$/i;
 
 /**
  * w4047: the environment of a program a worker starts for a person. On Ben's m5 (w4046) the Epic Games Launcher a worker
@@ -1993,10 +2007,10 @@ export function installLeftoversShim(bin: string, node = process.execPath, nodeA
   const q = (s: string) => `"${s.replace(/(["$`\\])/g, '\\$1')}"`;
   fs.mkdirSync(bin, { recursive: true });
   const sh = path.join(bin, 'ff-leftovers');
-  fs.writeFileSync(`${sh}.tmp`, `#!/bin/sh\n# FF Factory: what this worker started that still runs (machine/leftovers.ts). Written by the machine daemon at start.\n${MSYS_CALLERS}${factsFile ? `FF_CLEANUP_FACTS=${q(fwd(factsFile))}\nexport FF_CLEANUP_FACTS\n` : ''}exec ${[fwd(node), ...nodeArgs, fwd(script)].map(q).join(' ')} "$@"\n`);
+  fs.writeFileSync(`${sh}.tmp`, `#!/bin/sh\n# FF Factory: what this worker started that still runs (machine/leftovers.ts). Written by the machine daemon at start.\n${MSYS_CALLERS}${factsFile ? `FF_CLEANUP_FACTS="\${FF_CLEANUP_FACTS:-${fwd(factsFile).replace(/(["$`\\])/g, '\\$1')}}"\nexport FF_CLEANUP_FACTS\n` : ''}exec ${[fwd(node), ...nodeArgs, fwd(script)].map(q).join(' ')} "$@"\n`);
   fs.chmodSync(`${sh}.tmp`, 0o755);
   fs.renameSync(`${sh}.tmp`, sh);
-  fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: what this worker started that still runs (machine/leftovers.ts).\r\n${factsFile ? `set "FF_CLEANUP_FACTS=${factsFile}"\r\n` : ''}${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
+  fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: what this worker started that still runs (machine/leftovers.ts).\r\n${factsFile ? `if not defined FF_CLEANUP_FACTS set "FF_CLEANUP_FACTS=${factsFile}"\r\n` : ''}${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
 }
 
 // Run when started directly (the ff-leftovers shim).

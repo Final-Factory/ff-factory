@@ -713,7 +713,9 @@ test('namesFolder finds the installer action for the folder, any case and slash,
   assert.equal(namesFolder(`<Arguments>cmd /c echo ${dir} &amp;&amp; run.cmd</Arguments>`, dir), false);
 });
 
-test('a clean-up that cannot remove the folder still deletes the task first and names what it left', { skip: process.getuid?.() === 0 }, async () => {
+// lockHome locks the folder with chmod, which Windows ignores, so the clean-up removes it there (w8914: the nightly
+// whole-suite run).
+test('a clean-up that cannot remove the folder still deletes the task first and names what it left', { skip: process.getuid?.() === 0 || process.platform === 'win32' }, async () => {
   const { root, source, target } = makeRoot();
   try {
     const { d, calls } = fakeDeps(root, { scriptCode: 1, lockHome: true });
@@ -729,7 +731,7 @@ test('a clean-up that cannot remove the folder still deletes the task first and 
   }
 });
 
-test('w7772: a kept task is never among what the clean-up left, when the folder is left too', { skip: process.getuid?.() === 0 }, async () => {
+test('w7772: a kept task is never among what the clean-up left, when the folder is left too', { skip: process.getuid?.() === 0 || process.platform === 'win32' }, async () => {
   const { root, target } = makeRoot();
   try {
     const { d, calls } = fakeDeps(root, { scriptCode: 1, lockHome: true, taskFolder: 'D:\\by-hand\\ffu-lothlaptop-1' });

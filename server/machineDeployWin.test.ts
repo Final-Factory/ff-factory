@@ -1341,3 +1341,28 @@ test('windows: the install carries the long runs\' records into its folder after
   assert.match(stopOldScript('D:\\old\\daemon', 'FFDaemon'), /Stop-FFDaemon -Agents/);
   assert.match(stopByConfigScript('FFDaemon', ['D:\\old\\daemon\\app\\machine\\daemon.ts']), /Get-FFKillSet \$all \$marks @\(\) \$true\)/);
 });
+
+test('w8913: install and uninstall leave a logon task that runs another install\'s folder (BEAST, 2026-12-10)', () => {
+  const install = win.installScript({ sid: SID, home: 'C:\\Users\\rydin', config: '{}', node: 'C:\\n\\node.exe', flag: false });
+  // Refused before anything stops or moves.
+  const guard = install.indexOf("$elsewhere = Get-FFTaskElsewhere 'FFFactoryDaemon' $FFDirs");
+  assert.ok(guard > 0 && guard < install.indexOf('$null = Stop-FFDaemon') && guard < install.indexOf('Register-ScheduledTask'), 'the check comes first');
+  assert.match(install, /if \(\$elsewhere\) \{ throw "the FFFactoryDaemon task on this computer runs \$elsewhere, another FF Factory install/);
+  const uninstall = win.uninstallScript();
+  assert.match(uninstall, /if \(\$elsewhere\) \{ "kept=the FFFactoryDaemon task runs \$elsewhere, another install's \(w8913\)" \} else \{ Unregister-ScheduledTask -TaskName 'FFFactoryDaemon'/);
+  // A second install's own task name is checked by its own name.
+  assert.match(win.installScript({ sid: SID, home: 'C:\\Users\\rydin', config: '{}', node: 'C:\\n\\node.exe', flag: false, appDir: 'E:\\work\\x\\daemon', service: { task: 'FFFactoryDaemon-x', only: true } }), /Get-FFTaskElsewhere 'FFFactoryDaemon-x' \$FFDirs/);
+});
+
+test('w8913 (real PowerShell): Get-FFTaskElsewhere names a task folder that is not one of ours, and only that', { skip: (process.platform !== 'win32' || !powershell) && 'Windows paths: Windows PowerShell only' }, () => {
+  const run = (wd: string, dirs: string[]) =>
+    execFileSync(powershell!, ['-NoProfile', '-NonInteractive', '-Command', `${win.TASK_OWNER_FN}\n$r = Get-FFTaskElsewhere 'FFFactoryDaemon' @(${dirs.map((d) => `'${d}'`).join(',')}) '${wd}' -Given\nif ($r) { 'other=' + $r } else { 'ours' }`], { encoding: 'utf8', windowsHide: true }).trim();
+  // BEAST: the hub's task runs its worker root's daemon folder; the Wingman cell's deploy (default folder) must not take it.
+  assert.equal(run('E:\\work\\daemon', ['C:\\Users\\rydin\\.ff-factory']), 'other=E:\\work\\daemon');
+  // Its own folder, in another case or with a trailing backslash, or through %USERPROFILE%: ours.
+  assert.equal(run('C:\\USERS\\rydin\\.ff-factory\\', ['C:\\Users\\rydin\\.ff-factory']), 'ours');
+  assert.equal(run('%USERPROFILE%\\.ff-factory', [`${process.env.USERPROFILE ?? 'C:\\Users\\x'}\\.ff-factory`]), 'ours');
+  // The previous deploy's folder (a move of app_dir) is ours too, and a task that names no folder is taken as ours.
+  assert.equal(run('D:\\old\\.ff-factory', ['E:\\new', 'D:\\old\\.ff-factory']), 'ours');
+  assert.equal(run('', ['E:\\new']), 'ours');
+});

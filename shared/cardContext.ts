@@ -44,7 +44,7 @@ export function plainWords(s: string): string[] {
 
 const STOP = new Set('about after also been before being could does from have here into just more must need only over said same some than that their them then there these they this those very want were what when where which while will with would your'.split(' '));
 /** Words of four letters or more that carry meaning, lower case. */
-const content = (words: readonly string[]) => words.map((w) => w.toLowerCase().replace(/['’]s?$/, '')).filter((w) => w.length >= 4 && !STOP.has(w));
+export const content = (words: readonly string[]) => words.map((w) => w.toLowerCase().replace(/['’]s?$/, '')).filter((w) => w.length >= 4 && !STOP.has(w));
 
 /** An example of a good line, shown in each refusal. */
 const EXAMPLE = '"A second review of the change that lets workers read more folders without a warning; it passed, and the review comment has to be posted from one of the GitHub accounts"';

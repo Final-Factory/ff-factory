@@ -5,7 +5,7 @@
 import { splitForYou } from './forYou.ts';
 import { parseNotice } from './notices.ts';
 import { isTrivialReply, quietSeqs } from './quietTurns.ts';
-import type { OpenAsk, Requester, TranscriptEvent, WorkItem } from './types.ts';
+import type { ImageRef, OpenAsk, Requester, TranscriptEvent, WorkItem } from './types.ts';
 import type { CardPart } from './questionCard.ts';
 import type { OnYouItem, WaitingAsk } from './waiting.ts';
 import { handUpCardOf } from './workState.ts';
@@ -20,10 +20,21 @@ export interface ForMeLine {
   text: string;
   /** The orchestrator marked it [for you]. */
   forYou?: true;
+  /**
+   * w8983: its text was cut at LINE_MAX; this is the whole text's length. The page says so and offers the whole text
+   * (GET /api/for-me/line?seq=, wholeLine).
+   */
+  full?: number;
+  /**
+   * The pictures it carries (w8938), kept with the transcript: the ones the person sent with their message, or the copies of
+   * the files an orchestrator's message shows (each with the `path` the message names), which outlive the folder they were
+   * in. Read from the project's own /api/uploads/<its orchestrator's session>/<id>.
+   */
+  images?: ImageRef[];
 }
 
 /** The fields of a request a card needs (the title, the question, its answers' records), and nothing of its log. */
-export type ForMeWork = Pick<WorkItem, 'id' | 'title' | 'status' | 'priority' | 'question' | 'flag' | 'needsYou' | 'requestedBy'> & { brief: string };
+export type ForMeWork = Pick<WorkItem, 'id' | 'title' | 'status' | 'priority' | 'question' | 'flag' | 'needsYou' | 'requestedBy' | 'handedUp'> & { brief: string };
 
 /** One thing that waits on the person in this project (an OnYouItem the page can draw without the project's state). */
 export type ForMeCard =
@@ -44,7 +55,43 @@ export interface ForMe {
   cards: ForMeCard[];
   /** The titles of their newest open requests here, for the router (docs/master-view.md §3). */
   recent: string[];
+  /**
+   * w9012: the workers' permission prompts answered lately here that were the person's to see (their own workers', or
+   * answered by them), newest last, so an answered notice says whether it was allowed or denied. Kept in the server's
+   * memory only (ANSWERS_KEPT, ANSWER_KEEP_MS): after a restart an answered notice says only that it no longer waits.
+   */
+  answered?: ForMeAnswer[];
+  /**
+   * w9012: the standing agents' delegation requests decided here lately (ANSWER_KEEP_MS, at most ANSWERS_KEPT), newest last,
+   * so a delegation notice says whether it was approved or rejected. From the delegations themselves: kept across restarts.
+   */
+  decided?: ForMeDecided[];
 }
+
+/** One delegation request decided (w9012). */
+export interface ForMeDecided {
+  delegationId: string;
+  approved: boolean;
+  /** Approved by its agent's auto-approve rules, not a person. */
+  auto?: boolean;
+  /** Who approved it, unless it was the person who reads it. */
+  by?: string;
+}
+
+/** One permission prompt of a worker, answered by a person (w9012). */
+export interface ForMeAnswer {
+  sessionId: string;
+  requestId: string;
+  /** When the prompt was made (its card's `at`), matched to a notice the way its card is (shared/masterChat.ts noticeLink). */
+  at: string;
+  allow: boolean;
+  /** Who answered, unless it was the person who reads it. */
+  by?: string;
+}
+
+/** How many answers one project keeps, and for how long (w9012). */
+export const ANSWERS_KEPT = 200;
+export const ANSWER_KEEP_MS = 3 * 24 * 60 * 60_000;
 
 /** At most this many chat lines per answer; the page asks again from the last one's seq. */
 export const CHAT_MAX = 50;
@@ -56,6 +103,9 @@ export const CHAT_TAIL = 600;
 export const RECENT_MAX = 5;
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+/** A chat line's text, cut at LINE_MAX, with the whole length when it was (w8983). */
+const lineText = (s: string) => (s.length > LINE_MAX ? { text: clip(s, LINE_MAX), full: s.length } : { text: s });
+const pictures = (e: { images?: ImageRef[] }) => (e.images?.length ? { images: e.images } : {});
 
 /**
  * The person-visible chat in `events` (a tail of their orchestrator's transcript) after seq `after`: their own messages,
@@ -69,14 +119,25 @@ export function chatLines(events: readonly TranscriptEvent[], after: number, max
   for (const e of events) {
     if (e.seq <= after || hidden.has(e.seq)) continue;
     if (e.kind === 'user') {
-      if (e.from === 'human') out.push({ seq: e.seq, at: e.t, from: 'person', text: clip(e.text, LINE_MAX) });
-      else if (parseNotice(e.text).attention) out.push({ seq: e.seq, at: e.t, from: 'notice', text: clip(e.text, LINE_MAX) });
+      if (e.from === 'human') out.push({ seq: e.seq, at: e.t, from: 'person', ...lineText(e.text), ...pictures(e) });
+      else if (parseNotice(e.text).attention) out.push({ seq: e.seq, at: e.t, from: 'notice', ...lineText(e.text) });
     } else if (e.kind === 'assistant' && !isTrivialReply(e.text)) {
       const fy = splitForYou(e.text);
-      out.push({ seq: e.seq, at: e.t, from: 'orchestrator', text: clip(fy.text, LINE_MAX), ...(fy.forYou ? { forYou: true as const } : {}) });
+      out.push({ seq: e.seq, at: e.t, from: 'orchestrator', ...lineText(fy.text), ...(fy.forYou ? { forYou: true as const } : {}), ...pictures(e) });
     }
   }
   return out.slice(-max);
+}
+
+/**
+ * w8983: the whole text of the chat line at `seq` in `events`, as chatLines draws it but not cut, for "Show the whole
+ * message" under a line cut at LINE_MAX. Undefined for a seq that is no chat line.
+ */
+export function wholeLine(events: readonly TranscriptEvent[], seq: number): string | undefined {
+  // A line the chat would draw (not a quiet turn, a tool call or a routine harness line), read as chatLines reads it.
+  if (!chatLines(events, seq - 1, Infinity).some((l) => l.seq === seq)) return undefined;
+  const e = events.find((x) => x.seq === seq)!;
+  return e.kind === 'assistant' ? splitForYou(e.text).text : e.kind === 'user' ? e.text : undefined;
 }
 
 /** A request as a card carries it. */
@@ -91,6 +152,8 @@ export function slimWork(w: WorkItem): ForMeWork {
     ...(w.question ? { question: w.question } : {}),
     ...(w.flag ? { flag: w.flag } : {}),
     ...(w.needsYou ? { needsYou: w.needsYou } : {}),
+    // w9022: a hand-up card lists its follow-ups whole in the All projects view too.
+    ...(w.handedUp ? { handedUp: w.handedUp } : {}),
   };
 }
 

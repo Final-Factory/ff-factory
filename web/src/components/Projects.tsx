@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, api, type Account, type AdminProject, type CellState, type PeopleView } from '../api';
+import { ApiError, api, type Account, type AdminProject, type CellState, type EnrolledMachine, type PeopleView } from '../api';
 import { PAGE_PATH } from '../base';
 import { logout, switchProject, toast, toastError, useStore } from '../store';
 import { inPage } from './ProjectTabs';
@@ -39,7 +39,7 @@ export function NoAccess() {
         ) : (
           <p className="dim">You have no projects yet. Ask the portal's admin to add you to one.</p>
         )}
-        <button type="button" onClick={() => void logout()}>
+        <button type="button" className="btn btn-outline" onClick={() => void logout()}>
           Sign out
         </button>
       </div>
@@ -63,7 +63,7 @@ export const slugOf = (name: string) =>
  * w8913 S2c: the admin's new project: a name, and the id its address and folder take (made from the name until edited).
  * The project's cell is made on the server; its tab says it is not running until the cell answers.
  */
-export function NewProjectForm({ onAdded, onCancel }: { onAdded: (p: AdminProject) => void; onCancel?: () => void }) {
+export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: AdminProject) => void; onCancel?: () => void; autoFocus?: boolean }) {
   const [name, setName] = useState('');
   const [id, setId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -101,11 +101,11 @@ export function NewProjectForm({ onAdded, onCancel }: { onAdded: (p: AdminProjec
     >
       <label>
         <span>Name</span>
-        <input className="input input-sm" placeholder="Legal" aria-label="Project name" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+        <input className="input input-sm" placeholder="e.g. Legal" aria-label="Project name" autoFocus={autoFocus} value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
       </label>
       <label>
         <span>Id</span>
-        <input className="input input-sm mono" placeholder="legal" aria-label="Project id" value={slug} maxLength={22} onChange={(e) => setId(e.target.value.toLowerCase())} />
+        <input className="input input-sm mono" placeholder="e.g. legal" aria-label="Project id" value={slug} maxLength={22} onChange={(e) => setId(e.target.value.toLowerCase())} />
       </label>
       <label className="check">
         <input type="checkbox" checked={remote} onChange={(e) => setRemote(e.target.checked)} /> It is a portal already running on another computer
@@ -114,17 +114,23 @@ export function NewProjectForm({ onAdded, onCancel }: { onAdded: (p: AdminProjec
         <>
           <label>
             <span>Its address</span>
-            <input className="input input-sm mono" placeholder="http://100.x.y.z:8894" aria-label="Portal address" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
+            <input className="input input-sm mono" placeholder="e.g. http://100.x.y.z:8894" aria-label="Portal address" value={url} maxLength={200} onChange={(e) => setUrl(e.target.value)} />
           </label>
           <label>
-            <span>On machine</span>
-            <input className="input input-sm mono" placeholder="beast" aria-label="Machine it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+            <span>On computer</span>
+            <input className="input input-sm mono" placeholder="e.g. beast" aria-label="Computer it runs on" value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
           </label>
           <p className="small dim">Its people and their passwords come in once it runs as this project's server (the ops worker switches it over).</p>
         </>
       )}
       <p className="small dim">
-        Its page: <span className="mono">/p/{slug || '…'}/</span>. Only you see it until you give people a role in it (Settings, Projects &amp; People).
+        {/* Before an id is typed "/p/…/" said nothing (w8938's critic): the address shows once there is one. */}
+        {slug ? (
+          <>
+            Its page: <span className="mono">/p/{slug}/</span>.{' '}
+          </>
+        ) : null}
+        Only you see it until you give people a role in it (Settings, Projects &amp; People).
       </p>
       <div className="project-new-actions">
         <button type="submit" className="btn btn-sm btn-primary" disabled={busy || !name.trim() || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(slug) || !remoteOk}>
@@ -142,7 +148,8 @@ export function NewProjectForm({ onAdded, onCancel }: { onAdded: (p: AdminProjec
 
 /** What the admin's page says of a project's cell. */
 function cellLabel(p: AdminProject, c: CellState | undefined): string {
-  if (p.builtIn) return 'this portal';
+  // w8937: Final Factory is one of the projects; for now the hub's own process serves it (multi-project.md §8.1, H4).
+  if (p.builtIn) return "runs on the portal's own server";
   if (c?.pending === 'archive') return 'stopping';
   if (p.archived) return 'archived';
   if (c?.pending === 'create') return 'waiting for the server to start it';
@@ -157,7 +164,7 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
  * there) and reserve (the agents it is owed there when it has work waiting). Assigning one starts the project's own daemon
  * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder.
  */
-function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise<void> }) {
+function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () => Promise<void>; enrolled?: EnrolledMachine[] }) {
   const [busy, setBusy] = useState(false);
   const [machine, setMachine] = useState('');
   const [cap, setCap] = useState(2);
@@ -183,6 +190,13 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           {assigned.map(([m, s]) => (
             <li key={m}>
               <span className="mono">{m}</span>{' '}
+              {s.profile === 'full' && (
+                <>
+                  <span className="badge badge-blue" data-testid={`machine-full-${p.id}-${m}`}>
+                    full
+                  </span>{' '}
+                </>
+              )}
               <small className="dim">
                 cap {s.cap ?? 2}, reserve {s.reserve ?? 1}
               </small>{' '}
@@ -200,7 +214,7 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           ))}
         </ul>
       ) : (
-        <p className="small dim">No machine runs its work yet.</p>
+        <p className="small dim">No computer runs its work yet.</p>
       )}
       <form
         className="project-machine-new"
@@ -209,7 +223,22 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           void act(() => api.assignMachine(p.id, id, { cap, reserve }), `Assigned ${id} to ${p.name}: its daemon there starts`);
         }}
       >
-        <input className="input input-sm mono" placeholder="Machine id" aria-label={`Machine to assign to ${p.name}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+        {/* w8986: a picker of the enrolled computers (one that cannot take it says why); free text only where none is listed. */}
+        {enrolled?.length ? (
+          <select className="input input-sm" aria-label={`Computer to assign to ${p.name}`} value={machine} onChange={(e) => setMachine(e.target.value)}>
+            <option value="">Pick a computer…</option>
+            {enrolled
+              .filter((m) => !(m.id in (p.machines ?? {})))
+              .map((m) => (
+                <option key={m.id} value={m.id} disabled={!!m.refusal} title={m.refusal}>
+                  {m.id}
+                  {m.refusal ? (m.refusal.includes('offline') ? ' (offline)' : m.refusal.startsWith('no machine') ? ' (not enrolled)' : ' (cannot take one yet)') : ''}
+                </option>
+              ))}
+          </select>
+        ) : (
+          <input className="input input-sm mono" placeholder="a computer's id, e.g. lothdesktop" aria-label={`Computer to assign to ${p.name}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} value={machine} maxLength={24} onChange={(e) => setMachine(e.target.value)} />
+        )}
         <label>
           <span>Cap</span>
           <input className="input input-sm" type="number" inputMode="numeric" min={1} max={64} aria-label="Cap" value={cap} onChange={(e) => setCap(Math.max(1, Math.trunc(Number(e.target.value)) || 1))} />
@@ -218,7 +247,7 @@ function ProjectMachines({ p, reload }: { p: AdminProject; reload: () => Promise
           <span>Reserve</span>
           <input className="input input-sm" type="number" inputMode="numeric" min={0} max={cap} aria-label="Reserve" value={reserve} onChange={(e) => setReserve(Math.max(0, Math.trunc(Number(e.target.value)) || 0))} />
         </label>
-        <button type="submit" className="btn btn-sm btn-outline" disabled={busy || !/^[a-z0-9][a-z0-9-]{0,23}$/.test(id) || reserve > cap}>
+        <button type="submit" className="btn btn-sm btn-primary" disabled={busy || !/^[a-z0-9][a-z0-9-]{0,23}$/.test(id) || reserve > cap} title={id ? undefined : 'Pick a computer first'}>
           Assign
         </button>
       </form>
@@ -281,7 +310,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
                 </button>
               )}
             </div>
-            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} />}
+            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} enrolled={view.machines} />}
           </li>
         ))}
       </ul>
@@ -302,21 +331,32 @@ export function PeopleSettings() {
   const [busy, setBusy] = useState<string | null>(null);
   const [link, setLink] = useState<PersonLink | null>(null);
   const [draft, setDraft] = useState<{ username: string; displayName: string; projects: Record<string, UserRole> }>({ username: '', displayName: '', projects: {} });
+  // A grant can move a login between the hub's users file and people.json, and the server lists each file in turn: keep the
+  // order this sheet first showed, so a ticked box never slides another person's card under the pointer (w8944).
+  const order = useRef<string[]>([]);
   const load = () =>
     api
       .people()
-      .then(setView)
+      .then((v) => {
+        const pos = new Map(order.current.map((id, i) => [id, i]));
+        const rank = (id: string, i: number) => pos.get(id) ?? order.current.length + i;
+        const people = v.people.map((a, i) => ({ a, r: rank(a.userId, i) })).sort((x, y) => x.r - y.r).map((x) => x.a);
+        order.current = people.map((a) => a.userId);
+        setView({ ...v, people });
+      })
       .catch((e) => {
         if (e instanceof ApiError && (e.status === 403 || e.status === 404)) setView(null);
         else toastError(e);
       });
+  // w8986: only the portal's admin is answered (the route says 403 to anyone else): nobody else asks, so no refusal shows.
+  const admin = useStore((s) => !!s.tabsAdmin);
   useEffect(() => {
-    void load();
-  }, []);
-  if (!view) return null;
+    if (admin) void load();
+  }, [admin]);
+  if (!admin || !view) return null;
   const projects = view.projects.filter((p) => !p.archived);
 
-  const save = async (a: Account, patch: { admin?: boolean; projects?: Record<string, UserRole> }) => {
+  const save = async (a: Account, patch: { admin?: boolean; portal?: boolean; projects?: Record<string, UserRole> }) => {
     setBusy(a.userId);
     try {
       await api.updatePerson(a.userId, patch);
@@ -364,7 +404,7 @@ export function PeopleSettings() {
     <div className="field people-admin" data-testid="people-admin">
       <span>Projects &amp; People</span>
       <ProjectsAdmin view={view} reload={load} />
-      <p className="small dim">Who may enter each project, and as what. The admin holds every project. A change takes effect on the person's next request.</p>
+      <p className="small dim">Who may enter each project, and as what; Portal manages the vault, devices and Portal settings. The admin holds every project. A change takes effect on the person's next request.</p>
       <ul className="vault-list people-list">
         {view.people.map((a) => (
           <li key={a.userId} className="vault-row person" data-testid={`person-${a.userId}`}>
@@ -375,6 +415,12 @@ export function PeopleSettings() {
               <label className="person-admin">
                 <input type="checkbox" checked={a.admin} disabled={busy !== null} onChange={(e) => void save(a, { admin: e.target.checked })} />
                 Admin
+              </label>
+              {/* w8944 (docs/multi-project.md §8.1): the portal's own grant, apart from any project: its vault, devices and
+                  Portal settings. The admin holds it always. */}
+              <label className="person-admin person-portal" title="Manages the portal: the vault, devices and Portal settings">
+                <input type="checkbox" data-testid={`person-portal-${a.userId}`} checked={a.admin || a.portal} disabled={busy !== null || a.admin} onChange={(e) => void save(a, { portal: e.target.checked })} />
+                Portal
               </label>
               <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void newLink(a)}>
                 Password link

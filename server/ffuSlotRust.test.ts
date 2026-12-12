@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { findRustc, pinnedRustLines } from '../machine/ffuSlots.ts';
 import { PINNED_RUST } from './rustPin.ts';
+import { tmpDir } from './testTmp.ts';
 
 const isWin = process.platform === 'win32';
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ffuslotrust-'));
+const tmp = () => tmpDir('ffuslotrust-');
 const lines = (rust: Parameters<typeof pinnedRustLines>[0], wt: string) => {
   const said: string[] = [];
   const out = pinnedRustLines(rust, wt, (s) => void said.push(s));

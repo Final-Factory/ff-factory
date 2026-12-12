@@ -1510,9 +1510,33 @@ export const MOVE_KEEPER_RUNS = `function Move-FFKeeperRuns([string]$To, $From) 
   }
 }`;
 
+/**
+ * w8913: whose the logon task is. On a computer with a worker root install (BEAST: \FFFactoryDaemon runs F:\ffw\daemon) a
+ * second portal's deploy (the Wingman cell's add_machine of its own host, 2026-12-10) re-registered the same task name for
+ * %USERPROFILE%\.ff-factory every 30 minutes, so the hub's daemon would not start at the next logon and its update job
+ * refused ("a daemon is already installed here"). A task whose action runs from a folder that is not one of ours ($FFDirs)
+ * belongs to another install: the install refuses before it stops or moves anything, and the uninstall leaves it. A task
+ * that names no folder is taken as ours (older installs). Exported for tests, which call it with a made-up folder.
+ */
+export const TASK_OWNER_FN = `function Get-FFTaskElsewhere([string]$task, $dirs, [string]$wd = $null, [switch]$Given) {
+  if (-not $Given) {
+    $t = @(Get-ScheduledTask -TaskName $task -TaskPath '\\' -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (-not $t.Count) { return $null }
+    $wd = [string](@($t[0].Actions) | Select-Object -First 1).WorkingDirectory
+  }
+  if (-not $wd) { return $null }
+  $norm = { param($p) try { [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables([string]$p)).TrimEnd('\\') } catch { ([string]$p).TrimEnd('\\') } }
+  $w = & $norm $wd
+  foreach ($d in @($dirs)) { if ($d -and ((& $norm $d) -ieq $w)) { return $null } }
+  return $w
+}`;
+
 export function installScript(o: { sid: string; home: string; config: string; node: string; flag: boolean; appDir?: string; previousAppDir?: string; service?: WinService }): string {
   const TASK = taskName(o.service);
   return `${head({ appDir: o.appDir, previous: o.previousAppDir, service: o.service })}
+${TASK_OWNER_FN}
+$elsewhere = Get-FFTaskElsewhere '${TASK}' $FFDirs
+if ($elsewhere) { throw "the ${TASK} task on this computer runs $elsewhere, another FF Factory install (a worker root install or another portal's daemon), not $($F): nothing was changed. Give this project the computer from the hub (its project's machines), or deploy with its own app_dir and service (w8913)" }
 $app = Join-Path $F 'app'; $old = Join-Path $F 'app.old'; $new = Join-Path $F 'app.new'
 if (-not (Test-Path -LiteralPath $new)) { throw 'the new code is missing (app.new)' }
 $null = Stop-FFDaemon
@@ -1645,7 +1669,9 @@ $ErrorActionPreference = 'Stop'`;
 export function uninstallScript(appDir?: string, service?: WinService): string {
   return `${head({ appDir, service })}
 $null = Stop-FFDaemon -Agents
-Unregister-ScheduledTask -TaskName '${taskName(service)}' -Confirm:$false -ErrorAction SilentlyContinue
+${TASK_OWNER_FN}
+$elsewhere = Get-FFTaskElsewhere '${taskName(service)}' $FFDirs
+if ($elsewhere) { "kept=the ${taskName(service)} task runs $elsewhere, another install's (w8913)" } else { Unregister-ScheduledTask -TaskName '${taskName(service)}' -Confirm:$false -ErrorAction SilentlyContinue }
 `;
 }
 

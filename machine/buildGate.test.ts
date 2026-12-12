@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { buildGateClaimsDir, buildGateDir, ensureBuildGateFiles } from './buildGate.ts';
 import { SLOT_WRITE_ID, slotWriteSet } from './slotFence.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
-const tmpRoot = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bg-')));
+const tmpRoot = () => fs.realpathSync(tmpDir('bg-'));
 
 test("buildGateClaimsDir: a sandbox's own claims folder; no folder for a name that is no sandbox id", () => {
   const root = path.resolve('/r');
@@ -45,7 +45,7 @@ test('ensureBuildGateFiles: writes nothing through a link', { skip: process.plat
   // A linked build-gate, a linked claims folder, a link at a lock's name and at a slot's claims folder.
   for (const plant of ['gate', 'claims', 'lock', 'slot'] as const) {
     const root = tmpRoot();
-    const away = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-away-'));
+    const away = tmpDir('bg-away-');
     const gate = buildGateDir(root);
     fs.mkdirSync(path.dirname(gate), { recursive: true });
     if (plant === 'gate') fs.symlinkSync(away, gate);

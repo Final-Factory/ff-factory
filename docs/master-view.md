@@ -73,7 +73,7 @@ the signed-in person, and nothing of anyone else's.
 ```
 GET /api/for-me?after=<seq>
 { project, orchestrator: {id, status, busy} | null,
-  chat:  [{seq, at, from: 'person'|'orchestrator', text, forYou?, ask?: {seq, options}}],   // after `after`, at most 50
+  chat:  [{seq, at, from: 'person'|'orchestrator'|'notice', text, forYou?, images?: [{id, mediaType, path?}]}],   // after `after`, at most 50
   cards: [ ...the person's onYou items, as compact cards (§6) ],
   recent: [titles of the person's 5 newest open requests],
   waiting: n }
@@ -120,6 +120,17 @@ GET /api/for-me?after=<seq>
   a message the person placed needs none. The view draws its own toasts: the project's page, with the app's, is hidden
   under it, so before this a failed send said nothing here.
 
+- **The first read is capped (w8980).** The view draws nothing of the projects ("Reading your projects…") until every
+  project's first /for-me has answered, or 2 s have passed and at least one has (`FIRST_READ_CAP_MS`, `stillWaiting` in
+  shared/masterChat.ts). Then it shows what answered: the chat's lines, or its first screen only once every project has
+  answered (never the empty first screen and then a full chat), and "Nothing waits on you in <the projects read>". A
+  project still out gets a quiet "Still reading <name>…" row in the chat and in Waiting. When it lands, its lines and
+  cards go after what is shown, where the row stood (`linePhase`: before the cap, the projects read in time, then the
+  ones read late, then every line since in time order), and the chat keeps its place with its "New messages" pill
+  instead of scrolling what the person reads away. The late set and the cap's time are held in the page
+  (web/src/master.ts `late`, `capAt`), never on the device. A reload of All projects keeps the project bar's place from
+  the first frame (web/src/components/ProjectTabs.tsx), so the bar's arrival no longer pushes the page down (a 0.026
+  layout shift before). Tests: server/masterChat.test.ts, e2e/masterCap.spec.ts (one project's /for-me held back).
 How cell projects behind the hub are reached: the page calls `/p/<id>/api/for-me` (Final Factory's is `/api/for-me`),
 through the hub's existing proxy (multi-project.md §4.2). The proxy checks the hub session and the grant, signs the
 person's identity, and the cell answers for that person. Remote cells on BEAST are reached the same way; the hub adds
@@ -208,13 +219,107 @@ it.
   chat use the portal's palette (web/src/components/Mermaid.tsx).
 - **The chat, round 2 (w8929, ben: "chat still looks like garbage on the main orchestrator").** The chat now reads like
   the project chat (web/src/components/Transcript.tsx): no chrome on each line. A project's name and initials
-  head a run of its messages and show again only when the speaker changes or after a 15-minute gap; the gap draws the
-  project chat's time divider. Your own bubble says "to <project> · time" under it. Reply is the project chat's floating
+  head a run of its messages and show again only when the speaker changes or after a 15-minute gap; the gap drew the
+  project chat's time divider (only a new day does now: "Notice rows, day lines and the chat's foot" below). Your own bubble says "to <project> · time" under it. Reply is the project chat's floating
   round button on the message (hover; on a phone a tap lights the message and shows a labelled Reply at its foot) and locks To to that project. For you shows again: the hub
   sends it as the line's `forYou` flag (shared/forMe.ts strips the mark from the text), which round 1 never read.
   Three directions were mocked (project-chat runs, a group chat with avatars and bubbles, a card per project); the
   runs were picked as the calmest and the closest to the chat Ben called nice, and bubbles crowd tables and code on a
   phone.
+- **Notices and pictures (w8938).** A notice (`from: 'notice'`: a question that waits on the person, a worker waiting
+  for a permission, a standing agent asking for work, another person's message) is the text the harness wrote for the
+  orchestrator, so the chat never shows it as it is: `noticeWords` (MasterView.tsx) makes its row a sentence, and
+  opened it shows `needsYouForPerson` (shared/notices.ts), the person's part of a question without the orchestrator's
+  instructions. Pictures belong to a project, so each is read from the project of its line or card, never from the one
+  the page is on: a line's `images` are the copies kept with that project's chat (`<base>/api/uploads/<its
+  orchestrator's session>/<id>`: the person's own screenshots, and the stills an answer shows, matched to the text by
+  `path`), any other path a line or a notice names is asked of `<base>/api/image` with that orchestrator's session,
+  and a card's stills (`needsYou.previews`) with its worker's session (`mediaBase` on QuestionCard). The person's
+  cookie is checked by that project as for every other read of it, so a project still shows only its own content
+  (w8913). In an opened notice stills are thumbnails in a row; three stills fit one row of a card. The full-size
+  viewer (`Lightbox`) is mounted once in ProjectTabs, over whichever of the two is up: inside the project's page it
+  was hidden with that page, and a still clicked in this view opened nothing.
+- **Notice rows, day lines and the chat's foot (w8938, ben: "chat still looks like garbage on the main
+  orchestrator").** A fresh critic of the chat with a conversation in it found three things, and each has one answer.
+  (1) Notices shared no edge with the rest: a centred grey row, its opened body hanging at a third edge, no mark that
+  it opens, and a phone cut a row to its first words. A notice is now a row on the chat's left edge, built like a
+  speaker's head: a round amber mark where the initials stand, the project, the time, then the sentence. A row with
+  more to read ends in a fold mark and keeps one line of its sentence shut (two on a phone); a row with nothing to open
+  (a permission) shows all of its sentence and is no button; the opened body sits under the project's name. The
+  permission's sentence quotes the worker's title after "Worker", since a title is its task's name. (2) A time divider
+  stood right over a line stamped with the same minute. Only a new day draws a divider, and it names the day alone
+  (`fmtDay`, web/src/util.ts); a quiet spell within a day draws nothing of its own (a band of room there read as
+  something missing, a second critic), and the next line's head carries the time. (3) The jump-to-latest button was a
+  dark disc with no edge, so the words that ran under it read as missing. It wears a ring of the page's colour and
+  stands at the chat's very foot, inside a 32 px strip in which the foot fades out while the chat is scrolled up
+  (`.master-transcript.is-up`), so it covers no line above the strip; at the chat's end nothing is dimmed. A first try drew a 76 px band of the page's colour under the button: it hid a speaker's whole
+  head on a desktop and a sixth of a phone's chat, so it went. The hub's approval card says each answer once: its two
+  options carried a second line that repeated the label. The project chat's own notices, dividers and button are as
+  they were.
+- **What a probe of the live portal found (w8938).** Three small things, each with one answer; `e2e/masterLiveFindings.spec.ts`
+  has the tests. (1) On a phone a toast lay over the message box. Up to 899 px, the width at which this view is one
+  pane, toasts show at the top: under the tab bar, and in this view under its Chat / Waiting switch too
+  (`body:has(.master-switch) .toasts`), and a tap goes through one. A toast may lie over a page's first line for its few
+  seconds, never over the message box or the bars. There a stack is one note, not cards laid over the chat: the toasts
+  are joined (no gap, square corners where two meet, one hairline between them); the note is `--border-2` with a
+  `--grey` edge, lighter than a card and than the person's own bubble (the first try's fill was 1 apart from the
+  bubble's in each channel); and the stack has a dark rim and a short shadow (on the near-black page a shadow shows only
+  over what is lighter than the page, and a longer one greyed the chat's line under the note as if it were switched
+  off). An error keeps its red edge on all four sides. This holds on every page of the portal; a desktop keeps its
+  toasts at the foot, each a card of its own. The older phone rule, which lifted them 80 px off the foot, cleared a
+  one-line box and no taller one, and is gone. (2) The tab bar cut "Wingman" to "W" with no sign of more:
+  multi-project.md, "The tab bar", has the strip's arrows and the pinned gear. (3) In "Which project is this for?" the
+  person's message was the reason's grey and smaller than it. The panel is three lines: the question (`.master-ask-q`),
+  the message as a quote in the text's colour at the question's size with a rule on its left (`master-ask-quote`), then
+  the router's reason, small and dim, with no parentheses (`.master-ask-why`; it carries no test id, since
+  `master-ask-<id>` are the buttons). Cancel stands at the trailing end of whichever row of buttons it lands on
+  (`.master-ask-cancel`): it stood beside the last project in one panel and alone at a row's start in the next. (The
+  probe's fourth point, the first load's wait, is w8980's: the cap on the first read.)
+- **A notice leads to its answer (w8979, ben).** A notice that stands for something waiting on the person is matched
+  to that project's card (`noticeLink`, shared/masterChat.ts): a needs-you notice to the wait or ask card of its
+  request (any such card for a digest), a permission notice to the permission card of the same worker session made no
+  later than 15 s after the notice and after that worker's previous permission notice (so an old notice never takes a
+  newer prompt's card), a delegation notice to its delegation card. While the card is there the row offers its answer
+  under it: a question's **Answer** (`master-line-<pid>-<seq>-answer-go`) brings the card into view, focuses it and washes it
+  amber for 2 s (`.master-card-marked`; a phone switches to the Waiting pane first); a permission's **Allow** and
+  **Deny** (`…-answer-allow`, `…-answer-deny`) post to that project's own `<base>/api/sessions/<sid>/permission`, so the
+  project checks the person's cookie as for every other act there (w8913). Once the card is gone the row says "No
+  longer waiting on you" (`…-done`) and offers nothing; a project not read yet draws neither. Every card carries
+  `data-card="<pid>:<key>"`. An opened question's "What it is", "After the answer", "Pull requests", "Look at" and "The
+  end of its last report" stand as small labels over their text (`labelParts`, shared/notices.ts).
+- **Approve a delegation, and say how a permission was answered (w9012, ben).** A delegation notice whose card waits
+  offers **Approve** (`…-answer-approve`) beside **Answer**: it posts to that project's own
+  `<base>/api/delegations/<id>/approve` (master.ts `approveDelegation`), so that project checks the person's own cookie
+  and records them as the approver, as the Approve on the standing agent's page does; rejecting with a reason stays on
+  the card. Once answered the row says how: "Allowed", "Denied", "Approved", "Rejected", with "by <name>" when someone
+  else answered, or "Approved automatically" (`…-done`, `data-answer="allow|deny|approve|reject"`). Each project's
+  `/api/for-me` sends `answered`, the worker permission prompts answered lately that were the person's to see (their own
+  workers', or answered by them), kept in the server's memory only (`PermissionAnswers`, server/forMePoll.ts: the last 200,
+  for 3 days), and `decided`, the delegations decided in the last 3 days, from the delegations themselves
+  (`decidedDelegations`); `noticeLink` matches one to a notice the way it matches a card. A permission answered before a
+  restart, or anything older, says "No longer waiting on you". **Answer**
+  has no chevron: beside an opened notice's fold mark, two alike chevrons said "open here" and "go there" the same way.
+  The portal owners' All projects chat (OrchestratorView since w9008) has none of these notice actions: its Waiting
+  panel answers them.
+- **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
+  is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
+  `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project
+  that answers ("What's running in Final Factory and Wingman, and what needs me?"): a name is what the router sends on
+  for sure (§3), so a first click never opens "Which project is this for?", and each project answers in the one chat.
+  When no project answers, `noneAnswers` says so in place of the invitation; the box stays (a draft is never taken
+  from under the person, and a deploy makes this state for some seconds), `masterPlaceholder` makes it read "No project
+  is answering yet", and a send comes back to it with the reason. A login with no project reads "No project yet" and
+  gets no box; who may add a project gets `master-add-project`, which opens the bar's form in the page itself, where
+  it was pressed (`master-add-form`; `setAddingProject` in web/src/master.ts keeps it and the bar's + from both being
+  open). With one project the box names it and the To pill, with nothing to pick, is not shown. The Waiting list with
+  no card is `waitingNone`: "Nothing waits on you" is said only of projects whose read answered (reading, clear,
+  partial, unread, empty): the green check when all did, a plain check when some did, amber when none did, and a folder
+  with no tick for a login that holds no project (nothing was checked, so nothing is all clear). The To pill
+  (`master-to`) shows the chosen name in `master-to-value` and is as wide as it; its select lies over the pill unseen,
+  so a tap anywhere on it opens the browser's own picker, and the pill no longer grows with its longest option. The count of cards stands on the title and on the phone's switch in the project's own amber badge (`wp-count`). `unreadNote` stands under the cards when another project could not be read. On a
+  phone, where the chat's head is hidden, `master-down` names the project that does not answer, and the pane's own
+  "Waiting on you" title is kept for a screen reader only, since the switch over it says the same.
+  e2e/masterEmpty.spec.ts.
 - e2e/master.spec.ts, with the login `juggler` (Final Factory and Wingman, with a token) in e2e/server.ts.
 
 ## 11. Portal-wide work from the All projects chat (w8931)
@@ -235,7 +340,8 @@ No new hub-level ledger. Why (sourced from the code, 2026-12-09):
 - A second ledger would need a second dispatcher, its own machines and sandboxes view and its own close rules, and would
   split FF Factory's history in two. Nothing it would buy is asked for.
 
-What w8931 added:
+What w8931 added (w8945 since moved the portal's work out of the hub's project into the portal's own ledger, with the
+"FF Factory" entry and a portal chat for each portal owner, and the gate reads the portal grant: docs/multi-project.md §8.1 H3):
 
 - **The router** marks the hub's project "portal-wide work goes here" for a caller who is an owner there (an admin is one),
   set by the route from the caller's grants, never from the body. A message that names FF Factory (`FF Factory`,
@@ -310,7 +416,7 @@ so it asked a worker.
   Antigravity, OpenAI), machines and people. Bare "model", "plan" or "agent" are left out on purpose: those words come up in
   project work too. When the model router's one pick is the portal's own project, it counts as sure.
 - **The panel** (`web/src/components/MasterView.tsx`). When the router still asks, a person who holds the portal project
-  gets an **All projects (the portal)** choice first. It is marked recommended whenever the router leans to the portal (its
+  gets an **FF Factory (the portal)** choice first. It is marked recommended whenever the router leans to the portal (its
   pick, or "portal" in its reason; `portalLean`). No project button is highlighted as the default, and Final Factory is just
   one of them. The reason and the quoted message wrap in full, scrolling past 9 lines, with no ellipsis.
 - **A routing check: `GET /api/master/route?text=<message>`** answers where the All projects chat would send that message
@@ -318,3 +424,82 @@ so it asked a worker.
   calls no model, so an orchestrator checks the live routing as its person with `portal_action` GET.
 
 Logs: `w8936: ask_project <id>: ...` at the hub and `w8936: question <id> from ...` in the cell.
+
+## 13. The All projects Dispatcher and Workers (w8997)
+
+Ben (w8997): "ok also to clarify i want the "all projects" to have a dispatcher and workers view too, its jsut the master
+one". All projects has three views, switched by one row at its top (desktop and phone): **Chat** (the chat and Waiting
+list of §1 to §12), **Dispatcher** and **Workers**. Dispatcher and Workers list the portal's ledger only (FF Factory's own
+work, `ledger: 'portal'`, w8945); the Final Factory tab's Dispatcher and Workers list that project's ledger only.
+
+- **The same components, no copy.** They are the hub page's own Dispatcher (DispatcherPanel) and worker board
+  (WorkerBoard) on routes of their own, `#/portal/dispatcher[/<tab or wN>]` and `#/portal/workers`
+  (shared/ledgerScope.ts), on the hub's page. The hub's `/api/state` already holds both ledgers' requests and every
+  worker, so scoping is a filter in the page, not a new endpoint, and the kept-page behaviour of w8989 holds unchanged.
+  The tab bar lights All projects, not Final Factory, on these routes; the Final Factory tab goes back to its own last
+  route.
+- **Scoping.** A request is in the portal's ledger when `ledger === 'portal'` (`inLedger`, `scopeWork`). A worker card is
+  the portal's when its current request is a portal-ledger request; every other card (no request now, a request the
+  page does not hold) is the project's (`scopeCards`). Every request and card is in exactly one of the two.
+- **Links.** A link to a request in the other ledger (`#/dispatcher/wN` for a portal request, or the other way round)
+  opens it where it lives, so ids from the chat or another page never show an empty page.
+- **The Dispatcher's tabs** in All projects: Requests and Conversation (the one hub dispatcher's log; both ledgers have
+  the same dispatcher). Waiting, Intake, Reports and Spend stay on the project tabs.
+- **Who sees them:** a login that holds the portal (w8944's grant, `tabsPortal`) on the hub's page. Others see All
+  projects as before, and `#/portal/...` is a missing page for them. A login without the portal still sees the hub's
+  Dispatcher unscoped, as before.
+- Tests: `server/ledgerScope.test.ts` (routes, scoping both ways), `e2e/allProjectsViews.spec.ts` (desktop and phone).
+
+## 14. Unified master orchestrator (w9008)
+
+Ben (w9008): every message sent in the master ("All projects") chat should go directly into the master orchestrator chat
+itself—no pre-send auto-routing bypass—the master chat feed should not mix in messages from other projects' chats, and
+the master view should reuse the standard orchestrator layout (Sidebar with Computers/Overview/Dispatcher, OrchestratorView,
+and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | Computers` layout (`AllProjectsViews`).
+
+- **Standard orchestrator Shell for portal owners.** For any login holding the portal grant (`tabsPortal`), clicking
+  **All projects** opens the hub's standard `Shell` (`#/` on a portal-only hub, `#/portal` on a legacy hub), rendering the
+  same `Sidebar` (Orchestrator, Dispatcher, Overview, Computers, AttentionList, Standing agents), `OrchestratorView`
+  connected directly to `app.portalOrchestratorId`, and `WaitingPanel` (`>=1280px` side panel, or `#/portal/waiting` /
+  `#/waiting` on narrow/phone). `AllProjectsViews`, `PortalWorkersBoard`, and `PortalComputersBoard` are removed;
+  `OverviewBoard` and `DispatcherPanel` handle both `'portal'` and `'project'` scopes. Non-portal multi-project members
+  (who have no portal orchestrator on the hub) keep `MasterView`.
+- **Other people's rows: one per person (w9026).** A portal owner has two personal orchestrators (project and
+  `portal: true`). `chatOwner` (`web/src/chatRows.ts`) names only the project one, and the Sidebar's other-people rows
+  come from `otherChats`: deduplicated by `userId`, and never the viewer's own sessions, so in All projects the viewer's
+  project orchestrator does not show as a second row (`server/sidebarChats.test.ts`).
+- **Isolated master chat feed.** `OrchestratorView` displays only the master orchestrator's own transcript; messages from
+  other projects' chats are never merged into it.
+- **Orchestrator-driven routing (`route_to_project`, `shared/projectRoute.ts`, `server/projectRoute.ts`).** Every message
+  sent in All projects lands directly in the master orchestrator with zero pre-send `POST /api/master/route` calls. The
+  master orchestrator decides whether to handle portal-wide work itself (`request_work`) and/or route one or more parts of
+  a message to target projects via `route_to_project` (`POST /internal/route` + `POST /internal/route-reply` on cells, or
+  in-process delivery for a built-in hub project on legacy hubs), enforcing per-person grants (`projects.tabsFor`) and
+  relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
+- Tests: `server/projectRoute.test.ts`, `server/ledgerScope.test.ts`, `e2e/unifiedMasterChat.spec.ts`,
+  `e2e/allProjectsViews.spec.ts`, `e2e/portalViewsProbe.spec.ts`.
+
+## 15. Reply to a person, links in a line, and the project chat's question (w9011)
+
+Ben (w9011): the All projects chat (`MasterView`, the chat of a member with no portal grant, §14) should offer Reply on
+another person's message, link the request ids and pull requests its lines name as the project chat does, and the
+project chat's own question notice should read as All projects words it.
+
+- **Reply on a person's message.** A relayed person-message notice (`[person message] …`) shows a **Reply** button under
+  its quote (`master-line-<pid>-<seq>-reply`, named "Reply to <who> in <project>"). It is a button under the notice, not a
+  hover action, because a tap on the notice's summary opens and shuts it, and a phone has no hover. Reply starts the same
+  reply as a project line's (`startReply`): the box shows "Replying to <who>" and the To pill is set to that project and
+  locked while the reply stands. The person's own words stay plain text, as in the project chat.
+- **Links in a line.** Each line is drawn inside its own project's link scope (`IdLinkScopeContext`,
+  web/src/components/IdLink.tsx): a `wNNN` opens that project's Dispatcher at the request (`<base>/#/dispatcher/<id>`,
+  without a page load when the person stays in the portal, as `RequestLink` did), and a pull request named with its repo
+  ("Final-Factory/ff-factory#2117") opens on GitHub in a new tab. A bare "#2117" stays text in All projects: the page
+  does not hold each project's ledger, so it cannot tell which repo's PR it is. In the project chat it links when that
+  project's ledger knows exactly one PR of that number (`resolveIdToken`, shared/idLinks.ts). Machine names and session
+  ids are not linked in All projects, since their pages belong to the project.
+- **The project chat's question.** A needs-you notice in the project chat (`NoticeRow`, web/src/components/Transcript.tsx)
+  opens to `labelParts(needsYouForPerson(body))`, the same words All projects shows (§10, w8979): the person's parts under
+  small labels, without the lines written for the orchestrator (how to ask it, the card's buttons, what not to do).
+- Tests: `server/idLinks.test.ts`, and in `e2e/master.spec.ts` "another person's message takes a Reply, and ids in a
+  line link into its own project" and "the project chat's question notice opens to the person's part of it only, as in
+  All projects" (desktop-chromium and mobile-safari).

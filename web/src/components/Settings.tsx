@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { NOTIFY_KINDS, type AppVersion } from '../../../shared/types';
 import { disablePush, enableInTab, enablePush, pushMode, setPref, testNotification, usePush } from '../notify';
 import { api } from '../api';
@@ -6,7 +6,7 @@ import { attempt, logout, toast, toastError, useStore } from '../store';
 import { SHORTCUT_LABEL, VOICE_PREF_DEFAULTS, refreshVoiceStatus, setVoicePrefs, useVoicePrefs, useVoiceStatus, type TtsEnginePref } from '../voice/dictation';
 import { browserSpeechSupported } from '../voice/browserSpeech';
 import type { VoiceEnginePref } from '../../../shared/voice';
-import { Modal } from './ui';
+import { Icon, Modal } from './ui';
 import { versionLabel } from '../util';
 import { VaultSettings } from './Vault';
 import { DeviceSettings } from './Devices';
@@ -23,12 +23,13 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
   const mode = pushMode(p);
   const on = mode === 'push';
   const inTab = mode === 'tab';
+  const blocked = p.permission === 'denied' && !p.needsHomeScreen;
   const inTabCapable = !p.supported && !p.needsHomeScreen && p.permission !== 'unsupported' && p.permission !== 'denied';
 
   const status = p.needsHomeScreen
     ? `On iPhone and iPad, add ${product} to the Home Screen first (Share → Add to Home Screen), open it from there, then turn notifications on here.`
     : p.permission === 'denied'
-      ? 'Notifications are blocked for this site. Allow them in the browser’s site settings, then come back.'
+      ? 'Notifications are blocked for this site, so nothing below reaches you. To allow them, open the site’s settings (the icon at the left of the address bar), set Notifications to Allow, then reload this page.'
       : on
         ? `On: this device gets notifications even when ${product} is closed.`
         : inTab
@@ -79,12 +80,16 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
       }
     >
       <div className="form">
-        <p className={`small ${on ? 'tone-green' : 'dim'}`}>{status}</p>
-        <div className="field">
+        {/* w8984: blocked is a warning with the way out, and the choices below are dimmed: none of them can reach you. */}
+        <p className={`small ${blocked ? 'notify-blocked' : on ? 'tone-green' : 'dim'}`} role={blocked ? 'alert' : undefined} data-testid="notify-status">
+          {blocked && <Icon name="alert" size={14} />}
+          {status}
+        </p>
+        <div className={`field${blocked ? ' notify-off' : ''}`}>
           <span>Tell me when</span>
           {NOTIFY_KINDS.map((k) => (
             <label key={k.value} className="check">
-              <input type="checkbox" checked={p.prefs[k.value]} onChange={(e) => void setPref(k.value, e.target.checked).catch(toastError)} />
+              <input type="checkbox" checked={p.prefs[k.value]} disabled={blocked} onChange={(e) => void setPref(k.value, e.target.checked).catch(toastError)} />
               <span>
                 {k.label} <small className="dim">{k.hint}</small>
               </span>
@@ -113,17 +118,48 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
   );
 }
 
+const PORTAL_SECTIONS = [
+  { id: 'vault', name: 'Token vault' },
+  { id: 'people-admin', name: 'Projects & People' },
+  { id: 'devices', name: 'Devices' },
+];
+
 /**
  * w8937 (docs/multi-project.md §8): the portal's own settings, the master settings, for who manages the portal (the admin
- * and the owners of the hub's project). They open from the All projects view: the portal's vault with its lending and
+ * and, w8944, who holds the portal grant). They open from the All projects view: the portal's vault with its lending and
  * sign-ins, Projects & People (the admin's), and device approval. Each section shows only what its route answers the
  * caller, so an owner of one project sees no other project's people (multi-project.md §3.2, F4).
  */
 export function PortalSettingsModal({ onClose }: { onClose: () => void }) {
+  // w8986: the sheet is long; a row of its sections at the top jumps to each. A section the caller is not answered never
+  // draws, so the row lists only the ones that did (watched as they load).
+  const sheet = useRef<HTMLDivElement>(null);
+  const [shown, setShown] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    const el = sheet.current;
+    if (!el) return;
+    const read = () => {
+      const next = PORTAL_SECTIONS.filter((x) => el.querySelector(`[data-testid="${x.id}"]`));
+      setShown((old) => (old.length === next.length && old.every((x, i) => x.id === next[i].id) ? old : next));
+    };
+    read();
+    const watch = new MutationObserver(read);
+    watch.observe(el, { childList: true, subtree: true });
+    return () => watch.disconnect();
+  }, []);
   return (
-    <Modal title="Portal settings" onClose={onClose}>
-      <div className="form" data-testid="portal-settings">
+    <Modal title="Portal settings" onClose={onClose} wide>
+      <div className="form portal-settings" data-testid="portal-settings" ref={sheet}>
         <p className="dim small">Settings for the whole portal, every project. Each project’s own settings are in its tab.</p>
+        {shown.length > 1 ? (
+          <nav className="settings-nav" aria-label="Sections" data-testid="portal-settings-nav">
+            {shown.map((x) => (
+              <button key={x.id} type="button" className="btn btn-sm btn-ghost" onClick={() => sheet.current?.querySelector(`[data-testid="${x.id}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+                {x.name}
+              </button>
+            ))}
+          </nav>
+        ) : null}
         <VaultSettings where="hub" />
         <PeopleSettings />
         <DeviceSettings />
@@ -139,11 +175,11 @@ function PortalSettingsLink({ onOpen }: { onOpen: () => void }) {
   return (
     <div className="field" data-testid="portal-settings-link">
       <span>Portal</span>
-      <p className="small dim">The vault, people and devices belong to the whole portal: their settings are in All projects.</p>
+      <p className="small dim">The vault, people and devices belong to the whole portal: their settings are in Portal settings, at the end of the project tab bar.</p>
       <div>
         <button
           type="button"
-          className="btn btn-ghost btn-sm"
+          className="btn btn-sm btn-outline"
           data-testid="portal-settings-link-open"
           onClick={() => {
             onOpen();
@@ -201,23 +237,43 @@ function PoolSettings() {
           My default model (overrides the portal’s Auto)
         </span>
         <select className="input" value={model} onChange={(e) => void attempt(api.setDefaultModel({ model: e.target.value }))}>
-          <option value="auto">Auto (Opus for orchestrators, Opus or Sonnet per worker)</option>
-          <option value="fable">Fable (claude-fable-5-2)</option>
-          <option value="opus">Opus (claude-opus-5-5)</option>
-          <option value="sonnet">Sonnet (claude-sonnet-5-5)</option>
+          <option value="auto">Auto</option>
+          <option value="fable">Fable 5.2</option>
+          <option value="opus">Opus 5.5</option>
+          <option value="sonnet">Sonnet 5.5</option>
         </select>
+        {/* w8984 (the w8938 walk): the select holds a short name, and what it means goes under it, so a phone never cuts it. */}
+        <span className="small dim model-pick-note" data-testid="default-model-note">
+          {MODEL_NOTE[model] ?? model}
+        </span>
       </label>
       <label className="voice-engine pool-pick" data-testid="default-gemini-model">
         <span title="Your own default for Antigravity runs. It overrides the portal-wide default, which is always Auto (Neon).">My default Gemini model (overrides the portal’s Auto)</span>
         <select className="input" value={gemini} onChange={(e) => void attempt(api.setDefaultModel({ geminiModel: e.target.value }))}>
-          <option value="auto">Auto (Neon)</option>
-          <option value="neon">Neon (gemini-4-neon)</option>
-          <option value="neon-xhigh">Neon, extra-high effort (gemini-4-neon-xhigh)</option>
+          <option value="auto">Auto</option>
+          <option value="neon">Neon</option>
+          <option value="neon-xhigh">Neon, extra-high effort</option>
         </select>
+        <span className="small dim model-pick-note" data-testid="default-gemini-model-note">
+          {GEMINI_NOTE[gemini] ?? gemini}
+        </span>
       </label>
     </div>
   );
 }
+
+/** w8984: what each default model choice means, under its select. */
+const MODEL_NOTE: Record<string, string> = {
+  auto: 'Opus for orchestrators; Opus or Sonnet for each worker, by its work.',
+  fable: 'claude-fable-5-2 for everything.',
+  opus: 'claude-opus-5-5 for everything.',
+  sonnet: 'claude-sonnet-5-5 for everything.',
+};
+const GEMINI_NOTE: Record<string, string> = {
+  auto: 'Neon (gemini-4-neon).',
+  neon: 'gemini-4-neon.',
+  'neon-xhigh': 'gemini-4-neon-xhigh.',
+};
 
 /** English Kokoro voices worth offering (the model has more). */
 const KOKORO_VOICES: [string, string][] = [

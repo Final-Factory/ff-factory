@@ -24,7 +24,7 @@ import {
   type VaultEntryMeta,
 } from "./vault.ts";
 import { PINNED_AGY } from "./uvGhPin.ts";
-import type { AgyAccountHealth, AgySignInView } from "../shared/types.ts";
+import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter } from "../shared/types.ts";
 
 export const AGY_CHECK_EVERY_MS = 24 * 60 * 60_000;
 export const AGY_SIGNIN_TTL_MS = 15 * 60_000;
@@ -53,6 +53,8 @@ export interface AgyDeps {
   geminiModelFor?: (owner: string | undefined) => string | undefined;
   /** Tests: the platform whose pinned agy is downloaded. */
   platform?: NodeJS.Platform;
+  /** Tests: the release to download instead of the pinned one (server/uvGhPin.ts PINNED_AGY). */
+  pinned?: typeof PINNED_AGY;
   now?: () => number;
   log?: (line: string) => void;
   fetch?: (url: string) => Promise<{
@@ -246,6 +248,16 @@ const hasToken = (value: string | undefined) =>
     (JSON.parse(value) as { files: Record<string, string> }).files,
   ).some((k) => /token/i.test(k));
 
+/** Removes a folder, retrying while Windows still holds its files; false when it is still there. */
+function rmQuietly(p: string): boolean {
+  try {
+    fs.rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class AgyRunner {
   readonly d: AgyDeps;
   constructor(d: AgyDeps) {
@@ -255,19 +267,30 @@ export class AgyRunner {
   /** The pinned agy for this host, downloaded and checked against its SHA-256 the first time (server/uvGhPin.ts PINNED_AGY). */
   async agy(): Promise<string> {
     if (this.d.agyPath) return this.d.agyPath;
+    // w8912: the sign-in check and a session can both ask at once; two downloads raced on Wingman and the second rename
+    // onto the first one's folder failed (EPERM on Windows, measured), so one download at a time per runner.
+    this.agyDownload ??= this.downloadAgy().finally(() => {
+      this.agyDownload = undefined;
+    });
+    return this.agyDownload;
+  }
+  private agyDownload?: Promise<string>;
+
+  private async downloadAgy(): Promise<string> {
+    const pinned = this.d.pinned ?? PINNED_AGY;
     const key =
       `${this.d.platform ?? process.platform}-${process.arch}` as keyof typeof PINNED_AGY.assets;
-    const asset = PINNED_AGY.assets[key];
+    const asset = pinned.assets[key];
     if (!asset)
       throw new Error(`no pinned Antigravity CLI for ${key}`);
     const win = key.startsWith("win32");
-    const dir = path.join(this.d.dataDir, "tools", `agy-${PINNED_AGY.version}`);
+    const dir = path.join(this.d.dataDir, "tools", `agy-${pinned.version}`);
     const bin = path.join(dir, "bin", win ? "agy.exe" : "agy");
     if (fs.existsSync(bin)) return bin;
     const f =
       this.d.fetch ??
       (globalThis.fetch as unknown as NonNullable<AgyDeps["fetch"]>);
-    const res = await f(`${PINNED_AGY.base}/${asset.file}`);
+    const res = await f(`${pinned.base}/${asset.file}`);
     if (!res.ok)
       throw new Error(`downloading the Antigravity CLI: HTTP ${res.status}`);
     const buf = Buffer.from(await res.arrayBuffer());
@@ -276,6 +299,8 @@ export class AgyRunner {
       throw new Error(
         `the Antigravity CLI download's SHA-256 is ${sum.slice(0, 12)}…, not the pinned ${asset.sha256.slice(0, 12)}…`,
       );
+    // w8912: a portal that has downloaded no tool yet has no data/tools (the Wingman cell: ENOENT at mkdtemp, measured)
+    fs.mkdirSync(path.join(this.d.dataDir, "tools"), { recursive: true });
     const stage = fs.mkdtempSync(
       path.join(this.d.dataDir, "tools", `.agy-stage-`),
     );
@@ -291,9 +316,14 @@ export class AgyRunner {
       );
       if (!win) fs.chmodSync(path.join(stage, "bin", "agy"), 0o755);
       fs.rmSync(path.join(stage, asset.file));
-      fs.renameSync(stage, dir);
+      try {
+        fs.renameSync(stage, dir);
+      } catch (e) {
+        // w8912: another portal process sharing data/ put it there first: keep that one
+        if (!fs.existsSync(bin)) throw e;
+      }
     } finally {
-      fs.rmSync(stage, { recursive: true, force: true });
+      rmQuietly(stage);
     }
     return bin;
   }
@@ -398,10 +428,51 @@ export function readPrintJson(out: string): { model?: string; reply?: string } {
   return { ...(model ? { model } : {}), ...(reply ? { reply } : {}) };
 }
 
+const WINDOW =
+  /^(.*?)\s*\b(weekly|five[\s-]*hours?|5[\s-]*h(?:ours?)?)\b(?:\s*limit)?\b(.*)$/i;
+const PCT = /(\d{1,3}(?:\.\d+)?)\s*%/;
+const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/;
+
+/**
+ * w9018: `agy usage`'s quota lines as meters. agy 1.5.23 prints one line per group and window (measured on the hub, the
+ * daily check of agy-ben, 2026-12-11): "Gemini Models Weekly Limit Remaining 83% 2026-12-17T05:36:48Z", "Gemini Models Five
+ * Hour Limit Remaining 90% 2026-12-11T23:13:26Z", "Claude and GPT models Weekly Limit Remaining 100%". The share is what
+ * remains unless the line says "used"; the meter holds the share used, as the Claude meters do. Table rules and column bars
+ * are ignored; a line without a window and a percent is not a meter, so a format agy changes reads as no quota, not a wrong one.
+ */
+export function parseAgyUsage(lines: string[]): AgyQuotaGroup[] {
+  const groups = new Map<string, AgyQuotaGroup>();
+  for (const raw of lines) {
+    const line = raw.replace(/[│┃|║]/g, " ").replace(/\s+/g, " ").trim();
+    const w = WINDOW.exec(line);
+    const pct = PCT.exec(line);
+    if (!w || !pct) continue;
+    const name = w[1].replace(/[\s:,-]+$/, "").trim() || "Plan";
+    const weekly = /^weekly$/i.test(w[2]);
+    const n = Math.max(0, Math.min(100, Number(pct[1])));
+    const used = /\bused\b/i.test(line) && !/\bremaining\b|\bleft\b/i.test(line);
+    const reset = ISO.exec(line)?.[0];
+    const at = reset ? Date.parse(reset) : NaN;
+    const meter: UsageMeter = {
+      label: `${name} ${weekly ? "weekly" : "5-hour"}`,
+      percent: used ? n : 100 - n,
+      ...(Number.isFinite(at) ? { resetsAt: new Date(at).toISOString() } : {}),
+    };
+    const key = name.toLowerCase();
+    const g = groups.get(key) ?? { group: name };
+    if (weekly) g.weekly ??= meter;
+    else g.fiveHour ??= meter;
+    groups.set(key, g);
+  }
+  return [...groups.values()];
+}
+
 /** The daily check of every Antigravity CLI sign-in in the vault. */
 export class AgyAccounts {
   private readonly health = new Map<string, AgyAccountHealth>();
   private readonly seen = new Map<string, string>();
+  /** w9018: every fingerprint each sign-in had in this process: a session keeps the one it started on after a refresh rotates it. */
+  private readonly prints = new Map<string, Set<string>>();
   private timer?: ReturnType<typeof setInterval>;
   private busy = false;
   readonly runner: AgyRunner;
@@ -439,8 +510,12 @@ export class AgyAccounts {
   }
 
   private base(e: VaultEntryMeta): AgyAccountHealth {
+    const seen = this.prints.get(e.name) ?? new Set<string>();
+    seen.add(e.fingerprint);
+    this.prints.set(e.name, seen);
     return {
       name: e.name,
+      fingerprint: e.fingerprint,
       checkedAt: 0,
       ok: false,
       ...(e.owner ? { owner: e.owner } : {}),
@@ -501,6 +576,8 @@ export class AgyAccounts {
         .map((l) => l.trim())
         .filter(Boolean);
       h.usage = lines.slice(0, 20);
+      const quota = parseAgyUsage(h.usage);
+      if (quota.length) h.quota = quota;
       if (u.code !== 0 || /sign in|not logged|not signed/i.test(u.out)) {
         h.error = `agy usage: ${lines.slice(-2).join(" ").slice(0, 200) || `exit ${u.code}`}`;
         return h;
@@ -549,8 +626,35 @@ export class AgyAccounts {
       h.error = maskSecrets(String((e as Error)?.message ?? e)).slice(0, 200);
       return h;
     } finally {
-      if (home) fs.rmSync(home, { recursive: true, force: true });
+      // w8912: on Windows agy's own children can still hold files in its home for a moment (EPERM on Wingman, measured);
+      // a throw here was an unhandled rejection that lost the check's result
+      if (home && !rmQuietly(home)) this.d.log?.(`agy sign-in check: could not remove its private home ${path.basename(home)} yet`);
     }
+  }
+
+  /**
+   * w9018: each sign-in for the usage sheet: its last check's quota and the portal's agents on it, by the account key their
+   * process started on (`agy:<fingerprint>`, server/usage.ts accountKeyOf). Nothing that names the Google account or opens it.
+   */
+  plans(
+    sessions: { id: string; source: string; live: boolean }[],
+  ): AgyPlan[] {
+    return this.list().map((h) => {
+      const fps = this.prints.get(h.name) ?? new Set<string>();
+      const on = sessions.filter(
+        (s) => s.source.startsWith("agy:") && fps.has(s.source.slice(4)),
+      );
+      return {
+        name: h.name,
+        ...(h.owner ? { owner: h.owner } : {}),
+        checkedAt: h.checkedAt,
+        ok: h.ok,
+        ...(h.error ? { error: h.error } : {}),
+        ...(h.quota ? { quota: h.quota } : {}),
+        sessionIds: on.map((s) => s.id),
+        live: on.filter((s) => s.live).length,
+      };
+    });
   }
 
   statusLines(): string[] {

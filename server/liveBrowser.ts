@@ -9,7 +9,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ProbeCheck } from './loginProbe.ts';
-import { STILL_NAME, MAX_STILLS } from './probeStills.ts';
+import { STILL_NAME, MAX_STILLS, pickStills } from './probeStills.ts';
 
 /** A script's name: e2e/probe/<name>.spec.ts. */
 export const LIVE_SCRIPT = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -43,14 +43,22 @@ export function storageState(base: string, cookie: string) {
   return { cookies, origins: [] };
 }
 
+interface JsonAnnotation {
+  type?: string;
+  description?: string;
+}
 interface JsonResult {
   status?: string;
+  annotations?: JsonAnnotation[];
+  /** What the script printed: a `measured: ...` line is shown with the checks (w8913: a tab switch's time). */
+  stdout?: { text?: string }[];
   error?: { message?: string };
   errors?: { message?: string }[];
 }
 interface JsonTest {
   projectName?: string;
   status?: string;
+  annotations?: JsonAnnotation[];
   results?: JsonResult[];
 }
 interface JsonSpec {
@@ -79,9 +87,16 @@ export function reportChecks(report: JsonReport): ProbeCheck[] {
       for (const t of spec.tests ?? []) {
         const last = t.results?.[t.results.length - 1];
         const status = last?.status ?? 'not run';
-        const why = firstLine(last?.error?.message ?? last?.errors?.[0]?.message);
-        const ok = status === 'passed' || status === 'skipped';
+        // w8993: a skipped test checked nothing, so it is no pass: its line fails with the skip's reason. A script leaves out
+        // a test that does not apply to a size (a tag the config's grepInvert drops), not test.skip() it.
+        const skip = [...(last?.annotations ?? []), ...(t.annotations ?? [])].find((a) => a.type === 'skip')?.description;
+        const why = status === 'skipped' ? firstLine(skip) || 'no reason given' : firstLine(last?.error?.message ?? last?.errors?.[0]?.message);
+        const ok = status === 'passed';
         out.push({ what: `browser, ${t.projectName ?? '?'}: ${spec.title ?? '?'}`, want: 'passed', got: `${status}${!ok && why ? `: ${why}` : ''}`, ok });
+        for (const line of (last?.stdout ?? []).flatMap((o) => (o.text ?? '').split('\n'))) {
+          const m = /^measured: (.+)$/.exec(line.replace(ANSI, '').trim());
+          if (m) out.push({ what: `browser, ${t.projectName ?? '?'}: measured`, want: 'a number', got: m[1].slice(0, 300), ok: true });
+        }
       }
     }
     for (const c of s.suites ?? []) walk(c);
@@ -161,11 +176,7 @@ export async function runLive(r: LiveRun): Promise<{ checks: ProbeCheck[]; still
     }
     if (timedOut) checks.push({ what: 'browser: the run', want: `done within ${Math.round((r.timeoutMs ?? LIVE_TIMEOUT_MS) / 1000)} s`, got: 'stopped at the limit', ok: false });
     else if (!checks.length) checks.push({ what: 'browser: the run', want: 'a report', got: `exit ${code}: ${firstLine(stderr.split('\n').filter((l) => l.trim()).slice(-3).join('\n')) || 'no output'}`, ok: false });
-    const stills = fs
-      .readdirSync(r.outDir)
-      .filter((f) => STILL_NAME.test(f))
-      .sort()
-      .slice(0, MAX_STILLS);
+    const stills = pickStills(fs.readdirSync(r.outDir).filter((f) => STILL_NAME.test(f)), MAX_STILLS);
     return { checks, stills };
   } finally {
     fs.rmSync(r.tmp, { recursive: true, force: true });

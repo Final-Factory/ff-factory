@@ -1,12 +1,12 @@
 // Every computer and what it is working on (shared/fleet.ts), drawn twice: as collapsible groups in the
 // sidebar, and as one card per computer on the Overview board. A group is its header (name, online, load,
 // sandbox and editor counts) and its sandboxes with their live agents (every worker runs in one, w536).
-import { useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { AppState, HostHealth, Provider, SessionInfo, UserInfo } from '../../../shared/types';
 import { benchGlance } from '../../../shared/benchGlance';
 import { BenchStopButtons } from './BenchStop';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
-import { capacityHint, capacityLine, fleetOf, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
+import { capacityHint, capacityLine, fleetOf, placesLine, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
 import { liveReady } from '../../../shared/liveReady';
 import { useAttention } from '../attention';
 import { sessionIndex } from '../store';
@@ -18,6 +18,8 @@ import { Dot, Icon } from './ui';
 import { useKeepScroll } from '../scrollKeep';
 import { OVERVIEW_MODE_KEY, cardsSummary, readMode, writeMode, type OverviewMode } from '../../../shared/workerCards';
 import { WorkerBoard, useWorkerCards } from './WorkerCards';
+import { scopeCards, type LedgerScope } from '../../../shared/ledgerScope';
+import { usePortalViews } from '../ledgerScope';
 
 type Variant = 'side' | 'board';
 
@@ -27,7 +29,7 @@ export interface FleetSelection {
   sessionId?: string;
 }
 
-const osName = (p: string | undefined) => (!p ? '' : p.startsWith('win') ? 'Windows' : p.startsWith('darwin') ? 'Mac' : p.split(' ')[0]);
+const osName = (p: string | undefined) => (!p ? '' : p.startsWith('win') ? 'Windows' : p.startsWith('darwin') ? 'Mac' : p.startsWith('linux') ? 'Linux' : p.split(' ')[0]);
 
 const ago = (iso: string, now: number) => fmtRelative(iso, now).replace(' ago', '').replace('just now', 'now');
 
@@ -165,7 +167,8 @@ function Head({ c, health, now, fold, bench = true }: { c: FleetComputer; health
         <Dot tone={tone} pulse={tone === 'blue'} title={c.host ? daemonState || (d ? 'host and its daemon online' : 'host') : state} />
         <span className="fl-name">{c.name}</span>
         <span className="fl-os" data-testid="fl-os" title={c.machine?.pause?.paused ? c.machine.pause.detail : undefined}>
-          {[osName(c.platform), c.host ? 'host' : state === 'online' ? '' : state, daemonState, ].filter(Boolean).join(' · ')}
+          {/* An offline computer without numbers says "offline · seen 3h ago" on the line under it: not twice (w8985). */}
+          {[osName(c.platform), c.host ? 'host' : state === 'online' || (state === 'offline' && !c.stats) ? '' : state, daemonState].filter(Boolean).join(' · ')}
         </span>
         {c.live > 0 && (
           <span className="fl-agents-sum" data-testid="fl-agents-sum">
@@ -234,7 +237,12 @@ function AgentLine({ s, wait, me, now, active, variant, onOpen }: { s: SessionIn
     >
       <Dot tone={st.tone} pulse={s.status === 'running'} />
       <span className="fl-agent-title">{s.title}</span>
-      {variant === 'board' && s.requestedBy && <span className="fl-agent-for">{s.requestedBy.displayName}</span>}
+      {/* w8985: every board row has the column, so the names line up; empty where no person is named. */}
+      {variant === 'board' && (
+        <span className="fl-agent-for" title={s.requestedBy ? `for ${s.requestedBy.displayName}` : undefined}>
+          {s.requestedBy?.displayName}
+        </span>
+      )}
       <span className={`fl-agent-state tone-${st.tone}`}>{st.word}</span>
       {variant === 'board' && st.detail && (
         <span className="fl-agent-why" data-testid="fl-agent-why">
@@ -292,7 +300,7 @@ function CallButton({ call, onGo }: { call: SlotCall; onGo: () => void }) {
 }
 
 /** A place row: the state dot, the label (with a FREE badge or the Unity mark), and a line under it. */
-function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, onClick, testId }: { glance: Glance; title: string; unused: boolean; free?: boolean; unity?: { tone: Tone; label: string }; sub: ReactNode; active: boolean; hint: string; onClick: () => void; testId: string }) {
+function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, onClick, testId, link }: { glance: Glance; title: string; unused: boolean; free?: boolean; unity?: { tone: Tone; label: string }; sub: ReactNode; active: boolean; hint: string; onClick: () => void; testId: string; /** A row on a page that reads as a link: a chevron at its end (w8985). */ link?: boolean }) {
   return (
     <button className={`row place fl-place${active ? ' active' : ''}${g.attention ? ' has-attn' : ''}`} onClick={onClick} title={`${title}\n${hint}`} aria-current={active ? 'page' : undefined} data-testid={testId}>
       <span className="row-icon">
@@ -302,9 +310,9 @@ function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, o
         <span className="fl-place-title">
           <span className={`row-title${unused ? ' is-unused' : ''}`}>{title}</span>
           {free && <span className="fl-free">FREE</span>}
-          {unity && !free && (
-            <span className={`fl-unity tone-${unity.tone}`} title={unity.label}>
-              Unity
+          {unity && (
+            <span className={`fl-unity tone-${unity.tone}`} title={unity.label} data-testid="fl-unity">
+              {unity.label}
             </span>
           )}
         </span>
@@ -316,11 +324,16 @@ function PlaceHead({ glance: g, title, unused, free, unity, sub, active, hint, o
           {g.attention}
         </span>
       )}
+      {link && (
+        <span className="fl-place-go" aria-hidden>
+          <Icon name="chevron" size={14} />
+        </span>
+      )}
     </button>
   );
 }
 
-function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: FleetSandbox; me?: UserInfo; call?: SlotCall; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; light?: boolean }) {
+function SandboxItem({ sb, me, call, now, sel, variant, go, light, page }: { sb: FleetSandbox; me?: UserInfo; call?: SlotCall; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; light?: boolean; /** On a computer's own page (w8985). */ page?: boolean }) {
   const placeGlance = machineSandboxGlance(sb.machineSandbox!, sb.agents.live);
   // A worker here waits on you (w1430): the slot says "Asked you", quietly, with no badge (w1521: "Needs you" and its badge are a
   // permission's, which placeGlance already says), unless something more urgent (a permission, a blocked editor, a failure)
@@ -328,18 +341,27 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: Fleet
   const calls = call && call.kind !== 'watch'; // w1599: a view you may watch calls nobody
   const g: Glance = calls && placeGlance.tone !== 'red' && placeGlance.tone !== 'amber' ? { ...placeGlance, tone: 'grey', label: 'Asked you', progress: false } : placeGlance;
   const unityAbout = /^Unity/.test(g.label);
+  // One set of words for the editor everywhere (w8985): the sidebar, the Overview and a computer's page say "Unity running",
+  // "Unity starting" or "Unity crashed" at the row's end, and nothing while it is off (the hover says "Unity off"). A grey
+  // "UNITY" in the sidebar beside the page's "UNITY OFF" gave two answers about one sandbox on one screen (w8938's critic),
+  // and a caps "UNITY OFF" on every idle row named a non-state. A row whose own state says it ("Unity blocked") carries no
+  // second mark.
+  const unity = sb.status === 'ready' && !light && sb.unity !== 'stopped' && !unityAbout ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity] } : undefined;
   const free = sb.free && !calls;
   // The label is the sandbox's name (w575); what it is doing is its live agents' titles, Working first.
   const title = sb.id;
   const titles = calls && !sb.doing.includes(call.session.title) ? [call.session.title, ...sb.doing] : sb.doing;
-  const doing = titles.length ? `${titles[0]}${titles.length > 1 ? ` (+${titles.length - 1})` : ''}` : '';
+  // w8985: the agent rows under it name the agents they list, so the line under the name does not say them again (it
+  // repeated the row right below it); it counts the ones without a row. With no rows, it names the first at work.
+  const rest = titles.filter((t) => !sb.agents.shown.some((s) => s.title === t));
+  const doing = !rest.length ? '' : sb.agents.shown.length ? `${rest.length} more ${rest.length === 1 ? 'agent' : 'agents'}` : `${rest[0]}${rest.length > 1 ? ` (+${rest.length - 1})` : ''}`;
   const head = (
     <PlaceHead
       glance={g}
       title={title}
       unused={free}
       free={free}
-      unity={sb.status === 'ready' && !light ? { tone: unityTone(sb.unity), label: unityLabel[sb.unity] } : undefined}
+      unity={unity}
       sub={
         <>
           {!free && (
@@ -358,10 +380,10 @@ function SandboxItem({ sb, me, call, now, sel, variant, go, light }: { sb: Fleet
           )}
           {/* w6993: a light agent folder has no branch and no editor: no empty field between two dots, no "Unity off". */}
           {sb.branch && <span className="mono fl-branch">{sb.branch}</span>}
-          {variant === 'board' && sb.status === 'ready' && !unityAbout && !light && <span className={`tone-${unityTone(sb.unity)}`}>{sb.branch || !free ? ' · ' : ''}{unityLabel[sb.unity]}</span>}
         </>
       }
       active={sel.sandbox === sb.key && !sel.sessionId}
+      link={page}
       hint={`Slot ${sb.key} · ${sb.branch}${sb.status === 'ready' ? ` · ${unityLabel[sb.unity]}` : ''}${agentsHint(sb.agents)}${call?.kind === 'asked' ? `\nAsked you${call.session.waitingOn?.what ? `: ${call.session.waitingOn.what}` : ''} (answer it in your orchestrator chat)` : ''}${calls && sb.free ? '\nIts worker is stopped while it waits on you: placement may give the sandbox other work meanwhile' : ''}`}
       onClick={() => go(sandboxRoute(sb))}
       testId="fl-sandbox-row"
@@ -389,16 +411,16 @@ interface Viewer {
 const viewerOf = (app: AppState): Viewer => ({ me: app.me, views: app.config.live?.enabled ? app.live : undefined });
 
 /** A computer's places: its sandboxes (free ones last). On the board, free sandboxes are one line of chips. */
-function Places({ c, viewer, now, sel, variant, go, onNewSandbox }: { c: FleetComputer; viewer: Viewer; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; onNewSandbox?: () => void }) {
+function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: FleetComputer; viewer: Viewer; now: number; sel: FleetSelection; variant: Variant; go: (r: Route) => void; onNewSandbox?: () => void; /** The board's look with every sandbox a row, free ones too (a computer's own page). */ rows?: boolean }) {
   // A free slot where a worker waits on the viewer stays a row, so its call shows (w1430).
   // w1838: the badge reads the view with its sandbox's editor (shared/liveReady.ts), so it says "go" only when it can be used.
   const callOf = (sb: FleetSandbox) => slotCall(sb.agents, viewer.views, viewer.me, (v, s) => liveReady(v, { sandbox: sb.machineSandbox, session: s }));
-  const free = variant === 'board' ? c.sandboxes.filter((s) => s.free && !callOf(s)) : [];
+  const free = variant === 'board' && !rows ? c.sandboxes.filter((s) => s.free && !callOf(s)) : [];
   const shown = variant === 'board' ? c.sandboxes.filter((s) => !free.includes(s)) : c.sandboxes;
   return (
     <div className="fl-places">
       {shown.map((sb) => (
-        <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} />
+        <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} page={rows} />
       ))}
       {free.length > 0 && (
         <div className="fl-free-line" data-testid="fl-free-line">
@@ -417,12 +439,12 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox }: { c: FleetCo
             Light agent folders
           </div>
           {c.lights.map((sb) => (
-            <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} light />
+            <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} light page={rows} />
           ))}
         </div>
       )}
       {c.host && !c.daemon && (
-        <p className="side-empty">The portal runs the orchestrators and the dispatcher; sandboxes and workers are on the machines.</p>
+        <p className="side-empty">The portal runs the orchestrators and the dispatcher; sandboxes and workers are on the computers.</p>
       )}
       {c.host && c.daemon && c.sandboxes.length === 0 && (
         <p className="side-empty">
@@ -450,6 +472,63 @@ export function fleetFor(app: AppState): FleetComputer[] {
   const key = [app.sessions, app.machines, app.system, app.machineStats, app.work];
   if (!lastFleet || key.some((k, i) => k !== lastFleet!.key[i])) lastFleet = { key, fleet: fleetOf(app, sessionIndex(app.sessions)) };
   return lastFleet.fleet;
+}
+
+/**
+ * One computer's sandboxes and their agents, each a link to its own page: the body of the computer's page (w8938: it
+ * said "Workers run in this machine's sandboxes, each with its own page" and linked none of them). The Overview's rows,
+ * with every sandbox a row, the free ones too: this page is about the one computer. `empty` shows when it has none.
+ */
+/**
+ * A computer's own page, below its header: what it is (the sidebar card's OS, CPU, RAM, GPU and disk, w8985), then its
+ * sandboxes, each a link to its own page, with a way to make one where it has room. `empty` stands in for the list
+ * under the same heading when it has none.
+ */
+export function ComputerPlaces({ app, machineId, empty, onNewSandbox }: { app: AppState; machineId: string; empty: ReactNode; onNewSandbox?: () => void }) {
+  const now = useNow(15_000);
+  const c = fleetFor(app).find((x) => (x.machine ?? x.daemon)?.id === machineId);
+  const none = !c || c.sandboxes.length + (c.lights?.length ?? 0) === 0;
+  const room = !!c && c.online && !!onNewSandbox && c.sandboxLimit !== undefined && c.sandboxes.length < c.sandboxLimit;
+  return (
+    <>
+      {c && <ComputerFacts c={c} health={c.host ? app.host?.health : undefined} now={now} />}
+      <section className="machine-places" data-testid={none ? undefined : 'machine-places'} aria-label="Sandboxes">
+        <h3 className="section-head machine-places-head">
+          <span>Sandboxes</span>
+          {c && !none && (
+            <span className="machine-places-cap" title={capacityHint(c)} data-testid="machine-capacity">
+              {placesLine(c)}
+            </span>
+          )}
+          {room && (
+            <button className="btn btn-ghost btn-sm machine-places-add" onClick={onNewSandbox} data-testid="machine-new-sandbox" title={`Make a sandbox on ${c!.name}: a worktree of its main clone`}>
+              <Icon name="plus" size={13} /> New sandbox
+            </button>
+          )}
+        </h3>
+        {none ? empty : <Places c={c!} viewer={viewerOf(app)} now={now} sel={{}} variant="board" go={navigate} rows />}
+      </section>
+    </>
+  );
+}
+
+/** "Windows · AMD Ryzen 9 9950X, 32 cores · 64 GB RAM · RTX 4090 · 2 TB disk", then the sidebar's meters. */
+function ComputerFacts({ c, health, now }: { c: FleetComputer; health?: HostHealth; now: number }) {
+  const s = c.stats;
+  const facts = [
+    osName(c.platform),
+    s?.cpuModel && `${s.cpuModel}${s.cpuCount ? `, ${s.cpuCount} cores` : ''}`,
+    s?.memTotalBytes && `${fmtBytes(s.memTotalBytes)} RAM`,
+    s?.gpu?.name,
+    s?.diskTotalBytes && `${fmtBytes(s.diskTotalBytes)} disk`,
+  ].filter(Boolean);
+  return (
+    <div className="machine-facts" data-testid="machine-facts">
+      <span className="machine-facts-text">{facts.join(' · ')}</span>
+      {/* Offline, the header already says since when: the meters' "offline · seen 11h ago" would say it again. */}
+      {s && <Meters c={c} health={health} now={now} />}
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------- the sidebar's groups
@@ -551,24 +630,31 @@ ${disksHint(m)}` }] : []),
 
 // ---------------------------------------------------------------- the Overview board
 
-export function OverviewBoard({ app }: { app: AppState }) {
-  const keep = useKeepScroll('overview');
-  const keepCards = useKeepScroll('overview:workers');
+export function OverviewBoard({ app, scope = 'project', initialMode, onNewMachine }: { app: AppState; scope?: LedgerScope; initialMode?: OverviewMode; onNewMachine?: () => void }) {
+  const isPortal = scope === 'portal';
+  const keep = useKeepScroll(isPortal ? 'portal:overview' : 'overview');
+  const keepCards = useKeepScroll(isPortal ? 'portal:workers' : 'overview:workers');
   const now = useNow(15_000);
   const fleet = fleetFor(app);
   const live = fleet.reduce((n, c) => n + c.live, 0);
   const busy = fleet.reduce((n, c) => n + c.busy, 0);
   const waiting = useAttention(app).length;
-  // The machine view, or one card per worker (w1837); remembered in this browser.
-  const [mode, setModeState] = useState<OverviewMode>(() => readMode(lsGet(OVERVIEW_MODE_KEY)));
+  // The machine view, or one card per worker (w1837); remembered in this browser unless the route names one.
+  const [mode, setModeState] = useState<OverviewMode>(() => initialMode ?? readMode(lsGet(OVERVIEW_MODE_KEY)));
+  useEffect(() => {
+    if (initialMode) setModeState(initialMode);
+  }, [initialMode]);
   const setMode = (m: OverviewMode) => {
     setModeState(m);
     lsSet(OVERVIEW_MODE_KEY, writeMode(m));
   };
-  const cards = useWorkerCards(app, fleet, now, mode === 'workers');
+  const all = useWorkerCards(app, fleet, now, mode === 'workers');
+  // w8997 / w9008: scope worker cards to the portal ledger in All projects, and the project ledger in a project tab.
+  const portalViews = usePortalViews();
+  const cards = useMemo(() => (portalViews || isPortal ? scopeCards(all, app.work, scope) : all), [portalViews, isPortal, scope, all, app.work]);
   const go = (r: Route) => navigate(r);
   return (
-    <section className="overview" data-testid="overview" data-mode={mode}>
+    <section className={`overview${isPortal ? ' overview-portal' : ''}`} data-testid={isPortal && mode === 'workers' ? 'portal-workers' : 'overview'} data-mode={mode}>
       <header className="page-head">
         <DrawerButton />
         <span className="page-title">Overview</span>
@@ -576,17 +662,27 @@ export function OverviewBoard({ app }: { app: AppState }) {
           {mode === 'workers' ? cardsSummary(cards) : `${live} ${live === 1 ? 'agent' : 'agents'} live · ${busy} busy${waiting ? ` · ${waiting} waiting on you` : ''}`}
         </span>
         <span className="spacer" />
+        {isPortal && mode === 'machines' && onNewMachine && (
+          <button type="button" className="btn btn-sm btn-outline" data-testid="portal-add-machine" onClick={onNewMachine}>
+            Add a computer
+          </button>
+        )}
         <span className="ov-mode" role="group" aria-label="Show the Overview by" data-testid="overview-mode">
           {(['machines', 'workers'] as const).map((m) => (
-            <button key={m} type="button" className={`ov-mode-btn${mode === m ? ' on' : ''}`} aria-pressed={mode === m} onClick={() => setMode(m)} title={m === 'machines' ? 'One column per machine, with its sandboxes' : 'One card per worker: what it is doing and where'} data-testid={`overview-mode-${m}`}>
-              {m === 'machines' ? 'Machines' : 'Workers'}
+            <button key={m} type="button" className={`ov-mode-btn${mode === m ? ' on' : ''}`} aria-pressed={mode === m} onClick={() => setMode(m)} title={m === 'machines' ? 'One column per computer, with its sandboxes' : 'One card per worker: what it is doing and where'} data-testid={`overview-mode-${m}`}>
+              {m === 'machines' ? 'Computers' : 'Workers'}
             </button>
           ))}
         </span>
-        <AttentionButton />
+        <AttentionButton portal={isPortal} />
       </header>
       {mode === 'workers' ? (
-        <WorkerBoard cards={cards} now={now} scrollRef={keepCards} />
+        <WorkerBoard
+          cards={cards}
+          now={now}
+          scrollRef={keepCards}
+          empty={isPortal ? "No worker is on Ryding Factory's own requests now. Ask the All projects chat for work on Ryding Factory and its workers show here." : undefined}
+        />
       ) : (
         <div className="board" ref={keep}>
           {fleet.map((c) => (

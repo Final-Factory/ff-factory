@@ -8,7 +8,8 @@
 // password, so none passes through a chat. It is written to data/password-link-<username>.txt (0600), never printed:
 // the output names the file and the token's last 4 characters. A new link replaces the login's earlier one.
 // w8913 (docs/multi-project.md §3.2): --admin / --no-admin set the portal's admin, and --projects
-// "final-factory=owner,wingman=member" sets the projects a login may enter ("" for none); both keep the password.
+// "final-factory=owner,wingman=member" sets the projects a login may enter ("" for none); w8944: --portal / --no-portal
+// set whether it manages the portal (the hub's vault, devices, Portal settings). All keep the password.
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -19,11 +20,11 @@ import type { UserRole } from '../shared/types.ts';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { name: { type: 'string' }, role: { type: 'string' }, 'keep-password': { type: 'boolean' }, link: { type: 'boolean' }, hours: { type: 'string' }, admin: { type: 'boolean' }, 'no-admin': { type: 'boolean' }, projects: { type: 'string' } },
+  options: { name: { type: 'string' }, role: { type: 'string' }, 'keep-password': { type: 'boolean' }, link: { type: 'boolean' }, hours: { type: 'string' }, admin: { type: 'boolean' }, 'no-admin': { type: 'boolean' }, portal: { type: 'boolean' }, 'no-portal': { type: 'boolean' }, projects: { type: 'string' } },
 });
 const username = positionals[0];
 if (!username || (values.role !== undefined && values.role !== 'owner' && values.role !== 'member')) {
-  console.error('usage: node server/user.ts <username> [--name "Display Name"] [--role owner|member] [--keep-password | --link [--hours N]] | --admin | --no-admin | --projects "id=role,..."');
+  console.error('usage: node server/user.ts <username> [--name "Display Name"] [--role owner|member] [--keep-password | --link [--hours N]] | --admin | --no-admin | --portal | --no-portal | --projects "id=role,..."');
   process.exit(2);
 }
 const profile = { displayName: values.name, role: values.role as UserRole | undefined };
@@ -41,11 +42,16 @@ function parseProjects(v: string): Record<string, UserRole> {
 }
 const say = (u: string) => {
   const a = auth.account(u)!;
-  return `${u} ("${a.displayName}")${a.admin ? ', admin' : ''}, projects ${Object.entries(a.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'none'}`;
+  return `${u} ("${a.displayName}")${a.admin ? ', admin' : ''}${a.portal ? ', portal owner' : ''}, projects ${Object.entries(a.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'none'}`;
 };
-if (values.admin || values['no-admin'] || values.projects !== undefined) {
+if (values.admin || values['no-admin'] || values.portal || values['no-portal'] || values.projects !== undefined) {
   if (values.admin && values['no-admin']) throw new Error('--admin or --no-admin, not both');
-  auth.setGrants(username, { ...(values.admin ? { admin: true } : values['no-admin'] ? { admin: false } : {}), ...(values.projects !== undefined ? { projects: parseProjects(values.projects) } : {}) });
+  if (values.portal && values['no-portal']) throw new Error('--portal or --no-portal, not both');
+  auth.setGrants(username, {
+    ...(values.admin ? { admin: true } : values['no-admin'] ? { admin: false } : {}),
+    ...(values.portal ? { portal: true } : values['no-portal'] ? { portal: false } : {}),
+    ...(values.projects !== undefined ? { projects: parseProjects(values.projects) } : {}),
+  });
   console.log(`saved ${say(username)}; password and sessions unchanged`);
 } else if (values.link) {
   const hours = values.hours === undefined ? 24 : Number(values.hours);

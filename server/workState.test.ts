@@ -713,3 +713,17 @@ test("w1841 (e): a worker waiting on files from another request's worker is Bloc
   assert.match(l.why, /^b45c63e0 waits on w1761: "w1818: still open: needs the w1761 Calculations window stills/);
   assert.equal(one(w, [s], [item('w1761', { status: 'done' })])?.state, 'stalled', 'a closed request is no blocker');
 });
+
+test('w9032 (w8486): a request blocked only on another request since its worker last said it waits on a person is Blocked on that request, not Waiting on the person', () => {
+  const report = 'w8486: still open: waiting on lothsahn to pick the layout';
+  const d = session('d', { status: 'idle', lastResult: report, lastResultAt: ago(3), lastActivityAt: ago(3) });
+  const free = item('w8486', { sessionIds: ['d'], requestedBy: LOTH, requesters: [LOTH] });
+  assert.equal(one(free, [d])?.state, 'waiting', 'without the gate it waits on lothsahn');
+  const child = item('w8965', { status: 'active' });
+  const gated = item('w8486', { sessionIds: ['d'], requestedBy: LOTH, requesters: [LOTH], status: 'blocked', blocked: { kind: 'request', ref: 'w8965', what: 'w8965 first', at: ago(1), by: 'w8486' } });
+  const l = one(gated, [d], [child]);
+  assert.equal(l?.state, 'blocked', String(l?.why));
+  // A report written after the gate still counts: the worker asks a person anew.
+  const later = one(gated, [{ ...d, lastResultAt: ago(0.5), lastActivityAt: ago(0.5) }], [child]);
+  assert.equal(later?.state, 'waiting', String(later?.why));
+});

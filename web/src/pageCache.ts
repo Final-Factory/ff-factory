@@ -7,8 +7,8 @@ const DB = 'ff-page';
 const STORE = 'cache';
 // w8913 (F9): each project's page keeps its own copy (`last@wingman`); Final Factory's key is unchanged.
 const NAME = 'last';
-/** This page's key, read at each call: a tab switch moves the page to another project's copy. */
-const key = () => storeKey(NAME);
+/** This page's key, read at each call: a tab switch moves the page to another project's copy. `project`: another tab's. */
+const key = (project?: string) => storeKey(NAME, project);
 
 let db: Promise<IDBDatabase> | undefined;
 
@@ -24,13 +24,13 @@ function open(): Promise<IDBDatabase> {
   return db;
 }
 
-/** The saved copy, or undefined (none, unreadable, or not read within `waitMs`). */
-export async function readPageCache(waitMs: number): Promise<unknown> {
+/** The saved copy (this page's, or `project`'s: w8913 reads the other tabs' ahead), or undefined (none, unreadable, or not read within `waitMs`). */
+export async function readPageCache(waitMs: number, project?: string): Promise<unknown> {
   try {
     const read = open().then(
       (d) =>
         new Promise<unknown>((resolve, reject) => {
-          const req = d.transaction(STORE, 'readonly').objectStore(STORE).get(key());
+          const req = d.transaction(STORE, 'readonly').objectStore(STORE).get(key(project));
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => reject(req.error);
         }),

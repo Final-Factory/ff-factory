@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import type { AppState, SessionInfo } from '../shared/types.ts';
 import { appState, expect, go, isMobile, settle, signIn, test, uniq, useTool } from './fixtures.ts';
 
@@ -183,12 +183,14 @@ test('the Spend tab says so in one line where a section has nothing to show, and
   // The shared server's spend varies with the tests run before this one: the report is the server's own with these lists
   // emptied, then (for another period) with one row in each.
   let rows = false;
+  let single = false;
   const tok = { in: 10, out: 20, cr: 30, cw: 40, usd: 1.5 };
   await page.route('**/api/spend/report*', async (route) => {
     const res = await route.fetch();
     const reply = await res.json();
     Object.assign(reply.report, {
-      models: rows ? { 'claude-opus-5-5': tok } : {},
+      models: single ? { 'claude-opus-5-5': tok } : rows ? { 'claude-opus-5-5': tok, 'claude-sonnet-5-5': { ...tok, usd: 0.5 } } : {},
+      ...(single ? { total: tok } : {}),
       top: rows ? [{ id: 'w1', title: 'A request that spent', kind: 'fix', usd: 1.5, tokens: tok, coordination: { usd: 0, tokens: tok, by: [] }, estimatedUsd: 0, sessions: 1, closed: false, cats: [] }] : [],
       kinds: rows ? [{ kind: 'fix', usd: 1.5, requests: 1, avg: 1.5, coordination: 0 }] : [],
       where: [],
@@ -219,8 +221,15 @@ test('the Spend tab says so in one line where a section has nothing to show, and
   await expect(under('By kind of work')).toContainText('fix');
   await expect(tab.locator('.spend-none')).toHaveCount(1); // the context readings' line: still none
   // A bar keeps its width beside a long note: in the pane beside the chat it had shrunk to nothing.
-  const bar = await under('By model').locator('.spend-bar').boundingBox();
+  const bar = await under('By model').locator('.spend-bar').first().boundingBox();
   expect(bar!.width).toBeGreaterThanOrEqual(59);
+
+  // w8984: one model that is all of the spend is one line that says so, not a full bar that reads like the next one.
+  single = true;
+  await period.selectOption('7');
+  await expect(under('By model')).toHaveClass(/spend-all/);
+  await expect(under('By model')).toContainText('All of it: Opus 5.5');
+  await expect(under('By model').locator('.spend-bar')).toHaveCount(0);
 });
 
 test.describe('with nothing waiting on anyone', () => {
@@ -258,10 +267,13 @@ test.describe('with nothing waiting on anyone', () => {
     await page.goto('/#/dispatcher/waiting');
     const tab = page.getByTestId('waiting-tab');
     const title = tab.getByTestId('waiting-summary');
-    await expect(title).toHaveText('Nothing waits on input');
+    await expect(title).toBeVisible();
+    const shots = process.env.WAITING_SHOTS; // stills for a design review (w8983)
+    if (shots) await page.screenshot({ path: `${shots}/empty-tab-${isMobile(page) ? 'phone' : 'desktop'}.png` });
+    await expect(title).toHaveText('Nothing waits on you');
     await expect(tab).toHaveClass(/wp-empty/);
     await expect(tab.locator('.wp-empty-icon')).toBeVisible();
-    await expect(tab.locator('p')).toHaveText(['Questions and approvals that wait on a person show here, yours first.']);
+    await expect(tab.locator('p')).toHaveText(['Questions, approvals and permission prompts land here the moment an agent asks.']);
     // One state: no summary line over a heading with a zero and a second "nothing" line.
     await expect(tab.locator('h3')).toHaveCount(0);
     // In the middle of the tab, across and down.
@@ -271,5 +283,16 @@ test.describe('with nothing waiting on anyone', () => {
     const down = (at.y + at.height / 2 - box.y) / box.height;
     expect(down).toBeGreaterThan(0.3);
     expect(down).toBeLessThan(0.7);
+    // w8983 item 8: the Waiting on you panel says the same words under the same green check.
+    const mark = async (el: Locator) => el.locator('.wp-empty-icon').evaluate((e) => [getComputedStyle(e).backgroundColor, getComputedStyle(e).color, e.querySelector('svg') !== null]);
+    const tabMark = await mark(tab);
+    const tabNote = await tab.locator('p').allTextContents();
+    await page.goto('/#/waiting');
+    const panel = page.getByTestId('wp-empty');
+    await expect(panel).toBeVisible();
+    if (shots) await page.screenshot({ path: `${shots}/empty-panel-${isMobile(page) ? 'phone' : 'desktop'}.png` });
+    await expect(panel.locator('strong')).toHaveText('Nothing waits on you');
+    await expect(panel.locator('p')).toHaveText(tabNote);
+    expect(await mark(panel)).toEqual(tabMark);
   });
 });

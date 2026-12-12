@@ -69,9 +69,9 @@ if [ "${#problems[@]}" = 0 ]; then
   else
     bad "data/vault.json is not in the backup"
   fi
-  # One project cell (w8913): the first in the archive, checked as the hub is, with its own key.
-  cell=$(find "$scratch/projects" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort | head -n 1)
-  if [ -n "$cell" ]; then
+  # Every project cell in the archive (w8913/w8946), checked as the hub is, with its own key.
+  while IFS= read -r cell; do
+    [ -n "$cell" ] || continue
     cd_=$scratch/projects/$cell
     if jq -e '.cellMode.project' "$cd_/config/config.json" >/dev/null 2>&1; then ok "cell $cell: config.json parses"; else bad "cell $cell: config/config.json is missing, does not parse or is not a cell's"; fi
     nj=0 badj=()
@@ -80,6 +80,13 @@ if [ "${#problems[@]}" = 0 ]; then
       jq -e . "$f" >/dev/null 2>&1 || badj+=("${f#"$scratch"/}")
     done < <(find "$cd_/data" -maxdepth 1 -name '*.json' -print0 2>/dev/null)
     if [ "${#badj[@]}" = 0 ]; then ok "cell $cell: $nj data/*.json files parse"; else bad "cell $cell: these do not parse: ${badj[*]}"; fi
+    if [ -f "$cd_/data/state.json" ]; then
+      if jq -e '.sessions | type == "object" or type == "array"' "$cd_/data/state.json" >/dev/null 2>&1; then
+        ok "cell $cell: data/state.json holds $(jq '.sessions | length' "$cd_/data/state.json") sessions"
+      else
+        bad "cell $cell: data/state.json holds no sessions list"
+      fi
+    fi
     if [ -f "$cd_/data/vault.json" ]; then
       if [ ! -s "$FFF_CELLS_ETC/$cell/vault.key" ]; then
         bad "cell $cell: its vault copy is there, but this VM has no key for it ($FFF_CELLS_ETC/$cell/vault.key)"
@@ -89,7 +96,7 @@ if [ "${#problems[@]}" = 0 ]; then
         bad "cell $cell: the vault copy: $(tail -n 1 <<<"$v" | cut -c1-200)"
       fi
     fi
-  fi
+  done < <(find "$scratch/projects" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort)
   # The hub's key and every cell's: by name, and by content (a file of a key's size with its hash).
   kname=$(find "$scratch" \( -name 'vault.key*' -o -name 'vault-key*' \) -print -quit)
   kcopy=""

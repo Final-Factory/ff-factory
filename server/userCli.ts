@@ -36,7 +36,7 @@ import { LOGIN_DELETE_DIR, type LoginDeleteAnswer } from './loginDelete.ts';
 import { DEVICE_COOKIE, Devices, newDeviceId } from './devices.ts';
 import { Projects } from './projects.ts';
 import { liveScript, runLive } from './liveBrowser.ts';
-import { PROBE_STILLS_DIR, type ProbeStillsAnswer, type ProbeStillsRequest } from './probeStills.ts';
+import { PROBE_STILLS_DIR, stillsWaitSeconds, type ProbeStillsAnswer, type ProbeStillsRequest } from './probeStills.ts';
 import { describeProbe, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
 
 const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN [--owner] [--browser NAME] | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
@@ -66,7 +66,9 @@ if (sub === 'list') {
   const more = (u: (typeof all)[number]) => {
     const keys = Object.keys(u.projects);
     const plain = !u.admin && keys.length === 1 && keys[0] === 'final-factory';
-    return plain ? '' : `${u.admin ? ' [admin]' : ''} [${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'no projects'}]`;
+    // w8944: the portal grant (the admin always holds it).
+    const portal = u.portal && !u.admin ? ' [portal]' : '';
+    return plain ? portal : `${u.admin ? ' [admin]' : ''}${portal} [${Object.entries(u.projects).map(([k, v]) => `${k}=${v}`).join(',') || 'no projects'}]`;
   };
   console.log(all.length ? all.map((u) => `${u.userId.padEnd(24)} ${(u.projects['final-factory'] ?? '-').padEnd(7)} ${u.displayName}${more(u)}`).join('\n') : 'no logins');
 } else if (sub === 'delete') {
@@ -171,7 +173,7 @@ if (sub === 'list') {
   let failed: string | undefined;
   try {
     const password = randomBytes(24).toString('base64url');
-    await auth.setUser(name, password, { displayName: 'w8913 probe', probe: true }, { projects: Object.fromEntries(ids.map((id) => [id, id === owner ? ('owner' as const) : ('member' as const)])) });
+    await auth.setUser(name, password, { displayName: 'w8913 probe', probe: true }, { ...(owner === HUB_PROJECT ? { portal: true } : {}), projects: Object.fromEntries(ids.map((id) => [id, id === owner ? ('owner' as const) : ('member' as const)])) });
     const devices = new Devices(cfg.dataDir);
     // w8939: an owner probe's browser is approved here before it signs in, so owner device approval neither holds it
     // nor tells the owners; the record goes with the login.
@@ -223,12 +225,13 @@ async function handStills(id: string, files: string[], by: string): Promise<stri
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(request), { mode: 0o600 });
   fs.renameSync(`${file}.tmp`, file);
   const result = path.join(dir, `${id}.result.json`);
-  const until = Date.now() + waitSeconds * 1000;
+  const wait = stillsWaitSeconds(waitSeconds, files.length);
+  const until = Date.now() + wait * 1000;
   while (!fs.existsSync(result) && Date.now() < until) await new Promise((r) => setTimeout(r, 250));
   if (!fs.existsSync(result)) {
     fs.rmSync(file, { force: true });
     fs.rmSync(path.join(dir, id), { recursive: true, force: true });
-    return [`stills: the portal did not take them in ${waitSeconds} s (fffctl status)`];
+    return [`stills: the portal did not take them in ${wait} s (fffctl status)`];
   }
   const answer = JSON.parse(fs.readFileSync(result, 'utf8')) as ProbeStillsAnswer;
   fs.rmSync(result, { force: true });

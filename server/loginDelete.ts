@@ -27,6 +27,8 @@ export interface LoginDeleteDeps {
   putSettings(patch: Partial<AppSettings>): void;
   /** The person's own orchestrator session, if they have one (Orchestrators.personalOf). */
   personalOf(userId: string): { id: string; status: string } | undefined;
+  /** w8945: their portal orchestrator, if they have one (Orchestrators.personalOf with portal). */
+  portalOf?(userId: string): { id: string; status: string } | undefined;
   /** Remove a session: stops its process, drops it and its transcript (SessionManager.remove). */
   removeSession(id: string): void;
   /** The endpoints of the login's push subscriptions, and how to drop one (Notifier). */
@@ -35,6 +37,8 @@ export interface LoginDeleteDeps {
   /** The memory root and the login's memory folder (memoryDirFor, not made). */
   memoryRoot: string;
   memoryDir(userId: string): string;
+  /** w8945: their portal orchestrator's memory folder (memoryDirFor with portal, not made). */
+  portalMemoryDir?(userId: string): string;
   now?: () => Date;
 }
 
@@ -101,6 +105,8 @@ export function deleteLogin(d: LoginDeleteDeps, r: LoginDeleteRequest): LoginDel
   // The orchestrator first: its process stops before the login it runs for goes.
   const orch = d.personalOf(r.user);
   if (orch) d.removeSession(orch.id);
+  const portalOrch = d.portalOf?.(r.user);
+  if (portalOrch) d.removeSession(portalOrch.id);
   const { keys, sessions, devices } = d.auth.deleteUser(r.user);
 
   const s = d.settings();
@@ -120,7 +126,9 @@ export function deleteLogin(d: LoginDeleteDeps, r: LoginDeleteRequest): LoginDel
   const push = d.pushEndpoints(r.user);
   for (const e of push) d.unsubscribe(e);
 
-  const { files, trash } = trashMemory(d.memoryRoot, d.memoryDir(r.user), (d.now ?? (() => new Date()))());
+  const { files: own, trash } = trashMemory(d.memoryRoot, d.memoryDir(r.user), (d.now ?? (() => new Date()))());
+  // w8945: and their portal orchestrator's memory, the same way.
+  const files = own + (d.portalMemoryDir ? trashMemory(d.memoryRoot, d.portalMemoryDir(r.user), (d.now ?? (() => new Date()))()).files : 0);
   const out: LoginDeleted = {
     user: r.user,
     displayName: info.displayName,

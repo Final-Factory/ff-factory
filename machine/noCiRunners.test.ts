@@ -167,7 +167,7 @@ test('daemon.ts: every runner start route and the look are gated by the ban (w84
   // RunnerAdopt is built only when offered (offered is false for a banned machine)
   assert.match(src, /RunnerAdopt\.offered\(cfg\.id\)\) \{\s*this\.runnerAdopter = new RunnerAdopt/);
   // the look on its timers
-  assert.match(src, /if \(real && noCiRunnersWhy\(cfg\.id\)\) \{\s*this\.noCiRunners = new NoCiRunners/);
+  assert.match(src, /if \((?:real|machineReal) && noCiRunnersWhy\(cfg\.id\)\) \{\s*this\.noCiRunners = new NoCiRunners/);
   assert.match(src, /timer noCiRunners\.first[\s\S]{0,200}timer noCiRunners\.tick/);
 });
 

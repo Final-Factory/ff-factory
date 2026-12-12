@@ -322,6 +322,11 @@ test('w5616: installFixture adds a fetched fixture under its name, never over an
   const src = path.join(inbox, NAME);
   fs.writeFileSync(src, SAVE);
   const dir = fixturesDir(root);
+  // A GitHub Windows runner's temp folder is on C:, which installFixture never writes (w8914: the nightly whole-suite run).
+  if (onDriveC(root)) {
+    assert.equal((await installFixture(root, src, NAME, sha(SAVE))).state, 'skipped');
+    return;
+  }
   // no folder yet: made, file added
   assert.deepEqual(await installFixture(root, src, NAME, sha(SAVE)), { state: 'installed', file: path.join(dir, NAME) });
   assert.deepEqual(fs.readFileSync(path.join(dir, NAME)), SAVE);

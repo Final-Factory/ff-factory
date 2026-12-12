@@ -12,10 +12,19 @@ A portal can run some or all of its agents on Google's Antigravity CLI (`agy`, G
 
 That runs every role on agy. You can also set roles one by one: `{ "orchestrator": "agy", "dispatcher": "agy", "ops": "claude", "workers": "agy", "standing": "claude" }`. A role left out stays on Claude, and so does a missing `agentProvider`. A bad value stops the portal at start with the reason (config.ts `checkProviderConfig`).
 
+## One worker on agy (w8946)
+
+A single worker can run on agy on a portal whose workers otherwise run on Claude. Start it with a Gemini model: `start_agent` with `model: "gemini-4-neon"` and `effort` (an orchestrator gives `model_reason: "asked: <the person's words>"`, as for any model other than the default). Ben, 2026-12-10: "please use neon high to plan for the final factory cell work, and neon medium to implement".
+
+- **Which runtime.** A worker whose model is `gemini-…` (workerModel.ts `isGeminiModel`) runs on agy with its person's Antigravity sign-in, whatever `agentProvider` says for workers (secrets.ts `machineRunEnv`, `geminiModel`). Every other worker stays as before.
+- **The model.** The worker's own model wins over the person's Gemini pick in Settings (`FF_AGY_MODEL`), which is for runs that name none. The model is pinned (a person asked for it), so a change of their default model leaves the worker alone.
+- **The effort.** The worker's effort (`low`, `medium`, `high`, `xhigh`, `max`) is set as agy's thought level: the ACP session config option of category `thought_level` (https://agentclientprotocol.com/protocol/session-config-options), via `session/set_config_option` (agyQuery.ts `thoughtLevelFor`). The value of the same name is taken; `xhigh` and `max` take the highest level agy offers and `low` the lowest. The session's stderr says which level it set, or that agy offered none. `agy --effort` (low, medium, high, xhigh, max) is the same setting for the interactive CLI; `agy acp` has no such flag.
+- **What does not carry over** is the list below, as for any agy run, and the model and effort are fixed at the start: a message to the worker cannot change them.
+
 ## Where the sign-in comes from
 
-- **Which entry.** A run on agy takes the Antigravity sign-in of the person it runs for (docs/vault.md section 16, kind `antigravity`). That is the entry they own; if they have none, an entry shared with anyone. The person is the same one whose Claude pool would have paid: the requester, the token user, or the system payer for the dispatcher. With no such entry, the start fails and gives the reason. It never falls back to Claude or to another person's sign-in.
-- **How it travels.** The entry goes into the run's environment as `FF_AGY_BUNDLE`. A machine's daemon masks it like any vault secret. The session restores it into a private temp folder (mode 0600) and starts `agy acp --gemini-dir <that folder>/.gemini`. agy and its tools never get `FF_AGY_BUNDLE`, and they get no Claude credential.
+- **Which entry.** A run on agy takes the Antigravity sign-in of the pool that would have paid on Claude (docs/vault.md section 16, kind `antigravity`): the entry owned by the person whose pool the run's person's pool setting names (their own unless they picked another's, w1717), else an entry shared with anyone. The run's person is the requester, the token user, or the system payer for the dispatcher; a dispatcher on `pool:<login>` takes that person's own. So Scott, whose pool setting names Ben's pool, runs on Ben's sign-in (ben, 2026-12-10: "scott can make requests through his orchestrator into my machines, thats the whole point"), and a person whose setting names their own pool gets no one else's. On a project cell the setting is the cell's own: the hub does not send it. With no such entry, the start fails and gives the reason. It never falls back to Claude or to another person's sign-in.
+- **How it travels.** The entry goes into the run's environment as `FF_AGY_BUNDLE`. A machine's daemon masks it like any vault secret. The session restores it into a private temp folder (mode 0600) and starts `agy acp --gemini-dir <that folder>/.gemini`. It never passes `--app-data-dir`: agy 1.5.23 takes that as a folder name inside `--gemini-dir` (default `antigravity-cli`) and refuses an absolute path ("must not be absolute", w8946). agy and its tools never get `FF_AGY_BUNDLE`, and they get no Claude credential.
 - **HOME is not changed.** git, gh, uv and the rest keep their own settings.
 - **The model.** Each person's Gemini model choice in Settings (`FF_AGY_MODEL`) is set with ACP `session/set_model`. With no choice, agy uses its default, Gemini 4 Neon.
 - **The agy binary.** Machines run their pinned agy from PATH (machine/sharedCaches.ts `pinnedAgy`). A portal downloads its own pinned copy at start when any role is on agy (agyAccounts.ts `AgyRunner`). A start before that download finishes waits about a minute.
@@ -31,7 +40,7 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 | each message | `session/prompt` |
 | words streamed into the chat | `agent_message_chunk` → text deltas and an assistant message; `agent_thought_chunk` → thinking |
 | tool calls in the transcript | `tool_call` / `tool_call_update` → tool_use and tool_result |
-| permission, guards and fences | `session/request_permission` → the PreToolUse hooks, then canUseTool; allow or reject is sent back |
+| permission, guards and fences | `session/request_permission` → the PreToolUse hooks, then the session's own rules as Claude Code applies them (disallowedTools refused; bypassPermissions, allowedTools and acceptEdits edits allowed), then canUseTool; allow or reject is sent back. agy's MCP title `Run mcp_<server>_<tool>` is seen as `mcp__<server>__<tool>` (w8946) |
 | Stop / interrupt | `session/cancel`: no result for that turn, and the next message runs |
 | the portal's MCP tools (mcp__machine__*) | in-process servers become stdio servers through server/agyMcpRelay.mjs and a loopback socket with a one-time key; stdio and http servers pass through as they are |
 | context meter | `usage_update` (used / size) |
@@ -41,14 +50,33 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 - **Reads are not asked about.** agy's default mode (`toolPermission: request-review`) asks only before writes, shell commands, web access and MCP tools. So the portal's read fences (secretGuard on Read) do not see agy's own file reads. agy's own rule still applies: it does not read outside the workspace (`allowNonWorkspaceAccess` is false by default), and shell commands, the usual way out, are guarded.
 - **A refusal's reason.** ACP has no field for it. agy learns only that the tool was rejected. The reason is shown in the portal's transcript.
 - **Claude Code's transcript file.** agy keeps its own. There is no transcript seal (w5563), no tool-schema refresh on resume (w2626), and no rebuild of the tally from a Claude transcript. The portal's own transcript of the chat is kept as usual.
-- **Tokens and cost.** ACP reports context size and, when it has one, a cost. It reports no per-turn input/output counts. A Google AI plan has a quota, not a price per token, so spend shows US$0 and no tokens. The quota is read with `agy usage` by the daily sign-in check (agyAccounts.ts).
+- **Tokens and cost.** ACP reports context size and, when it has one, a cost. It reports no per-turn input/output counts. A Google AI plan has a quota, not a price per token, so spend shows US$0 and no tokens. The quota is read with `agy usage` by the daily sign-in check (agyAccounts.ts) and shown on the usage sheet (w9018, docs/vault.md section 16).
 - **Rate limits.** agy sends no `rate_limit_event`, so the token switch and pool caps do not apply to agy runs. When agy refuses for quota, the turn ends in an error with agy's words.
 - **Claude Code only features.**
   - Subagents (Task)
   - Claude Code plugin subagents and hooks. A plugin's skills do reach agy when its marketplace ships an Antigravity plugin list (below). In the repo agy reads `AGENTS.md`/`GEMINI.md` (not `CLAUDE.md`) and `.agents/skills/`.
-  - Permission modes such as plan or acceptEdits
+  - Plan mode (bypassPermissions, acceptEdits and the allowed and disallowed tools do apply, w8946)
   - Hooks other than PreToolUse, such as the PostToolUse nudges (temp-folder size, read chains)
 - **The account meters.** An agy session's account is `agy:<hash of its sign-in>`. Claude's usage meters do not track it.
+
+## Coordinators on Neon (w8996)
+
+Ben, 2026-12-10: "I want Neon to be the orchestrator agent for everything, for every app in the portal… if new people join… they still are going to be using my Google Neon for their orchestrator chats." One setting per portal puts every coordinator on Gemini through agy: each person's orchestrator, the hub's All projects chat, and the dispatcher. A project cell is a portal of its own and takes the same two settings in its own config.
+
+```json
+"orchestrator": { "gemini": "neon", "agySignIn": "agy-ben" }
+```
+
+Both are set live with `set_app_config` (owners only): `orchestrator.gemini` is `neon`, `neon-xhigh`, a `gemini-…` model id, or `off`; `orchestrator.agySignIn` names the vault's Antigravity entry, in the forms `claudeAccounts` takes for a Claude pin (w9028): `vault:<entry name>`, `pool:<login>` (the oldest sign-in that person owns), or the bare entry name (`agy-ben`, the live value, read as `vault:agy-ben`). With no `agySignIn`, the system payer's own sign-in is taken. It is the same sign-in for every coordinator, whoever the chat is for: no pool setting or ownership split picks the Google account. A cell finds the entry by its name among the ones the hub lends it (docs/vault.md section 16), so the owner must allow lending to that cell.
+
+- **Moving onto agy and back.** FF Factory's 30-second account pass stops a coordinator between turns when the setting moves it (a chat line says so, w8996), and the next turn starts on the other runtime. Each runtime keeps its own conversation (SessionInfo `sdkSessionId` and `otherRuntimeSession`), so going back resumes where that runtime left off. A coordinator moves onto agy only once the portal's own agy is in place (server/index.ts `ensurePortalAgy`).
+- **Resume.** A coordinator's agy home is `data/agy-home/<session id>` and outlives a turn, so `session/resume` finds the conversation agy kept there. The sign-in files in it are removed at the end of each run and restored at the next start.
+- **The fall-back to Claude.** When agy cannot start (no usable sign-in, the CLI missing after the first ten minutes) or a turn fails in agy (an exhausted quota, a crash), the coordinator answers on Claude (`orchestrator.model`) for 30 minutes, or until the retry time agy gave, and then tries Gemini again (agents.ts `agyFellBack`). The chat says so in one line: "gemini-4-neon (the Antigravity CLI) failed for this chat: … It answers on Claude (opus) for now and tries gemini-4-neon again after HH:MM UTC (w8996)." The message the failed turn was answering is sent again on Claude, so the dispatcher's queue never stops. Just after the portal starts, a start waits for agy's download instead of falling back.
+- **The per-turn model.** The routine-turn model (w1158, docs/orchestrators.md) picks Claude models, so it is not applied on agy: every turn runs on the Gemini model.
+- **The memory folder.** agy is given the coordinator's memory folder as an extra workspace folder, and the first 200 lines of its `MEMORY.md` are added to the brief at each start (agents.ts `agyMemoryIndex`). Claude Code loads that index by itself; agy does not.
+- **Compaction.** `/compact [focus]` works on agy too (agyQuery.ts `compact`): agy writes a summary of the conversation in a hidden turn, a new agy conversation starts from that summary, and the chat shows the usual compaction line. If agy writes no summary, the old conversation is kept and the chat says the compaction failed.
+- **Tools.** A coordinator's tool list (`tools`) also limits agy's own tools: a tool outside it is refused before any hook runs.
+- **No prompt per portal-tool call (w8998).** agy asks the portal (`session/request_permission`) before every MCP call, and the portal answers it from the session's own `allowedTools`, as Claude Code does: a coordinator's allow `mcp__sandboxes`, so every `mcp__sandboxes__*` call runs unasked, after the PreToolUse guards. Before #2191 every such call went to canUseTool and a person's Allow card, one call at a time (Ben, 2026-12-10). Nothing is written into agy's profile and agy is not started with `--dangerously-skip-permissions` (agy 1.5.23 `agy acp --help`: "Auto-approve all tool permission requests"): that would also skip the portal's guards and `disallowedTools`, which Claude Code still applies to allowed tools.
 
 ## Skills from the Claude plugin marketplaces
 

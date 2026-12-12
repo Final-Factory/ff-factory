@@ -1,0 +1,1 @@
+- FF Factory has its own ledger at the hub: its requests (w8013, w8936, w8937 and the rest) moved there with their ids, notes, chats and timers, and each portal owner has an "FF Factory" chat in the All projects view that hears about them and files new portal work (w8945).

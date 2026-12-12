@@ -115,6 +115,12 @@ const withMachines = (l: WorkLive, workers: readonly Pick<SessionInfo, 'machineI
 export interface WorkLiveFacts {
   session: (id: string) => SessionInfo | undefined;
   /**
+   * w9032: the portal's people (user id and display name), so every waitsOn name is written one way: a report's "ben", a
+   * requester recorded as "ben" by a standing agent, and "Ben" are one person (lothsahn: "4 are waiting on Ben, and the ledger
+   * list shows 5"). Absent: names are only made to agree among themselves (canonicalPerson).
+   */
+  people?: readonly { userId: string; displayName: string }[];
+  /**
    * w5921: "the dispatcher is rate-limited on vault-ben-2 …abcd until 2026-11-26 08:00Z" while its turns end at once on Claude's
    * usage limit (server/tokenSwitch.ts dispatcherLimited); an undecided request names it as the reason. Absent: it is not.
    */
@@ -489,11 +495,16 @@ export function siblingWaitOf(line: string, siblings: readonly { id: string; nam
   return undefined;
 }
 
-/** w1841 (a): "waiting on BEAST's bench lock", "waits on the beast timed-run lock": the machine named, or '' for its own. */
-const BENCH_WAIT = /\b(?:waiting|waits|wait) (?:for|on) (?:the |a )?(?:(\w+)(?:'s)? )?(?:bench(?:[- ]lock| queue)|timed[- ]runs?(?:[- ]lock)?)\b/i;
+/**
+ * w1841 (a): "waiting on BEAST's bench lock", "waits on the beast timed-run lock", "waiting on the bench lock on beast": the
+ * machine named, or '' for its own. w9066: a wait on one timed run by its id ("waiting on timed run tr_bb9d7d3ff0 on
+ * lothdesktop", w8831's worker on beast, 2026-12-12) is a wait for that run's result, which FF Factory delivers by itself:
+ * no bench lock wait, and never one on the worker's own computer (it was told "beast's bench lock is free" five times).
+ */
+const BENCH_WAIT = /\b(?:waiting|waits|wait) (?:for|on) (?:the |a )?(?:(\w+)(?:'s)? )?(?:bench(?:[- ]lock| queue)|timed[- ]runs?(?:[- ]lock)?)\b(?! tr_)(?: on (?!(?:the|a|an|its|my|this|that)\b)(\w+))?/i;
 export function benchWaitOf(line: string): string | undefined {
   const m = BENCH_WAIT.exec(line);
-  return m ? (m[1] ?? '').toLowerCase() : undefined;
+  return m ? (m[1] ?? m[2] ?? '').toLowerCase() : undefined;
 }
 
 /** w1841 (d): "waiting on the orchestrator to run the two-machine check": a wait on the orchestrator or the dispatcher. */
@@ -853,7 +864,7 @@ export function handUpLive(w: Pick<WorkItem, 'handedUp' | 'requestedBy' | 'reque
   if (h.card) {
     return {
       state: 'waiting',
-      why: `${what} ${left === 1 ? 'is' : 'are'} still not filed: ${to.displayName} files ${them} or drops ${them} (w5577: a hand-up never files itself)`,
+      why: `${what} ${left === 1 ? 'is' : 'are'} still not filed: ${to.displayName} files ${them} or drops ${them}`,
       waitsOn: [to.displayName],
       worker: h.worker,
       handUpCard: true,
@@ -873,6 +884,8 @@ export function handUpLive(w: Pick<WorkItem, 'handedUp' | 'requestedBy' | 'reque
 
 /** w5577: the person a request's follow-ups were handed up to (WorkHandedUp.to), else its requester. */
 export function handUpPerson(w: Pick<WorkItem, 'handedUp' | 'requestedBy' | 'requesters'>): Requester {
+  // w9032: handed on (update_work question_for): theirs, whoever it was handed up to.
+  if (w.handedUp?.for) return w.handedUp.for;
   const to = w.handedUp?.to ?? [];
   return [w.requestedBy, ...w.requesters].find((r) => to.some((u) => u.toLowerCase() === r.userId.toLowerCase())) ?? w.requestedBy;
 }
@@ -1123,6 +1136,26 @@ export const AWAY_MOVE_SHOWN_MS = 60 * 60_000;
 
 /** A request's live state (list_work, the page), with its recent move off an away computer (w2544) said after why. */
 export function workLive(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string) => Holds): WorkLive | undefined {
+  const l = workLiveRaw(w, f, holdsFor);
+  if (!l?.waitsOn?.length) return l;
+  const on = [...new Set(l.waitsOn.map((n) => canonicalPerson(n, f.people, [w.requestedBy, ...w.requesters])))];
+  return on.length === l.waitsOn.length && on.every((n, i) => n === l.waitsOn![i]) ? l : { ...l, waitsOn: on };
+}
+
+/**
+ * w9032: a person's name as every count and filter writes it: the portal's display name for a name or user id that is one of
+ * its people's (any case), else that of a requester it names, capitalised as a display name is ("ben" → "Ben"). Anything
+ * else (a machine, "a reviewer", a player) as it was.
+ */
+export function canonicalPerson(name: string, people: readonly { userId: string; displayName: string }[] | undefined, requesters: readonly Requester[] = []): string {
+  const n = name.trim().toLowerCase();
+  const p = people?.find((x) => x.userId.toLowerCase() === n || x.displayName.toLowerCase() === n) ?? requesters.find((x) => x.userId.toLowerCase() === n || x.displayName.toLowerCase() === n);
+  if (!p) return name;
+  const shown = (people ? p.displayName : requesters.map((x) => x.displayName).find((d) => d.toLowerCase() === p.displayName.toLowerCase() && d !== d.toLowerCase())) ?? p.displayName;
+  return /^[a-z]/.test(shown) ? shown[0].toUpperCase() + shown.slice(1) : shown;
+}
+
+function workLiveRaw(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string) => Holds): WorkLive | undefined {
   const l = workLiveOf(w, f, holdsFor);
   const m = w.awayMove;
   if (!l || !m || f.now - Date.parse(m.at) > AWAY_MOVE_SHOWN_MS) return l;
@@ -1227,11 +1260,15 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // Its last report says a person must act (w691, the backstop): the check-in it set does not make it Working. A job
   // still running (CI, a build) does: work goes on meanwhile.
   const people = team;
+  // w9032 (w8486): blocked only on other requests since after a worker's report, that report's person-wait is spent: the
+  // request was handed on to wait for them (blocked_on, decide_work block), so it is Blocked, never Waiting on that person.
+  const gatedSince = w.status === 'blocked' && gates.length && gates.every((g) => g.kind === 'request') ? Math.max(...gates.map((g) => Date.parse(g.at) || 0)) : 0;
+  const spent = (s: SessionInfo) => gatedSince > 0 && reportAt(s) <= gatedSince;
   const said = mine
     .map((s) => ({ s, p: personWaitIn(s.lastResult, w.id, people) }))
     .find((x) => {
       // w1841: a line that waits on the reporter or a player is theirs (outsider, below), not a person's of the team.
-      if (!x.p || outsideWaitOf(x.p.line, people)) return false;
+      if (!x.p || outsideWaitOf(x.p.line, people) || spent(x.s)) return false;
       // w1812: the same line on another request this worker holds is the same question.
       const share = questionShareKey(reportWaitKey(x.s.id, x.p.line));
       const others = heldWith(x.s).filter((o) => {
@@ -1312,7 +1349,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   }
   if (coming) return withMachines({ state: 'working', why: `${coming.a.state === 'stopped' ? `${coming.s.id} stopped until its ${coming.a.resumes}` : `${coming.s.id} between turns: ${coming.a.waitsOn}`}${sharedWith([coming.s])}` }, [coming.s]);
 
-  const decide = serving.find((s) => asksAPerson(s.lastResult) && stands(reportAt(s), names(w.requesters), (s.lastResult ?? '').trim().slice(-600)));
+  const decide = serving.find((s) => !spent(s) && asksAPerson(s.lastResult) && stands(reportAt(s), names(w.requesters), (s.lastResult ?? '').trim().slice(-600)));
   if (decide) {
     const line = askingLine(decide.lastResult);
     return { state: 'waiting', why: `${decide.id} stopped asking for a decision${line ? `: "${line}"` : ''}`, waitsOn: names(w.requesters), worker: decide.id };

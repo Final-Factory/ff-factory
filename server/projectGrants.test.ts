@@ -3,14 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { Auth, HUB_PROJECT, projectRole } from './auth.ts';
 import { Projects } from './projects.ts';
+import { tmpDir } from './testTmp.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8913-'));
+const tmp = () => tmpDir('w8913-');
 const PW = 'correct horse battery staple';
 
 test('projectRole: a record holds the projects its map names, the admin every one, and a record without a map none', () => {
@@ -153,6 +153,7 @@ test('the hub gate: a login without the Final Factory grant reaches only its own
   await auth.setUser('scott', PW, { role: 'member' });
   auth.setGrants('ben', { admin: true });
   auth.setGrants('scott', { projects: { wingman: 'member' } });
+  auth.setGrants('loth', { portal: true }); // w8944: what the migration gave every Final Factory owner
 
   const home = path.join(base, 'home');
   fs.mkdirSync(home);
@@ -195,11 +196,16 @@ test('the hub gate: a login without the Final Factory grant reaches only its own
   const leaks: string[] = [];
   for (const r of routes) {
     // w8936: GET /api/master/route answers from the caller's own projects, as its POST does (every login routes its own).
-    if (/^\/api\/(me|projects|health|master\/route)$/.test(r) || r.startsWith('/api/admin/')) continue;
+    // w8993: voice is the hub's on every project's tab (server/hubVoice.ts); checked on its own below.
+    if (/^\/api\/(me|projects|health|master\/route|voice)$/.test(r) || r.startsWith('/api/admin/')) continue;
     const s = (await get(scott, r)).status;
     if (s !== 403) leaks.push(`${r} -> ${s}`);
   }
   assert.deepEqual(leaks, [], 'every Final Factory route refuses a login without the grant');
+  // w8993: Wingman's tab dictates through the hub's Whisper, so its voice status is the hub's, grant or not.
+  const voice = await get(scott, '/api/voice');
+  assert.equal(voice.status, 200, "the hub's voice status, from Wingman's tab");
+  assert.equal(((await voice.json()) as { state: string }).state, ((await (await get(loth, '/api/voice')).json()) as { state: string }).state, "Wingman's voice is the hub's");
   for (const r of ['/api/work/w1', '/api/sessions/x/transcript', '/api/attachments/a1']) assert.equal((await get(scott, r)).status, 403, r);
   assert.equal((await get(scott, '/api/admin/people')).status, 403, 'not the admin');
   const ws = await new Promise<number | undefined>((resolve) => {

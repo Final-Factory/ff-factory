@@ -27,7 +27,7 @@ test('w2067: a machine with empty sandboxes reads in use of its limit on the pag
   const sidebar = await openSidebar(page);
   // Machine "pc", the in-process daemon (e2e/server.ts): made sandboxes, some with no agent.
   const cap = sidebar.locator('[data-testid^="fl-group-"]').filter({ has: page.getByTestId('fl-sandbox-pc/alpha') }).getByTestId('fl-capacity');
-  await expect(cap).toHaveText(/^\d+\/\d+ sandboxes · /);
+  await expect(cap).toHaveText(/^\d+ of \d+ sandboxes taken · /);
   // Other tests start workers on pc too: the page and list_sandboxes are compared until one reading holds for both.
   let text = '';
   await expect(async () => {
@@ -39,8 +39,8 @@ test('w2067: a machine with empty sandboxes reads in use of its limit on the pag
     expect(lines.filter((l) => !/^- pc\/\S+ FREE/.test(l)).length).toBe(Number(inUse));
     expect(Number(inUse)).toBeGreaterThan(0);
     expect(lines.filter((l) => /^- pc\/\S+ FREE/.test(l)).length).toBeGreaterThan(0);
-    expect(await cap.textContent()).toMatch(new RegExp(`^${inUse}/${limit} sandboxes · `));
-    expect(await cap.getAttribute('title')).toMatch(new RegExp(`^Sandboxes: ${inUse} in use, ${lines.length - Number(inUse)} free`));
+    expect(await cap.textContent()).toMatch(new RegExp(`^${inUse} of ${limit} sandboxes taken · `));
+    expect(await cap.getAttribute('title')).toMatch(new RegExp(`^Sandboxes: ${inUse} taken, ${lines.length - Number(inUse)} free`));
   }).toPass({ timeout: 30_000 });
   const out = process.env.W2067_OUT;
   if (out) {
@@ -49,7 +49,7 @@ test('w2067: a machine with empty sandboxes reads in use of its limit on the pag
     fs.writeFileSync(path.join(out, 'list_sandboxes.txt'), `${new Date().toISOString()}\n${text}\n`);
     fs.writeFileSync(path.join(out, 'fl-capacity.txt'), `${await cap.textContent()}\n${await cap.getAttribute('title')}\n`);
     await page.goto('/#/overview');
-    await expect(page.getByTestId('board-pc').getByTestId('fl-capacity')).toHaveText(/^\d+\/\d+ sandboxes · /);
+    await expect(page.getByTestId('board-pc').getByTestId('fl-capacity')).toHaveText(/^\d+ of \d+ sandboxes taken · /);
     await page.getByTestId('overview').screenshot({ path: path.join(out, 'overview.png') });
   }
 });

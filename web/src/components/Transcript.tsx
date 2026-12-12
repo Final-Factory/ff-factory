@@ -1,6 +1,6 @@
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Machine, PendingPermission, SessionInfo, StandingAgent, TranscriptEvent } from '../../../shared/types';
-import { NOTICE_TAG, parseNotice, type Notice, type NoticeKind } from '../../../shared/notices';
+import { labelParts, needsYouForPerson, NOTICE_TAG, parseNotice, type Notice, type NoticeKind } from '../../../shared/notices';
 import { parseReaction, reactionsByMessage } from '../../../shared/replies';
 import { splitForYou } from '../../../shared/forYou';
 import { personMessageView } from '../../../shared/personMessage';
@@ -12,7 +12,7 @@ import { keptMap, useKeptState } from '../keep';
 import { api } from '../api';
 import { sessionRoute } from '../attention';
 import { attempt, clearFocusEvent, focusEvent, focusPermission, sessionIndex, useStore } from '../store';
-import { displayName, fmtClock, fmtCost, fmtDivider, fmtDuration, FREE_TEXT, navigate, sameTitle, useNow, type Route } from '../util';
+import { computerName, fmtClock, fmtCost, fmtDivider, fmtDuration, FREE_TEXT, navigate, sameTitle, useNow, type Route } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { LocalImages, Markdown } from './Markdown';
 import { fileUrl, ImageStrip, MentionedImages, uploadUrl } from './Images';
@@ -151,7 +151,7 @@ const HOLD_MS = 4000;
 const broughtUp = new Set<string>();
 /** How far below the top edge the answer above a question card starts, px. */
 const ANSWER_MARGIN = 8;
-// The room the jump pill takes at the chat's bottom edge (.jump-pill: 36 px tall, 12 px up, and its shadow).
+// The room the jump pill takes at the chat's bottom edge (.jump-pill: 36 px tall, 8 px up, and the faded foot around it).
 const PILL_ZONE = 56;
 /** How long the place is held after the view is resized (a phone turned, a keyboard opened): the layout may still be settling, a frame at a time. */
 const RESIZE_HOLD_MS = 1500;
@@ -308,6 +308,7 @@ export const Transcript = memo(function Transcript({
   const onScroll = () => {
     const el = scroller.current;
     if (!el) return;
+    markFoot(el);
     // The view was resized and the browser moved its scroll position to fit (WebKit tells us before the ResizeObserver below
     // does): the reader did not scroll, so neither the bottom they were pinned to nor the place they were at is theirs to
     // forget. The ResizeObserver puts both back.
@@ -541,7 +542,7 @@ export const Transcript = memo(function Transcript({
     <ReadOnly.Provider value={readOnlyFor}>
     <ChatActionsContext.Provider value={actions}>
     <LocalImages.Provider value={liveImage}>
-    <div className={`transcript transcript-${size}`}>
+    <div className={`transcript transcript-${size}${jump !== 'none' ? ' is-up' : ''}`}>
       <div className="transcript-scroll" ref={scroller} onScroll={onScroll} onWheel={released} onTouchStart={released} onPointerDown={released} onKeyDown={released}>
         <div className="transcript-inner">
           {!loaded && !events && (
@@ -580,6 +581,19 @@ export const Transcript = memo(function Transcript({
     </ReadOnly.Provider>
   );
 });
+
+/**
+ * Marks a chat's scroller while its last line is out of view (w8982): its foot then fades (styles.css, "The chat's
+ * foot"), so a line cut by the edge fades out instead of losing half its letters. Set on the element itself, not
+ * through React: it changes on every scroll event, and a render per event would cost the chat.
+ */
+export function markFoot(el: HTMLElement) {
+  const off = el.scrollHeight - el.scrollTop - el.clientHeight > 1;
+  if (off !== (el.dataset.offEnd === '')) {
+    if (off) el.dataset.offEnd = '';
+    else delete el.dataset.offEnd;
+  }
+}
 
 /** The pill at a chat's bottom edge while the latest line is out of view; with `fresh`, it says new lines came (w8929: shared with the All projects chat). */
 export function JumpPill({ fresh, label, onJump }: { fresh: boolean; label: string; onJump: () => void }) {
@@ -819,7 +833,8 @@ const EventRow = memo(function EventRow({ ev, sessionId, pending }: { ev: Transc
 
 // ---------------------------------------------------------------- harness notices
 
-const NOTICE_ICON: Record<NoticeKind, IconName> = {
+/** The icon of each kind of notice, here and in the All projects chat (MasterView). */
+export const NOTICE_ICON: Record<NoticeKind, IconName> = {
   'worker-done': 'bot',
   'worker-permission': 'bell',
   heartbeat: 'pulse',
@@ -863,7 +878,7 @@ function useNoticeRefs(n: Notice): NoticeRefs {
 /** A notice's line with today's names (a session's title, a sandbox's label), and where it points. */
 function describeNotice(n: Notice, { s, m, standing, orchestratorId }: NoticeRefs): { text: string; route?: Route; where?: string } {
   const agent = s?.title ?? n.agentTitle;
-  const placeName = m ? displayName(m) : (n.sandboxId ?? n.machineId);
+  const placeName = m ? computerName(m) : (n.sandboxId ?? n.machineId);
   const where = placeName && !(agent && sameTitle(agent, placeName)) ? placeName : undefined;
   const route: Route | undefined = s && orchestratorId !== undefined ? sessionRoute(s, { orchestratorId }) : m ? { view: 'machine', machineId: m.id } : undefined;
   switch (n.kind) {
@@ -932,7 +947,15 @@ function NoticeRow({ ev }: { ev: UserEv }) {
       {open && (
         <div className="notice-body">
           {n.answers && <AnsweredQuotes answers={n.answers} whose={n.toName && n.toName !== chat?.me?.displayName ? `${n.toName}'s` : 'your'} />}
-          {n.kind === 'worker-done' || n.kind === 'auto-finished' || n.kind === 'needs-you' ? <Markdown text={n.body ?? ev.text} /> : <div className="pre-wrap">{n.body ?? ev.text}</div>}
+          {/* w9011: a question reads as the All projects chat words it (shared/notices.ts needsYouForPerson): the person's
+              parts under their labels, not how its orchestrator is to ask it. */}
+          {n.kind === 'needs-you' && n.body ? (
+            <Markdown text={labelParts(needsYouForPerson(n.body))} />
+          ) : n.kind === 'worker-done' || n.kind === 'auto-finished' || n.kind === 'needs-you' ? (
+            <Markdown text={n.body ?? ev.text} />
+          ) : (
+            <div className="pre-wrap">{n.body ?? ev.text}</div>
+          )}
         </div>
       )}
       <Reactions seq={ev.seq} />

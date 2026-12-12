@@ -914,8 +914,15 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   if (s.holder === d.session) return { free: true, why: `yours${s.branch ? ` (on ${s.branch})` : ''}` };
   const f = d.facts;
   if (!f || !f.at || d.now() - Date.parse(f.at) > FACTS_FRESH_MS) return { free: false, why: `held by ${s.holder} (whether it runs is not known: no fresh cleanup-facts.json)` };
-  const live = f.live.includes(s.holder);
-  const state = holderState(f, s.holder);
+  // w9027: facts written before this hold began cannot speak of its holder. On biscuit, 2026-12-12, 30177eae (w8839) took
+  // slot1 at 08:04:34Z as a new session the portal had not yet listed among the machine's owners, and e5576da7's take 3 s
+  // later freed it as "held by 30177eae, which is on no open request": both then wrote in one checkout. A holder whose take
+  // is newer than the facts' list of running sessions counts as running, and one newer than the portal's owners is not
+  // judged finished (its request is not known yet); the idle limits still free it.
+  const taken = Date.parse(s.takenAt ?? '') || 0;
+  const live = f.live.includes(s.holder) || taken > Date.parse(f.at);
+  const said = holderState(f, s.holder);
+  const state = said === 'finished' && taken > (Date.parse(f.ownersAt ?? f.at) || 0) ? 'unknown' : said;
   const idle = d.now() - slotLastUsed(d, s);
   // w7548: the checkout's git status is read only when the answer needs it: a running holder using its slot (the usual
   // answer while workers wait) costs no git, so a refused take holds the lock for less.
@@ -2202,6 +2209,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     fetchNow();
     // Your own slot keeps its checkout as you left it, unless you ask for another branch.
     const yours = pick.holder === d.session || pick === back;
+    // w8948: a slot of this session's set up again (switched to another branch, or its checkout made again) starts a new build
+    let restarted = false;
     if (!yours || (o.branch && o.branch !== pick.branch) || !fs.existsSync(path.join(slotCheckout(d.root, pick.id), '.git'))) {
       if (yours) {
         const work = checkoutWork(d, pick.id);
@@ -2213,9 +2222,13 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       // F7: a new holder is one the slot changed hands to, as w8544 reads it below (its last holder, freed or released, is another).
       prepare(d, pick.id, o.branch, base, (pick.holder ?? pick.freedFrom ?? pick.lastHolder) !== d.session);
       pick.branch = o.branch;
+      restarted = yours;
     }
     const at = new Date(d.now()).toISOString();
-    if (pick.holder !== d.session) pick.takenAt = at;
+    // w8948: a switch of a slot this session holds is dated as a take too: admission's sums count a build still writing for an
+    // hour from its take (pendingGB), and a switched slot's build starts now, not at the hold's first take. Hold age in the
+    // slots view restarts with it (the hold's new build is what the view's "taken" line is read for).
+    if (pick.holder !== d.session || restarted) pick.takenAt = at;
     // w8544: decided here, under the lock: a slot this session held, was given back (freedFrom) or released and takes again
     // has not changed hands; one last someone else's, or never anyone's, has.
     if (o.claimed) {
@@ -2236,7 +2249,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     // w8726 (fourth review): the need admit judged, on the slot only now that this take has it. Fifth review: a take again of a
     // slot this session holds on the branch (each command's `eval "$(ffu-slot take ...)"`) is not judged and keeps its record.
     const judged = d.admission?.judged;
-    if (pick !== mine) {
+    // w8948: a slot of its own set up again (a branch switch, a checkout made again) was not judged: its old record goes.
+    if (pick !== mine || restarted) {
       if (judged?.slot === pick.id) pick.admitted = { gb: judged.gb, at, holder: d.session, targetGB: judged.targetGB };
       else delete pick.admitted;
     }
@@ -2864,11 +2878,11 @@ export function installFfuSlotShim(bin: string, factsFile: string, max: number, 
   const sh = path.join(bin, 'ffu-slot');
   fs.writeFileSync(
     `${sh}.tmp`,
-    `#!/bin/sh\n# FF Factory: ffu sandboxes with warm cargo targets (machine/ffuSlots.ts, w3764). Written by the machine daemon at start.\nFF_CLEANUP_FACTS=${qq(fwd(factsFile))}\nFF_FFU_SLOTS_MAX=${max}\nexport FF_CLEANUP_FACTS FF_FFU_SLOTS_MAX\nexec ${[fwd(node), ...nodeArgs, fwd(script)].map(qq).join(' ')} "$@"\n`,
+    `#!/bin/sh\n# FF Factory: ffu sandboxes with warm cargo targets (machine/ffuSlots.ts, w3764). Written by the machine daemon at start.\nFF_CLEANUP_FACTS="\${FF_CLEANUP_FACTS:-${fwd(factsFile).replace(/(["$`\\])/g, '\\$1')}}"\nFF_FFU_SLOTS_MAX=${max}\nexport FF_CLEANUP_FACTS FF_FFU_SLOTS_MAX\nexec ${[fwd(node), ...nodeArgs, fwd(script)].map(qq).join(' ')} "$@"\n`,
   );
   fs.chmodSync(`${sh}.tmp`, 0o755);
   fs.renameSync(`${sh}.tmp`, sh);
-  fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: ffu sandboxes (machine/ffuSlots.ts).\r\nset "FF_CLEANUP_FACTS=${factsFile}"\r\nset "FF_FFU_SLOTS_MAX=${max}"\r\n${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
+  fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: ffu sandboxes (machine/ffuSlots.ts).\r\nif not defined FF_CLEANUP_FACTS set "FF_CLEANUP_FACTS=${factsFile}"\r\nset "FF_FFU_SLOTS_MAX=${max}"\r\n${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
 }
 
 /**
@@ -2949,10 +2963,13 @@ export const FFU_RUN_LIMIT_MARGIN_MS = 60_000;
  * (PR #1883's Linux CI), and bash's kill refuses `-s KILL -<pgid>`. This form kills the group in dash, bash, zsh and
  * macOS's sh; the lease test runs it under each shell present. Review w7801 1: the `sleep` is the shell's own child, so a
  * TERM (a run that ends sends one) ends it too through the trap, and no `sleep` outlives its run for the whole limit. The
- * kill fires only when the sleep ran its course (`wait` answers 0). Left: a TERM between the trap and `s=$!` (the shell's
- * first microseconds, while a run takes milliseconds) leaves that one sleep to its limit, with nothing to kill after it.
+ * kill fires only when the sleep ran its course (`wait` answers 0). w8999: the trap ends the sleep with KILL, not TERM.
+ * dash's forked child keeps dash's own TERM handler from the fork until it resets its traps (forkchild, then FORKRESET,
+ * dash 0.5.12 jobs.c and trap.c); a TERM landing in that gap is only noted, then lost at the exec, and `sleep` ran its
+ * whole limit. A run that ends within milliseconds sends its TERM right as dash forks the sleep: about 1 in 130 left one
+ * on biscuit (12 of 1,600), and the w5616 end-to-end test failed now and then on CI and on m5. KILL cannot be caught.
  */
-export const RUN_WATCHDOG_SCRIPT = `trap 'kill "$!" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
+export const RUN_WATCHDOG_SCRIPT = `trap 'kill -KILL "$!" 2>/dev/null; exit 0' TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "-$2"`;
 
 /**
  * Review w7796 2: under FFU_SLOT_LEASE_VAR "run" on a Mac or Linux, a watchdog in the run's own process group: past

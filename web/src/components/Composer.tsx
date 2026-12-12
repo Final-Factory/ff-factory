@@ -9,7 +9,7 @@ import { ATTACH_DEFAULTS, attachProblem, clearPending, restorePending, startUplo
 import { PendingFileChips } from './PendingFiles';
 import { enterAction } from '../../../shared/keys';
 import { dropCaret, EDITABLE_MODE, insertPlainText, readText, setCaret, writeText } from '../editable';
-import { fmtBytes, isBusy, lsGet, lsSet, shrinkImage, useMediaQuery } from '../util';
+import { fmtBytes, isBusy, lsGet, lsSet, shownEl, shrinkImage, useMediaQuery } from '../util';
 import { useTextareaDictation } from '../voice/useTextareaDictation';
 import { useVoicePrefs } from '../voice/dictation';
 import { DictationBar, MicButton } from './Mic';
@@ -268,7 +268,7 @@ export const Composer = memo(function Composer({
 
   useEffect(() => {
     const el = ta.current;
-    if (!el || !autoFocus || touch || document.querySelector('.overlay')) return;
+    if (!el || !autoFocus || touch || shownEl('.overlay')) return;
     el.focus({ preventScroll: true });
     setCaret(el, readText(el).length);
   }, [autoFocus, touch, chatId]);

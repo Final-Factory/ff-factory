@@ -96,7 +96,7 @@ test('settings: notifications on and off, per-kind choices, and the version', as
   await sidebar.getByRole('button', { name: 'Settings' }).click();
   const sheet = page.getByRole('dialog');
   await expect(sheet.locator('.modal-head h2')).toHaveText('This device');
-  await expect(sheet.getByTestId('about-version')).toContainText(`FF Factory ${version}`);
+  await expect(sheet.getByTestId('about-version')).toContainText(`Ryding Factory ${version}`);
   await expect(sheet.getByTestId('about-version').getByRole('link', { name: 'changelog' })).toHaveAttribute('href', /CHANGELOG\.md$/);
   // Voice is turned off on this server: the sheet says so instead of offering it.
   await expect(sheet).toContainText('Local Whisper: unavailable (turned off in config.json (voice.enabled))');
@@ -106,7 +106,7 @@ test('settings: notifications on and off, per-kind choices, and the version', as
 
   if (browserName === 'webkit') {
     // iPhone: push only works from the Home Screen app, and the sheet says how to get there.
-    await expect(status).toContainText('add FF Factory to the Home Screen first (Share → Add to Home Screen)');
+    await expect(status).toContainText('add Ryding Factory to the Home Screen first (Share → Add to Home Screen)');
     await expect(turnOn).toHaveCount(0);
     await expect(sheet.getByRole('button', { name: 'Send a test' })).toHaveCount(0);
     // The choices still work locally (kept for when it is added to the Home Screen).
@@ -119,7 +119,7 @@ test('settings: notifications on and off, per-kind choices, and the version', as
     const subscribed = page.waitForResponse((r) => r.url().endsWith('/api/push/subscribe') && r.ok());
     await turnOn.click();
     await subscribed;
-    await expect(status).toHaveText('On: this device gets notifications even when FF Factory is closed.');
+    await expect(status).toHaveText('On: this device gets notifications even when Ryding Factory is closed.');
     await expect(sheet.getByRole('button', { name: 'Turn off' })).toBeVisible();
     await expect(sheet.getByRole('button', { name: 'Send a test' })).toBeVisible();
 
@@ -277,7 +277,7 @@ test("settings: Default model and Default Gemini model under Claude pool (w8628)
   await expect(model).toHaveValue('auto');
   await expect(gemini).toHaveValue('auto');
   await expect(model.locator('option')).toContainText(['Auto', 'Fable', 'Opus', 'Sonnet']);
-  await expect(gemini.locator('option')).toContainText(['Auto (Neon)', 'Neon']);
+  await expect(gemini.locator('option')).toContainText(['Auto', 'Neon', 'Neon, extra-high effort']);
   await model.selectOption('sonnet');
   await expect.poll(async () => (await appState(page.request)).settings.model).toEqual({ tester: 'sonnet' });
   await gemini.selectOption('neon');
@@ -291,4 +291,28 @@ test("settings: Default model and Default Gemini model under Claude pool (w8628)
   await gemini.selectOption('auto');
   await expect.poll(async () => (await appState(page.request)).settings.model).toEqual({});
   await expect.poll(async () => (await appState(page.request)).settings.geminiModel).toEqual({});
+});
+
+test('settings: notifications the browser blocks show a warning with the way to allow them, and the choices dimmed (w8984)', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'an iPhone first needs the Home Screen app, which the sheet says instead');
+  await page.addInitScript(() => {
+    stubPushBlocked();
+    function stubPushBlocked() {
+      Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'denied' });
+      PushManager.prototype.getSubscription = async () => null;
+    }
+  });
+  await signIn(page);
+  await page.goto('/');
+  const sidebar = await openSidebar(page);
+  await sidebar.getByRole('button', { name: 'Settings' }).click();
+  const sheet = page.getByRole('dialog');
+  const status = sheet.getByTestId('notify-status');
+  await expect(status).toHaveClass(/notify-blocked/);
+  await expect(status).toHaveAttribute('role', 'alert');
+  await expect(status).toContainText('set Notifications to Allow, then reload this page');
+  const boxes = sheet.locator('.notify-off input[type=checkbox]');
+  await expect(boxes).toHaveCount(NOTIFY_KINDS.length);
+  for (const box of await boxes.all()) await expect(box).toBeDisabled();
+  await expect(sheet.getByRole('button', { name: 'Turn on' })).toHaveCount(0);
 });

@@ -296,7 +296,8 @@ test("installFlags: Windows reads the machine with root.json's pairs and key; a 
   assert.deepEqual(await installFlags(undefined, 'win32', async () => ''), {});
 });
 
-test('readUnixHelpers: a Mac or Linux install is read from the machine: the slot config and the key where an sshd runs (w6913)', async () => {
+// POSIX paths through path.join: on Windows they come back with backslashes (w8914: the nightly whole-suite run).
+test('readUnixHelpers: a Mac or Linux install is read from the machine: the slot config and the key where an sshd runs (w6913)', { skip: process.platform === 'win32' }, async () => {
   const home = '/Users/w';
   const cfg = unixSlotConfig(home);
   assert.equal(cfg, '/Users/w/.config/finalfactory/player-slots.json');

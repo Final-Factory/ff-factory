@@ -10,7 +10,26 @@ import { REQUEST_ID } from './loginDelete.ts';
 export const PROBE_STILLS_DIR = 'probe-stills';
 /** A still's name: letters, digits, dot, dash, underscore, ending .png. */
 export const STILL_NAME = /^[a-zA-Z0-9._-]{1,80}\.png$/;
-export const MAX_STILLS = 20;
+// w8988: the look probe takes about twenty stills at each size; at 20, sorted by name, the phone's were all dropped.
+export const MAX_STILLS = 48;
+/** Seconds `fffctl user probe` waits for the portal to keep the stills: one second-and-a-half each on top of the base wait,
+ *  since the portal saves its attachment list after each one, and a busy portal (w8988: its loop blocked 1 to 7 s every ten
+ *  seconds) took more than 30 s for twenty. */
+export const stillsWaitSeconds = (base: number, count: number) => base + Math.ceil(count * 1.5);
+
+/** w8988: up to `max` stills, taking each size's (the name's part before the first dash: desktop, phone) in turn, so a run
+ *  with more stills than that keeps some of every size. */
+export function pickStills(names: string[], max = MAX_STILLS): string[] {
+  const groups = new Map<string, string[]>();
+  for (const n of [...names].sort()) {
+    const k = n.split('-')[0];
+    groups.set(k, [...(groups.get(k) ?? []), n]);
+  }
+  const out: string[] = [];
+  for (let i = 0; out.length < max && [...groups.values()].some((g) => i < g.length); i++)
+    for (const g of groups.values()) if (i < g.length && out.length < max) out.push(g[i]);
+  return out.sort();
+}
 
 export interface ProbeStillsRequest {
   /** The stills' names in data/probe-stills/<id>/. */

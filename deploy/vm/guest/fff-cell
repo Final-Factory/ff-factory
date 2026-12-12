@@ -12,11 +12,11 @@
 # hub's fff-agent@.service.in), whose namespace holds the release and the cell's views (fff-<id>-agent-views.service:
 # fff-agent-views start <id>), nothing of /srv/fff/data or another cell's. None of these names matches fff-agent@*.service.
 #
-#   fff-cell create ID --port N [--name NAME] [--public-url URL]
+#   fff-cell create ID --port N [--name NAME] [--public-url URL] [--memory-max SIZE] [--copy-vault-key] [--no-start]
 #                           make or repair the cell: account, folder, the hub's secret, vault key, config, its agents'
-#                           account, units and views; then start it and wait for its /api/health. Run again, it repairs and
-#                           never wipes: config.json is written only when missing, and after that only its cellMode and
-#                           publicUrl are set again.
+#                           account, units and views; then start it and wait for its /api/health (unless --no-start).
+#                           Run again, it repairs and never wipes: config.json is written only when missing, and after
+#                           that only its cellMode and publicUrl are set again.
 #   fff-cell archive ID     stop and disable its unit and its agents' socket, agents and views; its folder, accounts, key
 #                           and port stay.
 #   fff-cell list           one line per cell: id, port, state, unit, name.
@@ -67,7 +67,6 @@ take_lock() {
 id_problem() {
   local id=$1
   if ! [[ $id =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]]; then echo "the id is 2-32 of a-z, 0-9 and -, starting with a letter or digit"; return; fi
-  [ "$id" != final-factory ] || { echo "final-factory is the hub, never a cell"; return; }
   # Its account is fff-<id>, and useradd takes 32 characters; 22 leaves room for a later fff-<id>-agent (a guess, w8913 S2c).
   [ "${#id}" -le 22 ] || { echo "the id is at most 22 characters on the VM (its account fff-<id>, and a later fff-<id>-agent, must fit 32)"; return; }
   case $id in
@@ -76,6 +75,34 @@ id_problem() {
       return
       ;;
   esac
+}
+
+# memory_max_problem SIZE: why SIZE cannot be MemoryMax= (256M to 3G), or nothing.
+memory_max_problem() {
+  local s=$1 mb
+  if ! [[ $s =~ ^[0-9]+(\.[0-9]+)?[MG]$ ]]; then echo "memoryMax must match <number>[M|G] (e.g. 1.5G or 768M)"; return; fi
+  mb=$(awk -v s="$s" 'BEGIN {
+    u = substr(s, length(s), 1);
+    n = substr(s, 1, length(s) - 1) + 0;
+    printf "%d", (u == "G" ? n * 1024 : n);
+  }')
+  if [ "$mb" -lt 256 ] || [ "$mb" -gt 3072 ]; then echo "memoryMax $s is out of range (256M to 3G)"; return; fi
+}
+
+# memory_dropin ID SIZE: per-cell MemoryMax drop-in (overrides fff-cell@.service's default 1G), root's, 0644.
+memory_dropin() {
+  local d=$UNITS_DIR/fff-cell@$1.service.d f t
+  f=$d/memory.conf
+  [ -n "$2" ] || return 0
+  install -d -m 0755 -o root -g root "$d"
+  t=$(mktemp "$d/.memory.XXXXXX")
+  printf '%s\n' '# fff-cell create (w8946): per-cell memory cap (overrides fff-cell@.service default 1G).' \
+    '[Service]' "MemoryMax=$2" >"$t"
+  chmod 0644 "$t"
+  if cmp -s "$t" "$f"; then rm -f "$t"; return 0; fi
+  mv -f "$t" "$f" || { rm -f "$t"; die "could not write $f"; }
+  sc daemon-reload || die "systemctl daemon-reload failed after writing $f"
+  echo changed
 }
 
 # port_problem ID PORT: why ID cannot have PORT, or nothing: out of range, the hub's, another cell's (archived ones keep
@@ -360,13 +387,28 @@ copy_secret() {
   printf '%s\n' "$secret" | cell_write "$id" "$PROJECTS/$id/secrets/hub-secret" || die "could not write $id's hub-secret"
 }
 
-# vault_key ID: the cell's own vault key, root's alone, made once and never printed.
+# vault_key ID [COPY_HUB]: the cell's own vault key, root's alone, made once and never printed.
+# With COPY_HUB=1 (w8946): when the cell's key is missing/empty, atomically copy the hub's $FFF_VAULT_KEY and verify SHA-256.
 vault_key() {
-  local k=$FFF_CELLS_ETC/$1/vault.key
-  install -d -m 0700 -o root -g root "$FFF_CELLS_ETC" "$FFF_CELLS_ETC/$1"
+  local id=$1 copy_hub=${2:-0} k=$FFF_CELLS_ETC/$1/vault.key t src_sha dst_sha
+  install -d -m 0700 -o root -g root "$FFF_CELLS_ETC" "$FFF_CELLS_ETC/$id"
   if [ ! -s "$k" ]; then
-    (umask 077 && head -c 32 /dev/urandom | base64 >"$k")
-    log "made $1's vault key"
+    if [ "$copy_hub" = 1 ]; then
+      [ -s "$FFF_VAULT_KEY" ] || die "cannot copy hub vault key: $FFF_VAULT_KEY is missing or empty"
+      t=$(mktemp "$FFF_CELLS_ETC/$id/.vault.key.XXXXXX")
+      chmod 0600 "$t"
+      cat "$FFF_VAULT_KEY" >"$t" || { rm -f "$t"; die "could not copy $FFF_VAULT_KEY to $k"; }
+      src_sha=$(sha256sum "$FFF_VAULT_KEY" | cut -d' ' -f1)
+      dst_sha=$(sha256sum "$t" | cut -d' ' -f1)
+      [ "$src_sha" = "$dst_sha" ] || { rm -f "$t"; die "vault key copy SHA-256 mismatch for $id"; }
+      chown root:root "$t"
+      chmod 0600 "$t"
+      mv -f "$t" "$k" || { rm -f "$t"; die "could not install copied vault key for $id"; }
+      log "copied hub's vault key for $id"
+    else
+      (umask 077 && head -c 32 /dev/urandom | base64 >"$k")
+      log "made $id's vault key"
+    fi
   fi
   chown root:root "$k"
   chmod 0600 "$k"
@@ -399,11 +441,12 @@ write_config() {
     die "could not repair $cfg"
 }
 
-# record ID PORT NAME STATE: root's record of the cell.
+# record ID PORT NAME STATE [MEMORY_MAX]: root's record of the cell.
 record() {
+  local mem=${5:-}
   [[ $2 =~ ^[0-9]+$ ]] || die "cell $1: no port to record ($2)"
-  jq -n --arg id "$1" --argjson port "$2" --arg name "$3" --arg state "$4" --arg at "$(date -u +%FT%TZ)" \
-    '{id: $id, port: $port, name: $name, state: $state, at: $at}' | write_file "$FFF_CELLS_ETC/$1/cell.json" 0600 >/dev/null
+  jq -n --arg id "$1" --argjson port "$2" --arg name "$3" --arg state "$4" --arg at "$(date -u +%FT%TZ)" --arg mem "$mem" \
+    '{id: $id, port: $port, name: $name, state: $state, at: $at} + (if $mem != "" then {memoryMax: $mem} else {} end)' | write_file "$FFF_CELLS_ETC/$1/cell.json" 0600 >/dev/null
 }
 rec_get() { jq -r ".$2 // empty" "$FFF_CELLS_ETC/$1/cell.json" 2>/dev/null || true; }
 
@@ -443,14 +486,17 @@ wait_health() {
 }
 
 cmd_create() {
-  local id=${1:-} port="" name="" url="" p changed="" out
-  [ -n "$id" ] || die "fff-cell create ID --port N [--name NAME] [--public-url URL]"
+  local id=${1:-} port="" name="" url="" mem="" copy_key=0 no_start=0 p changed="" out
+  [ -n "$id" ] || die "fff-cell create ID --port N [--name NAME] [--public-url URL] [--memory-max SIZE] [--copy-vault-key] [--no-start]"
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port=${2:-}; shift ;;
       --name) name=${2:-}; shift ;;
       --public-url) url=${2:-}; shift ;;
+      --memory-max) mem=${2:-}; shift ;;
+      --copy-vault-key) copy_key=1 ;;
+      --no-start) no_start=1 ;;
       *) die "unknown option $1" ;;
     esac
     shift
@@ -461,6 +507,11 @@ cmd_create() {
   p=$(port_problem "$id" "$port")
   [ -z "$p" ] || die "$p"
   [ -z "$url" ] || url_ok "$url" "$id" || die "--public-url is exactly http(s)://host[:port]/p/$id"
+  if [ -z "$mem" ]; then mem=$(rec_get "$id" memoryMax); fi
+  if [ -n "$mem" ]; then
+    p=$(memory_max_problem "$mem")
+    [ -z "$p" ] || die "$p"
+  fi
   name=$(clean_name "$name")
   [ -n "$name" ] || name=$id
   take_lock
@@ -471,18 +522,26 @@ cmd_create() {
   ensure_account "$id"
   make_folder "$id"
   git_trust "$id"
-  vault_key "$id"
+  vault_key "$id" "$copy_key"
   out=$(key_dropin "$id") || exit 1
   [ -z "$out" ] || changed+=" vault-key drop-in"
+  if [ -n "$mem" ]; then
+    out=$(memory_dropin "$id" "$mem") || exit 1
+    [ -z "$out" ] || changed+=" memory drop-in"
+  fi
   out=$(copy_secret "$id") || exit 1
   [ -z "$out" ] || changed+=" hub-secret"
   out=$(write_config "$id" "$port" "$name" "$url") || exit 1
   [ -z "$out" ] || changed+=" config.json"
   # Recorded (and its port taken) once its folder, secret and config are there.
-  record "$id" "$port" "$name" active
+  record "$id" "$port" "$name" active "$mem"
   hub_closed
   # Its agents' socket listens before its portal (re)starts, so its first agent finds it.
   agents_up "$id"
+  if [ "$no_start" = 1 ]; then
+    log "cell $id prepared (--no-start) on 127.0.0.1:$port as fff-$id; its agents as fff-$id-agent"
+    return 0
+  fi
   sc reset-failed "fff-cell@$id.service" >/dev/null 2>&1 || true
   if [ -n "$changed" ] && sc is-active --quiet "fff-cell@$id.service"; then
     log "cell $id:$changed changed; restarting it"
@@ -504,7 +563,7 @@ cmd_archive() {
   take_lock
   out=$(sc disable --now "fff-cell@$id.service" 2>&1) || die "could not stop fff-cell@$id.service: ${out##*$'\n'}"
   agents_down "$id"
-  record "$id" "$(rec_get "$id" port)" "$(rec_get "$id" name)" archived
+  record "$id" "$(rec_get "$id" port)" "$(rec_get "$id" name)" archived "$(rec_get "$id" memoryMax)"
   log "cell $id archived: its unit and its agents' socket, agents and views are stopped and disabled; $PROJECTS/$id, the accounts fff-$id and fff-$id-agent and its key stay"
 }
 
@@ -560,12 +619,13 @@ request_problem() {
     elif .action == "create" and ((.port | type) != "number" or .port != (.port | floor) or .port < 7411 or .port > 7499) then "port is not a whole number in 7411-7499"
     elif .action == "create" and (.publicUrl | type) != "string" then "publicUrl is not a string"
     elif (.name // "" | type) != "string" then "name is not a string"
+    elif (.memoryMax // "" | type) != "string" then "memoryMax is not a string"
     else "" end' 2>/dev/null || echo "not JSON"
 }
 
 # apply_one FILE: one request, answered, then removed (unless the hub replaced it meanwhile: the next run takes that one).
 apply_one() {
-  local f=$1 base id raw now p action="" port name url errf rc err
+  local f=$1 base id raw now p action="" port name url mem="" errf rc err extra=()
   base=${f##*/}
   id=${base%.json}
   if ! [[ $id =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]]; then
@@ -587,7 +647,12 @@ apply_one() {
     port=$(printf '%s' "$raw" | jq -r .port)
     url=$(printf '%s' "$raw" | jq -r .publicUrl)
     name=$(printf '%s' "$raw" | jq -r '.name // ""')
+    mem=$(printf '%s' "$raw" | jq -r '.memoryMax // ""')
     url_ok "$url" "$id" || p="publicUrl is not exactly http(s)://host[:port]/p/$id"
+    if [ -z "$p" ] && [ -n "$mem" ]; then
+      p=$(memory_max_problem "$mem")
+      extra+=(--memory-max "$mem")
+    fi
   fi
   if [ -n "$p" ]; then
     log "cell request $base: refused: $p"
@@ -597,7 +662,7 @@ apply_one() {
     errf=$(mktemp)
     rc=0
     if [ "$action" = create ]; then
-      "$SELF" create "$id" --port "$port" --name "$name" --public-url "$url" 2>"$errf" || rc=$?
+      "$SELF" create "$id" --port "$port" --name "$name" --public-url "$url" "${extra[@]}" 2>"$errf" || rc=$?
     else
       "$SELF" archive "$id" 2>"$errf" || rc=$?
     fi

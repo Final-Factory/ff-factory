@@ -1817,7 +1817,10 @@ row per sandbox (label, branch, editor, a **FREE** badge) with its agents under 
 page (`#/overview`) shows the same as one card per computer. A machine sandbox has its own page,
 `#/machine/<machine>/sandbox/<id>`: its agents as tabs, its editor (start, stop, the log read through the daemon), its
 git state and a branch switch (`POST /api/machines/<machine>/sandboxes/<id>/unity`, `GET …/unity-log`,
-`POST …/switch-branch`). The machine's own page (from its Overview card) shows its daemon, folders and sandboxes, and
+`POST …/switch-branch`). The machine's own page (`#/machine/<machine>`, from its Overview card) is titled with the
+computer's name, its label beside its state when it has one (w8938: it was titled with the label, so a computer
+without one read "Unused"), and lists its sandboxes as the Overview's rows, each a link to the sandbox's page, the
+free ones too (`ComputerPlaces` in `web/src/components/Fleet.tsx`). Its details show its daemon, folders and sandboxes, and
 its running agents against its agent cap; a machine's main clone takes no editor, branch or gallery command from the
 portal (`unity` and `switch_branch` with a machine alone are refused, and the daemon lists no images there).
 
@@ -4200,6 +4203,13 @@ must hold its main clone.
   anything changes, while agents run there.
 - **One local machine at most.** A machine whose clone is not on this computer cannot become it.
 - **The migration script** rewrites a copy of `state.json` with the same function (portal-on-ffbox-host.md 7.3, step 5).
+
+**Full-profile child daemon (w8946, H4).** Most project child daemons run in `profile: 'light'` (plain agent folders, no game checkout or Unity). A project that owns the machine's game checkout, Unity editors, sandboxes, and FFU runners (Final Factory once it runs as `/p/final-factory/`) is assigned with `profile: 'full'`:
+
+- **At most one per machine:** `Projects.setMachine` refuses a second active `profile: 'full'` project on the same machine.
+- **In-place game root, isolated child secrets:** The child sets `sharedRoot` to the parent's worker root so it uses `<root>/repo`, `<root>/sandboxes`, and Unity in place without cloning or moving 50+ GB of sandboxes, while keeping its own `daemon.json`, `secrets/`, `temp/`, and `rpc/` under `<root>/children/<project>/`.
+- **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child; on `project-unassign`, the parent reclaims it.
+- **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline records `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
 
 ## Not in v1
 
