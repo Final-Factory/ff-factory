@@ -15,8 +15,8 @@ import type { SessionInfo } from '../shared/types.ts';
 
 const GiB = 1024 ** 3;
 
-test('the memory cap is 80% of the machine, at least 8 GiB, whole MiB', () => {
-  assert.equal(capsFor(64 * GiB).memoryBytes, Math.floor((64 * GiB * 0.8) / 1048576) * 1048576);
+test('the memory cap is 90% of the machine, at least 8 GiB, whole MiB', () => {
+  assert.equal(capsFor(64 * GiB).memoryBytes, Math.floor((64 * GiB * 0.9) / 1048576) * 1048576);
   assert.equal(capsFor(4 * GiB).memoryBytes, 8 * GiB, 'a small machine still lets a worker build');
   assert.equal(capsFor(27e9).memoryBytes % 1048576, 0);
   const c = capsFor(18 * GiB);

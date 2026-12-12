@@ -76,7 +76,7 @@ machine. A host ended without closing (hung, orphaned) never wrote its peaks lin
 
 | Cap | Value | Rests on |
 | --- | --- | --- |
-| Memory, the whole tree | 80% of the machine's RAM, at least 8 GiB (BEAST and LothDesktop, 64 GB: 51.2 GB; biscuit, 27 GB: 21.6 GB; m3, 18 GB: 14.4 GB) | **Measured**: the heaviest normal worker is three batch Unity player builds at once, about 45.5 GB on 64 GB LothDesktop (24.5 GB of Unity, 21 GB of Burst's bcl, w469); one build about 15 GB. Normal worker turns on BEAST (w5554, 20 s samples over 20 min): 0.3 to 1.0 GB commit; a cargo build tree 3.4 GB. **Guess**: the 80% share. The 20% left over is for the daemon, the portal and the editors. |
+| Memory, the whole tree | 90% of the machine's RAM, at least 8 GiB (BEAST and LothDesktop, 64 GB: 57.6 GB; m5, 48 GB: 43.2 GB; biscuit, 28.5 GB: 25.6 GB; m3, 18 GB: 16.2 GB). 80% until w5768 | **Measured**: the heaviest normal worker is three batch Unity player builds at once, about 45.5 GB on 64 GB LothDesktop (24.5 GB of Unity, 21 GB of Burst's bcl, w469); one build about 15 GB. Normal worker turns on BEAST (w5554, 20 s samples over 20 min): 0.3 to 1.0 GB commit; a cargo build tree 3.4 GB. **Guess**: the 90% share (80% until w5768: an ffu worker on biscuit reached 94% of the 80% cap in the week of warn peaks, and lothsahn asked for 90% on all machines). The 10% left over is for the daemon, the portal and the editors. |
 | Processes at once (Windows, a Mac) | 2048 | **Measured**: a worker's tree on BEAST peaked at 3 to 38 processes, and a cargo build at 35 (w5554). **Guess**: some tens more for a batch build. 2048 is 50 times the measured peak. |
 | Tasks at once (Linux TasksMax, which counts threads) | 16384 | **Guess**: a Unity build runs some hundreds of threads. 16384 covers three builds and a cargo build at once, and is far under the kernel's pid_max. |
 | Temp folder (`$TMPDIR`, `<root>/tmp/ffa-<session>`) | 60 GB | **Measured**: the biggest worker temp folder ever seen was 36.5 GB, a game clone with its Library (LothDesktop, 2026-11-08, w3686). A cargo target reached 23.3 GB (lothdesktop clean-up log, 2026-11-24). The 15 GB warning (`server/tempSizeHook.ts`) comes long before the cap. |
@@ -171,7 +171,7 @@ need the orchestrator's ops worker, over ssh. What a worker can do is read its o
 | Linux | `worker caps: in scope ffw-agent-<id>.scope` (with `(no limits: warn-only)` in warn) |
 | macOS | `worker caps: watching the tree (<GB> GB, 2048 processes)` (with `, warn-only` in warn) |
 
-The numbers (`capsFor`, `CAP_LIMITS`): memory is 0.8 x the machine's RAM (never under 8 GiB), processes 2048 (Linux: tasks
+The numbers (`capsFor`, `CAP_LIMITS`): memory is 0.9 x the machine's RAM (never under 8 GiB), processes 2048 (Linux: tasks
 16384), temp folder 60 GB.
 
 ### Windows
@@ -201,7 +201,7 @@ public static class JobQ {
 ```
 
 Expected in **enforce**: `LimitFlags=0x208` (0x200 job memory limit + 0x8 active-process limit; no 0x800 breakaway-OK),
-`ActiveProcessLimit=2048`, and `JobMemoryLimitGB` of 0.8 x RAM (51.1 on a 63.9 GB machine). Expected in **warn**:
+`ActiveProcessLimit=2048`, and `JobMemoryLimitGB` of 0.9 x RAM (57.5 on a 63.9 GB machine). Expected in **warn**:
 `LimitFlags=0x0`, `ActiveProcessLimit=0`, `JobMemoryLimitGB=0.0`: the job exists and holds the worker, with nothing limited
 (measured on LothDesktop, 2026-11-27, in warn, 68.6 GB RAM). An error instead (`no job`) means the worker is in no job.
 
@@ -214,7 +214,7 @@ cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
 echo "$cg"; cat "$cg/memory.max" "$cg/pids.max" "$cg/cgroup.controllers"
 ```
 
-The caps sit on the `ffw-agent-<id>.scope`: `memory.max` is 0.8 x RAM in bytes and `pids.max` is 16384 in enforce. In warn both
+The caps sit on the `ffw-agent-<id>.scope`: `memory.max` is 0.9 x RAM in bytes and `pids.max` is 16384 in enforce. In warn both
 read `max`. **`max` on the parent cgroups (the `user@<uid>.service`, `app.slice`) is expected**: the limit is on the scope, not
 above it. The cgroup the worker reads must end in `ffw-agent-<id>.scope`; any other name is not the host's scope. The controllers
 must be delegated for the limits to bind: `cgroup.controllers` of the scope (and of its parent) must list `memory` and `pids`.

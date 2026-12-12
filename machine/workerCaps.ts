@@ -58,8 +58,10 @@ const GiB = 1024 ** 3;
  * The limits, and what each rests on (docs/worker-caps.md has the measurements):
  * - MEMORY_SHARE of the machine's RAM, at least MEMORY_FLOOR. The heaviest normal worker measured: three batch Unity player
  *   builds at once, about 45.5 GB (24.5 GB of Unity.exe and 21 GB of Burst's bcl.exe on LothDesktop, 64 GB, w469); one
- *   build about 15 GB. A worker can hold all three Unity slots (`unity-slot run --count 3`). 80% of 64 GB is 51.2 GB, above
- *   it; the 20% left is the daemon's, the portal's and the editors'. The share is a guess; the peaks are measured.
+ *   build about 15 GB. A worker can hold all three Unity slots (`unity-slot run --count 3`). 90% of 64 GB is 57.6 GB, above
+ *   it; the 10% left is the daemon's, the portal's and the editors'. The share is a guess; the peaks are measured.
+ *   w5768: 80% until a week of warn peaks (2026-12-02 to 12-09) showed an ffu worker on biscuit at 94% of its 80% cap
+ *   (21.4 of 22.8 GB); lothsahn: "raise the memory cap to 90% on all machines".
  *   Normal worker turns measured on BEAST (w5554, 20 s samples): 0.3-1.0 GB, a cargo build 3.4 GB.
  * - PROCESSES (Windows, a Mac): measured peaks of a worker's tree on BEAST were 3-38 processes (w5554), a batch build adds
  *   some tens (bee, compilers, import workers: a guess). 2048 is 50 times the measured peak, and far under what fills a
@@ -70,7 +72,7 @@ const GiB = 1024 ** 3;
  *   2026-11-08, w3686); a cargo target in one reached 23.3 GB (the clean-up's log on lothdesktop, 2026-11-24). 60 GB is
  *   1.6 times the biggest; the 15 GB warning (TEMP_WARN_BYTES) comes long before it.
  */
-export const CAP_LIMITS = { MEMORY_SHARE: 0.8, MEMORY_FLOOR: 8 * GiB, PROCESSES: 2048, TASKS: 16384, TEMP_BYTES: 60 * GB };
+export const CAP_LIMITS = { MEMORY_SHARE: 0.9, MEMORY_FLOOR: 8 * GiB, PROCESSES: 2048, TASKS: 16384, TEMP_BYTES: 60 * GB };
 
 /**
  * How the caps are watched:
