@@ -1,4 +1,5 @@
-import './testLocalRemotes.ts'; // w6099: these checkouts' origins are bare repositories in a temp folder
+import './testLocalRemotes.ts';
+import { gitSpawnSync } from './safeGit.ts'; // w6099: these checkouts' origins are bare repositories in a temp folder
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -41,7 +42,7 @@ export const HOUR = 3_600_000;
 export const GIT_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'FF_SESSION_ID'));
 
 export function git(args: string[], cwd?: string) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV });
+  const r = gitSpawnSync(args, { cwd, encoding: 'utf8', env: GIT_ENV });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
   return r.stdout.trim();
 }

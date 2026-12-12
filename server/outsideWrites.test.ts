@@ -147,6 +147,7 @@ const KNOWN: Record<string, [number, string]> = {
   'server/staleOutput.ts': [1, "reads only (w8623): the home folder names the guarded macOS media folders the listed step's size walk never opens"],
   'server/testHistoryCi.ts': [1, 'the portal\'s own scratch'],
   'server/testMachine.ts': [2, 'the portal\'s test machine'],
+  'server/ffuSlotsTestKit.ts': [1, 'the ffu-slot tests fixture folders in the test run temp (w8972)'],
   'server/orchestratorsTestKit.ts': [1, 'the orchestrator tests\' data folder (w5826)'],
   'server/testPorts.ts': [1, 'the portal\'s test ports'],
   'server/testTmp.ts': [1, 'a test\'s own folder, removed when it is done (w6476)'],
