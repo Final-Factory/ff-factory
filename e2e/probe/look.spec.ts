@@ -20,6 +20,11 @@ import { portalViewsCheck } from "./portalViewsCheck.ts";
  * 5. w8997: All projects' own Dispatcher and Workers (for who manages the portal; a member has none): the requests and
  *    workers they list, each checked against the portal's ledger in /api/state, and the dispatcher's Conversation.
  *
+ * w9008 (PR #2213, ben's request): who manages the portal no longer gets this view on All projects but the master
+ * orchestrator's own chat (the standard Shell: no picker, no "Sent to" notes, nothing read from each project), so for an
+ * --owner run looks 1, 3 and 4 say so in a `measured:` line and skip; the tab bar is the same for both. A member keeps the
+ * view. Each failure is printed as a `measured: FAIL` line too, so a relayed run keeps why.
+ *
  * Every send is the probe's own: its orchestrator never runs (server/probeChat.ts) and its router asks no model
  * (server/masterRouter.ts PROBE_WHY). Two things are answered in the browser and reach no server: the router's answer for
  * the two-project send, and the refusal. Checks are soft, so one look that fails still leaves the stills of the rest.
@@ -62,10 +67,24 @@ const manages = async (page: Page) => {
   };
   return { gear: !!(j.admin || j.portal), admin: !!j.admin };
 };
+/** w9008: a member's All projects view, or the master orchestrator's chat of who manages the portal. */
+const allProjects = (page: Page) =>
+  page.getByTestId("master-view").or(page.locator(".orch")).first();
+/** w9008: who manages the portal has no All projects view to look at, only its orchestrator's chat. */
+const ownerSkip = async (page: Page, what: string, name: string) => {
+  if (!(await manages(page)).gear) return false;
+  // A hub with no portal orchestrator for them (CI's e2e server) still shows them the view.
+  await openHub(page);
+  if (await page.getByTestId("master-view").count()) return false;
+  console.log(
+    `measured: ${name} ${what}: not shown to who manages the portal since w9008 (PR #2213): All projects is their master orchestrator's chat`,
+  );
+  return true;
+};
 const openHub = async (page: Page) => {
   await page.goto("/");
   await page.getByTestId("project-tab-all").click();
-  await expect(page.getByTestId("master-view")).toBeVisible();
+  await expect(allProjects(page)).toBeVisible();
   const chat = page.getByRole("tab", { name: "Chat" });
   if (await chat.isVisible()) await chat.click();
 };
@@ -94,10 +113,30 @@ const shownNow = async (page: Page) => {
 
 test.skip(projects.length < 2, "All projects needs two projects or more");
 
+test.afterEach(async ({}, info) => {
+  for (const e of info.errors)
+    console.log(
+      `measured: FAIL ${info.project.name} "${info.title}": ${(
+        e.message ?? String(e.value)
+      )
+        .replace(/\u001b\[[0-9;]*m/g, "")
+        .split("\n")
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(" | ")
+        .slice(0, 400)}`,
+    );
+});
+
 test("first load: what answered after 2 s, and what is still being read", async ({
   page,
 }, info) => {
   const still = stiller(page, `${info.project.name}-load`);
+  if (await ownerSkip(page, "first load", info.project.name)) {
+    await openHub(page);
+    await still("owner-chat");
+    return;
+  }
   // As it comes: the time the view takes to show anything on this portal.
   const t0 = Date.now();
   await page.goto("/");
@@ -258,7 +297,23 @@ test("the tab bar: whole names, its arrows, a tap, the gear", async ({
       console.log(
         `measured: ${info.project.name} after the tap the nearest tab edge is ${px(gap)} px from the arrow`,
       );
-      expect.soft(gap, "the bar stops at a tab edge").toBeLessThanOrEqual(2);
+      if (tapped.m)
+        expect.soft(gap, "the bar stops at a tab edge").toBeLessThanOrEqual(2);
+      else {
+        // At the strip's end its own end stops it sooner (ProjectTabs.tsx `page`): the last tab is whole there.
+        const end = await strip.evaluate(
+          (x) => x.scrollWidth - x.clientWidth - x.scrollLeft,
+        );
+        console.log(
+          `measured: ${info.project.name} after the tap the bar is ${px(end)} px from its end, so it stops there, not at a tab edge`,
+        );
+        expect
+          .soft(end, "short of a tab edge only at the bar's end")
+          .toBeLessThanOrEqual(1);
+        expect
+          .soft(tapped.rows.at(-1) ?? "", "the last tab is whole at the end")
+          .toMatch(/: whole/);
+      }
     }
   }
 
@@ -312,6 +367,14 @@ test.describe("All projects: the notes and the picker", () => {
     page,
   }, info) => {
     const still = stiller(page, `${info.project.name}-load-late`);
+    if (
+      await ownerSkip(
+        page,
+        "first load with one project late",
+        info.project.name,
+      )
+    )
+      return;
     // One project held back 8 s (its read answered in the browser late, the real answer): what answered shows, and the
     // late one is named.
     const late = projects.filter((p) => p !== HUB).at(-1)!;
@@ -351,6 +414,14 @@ test.describe("All projects: the notes and the picker", () => {
 
   test("the notes after a send to two projects", async ({ page }, info) => {
     const still = stiller(page, `${info.project.name}-notes`);
+    if (
+      await ownerSkip(
+        page,
+        "the notes after a send to two projects",
+        info.project.name,
+      )
+    )
+      return;
     const [a, b] = projects;
     const names: Record<string, string> = {};
     await openHub(page);
@@ -469,6 +540,14 @@ test.describe("All projects: the notes and the picker", () => {
   test("the Which project panel", async ({ page }, info) => {
     const still = stiller(page, `${info.project.name}-picker`);
     const who = await manages(page);
+    if (
+      await ownerSkip(
+        page,
+        'the "Which project is this for?" panel',
+        info.project.name,
+      )
+    )
+      return;
     await openHub(page);
     await say(page, PICKER_ASK);
     const panel = page.getByTestId("master-ask");
