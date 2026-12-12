@@ -108,7 +108,7 @@ test('w5577, w6581: an unfiled hand-up is its orchestrator’s backlog, Working,
   assert.deepEqual(card.waitsOn, ['Ben']);
   assert.equal(card.handUpCard, true);
   assert.ok(!card.backlog && !card.orchestrator);
-  assert.match(card.why, /Ben files them or drops them \(w5577: a hand-up never files itself\)/);
+  assert.match(card.why, /Ben files them or drops them$/);
   h.dropped = { at: '2026-11-15T14:00:00.000Z', by: 'Ben' };
   assert.equal(handUpsPending(w), 0);
   assert.equal(handUpLive(w as never, Date.parse('2026-11-15T15:00:00.000Z')), undefined);

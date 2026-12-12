@@ -8375,7 +8375,71 @@ a.wc-pr:hover {
   overflow-wrap: anywhere;
 }
 
-/* w1868: what it is, then who acts and since when; under the answers since w2856 (the question leads the card). */
+/* w9022: the request it is about (its number and whole title), the card's first line, small above the question. */
+.qc-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.qc-req {
+  min-width: 0;
+  font-size: var(--fs-base);
+  overflow-wrap: anywhere;
+}
+
+.qc-req .qc-title {
+  font-size: var(--fs-base);
+  color: var(--text);
+}
+
+.qc-req .qc-id {
+  margin-right: 6px;
+  color: var(--text-3);
+}
+
+.qc-head .qc-holds {
+  margin-right: 0;
+}
+
+/* w9022: a hand-up's follow-ups, each whole: its title, what it does, its brief one click away. */
+.qc-followups {
+  display: grid;
+  gap: var(--s-2);
+  margin: 0;
+  padding-left: 1.4em;
+}
+
+.qc-followup {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.qc-followup-title {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.qc-followup-gist {
+  color: var(--text-2);
+}
+
+.qc-followup-brief > summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.qc-followup-brief > p {
+  margin-top: 2px;
+  color: var(--text-2);
+  white-space: pre-wrap;
+}
+
+/* w1868: who acts and since when, under the answers. */
 .qc-context {
   display: grid;
   gap: 2px;
@@ -8385,8 +8449,8 @@ a.wc-pr:hover {
 }
 
 .qc-what {
-  font-size: var(--fs-sm);
-  font-weight: 500;
+  font-size: var(--fs-base);
+  line-height: 1.45;
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
@@ -8477,6 +8541,18 @@ a.wc-pr:hover {
   line-height: 1.4;
   color: var(--text);
   overflow-wrap: anywhere;
+}
+
+/* w9022: a long question's reasons read as text, its ask in bold after them. */
+.qc-q-split .qc-q-lead {
+  font-size: var(--fs-base);
+  font-weight: 400;
+  color: var(--text-2);
+}
+
+.qc-q-split .qc-q-ask {
+  display: block;
+  margin-top: 6px;
 }
 
 .qc-q-legacy {

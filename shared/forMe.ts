@@ -34,7 +34,7 @@ export interface ForMeLine {
 }
 
 /** The fields of a request a card needs (the title, the question, its answers' records), and nothing of its log. */
-export type ForMeWork = Pick<WorkItem, 'id' | 'title' | 'status' | 'priority' | 'question' | 'flag' | 'needsYou' | 'requestedBy'> & { brief: string };
+export type ForMeWork = Pick<WorkItem, 'id' | 'title' | 'status' | 'priority' | 'question' | 'flag' | 'needsYou' | 'requestedBy' | 'handedUp'> & { brief: string };
 
 /** One thing that waits on the person in this project (an OnYouItem the page can draw without the project's state). */
 export type ForMeCard =
@@ -152,6 +152,8 @@ export function slimWork(w: WorkItem): ForMeWork {
     ...(w.question ? { question: w.question } : {}),
     ...(w.flag ? { flag: w.flag } : {}),
     ...(w.needsYou ? { needsYou: w.needsYou } : {}),
+    // w9022: a hand-up card lists its follow-ups whole in the All projects view too.
+    ...(w.handedUp ? { handedUp: w.handedUp } : {}),
   };
 }
 

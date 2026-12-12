@@ -1,6 +1,6 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { answerMessage, answersText, cardQuestions, legacySteps, plainQuestion } from '../../../shared/questionCard';
-import { APPROVE_LABEL, DECLINE_LABEL } from '../../../shared/waitSummary';
+import { APPROVE_LABEL, DECLINE_LABEL, followUpsOf, handUpAsk, whatOf } from '../../../shared/waitSummary';
 import type { Ask } from '../../../shared/ask';
 import { LINE_MAX, type ForMeCard, type ForMeLine } from '../../../shared/forMe';
 import type { ImageRef } from '../../../shared/types';
@@ -20,7 +20,7 @@ import { ImageStrip, MentionedImages } from './Images';
 import { IdLinkScopeContext, type IdLinkScope } from './IdLink';
 import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
-import { QuestionCard } from './QuestionCard';
+import { FollowUps, QuestionCard } from './QuestionCard';
 import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
 import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
@@ -1048,8 +1048,25 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
     toast(`${p.name}: ${(e as Error).message}`, 'error');
     return false;
   };
-  if (c.kind === 'permission' || c.kind === 'delegation' || (c.kind === 'wait' && c.handUp)) {
-    const what = c.kind === 'permission' ? 'A worker waits for your OK on a tool.' : c.kind === 'delegation' ? 'A delegation waits for your answer.' : `${c.w.id} (${c.w.title}): follow-ups wait to be filed or dropped.`;
+  if (c.kind === 'wait' && c.handUp) {
+    // w9022: what is decided and the follow-ups themselves, whole; it is filed or dropped in its own project.
+    return (
+      <div className={`master-card${cls}`} data-testid={testId} {...at}>
+        <div className="master-line-head">
+          {tag}
+          <RequestLink p={p} id={c.w.id} />
+        </div>
+        <span className="qc-title">{c.w.title}</span>
+        <p className="qc-q" data-testid="qc-question">
+          {handUpAsk(c.w).question}
+        </p>
+        <FollowUps items={followUpsOf(c.w)} />
+        {opener}
+      </div>
+    );
+  }
+  if (c.kind === 'permission' || c.kind === 'delegation') {
+    const what = c.kind === 'permission' ? 'A worker waits for your OK on a tool.' : 'A delegation waits for your answer.';
     return (
       <div className={`master-card${cls}`} data-testid={testId} {...at}>
         <div className="master-line-head">{tag}</div>
@@ -1165,6 +1182,7 @@ function MasterCard({ p, c, marked }: { p: MasterProject; c: ForMeCard; marked: 
             }
           : {})}
         extra={answerable ? undefined : opener}
+        summary={{ what: whatOf(w), meta: null }}
         details={<p className="small">{w.brief}</p>}
       />
     </div>

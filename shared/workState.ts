@@ -853,7 +853,7 @@ export function handUpLive(w: Pick<WorkItem, 'handedUp' | 'requestedBy' | 'reque
   if (h.card) {
     return {
       state: 'waiting',
-      why: `${what} ${left === 1 ? 'is' : 'are'} still not filed: ${to.displayName} files ${them} or drops ${them} (w5577: a hand-up never files itself)`,
+      why: `${what} ${left === 1 ? 'is' : 'are'} still not filed: ${to.displayName} files ${them} or drops ${them}`,
       waitsOn: [to.displayName],
       worker: h.worker,
       handUpCard: true,

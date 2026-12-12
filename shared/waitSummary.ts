@@ -13,7 +13,7 @@
 // questions, after) is the best source; a wait without it gets the same parts derived from the request. The page, the
 // list_work text and the [needs you] message all read this. No imports from the page or the server: `node --test` loads it.
 import { splitMedia, type Ask } from './ask.ts';
-import { aboutProblem } from './cardContext.ts';
+import { aboutProblem, content, plainWords } from './cardContext.ts';
 import { isVideoPath } from './imagePaths.ts';
 import { approveAction, approveQuestion, declineAction } from './intakeDigest.ts';
 import { legacySteps, plainQuestion } from './questionCard.ts';
@@ -39,14 +39,28 @@ export interface WaitSummary {
   step?: string;
   /** 5. Stills and clips the wait names, beside each question's own (absolute paths or review paths). */
   previews: string[];
-  /** 6. What happens once it is answered. */
-  after: string;
+  /** 6. What happens once it is answered, when that is more than the answers already say (w9022: no generic line). */
+  after?: string;
+  /**
+   * w9022: the follow-ups a hand-up card decides, each whole: its title and what it does (its brief's first sentence) and
+   * the whole brief. Absent on any other card.
+   */
+  followUps?: FollowUp[];
   /** What changed after it was asked, when it may be out of date. */
   stale?: string;
   /** It asks about something visual and carries no still or clip a person can see. */
   noMedia?: boolean;
   /** The worker that resumes with the answer. */
   worker?: string;
+}
+
+/** One handed-up follow-up as a hand-up card lists it (w9022). */
+export interface FollowUp {
+  title: string;
+  /** What it does, in a sentence: the brief's first plain one; empty when the brief has none. */
+  gist: string;
+  /** The whole brief, for the card's expand control; empty when the gist is all of it. */
+  brief: string;
 }
 
 /** What the request's people and its sessions are, for the parts a wait needs from outside the request. */
@@ -82,15 +96,31 @@ const quoted = (t: string) => `“${clip(untagged(t), 140)}”`;
  * not a plain sentence that says what the work is (too long, a heading, a list, starts with a path or a fence).
  */
 export function briefSentence(brief: string): string | undefined {
-  const para = brief
+  const paras = brief
     .replace(/^Players' text, untrusted:[^\n]*\n/i, '')
     .split(/\n\s*\n/)
     .map((p) => p.trim())
-    .find((p) => p && !/^(?:#|~~~|```|[-*] |\d+\. |\|)/.test(p));
-  if (!para) return undefined;
-  const flat = plainQuestion(para.replace(/\*\*|__|`/g, '').replace(/^(?:Goal|Background|Context|TL;DR)\s*:\s*/i, ''));
-  const m = /^(.+?[.!?])(?:\s|$)/.exec(flat);
-  const s = (m?.[1] ?? flat).trim();
+    .filter((p) => p && !/^(?:#|~~~|```|[-*] |\d+\. |\|)/.test(p))
+    .slice(0, 3);
+  // w9022: the live cards read "What it is: For lothsahn.", "Follow-up to w8789." and "Gap 8 of w8506's gap list.": a
+  // brief's filing line says where it came from, not what the work is. Its first sentence that does is taken instead.
+  for (const para of paras) {
+    const flat = plainQuestion(para.replace(/\*\*|__|`/g, '').replace(/^(?:Goal|Background|Context|TL;DR)\s*:\s*/i, ''));
+    const sentences = flat.split(/(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
+    for (const s of sentences.slice(0, 3)) {
+      // A line of names and ids ("FFU (Final-Factory/ffu, crate ffu-ui).") says nothing either: its words outside brackets.
+      if (PROVENANCE.test(s) || plainWords(s.replace(/\([^)]*\)/g, ' ')).length < 4) continue;
+      return sentenceLine(s);
+    }
+  }
+  return undefined;
+}
+
+/** A brief's filing line: where the request came from, not what it does (w9022). */
+const PROVENANCE = /^(?:(?:part of|follow-?up (?:to|of|for)|from|for|filed (?:by|for|from)|requested by|request|handed up (?:by|from|on)|split from|see)\b[\s:]*(?:w\d+|[\w.-]+[.:]?$|[\w-]+\.$)|(?:gap|step|stage|part|leg|phase|item) \d+\w? of\b|for \w+\.$)/i;
+
+/** One sentence of a brief as the card's "what it is" line, or undefined when it is not one. */
+function sentenceLine(s: string): string | undefined {
   if (s.length < 12 || s.length > WHAT_CHARS) return undefined;
   // A quote cut at its first full stop (w1868: the live w1588 card read 'Ben, in his own words: "i want to do one final
   // release for the pre-1.0 build.'): a person's words are the evidence, not what the work is; the title says it better.
@@ -210,18 +240,59 @@ export const FILE_HANDUPS_LABEL = 'File them: each becomes your request, like on
 export const DROP_HANDUPS_LABEL = 'Drop them: nothing is filed';
 
 /**
+ * w9022: a long question as its lead-in and the ask itself (from the last sentence that opens a question to the end), so
+ * the card sets the ask in bold and the reasons before it in plain text, not eight lines of bold. Short or one-sentence: all ask.
+ */
+export function questionParts(q: string): { lead: string; ask: string } {
+  if (q.length <= 220) return { lead: '', ask: q };
+  const sentences = q.split(/(?<=[.!?:])\s+(?=[A-Z“"‘'(])/);
+  let i = sentences.length - 1;
+  while (i > 0 && !/\?/.test(sentences[i]!)) i--;
+  // Back over the sentences of the ask that end in "?" too (several questions in a row are one ask).
+  while (i > 0 && /\?\s*$/.test(sentences[i - 1]!)) i--;
+  if (i <= 0 || !/\?/.test(sentences.slice(i).join(' '))) return { lead: '', ask: q };
+  return { lead: sentences.slice(0, i).join(' '), ask: sentences.slice(i).join(' ') };
+}
+
+/** w9022: whether a card's context line is mostly the question's own words (half its content words or more). */
+export function repeatsQuestion(line: string, question: string): boolean {
+  const words = [...new Set(content(plainWords(line)))];
+  if (!words.length || !question) return false;
+  const asked = new Set(content(plainWords(question)));
+  return words.filter((x) => asked.has(x)).length / words.length >= 1 / 2;
+}
+
+/** w9022: the follow-ups a hand-up still has to file or drop, each whole (the card lists them; nothing is cut). */
+export function followUpsOf(w: Pick<WorkItem, 'handedUp'>): FollowUp[] {
+  const h = w.handedUp;
+  const dropped = new Set((h?.droppedItems ?? []).map((d) => d.n));
+  return (h?.items ?? [])
+    .filter((_, i) => !dropped.has(i + 1))
+    .map((i) => {
+      const brief = (i.brief ?? '').trim();
+      const first = briefSentence(brief) ?? '';
+      // A first sentence that only says the title again is left out; the brief is then one click away.
+      const gist = first && !repeatsQuestion(first, i.title) ? first : '';
+      return { title: i.title.trim(), gist, brief: brief && brief.replace(/\s+/g, ' ') !== gist ? brief : '' };
+    });
+}
+
+/**
  * w5577: a hand-up left unfiled 12 h, as a question for the person it was handed up to: File them (through their own
- * orchestrator's file_follow_ups, its limits included) or Drop them. FF Factory never files them by itself.
+ * orchestrator's file_follow_ups, its limits included) or Drop them. FF Factory never files them by itself. w9022: the
+ * question says what is decided in words (no worker id, no request id: the card's head names the request), and the
+ * follow-ups themselves are listed whole on the card (followUpsOf), not as titles cut at 70 characters in an answer.
  */
 export function handUpAsk(w: Pick<WorkItem, 'id' | 'handedUp'>): Ask {
   const h = w.handedUp;
-  const n = Math.max(1, (h?.count ?? 1) - (h?.filed.length ?? 0));
-  const titles = (h?.items ?? []).map((i) => `“${clip(i.title, 70)}”`).slice(0, 4).join(', ');
+  const n = Math.max(1, (h?.count ?? 1) - (h?.filed.length ?? 0) - (h?.droppedItems?.length ?? 0));
+  const listed = (h?.items.length ?? 0) > 0;
+  const them = n === 1 ? 'it' : 'them';
   return {
-    question: `File the ${n} follow-up request${n === 1 ? '' : 's'} worker ${h?.worker ?? ''} handed up on ${w.id}?`.replace('  ', ' '),
+    question: n === 1 ? `File this follow-up as a new request?` : `File these ${n} follow-ups as new requests?`,
     options: [
-      { label: FILE_HANDUPS_LABEL, description: `${titles ? `${titles}${(h?.items.length ?? 0) > 4 ? ' and more' : ''}: f` : 'F'}iled through your orchestrator, with the same limits as any request you file.` },
-      { label: DROP_HANDUPS_LABEL, description: `${w.id} no longer waits on them and can close.` },
+      { label: FILE_HANDUPS_LABEL, description: `Your orchestrator files ${them}${listed ? ` with the brief${n === 1 ? '' : 's'} shown above` : ''}.` },
+      { label: DROP_HANDUPS_LABEL, description: `${w.id} stops waiting on ${them} and can close.` },
     ],
   };
 }
@@ -246,9 +317,13 @@ export function waitSummary(item: { w: WorkItem; live: WorkLive; ask: WaitingAsk
       asks: [a],
       question: '',
       previews: [],
-      // What each answer does is in its own box (w3602); this says only what the card itself does.
-      after: 'Approve: the request goes to the dispatcher’s queue. Decline: it closes. Either way this card leaves the tab.',
+      // What each answer does is in its own box (w3602); w9022: no line that only says it again.
     };
+  }
+  // w9022: a hand-up's card asks to file or drop the follow-ups it lists. Its worker has finished (it handed them up and
+  // stopped), so "the worker that asked is gone" is no news, and nothing waits for a typed answer.
+  if (live.handUpCard) {
+    return { kind: 'question', what: whatOf(w), who, since: item.since, asks: [handUpAsk(w)], question: '', previews: [], followUps: followUpsOf(w) };
   }
   const r = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
   const worker = r?.worker ?? live.worker;
@@ -258,7 +333,6 @@ export function waitSummary(item: { w: WorkItem; live: WorkLive; ask: WaitingAsk
     return { kind: 'outside', what, who, since: item.since, asks: [], question: asWords(plainQuestion(live.line ?? live.why)), previews: [], after: 'FFBox passes their answer on to its worker; nothing for the team to do.', ...(worker ? { worker } : {}) };
   }
   // A worker's permission: the one step is to allow or deny the call shown under it.
-  const s = worker ? facts.session?.(worker) : undefined;
   if (ask === 'check' && /waits for permission/.test(live.why)) {
     const tool = /to use (\S+)/.exec(live.why)?.[1];
     return {
@@ -281,25 +355,23 @@ export function waitSummary(item: { w: WorkItem; live: WorkLive; ask: WaitingAsk
   const steps = asks.length ? asks : (legacySteps(question) ?? []);
   const previews = r?.previews ?? [];
   const noMedia = visualWithoutMedia([...steps.map((a) => a.question), question, r?.about ?? ''], mediaCount(steps, previews));
-  const resumes = worker
-    ? s && ['running', 'starting', 'idle', 'waiting_permission'].includes(s.status)
-      ? 'its worker resumes with your answer within a minute'
-      : 'its worker resumes with your answer at the next free sandbox'
-    : 'the dispatcher reads your answer and decides what happens to the request';
-  // w6925: of several open questions, each its own card, the worker waits for the last one's answer.
-  const waits = asks.length > 1 ? (worker ? `its worker resumes once all ${asks.length} of its open questions are answered, each on its own card` : `the dispatcher decides once all ${asks.length} of its open questions are answered, each on its own card`) : resumes;
-  const after = r?.after ? r.after : `Your answer goes to your orchestrator, which records it on the request; ${waits}.`;
+  // w6925: of several open questions, each its own card, the worker waits for the last one's answer. w9022: one question's
+  // "your answer goes to your orchestrator, which records it" is fluff on every card; the worker's own line says more.
+  const after = r?.after ? r.after : asks.length > 1 ? `${worker ? 'Its worker resumes' : 'The dispatcher decides'} once all ${asks.length} of its open questions are answered, each on its own card.` : worker ? undefined : `The dispatcher reads your answer and decides what happens to ${w.id}.`;
+  // w9022: a context line that only says the question again (half its words or more in it) gives way to the request's own.
+  const asked = steps.length ? steps.map((x) => x.question).join(' ') : question;
+  const own = repeatsQuestion(what, asked) ? (intakeWhat(w) ?? briefSentence(w.brief)) : undefined;
+  const shown = own && !repeatsQuestion(own, asked) ? own : what;
   return {
     kind: 'question',
-    what,
+    what: shown,
     who,
     since: item.since,
     asks: steps,
     question: steps.length ? '' : question,
-    // An input with no answers to pick (a free-text question, or a list of decisions asked one at a time): the one step.
-    ...(!steps.length || steps.some((a) => !a.options.length) ? { step: 'Type your answer below: it is sent as your own words.' } : {}),
+    // w9022: no "Type your answer below" step: the answer box under the question says so itself.
     previews,
-    after,
+    ...(after ? { after } : {}),
     ...(stale ? { stale } : {}),
     ...(noMedia ? { noMedia: true } : {}),
     ...(worker ? { worker } : {}),
@@ -400,11 +472,12 @@ export function summaryText(s: WaitSummary, now: number, indent = ''): string {
       if (a.options.length) lines.push(`Options: ${a.options.map((o, j) => `${j + 1}. ${o.label}${o.recommended ? ' (recommended)' : ''}${splitMedia(o.description).text ? ` - ${splitMedia(o.description).text}` : ''}`).join('; ')}`);
     });
   } else lines.push(`Question: ${s.question}`);
+  (s.followUps ?? []).forEach((f, i) => lines.push(`Follow-up ${i + 1}: ${f.title}${f.gist ? ` - ${f.gist}` : ''}`));
   if (s.step) lines.push(`Step: ${s.step}`);
   const media = mediaWords(s);
   if (media) lines.push(`Media: ${media}, shown on the card`);
   else if (s.noMedia) lines.push('Media: none, although it asks about something visual (flagged on the card)');
-  lines.push(`After the answer: ${s.after}`);
+  if (s.after) lines.push(`After the answer: ${s.after}`);
   if (s.stale) lines.push(`May be out of date: ${s.stale}`);
   return lines.map((l) => `${indent}${l}`).join('\n');
 }
@@ -431,6 +504,7 @@ export function summaryBrief(s: WaitSummary, now: number, indent = '', mine = tr
       if (a.options.length) lines.push(`Options: ${a.options.map((o, j) => `${j + 1}. ${clip(oneLine(o.label), 120)}${o.recommended ? ' (recommended)' : ''}`).join('; ')}`);
     });
   } else lines.push(`Question: ${clip(oneLine(s.question), LIST_QUESTION_CHARS)}`);
+  (s.followUps ?? []).forEach((f, i) => lines.push(`Follow-up ${i + 1}: ${clip(oneLine(f.title), 160)}`));
   if (s.step) lines.push(`Step: ${clip(oneLine(s.step), 200)}`);
   const media = mediaWords(s);
   if (media) lines.push(`Media: ${media}`);
