@@ -567,7 +567,7 @@ test('w2969: the w2194 dragon case: a worker that could not file the approved st
   const msg = heard(ben.id, '[follow-ups to file]')[0].text;
   assert.match(msg, new RegExp(`^\\[follow-ups to file\\] w1 "Ancient Dragon design"\\nIts worker ${id} wrote 5 follow-up requests to file`));
   assert.match(msg, /Ben's newest note on w1 \(.*\): "Build it in the five stages as designed, numbers tuned in stage 5"/);
-  assert.match(msg, /file each now with request_work, related_ids \["w1"\]/);
+  assert.match(msg, /file each now with request_work, follow_up_of "w1" and related_ids \["w1"\]/);
   await new Promise((r) => setTimeout(r, 200));
   const w1 = store.work.get('w1')!;
   assert.notEqual(w1.status, 'done', 'its DONE does not close it while the stages are unfiled');
@@ -581,10 +581,15 @@ test('w2969: the w2194 dragon case: a worker that could not file the approved st
   // w5222: a hand-up read from a report has no briefs to file in one call: file_follow_ups says to file each with request_work
   const none = await call(ben, 'file_follow_ups', { request: 'w1' });
   assert.equal(none.isError, true);
-  assert.match(none.text, /named its follow-ups in its report only.*request_work, related_ids \["w1"\]/);
-  // Ben's orchestrator files the five stages, related to w1: the last one closes w1 on its worker's DONE.
+  assert.match(none.text, /named its follow-ups in its report only.*request_work, follow_up_of "w1"/);
+  // w9032: a request that only names w1 in related_ids (an example, a reference) is not one of its follow-ups: lothsahn's
+  // w9032 listed w8829, w8954 and w8638 so, and was counted against each hand-up (w8829 closed by accident).
+  const unrelated = await call(ben, 'request_work', { title: 'Fix the Waiting cards', brief: 'Its examples are w1 and others.', related_ids: ['w1'] });
+  assert.equal(unrelated.isError, false, unrelated.text);
+  assert.deepEqual(store.work.get('w1')!.handedUp?.filed, [], 'related_ids alone counts nothing against the hand-up');
+  // Ben's orchestrator files the five stages as w1's follow-ups: the last one closes w1 on its worker's DONE.
   for (let n = 1; n <= 5; n++) {
-    const filed = await call(ben, 'request_work', { title: `Ancient Dragon stage ${n}`, brief: `Stage ${n} of specs/w2194-ancient-dragon/build-requests.md, as it stands.`, related_ids: ['w1'] });
+    const filed = await call(ben, 'request_work', { title: `Ancient Dragon stage ${n}`, brief: `Stage ${n} of specs/w2194-ancient-dragon/build-requests.md, as it stands.`, follow_up_of: 'w1' });
     assert.equal(filed.isError, false, filed.text);
     if (n < 5) assert.notEqual(store.work.get('w1')!.status, 'done', `still open after ${n}`);
   }

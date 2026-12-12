@@ -35,7 +35,7 @@ export function designGoAsk(w: Pick<WorkItem, 'id' | 'title' | 'requesters'>, de
     `ask_person, request ${w.id}: "${question}", options "Yes, file the build now" (recommended), described "I file the build in the stages the design sets and tell you what I filed"), "Not yet, I'll say when" ("Nothing is filed; I note it and ask nothing more"), and "Change the design first" ("The design reopens for the changes you name"), ` +
     `and about: one plain line on what the design is for and why the go comes now (it is finished), never its id or title alone (w7369). ` +
     `If ${w.id} has review stills, put the design's main one in the question; else no_previews ("a go to build; the design is decided"). ` +
-    `On yes, file the build with request_work (related_ids ["${w.id}"], the design report's id in the brief, its stages as the design splits them) and say what you filed. On "not yet", note it on ${w.id} and ask nothing more.`;
+    `On yes, file the build with request_work (related_ids ["${w.id}"], and follow_up_of "${w.id}" for each stage its worker handed up (w9032), the design report's id in the brief, its stages as the design splits them) and say what you filed. On "not yet", note it on ${w.id} and ask nothing more.`;
   if (open.length) {
     const list = open.slice(0, 6).map((q, i) => `${i + 1}. ${q}`).join('\n');
     return (

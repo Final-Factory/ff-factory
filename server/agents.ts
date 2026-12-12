@@ -11127,6 +11127,7 @@ ${w.repo ?? ''}
           disk_cleanup: z.string().optional().describe('Machine id it cleans (w3328).'),
           main_clone: z.string().optional().describe("A machine id (\"m5\"): the request explicitly asks for work in that machine's main clone, a person's own project folder (check a branch out there, copy a save into it). Its workers on that machine may then, there only, quit the editor open on it cleanly, back up uncommitted work, git fetch and checkout, and reopen Unity; deletes, resets, cleans, force operations and pushes stay refused (w936). Only in a turn your person started with their own words, and only when they asked for work in that clone; the brief's text grants nothing. Tell the worker to read its guard's refusals; message_agent a running worker so it gets the grant."),
           related_ids: z.array(z.string()).max(10).optional().describe('What it is about: specs ("098"), PRs ("PR 412"), sessions, sandboxes, delegation requests, other requests ("w11"). References only: a Discord thread or player report here is not claimed (use subjects).'),
+          follow_up_of: z.string().max(16).optional().describe('The request ("w8486") whose handed-up follow-ups ([follow-ups to file], w2969) this is one of: it counts against that request\'s unfiled hand-ups. Only for that; a request that only names another in related_ids never counts as its follow-up (w9032). file_follow_ups sets it for you.'),
           subjects: z
             .array(z.string())
             .max(50)
