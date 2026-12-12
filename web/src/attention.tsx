@@ -8,6 +8,7 @@ import { onYou, type OnYou, type OnYouItem, type WaitingItem } from '../../share
 import { summarizeToolInput, toolDisplayName } from './components/toolSummary';
 import { isPortalHash } from '../../shared/ledgerScope';
 import { openWait, PageBaseContext, setTabWaiting } from './store';
+import { BASE } from './base';
 import { isOpenWork, navigate, useNow, useWorkLive, type Route } from './util';
 
 export interface AttentionItem {
@@ -144,7 +145,7 @@ function Computed({ app, children }: { app: AppState; children: ReactNode }) {
   // are ended, so only the shown page sets it).
   const base = useContext(PageBaseContext);
   const n = value.list.items.length;
-  useEffect(() => setTabWaiting(base, n), [base, n]);
+  useEffect(() => setTabWaiting(base ?? BASE, n), [base, n]);
   return <OnYouContext.Provider value={value}>{children}</OnYouContext.Provider>;
 }
 
