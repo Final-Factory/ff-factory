@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { TRIM_DEFAULTS, trimLibraryCaches } from './cacheTrim.ts';
+import { idleJitEntries, TRIM_DEFAULTS, trimLibraryCaches } from './cacheTrim.ts';
 
 const H = 3_600_000;
 
@@ -108,4 +108,47 @@ test('trim: an aborted signal stops it between files', async (t) => {
   const r = await trimLibraryCaches(p.dir, TRIM_DEFAULTS, { now: p.now, signal: ac.signal });
   assert.equal(r.stopped, 'timed out');
   assert.ok(p.has('Library/BuildCache/ab/h1/v/1') && p.has('Library/BuildCache/ab/h2/v/2'));
+});
+
+/** A JIT folder of files with their write and read times `[writtenDaysAgo, readDaysAgo]`, as Burst leaves them. */
+function jitFolder(t: { after: (fn: () => void) => void }, files: Record<string, [written: number, read: number]>) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cleanup-test-jit-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const jit = path.join(dir, 'Library', 'BurstCache', 'JIT');
+  fs.mkdirSync(jit, { recursive: true });
+  const day = 86_400_000;
+  for (const [name, [written, read]] of Object.entries(files)) {
+    fs.writeFileSync(path.join(jit, name), 'x'.repeat(64));
+    fs.utimesSync(path.join(jit, name), (Date.now() - read * day) / 1000, (Date.now() - written * day) / 1000);
+  }
+  return { dir, names: async () => (await idleJitEntries(dir)).map((e) => path.basename(e.path)).sort() };
+}
+
+test('JIT: an idle Linux `<hash>.so` goes; one loaded lately, the manifest and Hashes stay (w9061)', async (t) => {
+  const { names } = jitFolder(t, {
+    [`${HEX('1')}.so`]: [40, 20],
+    [`${HEX('2')}.so`]: [40, 1],
+    'BurstCacheManifest.cm': [40, 40],
+    Hashes: [40, 40],
+  });
+  assert.deepEqual(await names(), [`${HEX('1')}.so`]);
+});
+
+test('JIT: an idle Windows `<hash>.dll` goes with its `.pdb`; a library whose sidecar was read lately stays whole (w9061)', async (t) => {
+  const { names } = jitFolder(t, {
+    [`${HEX('a')}.dll`]: [40, 20],
+    [`${HEX('a')}.pdb`]: [40, 20],
+    [`${HEX('b')}.dll`]: [40, 30],
+    [`${HEX('b')}.pdb`]: [40, 2],
+    [`${HEX('c')}.dll`]: [40, 1],
+    [`${HEX('c')}.pdb`]: [40, 40],
+  });
+  assert.deepEqual(await names(), [`${HEX('a')}.dll`, `${HEX('a')}.pdb`]);
+});
+
+test('JIT: a sidecar with no library of its own, or a library on a volume that records no reads, is never judged idle (w9061)', async (t) => {
+  const orphan = jitFolder(t, { [`${HEX('d')}.pdb`]: [40, 20], [`${HEX('e')}.so`]: [40, 1] });
+  assert.deepEqual(await orphan.names(), []);
+  const noatime = jitFolder(t, { [`${HEX('f')}.so`]: [40, 40], [`${HEX('9')}.dll`]: [30, 30], [`${HEX('9')}.pdb`]: [30, 30] });
+  assert.deepEqual(await noatime.names(), []);
 });
