@@ -3190,16 +3190,25 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   private handQuestion(chat: SessionHandle, w: WorkItem, from: Requester, toName: string, note: string | undefined, alreadyAsked?: boolean, forOwner = false, before: Requester[] = questionFor(w), words?: string): string {
     const to = this.personNamed(toName, `to hand ${w.id}'s question to`);
     if (!forOwner && !isFor(w, from.userId) && !questionFor(w).some((r) => same(r.userId, from.userId)) && !this.reviewers().some((r) => same(r.userId, from.userId))) throw new Error(`${w.id} is not ${from.displayName}'s request, nor is its question theirs to hand on`);
-    if (!['new', 'question', 'stalled'].includes(w.status)) throw new Error(`${w.id} is ${w.status}: question_for hands on a question it waits on (new, question or stalled). A worker's own wait goes to a person through that worker (message_agent).`);
+    // w9032 (w8829, refused while active): a wait the ledger derives (unfiled hand-ups, a worker's report or declaration that
+    // waits on a person) is handed on too, whatever the request's status: its Waiting on input moves to that person.
+    if (handUpsPending(w) > 0 && !w.question && !w.flag) return this.handHandUp(chat, w, from, to, note);
+    const live = this.d.workLive?.().get(w.id);
+    const derived = live?.state === 'waiting' && !live.outside && w.approval?.state !== 'pending';
+    if (!['new', 'question', 'stalled'].includes(w.status) && !derived) throw new Error(`${w.id} is ${w.status}${live ? ` (${live.state})` : ''}: question_for hands on a question it waits on (new, question, stalled, or a request whose live state is Waiting on input). A worker's own wait goes to a person through that worker (message_agent).`);
+    const keepStatus = !['new', 'question', 'stalled'].includes(w.status);
     const open = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
-    const text = w.question?.text ?? w.flag?.text ?? open?.question ?? note;
+    const text = w.question?.text ?? w.flag?.text ?? open?.question ?? note ?? (derived ? live!.why : undefined);
     if (!text?.trim()) throw new Error(`${w.id} has no open question to hand to ${to.displayName}: say it in note`);
     const asks = w.question?.asks ?? open?.asks;
     const at = this.now().toISOString();
     if (note) w.notes = [...(w.notes ?? []), { at, by: from.displayName, text: note.slice(0, 2000) }].slice(-20);
     this.markAsked(w, this.turnOwnWords(chat, words));
-    w.status = 'question';
-    w.stalled = undefined;
+    // w9032: a derived wait on a running request keeps its status (its worker goes on with it); the question is what waits.
+    if (!keepStatus) {
+      w.status = 'question';
+      w.stalled = undefined;
+    }
     w.flag = undefined;
     w.question = { text: clip(text, 1000), at, ...(asks?.length ? { asks } : {}), for: [to], by: from.displayName };
     // The requester's own cards about it leave their Waiting on input tab: it is not theirs to answer now.
@@ -3213,7 +3222,28 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putWork(w);
     const sent = this.askPerson(w, alreadyAsked ? `${from.displayName}'s orchestrator says ${to.displayName} already has it` : undefined);
     this.gatherForDispatcher(from, updateNotice(w, from, `handed its question to ${to.displayName}${note ? `: ${note}` : ''}. It waits on ${to.displayName}'s answer, which comes back as a note: nothing to decide or ask meanwhile.`));
-    return `${w.id} is question, Waiting on input on ${to.displayName}. ${sent}`;
+    return `${w.id} is ${w.status}, Waiting on input on ${to.displayName}. ${sent}`;
+  }
+
+  /**
+   * w9032: a request's unfiled hand-ups (w2969) handed on to another person (update_work question_for): the card is theirs,
+   * now (not 12 h after the hand-up), and their orchestrator may file or drop them. lothsahn's orchestrator was refused this on
+   * w8829 while it was active ("is active: question_for hands on a question it waits on (new, question or stalled)").
+   */
+  private handHandUp(chat: SessionHandle, w: WorkItem, from: Requester, to: Requester, note: string | undefined): string {
+    const h = w.handedUp!;
+    const at = this.now().toISOString();
+    if (note) w.notes = [...(w.notes ?? []), { at, by: from.displayName, text: note.slice(0, 2000) }].slice(-20);
+    const was = handUpPerson(w);
+    h.for = to;
+    if (!h.to.some((u) => same(u, to.userId))) h.to = [...h.to, to.userId];
+    h.card ??= at;
+    // The cards about it on the one it was with leave their Waiting on input tab.
+    if (!same(was.userId, to.userId)) for (const mine of this.chatsOf(was.userId)) this.closeAsks(mine.info.id, (a) => a.request === w.id);
+    this.stamp(w, `${from.displayName} handed its ${handUpsPending(w)} unfiled follow-up${handUpsPending(w) === 1 ? '' : 's'} to ${to.displayName}${note ? `: ${note}` : ''} (w9032)`);
+    this.store.putWork(w);
+    this.toPeople([to], `${handUpText(w, h.worker, to.displayName, { count: h.count, items: h.items, line: h.line }, '')}\n\n${from.displayName} handed these to you${note ? `: ${note}` : ''}. File or drop them (file_follow_ups); they are a card on your Waiting on input tab until then.`);
+    return `${w.id} is ${w.status}; its ${handUpsPending(w)} unfiled follow-up${handUpsPending(w) === 1 ? '' : 's'} wait on ${to.displayName} now (a card on their Waiting on input tab, to file or drop).`;
   }
 
   /** A requester's update (update_work): a note (an answer to a question reopens it), a priority, closing or reopening. */

@@ -873,6 +873,8 @@ export function handUpLive(w: Pick<WorkItem, 'handedUp' | 'requestedBy' | 'reque
 
 /** w5577: the person a request's follow-ups were handed up to (WorkHandedUp.to), else its requester. */
 export function handUpPerson(w: Pick<WorkItem, 'handedUp' | 'requestedBy' | 'requesters'>): Requester {
+  // w9032: handed on (update_work question_for): theirs, whoever it was handed up to.
+  if (w.handedUp?.for) return w.handedUp.for;
   const to = w.handedUp?.to ?? [];
   return [w.requestedBy, ...w.requesters].find((r) => to.some((u) => u.toLowerCase() === r.userId.toLowerCase())) ?? w.requestedBy;
 }

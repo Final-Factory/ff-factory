@@ -3195,6 +3195,11 @@ export interface WorkHandedUp {
    */
   card?: string;
   /**
+   * w9032 (w8829: "is active: question_for hands on a question it waits on" refused): the person they were handed on to
+   * (update_work question_for): the card and its Waiting on input are theirs from then on (handUpPerson).
+   */
+  for?: Requester;
+  /**
    * w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps), or w6581 their orchestrator did
    * (file_follow_ups drop, with a reason quoting the person or naming what made them outdated): nothing is pending after it.
    */

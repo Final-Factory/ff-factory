@@ -720,10 +720,10 @@ test('w9032 (w8486): a request blocked only on another request since its worker 
   const free = item('w8486', { sessionIds: ['d'], requestedBy: LOTH, requesters: [LOTH] });
   assert.equal(one(free, [d])?.state, 'waiting', 'without the gate it waits on lothsahn');
   const child = item('w8965', { status: 'active' });
-  const gated = item('w8486', { sessionIds: ['d'], requestedBy: LOTH, requesters: [LOTH], status: 'blocked', blocked: { kind: 'request', ref: 'w8965', what: 'w8965 first', at: ago(1) } });
+  const gated = item('w8486', { sessionIds: ['d'], requestedBy: LOTH, requesters: [LOTH], status: 'blocked', blocked: { kind: 'request', ref: 'w8965', what: 'w8965 first', at: ago(1), by: 'w8486' } });
   const l = one(gated, [d], [child]);
-  assert.equal(l?.state, 'blocked', l?.why);
+  assert.equal(l?.state, 'blocked', String(l?.why));
   // A report written after the gate still counts: the worker asks a person anew.
   const later = one(gated, [{ ...d, lastResultAt: ago(0.5), lastActivityAt: ago(0.5) }], [child]);
-  assert.equal(later?.state, 'waiting', later?.why);
+  assert.equal(later?.state, 'waiting', String(later?.why));
 });
