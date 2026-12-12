@@ -1,5 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
-import type { AccountUsage, AppState, CleanupSummary, Machine, MachineStats, ServerEvent, SystemStats } from '../shared/types.ts';
+import type { AccountUsage, AgyPlan, AppState, CleanupSummary, Machine, MachineStats, ServerEvent, SystemStats } from '../shared/types.ts';
 import { appState, expect, openSidebar, settle, signIn, test } from './fixtures.ts';
 
 // The sidebar footer: every computer's load and every Claude account's usage. The page's WebSocket is
@@ -84,7 +84,7 @@ const ACCOUNTS = (agentIds: string[]): AccountUsage[] => [
 type Shape = 'machines' | 'host-only' | 'old-server';
 
 /** Serve the page a fixed world: the orchestrator only, no sandboxes, and the machines and accounts of `shape`. */
-async function fixedWorld(page: Page, shape: Shape, extra: AccountUsage[] = [], m5Cleanup?: CleanupSummary) {
+async function fixedWorld(page: Page, shape: Shape, extra: AccountUsage[] = [], m5Cleanup?: CleanupSummary, antigravity: AgyPlan[] = []) {
   await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
     const server = ws.connectToServer();
     let orchId = '';
@@ -106,6 +106,7 @@ async function fixedWorld(page: Page, shape: Shape, extra: AccountUsage[] = [], 
           machineStats: shape === 'machines' ? { m5: M5 } : {},
           usage: ACCOUNTS([]).at(1)!.usage,
           accounts: shape === 'machines' ? [...ACCOUNTS([orchId, 'w-busy']), ...extra] : ACCOUNTS([orchId, 'w-busy']).slice(0, 1),
+          antigravity,
         };
         if (shape === 'old-server') {
           delete fixed.accounts;
@@ -182,6 +183,40 @@ test('meters: open, every computer is a row and every account its limits and age
   // The plans come before the computers.
   expect((await plans.boundingBox())!.y).toBeLessThan((await foot.getByRole('table', { name: 'Load of every computer' }).boundingBox())!.y);
   await expect(foot.locator('.sys-detail')).toHaveScreenshot('meters-open.png');
+});
+
+test('meters (w9018): each Antigravity sign-in shows its Gemini 5-hour and weekly use under the Claude accounts, unknown where unread', async ({ page }) => {
+  const foot = await fixedWorld(page, 'machines', [], undefined, [
+    {
+      name: 'agy-ben',
+      owner: 'ben',
+      checkedAt: NOW.getTime() - 2 * 3600_000,
+      ok: true,
+      quota: [{ group: 'Gemini Models', weekly: { label: 'Gemini Models weekly', percent: 17, resetsAt: at(90) }, fiveHour: { label: 'Gemini Models 5-hour', percent: 10, resetsAt: at(3) } }],
+      sessionIds: ['w-busy'],
+      live: 1,
+    },
+    { name: 'agy-scott', owner: 'scott', checkedAt: NOW.getTime() - 3600_000, ok: false, error: 'agy usage: Error: Please sign in', sessionIds: [], live: 0 },
+  ]);
+  await foot.locator('.sys-toggle').click();
+  await settle(page);
+  await expect(foot.locator('.sys-sheet-title')).toHaveText('Computers & plan usage');
+  const agy = foot.getByTestId('agy-plans');
+  const ben = agy.getByTestId('agy-agy-ben');
+  await expect(ben).toContainText("ben's · in use now: 1 agent");
+  await expect(ben.locator('.meter')).toHaveCount(2);
+  await expect(ben.getByTestId('agy-group-Gemini')).toContainText('Gemini');
+  await expect(ben.locator('.meter').nth(0)).toContainText(/5h\s*10%/);
+  await expect(ben.locator('.meter').nth(1)).toContainText(/Weekly\s*17%/);
+  await expect(ben).toContainText('checked 2h ago');
+  const scott = agy.getByTestId('agy-agy-scott');
+  await expect(scott.locator('.meter')).toHaveCount(0);
+  await expect(scott).toContainText('usage unknown: the check failed');
+  await expect(scott).toContainText('Please sign in');
+  // under the Claude accounts, above the computers
+  expect((await agy.boundingBox())!.y).toBeGreaterThan((await foot.getByTestId('plans-table').boundingBox())!.y);
+  expect((await agy.boundingBox())!.y).toBeLessThan((await foot.getByRole('table', { name: 'Load of every computer' }).boundingBox())!.y);
+  if (process.env.W9018_SHOT) await foot.locator('.sys-detail').screenshot({ path: process.env.W9018_SHOT });
 });
 
 test('meters: Refresh usage polls every account now; each account says as of when', async ({ page }) => {

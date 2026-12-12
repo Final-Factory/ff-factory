@@ -3985,6 +3985,8 @@ export interface AppState {
   usage?: PlanUsage;
   /** Every Claude account in use, with its plan usage; absent from a server older than this field. */
   accounts?: AccountUsage[];
+  /** w9018: every Antigravity CLI sign-in in the vault with its quota (Gemini 4 Neon); absent from a server older than this field. */
+  antigravity?: AgyPlan[];
   /** Each online machine's load, by machine id; absent from a server older than this field. */
   machineStats?: Record<string, MachineStats>;
   /** The signed-in person's own orchestrator: the chat the home page shows (docs/orchestrators.md). */
@@ -4344,10 +4346,14 @@ export interface AgyAccountHealth {
   name: string;
   owner?: string;
   email?: string;
+  /** The vault entry's fingerprint: a session on it has the account `agy:<fingerprint>` (server/usage.ts accountKeyOf). */
+  fingerprint?: string;
   checkedAt: number;
   ok: boolean;
   /** What `agy usage` printed (quota lines), secrets masked, at most 20 lines. */
   usage?: string[];
+  /** w9018: those lines read as meters (server/agyAccounts.ts parseAgyUsage); absent when none could be read. */
+  quota?: AgyQuotaGroup[];
   /** The one-word prompt's model and answer (a sign-in or a forced check only). */
   model?: string;
   reply?: string;
@@ -4355,6 +4361,33 @@ export interface AgyAccountHealth {
   /** agy refreshed the sign-in during the check and the vault now holds the new files. */
   refreshed?: boolean;
   error?: string;
+}
+
+/**
+ * w9018: one quota group of an Antigravity plan as `agy usage` prints it (agy 1.5.23: "Gemini Models", "Claude and GPT
+ * models"), each window as a meter of the share used (agy prints the share remaining). A window agy did not print is absent.
+ */
+export interface AgyQuotaGroup {
+  group: string;
+  weekly?: UsageMeter;
+  fiveHour?: UsageMeter;
+}
+
+/**
+ * w9018: an Antigravity CLI sign-in on the usage sheet, beside the Claude accounts: its quota from the last check, and the
+ * portal's agents on it. No email, no token, no file of the sign-in.
+ */
+export interface AgyPlan {
+  name: string;
+  owner?: string;
+  /** When `agy usage` last ran for it (ms), 0 while not checked yet. */
+  checkedAt: number;
+  ok: boolean;
+  error?: string;
+  quota?: AgyQuotaGroup[];
+  /** The portal's agents whose process started on this sign-in, and how many of them are running. */
+  sessionIds: string[];
+  live: number;
 }
 
 /** The vault page's Antigravity sign-in in progress (server/agySignIn.ts): never holds a code or a token. */
