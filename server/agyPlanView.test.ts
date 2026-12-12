@@ -22,6 +22,19 @@ test('w9018: an Antigravity sign-in on the usage sheet: each group\'s 5-hour and
   ]);
   assert.equal(v.unknown, undefined);
   assert.equal(v.checkedAt, base.checkedAt);
+  // w9069: one line on the plan list, the fullest group's windows, and its type for the hover
+  assert.equal(v.line, 'weekly 17%, session 0%');
+  assert.equal(v.tone, 'blue');
+  assert.equal(v.type, 'Antigravity (Gemini) sign-in');
+});
+
+test('w9069: the line is coloured as a Claude account is (yellow from 80%, red when full) and says plainly when there are no numbers', () => {
+  const q = (w: number, h?: number) => agyPlanView({ ...base, quota: [{ group: 'Gemini Models', weekly: { label: 'w', percent: w }, ...(h === undefined ? {} : { fiveHour: { label: 'h', percent: h } }) }] });
+  assert.equal(q(81).tone, 'yellow');
+  assert.equal(q(10, 100).tone, 'red');
+  assert.equal(q(10).line, 'weekly 10%, session ?');
+  assert.equal(agyPlanView({ ...base, checkedAt: 0, ok: false }).line, 'not fetched yet');
+  assert.equal(agyPlanView({ ...base, ok: false, error: 'x' }).line, 'usage unavailable');
 });
 
 test('w9018: no quota is said plainly: not checked yet, a failed check (with its error), or no quota in what agy printed', () => {

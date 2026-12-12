@@ -185,7 +185,7 @@ test('meters: open, every computer is a row and every account its limits and age
   await expect(foot.locator('.sys-detail')).toHaveScreenshot('meters-open.png');
 });
 
-test('meters (w9018): each Antigravity sign-in shows its Gemini 5-hour and weekly use under the Claude accounts, unknown where unread', async ({ page }) => {
+test('meters (w9018, w9069): each Antigravity sign-in is one more line of the plan list, its hover card saying what type it is', async ({ page }) => {
   const foot = await fixedWorld(page, 'machines', [], undefined, [
     {
       name: 'agy-ben',
@@ -201,22 +201,33 @@ test('meters (w9018): each Antigravity sign-in shows its Gemini 5-hour and weekl
   await foot.locator('.sys-toggle').click();
   await settle(page);
   await expect(foot.locator('.sys-sheet-title')).toHaveText('Computers & plan usage');
-  const agy = foot.getByTestId('agy-plans');
-  const ben = agy.getByTestId('agy-agy-ben');
-  await expect(ben).toContainText("ben's · in use now: 1 agent");
-  await expect(ben.locator('.meter')).toHaveCount(2);
-  await expect(ben.getByTestId('agy-group-Gemini')).toContainText('Gemini');
-  await expect(ben.locator('.meter').nth(0)).toContainText(/5h\s*10%/);
-  await expect(ben.locator('.meter').nth(1)).toContainText(/Weekly\s*17%/);
-  await expect(ben).toContainText('checked 2h ago');
-  const scott = agy.getByTestId('agy-agy-scott');
-  await expect(scott.locator('.meter')).toHaveCount(0);
-  await expect(scott).toContainText('usage unknown: the check failed');
-  await expect(scott).toContainText('Please sign in');
-  // under the Claude accounts, above the computers
-  expect((await agy.boundingBox())!.y).toBeGreaterThan((await foot.getByTestId('plans-table').boundingBox())!.y);
-  expect((await agy.boundingBox())!.y).toBeLessThan((await foot.getByRole('table', { name: 'Load of every computer' }).boundingBox())!.y);
-  if (process.env.W9018_SHOT) await foot.locator('.sys-detail').screenshot({ path: process.env.W9018_SHOT });
+  // No block of its own: the sign-ins are rows of the plan list, after the Claude accounts, in the same format.
+  await expect(foot.getByTestId('agy-plans')).toHaveCount(0);
+  const list = foot.getByTestId('plans-table');
+  const rows = list.locator('.plan-item');
+  const ben = list.getByTestId('agy-agy-ben');
+  await expect(ben).toHaveClass(/plan-item pl-blue/);
+  await expect(ben.locator('.plan-item-name')).toHaveText('agy-ben');
+  await expect(ben.locator('.plan-item-tail')).toHaveText(/weekly 17%, session 10%/);
+  await expect(rows.nth((await rows.count()) - 2)).toHaveAttribute('data-testid', 'agy-agy-ben');
+  const scott = list.getByTestId('agy-agy-scott');
+  await expect(scott.locator('.plan-item-tail')).toHaveText(/usage unavailable/);
+  // The hover is the plan list's own card: its type, who runs on it, a bar per window.
+  await ben.hover();
+  const tip = page.getByTestId('plan-tip');
+  await expect(tip.getByTestId('plan-tip-type')).toHaveText('Antigravity (Gemini) sign-in');
+  await expect(tip).toContainText("ben's · in use now: 1 agent");
+  await expect(tip.locator('.meter')).toHaveCount(2);
+  await expect(tip.locator('.meter').nth(0)).toContainText(/Gemini session \(5 h\)\s*10%/);
+  await expect(tip.locator('.meter').nth(1)).toContainText(/Gemini weekly\s*17%/);
+  await expect(tip).toContainText('checked 2h ago');
+  if (process.env.W9069_SHOT) await foot.locator('.sys-detail').screenshot({ path: process.env.W9069_SHOT });
+  await scott.hover();
+  await expect(tip.getByTestId('plan-tip-type')).toHaveText('Antigravity (Gemini) sign-in');
+  await expect(tip.locator('.meter')).toHaveCount(0);
+  await expect(tip).toContainText('usage unknown: the check failed');
+  await expect(tip).toContainText('Please sign in');
+  if (process.env.W9069_SHOT2) await foot.locator('.sys-detail').screenshot({ path: process.env.W9069_SHOT2 });
 });
 
 test('meters: Refresh usage polls every account now; each account says as of when', async ({ page }) => {
