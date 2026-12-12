@@ -9412,6 +9412,23 @@ a.wc-pr:hover {
   background: linear-gradient(to right, transparent, var(--bg-2) 14px);
 }
 
+/* w8988: where the strip's end leaves only a sliver of a tab beside the "Earlier projects" arrow (narrower than two
+   letters; ProjectTabs.tsx measures it), the arrow's background runs on over it: no fade, so no stray stroke or lit edge
+   shows, just the bar and then the next whole name. A tap on the covered part is the arrow's. */
+.project-tabs[data-cover] .project-tabs-earlier {
+  background: var(--bg-2);
+}
+
+.project-tabs[data-cover] .project-tabs-earlier::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 100%;
+  width: var(--project-tabs-cover);
+  background: var(--bg-2);
+}
+
 .project-tab {
   display: inline-flex;
   align-items: center;

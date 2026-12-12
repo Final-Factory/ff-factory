@@ -68,10 +68,19 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
     const el = nav.current;
     if (!el) return;
     const measure = () => {
-      const { first, last, left, right } = strip(el);
+      const { rects, first, last, left, right } = strip(el);
       const start = !!first && first.left < left - 1;
       const end = !!last && last.right > right + 1;
       setMore((m) => (m.start === start && m.end === end ? m : { start, end }));
+      // w8988: the strip's own end stops it short of a tab's edge, so the tab before the "Earlier projects" arrow can rest
+      // there as a sliver (the live probe's phone, after one press: the "ts" of All projects and its lit edge, 14 px). At
+      // the end only: a tab's start swiped into sight by hand stays, to be tapped. A part too narrow to read is covered by
+      // the arrow's own background (styles.css). Written to the element, not state: it changes with every frame of a scroll.
+      const arrow = parseFloat(getComputedStyle(el).getPropertyValue('--project-tabs-arrow')) || 32;
+      const from = left + arrow;
+      const atEnd = el.scrollLeft >= el.scrollWidth - el.clientWidth - 1;
+      const head = start && atEnd ? rects.find((r) => r.left < from && r.right > from) : undefined;
+      cover(el, head ? head.right - from : 0);
     };
     measure();
     el.addEventListener('scroll', measure, { passive: true });
@@ -265,6 +274,19 @@ function Tab({ tab, current }: { tab: ProjectTab; current: boolean }) {
  * stands in the end cap). `left` and `right` are where a tab is out of sight: the bar's left edge, and the pinned gear's
  * left edge or, with no gear, the bar's right edge.
  */
+/** w8988: a tab's part beside an arrow narrower than this is a sliver, not a name: about two letters. */
+const SLIVER = 32;
+
+function cover(el: HTMLElement, width: number) {
+  if (width > 0.5 && width < SLIVER) {
+    el.style.setProperty('--project-tabs-cover', `${Math.ceil(width)}px`);
+    el.dataset.cover = '';
+  } else if ('cover' in el.dataset) {
+    el.style.removeProperty('--project-tabs-cover');
+    delete el.dataset.cover;
+  }
+}
+
 function strip(el: HTMLElement) {
   const box = el.getBoundingClientRect();
   const cap = el.querySelector(':scope > .project-tabs-cap-end')?.getBoundingClientRect();
