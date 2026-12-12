@@ -94,14 +94,15 @@ export const FEATURE_KEYS = [
  * The DaemonConfig keys left out of the baseline, on purpose. Identity and folders: env, extraRoots, portalUrl, id, token,
  * tokenFile, root, repoPath, claude, appDir, unityEditorRoot, unityPath, tempDir, maxEventsFile, unityMcpServer,
  * previousPortalUrl, relocatedAt, configFile, unitySlotsDir, slotQueueDir. Sizing and timing: maxSessions, sandboxes,
- * sandboxIdleStopMinutes, sessionSweep, cleanup. One machine's own: hostGuard (the portal host's guard), voice (a GPU
+ * sandboxIdleStopMinutes, sessionSweep, cleanup, rustBuildJobs (w5768: the machine's cap on parallel rustc and linker jobs, set for the
+ * machine its hardware limits, unset on the rest). One machine's own: hostGuard (the portal host's guard), voice (a GPU
  * machine's), ownRunners (its own CI runner folders, w6853), compileCache (its LAN cache server and disk size, w7864), updateOrigin (tests only).
  * A child daemon's (w8913 S3): project and parentAdmission, written by its parent (machine/childDaemons.ts childConfig).
  */
 export const NON_FEATURE_KEYS = [
   'env', 'extraRoots', 'portalUrl', 'id', 'token', 'tokenFile', 'root', 'repoPath', 'claude', 'appDir', 'unityEditorRoot',
   'unityPath', 'tempDir', 'maxEventsFile', 'unityMcpServer', 'previousPortalUrl', 'relocatedAt', 'configFile',
-  'unitySlotsDir', 'machineStandardKeep', 'slotQueueDir', 'maxSessions', 'sandboxes', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
+  'unitySlotsDir', 'machineStandardKeep', 'slotQueueDir', 'maxSessions', 'sandboxes', 'rustBuildJobs', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
   'hostGuard', 'voice', 'ownRunners', 'compileCache', 'updateOrigin', 'project', 'parentAdmission', 'rpcKeyFile', 'sharedRoot',
 ] as const;
 

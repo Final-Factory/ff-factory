@@ -110,6 +110,12 @@ test('w1596: a job a reboot cut off only checks: the new daemon seen is done; on
   assert.ok(lost.steps.includes('swapBack'));
 });
 
+test('w5768: rustBuildJobs goes through to the installer update as named, 0 included; unnamed and a value off the wire are not passed', () => {
+  for (const n of [0, 1, 12, 256]) assert.deepEqual(updateFlagsOf('/src', { rustBuildJobs: n }), { source: '/src', rustBuildJobs: n });
+  assert.deepEqual(updateFlagsOf('/src', {}), { source: '/src' }, 'unset: carried');
+  for (const bad of [-1, 257, 1.5, NaN, '12', null]) assert.deepEqual(updateFlagsOf('/src', { rustBuildJobs: bad as never }), { source: '/src' }, String(bad));
+});
+
 test('w5554: the worker caps mode goes through to the installer update as named; an unnamed one and a value off the wire are not passed', () => {
   for (const m of ['off', 'warn', 'enforce'] as const) assert.deepEqual(updateFlagsOf('/src', { workerCaps: m }), { source: '/src', workerCaps: m });
   assert.deepEqual(updateFlagsOf('/src', { workerCaps: 'off', workerFence: 'on' }), { source: '/src', workerFence: 'on', workerCaps: 'off' });

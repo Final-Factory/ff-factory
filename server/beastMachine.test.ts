@@ -460,6 +460,30 @@ test('w469: a daemon gives its agents the Unity slots mailbox, their holder and 
   }
 });
 
+test('w5768: a daemon with rustBuildJobs gives each agent CARGO_BUILD_JOBS and FF_RUST_BUILD_JOBS; unset (or not a whole number 1 to 256), neither', () => {
+  const dir = tmpDir('ff-drustjobs-');
+  try {
+    const make = (rustBuildJobs?: unknown) => {
+      const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'mx', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: path.join(dir, 'mx'), maxEventsFile: null, ...(rustBuildJobs === undefined ? {} : { rustBuildJobs: rustBuildJobs as number }) }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
+      (d as unknown as { pinnedClaudeDirMemo: null }).pinnedClaudeDirMemo = null;
+      return d;
+    };
+    const specs = [{ sandbox: 'sb1', cwd: path.join(dir, 'ffsb', 'sb1') }, { cwd: path.join(dir, 'agents', 'nightly') }];
+    for (const spec of specs) {
+      const on = make(12).slotEnv(spec, {});
+      assert.equal(on.CARGO_BUILD_JOBS, '12');
+      assert.equal(on.FF_RUST_BUILD_JOBS, '12');
+      for (const unset of [undefined, 0, 257, 1.5, '12']) {
+        const env = make(unset).slotEnv(spec, {});
+        assert.equal('CARGO_BUILD_JOBS' in env, false, `${String(unset)}: no CARGO_BUILD_JOBS`);
+        assert.equal('FF_RUST_BUILD_JOBS' in env, false, `${String(unset)}: no FF_RUST_BUILD_JOBS`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('w7462: the pinned claude\'s folder goes on the agents\' PATH ahead of the profile\'s; a missing pin leaves PATH as it was and logs why', (t) => {
   const dir = tmpDir('ff-dclaude-');
   const lines: string[] = [];

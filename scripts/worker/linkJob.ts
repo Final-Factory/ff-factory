@@ -316,6 +316,8 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
     ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' ? { ffuSlotLease: f.ffuSlotLease } : {}),
     ...(f.ffuCacheShare === 'off' || f.ffuCacheShare === 'on' ? { ffuCacheShare: f.ffuCacheShare } : {}),
+    // w5768: a whole number 0..256 only (0 clears the key): anything else from the wire is dropped, not guessed at.
+    ...(typeof f.rustBuildJobs === 'number' && Number.isInteger(f.rustBuildJobs) && f.rustBuildJobs >= 0 && f.rustBuildJobs <= 256 ? { rustBuildJobs: f.rustBuildJobs } : {}),
     ...(f.ffuTakeSweep === 'off' || f.ffuTakeSweep === 'warn' || f.ffuTakeSweep === 'on' ? { ffuTakeSweep: f.ffuTakeSweep } : {}),
     ...(f.ffuFirstSweep === 'off' || f.ffuFirstSweep === 'warn' || f.ffuFirstSweep === 'on' ? { ffuFirstSweep: f.ffuFirstSweep } : {}),
     ...(f.deadSlotCache === 'off' || f.deadSlotCache === 'warn' || f.deadSlotCache === 'on' ? { deadSlotCache: f.deadSlotCache } : {}),
