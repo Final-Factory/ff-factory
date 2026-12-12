@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, FREED_FRESH_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, sessionPriority, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, slotFree, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, FREED_FRESH_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, sessionPriority, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -123,7 +123,8 @@ test("w3764: a stopped holder's slot frees itself when its work is pushed, and w
   const a = deps(root, 'aaaa1111');
   takeSlot(a, { branch: 'feat', remote });
   fs.writeFileSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs'), '// not committed\n');
-  const b = deps(root, 'bbbb2222', { live: ['bbbb2222'], max: 1 });
+  // w9027: facts written after aaaa1111's take, which no longer list it running (facts older than a take say nothing of it)
+  const b = deps(root, 'bbbb2222', { live: ['bbbb2222'], max: 1, factsAt: Date.now() });
   assert.equal(ffuSlotMain(['take', '--branch', 'feat'], { ...b, git: b.git }), 4, 'the only slot holds a stopped worker\'s uncommitted work');
   assert.match(b.said.join(''), /uncommitted change/);
   assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot1'), 'wip.rs')), 'its work is untouched');
@@ -590,6 +591,26 @@ function settle(root: string, id: string) {
   for (const f of ['index', 'HEAD', path.join('logs', 'HEAD')]) if (fs.existsSync(path.join(gd, f))) fs.utimesSync(path.join(gd, f), t, t);
   for (const prof of ['debug', 'release', 'bench']) for (const sub of ['', '.fingerprint', 'deps', 'build', 'incremental']) if (fs.existsSync(path.join(slotTarget(root, id), prof, sub))) fs.utimesSync(path.join(slotTarget(root, id), prof, sub), t, t);
 }
+
+test('w9027: a take never frees a slot taken after the facts it judges by: two takes 3 s apart get two slots', (t) => {
+  // biscuit, 2026-12-12: 30177eae (w8839) took slot1 at 08:04:34Z as a session the portal's owners did not list yet, and
+  // e5576da7 (w8837) took slot1 too at 08:04:37Z ("held by 30177eae, which is on no open request, and its work is pushed").
+  const { root, remote } = world(t);
+  const ownersAt = new Date(NOW - 60_000).toISOString();
+  const a = at(root, 'aaaa1111', NOW, { max: 2, live: [], owners: {} });
+  Object.assign(a.facts!, { ownersAt });
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
+  settle(root, 'slot1');
+  const b = at(root, 'bbbb2222', NOW + 3_000, { max: 2, live: ['bbbb2222'], owners: { bbbb2222: own('active') } });
+  Object.assign(b.facts!, { at: new Date(NOW - 1_000).toISOString(), ownersAt });
+  assert.equal(takeSlot(b, { branch: 'main', remote }), 'slot2', 'slot1 is still aaaa1111\'s: the facts predate its take');
+  const st = readSlotState(root);
+  assert.deepEqual(st.slots.map((s) => [s.id, s.holder]), [['slot1', 'aaaa1111'], ['slot2', 'bbbb2222']]);
+  assert.match(slotFree(b, st.slots[0]).why, /held by aaaa1111, which runs/);
+  // Once the portal's owners are newer than the take and still list no request of it, it is finished as before.
+  const c = at(root, 'cccc3333', NOW + 120_000, { max: 2, live: ['aaaa1111', 'cccc3333'], owners: { cccc3333: own('active') } });
+  assert.match(slotFree(c, readSlotState(root).slots[0]).why, /held by aaaa1111, which is on no open request/);
+});
 
 test('w5885: a finished holder loses its slot at once; its uncommitted work is committed onto a pushed rescue branch and it is told', (t) => {
   const { root, remote } = world(t);

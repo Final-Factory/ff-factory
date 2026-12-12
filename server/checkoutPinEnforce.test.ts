@@ -172,7 +172,7 @@ function at(root: string, session: string, live: string[], mode?: CheckoutPinMod
   return {
     ...real,
     max: 1,
-    facts: { at: new Date(NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners } as unknown as FfuSlotDeps['facts'],
+    facts: { at: new Date(NOW + 60_000).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners } as unknown as FfuSlotDeps['facts'],
     now: () => NOW + 60_000,
     freeGB: () => 500,
     write: () => undefined,

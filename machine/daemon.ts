@@ -1237,6 +1237,8 @@ export class Daemon {
   private resumable = new Set<string>();
   /** Every session here with a request not closed, and its requests, as the portal last said (w1379); undefined: it never did. */
   private owners?: Record<string, SessionOwner>;
+  /** w9027: when the portal last sent owners (cleanup facts' ownersAt). */
+  private ownersAt?: string;
   private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
@@ -3114,7 +3116,7 @@ export class Daemon {
       sandboxes: this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })),
       live: sessionIds,
       resumable: [...this.resumable],
-      ...(this.owners ? { owners: this.owners } : {}),
+      ...(this.owners ? { owners: this.owners, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
       open: this.staleCtx?.open ?? [],
       closed: this.staleCtx?.closed ?? [],
       ...(this.staleCtx ? { contextAt: this.staleCtx.at } : {}),
@@ -8022,7 +8024,10 @@ export class Daemon {
       case 'resumable':
         this.resumable = new Set(msg.sessionIds);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
-        if (msg.owners) this.owners = msg.owners;
+        if (msg.owners) {
+          this.owners = msg.owners;
+          this.ownersAt = new Date().toISOString();
+        }
         this.writeCleanupFacts();
         return;
       case 'welcome': {
@@ -8030,7 +8035,10 @@ export class Daemon {
         this.maxSessions = msg.maxSessions;
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
-        if (msg.owners) this.owners = msg.owners;
+        if (msg.owners) {
+          this.owners = msg.owners;
+          this.ownersAt = new Date().toISOString();
+        }
         this.portalSessions = new Set(msg.sessions.map((s) => s.id));
         this.welcomed = true;
         this.welcomedLink = this.ws;
