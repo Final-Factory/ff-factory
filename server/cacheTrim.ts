@@ -177,29 +177,42 @@ async function newestTouch(p: string): Promise<{ bytes: number; touched: number;
 }
 
 /**
- * The JIT bundles of `<project>/Library/BurstCache/JIT` nobody loaded for `days` (w5280): `<hash>.bundle` and its
- * `<hash>.bundle.dSYM` go together, judged by the newest access or write time of either. The manifest
- * (BurstCacheManifest.cm) and Hashes stay; Burst compiles a missing bundle again on its next load. Nothing where the volume
- * keeps no access times (no entry read an hour after it was written: Windows' V:, a noatime mount), since there an old
- * bundle in daily use looks idle. Never for the Library seed: nothing loads it, so its access times say nothing, and every one
- * of m5's 1,589 seed bundles was in a sandbox read within 14 days (measured 2026-11-23). Reads only.
+ * A Burst JIT library's own file, by the editor's OS (w9061): `<hash>.bundle` on macOS, `<hash>.so` on Linux (biscuit's slot1:
+ * 2,276 of them, 23 GB, measured 2026-12-12), `<hash>.dll` on Windows; Burst.Compiler.IL.dll names all three, with `.dSYM` and
+ * `.pdb` beside them. Its sidecars are the entries named `<hash>.<more>` (`<hash>.bundle.dSYM`, `<hash>.pdb`, a debug file).
+ */
+const JIT_LIB = /^([^.]+)\.(?:bundle|so|dll)$/i;
+
+/**
+ * The JIT libraries of `<project>/Library/BurstCache/JIT` nobody loaded for `days` (w5280, w9061): `<hash>.bundle`, `.so` or
+ * `.dll` and its sidecars (`<hash>.bundle.dSYM`, `<hash>.pdb`) go together, judged by the newest access or write time of any of
+ * them. The manifest (BurstCacheManifest.cm) and Hashes stay; Burst compiles a missing library again on its next load. Nothing
+ * where the volume keeps no access times (no entry read an hour after it was written: Windows' V:, a noatime mount), since there
+ * an old library in daily use looks idle. Never for the Library seed: nothing loads it, so its access times say nothing, and
+ * every one of m5's 1,589 seed bundles was in a sandbox read within 14 days (measured 2026-11-23). Reads only.
  */
 export async function idleJitEntries(project: string, days = JIT_IDLE_DAYS, now = Date.now()): Promise<StaleEntry[]> {
   const jit = path.join(project, 'Library', 'BurstCache', 'JIT');
-  const names = (await fs.promises.readdir(jit).catch(() => [] as string[])).filter((n) => /\.bundle$/i.test(n));
+  const names = await fs.promises.readdir(jit).catch(() => [] as string[]);
+  const libs = new Map<string, { lib: string; members: string[] }>();
+  for (const n of names) {
+    const m = JIT_LIB.exec(n);
+    if (m) libs.set(m[1].toLowerCase(), { lib: n, members: [] });
+  }
+  for (const n of names) libs.get(n.split('.')[0].toLowerCase())?.members.push(n);
   const seen: { bundle: string; parts: { path: string; bytes: number }[]; touched: number }[] = [];
   let reads = false;
-  for (const n of names) {
+  for (const { lib, members } of libs.values()) {
     const parts: { path: string; bytes: number }[] = [];
     let touched = 0;
-    for (const p of [path.join(jit, n), path.join(jit, `${n}.dSYM`)]) {
+    for (const p of members.map((n) => path.join(jit, n))) {
       const t = await newestTouch(p);
       if (!t) continue;
       parts.push({ path: p, bytes: t.bytes });
       touched = Math.max(touched, t.touched);
       reads ||= t.read;
     }
-    seen.push({ bundle: n, parts, touched });
+    seen.push({ bundle: lib, parts, touched });
   }
   if (!reads) return [];
   const cut = now - days * 86_400_000;
@@ -207,7 +220,7 @@ export async function idleJitEntries(project: string, days = JIT_IDLE_DAYS, now 
   for (const s of seen) {
     if (s.touched >= cut) continue;
     const ago = Math.floor((now - s.touched) / 86_400_000);
-    for (const p of s.parts) stale.push({ path: p.path, bytes: p.bytes, why: `a Burst JIT bundle nobody loaded for ${ago} days (the newest access or write of ${s.bundle} and its dSYM; ${days} days idle go, w5280)` });
+    for (const p of s.parts) stale.push({ path: p.path, bytes: p.bytes, why: `a Burst JIT bundle nobody loaded for ${ago} days (the newest access or write of ${s.bundle} and its debug files; ${days} days idle go, w5280, w9061)` });
   }
   return stale;
 }
