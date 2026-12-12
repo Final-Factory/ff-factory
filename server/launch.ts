@@ -133,6 +133,12 @@ export interface LaunchSpec {
    * start down to DISK_CLEANUP_FLOOR_GB free. An older daemon ignores it, and the worker waits as before.
    */
   diskCleanup?: boolean;
+  /**
+   * w5616 (lease stage 3): a request this worker serves is in the ffu repo (WorkItem.repo, shared/capacity.ts isCargoRepo):
+   * under daemon.json `ffuSlotLease` "start" the daemon takes an ffu slot for it before its agent starts (machine/daemon.ts
+   * leaseAtStart). An older daemon ignores it, and the worker takes its slot itself.
+   */
+  ffuWorker?: boolean;
   /** w2014: add the read-chain nudge (server/readChainHook.ts), a PostToolUse hook; a pilot worker's. An older daemon ignores it. */
   readChainNudge?: boolean;
   /** Only the MCP servers named here (plus `mcp`); false loads the user's own too. */

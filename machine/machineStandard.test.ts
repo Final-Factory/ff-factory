@@ -104,6 +104,7 @@ test('the heal raises only weaker stages, leaves the rest, and lets this run\'s 
   assert.equal(h.daemon.runnerPlace, 'move');
   assert.equal(h.daemon.ffuSlotLease, 'on', 'lothsahn approved it on 2026-12-06 (w8630)');
   assert.equal(healToStandard('linux', { ffuSlotLease: 'off' }, { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'on', 'every OS, from off too');
+  assert.equal(healToStandard('win32', { ffuSlotLease: 'start' }, { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'start', 'w5616 stage 3: the heal never lowers start (on plus the take at worker start) to on');
   assert.deepEqual(healKeep({}, { ffuSlotLease: 'off' }), ['ffuSlotLease'], '--ffu-slot-lease off keeps it off against the heal (the way back)');
   assert.equal(healToStandard('darwin', withKeep({ ffuSlotLease: 'off' }, ['ffuSlotLease']), { heal: true, worktrees: 0 }).daemon.ffuSlotLease, 'off');
   // w8814: the shared compile caches are a prototype on LothDesktop: off by default, in no heal, so only an explicit flag turns it on.
