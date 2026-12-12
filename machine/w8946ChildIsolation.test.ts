@@ -115,12 +115,14 @@ describe('w8946 PR 5: Machine child isolation, fences across shared root, and co
     const childApp = '/home/u/ff-final-factory/daemon';
     const childSecrets = '/home/u/ff-final-factory/secrets';
 
-    // Linux Landlock readLockArgs
-    const lockArgs = readLockArgs({ root, appDir: childApp, codeAppDir: parentApp, noRead: [childSecrets] });
-    assert.ok(lockArgs.includes(`${parentApp}/app`), 'Linux readLockArgs gives back codeAppDir/app');
-    assert.ok(lockArgs.includes(`${parentApp}/code`), 'Linux readLockArgs gives back codeAppDir/code');
-    assert.ok(lockArgs.includes(childApp), 'Linux readLockArgs closes childApp');
-    assert.ok(lockArgs.includes(parentApp), 'Linux readLockArgs closes parent daemon');
+    // Linux Landlock readLockArgs. It resolves with the host's path (a drive letter and backslashes on the Windows
+    // runner), so the expected paths are resolved the same way, as readFenceGaps.test.ts does.
+    const r = (p: string) => path.resolve(p);
+    const lockArgs = readLockArgs({ root, appDir: childApp, codeAppDir: parentApp, noRead: [r(childSecrets)] });
+    assert.ok(lockArgs.includes(path.join(r(parentApp), 'app')), 'Linux readLockArgs gives back codeAppDir/app');
+    assert.ok(lockArgs.includes(path.join(r(parentApp), 'code')), 'Linux readLockArgs gives back codeAppDir/code');
+    assert.ok(lockArgs.includes(r(childApp)), 'Linux readLockArgs closes childApp');
+    assert.ok(lockArgs.includes(r(parentApp)), 'Linux readLockArgs closes parent daemon');
 
     // macOS Seatbelt profile
     const sb = seatbeltProfile({
