@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { contextCycles, contextReport, messageKind } from './contextGrowth.ts';
+import { contextCycles, contextReport, messageKind, portalCycles } from './contextGrowth.ts';
+import type { TranscriptEvent } from '../shared/types.ts';
 import { readPortalLogs } from './portalLogs.ts';
 import { CHARS_PER_TOKEN } from '../shared/spend.ts';
 
@@ -143,4 +144,97 @@ test('w1866: portal_logs coordinator_context reads the transcripts the server na
     { source: 'coordinator_context', grep: 'list_work id' },
   );
   assert.match(grep, /2 line\(s\) of 2 matching/);
+});
+
+/** w9068: an agy coordinator's cycles, from the portal's own transcript (Store.readTranscript), as it writes no Claude Code one. */
+function agyEvents(): TranscriptEvent[] {
+  let s = 0;
+  const t = (m: number) => at(m);
+  const ev = (e: Record<string, unknown>) => ({ seq: ++s, ...e }) as TranscriptEvent;
+  const usage = (ctxEnd: number) => ({ meter: { calls: 3, cats: {}, ctxMax: ctxEnd, ctxEnd } }) as never;
+  return [
+    ev({ t: t(0), kind: 'user', from: 'human', text: `[from lothsahn] ${SECRET_WORDS}` }),
+    ev({ t: t(0), kind: 'tool_use', toolUseId: 'a1', name: 'mcp__portal__list_work', input: { id: 'w1' } }),
+    ev({ t: t(0), kind: 'tool_result', toolUseId: 'a1', isError: false, text: 'x'.repeat(4000) }),
+    ev({ t: t(0), kind: 'assistant', text: 'y'.repeat(400) }),
+    ev({ t: t(1), kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1, usage: usage(20_000) }),
+    ev({ t: t(2), kind: 'user', from: 'system', text: `[dispatch] ${'d'.repeat(2000)}` }),
+    ev({ t: t(2), kind: 'tool_use', toolUseId: 'a2', name: 'mcp__portal__decide_work', input: { note: 'n'.repeat(398) } }),
+    ev({ t: t(2), kind: 'tool_use', toolUseId: 'sub', name: 'Read', input: { file_path: 'z'.repeat(5000) }, parentToolUseId: 'a2' }),
+    ev({ t: t(2), kind: 'tool_result', toolUseId: 'a2', isError: false, text: 'r'.repeat(8000) }),
+    ev({ t: t(3), kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1, usage: usage(30_000) }),
+    ev({ t: t(4), kind: 'system', text: 'Compacted: 30,000 → 9,000 tokens (automatically: the hard limit).' }),
+    ev({ t: t(5), kind: 'user', from: 'human', text: '[from lothsahn] go' }),
+    ev({ t: t(5), kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1, usage: usage(9_500) }),
+    ev({ t: t(6), kind: 'user', from: 'system', text: '[worker update] w1 reported' }),
+    ev({ t: t(6), kind: 'tool_use', toolUseId: 'a3', name: 'mcp__portal__list_work', input: {} }),
+    ev({ t: t(6), kind: 'tool_result', toolUseId: 'a3', isError: false, text: 'l'.repeat(2000) }),
+    ev({ t: t(7), kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1, usage: usage(12_000) }),
+  ];
+}
+
+test('w9068: an agy coordinator\'s portal transcript gives per-compaction cycles, each tool and message kind, as counts', () => {
+  const cycles = portalCycles(agyEvents());
+  assert.equal(cycles.length, 2);
+  const [a, b] = cycles;
+  assert.deepEqual([a.startCtx, a.peak, a.growth, a.calls, a.turns], [20_000, 30_000, 10_000, 2, 2]);
+  assert.equal(a.sources.get('tool: decide_work')?.chars, 8000);
+  assert.equal(a.sources.get('message: dispatch')?.chars, 2011);
+  assert.equal(a.kinds.get('dispatch')?.tokens, 10_000);
+  // the second turn's own output: its tool input only (a subagent's call is not the coordinator's), estimated by characters
+  assert.equal(a.ownOut, Math.round(JSON.stringify({ note: 'n'.repeat(398) }).length / CHARS_PER_TOKEN));
+  assert.deepEqual(a.ended, { kind: 'compaction', trigger: 'auto', pre: 30_000, post: 9_000 });
+  assert.deepEqual(b.began, { kind: 'compaction', trigger: 'auto', pre: 30_000, post: 9_000 });
+  assert.deepEqual([b.startCtx, b.growth, b.turns], [9_500, 2_500, 2]);
+  assert.equal(b.sources.get('tool: list_work list')?.chars, 2000);
+  assert.equal(b.kinds.get('worker update')?.tokens, 2_500);
+  const report = contextReport('dispatcher', cycles).join('\n');
+  assert.match(report, /dispatcher: cycle 1, .* ended with a auto compaction \(30,000 → 9,000 tokens/);
+  assert.match(report, /dispatcher: cycle 2, .*start 9,500 tokens .*grew 2,500 tokens/);
+  assert.match(report, /tool: decide_work/);
+  assert.doesNotMatch(report, new RegExp(SECRET_WORDS));
+});
+
+test('w9068: the other compaction lines the portal writes start a cycle, and a turn with no measured call is skipped', () => {
+  const ev = (seq: number, e: Record<string, unknown>) => ({ seq, t: at(seq), ...e }) as TranscriptEvent;
+  const res = (seq: number, ctxEnd?: number) => ev(seq, { kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1, ...(ctxEnd ? { usage: { meter: { calls: 1, cats: {}, ctxMax: ctxEnd, ctxEnd } } } : {}) });
+  const cycles = portalCycles([
+    res(1, 40_000),
+    ev(2, { kind: 'system', text: 'Claude Code compacted this conversation by itself: the context was 40,000 tokens.' }),
+    res(3, 8_000),
+    res(4),
+    ev(5, { kind: 'system', text: 'Compacted: the context went from 8,000 tokens to 3,000 tokens (of 200,000 tokens), in 9 s, as Claude Code measured it before and after.' }),
+    res(6, 3_000),
+    ev(7, { kind: 'system', text: 'A message is waiting for this conversation\'s compaction (x); it is delivered as soon as the compaction is done.' }),
+    res(8, 3_400),
+  ]);
+  assert.deepEqual(cycles.map((c) => [c.began, c.calls]), [
+    [{ kind: 'window' }, 1],
+    [{ kind: 'compaction', trigger: 'auto', pre: 40_000, post: undefined }, 1],
+    [{ kind: 'compaction', trigger: 'manual', pre: 8_000, post: 3_000 }, 2],
+  ]);
+});
+
+test('w9068: portal_logs coordinator_context reads an agy coordinator\'s portal transcript when it has no Claude Code one', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-growth-agy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = await readPortalLogs(
+    {
+      dataDir: dir,
+      journal: async () => ({ lines: [] }),
+      machine: () => undefined,
+      machineIds: () => [],
+      now: () => Date.parse('2026-10-23T12:00:00Z'),
+      coordinators: () => [
+        { label: "Lothsahn's orchestrator", file: path.join(dir, 'missing.jsonl'), portal: agyEvents },
+        { label: 'dispatcher', portal: () => [] },
+      ],
+    },
+    { source: 'coordinator_context', limit: 2000 },
+  );
+  assert.match(out, /Lothsahn's orchestrator: no Claude Code transcript on this host \(an agy session writes none\): the portal's own, its last 17 events/);
+  assert.match(out, /Lothsahn's orchestrator: cycle 2, .*began with a auto compaction/);
+  assert.match(out, /own output \(text, thinking, tool inputs; estimated\)/);
+  assert.match(out, /dispatcher: no transcript on this host/);
+  assert.doesNotMatch(out, new RegExp(SECRET_WORDS));
 });

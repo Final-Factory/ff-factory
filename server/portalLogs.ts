@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describeCleanup } from './cleanup.ts';
 import { describeMedia } from './mediaRetention.ts';
-import { contextCycles, contextReport } from './contextGrowth.ts';
+import { contextCycles, contextReport, portalCycles } from './contextGrowth.ts';
 import { run } from './proc.ts';
 import { redactLogText, stillLooksSecret } from './logRedact.ts';
-import type { CleanupSummary } from '../shared/types.ts';
+import type { CleanupSummary, TranscriptEvent } from '../shared/types.ts';
 import { HOUR_MS, type BenchHourRow } from '../shared/benchHours.ts';
 
 /**
@@ -33,6 +33,8 @@ export const JOURNAL_SCAN_MAX = 20_000;
 export const FILE_READ_MAX = 8 * 1024 * 1024;
 /** coordinator_context reads a coordinator's transcript from its end up to this many bytes: several compaction cycles. */
 export const CONTEXT_READ_MAX = 32 * 1024 * 1024;
+/** w9068: an agy coordinator's portal transcript is read from its end up to this many events: several compaction cycles. */
+export const CONTEXT_PORTAL_EVENTS = 20_000;
 /** coordinator_context shows this many of each coordinator's last cycles without since; at most CONTEXT_CYCLES_MAX with it. */
 const CONTEXT_CYCLES = 8;
 const CONTEXT_CYCLES_MAX = 30;
@@ -79,7 +81,7 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   // w4729: tailscaled was restarted four times on 2026-11-18 and only the FFBox host's journal said by whom.
   path_health: { kind: 'path_health', what: "/run/fff/path-health.json: the FFBox host's path watch (deploy/vm/host/pathwatch.sh) as of its last pass, every layer ok or not, which ff-factory commit the watch was installed from and when (installed: commit, at), with each layer's last repair and when (a tailscaled restart by layer 2, 8 or 9 shows here even after it fixed things)" },
   // w1866: Lothsahn's orchestrator compacted every few messages and nobody could see what filled it.
-  coordinator_context: { kind: 'context', what: "how the coordinators' conversations (the dispatcher's and each person's orchestrator's) grow between compactions (w1866): per cycle the start size and what it held, then the tokens each tool, kind of harness message and the coordinator's own output added, and which kinds of turn added them; counts only, computed from Claude Code's own transcripts, never their text (since and until pick cycles; grep a coordinator's name)" },
+  coordinator_context: { kind: 'context', what: "how the coordinators' conversations (the dispatcher's and each person's orchestrator's) grow between compactions (w1866): per cycle the start size and what it held, then the tokens each tool, kind of harness message and the coordinator's own output added, and which kinds of turn added them; counts only, computed from Claude Code's own transcripts (the portal's own for an agy coordinator, w9068), never their text (since and until pick cycles; grep a coordinator's name)" },
   // w1996: lothsahn, "We're wasting system resources like crazy locking beast down to a single timing job": before and after numbers.
   bench_hours: { kind: 'bench_hours', what: "what each machine's exclusive bench tickets cost it, per UTC hour (w1996; data/bench-hours.json, reported by the daemons from their bench queue history, 14 days kept): one line per machine-hour, exclusive minutes and holds, idle slot-minutes (the other sandboxes' editor slots idled behind the holds, a lower bound), the minutes other sessions' shared tickets waited behind them, the minutes any shared ticket was granted, and the requests that held (machine: one machine; since and until pick hours; a totals line per machine heads the answer)" },
 };
@@ -110,7 +112,7 @@ export interface PortalLogsDeps {
   machineIds(): string[];
   now(): number;
   /** coordinator_context: each coordinator's label and its Claude Code transcript, as the server finds it (never a worker's text). */
-  coordinators?(): { label: string; file?: string }[];
+  coordinators?(): { label: string; file?: string; portal?: () => readonly TranscriptEvent[] }[];
   /** path_health: the FFBox host watch's last status file in the VM as text (server/pathHealth.ts filePathHealth), undefined when there is none. */
   pathHealth?(): string | undefined;
 }
@@ -338,15 +340,19 @@ function readContext(d: PortalLogsDeps, p: Parsed): Raw {
   const mb = (b: number) => `${(b / 1024 ** 2).toFixed(1)} MB`;
   for (const c of d.coordinators?.() ?? []) {
     const r = c.file ? readTranscriptTail(c.file) : undefined;
-    if (!r) {
+    // w9068: an agy-backed coordinator writes no Claude Code transcript; the portal's own one is read instead
+    const events = r ? undefined : c.portal?.();
+    if (!r && !events?.length) {
       notes.push(`${c.label}: no transcript on this host`);
       continue;
     }
-    const cycles = contextCycles(r.text, r.truncated).filter(
+    const all = r ? contextCycles(r.text, r.truncated) : portalCycles(events!);
+    const cycles = all.filter(
       (y) => (p.sinceMs === undefined || Date.parse(y.endedAt ?? y.startedAt ?? '') >= p.sinceMs) && (p.untilMs === undefined || Date.parse(y.startedAt ?? '') <= p.untilMs),
     );
-    lines.push(`${c.label}: transcript ${mb(r.size)}${r.truncated ? `, its last ${mb(CONTEXT_READ_MAX)} read` : ', read whole'}`);
-    lines.push(...contextReport(c.label, cycles, p.sinceMs === undefined && p.untilMs === undefined ? CONTEXT_CYCLES : CONTEXT_CYCLES_MAX));
+    if (r) lines.push(`${c.label}: transcript ${mb(r.size)}${r.truncated ? `, its last ${mb(CONTEXT_READ_MAX)} read` : ', read whole'}`);
+    else lines.push(`${c.label}: no Claude Code transcript on this host (an agy session writes none): the portal's own, its last ${events!.length.toLocaleString('en-US')} events; the context measured once a turn, own output estimated by characters`);
+    lines.push(...contextReport(c.label, cycles, p.sinceMs === undefined && p.untilMs === undefined ? CONTEXT_CYCLES : CONTEXT_CYCLES_MAX, !r));
   }
   return {
     lines,
