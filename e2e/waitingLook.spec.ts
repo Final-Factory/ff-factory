@@ -124,7 +124,7 @@ test('w8983: the All projects Waiting list', async ({ page }) => {
   await expect(list.getByTestId('master-card-wingman-w118')).toBeVisible();
   // 1: one order of the parts.
   const w112 = list.getByTestId('master-card-wingman-w112-q');
-  await expectOrder(w112, ['qc-question', 'qc-media', 'qc-option', 'qc-send', 'qc-context', 'qc-details']);
+  await expectOrder(w112, ['qc-head', 'qc-what', 'qc-question', 'qc-media', 'qc-option', 'qc-send', 'qc-details']);
   // 2: the id says it is a request and links to it in its own project.
   const req = list.getByTestId('master-req-w112');
   await expect(req).toHaveText('w112');
@@ -143,7 +143,7 @@ test('w8983: the All projects Waiting list', async ({ page }) => {
   await expect(w118.getByTestId('qc-holds')).toHaveCount(0);
   // 4: who answers it stands where the answer would, not under Details; the cards stand as far in as the chat's lines
   // beside them (24 px; 16 on a phone).
-  await expectOrder(w118, ['qc-question', 'qc-option', 'qc-others', 'qc-context', 'qc-details']);
+  await expectOrder(w118, ['qc-head', 'qc-question', 'qc-option', 'qc-others', 'qc-details']);
   const inset = (await w112.boundingBox())!.x - (await list.boundingBox())!.x;
   const chatInset = await page.locator('.master-transcript .transcript-inner').evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft));
   expect(Math.round(inset)).toBe(chatInset);
@@ -232,7 +232,7 @@ test('w8983: a project’s own Waiting page', async ({ page }) => {
   await expect(card).toBeVisible();
   const [[holds, width]] = await edges('[data-testid^="wp-open-"] .qc');
   expect(width).toBe(holds ? '3px' : '1px');
-  await expectOrder(card, ['qc-question', 'qc-send', 'qc-context', 'qc-details']);
+  await expectOrder(card, ['qc-head', 'qc-question', 'qc-send', 'qc-context', 'qc-details']);
   const inset = (await card.boundingBox())!.x - (await panel.locator('.wp-scroll').boundingBox())!.x;
   expect(Math.round(inset)).toBe(16);
   await shot(page, 'project-waiting');
@@ -241,7 +241,7 @@ test('w8983: a project’s own Waiting page', async ({ page }) => {
   await expect(first).toBeVisible();
   // The first card is w1797's (waitingCards.ts), its clip right under its question. (Playwright's WebKit on Windows plays no
   // webm, and a card drops a clip that cannot play (PreviewVideo's onBroken): the clip is checked in Chromium.)
-  await expectOrder(first, ['qc-question', ...(isMobile(page) ? [] : ['qc-clip']), 'qc-send', 'qc-context']);
+  await expectOrder(first, ['qc-head', 'qc-question', ...(isMobile(page) ? [] : ['qc-clip']), 'qc-send', 'qc-context']);
   await shot(page, 'dispatcher-waiting');
 });
 

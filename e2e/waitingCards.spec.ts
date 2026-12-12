@@ -195,16 +195,17 @@ test("w1868: every card of today’s real cases says what it is, who acts, the q
     );
     // 3. The question, whole.
     await expect(card.getByTestId("qc-question"), id).not.toHaveText(/…$/);
-    // 4. Its answers, or the one step.
+    // 4. Its answers, the one step, or (w9022) the answer box alone, with no step that only says to type in it.
     expect(
       (await card.getByTestId("qc-option").count()) >= 2 ||
-        (await card.getByTestId("qc-step").count()) === 1,
-      `${id}: answers or a step`,
+        (await card.getByTestId("qc-step").count()) === 1 ||
+        (await card.locator(".qc-free-text").count()) === 1,
+      `${id}: answers, a step or an answer box`,
     ).toBe(true);
-    // 6. What follows.
-    await expect(card.getByTestId("qc-after"), id).toContainText(
-      "After you answer:",
-    );
+    await expect(card, id).not.toContainText("Type your answer below");
+    // 6. What follows, when it says more than "your answer is sent" (w9022).
+    if (await card.getByTestId("qc-after").count())
+      await expect(card.getByTestId("qc-after"), id).toContainText("After you answer:");
   }
   // The intake cards say what the item is and what each answer does.
   await expect(tab.getByTestId("wait-w1853").getByTestId("qc-what")).toHaveText(
@@ -544,7 +545,8 @@ test("w2856: every card leads with its question, its answers right under it; wha
     const lead = await card.evaluate((el) =>
       [...el.children]
         .map((c) => c.getAttribute("data-testid"))
-        .filter((t) => t !== "qc-progress" && t !== "qc-part")
+        // w9022: the request (qc-head) and what it is (qc-what) lead in one small line each.
+        .filter((t) => t !== "qc-progress" && t !== "qc-part" && t !== "qc-head" && t !== "qc-what")
         .slice(0, 2),
     );
     expect(
@@ -808,7 +810,7 @@ test.describe("w4238", () => {
       "Question 2 of 2 on this request",
     );
     await expect(card.getByTestId("qc-progress")).toHaveCount(0);
-    await expect(card).toContainText("its worker resumes once all 2 of its open questions are answered, each on its own card");
+    await expect(card).toContainText(/its worker resumes once all 2 of its open questions are answered, each on its own card/i);
     // Question 1 answered with one click; question 2's card stays for Ben.
     await card.getByTestId("qc-option").first().click();
     await expect.poll(() => sent.length).toBe(1);

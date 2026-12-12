@@ -298,7 +298,7 @@ test('w7369: a card with no line on what it is about is refused; the line shows 
   await page.goto('/#/dispatcher/waiting');
   const wait = page.getByTestId('waiting-tab').locator('.qc').filter({ hasText: tag });
   await expect(wait.getByTestId('qc-what')).toHaveText(about);
-  // w8983 (ben): on a Waiting card what it is about follows the answers and your own answer, the same on every card.
-  expect(await y(wait.getByTestId('qc-what'))).toBeGreaterThan(await y(wait.getByTestId('qc-send')));
+  // w9022 (lothsahn): what it is about leads the card, above the question, the same on every card.
+  expect(await y(wait.getByTestId('qc-what'))).toBeLessThan(await y(wait.getByTestId('qc-question')));
   await shot(page, 'w7369-waiting', wait);
 });
