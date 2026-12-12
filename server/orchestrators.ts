@@ -59,7 +59,7 @@ import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, cr
 import { readDiscordConfig } from './discordConfig.ts';
 import { LIMIT_END, doneIdsIn, isRescueSession, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
-import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
+import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpCardOf, handUpPerson, handUpsPending, holdsOf, orchestratorAskIn, standingTargetOf, personWaitIn, questionShareKey, reportWaitKey, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
 import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
 import { mentionsSteam, saysNoSteam, STEAM_NONE, STEAM_READ } from '../shared/steam.ts';
 import { mentionsMenus, MENUS_NONE, MENUS_READ, needsWindow, saysNone } from '../shared/desktop.ts';
@@ -191,6 +191,8 @@ export function orchestratorStepText(w: Pick<WorkItem, 'id' | 'title'>, worker: 
 
 /** The tag of a message telling a person's orchestrator a worker handed up follow-up requests to file (w2969). */
 export const HAND_UP_TAG = '[follow-ups to file]';
+/** w9032: an orchestrator's question about a request's handed-up follow-ups (closed with them once they are filed or dropped). */
+export const HAND_UP_ASK_RE = /follow[- ]?ups?|handed[- ]up|hand[- ]ups?|\bfile (?:them|these|those|it|the)\b|\bstages?\b/i;
 
 /** w2969: the `[follow-ups to file]` message: the briefs (or the report that names them) and how to file or drop them. */
 export function handUpText(w: Pick<WorkItem, 'id' | 'title' | 'notes'>, worker: string, person: string, h: { count: number; items: readonly { title: string; brief: string }[]; line?: string }, report: string): string {
@@ -1909,7 +1911,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const age = this.now().getTime() - (Date.parse(h.at) || 0);
     const hours = Math.round(age / 3_600_000);
     const person = handUpPerson(w);
-    if (age >= HAND_UP_CARD_MS) {
+    // w9032: a card closed with its person's question about it comes back HAND_UP_CARD_MS after that (handUpCardAnswered).
+    const cardAge = this.now().getTime() - Math.max(Date.parse(h.at) || 0, Date.parse(h.cardDeferredAt ?? '') || 0);
+    if (cardAge >= HAND_UP_CARD_MS) {
       if (h.card) return undefined;
       h.card = this.now().toISOString();
       this.stamp(w, `${HAND_UP_TAG} ${handUpsPending(w)} still not filed ${hours} h after the hand-up: a card for ${person.displayName} now, to file or drop them; FF Factory files nothing by itself (w5577)`);
@@ -1996,6 +2000,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.stamp(w, `${by.displayName} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}${h.dropped.note ? `: "${h.dropped.note}"` : ''} (w5577)`);
     this.store.putWork(w);
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${by.userId} dropped ${left} (w5577)`);
+    this.handUpSettled(w);
     this.recheckDone(w.id, `${by.displayName} dropped its handed-up follow-ups (w5577)`);
     return this.store.work.get(w.id) ?? w;
   }
@@ -2110,6 +2115,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putWork(w);
     const now = handUpsPending(w);
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${owner.userId}'s orchestrator dropped ${left - now}; ${now} left (w6581)`);
+    if (!now) this.handUpSettled(w);
     if (!now) this.recheckDone(w.id, `${by} dropped its handed-up follow-ups (w6581)`);
     return `${w.id}: dropped ${left - now} handed-up follow-up${left - now === 1 ? '' : 's'} ("${why}")${skip.length ? `; ${skip.join(', ')} filed or dropped already` : ''}; ${now ? `${now} still to file or drop` : 'none left, and its card, if it had one, is gone'} (w6581).`;
   }
@@ -2128,6 +2134,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       this.stamp(w, `follow-up ${filed.id} "${clip(filed.title, 80)}" filed for it; ${left ? `${left} still to file` : 'all its follow-ups are filed'} (w2969)`);
       this.store.putWork(w);
       this.tellFollowUpFiled(w, filed);
+      if (!left) this.handUpSettled(w);
       if (!left) this.recheckDone(w.id, 'its follow-up requests are filed (w2969)');
     }
   }
@@ -2140,6 +2147,21 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * close resumes the worker with the id. A worker mid-turn is told now, so its blocked_on can name it; one done with the
    * request, or stopped on anything else, is not woken for it (the request's log names the id).
    */
+  /**
+   * w9032 (w8954, w8638): a request's hand-up is settled (filed or dropped): the open questions its person's orchestrator
+   * asked about those follow-ups since the hand-up leave their Waiting on input tab with its card, one wait, one close.
+   */
+  private handUpSettled(w: WorkItem) {
+    const h = w.handedUp;
+    if (!h) return;
+    const since = Date.parse(h.at) || 0;
+    let n = 0;
+    for (const u of new Set([...h.to, ...(h.for ? [h.for.userId] : [])].map((x) => x.toLowerCase()))) {
+      for (const chat of this.chatsOf(u)) n += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since && HAND_UP_ASK_RE.test(`${a.ask.question} ${a.ask.about ?? ''}`));
+    }
+    if (n) console.log(`ledger: ${HAND_UP_TAG} ${w.id}: settled, ${n} open question${n === 1 ? '' : 's'} about its follow-ups closed (w9032)`);
+  }
+
   private tellFollowUpFiled(w: WorkItem, filed: WorkItem) {
     const sid = w.handedUp?.worker;
     const s = sid ? this.store.sessions.get(sid) : undefined;
@@ -3715,7 +3737,23 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!info || kept.length === before.length) return 0;
     info.openAsks = kept.length ? kept : undefined;
     this.store.putSession(info);
+    for (const a of before.filter((x) => !kept.includes(x))) this.handUpCardAnswered(a, info.requestedBy);
     return before.length - kept.length;
+  }
+
+  /**
+   * w9032 (w8954, w8638): the hand-up card folds into its person's orchestrator's open question about that request (shared/
+   * waiting.ts onYou): one wait, one card. That question answered or closed, the card goes too, for HAND_UP_CARD_MS (the
+   * orchestrator acts on the answer); still unfiled then, it is a card again (handUpStep).
+   */
+  private handUpCardAnswered(a: OpenAsk, person: Requester | undefined) {
+    const w = a.request ? this.store.work.get(a.request) : undefined;
+    const h = w?.handedUp;
+    if (!w || !h?.card || !handUpCardOf(w) || !person || !same(handUpPerson(w).userId, person.userId)) return;
+    h.card = undefined;
+    h.cardDeferredAt = this.now().toISOString();
+    this.stamp(w, `${HAND_UP_TAG} its card closed with ${person.displayName}'s question about it ("${clip(a.ask.question, 100)}"); a card again in 12 h if still unfiled (w9032)`);
+    this.store.putWork(w);
   }
 
   /**

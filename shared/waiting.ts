@@ -366,7 +366,12 @@ export function onYou(input: OnYouInput): OnYou {
       if (w && askedByItsCard(a, w)) askedOf.add(w.id);
     }
   }
-  const mine = queue.filter((i) => i.mine || askedOf.has(i.w.id));
+  // w9032 (w8954, w8638): a hand-up's card and the viewer's orchestrator's open question about that same request are one
+  // wait: the question shows (it carries the orchestrator's words), the raw "N follow-up requests handed up" card does not.
+  // Answering or closing the question closes the card too (Orchestrators.handUpCardAnswered).
+  const askedAbout = new Set(asks.flatMap((a) => (a.w && !a.closedRequest ? [a.w.id] : [])));
+  const foldedHandUp = (i: WaitingItem) => !!i.live.handUpCard && askedAbout.has(i.w.id) && !i.w.question && !i.w.flag && !(i.w.needsYou && !i.w.needsYou.answered);
+  const mine = queue.filter((i) => (i.mine || askedOf.has(i.w.id)) && !foldedHandUp(i));
   const others = queue.filter((i) => !(i.mine || askedOf.has(i.w.id)));
   const cards: Exclude<OnYouItem, { kind: 'permission' } | { kind: 'delegation' }>[] = [];
   for (const i of mine) {

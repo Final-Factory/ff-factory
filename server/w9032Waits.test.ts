@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BEN, LOTH, firstTurn, setupOnMachine } from './orchestratorsTestKit.ts';
+import { onYou, orchestratorAsks, waitingTotals } from '../shared/waiting.ts';
 
 async function started(t: Parameters<typeof setupOnMachine>[0]) {
   const env = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
@@ -58,4 +59,50 @@ test('w9032: question_for is still refused on a running request that waits on no
   const r = await call(ben, 'update_work', { id: 'w1', question_for: 'Lothsahn', note: 'x' });
   assert.equal(r.isError, true);
   assert.match(r.text, /question_for hands on a question it waits on/);
+});
+
+// ---- Cause 3: a hand-up card and its person's orchestrator's question about it are one card (w8954, w8638) ----
+
+const benView = { userId: 'ben', displayName: 'Ben', reviewer: false, role: 'owner' };
+
+async function carded(t: Parameters<typeof setupOnMachine>[0]) {
+  const env = await started(t);
+  const { store, machines, info, w, call, ben } = env;
+  await machines.hooks!.handlersFor(info, store.machines.get('pc')!).hand_up_requests!({ items: [{ title: 'Rocket plume stage 2', brief: 'Do stage 2.' }, { title: 'Rocket plume stage 3', brief: 'Do stage 3.' }] });
+  w().handedUp!.card = new Date().toISOString();
+  // As the transcript records an ask_person card (orchestratorsTestKit relayAsCard).
+  store.onEvent = (sid, e) => env.o.observeAsk(sid, e);
+  store.append(ben.id, { kind: 'tool_use', toolUseId: 'a1', name: 'mcp__sandboxes__ask_person', input: { question: 'File the two rocket plume follow-ups of w1 now?', options: [{ label: 'Yes, file both now', description: '', recommended: true }, { label: 'Drop them both', description: '' }], request: 'w1' } });
+  store.append(ben.id, { kind: 'tool_result', toolUseId: 'a1', isError: false, text: 'Shown' });
+  assert.equal(ben.openAsks?.length, 1);
+  const view = () => onYou({ sessions: [...store.sessions.values()], work: [...store.work.values()], live: env.agents.workLive(), me: benView, orchestratorId: ben.id });
+  return { ...env, view };
+}
+
+test('w9032: a hand-up card beside its orchestrator\'s open question about the same request is one card, and closing the question closes the card', async (t) => {
+  const { o, call, ben, w, view } = await carded(t);
+  const v = view();
+  assert.deepEqual(v.items.map((i) => i.kind), ['ask'], 'one card: the question');
+  assert.equal(waitingTotals(v.queue.filter((i) => i.mine), orchestratorAsks([...[ben]], [w()], benView)).total, 1);
+  // The question closed (or answered): the card goes too, and comes back only 12 h later if still unfiled.
+  const seq = ben.openAsks![0].seq;
+  const c = await call(ben, 'close_question', { seq, why: 'Ben will decide tomorrow' });
+  assert.equal(c.isError, false, c.text);
+  assert.equal(w().handedUp!.card, undefined);
+  assert.ok(w().handedUp!.cardDeferredAt);
+  assert.deepEqual(view().items, [], 'nothing left on the tab');
+  assert.equal(o.handUpStep(w()), undefined, 'not a card again at once');
+  w().handedUp!.cardDeferredAt = new Date(Date.now() - 13 * 3_600_000).toISOString();
+  w().handedUp!.at = new Date(Date.now() - 20 * 3_600_000).toISOString();
+  w().handedUp!.remindedAt = w().handedUp!.at;
+  assert.equal(o.handUpStep(w()), 'card');
+});
+
+test('w9032: filing the hand-up closes its orchestrator\'s open question about it, so neither card stays', async (t) => {
+  const { call, ben, w, view } = await carded(t);
+  const f = await call(ben, 'file_follow_ups', { request: 'w1' });
+  assert.equal(f.isError, false, f.text);
+  assert.equal(w().handedUp!.filed.length, 2);
+  assert.equal(ben.openAsks?.length ?? 0, 0, 'the question about the follow-ups is closed');
+  assert.deepEqual(view().items.filter((i) => i.kind !== 'permission'), []);
 });

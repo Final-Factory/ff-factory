@@ -3199,6 +3199,8 @@ export interface WorkHandedUp {
    * (update_work question_for): the card and its Waiting on input are theirs from then on (handUpPerson).
    */
   for?: Requester;
+  /** w9032: when its card closed with its person's question about it; a card again HAND_UP_CARD_MS after (handUpStep). */
+  cardDeferredAt?: string;
   /**
    * w5577: the person dropped them (the card's Drop, Orchestrators.dropHandUps), or w6581 their orchestrator did
    * (file_follow_ups drop, with a reason quoting the person or naming what made them outdated): nothing is pending after it.
