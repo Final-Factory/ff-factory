@@ -2,12 +2,12 @@
 // by OnYouProvider in the shell. The orchestrator page's right panel and its "Waiting on you" page show it, the Dispatcher's
 // Waiting on input tab shows it as its "Waiting on you" section, the sidebar's Needs you block lists its first rows, and the
 // phone's bell, the header's "N waiting on you" button and the browser title count it.
-import { createContext, useContext, useMemo, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react';
 import type { AppState, SessionInfo } from '../../shared/types';
 import { onYou, type OnYou, type OnYouItem, type WaitingItem } from '../../shared/waiting';
 import { summarizeToolInput, toolDisplayName } from './components/toolSummary';
 import { isPortalHash } from '../../shared/ledgerScope';
-import { openWait } from './store';
+import { openWait, PageBaseContext, setTabWaiting } from './store';
 import { isOpenWork, navigate, useNow, useWorkLive, type Route } from './util';
 
 export interface AttentionItem {
@@ -140,6 +140,11 @@ function Computed({ app, children }: { app: AppState; children: ReactNode }) {
     });
     return { list, rows: attentionRows(app, list) };
   }, [app, open, work, live]);
+  // w9032: the tab bar's badge for this page's project follows this list as the live state moves (a hidden page's effects
+  // are ended, so only the shown page sets it).
+  const base = useContext(PageBaseContext);
+  const n = value.list.items.length;
+  useEffect(() => setTabWaiting(base, n), [base, n]);
   return <OnYouContext.Provider value={value}>{children}</OnYouContext.Provider>;
 }
 

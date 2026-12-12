@@ -6,6 +6,7 @@ import { initNotifications, onNotice } from './notify';
 import { noteMachineStats, PageBaseContext, setKeptHash } from './util';
 import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
 import { sessionsHave } from '../../shared/pageSessions';
+import { tabsWithWaiting } from '../../shared/waiting';
 import { afterLogin } from '../../shared/afterLogin';
 import { setMasterOpen } from './master';
 import { isPortalHash } from '../../shared/ledgerScope';
@@ -591,6 +592,18 @@ function refreshTabsLater() {
   if (tabsTimer) return;
   tabsTimer = setInterval(() => document.visibilityState === 'visible' && refreshTabs(), 60_000);
   window.addEventListener('focus', () => refreshTabs());
+}
+
+/**
+ * w9032 (lothsahn: "The tab just went to zero", a minute after its cards closed): the shown project's own count, from the
+ * list its page works out from the live state (attention.tsx, shared/waiting.ts onYou, the same list /api/projects counts),
+ * so its tab badge moves with the cards, not at the next minute's poll. `base` is the page's PageBaseContext ('' for the hub).
+ */
+export function setTabWaiting(base: string, waiting: number) {
+  set((s) => {
+    const tabs = tabsWithWaiting(s.tabs, base, waiting);
+    return tabs ? { tabs } : {};
+  });
 }
 
 export function refreshTabs() {

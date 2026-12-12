@@ -4,7 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BEN, LOTH, firstTurn, setupOnMachine } from './orchestratorsTestKit.ts';
-import { onYou, orchestratorAsks, waitingTotals } from '../shared/waiting.ts';
+import { onYou, orchestratorAsks, ownerAnswersFor, tabsWithWaiting, waitingTotals } from '../shared/waiting.ts';
+import { canonicalPerson } from '../shared/workState.ts';
 
 async function started(t: Parameters<typeof setupOnMachine>[0]) {
   const env = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
@@ -105,4 +106,55 @@ test('w9032: filing the hand-up closes its orchestrator\'s open question about i
   assert.equal(w().handedUp!.filed.length, 2);
   assert.equal(ben.openAsks?.length ?? 0, 0, 'the question about the follow-ups is closed');
   assert.deepEqual(view().items.filter((i) => i.kind !== 'permission'), []);
+});
+
+// ---- Names: one spelling per person in every count and filter (lothsahn: "the dispatcher panel says 4 are waiting on Ben,
+// and the ledger list shows 5 waiting on input for Ben"; w7922 waited on "Ben", w3018 and three more on "ben") ----
+
+test('w9032: canonicalPerson writes a person one way, whatever case a worker or a standing agent used', () => {
+  const people = [{ userId: 'ben', displayName: 'Ben' }, { userId: 'lothsahn', displayName: 'Lothsahn' }];
+  const lower = [{ userId: 'ben', displayName: 'ben' }];
+  assert.equal(canonicalPerson('ben', people), 'Ben');
+  assert.equal(canonicalPerson('BEN', people, lower), 'Ben');
+  assert.equal(canonicalPerson('LothSahn', people), 'Lothsahn');
+  assert.equal(canonicalPerson('ben', undefined, lower), 'Ben', 'with no people list, a requester recorded lowercase is still a display name');
+  assert.equal(canonicalPerson('Ben', undefined, lower), 'Ben');
+  assert.equal(canonicalPerson('a reviewer', people), 'a reviewer');
+  assert.equal(canonicalPerson('Reteoteigam', people), 'Reteoteigam');
+});
+
+for (const said of ['Ben', 'ben']) {
+  test(`w9032: a request a standing agent filed for "ben" whose worker waits on "${said}" waits on Ben in the live state, the Waiting tab, its count and list_work`, async (t) => {
+    const { agents, store, call, ben, info, w } = await started(t);
+    const lower = { userId: 'ben', displayName: 'ben' };
+    Object.assign(w(), { requestedBy: lower, requesters: [lower], status: 'active' });
+    const at = new Date().toISOString();
+    Object.assign(info, { status: 'idle', lastResult: `Two layouts are ready.\n\nw1: still open: waiting on ${said} to pick a layout`, lastResultAt: at, lastActivityAt: at });
+    const live = agents.workLive().get('w1')!;
+    assert.deepEqual([live.state, live.waitsOn], ['waiting', ['Ben']], live.why);
+    const v = onYou({ sessions: [...store.sessions.values()], work: [...store.work.values()], live: agents.workLive(), me: benView, orchestratorId: ben.id });
+    assert.equal(v.items.length, 1, 'on Ben: the count the tab badge, /api/projects and the panel read');
+    assert.equal(v.others.length, 0);
+    const l = await call(ben, 'list_work', { state: 'waiting' });
+    assert.match(l.text, /w1\b/);
+    assert.match(l.text, /Waiting on input on Ben\b/);
+    assert.match(l.text, /Who acts: Ben\b/);
+  });
+}
+
+test('w9032: ownerAnswersFor groups a request asked of "ben" under the owner Ben, so the Waiting tab shows one group per owner', () => {
+  const owners = [{ userId: 'ben', displayName: 'Ben' }, { userId: 'lothsahn', displayName: 'Lothsahn' }];
+  const lower = { userId: 'ben', displayName: 'ben' };
+  const w = { status: 'active', question: { text: 'Which layout?', at: '2026-12-12T08:00:00Z' }, requesters: [lower], requestedBy: lower } as unknown as Parameters<typeof ownerAnswersFor>[0];
+  const r = ownerAnswersFor(w, { waitsOn: ['Ben'] }, { userId: 'lothsahn', role: 'owner' }, owners);
+  assert.deepEqual(r, ['Ben']);
+});
+
+test('w9032: the shown project\'s tab badge takes its page\'s live count at once (lothsahn: "The tab just went to zero", a poll late)', () => {
+  const tabs = [{ id: 'final-factory', path: '/', waiting: 2 }, { id: 'ffu', path: '/p/ffu/', waiting: 3 }];
+  assert.deepEqual(tabsWithWaiting(tabs, '', 0)?.map((t) => t.waiting), [0, 3], 'the hub\'s own project');
+  assert.deepEqual(tabsWithWaiting(tabs, '/p/ffu', 1)?.map((t) => t.waiting), [2, 1]);
+  assert.equal(tabsWithWaiting(tabs, '/p/ffu', 3), undefined, 'no change, no new tab bar');
+  assert.equal(tabsWithWaiting(tabs, '/p/gone', 1), undefined);
+  assert.equal(tabsWithWaiting(undefined, '', 1), undefined);
 });

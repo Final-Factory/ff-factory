@@ -100,7 +100,7 @@ test('w7751: follow-ups still to be filed leave a gate-blocked request Blocked o
   const card = item('w7744', { status: 'blocked', blocked: ci, sessionIds: ['4b0fb564'], handedUp: carded });
   const c = workLive(card, { items: [card], session: () => session('4b0fb564'), now: NOW })!;
   assert.equal(c.state, 'waiting');
-  assert.deepEqual(c.waitsOn, ['lothsahn']);
+  assert.deepEqual(c.waitsOn, ['Lothsahn'], 'w9032: by the name the counts and filters use, not the hand-up\'s user id');
 });
 
 test('w7751: a worker between turns whose bench ticket waits in the queue is Blocked on the bench lock, gate or not', () => {

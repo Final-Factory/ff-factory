@@ -115,6 +115,12 @@ const withMachines = (l: WorkLive, workers: readonly Pick<SessionInfo, 'machineI
 export interface WorkLiveFacts {
   session: (id: string) => SessionInfo | undefined;
   /**
+   * w9032: the portal's people (user id and display name), so every waitsOn name is written one way: a report's "ben", a
+   * requester recorded as "ben" by a standing agent, and "Ben" are one person (lothsahn: "4 are waiting on Ben, and the ledger
+   * list shows 5"). Absent: names are only made to agree among themselves (canonicalPerson).
+   */
+  people?: readonly { userId: string; displayName: string }[];
+  /**
    * w5921: "the dispatcher is rate-limited on vault-ben-2 …abcd until 2026-11-26 08:00Z" while its turns end at once on Claude's
    * usage limit (server/tokenSwitch.ts dispatcherLimited); an undecided request names it as the reason. Absent: it is not.
    */
@@ -1125,6 +1131,26 @@ export const AWAY_MOVE_SHOWN_MS = 60 * 60_000;
 
 /** A request's live state (list_work, the page), with its recent move off an away computer (w2544) said after why. */
 export function workLive(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string) => Holds): WorkLive | undefined {
+  const l = workLiveRaw(w, f, holdsFor);
+  if (!l?.waitsOn?.length) return l;
+  const on = [...new Set(l.waitsOn.map((n) => canonicalPerson(n, f.people, [w.requestedBy, ...w.requesters])))];
+  return on.length === l.waitsOn.length && on.every((n, i) => n === l.waitsOn![i]) ? l : { ...l, waitsOn: on };
+}
+
+/**
+ * w9032: a person's name as every count and filter writes it: the portal's display name for a name or user id that is one of
+ * its people's (any case), else that of a requester it names, capitalised as a display name is ("ben" → "Ben"). Anything
+ * else (a machine, "a reviewer", a player) as it was.
+ */
+export function canonicalPerson(name: string, people: readonly { userId: string; displayName: string }[] | undefined, requesters: readonly Requester[] = []): string {
+  const n = name.trim().toLowerCase();
+  const p = people?.find((x) => x.userId.toLowerCase() === n || x.displayName.toLowerCase() === n) ?? requesters.find((x) => x.userId.toLowerCase() === n || x.displayName.toLowerCase() === n);
+  if (!p) return name;
+  const shown = (people ? p.displayName : requesters.map((x) => x.displayName).find((d) => d.toLowerCase() === p.displayName.toLowerCase() && d !== d.toLowerCase())) ?? p.displayName;
+  return /^[a-z]/.test(shown) ? shown[0].toUpperCase() + shown.slice(1) : shown;
+}
+
+function workLiveRaw(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string) => Holds): WorkLive | undefined {
   const l = workLiveOf(w, f, holdsFor);
   const m = w.awayMove;
   if (!l || !m || f.now - Date.parse(m.at) > AWAY_MOVE_SHOWN_MS) return l;
