@@ -121,7 +121,7 @@ import { checkoutPinMode } from './checkoutPin.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
-import { UsageTracker, accountLines, buildAccounts, sessionSource } from './usage.ts';
+import { UsageTracker, accountLines, agyPlanLines, buildAccounts, sessionSource } from './usage.ts';
 import { appVersion, formatVersion, portalCommit } from './version.ts';
 import { VoiceService } from './voice.ts';
 import { startBaseRefresh } from './baseRefresh.ts';
@@ -355,8 +355,8 @@ setGithubTokens(github);
 github.start();
 // w8013: the vault's Gemini credentials, checked once a day with one tiny call; no run is given one yet.
 const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.warn(line) }).start();
-// w8013: Antigravity CLI sign-ins (a person's Google account on agy, made on the vault page), checked daily; no run uses one yet.
-const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) => console.warn(line), geminiModelFor: (owner: string | undefined) => geminiModelIdOf(store.settings.geminiModel, owner) };
+// w8013: Antigravity CLI sign-ins (a person's Google account on agy, made on the vault page), read as often as the Claude accounts (w9097).
+const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) => console.warn(line), geminiModelFor: (owner: string | undefined) => geminiModelIdOf(store.settings.geminiModel, owner), changed: () => pushAntigravity(), checkEveryMs: () => usage.intervalMs };
 const agyAccounts = new AgyAccounts(agyDeps);
 if (!isDryRun) agyAccounts.start();
 const agySignIn = new AgySignIn(agyAccounts, agyDeps);
@@ -4606,6 +4606,18 @@ function accountClear(name: string): boolean | undefined {
   if (!u?.available) return undefined;
   return [u.weekly, u.session, ...u.models].filter((m): m is NonNullable<typeof m> => !!m).every((m) => m.percent < 90);
 }
+/**
+ * w9097: open pages get the Antigravity sign-ins again whenever what they show moved (a check finished, a sign-in came or
+ * went, an agent started or stopped on one), as the Claude accounts' `accounts` event; the same list as AppState.antigravity.
+ */
+let antigravitySent = '';
+function pushAntigravity() {
+  const antigravity = agyAccounts.plans(sessionSources());
+  const key = JSON.stringify(antigravity);
+  if (key === antigravitySent) return;
+  antigravitySent = key;
+  broadcast({ type: 'antigravity', antigravity });
+}
 function sessionSources() {
   return [...store.sessions.values()].map((s) => ({ id: s.id, source: sourceOf(s), live: s.status !== 'stopped' && s.status !== 'error' }));
 }
@@ -4638,6 +4650,7 @@ bus.on('event', (e: ServerEvent) => {
   if (e.type === 'machine_removed') usage.forget(e.id);
   accountTimer ??= setTimeout(() => {
     accountTimer = undefined;
+    pushAntigravity();
     const live = (s: { status: string }) => (s.status === 'stopped' || s.status === 'error' ? '' : '+');
     const shape = `${[...store.sessions.values()].map((s) => s.id + live(s) + (s.account ?? '')).join()}|${machines.list().map((m) => m.id).join()}|${JSON.stringify(cfg.claudeAccounts)}`;
     if (shape === accountShape) return;
@@ -4671,6 +4684,7 @@ agents.usageLines = () => {
   return [
     ...accountSetupLines(cfg, identity.systemPayer().userId),
     ...accountLines(accountsNow(), store.sessions, new Date()),
+    ...agyPlanLines(agyAccounts.plans(sessionSources()), store.sessions, new Date()),
   ];
 };
 // w8928: portal_action, a person's own orchestrator running one of the page's routes as that person (server/portalAct.ts):

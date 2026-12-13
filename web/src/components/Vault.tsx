@@ -170,7 +170,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
       )}
       {e.kind === 'github' && <GithubHealth h={github} name={e.name} />}
       {e.kind === 'gemini' && <GeminiHealth h={gemini} />}
-      {e.kind === 'antigravity' && <AgyHealth h={agy} />}
+      {e.kind === 'antigravity' && <AgyHealth h={agy} onChange={onChange} />}
       {e.kind === 'github-app' && <GithubAppLine h={app} e={e} />}
       {rotating && (
         <div className="field-row">
@@ -653,12 +653,12 @@ function AgySignInPanel({
 }
 
 /** An Antigravity CLI sign-in's last check (w8013): what `agy usage` shows, and the model that answered at sign-in. */
-function AgyHealth({ h }: { h?: AgyAccountHealth }) {
+function AgyHealth({ h, onChange }: { h?: AgyAccountHealth; onChange: Act }) {
   const api = useVaultApi();
   if (!h?.checkedAt)
     return (
       <div className="small dim">
-        Antigravity CLI: not checked yet. No run uses it yet.
+        Antigravity CLI: not checked yet.
       </div>
     );
   if (!h.ok)
@@ -674,20 +674,13 @@ function AgyHealth({ h }: { h?: AgyAccountHealth }) {
       {h.model || h.reply
         ? `; ${h.model ?? "the default model"} answered "${h.reply ?? ""}"`
         : ""}
-      . No run uses it yet.
+      .
       {h.usage?.length ? (
         <pre className="mono small">{h.usage.join("\n")}</pre>
       ) : null}
       <button
         className="btn btn-ghost btn-sm"
-        onClick={async () => {
-          try {
-            await api.agyRecheck();
-            toast("Checked again; reload the page to see it");
-          } catch (e) {
-            toastError(e);
-          }
-        }}
+        onClick={() => void onChange(api.agyRecheck(), "checked again")}
       >
         Check now
       </button>

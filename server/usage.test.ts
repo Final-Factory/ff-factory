@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { Config } from './config.ts';
 import {
   accountLines,
+  agyPlanLines,
   addSpend,
   buildAccounts,
   HOST_LOGIN,
@@ -931,4 +932,26 @@ test('w3855: recordCost keeps its day totals in spend-days.json, saved in the ba
   again.stop();
   assert.deepEqual(Object.values(JSON.parse(fs.readFileSync(days, 'utf8')) as Record<string, number>), [3.5]);
   fs.rmSync(dir, { recursive: true });
+});
+
+test('w9097: the orchestrator reads the Antigravity sign-ins after the Claude accounts, in the same form', () => {
+  const now = new Date('2026-12-13T10:00:00Z');
+  const sessions = new Map([
+    ['w-1', { id: 'w-1', kind: 'worker' as const, status: 'running' as const }],
+    ['w-2', { id: 'w-2', kind: 'worker' as const, status: 'stopped' as const }],
+  ]);
+  const lines = agyPlanLines(
+    [
+      { name: 'agy-ben', owner: 'ben', checkedAt: now.getTime() - 60_000, ok: true, quota: [{ group: 'Gemini Models', weekly: { label: 'w', percent: 17, resetsAt: '2026-12-13T13:00:00Z' }, fiveHour: { label: 'f', percent: 10 } }], sessionIds: ['w-1', 'w-2'], live: 1 },
+      { name: 'agy-scott', checkedAt: now.getTime(), ok: false, error: 'agy usage: Error: Please sign in', sessionIds: [], live: 0 },
+      { name: 'agy-new', checkedAt: 0, ok: false, sessionIds: [], live: 0 },
+    ],
+    sessions,
+    now,
+  );
+  assert.equal(lines[0], 'Antigravity sign-ins in use (3):');
+  assert.match(lines[1], /^- agy-ben \(ben's\) \[agents on it: w-1\]: Antigravity plan usage, as of .*: Gemini 5h 10% used; Gemini Weekly 17% used, resets in 3 h$/);
+  assert.match(lines[2], /^- agy-scott \[agents on it: no agent right now\]: Antigravity plan usage unknown: the check failed, as of .*; last check failed: agy usage: Error: Please sign in$/);
+  assert.equal(lines[3], '- agy-new [agents on it: no agent right now]: Antigravity plan usage unknown: not checked yet');
+  assert.deepEqual(agyPlanLines([], sessions, now), []);
 });

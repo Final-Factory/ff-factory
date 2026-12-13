@@ -11,7 +11,7 @@ import { useKeptState } from '../keep';
 import { AttentionButton, DrawerButton, WaitingButton } from './ShellButtons';
 import { Confirm, Icon, Menu, ModelChip, StateText } from './ui';
 import { chatOwner, contextGlance, fmtCost, fmtRelative, sessionLabel, sessionTone, useNow } from '../util';
-import { accountOf } from './SystemMeters';
+import { accountOf, sessionAccountName } from './SystemMeters';
 import { TimersButton } from './Timers';
 import { homeSuggestions } from '../../../shared/projectHome';
 import { pageProject } from '../brand';
@@ -190,7 +190,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
               </button>
               <div className="menu-foot">
                 {session.model ?? 'default model'}
-                {account ? ` on ${account.label}` : ''} · {fmtCost(session.costUsd)} over {session.turns} turns · active {fmtRelative(session.lastActivityAt, now)}
+                {account ? ` on ${sessionAccountName(account).label}` : ''} · {fmtCost(session.costUsd)} over {session.turns} turns · active {fmtRelative(session.lastActivityAt, now)}
                 {ctx && (
                   <>
                     <br />
