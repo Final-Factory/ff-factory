@@ -55,7 +55,7 @@ async function wideChat(page: Page, tag: string) {
     about: `The belt fix that stops items piling up where two belts merge is ready ${'z'.repeat(60)}`,
     options: [
       { label: `Wait for the nightly (${tag})`, description: 'The fix stays on its branch until tomorrow morning.' },
-      { label: `Merge ${tag} on green CI ${'y'.repeat(40)}`, description: `It reaches dev. ${LONG_PATH}`, recommended: true },
+      { label: `Merge ${tag} on green CI ${'y'.repeat(40)}`, description: `It reaches development right away ${'w'.repeat(120)}`, recommended: true },
     ],
   });
   await expect(page.getByTestId('ask').filter({ hasText: tag }).last()).toBeVisible();
