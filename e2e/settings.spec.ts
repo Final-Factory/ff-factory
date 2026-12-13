@@ -243,9 +243,9 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   await sidebar.getByRole('button', { name: 'Settings' }).click();
   const pools = page.getByRole('dialog').getByTestId('pool-settings');
   await expect(pools).toContainText('Claude pool');
-  // one row, the signed-in tester's own (then their Default model and Default Gemini model, w8628)
+  // one row, the signed-in tester's own (the model lists are their own section since w9100)
   const mine = pools.getByRole('combobox', { name: 'Bill my work to' });
-  await expect(pools.getByRole('combobox')).toHaveCount(3);
+  await expect(pools.getByRole('combobox')).toHaveCount(1);
   await expect(mine).toHaveValue('self');
   // every other login with a Claude token is offered, and not the tester's own (that is "My own pool")
   await expect(mine.locator('option')).toContainText(['My own pool', 'Team Mate’s pool', 'Compact Tester’s pool', 'Ask Tester’s pool']);
