@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { AgentSession, isMidTurn, midTurnRefusal, othersMidTurn, type OptionsFactory, type SessionHandle, type SessionSink } from '../server/sessions.ts';
 import { bus, type DistributiveOmit } from '../server/store.ts';
-import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, type WorkerFence } from '../server/workerFence.ts';
+import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, slotFenceFor, type WorkerFence } from '../server/workerFence.ts';
 import { procPlaces } from '../server/procPlaces.ts';
 import { holdersScript, parseHolders } from '../server/agentNodeHolders.ts';
 import { probeFence, probeFenceAsync } from './fenceProbe.ts';
@@ -45,7 +45,7 @@ import { ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SC
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
-import { slotFenceLine, slotFenceMode, slotFenceSetting, watchSlotFence } from './slotFence.ts';
+import { slotAnchor, slotDirsToMake, slotFenceLine, slotFenceMode, slotFenceSetting, slotLinkOnTheWay, slotScope, watchSlotFence, type SlotScope } from './slotFence.ts';
 import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
@@ -188,9 +188,10 @@ import { holdsOwnTicket, resumeRevokes, revokeTicket } from './benchRevoke.ts';
 import { readBenchHours } from './benchHours.ts';
 import { TestHistorySpool, testHistoryEnv } from './testHistorySpool.ts';
 import { ensureOwnDir } from './ownDir.ts';
+import { ensureBuildGateFiles } from './buildGate.ts';
 import { ensureEditorHome, existingEditorStatusDirs, editorStatusDir } from './editorHome.ts';
 import { TimedRunner, timedRunEnv } from './timedRunner.ts';
-import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
+import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, gameDataOverride, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
 import { findFixtures, fixturesDir, installFixture, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
 import { timedRunFromMachine } from './timedRunPack.ts';
 import { readBenchState } from './benchState.ts';
@@ -5580,7 +5581,17 @@ export class Daemon {
     // w5546: the fences close the daemon's folder, secrets and root.json to reads; the run's own tokens file is given back.
     // w5702: a transcript move held back for running agents is tried again once they have ended.
     if (spec.sandbox && this.lockMemo?.transcriptsWait && this.cfg.root && !this.transcriptMoveWaits(this.cfg.root).length) this.lockMemo = undefined;
-    const lockArgs = spec.sandbox ? this.writeLock : undefined;
+    const baseLock = spec.sandbox ? this.writeLock : undefined;
+    // w5616: slot fence "on": this sandbox agent's own grants (slotFence.ts slotScope), its folders made first. On Linux its
+    // rules are built per launch from the memoized ones' inputs; the memoized probe stays the check that Landlock runs.
+    const layer = !!baseLock || (process.platform === 'darwin' && !!this.workerFence);
+    const scope = spec.sandbox && layer ? this.slotScopeFor(info.id, spec.sandbox) : undefined;
+    // Review w9113 N5: "on" with no fence or lock under it enforces nothing; said once, not on every launch.
+    if (spec.sandbox && !layer && !this.slotNoLayerLogged && slotFenceMode(slotFenceSetting(this.cfg.slotFence)) === 'on') {
+      this.slotNoLayerLogged = true;
+      log(`slot fence: on, but this machine's ${process.platform === 'darwin' ? 'worker fence' : 'write lock'} is off: sandbox agents start with no per-slot fence`);
+    }
+    const lockArgs = baseLock && scope && this.cfg.root ? this.lockRules(this.cfg.root, os.homedir(), !!this.lockMemo?.transcripts, (f, why) => this.slotDropped(f, why), scope) : baseLock;
     // w5676: ff-landlock.py skips an open root folder that does not exist yet, and the locked worker cannot make it.
     if (lockArgs && this.cfg.root) {
       const made = makeOpenRootChildren(this.cfg.root, lockArgs, appDirOfConfig(this.cfg), [this.sandboxRoot()]);
@@ -5596,8 +5607,9 @@ export class Daemon {
     // w5747: wired in ownerSecrets.ts ownerRunWiring, whose test pins what follows the switch and what follows the token.
     const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh() });
     const { ghMachine, owner } = ow;
-    const lock = lockArgs ? { writeLock: readOff ? lockArgs : [...lockArgs, ...this.readLock, ...owner.flatMap((o) => ['--no-read', o]), ...(owner.length ? ownerSocketDenyArgs(process.env.XDG_RUNTIME_DIR) : []), ...(ownDir ? ['--read', ownDir] : [])], ...(this.lockMemo?.transcripts ? { writeLockTranscripts: this.lockMemo.transcripts } : {}) } : {};
-    const baseFence = spec.sandbox ? this.workerFence : undefined;
+    const lock = lockArgs ? { writeLock: readOff ? lockArgs : [...lockArgs, ...this.readLock, ...owner.flatMap((o) => ['--no-read', o]), ...(owner.length ? ownerSocketDenyArgs(process.env.XDG_RUNTIME_DIR) : []), ...(ownDir ? ['--read', ownDir] : [])], ...(this.lockMemo?.transcripts ? { writeLockTranscripts: this.lockMemo.transcripts } : {}), ...(scope ? { writeLockSlotClaude: { sandbox: scope.sandbox, claudeHome: scope.claudeHome, claudeDir: scope.claudeDir } } : {}) } : {};
+    const unslotted = spec.sandbox ? this.workerFence : undefined;
+    const baseFence = unslotted && scope ? slotFenceFor(unslotted, scope) : unslotted;
     const readFence = baseFence && ow.ownerSecrets ? { ...baseFence, readDenied: [...(baseFence.readDenied ?? []), ...owner], ownerSecrets: ow.ownerSecrets } : baseFence;
     const fence = readFence && readOff ? { ...readFence, readOff: true } : readFence && ownDir ? { ...readFence, readAllowed: [...(readFence.readAllowed ?? []), ownDir] } : readFence;
     const low = spec.sandbox ? this.low : undefined;
@@ -5932,6 +5944,79 @@ export class Daemon {
       }
     }
   }
+  /**
+   * w5616: slot fence "on" (macOS and Linux), one sandbox agent's per-slot grants, or undefined (off, warn, Windows, no root, a
+   * name with no write set). The slot's own folders are made first (slotDirsToMake, ensureOwnDir: a link planted there is
+   * replaced, not followed), since the agent cannot make them in a closed folder and Landlock skips a missing one; none is
+   * made behind a link on the way to it (review w9113 B2: a recursive mkdir follows one). Each grant is then given at its
+   * anchored real path (slotFence.ts slotAnchor), and one with no anchor is not given.
+   */
+  private slotScopeFor(session: string, sandbox: string): SlotScope | undefined {
+    if (slotFenceMode(slotFenceSetting(this.cfg.slotFence)) !== 'on' || !this.cfg.root) return undefined;
+    // Review w9115 R1 and N-b: without slot homes every sandbox agent starts in the shared Claude home, whose settings, hooks
+    // and plugins every peer runs; without the path fence the shims every agent runs sit in the Unity slots mailbox. Either
+    // way one slot still reaches its peers, so `on` gives no slot fence at all and says so, once.
+    const missing = [
+      ...(slotHomeMode(this.cfg.slotClaudeHome) !== 'on' ? ['slot_claude_home'] : []),
+      ...(pathFenceMode(this.cfg.pathFence) !== 'on' ? ['path_fence'] : []),
+    ];
+    if (missing.length) {
+      if (!this.slotNotEnforcedLogged) {
+        this.slotNotEnforcedLogged = true;
+        log(`slot fence: on, but not enforcing: ${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} not on, so one slot could still run code in its peers (docs/worker-fence.md, "The enforcing fence")`);
+      }
+      return undefined;
+    }
+    // Review w9113 N6: the temp root the sessions' folders are really in (agentTempRoot), not `<root>/tmp` when unset.
+    const input = { root: this.cfg.root, sandbox, sandboxRoot: this.sandboxRoot(), tempDir: agentTempRoot(this.cfg.tempDir), gameDataBase: gameDataOverride(), sessions: [session], slotsDir: this.slotMailbox, nightly: this.benchMarks[session]?.exempt === 'nightly' };
+    const s = slotScope(input);
+    if (!s) return undefined;
+    // Review w9115 N-a: the build gate's lock files, which a slot can no longer make on macOS (slotShut), once per slot.
+    if (!this.slotGateMade.has(sandbox)) {
+      this.slotGateMade.add(sandbox);
+      try {
+        const g = ensureBuildGateFiles(this.cfg.root, [sandbox]);
+        for (const k of g.skipped) log(`slot fence: build gate: ${k}; left as it is`);
+      } catch (e) {
+        log(`slot fence: could not make the build gate's files (${(e as Error).message})`);
+      }
+    }
+    for (const d of slotDirsToMake(s, input)) {
+      const link = slotLinkOnTheWay(d, input);
+      if (link) {
+        this.slotDropped(d, `${link} on the way to it is a link or a file, so it was not made`);
+        continue;
+      }
+      try {
+        ensureOwnDir(d);
+      } catch (e) {
+        log(`slot fence: could not make ${d} for slot ${sandbox} (${(e as Error).message}); its writes there are refused`);
+      }
+    }
+    const at: Record<string, string> = {};
+    for (const d of [...s.own, s.claudeHome, s.projects, ...s.shut]) {
+      const a = slotAnchor(d, input);
+      if (a) at[d] = a;
+      else if (s.own.includes(d)) this.slotDropped(d, 'the folder it is in is missing, so it has no anchor');
+    }
+    if (s.wide.length && !this.slotWideLogged) {
+      this.slotWideLogged = true;
+      log(`slot fence: wider than one slot: ${s.wide.join('; ')}`);
+    }
+    return { ...s, at };
+  }
+  /** Review w9113 N3: a slot grant left out (a link on the way, a folder under a closed one), logged once per folder. */
+  private slotDropped(folder: string, why: string): void {
+    if (this.slotDroppedLogged.has(folder)) return;
+    if (this.slotDroppedLogged.size > 500) this.slotDroppedLogged.clear();
+    this.slotDroppedLogged.add(folder);
+    log(`slot fence: ${folder} is not granted: ${why}`);
+  }
+  private slotDroppedLogged = new Set<string>();
+  private slotWideLogged = false;
+  private slotNoLayerLogged = false;
+  private slotNotEnforcedLogged = false;
+  private slotGateMade = new Set<string>();
   private startSlotFence(): void {
     const asked = slotFenceSetting(this.cfg.slotFence);
     const line = slotFenceLine(asked);
@@ -7371,12 +7456,12 @@ export class Daemon {
 
   private lockMemo?: { args?: string[]; why?: string; transcripts?: string; transcriptsWait?: boolean };
   /** The workers' write rules (writeLockArgs) with `home` as the home whose Unity prefs folders are granted (w5631: the editor's is `<root>/home`). */
-  private lockRules(root: string, home: string, transcriptLock: boolean, dropped?: (folder: string, why: string) => void): string[] {
+  private lockRules(root: string, home: string, transcriptLock: boolean, dropped?: (folder: string, why: string) => void, slot?: SlotScope): string[] {
     const sharedLock = this.sharedLock === 'on';
     // w5615 (review w6355 M2): the workers' cache children, before --rw-children lists them: under the shared lock "on"
     // `cache` itself is out of the write set, so a worker could no longer make a missing one.
     makeSharedLockDirs(root);
-    return writeLockArgs({ root, appDir: appDirOfConfig(this.cfg), extraRoots: this.cfg.extraRoots, unitySlots: this.slotMailbox, runtimeDir: process.env.XDG_RUNTIME_DIR, home, extra: this.cfg.writeLockExtra, workFolders: [this.cfg.tempDir, this.sandboxRoot()], transcriptLock, lockStore: this.storeLock.locked, sharedLock, ...(dropped ? { dropped } : {}) });
+    return writeLockArgs({ root, appDir: appDirOfConfig(this.cfg), extraRoots: this.cfg.extraRoots, unitySlots: this.slotMailbox, runtimeDir: process.env.XDG_RUNTIME_DIR, home, extra: this.cfg.writeLockExtra, workFolders: [this.cfg.tempDir, this.sandboxRoot()], transcriptLock, lockStore: this.storeLock.locked, sharedLock, ...(dropped ? { dropped } : {}), ...(slot ? { slot } : {}) });
   }
   /**
    * The Linux write lock's ff-landlock.py arguments for sandbox agents, or undefined when daemon.json leaves it off.

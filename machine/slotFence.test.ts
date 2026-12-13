@@ -6,7 +6,8 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { sharedEventHandler } from './slotCaches.ts';
-import { slotFenceCapLine, slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWarnLine, slotFenceWatched, slotOwnedTop, slotWriteSet, TOP_NAMES_PER_HOUR, watchSlotFence } from './slotFence.ts';
+import { SLOT_CLOSED_CHILDREN, slotAnchor, slotAnchorBase, slotDirsToMake, slotFenceCapLine, slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWarnLine, slotFenceWatched, slotLinkOnTheWay, slotOwnedTop, slotScope, slotShut, slotWriteSet, TOP_NAMES_PER_HOUR, watchSlotFence } from './slotFence.ts';
+import { slotClaudeArgs, writeLockArgs } from './writeLock.ts';
 
 const tmp = (t: TestContext) => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'slotfence-'));
@@ -25,14 +26,16 @@ test('slotFenceSetting: only warn and on are kept; anything else is off', () => 
   for (const v of [undefined, 'off', 'enforce', true, 1, 'WARN']) assert.equal(slotFenceSetting(v), 'off');
 });
 
-test('slotFenceMode: on runs as warn until the enforcing fence lands; Windows runs nothing', () => {
+test('slotFenceMode: on enforces on macOS and Linux (w5616); Windows runs nothing', () => {
   assert.equal(slotFenceMode('off', 'linux'), 'off');
   assert.equal(slotFenceMode('warn', 'linux'), 'warn');
-  assert.equal(slotFenceMode('on', 'darwin'), 'warn');
+  assert.equal(slotFenceMode('on', 'darwin'), 'on');
+  assert.equal(slotFenceMode('on', 'linux'), 'on');
+  assert.equal(slotFenceMode('on', 'win32'), 'off');
   assert.equal(slotFenceMode('warn', 'win32'), 'off');
   assert.equal(slotFenceLine('off', 'linux'), undefined);
   assert.match(slotFenceLine('warn', 'linux')!, /^slot fence: warn only \(w5616\): nothing is refused; .*Undo: slot_fence off and a daemon restart$/);
-  assert.match(slotFenceLine('on', 'darwin')!, /on asked, but the enforcing fence is not built yet .* runs as warn/);
+  assert.match(slotFenceLine('on', 'darwin')!, /^slot fence: on \(w5616\): each sandbox agent .* writes only its own slot's folders in claude, gamedata, .*sandboxes, .*tmp, and in cache \(but slots, .*\) and home \(but workers, editors, .*Undo: slot_fence off and a daemon restart$/);
   assert.match(slotFenceLine('warn', 'win32')!, /macOS and Linux only .*nothing is watched$/);
 });
 
@@ -306,6 +309,22 @@ test('ff-landlock --scope-abstract-unix: a socket made outside the domain is ref
   assert.equal(inner.stdout.trim(), 'ok', inner.stderr);
 });
 
+test('ff-landlock --rw-at (review w9113 B2): a folder reached through a link is not granted; the same folder at its real path is (Linux)', (t) => {
+  if (process.platform !== 'linux') return t.skip('Linux only');
+  const abi = spawnSync('python3', [landlock, '--abi'], { encoding: 'utf8' });
+  if (abi.status !== 0 || !(Number(abi.stdout.trim()) >= 1)) return t.skip(`no Landlock here (${abi.stdout.trim() || abi.stderr.trim()})`);
+  const d = fs.realpathSync(tmp(t));
+  fs.mkdirSync(path.join(d, 'real', 'a'), { recursive: true });
+  fs.symlinkSync(path.join(d, 'real'), path.join(d, 'link'));
+  const touch = (dir: string, want: string) => spawnSync('python3', [landlock, '--rw', '/dev', '--rw-at', dir, want, '--', 'sh', '-c', `touch "${dir}/x"`], { encoding: 'utf8' });
+  const via = touch(path.join(d, 'link', 'a'), path.join(d, 'link', 'a'));
+  assert.notEqual(via.status, 0, 'a write through the link is refused');
+  assert.match(via.stderr, /is not at .*not writable/);
+  const real = touch(path.join(d, 'real', 'a'), path.join(d, 'real', 'a'));
+  assert.equal(real.status, 0, real.stderr);
+  assert.ok(fs.existsSync(path.join(d, 'real', 'a', 'x')));
+});
+
 test("slotWriteSet: the slot's own editor home (w5616), and none for an id that cannot name one; slotOwnedTop skips only `editors` in home", () => {
   const root = '/w';
   assert.ok(slotWriteSet({ root, sandbox: 'slot2' }).includes(path.resolve('/w/home/editors/slot2')));
@@ -328,3 +347,139 @@ test("w5616: a light agent folder's set holds <sandboxRoot>/agent-work/agentN, n
   assert.ok(!named.some((p) => p === path.resolve('/w/sandboxes/agent-work')), 'the light folders\' parent is no slot');
 });
 
+
+test("w5616 slotScope: the closed and partly open children, the slot's own Claude home, and a temp or sandboxes folder that is wider than its child", () => {
+  const root = '/w';
+  const s = slotScope({ root, sandbox: 'slot2', sessions: ['abc'] })!;
+  assert.deepEqual(s.closed, SLOT_CLOSED_CHILDREN);
+  assert.deepEqual(s.partly, { cache: ['slots'], home: ['workers', 'editors'] });
+  assert.equal(s.claudeHome, path.resolve('/w/claude/ff-slots/slot2'));
+  assert.equal(s.claudeDir, path.resolve('/w/claude'));
+  assert.equal(s.projects, path.resolve('/w/claude/projects'));
+  assert.deepEqual(s.own, slotWriteSet({ root, sandbox: 'slot2', sessions: ['abc'] }));
+  assert.deepEqual(s.wide, []);
+  assert.deepEqual(s.shut, slotShut({ root }));
+  // A temp folder in another root child: that child is not closed by the fence, which the daemon logs once.
+  const w = slotScope({ root, sandbox: 'slot2', tempDir: '/w/scratch/t', sandboxRoot: '/elsewhere/sb' })!;
+  assert.equal(w.wide.length, 1);
+  assert.match(w.wide[0], /the temp folder .*t is in the root child scratch, which stays open whole/);
+  assert.equal(slotScope({ root, sandbox: 'agent-work' }), undefined);
+});
+
+test('w5616 slotDirsToMake: the folders the daemon makes before the agent starts, not the sandbox (its worktree) or the nightly spool', () => {
+  const s = slotScope({ root: '/w', sandbox: 'slot2', sessions: ['abc'], nightly: true })!;
+  const make = slotDirsToMake(s, { root: '/w' });
+  assert.ok(!make.includes(path.resolve('/w/sandboxes/slot2')));
+  assert.ok(make.includes(path.resolve('/w/tmp/ffa-abc')));
+  assert.ok(make.includes(path.resolve('/w/home/workers/slot2')));
+  assert.ok(make.every((d) => path.basename(d) !== 'nightly-history'));
+});
+
+test("w5616 writeLockArgs with a slot: the closed children shut, the partly open ones child by child, the slot's own folders and Claude home granted", (t) => {
+  const root = tmp(t);
+  for (const c of ['cache', 'home', 'tmp', 'sandboxes', 'claude', 'gamedata']) fs.mkdirSync(path.join(root, c), { recursive: true });
+  const s = slotScope({ root, sandbox: 'slot2', sessions: ['abc'] })!;
+  const plain = writeLockArgs({ root });
+  const args = writeLockArgs({ root, slot: s });
+  const rw = (a: string[]) => a.flatMap((x, i) => (a[i - 1] === '--rw' ? [x] : []));
+  for (const c of SLOT_CLOSED_CHILDREN) assert.ok(!rw(args).includes(path.join(root, c)), `${c} is not open whole`);
+  assert.ok(rw(plain).includes(path.join(root, 'tmp')), 'without a slot, tmp is open whole (the control)');
+  for (const c of ['cache', 'home']) assert.ok(!rw(args).includes(path.join(root, c)), `${c} is not open whole`);
+  for (const d of [...s.own, s.claudeHome, s.projects]) assert.ok(rw(args).includes(d), `${d} is granted`);
+  const kids = (dir: string) => {
+    const i = args.indexOf(path.join(root, dir), args.indexOf('--rw-children') - 1);
+    assert.equal(args[i - 1], '--rw-children', dir);
+    const ex: string[] = [];
+    for (let j = i + 1; args[j] === '--except'; j += 2) ex.push(args[j + 1]);
+    return ex;
+  };
+  assert.deepEqual(kids('cache'), ['slots']);
+  assert.deepEqual(kids('home'), ['editors', 'workers']);
+  // Under the transcript lock its own conversation's rules come from the spawner, not the shared projects folder.
+  assert.ok(!rw(writeLockArgs({ root, slot: s, transcriptLock: true })).includes(s.projects));
+  // The shared lock's cache excepts and the slot's merge into one --rw-children rule.
+  const shared = writeLockArgs({ root, slot: s, sharedLock: true });
+  const at = shared.indexOf(path.join(root, 'cache'));
+  assert.equal(shared[at - 1], '--rw-children');
+  assert.equal(shared.filter((x, i) => shared[i - 1] === '--rw-children' && x === path.join(root, 'cache')).length, 1);
+  const ex: string[] = [];
+  for (let j = at + 1; shared[j] === '--except'; j += 2) ex.push(shared[j + 1]);
+  assert.ok(ex.includes('slots') && ex.length > 1, ex.join(','));
+});
+
+test("w5616 slotClaudeArgs: nothing more for an agent in its slot's own Claude home, and nothing more, logged, for one that is not", () => {
+  const c = { sandbox: 'slot2', claudeHome: path.resolve('/w/claude/ff-slots/slot2'), claudeDir: path.resolve('/w/claude') };
+  const lines: string[] = [];
+  assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude/ff-slots/slot2'), (l) => lines.push(l)), []);
+  assert.equal(lines.length, 0);
+  // Review w9115 R1: the shared home's settings, hooks and plugins (and w9113 B3: a peer's slot home) run in its peers, so
+  // claude stays closed to it but the transcripts writeLockArgs granted.
+  assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude'), (l) => lines.push(l)), []);
+  assert.deepEqual(slotClaudeArgs(c, undefined, (l) => lines.push(l)), []);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /slot slot2's agent runs in the Claude home .* stays closed to it but its transcripts/);
+});
+
+test("w5616 slotShut (review w9113 B1): the Unity slots mailbox's shared procs, shell-groups and zsh folders and the build gate, closed whole; the slot's own procs and shell-groups folders stay in its set", () => {
+  const root = path.resolve('/w');
+  const slots = path.join(root, 'cache', 'unity-slots');
+  assert.deepEqual(slotShut({ root }), [path.join(root, 'ffu-sandboxes', 'build-gate')]);
+  const shut = slotShut({ root, slotsDir: slots });
+  for (const c of ['procs', 'shell-groups', 'zsh']) assert.ok(shut.includes(path.join(slots, c)), c);
+  const own = slotWriteSet({ root, sandbox: 'slot2', slotsDir: slots });
+  assert.ok(own.includes(path.join(slots, 'procs', 'slot2')));
+  assert.ok(own.includes(path.join(slots, 'shell-groups', 'slot2')));
+  assert.ok(!own.some((d) => d.startsWith(path.join(slots, 'zsh'))), "no slot writes the zsh folder every agent's shell sources");
+});
+
+test('w5616 slotAnchorBase and slotAnchor (review w9113 B2): the deepest configured folder holding a path, resolved; the rest as written', () => {
+  const root = path.resolve('/w');
+  const i = { root, sandbox: 'slot2', tempDir: path.resolve('/t/agents'), slotsDir: path.join(root, 'cache', 'unity-slots') };
+  assert.equal(slotAnchorBase(path.join(root, 'sandboxes', 'slot2'), i), path.join(root, 'sandboxes'));
+  assert.equal(slotAnchorBase(path.resolve('/t/agents/ffa-abc'), i), path.resolve('/t/agents'));
+  assert.equal(slotAnchorBase(path.join(root, 'cache', 'unity-slots', 'procs', 'slot2'), i), path.join(root, 'cache', 'unity-slots'));
+  assert.equal(slotAnchorBase(path.join(root, 'home', 'workers', 'slot2'), i), path.join(root, 'home'));
+  assert.equal(slotAnchorBase(path.resolve('/elsewhere/x'), i), undefined);
+  // The base is taken as it resolves (a moved root), the rest is not resolved: a link there leads the grant nowhere.
+  const real = (p: string) => p.replace(path.resolve('/t'), path.resolve('/real/t'));
+  assert.equal(slotAnchor(path.resolve('/t/agents/ffa-abc'), i, real), path.resolve('/real/t/agents/ffa-abc'));
+  assert.equal(slotAnchor(path.resolve('/elsewhere/x'), i, real), undefined);
+  assert.equal(slotAnchor(path.resolve('/t/agents/ffa-abc'), i, () => { throw new Error('ENOENT'); }), undefined, 'a missing base: no grant');
+});
+
+test('w5616 slotLinkOnTheWay (review w9113 B2): a link planted at a parent of a slot folder is found, a real path is not', (t) => {
+  const root = tmp(t);
+  const slots = path.join(root, 'cache', 'unity-slots');
+  fs.mkdirSync(path.join(slots, 'procs'), { recursive: true });
+  const i = { root, sandbox: 'slot2', slotsDir: slots };
+  const mine = path.join(slots, 'procs', 'slot2');
+  assert.equal(slotLinkOnTheWay(mine, i), undefined, 'real folders, and a missing last part');
+  const peer = path.join(root, 'sandboxes', 'slot3');
+  fs.mkdirSync(peer, { recursive: true });
+  fs.rmSync(path.join(slots, 'procs'), { recursive: true });
+  try {
+    fs.symlinkSync(peer, path.join(slots, 'procs'), 'dir');
+  } catch (e) {
+    t.skip(`no link here (${(e as Error).message})`);
+    return;
+  }
+  // The fence runs on macOS and Linux; a Windows link may not show as one to lstat (a junction on a Dev Drive did not).
+  if (!fs.lstatSync(path.join(slots, 'procs')).isSymbolicLink()) return t.skip('lstat does not see the link here');
+  assert.equal(slotLinkOnTheWay(mine, i), path.join(slots, 'procs'));
+  assert.notEqual(slotAnchor(mine, i), path.join(fs.realpathSync(peer), 'slot2'), 'the grant does not follow it');
+});
+
+test('w5616 writeLockArgs with anchors (review w9113 B2): each slot grant is --rw-at its anchored path; one with no anchor is not given', (t) => {
+  const root = tmp(t);
+  const s = slotScope({ root, sandbox: 'slot2', sessions: ['abc'] })!;
+  const at: Record<string, string> = Object.fromEntries([...s.own, s.claudeHome, s.projects].map((d) => [d, `/real${d}`]));
+  delete at[s.own[0]];
+  const args = writeLockArgs({ root, slot: { ...s, at } });
+  for (const d of [...s.own.slice(1), s.claudeHome, s.projects]) {
+    const k = args.findIndex((x, j) => args[j - 1] === '--rw-at' && x === d);
+    assert.ok(k > 0, `${d} is --rw-at`);
+    assert.equal(args[k + 1], at[d]);
+  }
+  assert.ok(!args.includes(s.own[0]), 'no anchor, no grant');
+  assert.ok(!args.some((x, j) => args[j - 1] === '--rw' && s.own.includes(x)), 'no plain --rw for a slot folder');
+});

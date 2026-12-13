@@ -163,12 +163,12 @@ def main(argv):
         print(max(libc.syscall(SYS_CREATE, None, 0, 1), 0))  # LANDLOCK_CREATE_RULESET_VERSION; 0: no Landlock
         return
     if '--' not in argv:
-        die('usage: ff-landlock.py [--rw PATH]... [--rw-nofollow PATH]... [--rw-children DIR [--except NAME]...]... [--sock DIR]... [--create DIR]... [--scope-abstract-unix] [--deny-tcp PORTS] -- CMD [ARGS] | --abi')
+        die('usage: ff-landlock.py [--rw PATH]... [--rw-nofollow PATH]... [--rw-at PATH REAL]... [--rw-children DIR [--except NAME]...]... [--sock DIR]... [--create DIR]... [--scope-abstract-unix] [--deny-tcp PORTS] -- CMD [ARGS] | --abi')
     i = argv.index('--')
     opts, cmd = argv[:i], argv[i + 1:]
     if not cmd:
         die('no command')
-    rw, socks, creates, children, cur, log, deny_unix, no_read, back, nofollow_rw = [], [], [], [], None, False, [], [], [], []
+    rw, socks, creates, children, cur, log, deny_unix, no_read, back, nofollow_rw, rw_at = [], [], [], [], None, False, [], [], [], [], []
     scope_abstract = False
     deny_tcp = set()
     it = iter(opts)
@@ -179,6 +179,10 @@ def main(argv):
             # w6437: a --rw that is never granted where a symlink leads (/tmp/.dotnet: anyone unfenced may make it first).
             rw.append(next(it))
             nofollow_rw.append(rw[-1])
+        elif a == '--rw-at':
+            # w5616 (review w9113 B2): a --rw granted only where it should land: PATH opened O_NOFOLLOW, and its real path
+            # must be REAL, so a symlink planted at it or at a folder on the way to it carries no write to where it leads.
+            rw_at.append((next(it), next(it)))
         elif a == '--rw-children':
             cur = [next(it), set()]
             children.append(cur)
@@ -308,6 +312,20 @@ def main(argv):
         else:
             allowed = write_rights if os.path.isdir(p) else write_rights & (FILE_ONLY | RESOLVE_UNIX)
         add_rule(rfd, fd, allowed, f'{p} ({kind})')
+    for p, want in rw_at:
+        try:
+            fd = os.open(p, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError:
+            continue  # missing: not granted, as --rw
+        try:
+            here = None if stat.S_ISLNK(os.fstat(fd).st_mode) else os.readlink(f'/proc/self/fd/{fd}')
+        except OSError:
+            here = None
+        if here != want:
+            sys.stderr.write(f'ff-landlock: {p} is not at {want} (a symlink at it or on the way to it); not writable\n')
+            os.close(fd)
+            continue
+        add_rule(rfd, fd, write_rights if os.path.isdir(p) else write_rights & (FILE_ONLY | RESOLVE_UNIX), f'{p} (at)')
     for p, rights in grants:
         try:
             fd = os.open(p, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
