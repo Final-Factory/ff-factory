@@ -12,6 +12,8 @@ import { attempt, useStore } from '../store';
  * an Antigravity plan resets with quota left), and a Fallback tier, used in order when no Primary model can run. The server
  * keeps and resolves them (shared/modelPriority.ts, GET /api/models); a change anywhere comes back here as the settings event.
  */
+type ActiveTierTip = { id: string; tier: keyof ModelTiers; el: HTMLElement; at: DOMRect };
+
 export function ModelLists() {
   const settings = useStore((s) => s.app?.settings);
   const me = useStore((s) => s.app?.me?.userId);
@@ -20,6 +22,8 @@ export function ModelLists() {
   const antigravity = useStore((s) => s.app?.antigravity);
   const [lists, setLists] = useState<Partial<Record<AnyModelList, ModelListView>>>();
   const [err, setErr] = useState<string>();
+  const [tip, setTip] = useState<ActiveTierTip | null>(null);
+  const tipOpen = tip !== null;
   // Refetched on every settings event (a change here, from another tab, or set_default_model) and account event, so the "Now" lines stay live.
   useEffect(() => {
     if (!me) return;
@@ -32,7 +36,34 @@ export function ModelLists() {
       live = false;
     };
   }, [me, settings, accounts, antigravity]);
+  useEffect(() => {
+    if (!tipOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        setTip(null);
+      }
+    };
+    const sync = () => {
+      setTip((cur) => {
+        if (!cur || !cur.el.isConnected) return null;
+        const r = cur.el.getBoundingClientRect();
+        if (r.bottom < 0 || r.top > window.innerHeight) return null;
+        return { ...cur, at: r };
+      });
+    };
+    window.addEventListener('scroll', sync, true);
+    window.addEventListener('resize', sync);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('scroll', sync, true);
+      window.removeEventListener('resize', sync);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [tipOpen]);
   if (!me) return null;
+  const openTip = (id: string, tier: keyof ModelTiers, el: HTMLElement) => setTip({ id, tier, el, at: el.getBoundingClientRect() });
+  const closeTip = (id: string) => setTip((cur) => (cur?.id === id ? null : cur));
   return (
     <div className="field model-lists" data-testid="model-lists">
       <span>Models</span>
@@ -44,15 +75,28 @@ export function ModelLists() {
       {lists &&
         (['chat', 'worker', 'small', 'dispatcher'] as const).map((kind) => {
           const v = lists[kind];
-          return v ? <ModelListCard key={kind} kind={kind} view={v} /> : null;
+          return v ? <ModelListCard key={kind} kind={kind} view={v} activeTipId={tip?.id} onOpenTip={openTip} onCloseTip={closeTip} /> : null;
         })}
+      {tip && <TierTip id={tip.id} at={tip.at} text={MODEL_TIER_INFO[tip.tier].tip} />}
     </div>
   );
 }
 
 const when = (iso: string | undefined) => (iso ? `${iso.slice(5, 10)} ${iso.slice(11, 16)} UTC` : undefined);
 
-function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView }) {
+function ModelListCard({
+  kind,
+  view,
+  activeTipId,
+  onOpenTip,
+  onCloseTip,
+}: {
+  kind: AnyModelList;
+  view: ModelListView;
+  activeTipId?: string;
+  onOpenTip: (id: string, tier: keyof ModelTiers, el: HTMLElement) => void;
+  onCloseTip: (id: string) => void;
+}) {
   const info = MODEL_LIST_INFO[kind];
   const tiers: ModelTiers = { primary: view.primary, fallback: view.fallback };
   const save = (t: ModelTiers | null) => void attempt(api.setModelList(kind, t));
@@ -138,9 +182,9 @@ function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView
         )}
       </div>
       <span className="small dim">{info.hint}</span>
-      <TierLabel kind={kind} tier="primary" />
+      <TierLabel kind={kind} tier="primary" activeTipId={activeTipId} onOpen={onOpenTip} onClose={onCloseTip} />
       {tierRows('primary')}
-      <TierLabel kind={kind} tier="fallback" />
+      <TierLabel kind={kind} tier="fallback" activeTipId={activeTipId} onOpen={onOpenTip} onClose={onCloseTip} />
       {tierRows('fallback')}
       <span className="small model-pick-note" data-testid={`model-list-${kind}-now`}>
         {view.none ? 'Nothing in this list can run now; it waits for ' : 'Now: '}
@@ -161,45 +205,34 @@ function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView
  * w9133: Primary / Fallback tier label with a short hover and keyboard-focus tooltip explaining the tier's behaviour.
  * Rendered into document.body with fixed coordinates so the Settings modal's scroll container never clips it.
  */
-function TierLabel({ kind, tier }: { kind: AnyModelList; tier: keyof ModelTiers }) {
-  const { label, tip } = MODEL_TIER_INFO[tier];
+function TierLabel({
+  kind,
+  tier,
+  activeTipId,
+  onOpen,
+  onClose,
+}: {
+  kind: AnyModelList;
+  tier: keyof ModelTiers;
+  activeTipId?: string;
+  onOpen: (id: string, tier: keyof ModelTiers, el: HTMLElement) => void;
+  onClose: (id: string) => void;
+}) {
+  const { label } = MODEL_TIER_INFO[tier];
   const tipId = useId();
-  const [at, setAt] = useState<DOMRect | null>(null);
-  const show = (el: HTMLElement) => setAt(el.getBoundingClientRect());
-  const hide = () => setAt(null);
-  useEffect(() => {
-    if (!at) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopImmediatePropagation();
-        hide();
-      }
-    };
-    window.addEventListener('scroll', hide, true);
-    window.addEventListener('resize', hide);
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      window.removeEventListener('scroll', hide, true);
-      window.removeEventListener('resize', hide);
-      window.removeEventListener('keydown', onKey, true);
-    };
-  }, [at]);
   return (
-    <>
-      <span
-        className="small dim model-tier-label"
-        tabIndex={0}
-        data-testid={`model-tier-label-${kind}-${tier}`}
-        aria-describedby={at ? tipId : undefined}
-        onMouseEnter={(e) => show(e.currentTarget)}
-        onMouseLeave={hide}
-        onFocus={(e) => show(e.currentTarget)}
-        onBlur={hide}
-      >
-        {label}
-      </span>
-      {at && <TierTip id={tipId} at={at} text={tip} />}
-    </>
+    <span
+      className="small dim model-tier-label"
+      tabIndex={0}
+      data-testid={`model-tier-label-${kind}-${tier}`}
+      aria-describedby={activeTipId === tipId ? tipId : undefined}
+      onMouseEnter={(e) => onOpen(tipId, tier, e.currentTarget)}
+      onMouseLeave={() => onClose(tipId)}
+      onFocus={(e) => onOpen(tipId, tier, e.currentTarget)}
+      onBlur={() => onClose(tipId)}
+    >
+      {label}
+    </span>
   );
 }
 
