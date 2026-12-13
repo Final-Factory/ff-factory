@@ -249,8 +249,9 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   (a `start_agent` whose `model_reason` starts "small:"); and one **Dispatcher** list an owner sets. Kept in
   `AppSettings.modelLists` (`{ <user>: { chat, worker, small } }`) and `AppSettings.dispatcherModels`, each
   `{ primary: [...], fallback: [...] }` of `shared/modelPriority.ts` `MODEL_CATALOG` ids (Fable, Opus, Sonnet, and the
-  Gemini 4 models agy runs). No key is **Auto**: Chat is Neon then Opus (Opus alone with config `orchestrator.gemini: "off"`),
-  Workers Opus, Small tasks Sonnet, the dispatcher config `orchestrator.gemini` then `orchestrator.model`.
+  Gemini 4 models agy runs). No key is **Auto** (w9135): Chat is Primary Opus with Fallback Neon (Opus alone with config
+  `orchestrator.gemini: "off"`), Workers is Primary Neon and Opus (no Fallback), Small tasks is Primary Neon and Sonnet
+  (no Fallback), and the dispatcher is unchanged (config `orchestrator.gemini` then `orchestrator.model`).
 - **The pick (`resolveModelTiers`).** Primary: of the models whose engine can run them now, the one whose quota resets
   soonest, so no plan resets with quota left; ties and unknown or past resets go by list order, and one Primary model pins
   it. Fallback: the first that can run, in order, only when no Primary one can. None can: the first Primary entry, which waits

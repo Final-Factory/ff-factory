@@ -782,6 +782,33 @@ test('w9100: set_default_model takes Chat, Workers, small-task and dispatcher li
   assert.equal(Agents.smallStart('Opus: a design'), false);
 });
 
+test('w9135: Auto workerForcedModel forces gemini-4-neon when Gemini wins Primary, and returns undefined when Claude default wins', (t) => {
+  const { agents } = setup(t);
+  const viewsNoAgy = agents.modelListViews('ben', false);
+  assert.equal(viewsNoAgy.chat?.auto, true);
+  assert.deepEqual(viewsNoAgy.chat?.primary, ['opus']);
+  assert.deepEqual(viewsNoAgy.chat?.fallback, ['gemini-4-neon']);
+  assert.equal(viewsNoAgy.worker?.auto, true);
+  assert.deepEqual(viewsNoAgy.worker?.primary, ['gemini-4-neon', 'opus']);
+  assert.deepEqual(viewsNoAgy.worker?.fallback, []);
+  assert.equal(viewsNoAgy.small?.auto, true);
+  assert.deepEqual(viewsNoAgy.small?.primary, ['gemini-4-neon', 'sonnet']);
+  assert.deepEqual(viewsNoAgy.small?.fallback, []);
+  // No Antigravity sign-in: Claude default wins -> undefined (Auto Claude rules apply)
+  assert.equal(agents.workerForcedModel('ben', false), undefined);
+  assert.equal(agents.workerForcedModel('ben', true), undefined);
+  // Antigravity available (resets sooner than Claude): Auto forces gemini-4-neon for workers and small tasks
+  const soon = new Date(Date.now() + 3600_000).toISOString();
+  const later = new Date(Date.now() + 48 * 3600_000).toISOString();
+  (agents as unknown as { gemini: () => { resetsAt: string } }).gemini = () => ({ resetsAt: soon });
+  (agents as unknown as { claudePool: () => { resetsAt: string } }).claudePool = () => ({ resetsAt: later });
+  assert.equal(agents.workerForcedModel('ben', false), 'gemini-4-neon');
+  assert.equal(agents.workerForcedModel('ben', true), 'gemini-4-neon');
+  assert.equal(agents.workerForcedModel('ben', false, 'opus'), undefined, 'a running Claude worker is never moved to agy');
+  // Chat Auto stays on Primary opus even when Fallback gemini-4-neon resets sooner
+  assert.equal(agents.resolveModels('chat', 'ben').model, 'opus');
+});
+
 test('w8912: a role on agy (config agentProvider) gets the person\'s Antigravity sign-in and no Claude token; none, no start', (t) => {
   const { v } = vaultOf(t);
   const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{}').toString('base64') } });

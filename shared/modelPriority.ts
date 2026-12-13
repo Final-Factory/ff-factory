@@ -6,9 +6,8 @@
 // first one whose engine can run now is used, and the next ones are its fallbacks. One entry pins that model. A person
 // keeps three lists (chat: their orchestrator; worker: implementation and review workers; small: workers the dispatcher is
 // sure are small, w2010's "small:" starts); the dispatcher has one list for the whole portal, which owners set. No list
-// stored is Auto: the defaults below, which keep the behaviour from before w9100 except Chat, which lothsahn asked to
-// start on Gemini 4 Neon ("Auto for chat model should default to gemini-4-neon on whatever pool is being used. If that
-// pool doesn't have gemini-4-neon (or that agy account is used up, it should fall back to Opus").
+// stored is Auto: the defaults below (w9135, lothsahn, 2026-12-13: Chat Primary Opus / Fallback Gemini 4 Neon; Workers
+// Primary Gemini 4 Neon, Opus; Workers small tasks Primary Gemini 4 Neon, Sonnet; Dispatcher unchanged).
 // Pure: the server (server/agents.ts, server/index.ts) and the Settings page (web/src/components/Settings.tsx) share it.
 // docs/vault.md section 4, "Model lists".
 
@@ -90,20 +89,24 @@ const tiers = (primary: string[], fallback: string[] = []): ModelTiers => {
 };
 
 /**
- * What Auto is for each list. `gemini`: config orchestrator.gemini's model (w8996), when it names one; `geminiOff`: it is
- * "off", which keeps Auto chat on Claude as before w9100.
+ * What Auto is for each list (w9135, lothsahn, 2026-12-13):
+ * - chat: Primary orchestratorModel (opus), Fallback gemini (gemini-4-neon), or Primary orchestratorModel alone when
+ *   config orchestrator.gemini is "off" (`geminiOff`).
+ * - worker: Primary gemini-4-neon and workerModel (opus), no Fallback.
+ * - small: Primary gemini-4-neon and sonnet, no Fallback.
+ * - dispatcher: unchanged (config orchestrator.gemini if set, then orchestratorModel).
  */
 export function autoModelTiers(kind: AnyModelList, o: { gemini?: string; geminiOff?: boolean; orchestratorModel?: string; workerModel?: string } = {}): ModelTiers {
   const own = o.orchestratorModel?.trim() || 'opus';
   switch (kind) {
     case 'chat':
-      return o.geminiOff ? tiers([own]) : tiers([o.gemini || 'gemini-4-neon'], [own]);
+      return o.geminiOff ? tiers([own]) : tiers([own], [o.gemini || 'gemini-4-neon']);
     case 'dispatcher':
       return o.gemini ? tiers([o.gemini], [own]) : tiers([own]);
     case 'worker':
-      return tiers([o.workerModel?.trim() || 'opus']);
+      return tiers(['gemini-4-neon', o.workerModel?.trim() || 'opus']);
     case 'small':
-      return tiers(['sonnet']);
+      return tiers(['gemini-4-neon', 'sonnet']);
   }
 }
 
