@@ -79,7 +79,7 @@ import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, n
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
-import { aboutProblem, answersProblem } from '../shared/cardContext.ts';
+import { aboutProblem, answersProblem, cardClarityProblem } from '../shared/cardContext.ts';
 import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, REPLY_MARK, replyText, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
 import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
 import { NOTICE_TAG, parseNotice } from '../shared/notices.ts';
@@ -3581,10 +3581,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!owner) throw new Error('only a person’s own orchestrator asks with buttons');
     const checked = checkAsk(input);
     if ('problem' in checked) throw new Error(checked.problem);
-    // w7369: the card stands on its own: what the request is and why it asks now, and what each answer does.
+    // w7369 & w9137: the card stands on its own in plain, short words with no internals.
     const thin = this.cardContextRefusal(checked.ask, input);
     if (thin) {
-      console.log(`ask_person refused (w7369) for ${owner.displayName}: ${thin.slice(0, 160)}`);
+      console.log(`ask_person refused (w7369/w9137) for ${owner.displayName}: ${thin.slice(0, 160)}`);
       throw new Error(thin);
     }
     // w1812: a question this person already answered is not asked again (refused once; a repeat goes through).
@@ -3611,14 +3611,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
-   * w7369 (lothsahn, 2026-12-01: "What is this question about?"): an ask_person card whose `about` gives no plain line on what
-   * the request is and why it asks now, or one of whose answers does not say what it does, is refused, saying what to add.
+   * w7369 (lothsahn, 2026-12-01: "What is this question about?") & w9137 (lothsahn, 2026-12-13: "make sure each card gives me
+   * only what you think I need to make a decision"): an ask_person card must carry a plain `about` line, clear consequences
+   * for each answer, and no file names, code identifiers, internal jargon, bare ids or overlong questions.
    */
   private cardContextRefusal(ask: Ask, input: unknown): string | undefined {
     const raw = (input ?? {}) as { request?: unknown };
     const id = typeof raw.request === 'string' ? raw.request.trim().toLowerCase() : '';
     const title = id ? this.store.work.get(id)?.title : undefined;
-    const problem = aboutProblem(ask.about, title ? { title } : {}) ?? answersProblem([ask]);
+    const problem = aboutProblem(ask.about, title ? { title } : {}) ?? answersProblem([ask]) ?? cardClarityProblem([ask], { about: ask.about });
     return problem ? `${problem} Nothing was shown: call ask_person again with it.` : undefined;
   }
 

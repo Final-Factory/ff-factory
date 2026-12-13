@@ -4243,6 +4243,14 @@ orchestrator asks every question to its person with **`ask_person`**, one at a t
   allowlist" was), so the evidence-gate checklist for cards (ff-agents) carries the rest. A wait recorded without a good
   `about` (from before, or the dispatcher's own) shows the request's own first sentence instead (`whatOf`), and its
   [needs you] asks the orchestrator to say what the request does before it asks.
+- **Plain, short cards with no internals** (w9137). lothsahn, 2026-12-13: "These cards are still complex. Can you make
+  sure each card gives me only what you think I need to make a decision and communicate it to you?". `shared/cardContext.ts`
+  `cardClarityProblem` runs on `ask_person`, `waiting_on_person` and `decide_work ask`: questions are capped at 180
+  characters of words (`CARD_QUESTION_MAX`), option consequences at 200 (`CARD_DESCRIPTION_MAX`), and file names/paths,
+  backtick code, `snake_case`/`camelCase`/`::` code identifiers, CLI flags, worker/session/commit ids, curated internal
+  jargon (`daemon`, `per-slot`, `warn-only`, `shell-group`, `TSV`, `ffu-lint`, `PR gate`, etc.) and bare request/report
+  ids without plain meaning beside them are refused with what to say instead. `about` (w7369) stays required so cards
+  keep plain-English context without leaking internals.
 - **Stills and clips in the card** (w1419). Ben, 2026-10-16: "I need to see screenshots of what you're talking about", then
   "i dont see any previews". Since w1397 a look to OK or a placement to pick is asked with `ask_person`, and the card printed
   its question and descriptions as plain text: an `![Option A at 1280](</srv/fff/review/…png>)` in an option showed as those

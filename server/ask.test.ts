@@ -332,8 +332,8 @@ function reviewFolder(env: ReturnType<typeof setup>, topic: string, names: strin
 const WARDEN = {
   question: 'Is the Warden halo right as it is?',
   options: [
-    { label: 'OK as is', description: 'Ship the halo from w77 unchanged.', recommended: true },
-    { label: 'Add beads to the halo', description: 'Re-record w77 with beads.' },
+    { label: 'OK as is', description: 'Ship the halo from w77 (the Warden halo) unchanged.', recommended: true },
+    { label: 'Add beads to the halo', description: 'Re-record w77 (the Warden halo) with beads.' },
   ],
 };
 
@@ -518,11 +518,11 @@ test('w1602: media in the question or in any option lets the call through at onc
   const env = setup(t);
   const dir = reviewFolder(env, 'w77', ['clip.mp4']);
   const ben = env.o.personalFor(BEN);
-  const inQuestion = await env.call(ben.info, ASK_TOOL, { ...WARDEN, question: `Is the Warden halo of w77 right? ![clip](<${dir}/clip.mp4>)` });
+  const inQuestion = await env.call(ben.info, ASK_TOOL, { ...WARDEN, question: `Is the Warden halo of w77 (Warden halo) right? ![clip](<${dir}/clip.mp4>)` });
   assert.equal(inQuestion.isError, false, inQuestion.text);
-  const inOption = await env.call(ben.info, ASK_TOOL, { question: 'Is the halo of w77 right?', options: [{ label: 'OK as is', description: `Ship it as it is. ![clip](<${dir}/clip.mp4>)` }, { label: 'Re-record', description: 'Record it again with beads.' }] });
+  const inOption = await env.call(ben.info, ASK_TOOL, { question: 'Is the halo of w77 (Warden halo) right?', options: [{ label: 'OK as is', description: `Ship it as it is. ![clip](<${dir}/clip.mp4>)` }, { label: 'Re-record', description: 'Record it again with beads.' }] });
   assert.equal(inOption.isError, false, inOption.text);
-  const noFolder = await env.call(ben.info, ASK_TOOL, { question: 'Merge w999?', options: [{ label: 'Merge w999', description: 'Merge it right now.' }, { label: 'Hold w999', description: 'Hold it until later.' }] });
+  const noFolder = await env.call(ben.info, ASK_TOOL, { question: 'Merge w999 (the belt fix)?', options: [{ label: 'Merge w999', description: 'Merge it right now.' }, { label: 'Hold w999', description: 'Hold it until later.' }] });
   assert.equal(noFolder.isError, false, noFolder.text);
   // A question that names no request is no business of the review folders.
   assert.equal((await env.call(ben.info, ASK_TOOL, QUESTION)).isError, false);
@@ -549,7 +549,7 @@ test('w1869: ask_person with a 120+ character label succeeds: the label is cut a
   assert.ok(LONG_LABEL.length > 120);
   const env = setup(t);
   const ben = env.o.personalFor(BEN);
-  const args = { question: 'Approve w5?', options: [{ label: LONG_LABEL, description: 'Both go in.', recommended: true }, { label: 'Decline', description: 'Drop it; nothing is filed.' }] };
+  const args = { question: 'Approve w5, the belt fix?', options: [{ label: LONG_LABEL, description: 'Both go in.', recommended: true }, { label: 'Decline', description: 'Drop it; nothing is filed.' }] };
   const tool = env.agents.orchestratorBelt(ben.info).find((x) => x.name === ASK_TOOL)!;
   assert.ok(z.object(tool.schema).safeParse(args).success, 'the schema lets it through to the handler');
   const r = await env.call(ben.info, ASK_TOOL, args);
@@ -572,7 +572,7 @@ test('w1869: ask_person with a 120+ character label succeeds: the label is cut a
 test('w1869: a shortened label is what the buttons say and what a click sends back', async (t) => {
   const env = setup(t);
   const ben = env.o.personalFor(BEN);
-  const input = { question: 'Approve w5?', options: [{ label: LONG_LABEL, description: 'Both go in.' }, { label: 'Decline', description: 'Drop it; nothing is filed.' }] };
+  const input = { question: 'Approve w5, the belt fix?', options: [{ label: LONG_LABEL, description: 'Both go in.' }, { label: 'Decline', description: 'Drop it; nothing is filed.' }] };
   const said = await env.call(ben.info, ASK_TOOL, input);
   assert.equal(said.isError, false, said.text);
   const ask = env.store.append(ben.info.id, { kind: 'tool_use', toolUseId: 'tu-long', name: `mcp__sandboxes__${ASK_TOOL}`, input });
