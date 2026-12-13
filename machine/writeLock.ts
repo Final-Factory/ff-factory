@@ -207,15 +207,14 @@ export const AGENT_SCOPE_ARGS = ['--scope-abstract-unix'];
 
 /**
  * w5616: slot fence "on", a launch's Claude home. Its slot's own home: nothing more (writeLockArgs opened it). Any other (the
- * shared home, a slot home not ready, server/claudeHome.ts agentClaudeEnv): `claude` is opened child by child less every
- * slot's home (`ff-slots`: review w9113 B3, a peer's settings.json would run its hooks as the peer), logged, so the agent
- * keeps the home it was given. A file made directly in `claude` after the start is refused it (ff-landlock.py
- * --rw-children); the files already there stay writable.
+ * shared home, a slot home not ready, server/claudeHome.ts agentClaudeEnv): nothing more either, logged: `claude` stays
+ * closed to it but the transcripts (review w9115 R1: the shared home's settings.json, hooks and plugins run in every peer
+ * that starts there; review w9113 B3: a peer's slot home in that peer). The daemon enforces only with slot_claude_home on.
  */
 export function slotClaudeArgs(c: { sandbox: string; claudeHome: string; claudeDir: string }, home: string | undefined, log: (line: string) => void): string[] {
   if (home && path.isAbsolute(home) && path.resolve(home) === path.resolve(c.claudeHome)) return [];
-  log(`slot fence: slot ${c.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${c.claudeHome}): ${c.claudeDir} stays open to it, but ${SLOT_HOMES_CHILD}`);
-  return ['--rw-children', c.claudeDir, '--except', SLOT_HOMES_CHILD];
+  log(`slot fence: slot ${c.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${c.claudeHome}): ${c.claudeDir} stays closed to it but its transcripts, so its writes to that home are refused`);
+  return [];
 }
 
 export function writeLockSpawner(args: string[], o: { python?: string; script?: string; transcripts?: string; log?: (line: string) => void; slotClaude?: { sandbox: string; claudeHome: string; claudeDir: string } } = {}) {

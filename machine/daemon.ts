@@ -188,6 +188,7 @@ import { holdsOwnTicket, resumeRevokes, revokeTicket } from './benchRevoke.ts';
 import { readBenchHours } from './benchHours.ts';
 import { TestHistorySpool, testHistoryEnv } from './testHistorySpool.ts';
 import { ensureOwnDir } from './ownDir.ts';
+import { ensureBuildGateFiles } from './buildGate.ts';
 import { ensureEditorHome, existingEditorStatusDirs, editorStatusDir } from './editorHome.ts';
 import { TimedRunner, timedRunEnv } from './timedRunner.ts';
 import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, gameDataOverride, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
@@ -5952,10 +5953,34 @@ export class Daemon {
    */
   private slotScopeFor(session: string, sandbox: string): SlotScope | undefined {
     if (slotFenceMode(slotFenceSetting(this.cfg.slotFence)) !== 'on' || !this.cfg.root) return undefined;
+    // Review w9115 R1 and N-b: without slot homes every sandbox agent starts in the shared Claude home, whose settings, hooks
+    // and plugins every peer runs; without the path fence the shims every agent runs sit in the Unity slots mailbox. Either
+    // way one slot still reaches its peers, so `on` gives no slot fence at all and says so, once.
+    const missing = [
+      ...(slotHomeMode(this.cfg.slotClaudeHome) !== 'on' ? ['slot_claude_home'] : []),
+      ...(pathFenceMode(this.cfg.pathFence) !== 'on' ? ['path_fence'] : []),
+    ];
+    if (missing.length) {
+      if (!this.slotNotEnforcedLogged) {
+        this.slotNotEnforcedLogged = true;
+        log(`slot fence: on, but not enforcing: ${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} not on, so one slot could still run code in its peers (docs/worker-fence.md, "The enforcing fence")`);
+      }
+      return undefined;
+    }
     // Review w9113 N6: the temp root the sessions' folders are really in (agentTempRoot), not `<root>/tmp` when unset.
     const input = { root: this.cfg.root, sandbox, sandboxRoot: this.sandboxRoot(), tempDir: agentTempRoot(this.cfg.tempDir), gameDataBase: gameDataOverride(), sessions: [session], slotsDir: this.slotMailbox, nightly: this.benchMarks[session]?.exempt === 'nightly' };
     const s = slotScope(input);
     if (!s) return undefined;
+    // Review w9115 N-a: the build gate's lock files, which a slot can no longer make on macOS (slotShut), once per slot.
+    if (!this.slotGateMade.has(sandbox)) {
+      this.slotGateMade.add(sandbox);
+      try {
+        const g = ensureBuildGateFiles(this.cfg.root, [sandbox]);
+        for (const k of g.skipped) log(`slot fence: build gate: ${k}; left as it is`);
+      } catch (e) {
+        log(`slot fence: could not make the build gate's files (${(e as Error).message})`);
+      }
+    }
     for (const d of slotDirsToMake(s, input)) {
       const link = slotLinkOnTheWay(d, input);
       if (link) {
@@ -5990,6 +6015,8 @@ export class Daemon {
   private slotDroppedLogged = new Set<string>();
   private slotWideLogged = false;
   private slotNoLayerLogged = false;
+  private slotNotEnforcedLogged = false;
+  private slotGateMade = new Set<string>();
   private startSlotFence(): void {
     const asked = slotFenceSetting(this.cfg.slotFence);
     const line = slotFenceLine(asked);

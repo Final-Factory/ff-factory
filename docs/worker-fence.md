@@ -1629,7 +1629,14 @@ because the worker fence (`workerFence`) and the write lock (`writeLock`) are wo
 `slotScopeFor` in `machine/daemon.ts` reads `slotScope` in `machine/slotFence.ts` and makes the slot's own folders first
 (`slotDirsToMake`, `ensureOwnDir`: a link planted there is replaced, not followed). It makes none behind a link or a file
 on the way to it (`slotLinkOnTheWay`; review w9113 B2: a recursive mkdir follows a link in a parent), and logs it once.
-Its rules are then:
+It also makes the ffu build gate's lock files and the slot's claims folder once per sandbox (`ensureBuildGateFiles`;
+review w9115 N-a: the fence closes `build-gate` and leaves the locks read-only, so the daemon, not a worker, makes them).
+
+`on` enforces only when `slot_claude_home` and `path_fence` are both `on` too (review w9115 R1, N-b). Without per-slot
+homes every slot starts in the one shared Claude home, whose settings, hooks and plugins run in every peer; without the
+path fence the slot shims sit in the shared `unity-slots/bin`. Either way one slot could still run code in its peers, so
+the daemon logs once ("slot fence: on, but not enforcing: ...") and launches each agent as under `warn`. Its rules are
+then:
 
 - **Closed** (`SLOT_CLOSED_CHILDREN`): `claude`, `gamedata`, `nightly-history`, `sandboxes`, `test-history` and `tmp`.
   These are no longer open whole. The slot writes only its own entries in them.
@@ -1665,10 +1672,15 @@ Its rules are then:
   - a grant the lock drops (under `cache` or `home`, which it does not narrow further) is logged once (review w9113 N3).
 
   Signals and abstract sockets were fenced already (`--scope-signal`, `--scope-abstract-unix`).
-- **A launch outside its slot's Claude home.** If CLAUDE_CONFIG_DIR is not the slot's home, the launch gets `claude`
-  but `claude/ff-slots`, where every slot's home (its settings and hooks) is, and the daemon logs one line saying so
-  (`slotForHome`, `slotClaudeArgs`; review w9113 B3). On Linux that is `--rw-children claude --except ff-slots`, so a file
-  made directly in `claude` after the start is refused to it.
+- **A launch outside its slot's Claude home.** If CLAUDE_CONFIG_DIR is not the slot's home (its home not filled yet,
+  in the minutes after `slot_claude_home` is first turned on, w7646), the launch gets nothing more: `claude` stays closed
+  to it but `claude/projects`, and the daemon logs one line saying so (`slotForHome`, `slotClaudeArgs`). Review w9115 R1:
+  the earlier grant (`claude` but `ff-slots`, w9113 B3) left the shared home writable, and its settings and hooks run in
+  every peer that starts there; a slot could also force that grant by putting a link at its own home. Such an agent cannot
+  write its own config (a guess: it may fail to start); the way back is `slot_fence off`.
+- **The mailbox folders are the daemon's own.** `installShellGroups` (`zsh`, `shell-groups`) and the procs broker
+  (`procs`) make them with `ensureOwnDir`, and write each zsh file to a new name renamed in, so a link a slot planted
+  there before `on` is replaced, not written through (review w9115 R2).
 - **`on` with nothing under it.** With the write lock (Linux) or the worker fence (macOS) off, `on` enforces nothing;
   the daemon logs that once (review w9113 N5).
 - **Temp root.** The sessions' temp folders are found under `agentTempRoot(tempDir)`, the system temp when `tempDir` is
@@ -1690,14 +1702,17 @@ Its rules are then:
 - On Linux, a `home` child made after an agent starts is not writable to it, because `--rw-children` lists the
   children at start.
 - Sandbox editors (w5540) are not yet in a per-slot set. They keep the editor fence.
+- On Linux `ffu-sandboxes/build-gate` stays open with the rest of `ffu-sandboxes`, so a slot can write a peer's claims
+  there (review w9115 N-c); only macOS closes it.
 
 **Rollout.**
 
 1. `warn` comes first, on each machine.
-2. `on` comes on a machine only with lothsahn's go.
-3. Before `on` reaches a machine, the way back is tried on one that has it, with nobody there:
+2. `slot_claude_home on` and `path_fence on` come before `on` (without them `on` logs and enforces nothing).
+3. `on` comes on a machine only with lothsahn's go.
+4. Before `on` reaches a machine, the way back is tried on one that has it, with nobody there:
    `machine_update slot_fence off`, then the restart that update makes.
-4. A machine that already has `on` in daemon.json starts enforcing at the first daemon restart after this change.
+5. A machine that already has `on` in daemon.json starts enforcing at the first daemon restart after this change.
 
 **Done when, per OS:**
 

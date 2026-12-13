@@ -75,7 +75,8 @@ export interface WorkerFence {
   sharedLockParents?: string[];
   /**
    * w5616: slot fence "on", one sandbox agent's per-slot grants (machine/slotFence.ts slotScope, resolved: slotFenceFor).
-   * `claudeOpen`: its Claude home is not the slot's own (the shared home, or a slot home not ready), so `claude` stays open.
+   * `claudeOpen`: its Claude home is not the slot's own (the shared home, or a slot home not ready). `claude` stays closed to
+   * it all the same, but the transcripts (review w9115 R1: the shared home's settings, hooks and plugins run in every peer).
    */
   slot?: SlotScope & { claudeOpen?: boolean };
 }
@@ -100,8 +101,7 @@ export const TASK_RULES = [
  * partly-open ones lose their per-slot folder (`cache/slots`, `home/workers`, `home/editors`) and the shut folders of the
  * open ones (`unity-slots/{procs,shell-groups,zsh}`, `ffu-sandboxes/build-gate`, slotFence.ts slotShut: review w9113 B1),
  * then the slot's own folders, its own Claude home and, with no rule for its own conversation, the transcripts are given
- * back. A Claude home that is not the slot's own opens `claude` less every slot's home (`claude/ff-slots`), its own given
- * back (review w9113 B3: a peer's settings.json would run its hooks as the peer).
+ * back. A Claude home that is not the slot's own opens nothing more (review w9115 R1, slotForHome).
  */
 export function slotRules(f: WorkerFence, own?: OwnTranscript): string[] {
   const s = f.slot;
@@ -113,10 +113,8 @@ export function slotRules(f: WorkerFence, own?: OwnTranscript): string[] {
     '(allow file-link file-write*',
     ...s.own.map((p) => `  (subpath ${lit(p)})`),
     `  (subpath ${lit(s.claudeHome)})`,
-    ...(s.claudeOpen ? [`  (subpath ${lit(s.claudeDir)})`] : []),
     ...(own ? [] : [`  (subpath ${lit(s.projects)})`]),
     ')',
-    ...(s.claudeOpen ? [`(deny file-link file-write* (subpath ${lit(mac.join(s.claudeDir, SLOT_HOMES_CHILD))}))`, `(allow file-link file-write* (subpath ${lit(s.claudeHome)}))`] : []),
   ];
 }
 
@@ -247,7 +245,7 @@ export function sccacheRules(root: string, holder?: string): string[] {
 export const LINK_RULES = [';; hard links only from where writes are allowed (w8297)', '(deny file-link)'];
 
 /** w5616: a root child the slot fence takes out of the open list (`claude` stays when the agent's Claude home is not its slot's). */
-const closedBySlot = (f: WorkerFence, c: string) => !!f.slot && f.slot.closed.includes(c) && !(c === 'claude' && f.slot.claudeOpen);
+const closedBySlot = (f: WorkerFence, c: string) => !!f.slot && f.slot.closed.includes(c);
 
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);
@@ -439,12 +437,14 @@ export function slotFenceFor(f: WorkerFence, s: SlotScope): WorkerFence {
 
 /**
  * w5616: the slot scope for the Claude home this process runs in. Its slot's own home: as is. Any other (the shared home, a
- * slot home not ready, claudeHome.ts agentClaudeEnv): `claude` stays open to it less every slot's home (slotRules), logged, so
- * the agent is never cut off from the home it was given.
+ * slot home not ready, claudeHome.ts agentClaudeEnv): logged, and `claude` stays closed to it but the transcripts (review
+ * w9115 R1: the shared home's settings.json, hooks and plugins run in every peer that starts there, and a peer's slot home
+ * in that peer). Its writes to that home are refused; the daemon enforces only with slot_claude_home on (slotScopeFor), where
+ * every ready slot home is the agent's own.
  */
 export function slotForHome(s: NonNullable<WorkerFence['slot']>, home: string | undefined, log: (line: string) => void): NonNullable<WorkerFence['slot']> {
   if (home && path.isAbsolute(home) && real(home) === s.claudeHome) return s;
-  log(`slot fence: slot ${s.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${s.claudeHome}): ${s.claudeDir} stays open to it, but ${SLOT_HOMES_CHILD}`);
+  log(`slot fence: slot ${s.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${s.claudeHome}): ${s.claudeDir} stays closed to it but ${s.projects}, so its writes to that home are refused`);
   return { ...s, claudeOpen: true };
 }
 

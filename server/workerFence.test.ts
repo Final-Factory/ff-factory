@@ -548,13 +548,11 @@ test("w5616 the slot fence's profile: the closed children not opened whole, a pe
   const own = seatbeltProfile({ ...F, slot: SLOT }, { projects: SLOT.projects, sid: '2e0b7acb-0000-4000-8000-000000000000' });
   const block = own.slice(own.indexOf(';; slot fence'), own.indexOf(')', own.indexOf('(allow file-link file-write*', own.indexOf(';; slot fence'))));
   assert.ok(!block.includes(SLOT.projects), 'projects is not granted whole under the transcript lock');
-  // An agent not in its slot's Claude home keeps the whole claude folder but every slot's home (review w9113 B3), its own after.
+  // An agent not in its slot's Claude home gets nothing more: claude stays closed but the transcripts (review w9115 R1: the
+  // shared home's settings, hooks and plugins run in every peer that starts there).
   const open = seatbeltProfile({ ...F, slot: { ...SLOT, claudeOpen: true } });
-  assert.ok(open.includes('(subpath "/Users/p/ffw/claude")'));
-  const homes = open.indexOf('(deny file-link file-write* (subpath "/Users/p/ffw/claude/ff-slots"))');
-  assert.ok(homes > open.indexOf('(subpath "/Users/p/ffw/claude")'), 'ff-slots is denied after claude is opened');
-  assert.ok(open.indexOf(`(allow file-link file-write* (subpath "${SLOT.claudeHome}"))`) > homes, 'its own home is allowed after that');
-  assert.ok(!p.includes('claude/ff-slots"))'), 'no such deny in its own home');
+  assert.ok(!open.includes('(subpath "/Users/p/ffw/claude")'), 'claude is not opened');
+  assert.equal(open, p, 'the same profile as in its own home');
 });
 
 test('w5616 slotFenceFor (review w9113 B2): the anchored paths are granted, a folder with no anchor is left out', () => {

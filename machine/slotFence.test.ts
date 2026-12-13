@@ -407,17 +407,17 @@ test("w5616 writeLockArgs with a slot: the closed children shut, the partly open
   assert.ok(ex.includes('slots') && ex.length > 1, ex.join(','));
 });
 
-test("w5616 slotClaudeArgs: nothing more for an agent in its slot's own Claude home; the whole claude folder, logged, for one that is not", () => {
+test("w5616 slotClaudeArgs: nothing more for an agent in its slot's own Claude home, and nothing more, logged, for one that is not", () => {
   const c = { sandbox: 'slot2', claudeHome: path.resolve('/w/claude/ff-slots/slot2'), claudeDir: path.resolve('/w/claude') };
   const lines: string[] = [];
   assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude/ff-slots/slot2'), (l) => lines.push(l)), []);
   assert.equal(lines.length, 0);
-  // Review w9113 B3: every child of claude but ff-slots, where each slot's home (its settings and hooks) is.
-  const open = ['--rw-children', c.claudeDir, '--except', 'ff-slots'];
-  assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude'), (l) => lines.push(l)), open);
-  assert.deepEqual(slotClaudeArgs(c, undefined, (l) => lines.push(l)), open);
+  // Review w9115 R1: the shared home's settings, hooks and plugins (and w9113 B3: a peer's slot home) run in its peers, so
+  // claude stays closed to it but the transcripts writeLockArgs granted.
+  assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude'), (l) => lines.push(l)), []);
+  assert.deepEqual(slotClaudeArgs(c, undefined, (l) => lines.push(l)), []);
   assert.equal(lines.length, 2);
-  assert.match(lines[0], /slot slot2's agent runs in the Claude home .* stays open to it/);
+  assert.match(lines[0], /slot slot2's agent runs in the Claude home .* stays closed to it but its transcripts/);
 });
 
 test("w5616 slotShut (review w9113 B1): the Unity slots mailbox's shared procs, shell-groups and zsh folders and the build gate, closed whole; the slot's own procs and shell-groups folders stay in its set", () => {
