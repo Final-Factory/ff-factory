@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { ModelListView, ModelTiers } from '../../../shared/types';
-import { MODEL_CATALOG, MODEL_LIST_INFO, catalogModel, modelLabel, type AnyModelList } from '../../../shared/modelPriority';
+import { MODEL_CATALOG, MODEL_LIST_INFO, MODEL_TIER_INFO, catalogModel, modelLabel, type AnyModelList } from '../../../shared/modelPriority';
 import { api } from '../api';
 import { attempt, useStore } from '../store';
 
@@ -137,9 +138,9 @@ function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView
         )}
       </div>
       <span className="small dim">{info.hint}</span>
-      <span className="small dim">Primary</span>
+      <TierLabel kind={kind} tier="primary" />
       {tierRows('primary')}
-      <span className="small dim">Fallback</span>
+      <TierLabel kind={kind} tier="fallback" />
       {tierRows('fallback')}
       <span className="small model-pick-note" data-testid={`model-list-${kind}-now`}>
         {view.none ? 'Nothing in this list can run now; it waits for ' : 'Now: '}
@@ -153,5 +154,74 @@ function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView
         </span>
       ))}
     </div>
+  );
+}
+
+/**
+ * w9133: Primary / Fallback tier label with a short hover and keyboard-focus tooltip explaining the tier's behaviour.
+ * Rendered into document.body with fixed coordinates so the Settings modal's scroll container never clips it.
+ */
+function TierLabel({ kind, tier }: { kind: AnyModelList; tier: keyof ModelTiers }) {
+  const { label, tip } = MODEL_TIER_INFO[tier];
+  const tipId = useId();
+  const [at, setAt] = useState<DOMRect | null>(null);
+  const show = (el: HTMLElement) => setAt(el.getBoundingClientRect());
+  const hide = () => setAt(null);
+  useEffect(() => {
+    if (!at) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        hide();
+      }
+    };
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('resize', hide);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('scroll', hide, true);
+      window.removeEventListener('resize', hide);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [at]);
+  return (
+    <>
+      <span
+        className="small dim model-tier-label"
+        tabIndex={0}
+        data-testid={`model-tier-label-${kind}-${tier}`}
+        aria-describedby={at ? tipId : undefined}
+        onMouseEnter={(e) => show(e.currentTarget)}
+        onMouseLeave={hide}
+        onFocus={(e) => show(e.currentTarget)}
+        onBlur={hide}
+      >
+        {label}
+      </span>
+      {at && <TierTip id={tipId} at={at} text={tip} />}
+    </>
+  );
+}
+
+function TierTip({ id, at, text }: { id: string; at: DOMRect; text: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const pad = 12;
+    const gap = 6;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    const left = Math.max(pad, Math.min(at.left, window.innerWidth - w - pad));
+    const below = at.bottom + gap;
+    const top = below + h <= window.innerHeight - pad ? below : Math.max(pad, at.top - gap - h);
+    setPos({ left, top });
+  }, [at]);
+  return createPortal(
+    <div id={id} ref={ref} className="tier-tip" role="tooltip" data-testid="model-tier-tip" style={pos ?? { left: at.left, top: 0, visibility: 'hidden' }}>
+      {text}
+    </div>,
+    document.body,
   );
 }

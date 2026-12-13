@@ -10801,6 +10801,33 @@ a.wc-pr:hover {
   flex-direction: column;
   gap: 2px;
 }
+/* w9133: hover/focus tooltip trigger on the Primary and Fallback tier labels. */
+.model-tier-label {
+  align-self: flex-start;
+  cursor: help;
+  border-bottom: 1px dotted currentColor;
+  border-radius: 2px;
+}
+.model-tier-label:focus-visible {
+  outline: 2px solid var(--accent, #58a6ff);
+  outline-offset: 2px;
+}
+.tier-tip {
+  position: fixed;
+  z-index: 70;
+  box-sizing: border-box;
+  max-width: min(320px, calc(100vw - 24px));
+  padding: var(--s-2, 8px) var(--s-3, 12px);
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--panel-2);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  font-weight: 400;
+  pointer-events: none;
+}
 .model-row {
   display: flex;
   align-items: center;

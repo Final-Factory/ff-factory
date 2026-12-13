@@ -64,6 +64,18 @@ export const MODEL_LIST_INFO: Readonly<Record<AnyModelList, { title: string; hin
   dispatcher: { title: 'Dispatcher', hint: 'The portal’s dispatcher, for everyone. Owners set it.' },
 };
 
+/** Short hover explanations for the Primary and Fallback tier labels in Settings → Models (w9133). */
+export const MODEL_TIER_INFO: Readonly<Record<keyof ModelTiers, { label: string; tip: string }>> = {
+  primary: {
+    label: 'Primary',
+    tip: 'Picks the available model whose quota resets soonest, so no plan resets with unused quota. Ties or unknown reset times follow list order; a single model pins it.',
+  },
+  fallback: {
+    label: 'Fallback',
+    tip: 'Tried in list order only when no Primary model can run (for example, out of quota or no sign-in).',
+  },
+};
+
 /**
  * A list as kept (w9100, lothsahn's "Primary + Fallback tiers with soonest-reset scheduling in Primary"): `primary` models
  * compete, and the one whose quota resets soonest is used, so neither a Claude plan nor an Antigravity plan resets with quota

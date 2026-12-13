@@ -279,6 +279,32 @@ test('settings: model lists (w9100) start on Auto, are the operator\'s own, reor
   // Auto chat: Neon first, Opus as its fallback
   await expect(lists.getByTestId('model-list-chat-primary').getByTestId('model-row-chat-gemini-4-neon')).toBeVisible();
   await expect(lists.getByTestId('model-list-chat-fallback').getByTestId('model-row-chat-opus')).toBeVisible();
+  // Primary and Fallback hover/focus tooltips (w9133)
+  const tip = page.getByTestId('model-tier-tip');
+  for (const kind of ['chat', 'worker', 'small', 'dispatcher']) {
+    if (!(await lists.getByTestId(`model-list-${kind}`).isVisible())) continue;
+    const primaryLabel = lists.getByTestId(`model-tier-label-${kind}-primary`);
+    const fallbackLabel = lists.getByTestId(`model-tier-label-${kind}-fallback`);
+    await primaryLabel.hover();
+    await expect(tip).toBeVisible();
+    await expect(tip).toHaveAttribute('role', 'tooltip');
+    await expect(tip).toContainText(/quota resets soonest/i);
+    await expect(primaryLabel).toHaveAttribute('aria-describedby', (await tip.getAttribute('id'))!);
+    await fallbackLabel.hover();
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(/no Primary model can run/i);
+    await expect(fallbackLabel).toHaveAttribute('aria-describedby', (await tip.getAttribute('id'))!);
+    await page.mouse.move(0, 0);
+    await expect(tip).toBeHidden();
+  }
+  // Keyboard focus shows the tooltip and Escape dismisses it without closing Settings
+  const chatPrimary = lists.getByTestId('model-tier-label-chat-primary');
+  await chatPrimary.focus();
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText(/quota resets soonest/i);
+  await page.keyboard.press('Escape');
+  await expect(tip).toBeHidden();
+  await expect(page.getByRole('dialog')).toBeVisible();
   // Workers: add Sonnet to Primary, then move it up; the server keeps the order
   const worker = lists.getByTestId('model-list-worker');
   await worker.getByTestId('model-add-worker-primary').selectOption('sonnet');

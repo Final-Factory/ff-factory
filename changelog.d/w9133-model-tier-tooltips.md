@@ -1,0 +1,1 @@
+- **Settings → Models Primary and Fallback hover tooltips (w9133):** hovering or focusing the `Primary` or `Fallback` tier label on any model list (Chat, Workers, Workers small tasks, Dispatcher) now shows a short, plain-English tooltip explaining how that tier picks models (`shared/modelPriority.ts`, `web/src/components/ModelLists.tsx`).
