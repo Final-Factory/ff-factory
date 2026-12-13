@@ -1,5 +1,7 @@
 import { at, atOrHub, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
 import { SOCKET_PING_MS } from '../../shared/types';
+import type { ModelListView, ModelTiers } from '../../shared/types';
+import type { AnyModelList, CatalogModel } from '../../shared/modelPriority';
 import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
 import type {
   Report,
@@ -325,6 +327,10 @@ export const api = {
   setPool: (from: string) => request<AppSettings>('POST', at('/api/settings'), { pool: from }),
   /** The signed-in person's default Claude model and Antigravity model (w8628): "auto" or a choice of server/modelPrefs.ts. */
   setDefaultModel: (b: { model?: string; geminiModel?: string }) => request<AppSettings>('POST', at('/api/settings'), b),
+  /** w9100: the model catalog and the signed-in person's model lists, with what each picks now (shared/modelPriority.ts). */
+  getModels: () => request<{ catalog: CatalogModel[]; lists: Partial<Record<AnyModelList, ModelListView>> }>('GET', at('/api/models')),
+  /** w9100: set one model list: its tiers, or null for Auto. The dispatcher's is an owner's. */
+  setModelList: (kind: AnyModelList, tiers: ModelTiers | null) => request<AppSettings>('POST', at('/api/settings'), { modelList: { kind, tiers } }),
   search: (q: { q: string; sandbox?: string; machine?: string; agent?: string; since?: string; until?: string }) =>
     request<{ hits: SearchHit[]; scanned: number; ms: number }>('GET', at(`/api/search?${new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][])}`)),
   eventsFrom: (sessionId: string, seq: number) => request<TranscriptEvent[]>('GET', at(`/api/sessions/${enc(sessionId)}/events?from=${seq}`)),

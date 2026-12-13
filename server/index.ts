@@ -105,7 +105,8 @@ import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPe
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
-import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel, geminiModelIdOf } from './modelPrefs.ts';
+import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } from './modelPrefs.ts';
+import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -356,7 +357,8 @@ github.start();
 // w8013: the vault's Gemini credentials, checked once a day with one tiny call; no run is given one yet.
 const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.warn(line) }).start();
 // w8013: Antigravity CLI sign-ins (a person's Google account on agy, made on the vault page), read as often as the Claude accounts (w9097).
-const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) => console.warn(line), geminiModelFor: (owner: string | undefined) => geminiModelIdOf(store.settings.geminiModel, owner), changed: () => pushAntigravity(), checkEveryMs: () => usage.intervalMs };
+// w9100: the Gemini model of a person's agy run that names none: the first Gemini model of their Workers list.
+const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) => console.warn(line), geminiModelFor: (owner: string | undefined) => firstOfEngine(storedModelTiers(store.settings.modelLists ?? migrateModelSettings(store.settings), owner, 'worker'), 'agy'), changed: () => pushAntigravity(), checkEveryMs: () => usage.intervalMs };
 const agyAccounts = new AgyAccounts(agyDeps);
 if (!isDryRun) agyAccounts.start();
 const agySignIn = new AgySignIn(agyAccounts, agyDeps);
@@ -366,7 +368,8 @@ const agySignIn = new AgySignIn(agyAccounts, agyDeps);
 // account check asks again (portalAgyWanted), and a failed download is tried again there.
 let portalAgy: string | undefined;
 let portalAgyGetting = false;
-const portalAgyWanted = () => !isDryRun && (PROVIDER_ROLES.some((r) => agentProviderFor(cfg, r) === 'agy') || !!coordinatorGeminiModel(cfg.orchestrator.gemini));
+// w9100: and one with any Antigravity sign-in, since chat lists (Auto's included) and the dispatcher's may pick Gemini.
+const portalAgyWanted = () => !isDryRun && (PROVIDER_ROLES.some((r) => agentProviderFor(cfg, r) === 'agy') || !!coordinatorGeminiModel(cfg.orchestrator.gemini) || agyAccounts.list().length > 0);
 const ensurePortalAgy = () => {
   if (portalAgy || portalAgyGetting || !portalAgyWanted()) return;
   portalAgyGetting = true;
@@ -3292,8 +3295,15 @@ function deviceName(ua: string) {
  * heartbeatMinutes: the signed-in person's own heartbeat (docs/orchestrators.md). pool (w1717): whose Claude pool the
  * signed-in person's work runs on, a user id or "self"/null (docs/vault.md section 4, "Picking another person's pool").
  */
+/** w9100: the model catalog and the signed-in person's lists with what each picks now (the dispatcher's too, for an owner). */
+route('GET', '/api/models', async (req) => {
+  const me = requesterOf(req);
+  const owner = identity.get(me.userId)?.role === 'owner';
+  return { catalog: MODEL_CATALOG, lists: agents.modelListViews(me.userId, owner) };
+});
+
 route('POST', '/api/settings', async (req) => {
-  const b = await readJson<{ heartbeatMinutes?: number | null; pool?: unknown; model?: unknown; geminiModel?: unknown }>(req);
+  const b = await readJson<{ heartbeatMinutes?: number | null; pool?: unknown; model?: unknown; geminiModel?: unknown; modelList?: { kind?: unknown; tiers?: unknown } }>(req);
   const m = b.heartbeatMinutes;
   if (m !== undefined && m !== null && (!Number.isInteger(m) || m < 5 || m > 240)) throw new HttpError(400, 'heartbeatMinutes: 5 to 240, or null for off');
   const p = b.pool;
@@ -3302,8 +3312,17 @@ route('POST', '/api/settings', async (req) => {
   for (const [k, v, choices] of [['model', b.model, CLAUDE_MODEL_CHOICES], ['geminiModel', b.geminiModel, GEMINI_MODEL_CHOICES]] as const) {
     if (v !== undefined && v !== null && (typeof v !== 'string' || !(choices as readonly string[]).includes(v.toLowerCase()))) throw new HttpError(400, `${k}: one of ${choices.join(', ')}`);
   }
+  // w9100: one model list (Settings, "Models"): {kind: chat|worker|small|dispatcher, tiers: {primary, fallback} or null for Auto}.
+  const ml = b.modelList;
+  if (ml !== undefined) {
+    if (!ml || typeof ml !== 'object' || !['chat', 'worker', 'small', 'dispatcher'].includes(ml.kind as string)) throw new HttpError(400, 'modelList: {kind: "chat", "worker", "small" or "dispatcher", tiers: {primary, fallback} or null}');
+    if (ml.kind === 'dispatcher' && identity.get(requesterOf(req).userId)?.role !== 'owner') throw new HttpError(403, "only an owner sets the dispatcher's model list");
+    const bad = modelListProblem(ml.tiers);
+    if (bad) throw new HttpError(400, `modelList: ${bad}`);
+  }
   if (m !== undefined) agents.setHeartbeat(requesterOf(req).userId, m);
   try {
+    if (ml !== undefined) agents.setModelList(requesterOf(req).userId, ml.kind as AnyModelList, ml.tiers ?? null, requesterOf(req).displayName);
     if (b.model !== undefined) agents.setModelPref(requesterOf(req).userId, 'claude', b.model as string | null, requesterOf(req).displayName);
     if (b.geminiModel !== undefined) agents.setModelPref(requesterOf(req).userId, 'gemini', b.geminiModel as string | null, requesterOf(req).displayName);
   } catch (e) {
@@ -4527,7 +4546,8 @@ setVaultContext({
   poolOf: (person) => agents.poolOf(person),
   providerOf: (role) => agentProviderFor(cfg, role),
   agyPath: () => portalAgy,
-  agyModelFor: (person) => geminiModelIdOf(store.settings.geminiModel, person),
+  // w9100: an agy run that names no model takes the first Gemini model of its person's Workers list (else agy's default).
+  agyModelFor: (person) => firstOfEngine(storedModelTiers(agents.modelLists(), person, 'worker'), 'agy'),
   dispatcherOn: () => dispatcherAccount(),
   githubUsable: github.usable,
   onGithubUse: (e, what) => github.noteUse(e, what),
@@ -5035,6 +5055,8 @@ if (!isDryRun)
   }, 30_000).unref();
 // w8996: a coordinator moves onto Gemini only once this portal's agy is in place.
 agents.agyReady = () => !!portalAgy;
+// w9100: each sign-in's Gemini quota from its last check, for the model lists' availability and soonest-reset pick.
+agents.agyQuota = (name) => agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota);
 if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
   // A machine's session reports its last result beside the turn's end: read it a moment later, from the store.

@@ -216,6 +216,8 @@ export interface SessionInfo {
    * its person's default model when that differs from the one it runs on (server/workerModel.ts workerModelWant).
    */
   modelPinned?: 'asked' | 'auto';
+  /** w9100: started as a small task (start_agent "small: <why>"): its model follows its person's small-task list, not Workers. */
+  modelList?: 'small';
   /**
    * w8703: the model Auto gives this worker (config defaultModel, or the model it ran on before its person's default model
    * moved it), kept while a default model forces another, so a return to Auto moves it back.
@@ -2469,6 +2471,37 @@ export interface AppSettings {
   model?: Record<string, string>;
   /** Each person's Antigravity CLI (agy) model, by user id (w8628): "neon" or "neon-xhigh"; no key is "auto" (agy's default, Neon). */
   geminiModel?: Record<string, string>;
+  /**
+   * w9100: each person's model lists, by user id (shared/modelPriority.ts): "chat" (their orchestrator), "worker" and
+   * "small" (workers the dispatcher is sure are small), each a Primary tier (across Claude and Gemini: the usable one whose
+   * quota resets soonest is used) and a Fallback tier (strict order, when no primary model can run). A list not kept is
+   * Auto. Replaces `model` and `geminiModel`, migrated into it once at load (migrateModelSettings) and not read after.
+   */
+  modelLists?: Record<string, { chat?: ModelTiers; worker?: ModelTiers; small?: ModelTiers }>;
+  /** w9100: the dispatcher's model list, for the whole portal (owners set it); absent: Auto. */
+  dispatcherModels?: ModelTiers;
+}
+
+/** w9100: a model list's two tiers (shared/modelPriority.ts ModelTiers). */
+export interface ModelTiers {
+  primary: string[];
+  fallback: string[];
+}
+
+/** w9100: the model a person's lists pick now (GET /api/models), for the Settings page. */
+export interface ModelListView {
+  primary: string[];
+  fallback: string[];
+  auto: boolean;
+  /** The model in use now, its tier, and its quota's reset when known. */
+  model: string;
+  tier: 'primary' | 'fallback';
+  resetsAt?: string;
+  /** Models that cannot run now, and why. */
+  skipped: { model: string; why: string }[];
+  /** Usable primary models it was picked over, with their resets. */
+  passed: { model: string; resetsAt?: string }[];
+  none?: true;
 }
 
 /** A person as the Settings pool menu lists them (w1717): whether they have a Claude pool another's work could run on. */

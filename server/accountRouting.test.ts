@@ -754,6 +754,34 @@ test("each person's default model (w8628): set_default_model on their own words,
   assert.deepEqual(store.settings.model, { ben: 'fable' }, 'the valid half was not written');
 });
 
+test('w9100: set_default_model takes Chat, Workers, small-task and dispatcher lists; workers follow their list within their engine', async (t) => {
+  const { agents, store, call, human } = setup(t);
+  const loth = human(LOTH);
+  const set = await call(loth.info, 'set_default_model', { chat: { primary: ['sonnet'] }, workers: { primary: ['gemini-4-neon'], fallback: ['opus'] }, small_workers: { primary: ['fable'] }, dispatcher: { primary: ['opus'] } });
+  assert.equal(set.isError, false, set.text);
+  assert.deepEqual(store.settings.modelLists?.lothsahn, { chat: { primary: ['sonnet'], fallback: [] }, worker: { primary: ['gemini-4-neon'], fallback: ['opus'] }, small: { primary: ['fable'], fallback: [] } });
+  assert.deepEqual(store.settings.dispatcherModels, { primary: ['opus'], fallback: [] });
+  // no Antigravity sign-in here: Gemini is skipped, and the Fallback (Opus) is the pick
+  const w = agents.modelListViews('lothsahn', true).worker!;
+  assert.deepEqual([w.model, w.tier, w.skipped[0]?.model], ['opus', 'fallback', 'gemini-4-neon']);
+  assert.equal(agents.workerForcedModel('lothsahn', false), 'opus', 'a new worker of theirs starts on the list pick');
+  assert.equal(agents.workerForcedModel('lothsahn', false, 'gemini-4-neon'), undefined, 'a running agy worker is never moved to Claude');
+  assert.equal(agents.workerForcedModel('lothsahn', false, 'sonnet'), 'opus', 'a running Claude worker follows within Claude');
+  assert.equal(agents.workerForcedModel('lothsahn', true), 'fable', 'a small start follows the small-task list');
+  assert.equal(agents.workerForcedModel('ben', false), undefined, 'Ben stays on Auto');
+  assert.equal(agents.opsModelFor({ requestedBy: LOTH }), 'opus', "an ops job takes the list's Claude pick");
+  // checked before anything is written: one bad list changes nothing
+  const bad = await call(loth.info, 'set_default_model', { chat: { primary: ['opus'] }, workers: { primary: ['haiku'] } });
+  assert.equal(bad.isError, true);
+  assert.deepEqual(store.settings.modelLists?.lothsahn?.chat, { primary: ['sonnet'], fallback: [] });
+  // back to Auto
+  assert.equal((await call(loth.info, 'set_default_model', { chat: 'auto', workers: 'auto', small_workers: 'auto', dispatcher: 'auto' })).isError, false);
+  assert.equal(store.settings.modelLists?.lothsahn, undefined);
+  assert.equal(store.settings.dispatcherModels, undefined);
+  assert.equal(Agents.smallStart('small: a one-line fix'), true);
+  assert.equal(Agents.smallStart('Opus: a design'), false);
+});
+
 test('w8912: a role on agy (config agentProvider) gets the person\'s Antigravity sign-in and no Claude token; none, no start', (t) => {
   const { v } = vaultOf(t);
   const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{}').toString('base64') } });

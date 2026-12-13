@@ -1,0 +1,157 @@
+import { useEffect, useState } from 'react';
+import type { ModelListView, ModelTiers } from '../../../shared/types';
+import { MODEL_CATALOG, MODEL_LIST_INFO, catalogModel, modelLabel, type AnyModelList } from '../../../shared/modelPriority';
+import { api } from '../api';
+import { attempt, useStore } from '../store';
+
+/**
+ * w9100 (lothsahn, 2026-12-13: Chat separately from Workers, the dispatcher under the same abstraction, then "Use Primary +
+ * Fallback tiers with soonest-reset scheduling in Primary"): the signed-in person's model lists, and the dispatcher's for an
+ * owner. Each list has a Primary tier, whose usable model with the soonest quota reset is used (so neither a Claude plan nor
+ * an Antigravity plan resets with quota left), and a Fallback tier, used in order when no Primary model can run. The server
+ * keeps and resolves them (shared/modelPriority.ts, GET /api/models); a change anywhere comes back here as the settings event.
+ */
+export function ModelLists() {
+  const settings = useStore((s) => s.app?.settings);
+  const me = useStore((s) => s.app?.me?.userId);
+  // w9097's live account events: a quota used up or reset on either engine moves a list's pick, so the "Now" lines follow it.
+  const accounts = useStore((s) => s.app?.accounts);
+  const antigravity = useStore((s) => s.app?.antigravity);
+  const [lists, setLists] = useState<Partial<Record<AnyModelList, ModelListView>>>();
+  const [err, setErr] = useState<string>();
+  // Refetched on every settings event (a change here, from another tab, or set_default_model) and account event, so the "Now" lines stay live.
+  useEffect(() => {
+    if (!me) return;
+    let live = true;
+    api.getModels().then(
+      (r) => live && (setLists(r.lists), setErr(undefined)),
+      (e: Error) => live && setErr(e.message),
+    );
+    return () => {
+      live = false;
+    };
+  }, [me, settings, accounts, antigravity]);
+  if (!me) return null;
+  return (
+    <div className="field model-lists" data-testid="model-lists">
+      <span>Models</span>
+      <span className="small dim">
+        Primary: of the models that can run now, the one whose quota resets soonest is used, so no plan resets unused. Fallback: used in order only when no Primary
+        model can run. One Primary model pins it.
+      </span>
+      {err && <span className="small error">{err}</span>}
+      {lists &&
+        (['chat', 'worker', 'small', 'dispatcher'] as const).map((kind) => {
+          const v = lists[kind];
+          return v ? <ModelListCard key={kind} kind={kind} view={v} /> : null;
+        })}
+    </div>
+  );
+}
+
+const when = (iso: string | undefined) => (iso ? `${iso.slice(5, 10)} ${iso.slice(11, 16)} UTC` : undefined);
+
+function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView }) {
+  const info = MODEL_LIST_INFO[kind];
+  const tiers: ModelTiers = { primary: view.primary, fallback: view.fallback };
+  const save = (t: ModelTiers | null) => void attempt(api.setModelList(kind, t));
+  const used = new Set([...tiers.primary, ...tiers.fallback]);
+  const free = MODEL_CATALOG.filter((m) => !used.has(m.id));
+  const move = (tier: keyof ModelTiers, i: number, by: -1 | 1) => {
+    const xs = [...tiers[tier]];
+    const j = i + by;
+    if (j < 0 || j >= xs.length) return;
+    [xs[i], xs[j]] = [xs[j], xs[i]];
+    save({ ...tiers, [tier]: xs });
+  };
+  const remove = (tier: keyof ModelTiers, i: number) => save({ ...tiers, [tier]: tiers[tier].filter((_, k) => k !== i) });
+  const swapTier = (tier: keyof ModelTiers, i: number) => {
+    const other: keyof ModelTiers = tier === 'primary' ? 'fallback' : 'primary';
+    const m = tiers[tier][i];
+    save({ ...tiers, [tier]: tiers[tier].filter((_, k) => k !== i), [other]: [...tiers[other], m] } as ModelTiers);
+  };
+  const add = (tier: keyof ModelTiers, id: string) => id && save({ ...tiers, [tier]: [...tiers[tier], id] });
+  const tierRows = (tier: keyof ModelTiers) => (
+    <ol className="model-tier" data-testid={`model-list-${kind}-${tier}`}>
+      {tiers[tier].map((m, i) => (
+        <li key={m} className={m === view.model && view.tier === tier && !view.none ? 'model-row model-row-now' : 'model-row'} data-testid={`model-row-${kind}-${m}`}>
+          <span className="model-row-name" title={catalogModel(m)?.full ?? m}>
+            {modelLabel(m)}
+          </span>
+          <span className="model-row-tools">
+            <button type="button" className="btn btn-xs btn-ghost" aria-label={`Move ${modelLabel(m)} up`} disabled={i === 0} onClick={() => move(tier, i, -1)}>
+              ↑
+            </button>
+            <button type="button" className="btn btn-xs btn-ghost" aria-label={`Move ${modelLabel(m)} down`} disabled={i === tiers[tier].length - 1} onClick={() => move(tier, i, 1)}>
+              ↓
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              title={tier === 'primary' ? 'Move to Fallback' : 'Move to Primary'}
+              aria-label={`Move ${modelLabel(m)} to ${tier === 'primary' ? 'Fallback' : 'Primary'}`}
+              disabled={tier === 'primary' && tiers.primary.length === 1}
+              onClick={() => swapTier(tier, i)}
+            >
+              {tier === 'primary' ? '→ Fallback' : '→ Primary'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              aria-label={`Remove ${modelLabel(m)}`}
+              disabled={tier === 'primary' && tiers.primary.length === 1 && !tiers.fallback.length}
+              onClick={() => remove(tier, i)}
+            >
+              ✕
+            </button>
+          </span>
+        </li>
+      ))}
+      {free.length > 0 && (
+        <li className="model-row model-row-add">
+          <select className="input input-sm" value="" aria-label={`Add a model to ${info.title} ${tier}`} data-testid={`model-add-${kind}-${tier}`} onChange={(e) => add(tier, e.target.value)}>
+            <option value="">Add a model…</option>
+            {free.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </li>
+      )}
+    </ol>
+  );
+  const passed = view.passed.filter((p) => p.resetsAt);
+  return (
+    <div className="model-list" data-testid={`model-list-${kind}`}>
+      <div className="model-list-head">
+        <strong>{info.title}</strong>
+        {view.auto ? (
+          <span className="badge" data-testid={`model-list-${kind}-auto`}>
+            Auto
+          </span>
+        ) : (
+          <button type="button" className="btn btn-xs btn-ghost" data-testid={`model-list-${kind}-reset`} onClick={() => save(null)}>
+            Use Auto
+          </button>
+        )}
+      </div>
+      <span className="small dim">{info.hint}</span>
+      <span className="small dim">Primary</span>
+      {tierRows('primary')}
+      <span className="small dim">Fallback</span>
+      {tierRows('fallback')}
+      <span className="small model-pick-note" data-testid={`model-list-${kind}-now`}>
+        {view.none ? 'Nothing in this list can run now; it waits for ' : 'Now: '}
+        {modelLabel(view.model)}
+        {!view.none && ` (${view.tier}${view.resetsAt ? `, quota resets ${when(view.resetsAt)}` : ''})`}
+        {passed.length > 0 && `; also ready: ${passed.map((p) => `${modelLabel(p.model)} (resets ${when(p.resetsAt)})`).join(', ')}`}
+      </span>
+      {view.skipped.map((s) => (
+        <span key={s.model} className="small dim model-pick-note">
+          {modelLabel(s.model)} skipped: {s.why}
+        </span>
+      ))}
+    </div>
+  );
+}

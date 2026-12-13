@@ -241,7 +241,43 @@ entries are unchanged. A worker or standing agent also needs the entry granted t
 `machines`); the ops worker takes the workers' grants on no machine; a person's orchestrator takes no grant (the
 account setting is its consent).
 
-**Default model and Default Gemini model (w8628).** lothsahn, 2026-12-06: "Please urgently add a configuration option for the
+**Model lists (w9100).** lothsahn, 2026-12-13: "let me the user select between what I want for the chat model (which is
+the orchestrators we interact with) separately from the worker model (which powers the implementation and review). Figure
+out some way to deal with the dispatcher too", then "Use Primary + Fallback tiers with soonest-reset scheduling in Primary".
+They replace the two selects of w8628 below (whose settings migrate, and whose API still works).
+- **The lists.** Per person: **Chat** (their own orchestrator), **Workers** (the workers started for them), **Small tasks**
+  (a `start_agent` whose `model_reason` starts "small:"); and one **Dispatcher** list an owner sets. Kept in
+  `AppSettings.modelLists` (`{ <user>: { chat, worker, small } }`) and `AppSettings.dispatcherModels`, each
+  `{ primary: [...], fallback: [...] }` of `shared/modelPriority.ts` `MODEL_CATALOG` ids (Fable, Opus, Sonnet, and the
+  Gemini 4 models agy runs). No key is **Auto**: Chat is Neon then Opus (Opus alone with config `orchestrator.gemini: "off"`),
+  Workers Opus, Small tasks Sonnet, the dispatcher config `orchestrator.gemini` then `orchestrator.model`.
+- **The pick (`resolveModelTiers`).** Primary: of the models whose engine can run them now, the one whose quota resets
+  soonest, so no plan resets with quota left; ties and unknown or past resets go by list order, and one Primary model pins
+  it. Fallback: the first that can run, in order, only when no Primary one can. None can: the first Primary entry, which waits
+  for its pool as before. A Claude model can run when its pool (the person's, `poolOf`; the system payer's for the
+  dispatcher) has a token not used up or capped; its reset is the soonest weekly reset of those tokens. A Gemini model can run
+  when the Antigravity sign-in it would use is in the vault (config `orchestrator.agySignIn` for every coordinator when set,
+  w8996; else the person's pool's, the system payer's for the dispatcher), the portal's agy is in place, its coordinator is
+  not in an agy fall-back window, and that sign-in's last `agy usage` check (AgyAccounts, `agyGeminiQuota`) shows no Gemini
+  window at 100%; its reset is the soonest Gemini weekly reset, else the 5-hour one. A skip is silent in the chat and shown in
+  Settings ("X skipped: why").
+- **Where it applies.** Every worker start reads the list then (`workerForcedModel`); an Auto list that picks its first entry
+  keeps the w8628 and w8703 rules (Auto, routine turns, a small start's own Sonnet). A running worker follows a list change at
+  its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`). A coordinator takes its Chat or
+  Dispatcher pick at its next turn (`chatForcedModel`), and moves between Claude and agy between turns (`coordinatorGemini`,
+  `applyAccountConfig`). An ops job takes the Workers list's Claude pick (`opsModelFor`).
+- **Setting them.** Settings, **Models**: one card per list with Primary and Fallback rows (up, down, to the other tier,
+  remove, "Add a model…", "Use Auto") and a "Now:" line with the pick, its tier, its reset and the models passed over;
+  every change and every other tab's comes back live through the `/ws` settings event, which refetches `GET /api/models`
+  (`{ catalog, lists }`). `POST /api/settings` `{ modelList: { kind, tiers } }` (`tiers: null` is Auto; the dispatcher's needs an
+  owner, 403). An orchestrator: `set_default_model` `chat`, `workers`, `small_workers`, `dispatcher` (owner only), each
+  `{ primary, fallback }` or `"auto"`, all checked before any is written; its answer says what each now picks.
+- **Migration and the old keys.** At load, a portal with no `modelLists` turns `AppSettings.model` (a forced Claude model)
+  into the Primary of that person's three lists, and `AppSettings.geminiModel` into their Workers Fallback after it (or after
+  Opus). `set_default_model` `model` / `gemini_model` and `POST /api/settings` `{ model }` / `{ geminiModel }` still work:
+  they set the lists the same way and still write the old keys, so a rollback keeps the choice.
+
+**Default model and Default Gemini model (w8628; replaced by the model lists above, w9100).** lothsahn, 2026-12-06: "Please urgently add a configuration option for the
 default model for the pool. It should go under "Claude pool" ... Fable/Opus/Sonnet ... this would drive the primary model used
 by the orchestrator, dispatcher, and workers", "I'd also like a Default Gemini model, right under that ... Neon", then "For each
 there should also be an "Auto" option that will pick the best model. That should do what we do today ... For Antigravity, Auto

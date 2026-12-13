@@ -14,6 +14,7 @@ import { sealStore, type SealStore } from './transcriptSeal.ts';
 import { removedUpload } from './mediaRetention.ts';
 import { pairText, repairText, transientPairAvoids } from '../shared/capacity.ts';
 import { settleOutcome } from './findings.ts';
+import { migrateModelSettings } from '../shared/modelPriority.ts';
 
 /** Everything the UI hears about goes through here and out the WebSocket. */
 export const bus = new EventEmitter<{ event: [ServerEvent] }>();
@@ -247,6 +248,12 @@ export class Store {
       const loadedAt = new Date().toISOString();
       for (const m of p.machines ?? []) this.machines.set(m.id, { ...m, online: false, ...(m.online ? { lastSeen: loadedAt } : {}) });
       this.settings = { ...this.settings, ...p.settings };
+      // w9100: the w8628 default models become model lists once (shared/modelPriority.ts); the old keys stay, unread.
+      const lists = migrateModelSettings(this.settings);
+      if (lists) {
+        this.settings = { ...this.settings, modelLists: lists };
+        console.log(`model lists (w9100): migrated the default models of ${Object.keys(lists).join(', ') || 'nobody'} into model lists`);
+      }
     }
     const w = readJsonDurable<{ seq?: number; items?: WorkItem[] }>(workFile, { check: checkWork });
     if (w) {

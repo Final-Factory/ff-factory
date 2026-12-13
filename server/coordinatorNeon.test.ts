@@ -88,22 +88,39 @@ test('w8996: no orchestrator.gemini, or off: coordinators stay on Claude as befo
   assert.equal(agents.coordinatorOnAgy('loth-chat'), false);
 });
 
-test('w8996: a sign-in agy cannot use falls back to Claude for the fall-back window, and the chat says so', (t) => {
+test('w8996, w9100: a coordinator sign-in the vault does not hold: its list skips Gemini, so it answers on Claude with no fall-back line, and the Settings view says why', (t) => {
   const { agents, store } = setup(t, { gemini: 'neon', agySignIn: 'agy-nobody' });
   const env = agents.orchestratorEnv(BEN, 'ben-chat');
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, B1, 'answers on Claude');
   assert.equal(env.FF_AGY_BUNDLE, undefined);
-  const lines = store.readTranscript('ben-chat').filter((e) => e.kind === 'system').map((e) => (e as { text: string }).text);
-  assert.equal(lines.length, 1);
-  assert.match(lines[0], /gemini-4-neon \(the Antigravity CLI\) failed for this chat: .*agy-nobody.*answers on Claude \(opus\) for now and tries gemini-4-neon again after \d\d:\d\d UTC \(w8996\)/);
+  assert.equal(store.readTranscript('ben-chat').filter((e) => e.kind === 'system').length, 0, 'a skip, not a failure: no line every window');
   assert.equal(agents.coordinatorOnAgy('ben-chat'), false);
-  // the next start inside the window stays on Claude without another line
+  const view = agents.modelListViews('ben', true).chat!;
+  assert.equal(view.model, 'opus');
+  assert.equal(view.tier, 'fallback');
+  assert.match(view.skipped[0]?.why ?? '', /no Antigravity sign-in in config orchestrator\.agySignIn \(agy-nobody\)/);
+});
+
+test("w9100: chat follows the Antigravity sign-in's quota: used up, it answers on its Claude fallback; usable with a sooner reset, Gemini wins a shared Primary", (t) => {
+  const { agents } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' });
+  agents.agyQuota = () => ({ out: 'Gemini quota (Gemini Pro) used up until 12-14 09:00 UTC' });
+  assert.equal(agents.orchestratorEnv(BEN, 'ben-chat').CLAUDE_CODE_OAUTH_TOKEN, B1, 'Auto chat: Neon used up, so Opus');
+  assert.equal(agents.coordinatorOnAgy('ben-chat'), false);
+  assert.match(agents.modelListViews('ben', true).chat!.skipped[0].why, /used up/);
+  // Ben lists Opus first, Neon second, both Primary: an unknown Claude reset loses to a known Gemini one
+  agents.setModelList('ben', 'chat', { primary: ['opus', 'gemini-4-neon'] }, 'Ben');
+  agents.agyQuota = () => ({ resetsAt: new Date(Date.now() + 3600_000).toISOString() });
+  assert.equal(agents.modelListViews('ben', true).chat!.model, 'gemini-4-neon');
+  assert.equal(agents.orchestratorEnv(BEN, 'ben-chat').FF_AGY_MODEL, 'gemini-4-neon');
+  // no reset known on either side: list order, Opus
+  agents.agyQuota = () => ({});
+  assert.equal(agents.modelListViews('ben', true).chat!.model, 'opus');
   assert.equal(agents.orchestratorEnv(BEN, 'ben-chat').CLAUDE_CODE_OAUTH_TOKEN, B1);
-  assert.equal(store.readTranscript('ben-chat').filter((e) => e.kind === 'system').length, 1);
-  // once the window ends it tries Gemini again
-  const now = Date.now();
-  t.mock.method(Date, 'now', () => now + AGY_FALLBACK_MS + 1000);
-  assert.equal(agents.coordinatorOnAgy('ben-chat'), true);
+  // the dispatcher has its own list, owner-set: Lothsahn's view shows it, and it is Auto (Neon, then Opus) here
+  const d = agents.modelListViews('lothsahn', true).dispatcher!;
+  assert.equal(d.auto, true);
+  assert.deepEqual(d.primary, ['gemini-4-neon']);
+  assert.equal(agents.modelListViews('lothsahn', false).dispatcher, undefined, 'not shown to a non-owner');
 });
 
 test('w8996: a turn agy failed in falls back too (sessions.agyFailed), the other coordinators stay on Gemini', (t) => {

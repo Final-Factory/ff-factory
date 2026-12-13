@@ -11,6 +11,7 @@ import { versionLabel } from '../util';
 import { VaultSettings } from './Vault';
 import { DeviceSettings } from './Devices';
 import { PeopleSettings } from './Projects';
+import { ModelLists } from './ModelLists';
 import { useProduct } from '../brand';
 import { PROJECT } from '../base';
 import { setPortalSettingsOpen } from '../master';
@@ -99,6 +100,7 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
         <p className="dim small">These choices belong to this device; your phone and your desktop can differ. While the app is in front, nothing pops up.</p>
         <VoiceSettings />
         <PoolSettings />
+        <ModelLists />
         {/* w8937: a cell's own vault is its project's; the hub's is the portal's, in the portal's settings. */}
         {PROJECT ? <VaultSettings /> : null}
         <PortalSettingsLink onOpen={onClose} />
@@ -197,7 +199,7 @@ function PortalSettingsLink({ onOpen }: { onOpen: () => void }) {
  * Whose Claude pool the signed-in person's work runs on (w1717, docs/vault.md section 4, "Picking another person's pool"):
  * "self" by default, or another operator's. lothsahn: "It should just be one row that allows me to override my default pool
  * for another operator (ben) and then all my billing goes there, or vice versa". The server checks the pick.
- * Under it each person's Default model and Default Gemini model (w8628, lothsahn: "It should go under "Claude pool"").
+ * Each person's models are under it (ModelLists, w9100; they replaced w8628's Default model and Default Gemini model).
  */
 function PoolSettings() {
   const me = useStore((s) => s.app?.me?.userId);
@@ -213,9 +215,6 @@ function PoolSettings() {
   const showPool = others.length > 0 || value !== 'self';
   // No toast: the menu shows what the server kept (the settings event), and a refusal shows as an error.
   const pick = (to: string) => void attempt(api.setPool(to));
-  // w8628: each person's default models (server/modelPrefs.ts); no setting is Auto.
-  const model = mine(settings?.model) ?? 'auto';
-  const gemini = mine(settings?.geminiModel) ?? 'auto';
   return (
     <div className="field" data-testid="pool-settings">
       <span>Claude pool</span>
@@ -232,48 +231,9 @@ function PoolSettings() {
           </select>
         </label>
       )}
-      <label className="voice-engine pool-pick" data-testid="default-model">
-        <span title="Your own default (the one set_default_model and your orchestrator change). It overrides the portal-wide default, which is always Auto, for all your work: new workers and orchestrator turns start on it, and your running workers move to it at their next turn. A model you name for one request still wins.">
-          My default model (overrides the portal’s Auto)
-        </span>
-        <select className="input" value={model} onChange={(e) => void attempt(api.setDefaultModel({ model: e.target.value }))}>
-          <option value="auto">Auto</option>
-          <option value="fable">Fable 5.2</option>
-          <option value="opus">Opus 5.5</option>
-          <option value="sonnet">Sonnet 5.5</option>
-        </select>
-        {/* w8984 (the w8938 walk): the select holds a short name, and what it means goes under it, so a phone never cuts it. */}
-        <span className="small dim model-pick-note" data-testid="default-model-note">
-          {MODEL_NOTE[model] ?? model}
-        </span>
-      </label>
-      <label className="voice-engine pool-pick" data-testid="default-gemini-model">
-        <span title="Your own default for Antigravity runs. It overrides the portal-wide default, which is always Auto (Neon).">My default Gemini model (overrides the portal’s Auto)</span>
-        <select className="input" value={gemini} onChange={(e) => void attempt(api.setDefaultModel({ geminiModel: e.target.value }))}>
-          <option value="auto">Auto</option>
-          <option value="neon">Neon</option>
-          <option value="neon-xhigh">Neon, extra-high effort</option>
-        </select>
-        <span className="small dim model-pick-note" data-testid="default-gemini-model-note">
-          {GEMINI_NOTE[gemini] ?? gemini}
-        </span>
-      </label>
     </div>
   );
 }
-
-/** w8984: what each default model choice means, under its select. */
-const MODEL_NOTE: Record<string, string> = {
-  auto: 'Opus for orchestrators; Opus or Sonnet for each worker, by its work.',
-  fable: 'claude-fable-5-2 for everything.',
-  opus: 'claude-opus-5-5 for everything.',
-  sonnet: 'claude-sonnet-5-5 for everything.',
-};
-const GEMINI_NOTE: Record<string, string> = {
-  auto: 'Neon (gemini-4-neon).',
-  neon: 'gemini-4-neon.',
-  'neon-xhigh': 'gemini-4-neon-xhigh.',
-};
 
 /** English Kokoro voices worth offering (the model has more). */
 const KOKORO_VOICES: [string, string][] = [
