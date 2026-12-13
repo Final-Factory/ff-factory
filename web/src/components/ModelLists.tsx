@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { ModelListView, ModelTiers } from '../../../shared/types';
-import { MODEL_CATALOG, MODEL_LIST_INFO, catalogModel, modelLabel, type AnyModelList } from '../../../shared/modelPriority';
+import { MODEL_CATALOG, MODEL_LIST_INFO, MODEL_TIER_INFO, catalogModel, modelLabel, type AnyModelList } from '../../../shared/modelPriority';
 import { api } from '../api';
 import { attempt, useStore } from '../store';
 
@@ -11,6 +12,8 @@ import { attempt, useStore } from '../store';
  * an Antigravity plan resets with quota left), and a Fallback tier, used in order when no Primary model can run. The server
  * keeps and resolves them (shared/modelPriority.ts, GET /api/models); a change anywhere comes back here as the settings event.
  */
+type ActiveTierTip = { id: string; tier: keyof ModelTiers; el: HTMLElement; at: DOMRect };
+
 export function ModelLists() {
   const settings = useStore((s) => s.app?.settings);
   const me = useStore((s) => s.app?.me?.userId);
@@ -19,6 +22,8 @@ export function ModelLists() {
   const antigravity = useStore((s) => s.app?.antigravity);
   const [lists, setLists] = useState<Partial<Record<AnyModelList, ModelListView>>>();
   const [err, setErr] = useState<string>();
+  const [tip, setTip] = useState<ActiveTierTip | null>(null);
+  const tipOpen = tip !== null;
   // Refetched on every settings event (a change here, from another tab, or set_default_model) and account event, so the "Now" lines stay live.
   useEffect(() => {
     if (!me) return;
@@ -31,7 +36,34 @@ export function ModelLists() {
       live = false;
     };
   }, [me, settings, accounts, antigravity]);
+  useEffect(() => {
+    if (!tipOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        setTip(null);
+      }
+    };
+    const sync = () => {
+      setTip((cur) => {
+        if (!cur || !cur.el.isConnected) return null;
+        const r = cur.el.getBoundingClientRect();
+        if (r.bottom < 0 || r.top > window.innerHeight) return null;
+        return { ...cur, at: r };
+      });
+    };
+    window.addEventListener('scroll', sync, true);
+    window.addEventListener('resize', sync);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('scroll', sync, true);
+      window.removeEventListener('resize', sync);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [tipOpen]);
   if (!me) return null;
+  const openTip = (id: string, tier: keyof ModelTiers, el: HTMLElement) => setTip({ id, tier, el, at: el.getBoundingClientRect() });
+  const closeTip = (id: string) => setTip((cur) => (cur?.id === id ? null : cur));
   return (
     <div className="field model-lists" data-testid="model-lists">
       <span>Models</span>
@@ -43,15 +75,28 @@ export function ModelLists() {
       {lists &&
         (['chat', 'worker', 'small', 'dispatcher'] as const).map((kind) => {
           const v = lists[kind];
-          return v ? <ModelListCard key={kind} kind={kind} view={v} /> : null;
+          return v ? <ModelListCard key={kind} kind={kind} view={v} activeTipId={tip?.id} onOpenTip={openTip} onCloseTip={closeTip} /> : null;
         })}
+      {tip && <TierTip id={tip.id} at={tip.at} text={MODEL_TIER_INFO[tip.tier].tip} />}
     </div>
   );
 }
 
 const when = (iso: string | undefined) => (iso ? `${iso.slice(5, 10)} ${iso.slice(11, 16)} UTC` : undefined);
 
-function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView }) {
+function ModelListCard({
+  kind,
+  view,
+  activeTipId,
+  onOpenTip,
+  onCloseTip,
+}: {
+  kind: AnyModelList;
+  view: ModelListView;
+  activeTipId?: string;
+  onOpenTip: (id: string, tier: keyof ModelTiers, el: HTMLElement) => void;
+  onCloseTip: (id: string) => void;
+}) {
   const info = MODEL_LIST_INFO[kind];
   const tiers: ModelTiers = { primary: view.primary, fallback: view.fallback };
   const save = (t: ModelTiers | null) => void attempt(api.setModelList(kind, t));
@@ -137,9 +182,9 @@ function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView
         )}
       </div>
       <span className="small dim">{info.hint}</span>
-      <span className="small dim">Primary</span>
+      <TierLabel kind={kind} tier="primary" activeTipId={activeTipId} onOpen={onOpenTip} onClose={onCloseTip} />
       {tierRows('primary')}
-      <span className="small dim">Fallback</span>
+      <TierLabel kind={kind} tier="fallback" activeTipId={activeTipId} onOpen={onOpenTip} onClose={onCloseTip} />
       {tierRows('fallback')}
       <span className="small model-pick-note" data-testid={`model-list-${kind}-now`}>
         {view.none ? 'Nothing in this list can run now; it waits for ' : 'Now: '}
@@ -153,5 +198,63 @@ function ModelListCard({ kind, view }: { kind: AnyModelList; view: ModelListView
         </span>
       ))}
     </div>
+  );
+}
+
+/**
+ * w9133: Primary / Fallback tier label with a short hover and keyboard-focus tooltip explaining the tier's behaviour.
+ * Rendered into document.body with fixed coordinates so the Settings modal's scroll container never clips it.
+ */
+function TierLabel({
+  kind,
+  tier,
+  activeTipId,
+  onOpen,
+  onClose,
+}: {
+  kind: AnyModelList;
+  tier: keyof ModelTiers;
+  activeTipId?: string;
+  onOpen: (id: string, tier: keyof ModelTiers, el: HTMLElement) => void;
+  onClose: (id: string) => void;
+}) {
+  const { label } = MODEL_TIER_INFO[tier];
+  const tipId = useId();
+  return (
+    <span
+      className="small dim model-tier-label"
+      tabIndex={0}
+      data-testid={`model-tier-label-${kind}-${tier}`}
+      aria-describedby={activeTipId === tipId ? tipId : undefined}
+      onMouseEnter={(e) => onOpen(tipId, tier, e.currentTarget)}
+      onMouseLeave={() => onClose(tipId)}
+      onFocus={(e) => onOpen(tipId, tier, e.currentTarget)}
+      onBlur={() => onClose(tipId)}
+    >
+      {label}
+    </span>
+  );
+}
+
+function TierTip({ id, at, text }: { id: string; at: DOMRect; text: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const pad = 12;
+    const gap = 6;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    const left = Math.max(pad, Math.min(at.left, window.innerWidth - w - pad));
+    const below = at.bottom + gap;
+    const top = below + h <= window.innerHeight - pad ? below : Math.max(pad, at.top - gap - h);
+    setPos({ left, top });
+  }, [at]);
+  return createPortal(
+    <div id={id} ref={ref} className="tier-tip" role="tooltip" data-testid="model-tier-tip" style={pos ?? { left: at.left, top: 0, visibility: 'hidden' }}>
+      {text}
+    </div>,
+    document.body,
   );
 }
