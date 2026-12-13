@@ -101,7 +101,7 @@ export function checkNoticesAnswer(v: unknown): NoticesAnswer | string {
     let users: string[] | undefined;
     if (o.users !== undefined) {
       if (!Array.isArray(o.users)) continue;
-      users = (o.users as unknown[]).filter((u): u is string => typeof u === 'string' && USER.test(u)).slice(0, 100);
+      users = (o.users as unknown[]).filter((u): u is string => typeof u === 'string' && USER.test(u)).slice(0, 10_000);
     }
     notices.push({ seq: o.seq as number, at: o.at as number, notice, ...(users ? { users } : {}) });
   }
@@ -116,7 +116,7 @@ export function checkBadgeAnswer(v: unknown): Record<string, number> | string {
   const out: Record<string, number> = {};
   let n = 0;
   for (const [u, c] of Object.entries(counts)) {
-    if (++n > 500) break;
+    if (++n > 10_000) break;
     if (USER.test(u) && Number.isSafeInteger(c) && (c as number) >= 0) out[u.toLowerCase()] = Math.min(c as number, 999);
   }
   return out;

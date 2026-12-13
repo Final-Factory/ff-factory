@@ -7,6 +7,7 @@ import { holdsWorker, intakeRecommendation, ownerAnswersFor, receiptFor, waitAge
 import { APPROVE_LABEL, DECLINE_LABEL, approveAsk, handUpAsk, waitSummary, waitedFor, whatOf, type WaitSummary } from '../../../shared/waitSummary';
 import { digestCaption, digestHeading, digestMissing, digestRows } from '../../../shared/intakeDigest';
 import { namesReporter, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
+import { formatNameList } from '../../../shared/labels';
 import { api } from '../api';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
 import { handUpCardOf } from '../../../shared/workState';
@@ -43,7 +44,9 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
   const backlog = list.others.filter((i) => !forOwner(i) && !!i.live.backlog);
   const others = list.others.filter((i) => !forOwner(i) && !i.live.backlog);
   const mine = list.items.filter((i) => i.kind === 'wait');
-  const ownerGroups = [...new Set(owned.map((i) => forOwner(i)!.join(' and ')))].map((who) => ({ who, items: owned.filter((i) => forOwner(i)!.join(' and ') === who) }));
+  const rawOwnerGroups = [...new Set(owned.map((i) => formatNameList(forOwner(i)!)))].map((who) => ({ who, items: owned.filter((i) => formatNameList(forOwner(i)!) === who) }));
+  // w9082: when 4+ distinct owner combinations exist, merge into one "other owners" section so subsets never explode.
+  const ownerGroups = rawOwnerGroups.length > 3 ? [{ who: 'other owners', items: owned, merged: true as const }] : rawOwnerGroups.map((g) => ({ ...g, merged: false as const }));
   // w2856: what holds up an agent or a worker first (one answer and it goes on), then the rest, oldest first within each.
   const holds = (w: AskItem['w']) => holdsWorker(w, app.sessions);
   const ownCards = list.items.map((it) => {
@@ -53,7 +56,7 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
     const el = s && p ? <PermissionCard key={it.key} sessionId={s.id} requestId={p.requestId} toolName={p.toolName} input={p.input} {...(p.reason ? { reason: p.reason } : {})} pending who={promptFrom(s, app)} /> : null;
     return { holds: true, key: it.key, el };
   });
-  const ownerCards = ownerGroups.map((g) => ({ who: g.who, cards: waitOrder(g.items.map((i) => ({ at: i.since, holds: holds(i.w), key: `o:${i.w.id}`, el: <WaitCard key={`o:${i.w.id}`} app={app} item={i} now={now} holds={holds(i.w)} forOwner={forOwner(i)} /> }))) }));
+  const ownerCards = ownerGroups.map((g) => ({ who: g.who, merged: g.merged, cards: waitOrder(g.items.map((i) => ({ at: i.since, holds: holds(i.w), key: `o:${i.w.id}`, el: <WaitCard key={`o:${i.w.id}`} app={app} item={i} now={now} holds={holds(i.w)} forOwner={forOwner(i)} /> }))) }));
   const otherCards = waitOrder(others.map((i) => ({ at: i.since, holds: holds(i.w), key: i.w.id, el: <WaitCard key={i.w.id} app={app} item={i} now={now} holds={holds(i.w)} /> })));
   const backlogCards = waitOrder(backlog.map((i) => ({ at: i.since, holds: false, key: `b:${i.w.id}`, el: <WaitCard key={`b:${i.w.id}`} app={app} item={i} now={now} holds={false} /> })));
   const holding = ownCards.filter((c) => c.holds).length;
@@ -98,7 +101,11 @@ export function WaitingTab({ app, now }: { app: AppState; now: number }) {
           <h3 className="intake-h">
             Waiting on {g.who} · {g.cards.length}
           </h3>
-          <p className="dim small ledger-none">You may answer these as {g.who} would: you are both owners. Your answer goes on the request as yours, and {g.who} is told who answered and what.</p>
+          <p className="dim small ledger-none">
+            {g.merged
+              ? 'You may answer these for other owners: owners may answer for one another. Your answer goes on the request as yours, and they are told who answered and what.'
+              : `You may answer these as ${g.who} would (owners may answer for one another). Your answer goes on the request as yours, and ${g.who} is told who answered and what.`}
+          </p>
           <div className="wait-list">{g.cards.map((c) => c.el)}</div>
         </section>
       ))}

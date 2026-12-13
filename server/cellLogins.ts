@@ -5,8 +5,8 @@
 import type { PreCellLogin } from './auth.ts';
 import type { UserRole } from '../shared/types.ts';
 
-/** The most logins one cell hands over (an instance has a handful), well inside the hub's 64 KB answer limit (cellProxy.ts). */
-export const CELL_LOGINS_MAX = 100;
+/** The most logins one cell hands over on legacy import, still inside the hub's 64 KB answer limit (cellProxy.ts). */
+export const CELL_LOGINS_MAX = 250;
 
 /** A cell's answer to POST /internal/logins checked: its logins, or why the answer is refused whole. */
 export function checkCellLogins(body: unknown): PreCellLogin[] | string {

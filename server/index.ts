@@ -2062,8 +2062,8 @@ route('PUT', '/api/admin/people/([a-zA-Z0-9._-]{2,32})', async (req, [username])
     throw new HttpError(400, (e as Error).message);
   }
   console.log(`w8913: ${by} set ${username}'s grants to ${JSON.stringify(auth.account(username)?.projects ?? {})}${grants.admin !== undefined ? ` (admin ${grants.admin})` : ''}`);
-  // A grant taken away ends that login's pages of this project now, not at its next reconnect.
-  if (!auth.userInfo(username)) for (const [c, u] of clients) if (u === username) c.close(4403, 'no access to this project');
+  // A grant taken away ends that login's pages, live-view sockets and live personal orchestrator of this project now (w9082).
+  if (!auth.userInfo(username)) closeCellUser(username);
   // ...and its sockets to each cell it lost (§4.2 item 6); each cell is told its people now.
   cellProxy?.peopleChanged();
   return { person: auth.account(username) };
@@ -3354,6 +3354,7 @@ route('POST', '/api/dismiss', async (req) => {
 setInterval(() => {
   const describe = (s: SessionInfo) => describeBusy(s, { machine: s.machineId });
   for (const [userId, minutes] of Object.entries(store.settings.heartbeat ?? {})) {
+    if (!auth.userInfo(userId)) continue;
     const chat = agents.orchestrators.personalOf(userId);
     if (!chat) continue;
     agents.waker.heartbeat(chat.info.id, minutes, describe, (s) => agents.orchestrators.audienceOf(s).some((r) => r.userId.toLowerCase() === userId.toLowerCase()), () => agents.orchestrators.intakeLine(userId));
@@ -3741,6 +3742,15 @@ function closeCellUser(user: string) {
   for (const [ws, u] of liveUsers) if (u === user) {
     liveUsers.delete(ws);
     ws.close(4403, 'no access to this project');
+  }
+  // w9082: stop the removed user's live personal orchestrator(s) and cancel their pending check-ins and timers,
+  // keeping their transcript history on disk in case they are granted access again later.
+  for (const portal of [false, true]) {
+    const chat = agents.orchestrators.personalOf(user, portal);
+    if (!chat) continue;
+    agents.waker.cancel(chat.info.id);
+    agents.timers.cancelAll(chat.info.id);
+    if (chat.live) chat.stop(true);
   }
 }
 

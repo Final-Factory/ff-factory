@@ -23,6 +23,7 @@ import { Chip, Confirm, Dot, Icon, Menu, ModelChip, TabRow, ToggleChip } from '.
 import { TimersButton } from './Timers';
 import { IntakeApproveCard, WaitingTab } from './WaitingTab';
 import { ownerAnswersFor } from '../../../shared/waiting';
+import { disambiguatePeople, formatNameList } from '../../../shared/labels';
 import { useKeepScroll } from '../scrollKeep';
 import { linkedExtra, REVEAL_REQUEST_EVENT, workRowId } from '../../../shared/ledgerLink';
 import { ReportPage, ReportsTab, WorkReports } from './Reports';
@@ -31,7 +32,7 @@ import { dispatcherIn, usePortalViews } from '../ledgerScope';
 
 type Tab = 'requests' | 'waiting' | 'intake' | 'reports' | 'spend' | 'conversation';
 
-const names = (w: WorkItem) => w.requesters.map((r) => r.displayName).join(', ');
+const names = (w: WorkItem) => formatNameList(w.requesters.map((r) => r.displayName), 2);
 
 const pendingApproval = (w: WorkItem) => w.approval?.state === 'pending' && isOpenWork(w);
 
@@ -363,6 +364,8 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe,
   const keep = useKeepScroll(scope === 'portal' ? 'dispatcher:portal' : 'dispatcher:requests', !focus);
   const live = useWorkLive(app, work, now);
   const [picked, setPicked] = usePickedStates(scope === 'portal' ? 'portal' : 'requests');
+  // w9082: filter requests by person (keyed by userId, disambiguated on duplicate displayName) when 2+ people appear.
+  const [personFilter, setPersonFilter] = useState('');
   const only = picked.size > 0;
   const [expanded, setExpanded] = useState<string | null>(focus ?? null);
   const [showClosed, setShowClosed] = useState(false);
@@ -410,9 +413,18 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe,
     <WorkRow key={w.id} app={app} w={w} live={live.get(w.id)} open={expanded === w.id} onToggle={() => setExpanded(expanded === w.id ? null : w.id)} now={now} flash={flash === w.id} fromLink={fromLink} />
   );
   const row = (w: WorkItem) => drawRow(w, false);
+  const peopleChoices = disambiguatePeople([...open, ...stalled, ...closed].flatMap((w) => w.requesters));
+  const matchesPerson = (w: WorkItem) => {
+    if (!personFilter) return true;
+    if (personFilter === '__mine__') return isMine(w, app.me?.userId);
+    return w.requesters.some((r) => r.userId.toLowerCase() === personFilter.toLowerCase());
+  };
+  const openF = open.filter(matchesPerson);
+  const stalledF = stalled.filter(matchesPerson);
+  const closedF = closed.filter(matchesPerson);
   // States picked: every open and stalled request in one of them, whatever its stored status.
-  const shown = only ? [...open, ...stalled].filter((w) => picked.has(live.get(w.id)?.state as WorkLiveState)) : [];
-  const extra = linkedExtra(linked, { open, stalled, closed }, { picked, stateOf: (id) => live.get(id)?.state, showStalled, showClosed });
+  const shown = only ? [...openF, ...stalledF].filter((w) => picked.has(live.get(w.id)?.state as WorkLiveState)) : [];
+  const extra = linkedExtra(linked, { open: openF, stalled: stalledF, closed: closedF }, { picked, stateOf: (id) => live.get(id)?.state, showStalled, showClosed });
   return (
     <div className="sa-scroll" ref={keep}>
       {waiting > 0 && (
@@ -423,7 +435,26 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe,
           </button>
         </p>
       )}
-      {live.size > 0 && <StateFilter live={live} picked={picked} onChange={setPicked} testId="ledger-states" />}
+      <div className="ledger-filters">
+        {live.size > 0 && <StateFilter live={live} picked={picked} onChange={setPicked} testId="ledger-states" />}
+        {peopleChoices.length >= 2 && (
+          <select
+            className="input input-sm ledger-person-filter"
+            aria-label="Filter requests by person"
+            data-testid="ledger-person"
+            value={personFilter}
+            onChange={(e) => setPersonFilter(e.target.value)}
+          >
+            <option value="">Everyone</option>
+            {app.me && <option value="__mine__">Yours</option>}
+            {peopleChoices.map((p) => (
+              <option key={p.userId} value={p.userId}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
       {extra && (
         <div className="ledger-linked" data-testid="ledger-linked">
           <p className="dim small ledger-none">Your filters hide this request. It shows here because you opened its link, until you leave this page.</p>
@@ -432,30 +463,30 @@ function Requests({ app, work, open, stalled, closed, focus, now, waiting, onMe,
       )}
       {only ? (
         shown.length ? <div className="run-list" data-testid="ledger-picked">{shown.map(row)}</div> : <p className="dim small ledger-none">None {pickedLabel(picked)} now.</p>
-      ) : open.length ? (
-        <div className="run-list">{open.map(row)}</div>
+      ) : openF.length ? (
+        <div className="run-list">{openF.map(row)}</div>
       ) : (
-        <p className="dim small ledger-none">Nothing open.</p>
+        <p className="dim small ledger-none">{personFilter ? 'No open requests for this person.' : 'Nothing open.'}</p>
       )}
-      {!only && stalled.length > 0 && (
+      {!only && stalledF.length > 0 && (
         <>
           <button className="link-btn small ledger-closed" data-testid="stalled-filter" onClick={() => setShowStalled(!showStalled)} aria-expanded={showStalled}>
-            {showStalled ? 'Hide stalled by the cleanup' : `${stalled.length} stalled by the cleanup`}
+            {showStalled ? 'Hide stalled by the cleanup' : `${stalledF.length} stalled by the cleanup`}
           </button>
           {showStalled && (
             <>
               <p className="dim small ledger-none">Nothing is working on these. The cleanup never closes them on its own: close or reopen each (tell your orchestrator, or write a note on it to revive it).</p>
-              <div className="run-list" data-testid="stalled-list">{stalled.map(row)}</div>
+              <div className="run-list" data-testid="stalled-list">{stalledF.map(row)}</div>
             </>
           )}
         </>
       )}
-      {!only && closed.length > 0 && (
+      {!only && closedF.length > 0 && (
         <>
           <button className="link-btn small ledger-closed" onClick={() => setShowClosed(!showClosed)} aria-expanded={showClosed}>
-            {showClosed ? 'Hide closed' : `${closed.length} closed`}
+            {showClosed ? 'Hide closed' : `${closedF.length} closed`}
           </button>
-          {showClosed && <div className="run-list">{closed.map(row)}</div>}
+          {showClosed && <div className="run-list">{closedF.map(row)}</div>}
         </>
       )}
       {ledger?.enabled && (
@@ -727,7 +758,8 @@ function WorkRow({ app, w, live, open, onToggle, now, flash = false, fromLink = 
   const s = w.source;
   const delivery = deliveryLine(w);
   // w4238: another owner's waiting question this owner may answer for them; its card is on the Waiting on input tab.
-  const forOwner = live?.state === 'waiting' || w.question || w.flag ? ownerAnswersFor(w, live, app.me, app.owners)?.join(' and ') : undefined;
+  const forOwnerRaw = live?.state === 'waiting' || w.question || w.flag ? ownerAnswersFor(w, live, app.me, app.owners) : undefined;
+  const forOwner = forOwnerRaw ? formatNameList(forOwnerRaw) : undefined;
   return (
     <div id={workRowId(w.id)} className={`run-row work-row${open ? ' open' : ''}${flash ? ' work-row-flash' : ''}`} data-testid={`work-${w.id}`} data-from-link={fromLink || undefined}>
       <button className="run-row-top" onClick={onToggle} aria-expanded={open}>

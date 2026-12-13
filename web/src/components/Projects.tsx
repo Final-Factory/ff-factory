@@ -293,11 +293,18 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
         waiting.
       </p>
       <ul className="vault-list">
-        {view.projects.map((p) => (
+        {view.projects.map((p) => {
+          const members = view.people.filter((a) => a.admin || !!a.projects[p.id]).length;
+          const cell = cellLabel(p, view.cells?.[p.id]);
+          return (
           <li key={p.id} className={`vault-row project-admin${p.archived ? ' archived' : ''}`} data-testid={`admin-project-${p.id}`}>
             <div className="person-head">
               <span className="person-name">
-                <b>{p.name}</b> <small className="dim mono">{p.id}</small> <small className="dim">{cellLabel(p, view.cells?.[p.id])}</small>
+                <b>{p.name}</b> <small className="dim mono">{p.id}</small>{' '}
+                <small className="dim" data-testid={`admin-project-count-${p.id}`}>
+                  · {members} {members === 1 ? 'person' : 'people'}
+                </small>
+                {cell ? <small className="dim"> · {cell}</small> : null}
               </span>
               {!p.builtIn && !p.archived && p.cell?.url && (
                 <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void importLogins(p)}>
@@ -312,7 +319,8 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
             </div>
             {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} enrolled={view.machines} />}
           </li>
-        ))}
+          );
+        })}
       </ul>
       <div className="vault-row project-admin-new">
         <b>Add a project</b>
@@ -331,6 +339,10 @@ export function PeopleSettings() {
   const [busy, setBusy] = useState<string | null>(null);
   const [link, setLink] = useState<PersonLink | null>(null);
   const [draft, setDraft] = useState<{ username: string; displayName: string; projects: Record<string, UserRole> }>({ username: '', displayName: '', projects: {} });
+  // w9082: search + project filter so managing 5+ or arbitrary N users stays fast on desktop and phone.
+  const [query, setQuery] = useState('');
+  const [projectFilter, setProjectFilter] = useState('');
+  const addFormRef = useRef<HTMLFormElement>(null);
   // A grant can move a login between the hub's users file and people.json, and the server lists each file in turn: keep the
   // order this sheet first showed, so a ticked box never slides another person's card under the pointer (w8944).
   const order = useRef<string[]>([]);
@@ -355,6 +367,11 @@ export function PeopleSettings() {
   }, [admin]);
   if (!admin || !view) return null;
   const projects = view.projects.filter((p) => !p.archived);
+  const q = query.trim().toLowerCase();
+  const inProject = projectFilter ? view.people.filter((a) => a.admin || !!a.projects[projectFilter]) : view.people;
+  const visiblePeople = inProject.filter((a) => !q || a.displayName.toLowerCase().includes(q) || a.userId.toLowerCase().includes(q));
+  const filtering = !!q || !!projectFilter;
+  const shownProjects = projectFilter ? projects.filter((p) => p.id === projectFilter) : projects;
 
   const save = async (a: Account, patch: { admin?: boolean; portal?: boolean; projects?: Record<string, UserRole> }) => {
     setBusy(a.userId);
@@ -405,8 +422,63 @@ export function PeopleSettings() {
       <span>Projects &amp; People</span>
       <ProjectsAdmin view={view} reload={load} />
       <p className="small dim">Who may enter each project, and as what; Portal manages the vault, devices and Portal settings. The admin holds every project. A change takes effect on the person's next request.</p>
+      {(view.people.length >= 4 || projects.length >= 2) && (
+        <div className="people-toolbar" data-testid="people-toolbar">
+          <input
+            className="input input-sm people-search"
+            type="search"
+            aria-label="Filter people"
+            data-testid="people-search"
+            placeholder="Filter people by name or login…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {projects.length >= 2 && (
+            <select className="input input-sm people-project-filter" aria-label="Filter by project" data-testid="people-project-filter" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
+              <option value="">All projects ({view.people.length})</option>
+              {projects.map((p) => {
+                const n = view.people.filter((a) => a.admin || !!a.projects[p.id]).length;
+                return (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({n})
+                  </option>
+                );
+              })}
+            </select>
+          )}
+          {filtering && (
+            <button
+              type="button"
+              className="btn btn-sm btn-outline"
+              data-testid="people-filter-clear"
+              onClick={() => {
+                setQuery('');
+                setProjectFilter('');
+              }}
+            >
+              Clear
+            </button>
+          )}
+          {view.people.length >= 6 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-outline people-jump-add"
+              data-testid="people-jump-add"
+              onClick={() => addFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })}
+            >
+              + Add person
+            </button>
+          )}
+        </div>
+      )}
+      {filtering && (
+        <p className="small dim people-count" data-testid="people-filter-count">
+          Showing {visiblePeople.length} of {inProject.length} {inProject.length === 1 ? 'person' : 'people'}
+          {projectFilter ? ` in ${projects.find((p) => p.id === projectFilter)?.name ?? projectFilter}` : ''}.
+        </p>
+      )}
       <ul className="vault-list people-list">
-        {view.people.map((a) => (
+        {visiblePeople.map((a) => (
           <li key={a.userId} className="vault-row person" data-testid={`person-${a.userId}`}>
             <div className="person-head">
               <span className="person-name">
@@ -430,7 +502,7 @@ export function PeopleSettings() {
               <p className="small dim person-all">Owner of every project.</p>
             ) : (
               <div className="person-roles">
-                {projects.map((p) => (
+                {shownProjects.map((p) => (
                   <RoleSelect key={p.id} project={p.name} label={`${a.displayName} in ${p.name}`} value={a.projects[p.id] ?? ''} disabled={busy !== null} onChange={(role) => setRole(a, p.id, role)} />
                 ))}
               </div>
@@ -438,10 +510,16 @@ export function PeopleSettings() {
             {link?.userId === a.userId && <PasswordLink link={link} onDone={() => setLink(null)} />}
           </li>
         ))}
+        {filtering && visiblePeople.length === 0 && (
+          <li className="vault-row dim small" data-testid="people-filter-empty">
+            No people match this filter.
+          </li>
+        )}
       </ul>
-      {/* A link whose person is not in the list (it was read before they were): still shown, once. */}
-      {link && !view.people.some((a) => a.userId === link.userId) && <PasswordLink link={link} onDone={() => setLink(null)} />}
+      {/* A link whose person is not in the list (it was read before they were, or hidden by filter): still shown, once. */}
+      {link && !visiblePeople.some((a) => a.userId === link.userId) && <PasswordLink link={link} onDone={() => setLink(null)} />}
       <form
+        ref={addFormRef}
         className="vault-row person-new"
         data-testid="person-new"
         onSubmit={(e) => {

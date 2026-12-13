@@ -4060,6 +4060,10 @@ button.react-chip:hover {
   flex: none;
   font-size: var(--fs-xs);
   color: var(--text-3);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .session-meta {
@@ -6931,6 +6935,7 @@ body {
   max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .fl-agent-for:empty {
@@ -7668,6 +7673,11 @@ a.wc-pr:hover {
 /* w8986: a device's buttons sit on its first line, at the card's right edge (they floated mid-card in a half-width grid). */
 .vault-row.device-row { flex-direction: row; align-items: flex-start; justify-content: space-between; gap: var(--s-3); }
 .device-row .device-actions { flex: none; justify-content: flex-end; }
+@media (max-width: 600px) {
+  /* w9082: on narrow phones let device actions wrap cleanly below metadata instead of squeezing text into a narrow column. */
+  .vault-row.device-row { flex-wrap: wrap; }
+  .device-row .device-actions { width: 100%; justify-content: flex-start; }
+}
 .vault-add { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
 
 /* What work costs (w859): a request's spend block, and the dispatcher's Spend tab. */
@@ -9293,6 +9303,121 @@ a.wc-pr:hover {
   padding-top: var(--s-2);
   border-top: 1px solid var(--border);
 }
+/* w9082: scalable multi-user controls (Projects & People toolbar, Sidebar collapsible people group,
+   DeviceRequests bounded stack, DispatcherPanel person filter, PeopleMessages sender chips). */
+.people-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+  margin: var(--s-2) 0;
+  min-width: 0;
+  scroll-margin-top: 56px;
+}
+.people-toolbar .people-search {
+  flex: 1 1 160px;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.people-toolbar .people-project-filter {
+  flex: 0 1 180px;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.people-count {
+  margin: 0 0 var(--s-1);
+}
+@media (max-width: 520px) {
+  .people-toolbar .people-search,
+  .people-toolbar .people-project-filter {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+}
+.side-people {
+  display: flex;
+  flex-direction: column;
+}
+.side-people-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.side-people-chev {
+  display: inline-flex;
+  transition: transform 0.15s ease;
+}
+.side-people-chev.rot-90 {
+  transform: rotate(90deg);
+}
+.side-people-list {
+  display: flex;
+  flex-direction: column;
+  padding-left: var(--s-3);
+  max-height: 260px;
+  overflow-y: auto;
+  gap: 2px;
+}
+.side-people-filter {
+  margin: var(--s-1) var(--s-2) var(--s-1) 0;
+  width: calc(100% - var(--s-2));
+  min-width: 0;
+}
+.side-people-empty {
+  margin: var(--s-1) var(--s-2);
+}
+.device-requests-wrap {
+  display: flex;
+  flex-direction: column;
+}
+.device-requests-stack {
+  max-height: 40vh;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border);
+}
+@media (max-width: 640px) {
+  .device-requests-stack {
+    max-height: 220px;
+    overscroll-behavior: contain;
+    box-shadow: inset 0 -10px 12px -10px rgba(0, 0, 0, 0.7);
+  }
+  .device-requests-wrap .gbar {
+    flex-wrap: wrap;
+    padding: var(--s-2) var(--s-3);
+  }
+  .device-requests-wrap .gbar-text {
+    flex: 1 1 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+}
+.ledger-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+.ledger-filters .state-filter {
+  flex: 1 1 auto;
+}
+.ledger-person-filter {
+  flex: 0 1 180px;
+  width: auto;
+  min-width: 120px;
+  max-width: 100%;
+}
+.pmsg-senders {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1);
+  padding: var(--s-1) var(--s-3);
+  border-bottom: 1px solid var(--border);
+}
 .people-link p {
   flex-basis: 100%;
   margin: 0;
@@ -9701,15 +9826,19 @@ a.wc-pr:hover {
   font-weight: 650;
 }
 
-/* w8929: the chat's head, as an orchestrator chat's: its name and each project with its state. */
+/* w8929, w9082: the chat's head: horizontal scroll strip when many projects are shown so pills never clip vertically at 56 px. */
 .master-head-projects {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: var(--s-3);
   min-width: 0;
-  overflow: hidden;
+  overflow-x: auto;
+  scrollbar-width: none;
   color: var(--text-2);
   font-size: var(--fs-sm);
+}
+.master-head-projects::-webkit-scrollbar {
+  display: none;
 }
 
 .master-head-project {

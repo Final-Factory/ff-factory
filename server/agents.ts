@@ -1610,14 +1610,15 @@ export class Agents {
   }
 
   /**
-   * Why an idle agent must keep its process (w384), or undefined: never a standing agent or an orchestrator, a session
-   * mid-turn or with something unanswered, one whose wake_me is pending, one with a queued message, one waiting for a
-   * permission, nor a worker whose sandbox has uncommitted changes (what it was doing there is in its process's context
-   * and its history; nothing it holds in the worktree is lost by a stop, but the person may want it as it is).
+   * Why an idle agent must keep its process (w384, w9082), or undefined: never a standing agent, ops worker or the
+   * dispatcher; a personal orchestrator may stop when idle so projects with many users keep RAM bounded (its history is
+   * kept and the next message resumes it). Never a session mid-turn or with something unanswered, one whose wake_me is
+   * pending, one with a queued message, one waiting for a permission, nor a worker whose sandbox has uncommitted changes.
    */
   keepIdle(s: SessionHandle, ignoreWake = false, ignoreDirty = false): string | undefined {
     const i = s.info;
-    if (i.kind !== 'worker') return `a ${i.kind}`;
+    const isPersonalOrch = i.kind === 'orchestrator' && i.orchestratorRole === 'personal';
+    if (i.kind !== 'worker' && !isPersonalOrch) return `a ${i.kind}`;
     if (isMidTurn(i)) return 'mid-turn';
     const snap = snapshotOf(s);
     if (snap.unanswered.length || snap.turnOpen || (snap.backgroundTasks ?? 0) > 0) return 'it has unanswered messages or background tasks';
@@ -1956,10 +1957,18 @@ export class Agents {
   /** How many times byWorkerNow built the index (w7668 tests: once per ledger rev, however many sandboxes ask). */
   byWorkerMade = 0;
 
-  /** Why an idle worker's process should go (w384), or undefined: its requests are closed, handed to another worker, or it has been idle an hour. */
+  /** Why an idle worker or personal orchestrator's process should go (w384, w9082), or undefined. */
   reapWhy(s: SessionHandle, now = Date.now()): string | undefined {
     const i = s.info;
-    if (!s.live || i.kind !== 'worker' || isMidTurn(i)) return undefined;
+    if (!s.live || isMidTurn(i)) return undefined;
+    if (i.kind === 'orchestrator' && i.orchestratorRole === 'personal') {
+      const mins = this.cfg.orchestrator?.idleReapMinutes ?? 60;
+      if (mins <= 0) return undefined;
+      const idle = now - Date.parse(i.lastActivityAt);
+      if (idle >= mins * 60_000) return `idle for ${Math.round(idle / 60_000)} min`;
+      return undefined;
+    }
+    if (i.kind !== 'worker') return undefined;
     const over = this.workOver(i);
     if (over) return over;
     const idle = now - Date.parse(i.lastActivityAt);
@@ -1968,8 +1977,8 @@ export class Agents {
   }
 
   /**
-   * Stop idle workers whose work is over (reapWhy), unless something keeps them (keepIdle). Stopped on purpose, not lost:
-   * a message (message_agent) resumes the session with its whole history. Returns the ids stopped.
+   * Stop idle workers and idle personal orchestrators (reapWhy), unless something keeps them (keepIdle). Stopped on
+   * purpose, not lost: a message resumes the session with its whole history. Returns the ids stopped.
    */
   reapIdle(now = Date.now()): string[] {
     const out: string[] = [];
@@ -1981,7 +1990,7 @@ export class Agents {
       if (s.info.machineSandbox) s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}` };
       s.stop(true);
       out.push(s.info.id);
-      console.log(`agents: stopped idle worker ${s.info.id} (${why})`);
+      console.log(`agents: stopped idle ${s.info.kind === 'orchestrator' ? 'personal orchestrator' : 'worker'} ${s.info.id} (${why})`);
     }
     return out;
   }
@@ -12136,10 +12145,16 @@ ${fp}`;
     return summaryBrief(s, Date.now(), '    ', !brief.userId || isMyMove(w, l, item.ask, { ...brief, reviewer }));
   }
 
-  /** The logins, for the briefs: "Ben (user id ben, owner), Lothsahn (user id lothsahn, member)". */
+  /** The logins, for the briefs: "Ben (user id ben, owner), Lothsahn (user id lothsahn, member)". Capped at 15 inline (w9082). */
   private peopleLine(except?: string) {
-    const all = this.identity.list().filter((u) => !except || u.userId.toLowerCase() !== except.toLowerCase());
-    return all.map((u) => `${u.displayName} (user id ${u.userId}, ${u.role})`).join(', ');
+    const all = this.identity
+      .list()
+      .filter((u) => !except || u.userId.toLowerCase() !== except.toLowerCase())
+      .sort((a, b) => (a.role === b.role ? a.displayName.localeCompare(b.displayName) : a.role === 'owner' ? -1 : 1));
+    const MAX = 15;
+    const shown = all.slice(0, MAX).map((u) => `${u.displayName} (user id ${u.userId}, ${u.role})`);
+    const rest = all.length - shown.length;
+    return rest > 0 ? `${shown.join(', ')}, and ${rest} more` : shown.join(', ');
   }
 
   /** What there is, for both kinds of orchestrator: `controls` says whether the reader controls it or only sees it. */
@@ -12222,9 +12237,17 @@ ${this.worldBrief(true)}
    */
   private personMessageLimit(owner: Requester | undefined, n: string): string {
     const capped = `at most ${loopGuards(this.cfg).messages} to one person until ${n} or they write to their own orchestrator: each message ${n} writes you starts it again.`;
-    if (!owner || !OPS_PEOPLE.includes(owner.userId.toLowerCase())) return `${capped[0].toUpperCase()}${capped.slice(1)}`;
-    const others = OPS_PEOPLE.filter((id) => id !== owner.userId.toLowerCase()).map((id) => this.identity.get(id)?.displayName ?? id);
-    return `No limit to ${others.join(' or ')} (w627): only in turns no person started (a [person message], a report, a timer) at most ${OWNER_LOOP_MESSAGES_PER_HOUR} an hour to one of them, a loop guard that a message either person writes starts again. To anyone else, ${capped}`;
+    const me = owner ? this.identity.get(owner.userId) : undefined;
+    const isOwner = !!owner && (me?.role === 'owner' || OPS_PEOPLE.includes(owner.userId.toLowerCase()));
+    if (!isOwner || !owner) return `${capped[0].toUpperCase()}${capped.slice(1)}`;
+    const otherOwners = this.identity
+      .list()
+      .filter((u) => (u.role === 'owner' || OPS_PEOPLE.includes(u.userId.toLowerCase())) && u.userId.toLowerCase() !== owner.userId.toLowerCase())
+      .map((u) => u.displayName);
+    const fallback = OPS_PEOPLE.filter((id) => id !== owner.userId.toLowerCase()).map((id) => this.identity.get(id)?.displayName ?? id);
+    const list = otherOwners.length ? otherOwners : fallback;
+    const target = list.length > 4 ? 'other owners' : list.length ? list.join(' or ') : 'other owners';
+    return `No limit to ${target} (w627): only in turns no person started (a [person message], a report, a timer) at most ${OWNER_LOOP_MESSAGES_PER_HOUR} an hour to one of them, a loop guard that a message either person writes starts again. To anyone else, ${capped}`;
   }
 
   private personalBrief(owner: Requester) {

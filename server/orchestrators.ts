@@ -328,8 +328,9 @@ export const MESSAGES_PER_PERSON = 10;
  */
 export const OWNER_LOOP_MESSAGES_PER_HOUR = 60;
 
-/** Whether message_person from one person to the other has no count (w627): both are owners (OPS_PEOPLE). */
-export function ownersPair(from: string, to: string): boolean {
+/** Whether message_person from one person to the other has no count (w627, w9082): both are owners (in this project, or OPS_PEOPLE). */
+export function ownersPair(from: string, to: string, isOwner?: (userId: string) => boolean): boolean {
+  if (isOwner && isOwner(from) && isOwner(to)) return true;
   return OPS_PEOPLE.includes(from.toLowerCase()) && OPS_PEOPLE.includes(to.toLowerCase());
 }
 
@@ -1195,7 +1196,7 @@ export class Orchestrators {
     if (text.length > PERSON_MESSAGE_CHARS) throw new Error(`the message is ${text.length} characters; keep it to ${PERSON_MESSAGE_CHARS}`);
     const key = `${owner.userId.toLowerCase()}:${to.userId.toLowerCase()}`;
     const now = this.now().getTime();
-    const owners = ownersPair(owner.userId, to.userId);
+    const owners = ownersPair(owner.userId, to.userId, (id) => this.isOwnerRole(id));
     // Between owners only turns no person started count, and only within the hour (w627).
     // w5507: a turn a relayed message joined counts too: its text may be what asks for the message.
     const loop = owners && !own && !this.turnOwnWords(chat).own ? (this.ownerLoop.get(key) ?? []).filter((at) => now - at < 3_600_000) : undefined;

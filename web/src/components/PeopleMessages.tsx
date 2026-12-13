@@ -13,6 +13,7 @@ import { AnsweredQuotes } from './AnsweredQuotes';
 import { Markdown } from './Markdown';
 import { glance } from './MessageActions';
 import { DictationBar, MicButton } from './Mic';
+import { formatNameList } from '../../../shared/labels';
 import { Icon } from './ui';
 
 /** How long a clear can be undone before the server hears of it. */
@@ -54,10 +55,9 @@ export const SENT_MS = 4000;
 /** After Undo, Clear all comes back where Undo was: a second tap there in this time does nothing. */
 const UNDO_SETTLE_MS = 700;
 
-/** "Ben", "Ben and Cara", "Ben, Cara and Dee": who the unread messages are from, in the order they came. */
+/** "Ben", "Ben and Cara", "Ben, Cara, and 2 others": who the unread messages are from, in the order they came (w9082). */
 export function senders(list: readonly Pick<BubbleItem, 'from'>[]): string {
-  const names = [...new Set(list.map((m) => m.from))];
-  return names.length < 2 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+  return formatNameList(list.map((m) => m.from), 2);
 }
 
 /**
@@ -71,6 +71,8 @@ export function senders(list: readonly Pick<BubbleItem, 'from'>[]): string {
 export const PeopleMessages = memo(function PeopleMessages({ session }: { session: SessionInfo }) {
   const all = bubbleItems(session);
   const [open, setOpen] = useState(false);
+  // w9082: optional sender filter when 3+ distinct people have unread messages in the bubble.
+  const [senderFilter, setSenderFilter] = useState<string | null>(null);
   // The message whose reply box is open (w1831): one at a time.
   const [replying, setReplying] = useState<string | null>(null);
   // Who a reply just went to: said in the bubble's own status line for a few seconds, where the person is looking (a toast
@@ -147,6 +149,9 @@ export const PeopleMessages = memo(function PeopleMessages({ session }: { sessio
   };
 
   const list = unreadHere(all, hidden);
+  const uniqueSenders = [...new Set(list.map((m) => m.from))];
+  const activeSender = senderFilter && uniqueSenders.includes(senderFilter) ? senderFilter : null;
+  const shownList = activeSender ? list.filter((m) => m.from === activeSender) : list;
   // Gone by itself once nothing is unread here (cleared in another tab or on the phone too).
   useEffect(() => {
     if (!list.length) setOpen(false);
@@ -166,6 +171,7 @@ export const PeopleMessages = memo(function PeopleMessages({ session }: { sessio
     </button>
   );
   const count = `${list.length} ${list.length === 1 ? 'message' : 'messages'} from ${senders(list)}`;
+  const fullSenders = `${list.length} ${list.length === 1 ? 'message' : 'messages'} from ${uniqueSenders.join(', ')}`;
   return (
     <div className="pmsg-wrap">
       <section className={`pmsg${open ? ' open' : ''}`} data-testid="people-messages" aria-label="Messages from people">
@@ -175,7 +181,7 @@ export const PeopleMessages = memo(function PeopleMessages({ session }: { sessio
               <span className="pmsg-icon" aria-hidden>
                 <Icon name="chat" size={15} />
               </span>
-              <span className="pmsg-count" title={count} data-testid="people-messages-count">
+              <span className="pmsg-count" title={fullSenders} data-testid="people-messages-count">
                 {count}
               </span>
               {!open && <span className="pmsg-preview hide-phone">{latest.text ? latest.text.replace(/\s+/g, ' ') : 'Open to read'}</span>}
@@ -194,8 +200,23 @@ export const PeopleMessages = memo(function PeopleMessages({ session }: { sessio
         )}
         {open && list.length > 0 && (
           <>
+            {uniqueSenders.length >= 3 && (
+              <div className="pmsg-senders" data-testid="pmsg-sender-filter" role="group" aria-label="Filter by sender">
+                <button type="button" className={`btn btn-xs ${!activeSender ? 'btn-primary' : 'btn-ghost'}`} onClick={() => setSenderFilter(null)}>
+                  All ({list.length})
+                </button>
+                {uniqueSenders.map((name) => {
+                  const n = list.filter((m) => m.from === name).length;
+                  return (
+                    <button key={name} type="button" className={`btn btn-xs ${activeSender === name ? 'btn-primary' : 'btn-ghost'}`} onClick={() => setSenderFilter(activeSender === name ? null : name)}>
+                      {name} ({n})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <ol className="pmsg-list">
-              {list.map((m) => {
+              {shownList.map((m) => {
                 const seq = m.mine?.seq ?? seqs[m.id];
                 // "Orchestrator", as the chat names it: "Your orchestrator" pushed the row's buttons onto a line of their own on a phone.
                 const who = m.mine ? 'Orchestrator' : m.from;
