@@ -1093,6 +1093,11 @@ test('on this machine (w4047): a program started with `ff-leftovers launch` surv
   assert.equal(launched.code, 0, said.join(''));
   const app = launched.pid!;
   const leftover = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { env: { ...process.env, ...ownEnv }, stdio: 'ignore' });
+  // w9095: whether the leftover still runs is told by its own exit, never by probing its pid: once it is ended and reaped
+  // Windows may hand that pid to another process (on a CI runner the other test files start many), which a probe then
+  // reads as the leftover still running.
+  const leftoverExit = new Promise<void>((r) => leftover.once('exit', () => r()));
+  const leftoverRuns = () => leftover.exitCode === null && leftover.signalCode === null;
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0);
@@ -1113,9 +1118,14 @@ test('on this machine (w4047): a program started with `ff-leftovers launch` surv
     assert.equal(envs.get(leftover.pid!)?.session, session);
     // The daemon's sweep, reading this machine's environments and sending real signals; the session stopped, nothing waits for it.
     const fake = machine([], { sessions: { [session]: {} } });
-    const procs = () => [app, leftover.pid!].filter(alive).map((pid) => ({ pid, ppid: 9212, cmd: `node sleeper ${pid}` }));
+    // w9095: their parent and the daemon are this test's own process, as they really are, never the fake's fixed pids
+    // (systemd 9212, the daemon 100): a real pid can be one of those, and the sweep spares the daemon and its parent, and
+    // spares the tree of the person's program (on CI the leftover was then never ended).
+    const procs = () =>
+      [...(alive(app) ? [app] : []), ...(leftoverRuns() ? [leftover.pid!] : [])].map((pid) => ({ pid, ppid: process.pid, cmd: `node sleeper ${pid}` }));
     const reaper = new LeftoverReaper({
       ...fake.reaper['d'],
+      self: () => [process.pid],
       machineId: 'testbox',
       root: dir,
       procs: async () => procs(),
@@ -1135,8 +1145,10 @@ test('on this machine (w4047): a program started with `ff-leftovers launch` surv
       fake.st.now += 2 * MIN;
       await reaper.look();
     }
-    for (let i = 0; i < 50 && alive(leftover.pid!); i++) await new Promise((r) => setTimeout(r, 100));
-    assert.equal(alive(leftover.pid!), false, 'the ordinary leftover was ended');
+    let bound: NodeJS.Timeout | undefined;
+    await Promise.race([leftoverExit, new Promise((r) => (bound = setTimeout(r, 5_000)))]);
+    clearTimeout(bound);
+    assert.equal(leftoverRuns(), false, `the ordinary leftover was ended (pid ${leftover.pid}, the person's program pid ${app}; the sweep said: ${fake.st.logs.join(' | ') || 'nothing'})`);
     assert.equal(alive(app), true, 'the program started for a person runs on');
   } finally {
     leftover.kill('SIGKILL');
