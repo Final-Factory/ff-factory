@@ -22,6 +22,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { sameHost } from './hostWatch.ts';
 import { ensureOwnDir } from './ownDir.ts';
 import type { Proc } from './unity.ts';
 import type { ProcEnv } from './leftovers.ts';
@@ -32,7 +33,9 @@ export const MAX_LIFE_MS = 3 * 60 * 60_000;
 export const SLACK_MS = 3_000;
 /** Files of sessions not written for this long are removed by the daemon. */
 export const KEEP_MS = 7 * 24 * 60 * 60_000;
-/** Cap on cached verified leaders in ShellGroupTracker so a long-running daemon stays bounded. */
+/** Cap on cached verified leaders per session so one rogue slot cannot evict peers' verified leaders. */
+export const MAX_VERIFIED_PER_SESSION = 2_000;
+/** Global cap on cached verified leaders in ShellGroupTracker so a long-running daemon stays bounded. */
 const MAX_VERIFIED = 20_000;
 
 export interface ShellGroup {
@@ -271,11 +274,12 @@ interface VerifiedLeader {
   session: string;
   sandbox?: string;
   leader: number;
-  start: number;
+  /** Observed process start time (ms since epoch) of `leader` when verified. */
+  born: number;
   verifiedAt: number;
 }
 
-const verifiedKey = (session: string, sandbox: string | undefined, leader: number, start: number) => `${session}\0${sandbox ?? ''}\0${leader}\0${start}`;
+const verifiedKey = (session: string, sandbox: string | undefined, leader: number) => `${session}\0${sandbox ?? ''}\0${leader}`;
 
 /**
  * w9136: remembers shell-group leaders whose ancestry from their session's known agent host was verified while
@@ -285,11 +289,25 @@ const verifiedKey = (session: string, sandbox: string | undefined, leader: numbe
  */
 export class ShellGroupTracker {
   private readonly verified = new Map<string, VerifiedLeader>();
+  private readonly bySession = new Map<string, Set<string>>();
+
+  private removeKey(k: string): void {
+    const v = this.verified.get(k);
+    if (!v) return;
+    this.verified.delete(k);
+    const s = this.bySession.get(v.session);
+    if (s) {
+      s.delete(k);
+      if (!s.size) this.bySession.delete(v.session);
+    }
+  }
 
   /** True if at least one leader was already verified for `(sandbox, session)`. */
   hasVerified(sandbox: string, session: string): boolean {
-    for (const v of this.verified.values()) {
-      if (v.sandbox === sandbox && v.session === session) return true;
+    const keys = this.bySession.get(session);
+    if (!keys) return false;
+    for (const k of keys) {
+      if (this.verified.get(k)?.sandbox === sandbox) return true;
     }
     return false;
   }
@@ -307,7 +325,9 @@ export class ShellGroupTracker {
     const out = new Set<number>();
     for (const g of groups) {
       const session = g.env.session;
-      if (!session || this.verified.has(verifiedKey(session, g.env.sandbox, g.leader, g.start))) continue;
+      if (!session) continue;
+      const existing = this.verified.get(verifiedKey(session, g.env.sandbox, g.leader));
+      if (existing && Math.abs(existing.born - g.start) <= SLACK_MS) continue;
       const host = hostBySession.get(session);
       if (!host || (host.sandbox && g.env.sandbox !== host.sandbox)) continue;
       const chain = ancestryChain(g.leader, host.pid, byPid);
@@ -323,7 +343,7 @@ export class ShellGroupTracker {
    */
   verify(groups: ShellGroup[], procs: Proc[], hosts: KnownSessionHost[], born: (pid: number) => number | undefined, now = Date.now()): ShellGroup[] {
     for (const [k, v] of this.verified) {
-      if (now - v.verifiedAt > KEEP_MS) this.verified.delete(k);
+      if (now - v.verifiedAt > KEEP_MS) this.removeKey(k);
     }
     if (!groups.length) return [];
     const hostBySession = new Map(hosts.map((h) => [h.session, h]));
@@ -332,8 +352,9 @@ export class ShellGroupTracker {
     for (const g of groups) {
       const session = g.env.session;
       if (!session) continue;
-      const key = verifiedKey(session, g.env.sandbox, g.leader, g.start);
-      if (this.verified.has(key)) {
+      const key = verifiedKey(session, g.env.sandbox, g.leader);
+      const existing = this.verified.get(key);
+      if (existing && Math.abs(existing.born - g.start) <= SLACK_MS) {
         accepted.push(g);
         continue;
       }
@@ -344,26 +365,36 @@ export class ShellGroupTracker {
       const lb = born(g.leader);
       if (lb === undefined || Math.abs(lb - g.start) > SLACK_MS) continue;
       const hb = born(host.pid);
-      if (host.startedAt !== undefined && (hb === undefined || Math.abs(hb - host.startedAt) > SLACK_MS)) continue;
-      if (hb !== undefined && lb < hb - SLACK_MS) continue;
+      if (hb === undefined) continue;
+      if (host.startedAt !== undefined && !sameHost(host.startedAt, hb)) continue;
+      if (lb < hb - SLACK_MS) continue;
       let orderOk = true;
       for (let i = 0; i < chain.length - 1; i++) {
         const cb = born(chain[i]!);
         const pb = born(chain[i + 1]!);
-        if (cb !== undefined && pb !== undefined && pb > cb + SLACK_MS) {
+        if (cb === undefined || pb === undefined || pb > cb + SLACK_MS) {
           orderOk = false;
           break;
         }
       }
       if (!orderOk) continue;
+      this.removeKey(key);
+      const sessionKeys = this.bySession.get(session) ?? new Set<string>();
+      if (sessionKeys.size >= MAX_VERIFIED_PER_SESSION) {
+        this.removeKey(sessionKeys.values().next().value!);
+      }
       this.verified.set(key, {
         session,
         ...(g.env.sandbox ? { sandbox: g.env.sandbox } : {}),
         leader: g.leader,
-        start: g.start,
+        born: lb,
         verifiedAt: now,
       });
-      if (this.verified.size > MAX_VERIFIED) this.verified.delete(this.verified.keys().next().value!);
+      sessionKeys.add(key);
+      this.bySession.set(session, sessionKeys);
+      if (this.verified.size > MAX_VERIFIED) {
+        this.removeKey(this.verified.keys().next().value!);
+      }
       accepted.push(g);
     }
     return accepted;

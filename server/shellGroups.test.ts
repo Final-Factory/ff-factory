@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   MAX_LIFE_MS,
+  MAX_VERIFIED_PER_SESSION,
   SLACK_MS,
   ShellGroupTracker,
   groupOwners,
@@ -587,4 +588,89 @@ test('w9136: sessionScope (procsBroker) refuses to expose forged shell-group pro
   const pids = scope.procs.map((p) => p.pid).sort((a, b) => a - b);
   assert.ok(pids.includes(500) && pids.includes(501), 'real shell and its child are in scope');
   assert.ok(!pids.includes(900), 'forged Terminal shell is never exposed in scope');
+});
+
+test('w9136 (review w9140): ShellGroupTracker uses sameHost for slow host boot, resists cross-slot eviction, and fails closed on missing start times', () => {
+  const tracker = new ShellGroupTracker();
+  const s1Env: ProcEnv = { session: 's1', sandbox: 'slot1', machine: 'm3' };
+  const s2Env: ProcEnv = { session: 's2', sandbox: 'slot2', machine: 'm3' };
+  const procs: Proc[] = [
+    { pid: 50, ppid: 1, pgid: 50, cmd: 'node agentHost.ts' },
+    { pid: 100, ppid: 50, pgid: 100, cmd: 'claude' },
+    { pid: 500, ppid: 100, pgid: 500, cmd: 'zsh' },
+    { pid: 60, ppid: 1, pgid: 60, cmd: 'node agentHost.ts' },
+    { pid: 200, ppid: 60, pgid: 200, cmd: 'claude' },
+    { pid: 600, ppid: 200, pgid: 600, cmd: 'zsh' },
+  ];
+  // 1. Slow Node startup: host.json startedAt was written 20 s after the process started (within sameHost's 90 s slack).
+  const slowBootBorn = new Map([
+    [50, T0 - 20_000],
+    [100, T0 - 5_000],
+    [500, T0],
+    [60, T0 - 60_000],
+    [200, T0 - 50_000],
+    [600, T0],
+  ]);
+  const slowHost: KnownSessionHost = { session: 's1', pid: 50, startedAt: T0, sandbox: 'slot1' };
+  const peerHost: KnownSessionHost = { session: 's2', pid: 60, startedAt: T0 - 60_000, sandbox: 'slot2' };
+  assert.equal(
+    tracker.verify([shell(500, T0, undefined, s1Env), shell(600, T0, undefined, s2Env)], procs, [slowHost, peerHost], (p) => slowBootBorn.get(p), T0 + 1_000).length,
+    2,
+    'slow-booting host (20 s before host.json) is accepted via sameHost',
+  );
+  // A reused host PID starting 10 s after host.json startedAt (beyond sameHost's +5 s) is still rejected.
+  const reusedTracker = new ShellGroupTracker();
+  const reusedBorn = new Map([
+    [50, T0 + 10_000],
+    [100, T0 + 11_000],
+    [500, T0 + 12_000],
+  ]);
+  assert.deepEqual(
+    reusedTracker.verify([shell(500, T0 + 12_000, undefined, s1Env)], procs, [slowHost], (p) => reusedBorn.get(p), T0 + 15_000),
+    [],
+    'host PID starting 10 s after host.json startedAt is rejected by sameHost',
+  );
+
+  // 2. Cross-slot eviction resistance:
+  // (a) Flooding distinct millisecond start values within ±SLACK_MS for one real shell adds no extra entries.
+  const beforeFlood = tracker.size;
+  const jitterFlood: ShellGroup[] = [];
+  for (let d = -2_000; d <= 2_000; d += 10) jitterFlood.push(shell(500, T0 + d, undefined, s1Env));
+  const acceptedFlood = tracker.verify(jitterFlood, procs, [slowHost], (p) => slowBootBorn.get(p), T0 + 2_000);
+  assert.equal(acceptedFlood.length, jitterFlood.length);
+  assert.equal(tracker.size, beforeFlood, 'millisecond-jittered lines for one leader collapse to 1 verified entry');
+
+  // (b) Flooding more than MAX_VERIFIED_PER_SESSION distinct real leaders in s1 evicts only s1, never peer s2.
+  const manyProcs: Proc[] = [...procs];
+  const manyGroups: ShellGroup[] = [];
+  const manyBorn = new Map(slowBootBorn);
+  for (let i = 0; i < MAX_VERIFIED_PER_SESSION + 50; i++) {
+    const pid = 10_000 + i;
+    manyProcs.push({ pid, ppid: 100, pgid: pid, cmd: 'zsh' });
+    manyGroups.push(shell(pid, T0, undefined, s1Env));
+    manyBorn.set(pid, T0);
+  }
+  tracker.verify(manyGroups, manyProcs, [slowHost], (p) => manyBorn.get(p), T0 + 3_000);
+  assert.equal(tracker.size, MAX_VERIFIED_PER_SESSION + 1, 's1 is capped at MAX_VERIFIED_PER_SESSION while s2 keeps its entry');
+  assert.ok(tracker.hasVerified('slot2', 's2'), 'peer s2 verified leader is never evicted by s1 flooding');
+  assert.equal(
+    tracker.verify([shell(600, T0, undefined, s2Env)], [], [], () => undefined, T0 + 4_000).length,
+    1,
+    'peer s2 orphaned shell remains accepted after s1 floods the tracker',
+  );
+
+  // 3. Fail closed when start time is missing for host (even without host.startedAt) or intermediate parent.
+  const missingTracker = new ShellGroupTracker();
+  const noHostBorn = new Map([[100, T0 - 5_000], [500, T0]]);
+  assert.deepEqual(
+    missingTracker.verify([shell(500, T0, undefined, s1Env)], procs, [{ session: 's1', pid: 50, sandbox: 'slot1' }], (p) => noHostBorn.get(p), T0 + 1_000),
+    [],
+    'missing host start time fails closed even when host.startedAt is omitted',
+  );
+  const noParentBorn = new Map([[50, T0 - 60_000], [500, T0]]);
+  assert.deepEqual(
+    missingTracker.verify([shell(500, T0, undefined, s1Env)], procs, [slowHost], (p) => noParentBorn.get(p), T0 + 1_000),
+    [],
+    'missing intermediate parent start time fails closed',
+  );
 });
