@@ -25,7 +25,7 @@ export const ANSWER_MIN_WORDS = 3;
  * sure each card gives me only what you think I need to make a decision and communicate it to you?"). One plain sentence;
  * context goes in `about`, detail stays on the request.
  */
-export const CARD_QUESTION_MAX = 180;
+export const CARD_QUESTION_MAX = 200;
 /** Most characters of words in an option's own description: one short line on the consequence of picking it (w9137). */
 export const CARD_DESCRIPTION_MAX = 200;
 

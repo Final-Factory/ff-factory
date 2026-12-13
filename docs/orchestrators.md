@@ -4245,7 +4245,7 @@ orchestrator asks every question to its person with **`ask_person`**, one at a t
   [needs you] asks the orchestrator to say what the request does before it asks.
 - **Plain, short cards with no internals** (w9137). lothsahn, 2026-12-13: "These cards are still complex. Can you make
   sure each card gives me only what you think I need to make a decision and communicate it to you?". `shared/cardContext.ts`
-  `cardClarityProblem` runs on `ask_person`, `waiting_on_person` and `decide_work ask`: questions are capped at 180
+  `cardClarityProblem` runs on `ask_person`, `waiting_on_person` and `decide_work ask`: questions are capped at 200
   characters of words (`CARD_QUESTION_MAX`), option consequences at 200 (`CARD_DESCRIPTION_MAX`), and file names/paths,
   backtick code, `snake_case`/`camelCase`/`::` code identifiers, CLI flags, worker/session/commit ids, curated internal
   jargon (`daemon`, `per-slot`, `warn-only`, `shell-group`, `TSV`, `ffu-lint`, `PR gate`, etc.) and bare request/report

@@ -88,7 +88,7 @@ test('w9137: cardClarityProblem rejects file names, code identifiers, internal j
   assert.equal(clarityProblem('Approve w5, the belt fix from FFBox?', 'question'), undefined, 'id with appositive plain meaning is fine');
   assert.equal(clarityProblem('Approve w5', 'answer 1 label', { allowBareId: true }), undefined, 'short option label may name the request id');
   assert.match(
-    cardClarityProblem([{ question: `${'word '.repeat(40)}?`, options: cleanOpts }])!,
+    cardClarityProblem([{ question: `${'word '.repeat(45)}?`, options: cleanOpts }])!,
     new RegExp(`at most ${CARD_QUESTION_MAX} characters`),
   );
   assert.match(

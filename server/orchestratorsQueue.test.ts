@@ -892,7 +892,10 @@ test('w2756: the replay of w2651 at 04:57: the worker\'s three questions are ref
   // 04:57: worker 8fe9af40's three questions (its stills left out: they live on the portal's review root).
   const bare = (s: string) => s.replace(/\n*!\[[^\]]*\]\([^)]*\)/g, '');
   // w7369: each answer says what happens when it is picked; the fixture's "As built." is too thin for a card, so each gets a plain tail.
-  const questions = W2651_0457.map((q) => ({ ...q, question: bare(q.question).slice(0, 175), options: q.options.map((o) => ({ ...o, description: `${o.description} Nothing else changes.` })) }));
+  const questions = W2651_0457.map((q) => {
+    const text = bare(q.question);
+    return { ...q, question: text.length > 200 ? text.slice(-195) : text, options: q.options.map((o) => ({ ...o, description: `${o.description} Nothing else changes.` })) };
+  });
   const ask = {
     who: 'Ben',
     what: "look at the built-game stills and clips of the right-rail inventory and say whether it may merge (behind its toggle, off for players), and answer two layout questions at the Deck's 1280x800 size",
