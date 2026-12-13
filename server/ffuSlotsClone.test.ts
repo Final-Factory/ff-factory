@@ -219,14 +219,23 @@ test('w5616 (review of #2066, F7): a take for a new holder writes the slot\'s gi
   git(['config', 'branch.q"x.merge', 'refs/heads/q'], wt);
   const victim = path.join(root, 'victim.txt');
   fs.writeFileSync(victim, 'mine\n');
-  fs.symlinkSync(victim, path.join(wt, '.git', 'config.ffu-slot'));
+  // A Windows account without the symlink privilege (no Developer Mode) refuses the link with EPERM (lothdesktop, w5616):
+  // the R4 leg is then left out there; CI's Linux and macOS runs keep it.
+  let linked = true;
+  try {
+    fs.symlinkSync(victim, path.join(wt, '.git', 'config.ffu-slot'));
+  } catch (e) {
+    if (process.platform !== 'win32' || (e as NodeJS.ErrnoException).code !== 'EPERM') throw e;
+    linked = false;
+    t.diagnostic('R4 leg left out: this Windows account may not make symlinks (EPERM)');
+  }
   assert.deepEqual(releaseSlot(a), ['slot1']);
   const b = deps(root, 'bbbb2222', { live: ['bbbb2222'] });
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot1');
   assert.match(b.said.join(''), /git config was written again for its new holder/);
   const cfg = git(['config', '--file', path.join(wt, '.git', 'config'), '--list']);
   assert.doesNotMatch(cfg, /alternaterefscommand|include\.path|alias\.st|fsmonitor|branch\.q/i, cfg);
-  assert.equal(fs.readFileSync(victim, 'utf8'), 'mine\n', 'a link at the old temp name is not written through');
+  if (linked) assert.equal(fs.readFileSync(victim, 'utf8'), 'mine\n', 'a link at the old temp name is not written through');
   assert.ok(fs.lstatSync(path.join(wt, '.git', 'config')).isFile(), 'the config is a plain file');
   assert.match(cfg, /^branch\.extra\.merge=refs\/heads\/extra$/m, 'an upstream on origin stays');
   assert.match(cfg, /^branch\.feat\.remote=origin$/m);

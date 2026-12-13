@@ -314,7 +314,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.editorGitPackages === 'off' || f.editorGitPackages === 'warn' || f.editorGitPackages === 'on' ? { editorGitPackages: f.editorGitPackages } : {}),
     ...(f.slotFence === 'off' || f.slotFence === 'warn' || f.slotFence === 'on' ? { slotFence: f.slotFence } : {}),
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
-    ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' ? { ffuSlotLease: f.ffuSlotLease } : {}),
+    ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' || f.ffuSlotLease === 'start' ? { ffuSlotLease: f.ffuSlotLease } : {}),
     ...(f.ffuCacheShare === 'off' || f.ffuCacheShare === 'on' ? { ffuCacheShare: f.ffuCacheShare } : {}),
     ...(f.ffuTakeSweep === 'off' || f.ffuTakeSweep === 'warn' || f.ffuTakeSweep === 'on' ? { ffuTakeSweep: f.ffuTakeSweep } : {}),
     ...(f.ffuFirstSweep === 'off' || f.ffuFirstSweep === 'warn' || f.ffuFirstSweep === 'on' ? { ffuFirstSweep: f.ffuFirstSweep } : {}),

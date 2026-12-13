@@ -2063,7 +2063,9 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
     // leases another free slot, so two checkouts never share one target; with none free, a slot of its own with no work
     // switches, as before.
     const held = heldSlots(st, d.session);
-    const mine = o.branch ? held.find((s) => s.branch === o.branch) : held[0];
+    // w5616 (lease stage 3): a slot the daemon took for this worker as it started has no branch; the worker's first take --branch
+    // switches that one (when it holds no work) rather than leasing a second slot beside it.
+    const mine = o.branch ? (held.find((s) => s.branch === o.branch) ?? held.find((s) => !s.branch && !checkoutWork(d, s.id))) : held[0];
     // w7295: a slot a sweep freed from this session and nobody took since is given back as it was left, with the changes written
     // there since (w7254 wrote its docs into slot3 after a sweep freed it, and its own take reset them onto a rescue branch).
     const freed = mine || held.length >= FFU_SLOTS_PER_WORKER ? undefined : st.slots.find((s) => !s.holder && s.freedFrom === d.session && (!o.branch || s.branch === o.branch));
@@ -2456,6 +2458,106 @@ export const EXIT_MEDIUM_REFUSED = 5;
 export const slotCargoHome = (d: Pick<FfuSlotDeps, 'cargoHome' | 'medium'>) => (d.medium ? undefined : d.cargoHome);
 /** w5616: what the daemon sets in its agents' environment ("on": ask the daemon) and in its own run of this file ("run"), under daemon.json `ffuSlotLease` "on". */
 export const FFU_SLOT_LEASE_VAR = 'FF_FFU_SLOT_LEASE';
+/**
+ * w5616 (lease stage 3): daemon.json `ffuSlotLease` runs the lease: "on", or "start", which also has the daemon take an ffu slot
+ * for an ffu request's worker before its agent starts (machine/daemon.ts leaseAtStart).
+ */
+export const ffuLeaseOn = (v: unknown): boolean => v === 'on' || v === 'start';
+
+/** w5616 (lease stage 3): how long a worker's start waits for the daemon's take of its ffu slot; past it the take goes on, and the agent starts. */
+export const LEASE_AT_START_BOUND_MS = 2 * 60_000;
+
+/**
+ * w5616 (lease stage 3, lothsahn on r406: "Lease one ffu slot to an FFU worker when it starts, writable by that worker
+ * only"): the daemon's take of an ffu slot for an ffu request's worker as its agent starts, under daemon.json `ffuSlotLease`
+ * "start" (machine/daemon.ts leaseAtStart). Takes nothing when the session holds a slot already (a resumed worker). Waits at
+ * most `boundMs`; a take still running then goes on (it ends holding the slot, which the worker's own take then finds). Never
+ * throws: a start is never refused for it. Answers the note the agent's first message carries, or none.
+ * Review w9084 L4: `branch` is the branch this worker last had a slot on (lastBranchOf), taken on it so its warm slot comes back.
+ * Review w9084 L2: `taken` hears of the slot the take got, within the bound or after it, so a start refused later gives it back.
+ */
+export async function leaseAtStart(o: {
+  held: () => string[];
+  take: (branch?: string) => Promise<{ code: number; slot?: string; say: string }>;
+  branch?: string;
+  taken?: (slot: string) => void;
+  boundMs: number;
+  log: (line: string) => void;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<string | undefined> {
+  let held: string[];
+  try {
+    held = o.held();
+  } catch (e) {
+    o.log(`ffu slots: start lease: could not read the slot table (${(e as Error).message}): took nothing`);
+    return undefined;
+  }
+  if (held.length) return undefined;
+  const pending = o
+    .take(o.branch)
+    .catch((e: unknown) => ({ code: -1, say: (e as Error).message }) as { code: number; slot?: string; say: string })
+    .then((a) => {
+      if (a.code === 0 && a.slot) o.taken?.(a.slot);
+      return a;
+    });
+  const r = await Promise.race([pending, (o.sleep ?? ((ms) => new Promise<void>((res) => setTimeout(res, ms).unref())))(o.boundMs).then(() => undefined)]);
+  const setUp = 'eval "$(ffu-slot take --branch <your branch>)"';
+  if (r === undefined) {
+    void pending.then((a) => o.log(`ffu slots: start lease finished after the agent started: exit ${a.code}${a.slot ? `, ${a.slot}` : ''}`));
+    return `[FF Factory] This request is in the ffu repo, so this computer's daemon is taking an ffu slot for you (w5616: one per ffu worker, taken as it starts); it was not done when you started. ${setUp} waits for it and sets it up on your branch.`;
+  }
+  if (r.code === 0 && r.slot)
+    return `[FF Factory] This request is in the ffu repo, so this computer's daemon leased you ffu slot ${r.slot}${o.branch ? ` on ${o.branch}, the branch you last had a slot on,` : ''} as you started (w5616: one per ffu worker). ${setUp} switches that slot to your branch and gives you its environment (FFU_DIR, CARGO_TARGET_DIR); it takes no second slot. \`ffu-slot release\` gives it back.`;
+  if (r.code === 4)
+    return `[FF Factory] This request is in the ffu repo, but no ffu slot was free on this computer as you started (w5616). eval "$(ffu-slot take --wait 9 --branch <your branch>)" waits for one.`;
+  o.log(`ffu slots: start lease: take answered exit ${r.code}: ${r.say.trim().split('\n').pop()?.slice(0, 300) ?? ''}`);
+  return undefined;
+}
+/**
+ * Review w9084 L4: the branch session `session` last had an ffu slot on, read from a free slot it held last (`lastHolder`; the
+ * most recently used first), so the take at its start brings its warm slot back on that branch. None: it never had one, or
+ * another worker holds that slot now.
+ */
+export function lastBranchOf(st: Pick<FfuSlotState, 'slots'>, session: string): string | undefined {
+  const used = (s: FfuSlot) => Date.parse(s.usedAt ?? s.takenAt ?? '') || 0;
+  return st.slots
+    .filter((s) => !s.holder && s.lastHolder === session && !!s.branch)
+    .sort((a, b) => used(b) - used(a))[0]?.branch;
+}
+
+/**
+ * Review w9084 L1: whether the daemon takes an ffu slot as this agent starts (machine/daemon.ts, `send`): an ffu request's
+ * worker (spec.ffuWorker, set by the portal) in a sandbox, under daemon.json `ffuSlotLease` "start", not already running.
+ */
+export const wantsLeaseAtStart = (spec: { sandbox?: string; ffuWorker?: boolean }, setting: unknown, live: boolean): boolean =>
+  !!spec.sandbox && !!spec.ffuWorker && setting === 'start' && !live;
+
+/**
+ * Review w9084 L2: the slot a start's lease took, given back (`release`) when that start is refused, whichever comes first:
+ * the take's answer (within the bound or after it) or the refusal.
+ */
+export function startLease(release: (slot: string) => void): { taken: (slot: string) => void; refused: () => void } {
+  let slot: string | undefined;
+  let no = false;
+  const settle = () => {
+    if (slot && no) {
+      const s = slot;
+      slot = undefined;
+      release(s);
+    }
+  };
+  return {
+    taken: (s) => {
+      slot = s;
+      settle();
+    },
+    refused: () => {
+      no = true;
+      settle();
+    },
+  };
+}
+
 /** w5616: a slot's own CARGO_HOME under the lease, beside its checkout and target; the daemon seeds it from the machine's (seedCargoHome). */
 export const slotLeaseCargoHome = (root: string, id: string) => path.join(slotDir(root, id), 'cargo');
 /** The CARGO_HOME `take` and `where` export for slot `id`: under the lease the slot's own, else slotCargoHome's (none for a Medium agent). */

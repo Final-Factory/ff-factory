@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { readToken, rootEnv, withRootDefaults } from '../machine/daemon.ts';
 import { workerToolCacheEnv } from '../machine/sharedCaches.ts';
@@ -1511,9 +1512,9 @@ test('w5616: worker update --slot-claude-home writes slotClaudeHome to daemon.js
 test('w5616: worker update --ffu-slot-lease writes ffuSlotLease to daemon.json on every OS; unset carries it; anything but off or on is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-fsl-${process.pid}`);
   const l = layoutOf(root);
-  const written = (config: Record<string, unknown>, f: { ffuSlotLease?: 'off' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const written = (config: Record<string, unknown>, f: { ffuSlotLease?: 'off' | 'on' | 'start' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
   assert.equal('ffuSlotLease' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
-  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuSlotLease: m }, p).ffuSlotLease, m, `${p} ${m}`);
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'on', 'start'] as const) assert.equal(written(BEAST_CONFIG, { ffuSlotLease: m }, p).ffuSlotLease, m, `${p} ${m}`);
   const had = { ...BEAST_CONFIG, ffuSlotLease: 'on' };
   assert.equal(written(had, {}).ffuSlotLease, 'on', 'unset carries it');
   assert.equal(written(had, { ffuSlotLease: 'off' }).ffuSlotLease, 'off', 'the way back replaces it');
@@ -1521,8 +1522,21 @@ test('w5616: worker update --ffu-slot-lease writes ffuSlotLease to daemon.json o
   assert.equal(applyFfuSlotLease(cfg, undefined), cfg, 'unset: the very config');
   assert.deepEqual(applyFfuSlotLease(cfg, 'on'), { a: 1, ffuSlotLease: 'on' });
   assert.equal(ffuSlotLeaseFlag(undefined), undefined);
-  for (const m of ['off', 'on']) assert.equal(ffuSlotLeaseFlag(m), m);
-  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuSlotLeaseFlag(bad), /--ffu-slot-lease is off or on/);
+  for (const m of ['off', 'on', 'start']) assert.equal(ffuSlotLeaseFlag(m), m);
+  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuSlotLeaseFlag(bad), /--ffu-slot-lease is off, on or start/);
+});
+
+test('review w9084 L5: install.sh and install.ps1 take the same --ffu-slot-lease values as worker update', () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const sh = fs.readFileSync(path.join(dir, 'worker', 'install.sh'), 'utf8');
+  const ps = fs.readFileSync(path.join(dir, 'worker', 'install.ps1'), 'utf8');
+  const shSet = /--ffu-slot-lease\) case "\$\{2:-\}" in ([a-z|]+)\)/.exec(sh)?.[1]?.split('|');
+  const psSet = /\[ValidateSet\(([^)]*)\)\]\[string\]\$FfuSlotLease/.exec(ps)?.[1]?.split(',').map((v) => v.trim().replace(/'/g, ''));
+  for (const [name, set] of [['install.sh', shSet], ['install.ps1', psSet]] as const) {
+    assert.ok(set, `${name}: the --ffu-slot-lease check is found`);
+    assert.deepEqual([...set].sort(), ['off', 'on', 'start'], name);
+    for (const m of set) assert.equal(ffuSlotLeaseFlag(m), m, `${name} ${m}: worker update takes it too`);
+  }
 });
 
 test('w8814: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off or on is refused', () => {

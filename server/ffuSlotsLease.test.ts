@@ -299,3 +299,20 @@ test('w6044: the ffu-slots scope takes a released slot whole on a low pass, at o
   assert.deepEqual(ffuItems(root, hourly), ['ffu-sandboxes/slot6/target']);
   assert.match(hourly.items[0].why, /nothing in it was written for 7 days; taken first in the pass \(w6044\)/);
 });
+
+test("w5616 stage 3: the slot the daemon took as the worker started (no branch) is the one its first take --branch switches; one with work is not", (t) => {
+  const { root, remote } = world(t);
+  const a = deps(root, 'aaaa1111', { max: 4 });
+  // the daemon's take at the start: no branch (ffuSlots.ts leaseAtStart, `{ cmd: 'take' }`)
+  assert.equal(takeSlot(a, { remote }), 'slot1');
+  assert.equal(readSlotState(root).slots.find((s) => s.id === 'slot1')?.branch, undefined, 'taken on no branch');
+  assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1', 'switched to the branch, not a second slot beside it');
+  assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], slotCheckout(root, 'slot1')), 'feat');
+  assert.equal(readSlotState(root).slots.filter((s) => s.holder === 'aaaa1111').length, 1);
+
+  const b = deps(root, 'bbbb2222', { max: 4 });
+  assert.equal(takeSlot(b, { remote }), 'slot2');
+  fs.writeFileSync(path.join(slotCheckout(root, 'slot2'), 'note.rs'), '// written before any branch\n');
+  assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot3', 'a branchless slot holding work is left as it is');
+  assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot2'), 'note.rs')));
+});

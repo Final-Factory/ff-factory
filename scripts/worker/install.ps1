@@ -120,7 +120,7 @@
   With -Update (w5616: lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker
   only): set daemon.json's ffuSlotLease, as ops_worker machine_update ffu_slot_lease does, every OS. on: ffu-slot take and
   release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each
-  slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
+  slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
   the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER FfuCacheShare
   With -Update (w8814, a prototype on LothDesktop only): set daemon.json's ffuCacheShare, as ops_worker machine_update
@@ -283,7 +283,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
-    [ValidateSet('off', 'on')][string]$FfuSlotLease,
+    [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
     [ValidateSet('off', 'on')][string]$FfuCacheShare,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,

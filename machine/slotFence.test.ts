@@ -97,6 +97,20 @@ test("slotWriteSet: nightly-history only for a slot whose session works a nightl
   assert.deepEqual(slotWriteSet({ root, sandbox: '../x', nightly: true }), [], 'a bad id still gets nothing');
 });
 
+test("slotWriteSet: the ffu slots its sessions hold, each its own folder, and nothing for a name that is no slot (w5616 lease stage 3)", () => {
+  const root = '/w';
+  const slot = (s: string) => path.join(path.resolve(root), 'ffu-sandboxes', s);
+  const set = slotWriteSet({ root, sandbox: 'slot2', ffuSlots: ['slot1', 'slot12'] });
+  assert.ok(set.includes(slot('slot1')) && set.includes(slot('slot12')), 'each held slot');
+  const top = path.join(path.resolve(root), 'ffu-sandboxes');
+  // the build gate's claims folder (ffu-sandboxes/build-gate/claims/<slot>) is in every set; nothing else of ffu-sandboxes is, unless held
+  const inTop = (l: string[]) => l.filter((d) => d === top || path.dirname(d) === top);
+  assert.deepEqual(inTop(set), [slot('slot1'), slot('slot12')], 'never the folder of every slot');
+  assert.deepEqual(inTop(slotWriteSet({ root, sandbox: 'slot2' })), [], 'none held: none');
+  for (const bad of ['', '..', 'repo', 'slot1/../repo', 'slots.json', 'slot1234']) assert.deepEqual(inTop(slotWriteSet({ root, sandbox: 'slot2', ffuSlots: [bad] })), [], bad);
+  assert.deepEqual(slotWriteSet({ root, sandbox: '../x', ffuSlots: ['slot1'] }), [], 'a bad sandbox id still gets nothing');
+});
+
 test('slotFenceWatched: every open root folder but the sandboxes and those locked already', () => {
   const root = '/w';
   const all = slotFenceWatched({ root, appDir: '/w/daemon' }).map((d) => path.basename(d));
