@@ -7,7 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { Auth, HUB_PROJECT, portalRole } from './auth.ts';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w8944-'));
+const tmp = (t: { after: (fn: () => void) => void }) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8944-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  return dir;
+};
 const PW = 'correct horse battery staple';
 type Raw = { username: string; role?: string; admin?: boolean; portal?: string; projects?: Record<string, string> };
 const raw = (dir: string, file: string) => (fs.existsSync(path.join(dir, file)) ? (JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')) as Raw[]) : []);
@@ -21,8 +25,8 @@ test('portalRole: the admin always; else the written grant; else (before the mig
   assert.equal(portalRole({ projects: { wingman: 'owner' } }), 'none');
 });
 
-test('the migration gives every Final Factory owner the portal grant, once, and nobody else', async () => {
-  const dir = tmp();
+test('the migration gives every Final Factory owner the portal grant, once, and nobody else', async (t) => {
+  const dir = tmp(t);
   // users.json as w8913 wrote it: Ben the admin, Lothsahn and Rik owners of Final Factory, Mem a member; Sam of Wingman only.
   fs.writeFileSync(
     path.join(dir, 'users.json'),
@@ -67,8 +71,8 @@ test('the migration gives every Final Factory owner the portal grant, once, and 
   assert.throws(() => auth.setGrants('mem', { portal: 'yes' as unknown as boolean }), /portal is true or false/);
 });
 
-test("a new login holds the portal grant only when given, or as the portal's first login", async () => {
-  const dir = tmp();
+test("a new login holds the portal grant only when given, or as the portal's first login", async (t) => {
+  const dir = tmp(t);
   const auth = new Auth(dir, { trustProxy: false });
   await auth.setUser('first', PW);
   await auth.setUser('owner2', PW, { role: 'owner' });
@@ -77,8 +81,8 @@ test("a new login holds the portal grant only when given, or as the portal's fir
   assert.equal(auth.writeExplicitPortal(), false, 'new logins are written with it');
 });
 
-test('a cell knows no portal grant: its owners are its project\'s', async () => {
-  const dir = tmp();
+test('a cell knows no portal grant: its owners are its project\'s', async (t) => {
+  const dir = tmp(t);
   const hub = new Auth(dir, { trustProxy: false });
   await hub.setUser('ben', PW, {}, { admin: true });
   await hub.setUser('sam', PW, {}, { projects: { wingman: 'owner' } });
