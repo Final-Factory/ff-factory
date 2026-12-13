@@ -19,7 +19,7 @@ import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
 import { healKeep } from '../shared/machineStandard.ts';
-import { healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyRustBuildJobs, rustBuildJobsFlag, healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -813,6 +813,34 @@ test('w5554: --worker-caps takes off, warn or enforce and refuses anything else,
   const none = path.join(os.tmpdir(), `ffw-caps-none-${process.pid}`);
   await assert.rejects(main(['update', '--root', none, '--worker-caps', 'maybe']), /--worker-caps is off, warn or enforce, not "maybe"/);
   await assert.rejects(main(['update', '--root', none, '--worker-caps']), /--worker-caps is off, warn or enforce/);
+  assert.equal(fs.existsSync(none), false);
+});
+
+test('w5768: worker update --rust-build-jobs writes n to daemon.json as rustBuildJobs, 0 deletes it; unset carries it', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-rustjobs-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { rustBuildJobs?: number }) => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, 'linux'), l, 'beast', undefined);
+  assert.equal('rustBuildJobs' in written(BEAST_CONFIG, {}), false, 'no key unless asked: the default is unset');
+  assert.equal(written(BEAST_CONFIG, { rustBuildJobs: 12 }).rustBuildJobs, 12);
+  const had = { ...BEAST_CONFIG, rustBuildJobs: 12 };
+  assert.equal(written(had, {}).rustBuildJobs, 12, 'unset carries it');
+  assert.equal(written(had, { rustBuildJobs: 8 }).rustBuildJobs, 8, 'the number replaces it');
+  assert.equal('rustBuildJobs' in written(had, { rustBuildJobs: 0 }), false, '0 deletes the key');
+  assert.deepEqual(written(had, { rustBuildJobs: 0 }).protectedPaths, BEAST_CONFIG.protectedPaths, 'the other settings are carried');
+  const cfg = { a: 1 };
+  assert.equal(applyRustBuildJobs(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyRustBuildJobs({ a: 1, rustBuildJobs: 4 }, 0), { a: 1 });
+  assert.deepEqual(applyRustBuildJobs({ a: 1 }, 0), { a: 1 }, '0 on a config without the key changes nothing');
+});
+
+test('w5768: --rust-build-jobs takes 0 to 256 and refuses anything else, before the update touches anything', async () => {
+  assert.deepEqual(parseArgs(['update', '--root', '/r', '--rust-build-jobs', '12']).opts, { root: '/r', 'rust-build-jobs': '12' });
+  assert.equal(rustBuildJobsFlag(undefined), undefined);
+  for (const [v, n] of [['1', 1], ['12', 12], ['256', 256], ['0', 0]] as const) assert.equal(rustBuildJobsFlag(v), n);
+  for (const bad of ['', '257', '-1', '1.5', 'twelve', '1e1', ' 12', '1000']) assert.throws(() => rustBuildJobsFlag(bad), /--rust-build-jobs is a whole number from 1 to 256, or 0 to clear/, bad);
+  const none = path.join(os.tmpdir(), `ffw-rustjobs-none-${process.pid}`);
+  await assert.rejects(main(['update', '--root', none, '--rust-build-jobs', '999']), /--rust-build-jobs is a whole number from 1 to 256, or 0 to clear, not "999"/);
+  await assert.rejects(main(['update', '--root', none, '--rust-build-jobs']), /--rust-build-jobs is a whole number from 1 to 256/);
   assert.equal(fs.existsSync(none), false);
 });
 

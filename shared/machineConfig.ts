@@ -53,6 +53,8 @@ export const DAEMON_CHOICE_KEYS = [
   'unityPath',
   'unityMcpServer',
   'unitySlotsDir',
+  // w5768: the machine's cap on parallel rustc and linker jobs (unset on all but the machine its memory limits).
+  'rustBuildJobs',
   // w7745 (w7780 review F1): the switches an explicit flag holds below the machine standard, kept by the file too.
   'machineStandardKeep',
 ] as const;
