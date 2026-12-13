@@ -843,7 +843,7 @@ test('w1597: a worker asks with questions: refused with a path, a PR list or no 
   chat(BEN).lastFrom = 'human';
   // w6813: the orchestrator's reworded ask_person copy of the card's question is refused once (lothsahn: "I've answered all
   // the cards but many were duplicates"); the same call again goes through, for a question that really is another.
-  const reworded = { question: 'w1 asks: do you want the vision change shipped with this update?', options: [{ label: 'Put it in', description: 'The speed-up ships with this update.', recommended: true }, { label: 'Leave it out', description: 'The speed-up waits for a later update.' }], request: 'w1', no_previews: 'a yes or no on code' };
+  const reworded = { question: 'w1 (pre-1.0 release picks) asks: do you want the vision change shipped with this update?', options: [{ label: 'Put it in', description: 'The speed-up ships with this update.', recommended: true }, { label: 'Leave it out', description: 'The speed-up waits for a later update.' }], request: 'w1', no_previews: 'a yes or no on code' };
   const copy = await call(ben, 'ask_person', { about: ABOUT, ...reworded });
   assert.equal(copy.isError, true, copy.text);
   assert.match(copy.text, /Not asked: Ben already has this as a card\. w1's \[needs you\] \(raised \d\d:\d\d UTC\) shows on their Waiting tab/);
