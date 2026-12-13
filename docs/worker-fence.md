@@ -1680,7 +1680,9 @@ then:
   write its own config (a guess: it may fail to start); the way back is `slot_fence off`.
 - **The mailbox folders are the daemon's own.** `installShellGroups` (`zsh`, `shell-groups`) and the procs broker
   (`procs`) make them with `ensureOwnDir`, and write each zsh file to a new name renamed in, so a link a slot planted
-  there before `on` is replaced, not written through (review w9115 R2).
+  there before `on` is replaced, not written through (review w9115 R2). At each daemon start `zsh` keeps only its five
+  files, each written new and renamed in even when its text is equal (review w9118 R2′): a `.zshenv.zwc`, which zsh loads
+  in place of `.zshenv` when it is newer, is removed, and so is a hard link at `.zshenv` to a file in a slot's own folder.
 - **`on` with nothing under it.** With the write lock (Linux) or the worker fence (macOS) off, `on` enforces nothing;
   the daemon logs that once (review w9113 N5).
 - **Temp root.** The sessions' temp folders are found under `agentTempRoot(tempDir)`, the system temp when `tempDir` is

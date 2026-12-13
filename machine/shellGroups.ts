@@ -88,6 +88,9 @@ const stubText = (name: string) => `# FF Factory (w5401): the person's own ${nam
  * file a slot planted at either (every slot could write the mailbox before the slot fence was on) is replaced, not followed
  * (ownDir.ts ensureOwnDir), so `.zshenv`, which every agent's zsh sources, is never written into a folder a slot holds; a
  * planted `.tmp` is removed and the temp made new (`wx`), and a link at a file's own name is replaced by the rename.
+ * Review w9118 R2′: what a slot planted inside `zsh` goes too. Every entry but the five files is removed (a `.zshenv.zwc`,
+ * which zsh loads in place of `.zshenv` when it is newer), and each file is written new and renamed in every time, never
+ * kept for equal text: a hard link to a file in the slot's own folder would keep its text equal until `on`, then change.
  */
 export function installShellGroups(slots: string): void {
   const z = shellZdotdir(slots);
@@ -96,10 +99,11 @@ export function installShellGroups(slots: string): void {
   ensureOwnDir(z);
   ensureOwnDir(g);
   const files: [string, string][] = [['.zshenv', zshenvText(g)], ...['.zprofile', '.zshrc', '.zlogin', '.zlogout'].map((n): [string, string] => [n, stubText(n)])];
+  const keep = new Set(files.map(([n]) => n));
+  // rmSync removes a link, never what it leads to.
+  for (const n of fs.readdirSync(z)) if (!keep.has(n)) fs.rmSync(path.join(z, n), { force: true, recursive: true });
   for (const [name, text] of files) {
     const f = path.join(z, name);
-    const st = fs.lstatSync(f, { throwIfNoEntry: false });
-    if (st?.isFile() && fs.readFileSync(f, 'utf8') === text) continue;
     fs.rmSync(`${f}.tmp`, { force: true, recursive: true });
     fs.writeFileSync(`${f}.tmp`, text, { flag: 'wx' });
     fs.renameSync(`${f}.tmp`, f);

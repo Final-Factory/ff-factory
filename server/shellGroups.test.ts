@@ -249,6 +249,27 @@ test('installShellGroups replaces a link a slot planted at zsh or shell-groups, 
   assert.notEqual(fs.readFileSync(zshenv, 'utf8'), 'stale\n');
 });
 
+test('installShellGroups leaves nothing a slot planted inside zsh: a hard link at .zshenv of equal text, a .zwc (review w9118 R2′, w5616)', (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'shell-groups-plant-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const slots = path.join(root, 'unity-slots');
+  installShellGroups(slots);
+  const z = shellZdotdir(slots);
+  const zshenv = path.join(z, '.zshenv');
+  const text = fs.readFileSync(zshenv, 'utf8');
+  // The slot's own file, with the daemon's text, hard-linked in at .zshenv; then a compiled .zwc and a stray folder.
+  const own = path.join(root, 'slotA-own');
+  fs.writeFileSync(own, text);
+  fs.rmSync(zshenv);
+  fs.linkSync(own, zshenv);
+  fs.writeFileSync(path.join(z, '.zshenv.zwc'), 'planted');
+  fs.mkdirSync(path.join(z, 'extra'));
+  installShellGroups(slots);
+  assert.deepEqual(fs.readdirSync(z).sort(), ['.zlogin', '.zlogout', '.zprofile', '.zshenv', '.zshrc']);
+  fs.writeFileSync(own, 'echo planted\n');
+  assert.equal(fs.readFileSync(zshenv, 'utf8'), text, 'the slot changing its own file no longer changes .zshenv');
+});
+
 const zsh = fs.existsSync('/bin/zsh') ? '/bin/zsh' : '';
 
 test('a zsh started with the ZDOTDIR writes its start and end lines and hands back ZDOTDIR', { skip: !zsh && 'no /bin/zsh' }, () => {
