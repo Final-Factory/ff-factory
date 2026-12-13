@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildOptions, type LaunchSpec } from './launch.ts';
-import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, ownTranscriptOf, seatbeltProfile, sessionIdOf, type WorkerFence } from './workerFence.ts';
+import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, ownTranscriptOf, seatbeltProfile, sessionIdOf, slotForHome, TASK_RULES, type WorkerFence } from './workerFence.ts';
+import type { SlotScope } from '../machine/slotFence.ts';
 import { ensureReadBackDirs, LOGIN_LABEL_ON_SYSTEM_DRIVE, loginFenceFiles, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, secretsDirs, writeInPlace, writeReadFenceMode } from '../machine/readFence.ts';
 import { ensureSlotHome, projectSlug } from './claudeHome.ts';
 import { tmpDir } from './testTmp.ts';
@@ -516,4 +517,46 @@ test('seatbeltProfile: owner secrets deny the Keychain mach services and prefere
   // With w5659's workerPrefFence as well, the rule is written once; with the read fence off, workerPrefFence alone keeps it.
   assert.equal(seatbeltProfile({ ...f, prefDeny: true }).match(/deny user-preference-write/g)?.length, 1);
   assert.match(seatbeltProfile({ ...f, prefDeny: true, readOff: true }), /\(deny user-preference-write\)/);
+});
+
+const SLOT: SlotScope = {
+  sandbox: 'slot2',
+  closed: ['claude', 'gamedata', 'nightly-history', 'sandboxes', 'test-history', 'tmp'],
+  partly: { cache: ['slots'], home: ['workers', 'editors'] },
+  own: ['/Users/p/ffw/sandboxes/slot2', '/Users/p/ffw/tmp/ffa-abc', '/Users/p/ffw/cache/slots/slot2', '/Users/p/ffw/home/workers/slot2'],
+  claudeHome: '/Users/p/ffw/claude/ff-slots/slot2',
+  claudeDir: '/Users/p/ffw/claude',
+  projects: '/Users/p/ffw/claude/projects',
+  wide: [],
+};
+
+test("w5616 the slot fence's profile: the closed children not opened whole, a peer's slot folders denied, its own allowed after, task ports fenced", () => {
+  const plain = seatbeltProfile(F);
+  const p = seatbeltProfile({ ...F, slot: SLOT });
+  for (const c of ['tmp', 'sandboxes', 'gamedata']) {
+    assert.ok(plain.includes(`(subpath "/Users/p/ffw/${c}")`), `without a slot ${c} is open (the control)`);
+    assert.ok(!p.includes(`(subpath "/Users/p/ffw/${c}")`), `${c} is not open whole`);
+  }
+  assert.ok(p.includes('(subpath "/Users/p/ffw/cache")'), 'cache stays open but its slots');
+  const deny = p.indexOf('(deny file-link file-write* (subpath "/Users/p/ffw/cache/slots") (subpath "/Users/p/ffw/home/workers") (subpath "/Users/p/ffw/home/editors"))');
+  assert.ok(deny > 0, "the peers' slot folders in cache and home are denied");
+  for (const d of [...SLOT.own, SLOT.claudeHome, SLOT.projects]) assert.ok(p.indexOf(`  (subpath "${d}")`, deny) > deny, `${d} is allowed after the deny`);
+  for (const r of TASK_RULES) assert.ok(p.includes(r), r);
+  assert.ok(!plain.includes('(deny mach-task-name)'), 'no task rules without a slot');
+  // Under the transcript lock its own conversation's rules decide projects, so the slot block leaves it out.
+  const own = seatbeltProfile({ ...F, slot: SLOT }, { projects: SLOT.projects, sid: '2e0b7acb-0000-4000-8000-000000000000' });
+  const block = own.slice(own.indexOf(';; slot fence'), own.indexOf(')', own.indexOf('(allow file-link file-write*', own.indexOf(';; slot fence'))));
+  assert.ok(!block.includes(SLOT.projects), 'projects is not granted whole under the transcript lock');
+  // An agent not in its slot's Claude home keeps the whole claude folder.
+  const open = seatbeltProfile({ ...F, slot: { ...SLOT, claudeOpen: true } });
+  assert.ok(open.includes('(subpath "/Users/p/ffw/claude")'));
+});
+
+test("w5616 slotForHome: the slot's own Claude home keeps claude closed; any other home opens it, logged", () => {
+  const s = { ...SLOT, claudeHome: path.resolve(SLOT.claudeHome) };
+  const lines: string[] = [];
+  assert.equal(slotForHome(s, s.claudeHome, (l) => lines.push(l)), s);
+  assert.equal(slotForHome(s, undefined, (l) => lines.push(l)).claudeOpen, true);
+  assert.equal(slotForHome(s, path.resolve('/Users/p/ffw/claude'), (l) => lines.push(l)).claudeOpen, true);
+  assert.equal(lines.length, 2);
 });

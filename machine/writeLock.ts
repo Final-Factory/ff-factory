@@ -18,6 +18,7 @@ import { STORE_CHILD } from './storeLock.ts';
 import { fencedDenyTcpText } from './compileCachePorts.ts';
 import { sessionIdOf } from '../server/workerFence.ts';
 import { TRANSCRIPTS, finishNewTranscripts, linkTranscripts, ownTranscriptArgs } from './transcriptLock.ts';
+import type { SlotScope } from './slotFence.ts';
 
 /** The launcher beside this file. */
 export const FF_LANDLOCK = path.join(import.meta.dirname, 'ff-landlock.py');
@@ -74,6 +75,13 @@ export interface WriteLockPaths {
    * not writable (the daemon makes the workers' own beforehand, makeSharedLockDirs).
    */
   sharedLock?: boolean;
+  /**
+   * w5616: slot fence "on", one sandbox agent's per-slot grants (machine/slotFence.ts slotScope). Its closed children are not
+   * opened, its partly-open ones are opened child by child less each slot's folder (`--rw-children`, merged with the shared
+   * lock's), and the slot's own folders and Claude home are opened. A launch in another Claude home gets `claude` whole
+   * (writeLockSpawner `slotClaude`).
+   */
+  slot?: SlotScope;
 }
 
 /**
@@ -98,8 +106,18 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
   const except = new Set<string>(LOCKED_CHILDREN);
   if (path.dirname(app) === root) except.add(path.basename(app));
   if (p.lockStore) except.add(STORE_CHILD);
-  const parents = p.sharedLock ? sharedLockParents() : new Map<string, Set<string>>();
+  const parents = new Map([...(p.sharedLock ? sharedLockParents() : new Map<string, Set<string>>())].map(([k, v]) => [k, new Set(v)]));
   if (p.sharedLock) for (const c of ['players', 'seed', ...[...parents.keys()].filter((k) => !k.includes('/'))]) except.add(c);
+  // w5616: slot fence "on": the closed children stay shut, and the partly-open ones open child by child less each slot's
+  // folder (the same --rw-children rule as the shared lock's parents, their except lists merged).
+  if (p.slot) {
+    for (const c of p.slot.closed) except.add(c);
+    for (const [c, names] of Object.entries(p.slot.partly)) {
+      if (!openChildren(root, p.workFolders ?? [], LOCKED_CHILDREN).includes(c)) continue;
+      except.add(c);
+      parents.set(c, new Set([...(parents.get(c) ?? []), ...names]));
+    }
+  }
   // /dev: null, tty, shm, the GPU. /proc: a process's own oom_score_adj (Unity sets it); file modes still decide the rest.
   const args = ['--rw', '/dev', '--rw', '/proc'];
   // Only the root's folders workers write (w5569, as Windows since w5539): a portal, an instances folder or any new root
@@ -115,6 +133,12 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
   // w5702: off, the transcripts folder is open whole, and made ahead (makeOpenRootChildren) even before any `on`, so a
   // claude locked before the switch keeps its own transcript once the switch moves them there (w5718's review).
   if (!p.transcriptLock) args.push('--rw', path.join(root, TRANSCRIPTS));
+  // w5616: the slot's own folders and Claude home; with no transcript lock, its transcripts in the shared home's `projects`
+  // (under the lock, its own conversation's rules: writeLockSpawner).
+  if (p.slot) {
+    for (const d of [...p.slot.own, p.slot.claudeHome]) args.push('--rw', d);
+    if (!p.transcriptLock) args.push('--rw', p.slot.projects);
+  }
   // w5899: a grant over a locked folder would open it (tools-medium/shims is first on every agent's PATH).
   const locked = [...except].map((c) => path.join(root, c));
   const opens = (e: string) => locked.find((l) => l === path.resolve(e) || l.startsWith(path.resolve(e) + path.sep) || path.resolve(e).startsWith(l + path.sep));
@@ -175,20 +199,32 @@ export const pathDisplay = (d: string | undefined) => (d && /^:\d+(?:\.0)?$/.tes
  */
 export const AGENT_SCOPE_ARGS = ['--scope-abstract-unix'];
 
-export function writeLockSpawner(args: string[], o: { python?: string; script?: string; transcripts?: string; log?: (line: string) => void } = {}) {
+/**
+ * w5616: slot fence "on", a launch's Claude home. Its slot's own home: nothing more (writeLockArgs opened it). Any other (the
+ * shared home, a slot home not ready, server/claudeHome.ts agentClaudeEnv): `claude` is opened whole for it, logged, so the
+ * agent is never cut off from the home it was given.
+ */
+export function slotClaudeArgs(c: { sandbox: string; claudeHome: string; claudeDir: string }, home: string | undefined, log: (line: string) => void): string[] {
+  if (home && path.isAbsolute(home) && path.resolve(home) === path.resolve(c.claudeHome)) return [];
+  log(`slot fence: slot ${c.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${c.claudeHome}): ${c.claudeDir} stays open to it`);
+  return ['--rw', c.claudeDir];
+}
+
+export function writeLockSpawner(args: string[], o: { python?: string; script?: string; transcripts?: string; log?: (line: string) => void; slotClaude?: { sandbox: string; claudeHome: string; claudeDir: string } } = {}) {
   const log = o.log ?? ((l: string) => console.warn(l));
   return (s: SpawnOptions): SpawnedProcess => {
     const display = pathDisplay(s.env.DISPLAY);
     const own = o.transcripts ? transcriptRules(o.transcripts, s, log) : undefined;
-    for (let i = 0; i < args.length - 1; i++) {
+    const lockArgs = o.slotClaude ? [...args, ...slotClaudeArgs(o.slotClaude, s.env.CLAUDE_CONFIG_DIR, log)] : args;
+    for (let i = 0; i < lockArgs.length - 1; i++) {
       try {
-        if (args[i] === '--sock') fs.mkdirSync(args[i + 1], { recursive: true, mode: 0o700 });
-        else if ((args[i] === '--rw' || args[i] === '--rw-nofollow') && path.basename(args[i + 1]) === DOTNET_DIR) makeDotnetShm(args[i + 1]);
+        if (lockArgs[i] === '--sock') fs.mkdirSync(lockArgs[i + 1], { recursive: true, mode: 0o700 });
+        else if ((lockArgs[i] === '--rw' || lockArgs[i] === '--rw-nofollow') && path.basename(lockArgs[i + 1]) === DOTNET_DIR) makeDotnetShm(lockArgs[i + 1]);
       } catch {
         /* the rule is skipped and the write refused: the agent says so */
       }
     }
-    const child = spawn(o.python ?? 'python3', [o.script ?? FF_LANDLOCK, ...args, ...AGENT_SCOPE_ARGS, ...(own?.args ?? []), '--', s.command, ...s.args], {
+    const child = spawn(o.python ?? 'python3', [o.script ?? FF_LANDLOCK, ...lockArgs, ...AGENT_SCOPE_ARGS, ...(own?.args ?? []), '--', s.command, ...s.args], {
       cwd: s.cwd,
       env: display === s.env.DISPLAY ? s.env : { ...s.env, DISPLAY: display },
       signal: s.signal,

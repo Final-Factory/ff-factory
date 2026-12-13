@@ -40,18 +40,18 @@ export function slotFenceSetting(v: unknown): SlotFenceSetting {
   return v === 'warn' || v === 'on' ? v : 'off';
 }
 
-/** What this build runs for the asked setting: "on" is not built yet and runs as "warn"; Windows runs nothing (macOS and Linux only). */
-export function slotFenceMode(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): 'off' | 'warn' {
+/** What this build runs for the asked setting: Windows runs nothing (macOS and Linux only). */
+export function slotFenceMode(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): SlotFenceSetting {
   if (asked === 'off' || platform === 'win32') return 'off';
-  return 'warn';
+  return asked;
 }
 
 /** The daemon's start line for the setting; undefined when off. */
 export function slotFenceLine(asked: SlotFenceSetting, platform: NodeJS.Platform = process.platform): string | undefined {
   if (asked === 'off') return undefined;
   if (platform === 'win32') return `slot fence: ${asked} asked, but the per-slot fence is macOS and Linux only (Windows has none); nothing is watched`;
-  const held = asked === 'on' ? 'on asked, but the enforcing fence is not built yet (a later change of w5616), so it runs as warn: ' : 'warn only (w5616): ';
-  return `slot fence: ${held}nothing is refused; each change in the root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts) is logged once an hour per folder (at a watched folder's top, once an hour per name, at most ${TOP_NAMES_PER_HOUR} names an hour). The watch cannot tell who wrote it (a worker, an unfenced editor or the daemon). Undo: slot_fence off and a daemon restart`;
+  if (asked === 'on') return `slot fence: on (w5616): each sandbox agent under the worker fence writes only its own slot's folders in ${SLOT_CLOSED_CHILDREN.join(', ')}, and in ${Object.entries(SLOT_PARTLY_CHILDREN).map(([c, n]) => `${c} (but ${n.join(', ')}, where each slot has its own)`).join(' and ')}; the other worker folders stay open to every worker (docs/worker-fence.md, "The enforcing fence"). Each change in the closed folders is still logged (an editor's or the daemon's). Undo: slot_fence off and a daemon restart`;
+  return `slot fence: warn only (w5616): nothing is refused; each change in the root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts) is logged once an hour per folder (at a watched folder's top, once an hour per name, at most ${TOP_NAMES_PER_HOUR} names an hour). The watch cannot tell who wrote it (a worker, an unfenced editor or the daemon). Undo: slot_fence off and a daemon restart`;
 }
 
 export interface SlotWriteSetInput {
@@ -150,6 +150,73 @@ export function slotWriteSet(i: SlotWriteSetInput): string[] {
     ...(i.nightly ? [path.join(root, NIGHTLY_HISTORY_CHILD)] : []),
     ...(i.ffuSlots ?? []).filter((s) => /^slot\d{1,3}$/.test(s)).map((s) => path.join(root, 'ffu-sandboxes', s)),
   ];
+}
+
+/**
+ * w5616: the root children the enforcing fence ("on") closes to sandbox agents: in each, an agent writes only its own
+ * slot's entries (slotWriteSet), its own Claude home (`claude/ff-slots/<slot>`) and, outside the transcript lock, the
+ * transcripts (`claude/projects`). `sandboxes` and `tmp` close only where they are the sandboxes and temp folders
+ * themselves (slotScope). `ffu-sandboxes` stays open: a slot an agent takes in the middle of a turn could not be granted
+ * to its running process (Seatbelt and Landlock rules are fixed at start), so the ffu slots stay the lease's own route.
+ */
+export const SLOT_CLOSED_CHILDREN = ['claude', 'gamedata', NIGHTLY_HISTORY_CHILD, 'sandboxes', ROOT_SPOOL_DIR, 'tmp'];
+
+/**
+ * w5616: the root children "on" opens child by child, less the one folder in each that holds an entry per slot:
+ * `cache/slots` (the clones, slotCaches.ts) and `home/workers`, `home/editors` (the agent and editor homes). The other
+ * children (cache's shared tool folders, home's `.config`, `.local`, `.unity-mcp`) stay open to every worker.
+ */
+export const SLOT_PARTLY_CHILDREN: Record<string, string[]> = { cache: [SLOTS_CHILD], home: [WORKER_HOMES_CHILD, EDITOR_HOMES_CHILD] };
+
+/** One sandbox agent's per-slot grants under "on" (slotScope): what server/workerFence.ts and machine/writeLock.ts apply. */
+export interface SlotScope {
+  sandbox: string;
+  /** Root children (names) no longer granted whole. */
+  closed: string[];
+  /** Root children granted child by child, less these names in each. */
+  partly: Record<string, string[]>;
+  /** The slot's own folders (slotWriteSet), granted. */
+  own: string[];
+  /** The slot's own Claude home: a launch whose CLAUDE_CONFIG_DIR is another (the shared home, a slot home not ready) keeps `claudeDir` whole. */
+  claudeHome: string;
+  /** `<root>/claude`. */
+  claudeDir: string;
+  /** Where the agent's transcripts are written when no per-conversation rule is given: `<root>/claude/projects`. */
+  projects: string;
+  /** Grants that stay wider than the slot, each with why (the sandboxes or temp folder deeper in the root). */
+  wide: string[];
+}
+
+/**
+ * w5616: the enforcing fence's grants for one sandbox agent: the root children it closes (SLOT_CLOSED_CHILDREN), the
+ * ones it opens child by child (SLOT_PARTLY_CHILDREN) and the slot's own folders. A sandboxes or temp folder configured
+ * under another root child leaves that child open whole (openChildren), named in `wide` for the log. Undefined for a name
+ * with no write set (an invalid id, `agent-work`): that agent keeps the worker fence's grants.
+ */
+export function slotScope(i: SlotWriteSetInput): SlotScope | undefined {
+  const own = slotWriteSet(i);
+  if (!own.length) return undefined;
+  const root = path.resolve(i.root);
+  // A sandboxes or temp folder elsewhere in the root opens its own root child whole (lowIntegrity.ts openChildren): named, not narrowed.
+  const wide: string[] = [];
+  for (const [c, w] of [['sandboxes', i.sandboxRoot], ['tmp', i.tempDir]] as const) {
+    const r = w ? path.resolve(w) : undefined;
+    const top = r && r.startsWith(root + path.sep) ? path.relative(root, r).split(path.sep)[0] : undefined;
+    if (top && top !== c) wide.push(`the ${c === 'tmp' ? 'temp' : c} folder ${r} is in the root child ${top}, which stays open whole`);
+  }
+  const claudeDir = path.join(root, 'claude');
+  return { sandbox: i.sandbox, closed: [...SLOT_CLOSED_CHILDREN], partly: SLOT_PARTLY_CHILDREN, own, claudeHome: path.join(claudeDir, SLOT_HOMES_CHILD, i.sandbox), claudeDir, projects: path.join(claudeDir, 'projects'), wide };
+}
+
+/**
+ * w5616: the folders of a slot's own set the daemon makes before its agent starts under "on": the agent can make none of
+ * them, since their parent is closed, and Landlock skips a rule whose folder is missing. Not the sandbox folder itself
+ * (its absence is how the host guard sees a sandbox drive gone, writeLock.ts makeOpenRootChildren) and not the nights'
+ * history, which the night's scripts make. Each with ensureOwnDir (a link planted there is replaced, not followed).
+ */
+export function slotDirsToMake(s: SlotScope, i: Pick<SlotWriteSetInput, 'sandboxRoot' | 'root'>): string[] {
+  const sandboxes = path.resolve(i.sandboxRoot ?? path.join(i.root, 'sandboxes'));
+  return s.own.filter((d) => !d.startsWith(sandboxes + path.sep) && path.basename(d) !== NIGHTLY_HISTORY_CHILD);
 }
 
 export interface SlotFenceWatchInput {

@@ -1352,8 +1352,8 @@ machine, then enforce in a later change once the warn logs are clean).
 
 - `off`: unset, and the recovery. Nothing runs.
 - `warn` (this change): nothing is refused, and the daemon watches. See below.
-- `on`: the enforcing fence, a later change of w5616. Until it lands the daemon runs `on` as `warn` and its start line
-  says so.
+- `on`: the enforcing fence (below, "The enforcing fence"). Each sandbox agent writes only its own slot's folders in
+  the closed root folders, and the watch keeps logging.
 
 **The way back** is `machine_update slot_fence off`. The update restarts the daemon, and the next start runs no watch
 and no fence. It needs nobody at the machine. Before `on` ships, that route is tried on a machine that has `on`.
@@ -1621,6 +1621,67 @@ rewritten to the path form (`pathDisplay`). Measured on biscuit:
 - A socket made inside the same domain still connects (`machine/slotFence.test.ts`).
 - A run under the option reaches X only through its path socket, so its DISPLAY must be in path form,
   `unix:/tmp/.X11-unix/X0`. libxcb does not fall back from the abstract name.
+
+### The enforcing fence (`on`, w5616)
+
+`on` gives each sandbox agent its own write set inside the root, on top of the worker fence. It is built per launch,
+because the worker fence (`workerFence`) and the write lock (`writeLock`) are worked out once per daemon run.
+`slotScopeFor` in `machine/daemon.ts` reads `slotScope` in `machine/slotFence.ts` and makes the slot's own folders first
+(`slotDirsToMake`, `ensureOwnDir`: a link planted there is replaced, not followed). Its rules are then:
+
+- **Closed** (`SLOT_CLOSED_CHILDREN`): `claude`, `gamedata`, `nightly-history`, `sandboxes`, `test-history` and `tmp`.
+  These are no longer open whole. The slot writes only its own entries in them.
+- **Open child by child** (`SLOT_PARTLY_CHILDREN`): `cache` and `home`. Everything in them stays open except the
+  folders where each slot has its own: `cache/slots`, `home/workers` and `home/editors`.
+- **Its own:**
+  - every `slotWriteSet` entry;
+  - its Claude home `claude/ff-slots/<slot>`;
+  - the shared `claude/projects`, where its transcripts go. Under the transcript lock it gets only its own
+    conversation (`ownTranscriptRules`, `writeLockSpawner`).
+- **macOS** (`slotRules`, `TASK_RULES` in `server/workerFence.ts`):
+  - the closed children leave the open list;
+  - a deny of the per-slot folders in `cache` and `home`, then an allow of the slot's own (later rules win);
+  - `mach-priv-task-port` and `mach-task-name` only toward processes inside the same fence.
+
+  Signals were fenced already (`SIGNAL_RULES`). `ps` is setuid and was refused under the fence before this change. The
+  procs broker reads processes for workers.
+- **Linux** (`writeLockArgs` `slot` in `machine/writeLock.ts`):
+  - the closed children join the except list;
+  - `cache` and `home` become `--rw-children ... --except`, merged with the shared lock's excepts;
+  - the own folders are `--rw` grants.
+
+  Signals and abstract sockets were fenced already (`--scope-signal`, `--scope-abstract-unix`).
+- **A launch outside its slot's Claude home.** If CLAUDE_CONFIG_DIR is not the slot's home, the launch gets `claude`
+  whole, and the daemon logs one line saying so (`slotForHome`, `slotClaudeArgs`).
+- **A temp or sandboxes folder in another root child.** If daemon.json puts one there, that child stays open whole,
+  and the daemon logs it once (`wide`).
+
+**Still shared under `on`** (later routes):
+
+- `unity-slots` stays open whole.
+- `ffu-sandboxes` stays open: a slot taken in the middle of a turn cannot be granted to a process that is already
+  running.
+- `repo` stays open unless the store lock holds it.
+- These stay open: `players`, `player-cache`, `gamedata-home`, the `cache` children other than `slots`, and the `home`
+  entries other than `workers` and `editors`.
+- `~/.unity-mcp` and `<root>/home/.unity-mcp` stay open: the editors' status folder, residual P3.
+- On Linux, a `home` child made after an agent starts is not writable to it, because `--rw-children` lists the
+  children at start.
+- Sandbox editors (w5540) are not yet in a per-slot set. They keep the editor fence.
+
+**Rollout.**
+
+1. `warn` comes first, on each machine.
+2. `on` comes on a machine only with lothsahn's go.
+3. Before `on` reaches a machine, the way back is tried on one that has it, with nobody there:
+   `machine_update slot_fence off`, then the restart that update makes.
+4. A machine that already has `on` in daemon.json starts enforcing at the first daemon restart after this change.
+
+**Done when, per OS:**
+
+- a slot's write into a peer slot is refused;
+- its signal to a peer or to the daemon is refused;
+- a normal worker day (git, uv, node, claude, a Unity batch compile) runs with no denial.
 
 ## Per-slot Claude Code home (w5616, every OS)
 

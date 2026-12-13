@@ -6,7 +6,8 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { sharedEventHandler } from './slotCaches.ts';
-import { slotFenceCapLine, slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWarnLine, slotFenceWatched, slotOwnedTop, slotWriteSet, TOP_NAMES_PER_HOUR, watchSlotFence } from './slotFence.ts';
+import { SLOT_CLOSED_CHILDREN, slotDirsToMake, slotFenceCapLine, slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWarnLine, slotFenceWatched, slotOwnedTop, slotScope, slotWriteSet, TOP_NAMES_PER_HOUR, watchSlotFence } from './slotFence.ts';
+import { slotClaudeArgs, writeLockArgs } from './writeLock.ts';
 
 const tmp = (t: TestContext) => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'slotfence-'));
@@ -25,14 +26,16 @@ test('slotFenceSetting: only warn and on are kept; anything else is off', () => 
   for (const v of [undefined, 'off', 'enforce', true, 1, 'WARN']) assert.equal(slotFenceSetting(v), 'off');
 });
 
-test('slotFenceMode: on runs as warn until the enforcing fence lands; Windows runs nothing', () => {
+test('slotFenceMode: on enforces on macOS and Linux (w5616); Windows runs nothing', () => {
   assert.equal(slotFenceMode('off', 'linux'), 'off');
   assert.equal(slotFenceMode('warn', 'linux'), 'warn');
-  assert.equal(slotFenceMode('on', 'darwin'), 'warn');
+  assert.equal(slotFenceMode('on', 'darwin'), 'on');
+  assert.equal(slotFenceMode('on', 'linux'), 'on');
+  assert.equal(slotFenceMode('on', 'win32'), 'off');
   assert.equal(slotFenceMode('warn', 'win32'), 'off');
   assert.equal(slotFenceLine('off', 'linux'), undefined);
   assert.match(slotFenceLine('warn', 'linux')!, /^slot fence: warn only \(w5616\): nothing is refused; .*Undo: slot_fence off and a daemon restart$/);
-  assert.match(slotFenceLine('on', 'darwin')!, /on asked, but the enforcing fence is not built yet .* runs as warn/);
+  assert.match(slotFenceLine('on', 'darwin')!, /^slot fence: on \(w5616\): each sandbox agent .* writes only its own slot's folders in claude, gamedata, .*sandboxes, .*tmp, and in cache \(but slots, .*\) and home \(but workers, editors, .*Undo: slot_fence off and a daemon restart$/);
   assert.match(slotFenceLine('warn', 'win32')!, /macOS and Linux only .*nothing is watched$/);
 });
 
@@ -328,3 +331,72 @@ test("w5616: a light agent folder's set holds <sandboxRoot>/agent-work/agentN, n
   assert.ok(!named.some((p) => p === path.resolve('/w/sandboxes/agent-work')), 'the light folders\' parent is no slot');
 });
 
+
+test("w5616 slotScope: the closed and partly open children, the slot's own Claude home, and a temp or sandboxes folder that is wider than its child", () => {
+  const root = '/w';
+  const s = slotScope({ root, sandbox: 'slot2', sessions: ['abc'] })!;
+  assert.deepEqual(s.closed, SLOT_CLOSED_CHILDREN);
+  assert.deepEqual(s.partly, { cache: ['slots'], home: ['workers', 'editors'] });
+  assert.equal(s.claudeHome, path.resolve('/w/claude/ff-slots/slot2'));
+  assert.equal(s.claudeDir, path.resolve('/w/claude'));
+  assert.equal(s.projects, path.resolve('/w/claude/projects'));
+  assert.deepEqual(s.own, slotWriteSet({ root, sandbox: 'slot2', sessions: ['abc'] }));
+  assert.deepEqual(s.wide, []);
+  // A temp folder in another root child: that child is not closed by the fence, which the daemon logs once.
+  const w = slotScope({ root, sandbox: 'slot2', tempDir: '/w/scratch/t', sandboxRoot: '/elsewhere/sb' })!;
+  assert.equal(w.wide.length, 1);
+  assert.match(w.wide[0], /the temp folder .*t is in the root child scratch, which stays open whole/);
+  assert.equal(slotScope({ root, sandbox: 'agent-work' }), undefined);
+});
+
+test('w5616 slotDirsToMake: the folders the daemon makes before the agent starts, not the sandbox (its worktree) or the nightly spool', () => {
+  const s = slotScope({ root: '/w', sandbox: 'slot2', sessions: ['abc'], nightly: true })!;
+  const make = slotDirsToMake(s, { root: '/w' });
+  assert.ok(!make.includes(path.resolve('/w/sandboxes/slot2')));
+  assert.ok(make.includes(path.resolve('/w/tmp/ffa-abc')));
+  assert.ok(make.includes(path.resolve('/w/home/workers/slot2')));
+  assert.ok(make.every((d) => path.basename(d) !== 'nightly-history'));
+});
+
+test("w5616 writeLockArgs with a slot: the closed children shut, the partly open ones child by child, the slot's own folders and Claude home granted", (t) => {
+  const root = tmp(t);
+  for (const c of ['cache', 'home', 'tmp', 'sandboxes', 'claude', 'gamedata']) fs.mkdirSync(path.join(root, c), { recursive: true });
+  const s = slotScope({ root, sandbox: 'slot2', sessions: ['abc'] })!;
+  const plain = writeLockArgs({ root });
+  const args = writeLockArgs({ root, slot: s });
+  const rw = (a: string[]) => a.flatMap((x, i) => (a[i - 1] === '--rw' ? [x] : []));
+  for (const c of SLOT_CLOSED_CHILDREN) assert.ok(!rw(args).includes(path.join(root, c)), `${c} is not open whole`);
+  assert.ok(rw(plain).includes(path.join(root, 'tmp')), 'without a slot, tmp is open whole (the control)');
+  for (const c of ['cache', 'home']) assert.ok(!rw(args).includes(path.join(root, c)), `${c} is not open whole`);
+  for (const d of [...s.own, s.claudeHome, s.projects]) assert.ok(rw(args).includes(d), `${d} is granted`);
+  const kids = (dir: string) => {
+    const i = args.indexOf(path.join(root, dir), args.indexOf('--rw-children') - 1);
+    assert.equal(args[i - 1], '--rw-children', dir);
+    const ex: string[] = [];
+    for (let j = i + 1; args[j] === '--except'; j += 2) ex.push(args[j + 1]);
+    return ex;
+  };
+  assert.deepEqual(kids('cache'), ['slots']);
+  assert.deepEqual(kids('home'), ['editors', 'workers']);
+  // Under the transcript lock its own conversation's rules come from the spawner, not the shared projects folder.
+  assert.ok(!rw(writeLockArgs({ root, slot: s, transcriptLock: true })).includes(s.projects));
+  // The shared lock's cache excepts and the slot's merge into one --rw-children rule.
+  const shared = writeLockArgs({ root, slot: s, sharedLock: true });
+  const at = shared.indexOf(path.join(root, 'cache'));
+  assert.equal(shared[at - 1], '--rw-children');
+  assert.equal(shared.filter((x, i) => shared[i - 1] === '--rw-children' && x === path.join(root, 'cache')).length, 1);
+  const ex: string[] = [];
+  for (let j = at + 1; shared[j] === '--except'; j += 2) ex.push(shared[j + 1]);
+  assert.ok(ex.includes('slots') && ex.length > 1, ex.join(','));
+});
+
+test("w5616 slotClaudeArgs: nothing more for an agent in its slot's own Claude home; the whole claude folder, logged, for one that is not", () => {
+  const c = { sandbox: 'slot2', claudeHome: path.resolve('/w/claude/ff-slots/slot2'), claudeDir: path.resolve('/w/claude') };
+  const lines: string[] = [];
+  assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude/ff-slots/slot2'), (l) => lines.push(l)), []);
+  assert.deepEqual(lines, []);
+  assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude'), (l) => lines.push(l)), ['--rw', c.claudeDir]);
+  assert.deepEqual(slotClaudeArgs(c, undefined, (l) => lines.push(l)), ['--rw', c.claudeDir]);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /slot slot2's agent runs in the Claude home .* stays open to it/);
+});
