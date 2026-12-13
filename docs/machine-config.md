@@ -410,7 +410,7 @@ and each portal setting that is not sizing, per OS. This stage only warns and ch
 
 | Kind | What | Why it may differ |
 |---|---|---|
-| Sizing | agents, editors, sandboxes, disk thresholds, a cache trim's kept builds | hardware (w6603) |
+| Sizing | agents, editors, sandboxes, disk thresholds, a cache trim's kept builds, `rustBuildJobs` (w5768, docs/worker-caps.md: a cap on parallel rustc and linker jobs, set on biscuit only) | hardware (w6603) |
 | Hardware | sandbox drive: Dev Drive V: on LothDesktop and LothLaptop, ReFS F: on BEAST | the disks each computer has (w6603) |
 | OS | the fences (`workerFence` seatbelt on macOS, `workerIntegrity` low on Windows, `writeLock` on Linux); every key in `OS_KEYS` | each acts on one OS only |
 | Role | `winCiFirst` (acts on LothDesktop only, `WIN_CI_FIRST`); `runnerPriority` (never enforced on BEAST) | the machine's job, not its OS |

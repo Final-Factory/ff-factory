@@ -305,6 +305,9 @@ function applyEvent(ev: ServerEvent) {
     case 'accounts':
       set((s) => (s.app ? { app: { ...s.app, accounts: ev.accounts } } : {}));
       return;
+    case 'antigravity':
+      set((s) => (s.app ? { app: { ...s.app, antigravity: ev.antigravity } } : {}));
+      return;
     case 'machine_stats':
       set((s) => {
         if (!s.app) return {};

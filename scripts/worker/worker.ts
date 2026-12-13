@@ -37,6 +37,7 @@ import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, type SandboxPoolSetting
 import { slotsPointer } from '../../machine/unitySlots.ts';
 import { FFU_SERVER_GROUP, ffuServerExes } from '../../machine/ffuSlots.ts';
 import { rootBackupOf } from '../../machine/selfUpdate.ts';
+import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
 import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
@@ -2870,6 +2871,8 @@ export interface UpdateFlags {
   ffuSlotLease?: 'off' | 'on' | 'start';
   /** w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`) and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. A prototype on LothDesktop only. Takes effect at the daemon's next start. */
   ffuCacheShare?: 'off' | 'on';
+  /** w5768: daemon.json `rustBuildJobs`, every OS: 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts (CARGO_BUILD_JOBS, FF_RUST_BUILD_JOBS); 0 deletes the key (the default: unset, cargo's own default); unset carries daemon.json's. Takes effect for each worker started after the update. */
+  rustBuildJobs?: number;
   /** w8623: daemon.json `ffuTakeSweepMode` (w8544, ffu-slot take's stale-unit sweep), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
   ffuTakeSweep?: 'off' | 'warn' | 'on';
   /** w8623: daemon.json `ffuFirstSweepMode` (w8522, the cleanup first step's stale-unit sweep of the ffu slots), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
@@ -2944,6 +2947,21 @@ export function workerCapsFlag(v: string | undefined): 'off' | 'warn' | 'enforce
   if (v === undefined) return undefined;
   if (v !== 'off' && v !== 'warn' && v !== 'enforce') throw new Error(`--worker-caps is off, warn or enforce, not "${v}"`);
   return v;
+}
+
+/** `--rust-build-jobs N` (w5768): a whole number from 1 to 256, or 0 to clear; anything else is refused, never guessed at. Exported for tests. */
+export function rustBuildJobsFlag(v: string | undefined): number | undefined {
+  if (v === undefined) return undefined;
+  const n = /^\d{1,3}$/.test(v) ? Number(v) : NaN;
+  if (!(n >= 0 && n <= RUST_BUILD_JOBS_MAX)) throw new Error(`--rust-build-jobs is a whole number from 1 to ${RUST_BUILD_JOBS_MAX}, or 0 to clear, not "${v}"`);
+  return n;
+}
+
+/** daemon.json with the cap on parallel rustc and linker jobs set (w5768): n > 0 writes the key, 0 deletes it, undefined carries it. Exported for tests. */
+export function applyRustBuildJobs(config: Record<string, unknown>, n: number | undefined): Record<string, unknown> {
+  if (n === undefined) return config;
+  const { rustBuildJobs: _was, ...rest } = config;
+  return n > 0 ? { ...rest, rustBuildJobs: n } : rest;
 }
 
 /** daemon.json with the worker caps' mode set (w5554); undefined: the config as it is. The same key on every platform. Exported for tests. */
@@ -3423,7 +3441,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3893,6 +3911,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
   if (f.ffuSlotLease) say(`ffu slot lease: ${f.ffuSlotLease}`);
   if (f.ffuCacheShare) say(`ffu cache share: ${f.ffuCacheShare}`);
+  if (f.rustBuildJobs !== undefined) say(`rust build jobs: ${f.rustBuildJobs || 'unset'}`);
   if (f.ffuTakeSweep) say(`ffu take sweep: ${f.ffuTakeSweep}`);
   if (f.ffuFirstSweep) say(`ffu first sweep: ${f.ffuFirstSweep}`);
   if (f.deadSlotCache) say(`dead slot cache: ${f.deadSlotCache}`);
@@ -5459,6 +5478,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              (<root>/cache/ffu-shared/cargo) and one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and
              deletes a released slot's target folder; off, the default and the way back, leaves each slot its own; daemon.json
              ffuCacheShare; takes effect at the daemon's next start; default: as daemon.json has it, off if it has none)
+            [--rust-build-jobs N] (w5768, every OS: 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts, as
+             CARGO_BUILD_JOBS and FF_RUST_BUILD_JOBS; 0 clears it; daemon.json rustBuildJobs; takes effect for each worker started after
+             the update; default: as daemon.json has it, unset if it has none)
             [--ffu-take-sweep off|warn|on] [--ffu-first-sweep off|warn|on] [--dead-slot-cache off|warn|on] (w8623, every OS: the
              delete rules' switches, daemon.json ffuTakeSweepMode (w8544, ffu-slot take's stale-unit sweep), ffuFirstSweepMode (w8522,
              the cleanup first step's sweep of the ffu slots) and deadSlotCacheMode (w8594, a dead slot cache); warn only logs what
@@ -5654,6 +5676,7 @@ export async function main(argv = process.argv.slice(2)) {
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
     const ffuSlotLease = flags.has('ffu-slot-lease') ? ffuSlotLeaseFlag('') : ffuSlotLeaseFlag(opts['ffu-slot-lease']);
+    const rustBuildJobs = flags.has('rust-build-jobs') ? rustBuildJobsFlag('') : rustBuildJobsFlag(opts['rust-build-jobs']);
     const ffuCacheShare = flags.has('ffu-cache-share') ? ffuCacheShareFlag('') : ffuCacheShareFlag(opts['ffu-cache-share']);
     const ffuTakeSweep = flags.has('ffu-take-sweep') ? sweepModeFlag('ffu-take-sweep', '') : sweepModeFlag('ffu-take-sweep', opts['ffu-take-sweep']);
     const ffuFirstSweep = flags.has('ffu-first-sweep') ? sweepModeFlag('ffu-first-sweep', '') : sweepModeFlag('ffu-first-sweep', opts['ffu-first-sweep']);
@@ -5705,6 +5728,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(slotClaudeHome ? { slotClaudeHome } : {}),
       ...(ffuSlotLease ? { ffuSlotLease } : {}),
       ...(ffuCacheShare ? { ffuCacheShare } : {}),
+      ...(rustBuildJobs !== undefined ? { rustBuildJobs } : {}),
       ...(ffuTakeSweep ? { ffuTakeSweep } : {}),
       ...(ffuFirstSweep ? { ffuFirstSweep } : {}),
       ...(deadSlotCache ? { deadSlotCache } : {}),

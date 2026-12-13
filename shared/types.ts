@@ -4206,6 +4206,8 @@ export type ServerEvent =
   | { type: 'host'; host: HostStatus }
   | { type: 'usage'; usage: PlanUsage }
   | { type: 'accounts'; accounts: AccountUsage[] }
+  /** w9097: every Antigravity CLI sign-in with its quota and agents, as `AppState.antigravity`, whenever it changed. */
+  | { type: 'antigravity'; antigravity: AgyPlan[] }
   /** null: the machine went offline and its numbers are gone. */
   | { type: 'machine_stats'; id: string; stats: MachineStats | null }
   /** Keep-alive, every SOCKET_PING_MS: a page that hears nothing for longer treats its socket as dead. */

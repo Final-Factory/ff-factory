@@ -1076,6 +1076,12 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, 'warn'), ['-WorkerCaps warn']);
   assert.deepEqual(workerUpdateFlags('darwin', {}, {}, undefined, 'enforce'), ['--worker-caps enforce']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined), [], 'unset: no flag, the install keeps its mode');
+  // w5768: the cap on parallel rustc and linker jobs (`rust_build_jobs`): 1 to 256, or 0 to clear; 0 is a flag too, unset is none.
+  assert.deepEqual(machineUpdateSshFlags('darwin', { rustBuildJobs: 12 }), ['--rust-build-jobs 12']);
+  assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps its cap');
+  assert.deepEqual(machineUpdateSshFlags('win32', { rustBuildJobs: 12 }), ['-RustBuildJobs 12']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { rustBuildJobs: 0 }), ['--rust-build-jobs 0']);
+  for (const bad of [-1, 257, 1.5, NaN]) assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', rustBuildJobs: bad }), /rust_build_jobs: a whole number from 1 to 256, or 0 to clear/, String(bad));
   // w5702: the transcript lock's switch: on or off and nothing else, Linux only (beast is Windows, biscuit is Linux here).
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', transcriptLock: 'maybe' as never }), /transcript_lock: on or off/);
   assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', transcriptLock: '' as never }), /transcript_lock: on or off/);
@@ -1400,6 +1406,14 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   const beforeCaps = asked.length;
   assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', workerCaps: 'on' as never }), /worker_caps: off, warn or enforce/);
   assert.equal(asked.length, beforeCaps, 'a refused value asks nothing');
+  // w5768: the rust build jobs cap alone is a valid update too, 0 (clear) carried as named; a value off the range never goes.
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 12 });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { rustBuildJobs: 12 } });
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 0 });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { rustBuildJobs: 0 } });
+  const beforeJobs = asked.length;
+  assert.throws(() => ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', rustBuildJobs: 257 }), /rust_build_jobs: a whole number from 1 to 256, or 0 to clear/);
+  assert.equal(asked.length, beforeJobs, 'a refused value asks nothing');
   assert.equal(recorded.length, 0, 'the caps switch is no limit: the record is left alone');
   // w6378: the live-run guard alone is a valid update over the link on every OS; a value off the list never goes.
   for (const [id, m] of [['coosego', 'off'], ['penguin', 'warn']] as const) {

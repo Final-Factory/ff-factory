@@ -72,6 +72,28 @@ to `.gz` copies), each as `agent host <session id>: <the host.log line>`: `grep 
 its rolled copies on each machine. Before w5768 nothing kept them: an ops read on 2026-12-02 found no peaks line on any
 machine. A host ended without closing (hung, orphaned) never wrote its peaks line; its mode and hit lines are still kept.
 
+## Capping parallel Rust build jobs (w5768)
+
+The caps below are a ceiling on a worker that is already too big. A machine whose workers' builds come close to them can also be
+given a smaller build: daemon.json `rustBuildJobs`, a whole number from 1 to 256, caps the parallel rustc and linker jobs of
+every worker and agent the daemon starts. The daemon puts `CARGO_BUILD_JOBS=<n>` (cargo's own job cap) and
+`FF_RUST_BUILD_JOBS=<n>` (the name FFU's `build_gate.py` reads for its linker-thread cap) into that worker's environment.
+
+- **Default: unset.** No key, neither variable, cargo's own default (one job per core). A value that is not a whole number from
+  1 to 256 in daemon.json also reads as unset; it never stops the daemon.
+- **Set it per machine:** `ops_worker machine_update machine=<id> rust_build_jobs=12`; `rust_build_jobs=0` clears it. The
+  installer flags are `-RustBuildJobs <n>` (Windows) and `--rust-build-jobs <n>` (Linux, macOS), and on the machine itself
+  `worker update --rust-build-jobs <n>`. Updates without the setting carry the key through unchanged.
+- **It holds for each worker started after the update.** A worker already running keeps the environment it started with.
+- **The compile cache is not disturbed:** sccache does not hash `CARGO_BUILD_*`, so the variable stays out of the cache's cargo
+  environment (machine/compileCache.ts).
+- **It is a per-machine choice, not drift:** it is sizing, so the machine standard (docs/machine-config.md) never compares it,
+  and the machine config file keeps it with the machine's other choices.
+
+Why (w5768): biscuit (16 cores, about 28 GB of RAM) had an ffu worker reach 94% of its memory cap in the week of warn peaks, and
+lothsahn asked for the build's parallelism to be a worker parameter, configured, not a one-off change to biscuit's environment.
+biscuit is set to 12 (`rust_build_jobs=12`); every other machine stays unset.
+
 ## The caps
 
 | Cap | Value | Rests on |

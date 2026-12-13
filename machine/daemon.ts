@@ -60,6 +60,7 @@ import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFe
 import { isSlotRepo } from './slotRepo.ts';
 import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
 import { capsModeOf, jobHelper, keepCapsLines } from './workerCaps.ts';
+import { rustBuildJobsEnv } from './rustBuildJobs.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
@@ -273,6 +274,12 @@ export interface DaemonConfig {
    * agent host in its start record; set remotely by `ops_worker machine_update worker_caps`.
    */
   workerCaps?: 'off' | 'warn' | 'enforce';
+  /**
+   * The cap on parallel rustc and linker jobs (w5768, docs/worker-caps.md): a whole number from 1 to 256, which every worker and
+   * agent the daemon starts gets as CARGO_BUILD_JOBS and FF_RUST_BUILD_JOBS (machine/rustBuildJobs.ts). Unset (the default, and
+   * any other value): neither is set and cargo uses its own default. Set remotely by `ops_worker machine_update rust_build_jobs`.
+   */
+  rustBuildJobs?: number;
   /**
    * The Windows worker fence (w5377, docs/worker-root.md 4.1): "low" runs each sandbox agent's claude, and all it starts,
    * at Low integrity, after the root's folders are labelled Low (machine/lowIntegrity.ts). Off when unset; Windows only.
@@ -4761,6 +4768,9 @@ export class Daemon {
     const rustBin = rust && path.dirname(rust.rustc);
     if (rustBin) env.FF_PINNED_RUST_BIN = rustBin;
     else if (this.cfg.root) env.FF_PINNED_RUST_WHY = this.pinnedRustWhy;
+    // w5768: and the machine's cap on parallel rustc and linker jobs, when daemon.json sets one. CARGO_BUILD_* is not hashed by
+    // sccache, so it stays out of the compile cache's cargo env below.
+    Object.assign(env, rustBuildJobsEnv(this.cfg.rustBuildJobs));
     // w7864: and where the compile cache is (FF_SCCACHE, FF_COMPILE_CACHE_DIR, _GB, _URL), which `ffu-slot take` reads to add
     // its RUSTC_WRAPPER lines. Nothing while the sccache is not placed or the cache is off. w8066: and nothing for an agent outside
     // the fence on a machine that fences its workers: a slot server it started would run, unfenced, whatever compiler a fenced

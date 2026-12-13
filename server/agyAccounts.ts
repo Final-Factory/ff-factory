@@ -9,8 +9,9 @@
 // link and pastes the code on the vault page, the portal seals the files agy wrote as one `antigravity` vault entry
 // (vault.ts agyBundleProblem) and deletes the HOME. Neither the code nor the files pass through a chat, a log or config.json.
 //
-// No run is given an entry yet (vault.ts `eligible`). AgyAccounts checks each once a day with `agy usage` (the plan's quota
-// as agy prints it) in a fresh private HOME holding the entry's files, and once at sign-in with a one-word prompt; when agy
+// A run on agy gets its person's entry (server/secrets.ts, vault.ts agyFor). AgyAccounts checks each as often as the Claude
+// accounts are polled (w9097: config usagePollMinutes, default 15; it was once a day) with `agy usage` (the plan's quota as agy
+// prints it, no model call) in a fresh private HOME holding the entry's files, and once at sign-in with a one-word prompt; when agy
 // refreshed the sign-in during a check, the vault takes the new files. Every agy process gets a minimal environment of its own
 // (never the portal's), and everything it prints is masked before it is kept.
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
@@ -26,7 +27,8 @@ import {
 import { PINNED_AGY } from "./uvGhPin.ts";
 import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter } from "../shared/types.ts";
 
-export const AGY_CHECK_EVERY_MS = 24 * 60 * 60_000;
+/** How often each sign-in's quota is read when the portal gives no interval (AgyDeps.checkEveryMs). */
+export const AGY_CHECK_EVERY_MS = 15 * 60_000;
 export const AGY_SIGNIN_TTL_MS = 15 * 60_000;
 const LINK_WAIT_MS = 60_000;
 const CODE_WAIT_MS = 90_000;
@@ -57,6 +59,13 @@ export interface AgyDeps {
   pinned?: typeof PINNED_AGY;
   now?: () => number;
   log?: (line: string) => void;
+  /**
+   * w9097: what open pages show of the sign-ins may have changed (a check finished, a sign-in came or went), as UsageTracker's
+   * `changed` for the Claude accounts: the portal pushes the new list over /ws. Called after the change, never inside it.
+   */
+  changed?: () => void;
+  /** w9097: how often each sign-in is checked, read afresh: the Claude accounts' poll interval (UsageTracker.interval). */
+  checkEveryMs?: () => number;
   fetch?: (url: string) => Promise<{
     ok: boolean;
     status: number;
@@ -474,7 +483,10 @@ export class AgyAccounts {
   /** w9018: every fingerprint each sign-in had in this process: a session keeps the one it started on after a refresh rotates it. */
   private readonly prints = new Map<string, Set<string>>();
   private timer?: ReturnType<typeof setInterval>;
-  private busy = false;
+  /** The pass running now, and what was asked while it ran (w9097: a Refresh usage mid-pass is a pass of its own after it). */
+  private pass?: Promise<void>;
+  private queued?: { force: boolean; prompt: boolean };
+  private notifyDue = false;
   readonly runner: AgyRunner;
   readonly d: AgyDeps;
 
@@ -489,7 +501,8 @@ export class AgyAccounts {
 
   start() {
     void this.tick();
-    this.timer = setInterval(() => void this.tick(), 10 * 60_000);
+    // Each minute: a sign-in whose last check is older than checkEveryMs is checked; the rest are left alone.
+    this.timer = setInterval(() => void this.tick(), 60_000);
     this.timer.unref?.();
     return this;
   }
@@ -523,35 +536,69 @@ export class AgyAccounts {
     };
   }
 
-  /** Check each sign-in not checked within AGY_CHECK_EVERY_MS (a new one at once, with the prompt); `force` checks all now. */
-  async tick(force = false, prompt = false): Promise<void> {
-    if (this.busy) return;
-    this.busy = true;
+  /** Tell the portal once, after the current step, that what pages show may have changed (w9097). */
+  private notify() {
+    if (this.notifyDue || !this.d.changed) return;
+    this.notifyDue = true;
+    setImmediate(() => {
+      this.notifyDue = false;
+      try {
+        this.d.changed?.();
+      } catch (e) {
+        this.d.log?.(`antigravity: pushing the sign-ins to open pages failed: ${String((e as Error)?.message ?? e)}`);
+      }
+    });
+  }
+
+  /**
+   * Check each sign-in not checked within checkEveryMs (a new one at once, with the prompt); `force` checks all now.
+   * One pass at a time: a call during a pass is run again after it (w9097: before, a Refresh usage that came while the
+   * daily pass ran did nothing), and the promise is the end of the pass that covers the call.
+   */
+  tick(force = false, prompt = false): Promise<void> {
+    this.queued = { force: force || !!this.queued?.force, prompt: prompt || !!this.queued?.prompt };
+    this.pass ??= this.passes();
+    return this.pass;
+  }
+
+  private async passes(): Promise<void> {
+    await null;
     try {
-      const all = this.d.vault()?.agySignIns() ?? [];
-      const live = new Set(all.map((x) => x.entry.name));
-      for (const n of [...this.health.keys()])
-        if (!live.has(n)) this.health.delete(n);
-      for (const { entry, token } of all) {
-        const h = this.health.get(entry.name);
-        const fresh = this.seen.get(entry.name) === undefined;
-        if (
-          !force &&
-          h?.checkedAt &&
-          this.now() - h.checkedAt < AGY_CHECK_EVERY_MS
-        )
-          continue;
-        const was = h?.ok;
-        const got = await this.check(entry, token, prompt || fresh);
-        this.health.set(entry.name, got);
-        this.seen.set(entry.name, entry.fingerprint);
-        if (was !== got.ok)
-          this.d.log?.(
-            `antigravity: ${entry.name} ${got.ok ? `signed in${got.model ? ` (${got.model} answered)` : ""}` : `failed: ${got.error}`}`,
-          );
+      while (this.queued) {
+        const q = this.queued;
+        this.queued = undefined;
+        await this.checkAll(q.force, q.prompt);
       }
     } finally {
-      this.busy = false;
+      this.pass = undefined;
+      this.notify();
+    }
+  }
+
+  private async checkAll(force: boolean, prompt: boolean): Promise<void> {
+    const all = this.d.vault()?.agySignIns() ?? [];
+    const live = new Set(all.map((x) => x.entry.name));
+    for (const n of [...this.health.keys()])
+      if (!live.has(n)) this.health.delete(n);
+    this.notify();
+    for (const { entry, token } of all) {
+      const h = this.health.get(entry.name);
+      const fresh = this.seen.get(entry.name) === undefined;
+      if (
+        !force &&
+        h?.checkedAt &&
+        this.now() - h.checkedAt < (this.d.checkEveryMs?.() ?? AGY_CHECK_EVERY_MS)
+      )
+        continue;
+      const was = h?.ok;
+      const got = await this.check(entry, token, prompt || fresh);
+      this.health.set(entry.name, got);
+      this.seen.set(entry.name, entry.fingerprint);
+      this.notify();
+      if (was !== got.ok)
+        this.d.log?.(
+          `antigravity: ${entry.name} ${got.ok ? `signed in${got.model ? ` (${got.model} answered)` : ""}` : `failed: ${got.error}`}`,
+        );
     }
   }
 
@@ -660,12 +707,11 @@ export class AgyAccounts {
   statusLines(): string[] {
     return this.list().map((h) => {
       const who = `${h.name}${h.owner ? ` (${h.owner}${h.email ? `, ${h.email}` : ""})` : ""}`;
-      const unused = "no run uses it yet (held for an Antigravity CLI runtime)";
       if (!h.checkedAt)
-        return `Antigravity CLI sign-in (w8013): ${who}: not checked yet; ${unused}`;
+        return `Antigravity CLI sign-in (w8013): ${who}: not checked yet`;
       const at = new Date(h.checkedAt).toISOString();
       if (!h.ok)
-        return `WARNING: Antigravity CLI sign-in (w8013): ${who}: the check at ${at} failed: ${h.error}; ${unused}`;
+        return `WARNING: Antigravity CLI sign-in (w8013): ${who}: the check at ${at} failed: ${h.error}`;
       const usage = h.usage?.length
         ? `agy usage: ${h.usage.slice(0, 6).join(" | ")}`
         : "agy usage printed nothing";
@@ -673,7 +719,7 @@ export class AgyAccounts {
         h.model || h.reply
           ? `; ${h.model ?? "the default model"} answered "${h.reply ?? ""}" in ${((h.latencyMs ?? 0) / 1000).toFixed(1)} s`
           : "";
-      return `Antigravity CLI sign-in (w8013): ${who}: checked at ${at}${asked}; ${usage}${h.refreshed ? "; refreshed" : ""}; ${unused}`;
+      return `Antigravity CLI sign-in (w8013): ${who}: checked at ${at}${asked}; ${usage}${h.refreshed ? "; refreshed" : ""}`;
     });
   }
 }

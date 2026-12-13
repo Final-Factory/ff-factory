@@ -14,9 +14,12 @@ import { attempt, useStore } from '../store';
 export function ModelLists() {
   const settings = useStore((s) => s.app?.settings);
   const me = useStore((s) => s.app?.me?.userId);
+  // w9097's live account events: a quota used up or reset on either engine moves a list's pick, so the "Now" lines follow it.
+  const accounts = useStore((s) => s.app?.accounts);
+  const antigravity = useStore((s) => s.app?.antigravity);
   const [lists, setLists] = useState<Partial<Record<AnyModelList, ModelListView>>>();
   const [err, setErr] = useState<string>();
-  // Refetched on every settings event (a change here, from another tab, or set_default_model), so the "Now" lines stay live.
+  // Refetched on every settings event (a change here, from another tab, or set_default_model) and account event, so the "Now" lines stay live.
   useEffect(() => {
     if (!me) return;
     let live = true;
@@ -27,7 +30,7 @@ export function ModelLists() {
     return () => {
       live = false;
     };
-  }, [me, settings]);
+  }, [me, settings, accounts, antigravity]);
   if (!me) return null;
   return (
     <div className="field model-lists" data-testid="model-lists">
