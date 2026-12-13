@@ -88,13 +88,29 @@ export function describe(c: Computer): string {
 
 // ---------------------------------------------------------------- accounts
 
-/** The account a session runs on, where the server knows it and there is more than one to tell apart. */
-export const accountOf = (app: AppState, sessionId: string) => (app.accounts && app.accounts.length > 1 ? app.accounts.find((a) => a.sessionIds.includes(sessionId)) : undefined);
+/**
+ * The account a session runs on, where the server knows it and there is more than one to tell apart: a Claude account, or
+ * (w9097) an Antigravity sign-in, the two engines' accounts counted together. The store's own object, so a selector keeps it.
+ */
+export function accountOf(app: AppState, sessionId: string): AccountUsage | AgyPlan | undefined {
+  const claude = app.accounts ?? [];
+  const agy = app.antigravity ?? [];
+  if (claude.length + agy.length < 2) return undefined;
+  return claude.find((a) => a.sessionIds.includes(sessionId)) ?? agy.find((p) => p.sessionIds.includes(sessionId));
+}
 
-/** A few characters that tell accounts apart: "…9AAA", or a login's name before the @. */
-export function accountTag(a: AccountUsage): string {
+const isClaude = (a: AccountUsage | AgyPlan): a is AccountUsage => 'sources' in a;
+
+/** A few characters that tell accounts apart: "…9AAA", a login's name before the @, or an Antigravity sign-in's name. */
+export function accountTag(a: AccountUsage | AgyPlan): string {
+  if (!isClaude(a)) return a.name.slice(0, 10);
   if (a.kind === 'token') return a.label.slice(a.label.indexOf('…'));
   return (a.email ?? a.label).split('@')[0].slice(0, 10);
+}
+
+/** An account as a session's line names it (w9097): "host token …9AAA", "agy-ben", and its engine for the hover. */
+export function sessionAccountName(a: AccountUsage | AgyPlan): { engine: 'Claude account' | 'Antigravity sign-in'; label: string } {
+  return isClaude(a) ? { engine: 'Claude account', label: a.label } : { engine: 'Antigravity sign-in', label: a.name };
 }
 
 /**
@@ -521,8 +537,8 @@ ${disksHint(m)}`} /> : <span className="mt-note">n/a</span>}
 }
 
 /**
- * Poll every Claude account's usage now (they are polled every config usagePollMinutes, default 15): here and on each
- * connected machine. The numbers arrive by themselves; each account's "as of" says when.
+ * Poll every account's usage now (they are polled every config usagePollMinutes, default 15): each Claude account here and on
+ * each connected machine, and each Antigravity sign-in (w9097). The numbers arrive by themselves over /ws; each says as of when.
  */
 function UsageRefresh() {
   const [busy, setBusy] = useState(false);
@@ -535,7 +551,7 @@ function UsageRefresh() {
   return (
     <div className="plan-refresh">
       <span className="plan-refresh-title">Plan usage</span>
-      <button className="btn btn-ghost btn-sm" onClick={() => void refresh()} disabled={busy} title="Ask every Claude account for its usage now, here and on each computer" data-testid="usage-refresh">
+      <button className="btn btn-ghost btn-sm" onClick={() => void refresh()} disabled={busy} title="Ask every account for its usage now: each Claude account, here and on each computer, and each Antigravity sign-in" data-testid="usage-refresh">
         <Icon name="refresh" size={12} /> {busy ? 'Refreshing…' : 'Refresh usage'}
       </button>
     </div>

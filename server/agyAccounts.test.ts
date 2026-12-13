@@ -258,7 +258,7 @@ test("agy: a sign-in on the vault page gives the link, takes the code, seals the
   );
   assert.match(
     accounts.statusLines()[0],
-    /agy-ben \(ben, ben@example\.com\): checked at .*gemini-4-neon answered "ok".*Gemini Models Five Hour Limit Remaining 97%.*no run uses it yet/,
+    /agy-ben \(ben, ben@example\.com\): checked at .*gemini-4-neon answered "ok".*Gemini Models Five Hour Limit Remaining 97%/,
   );
   const fp = v.list()[0].fingerprint;
   const [plan] = accounts.plans([
@@ -547,4 +547,46 @@ test("w9018: agy usage's quota lines read as meters of the share used; lines wit
     { group: "Gemini Models", fiveHour: { label: "Gemini Models 5-hour", percent: 42.5, resetsAt: "2026-12-11T23:13:26.000Z" } },
   ]);
   assert.deepEqual(parseAgyUsage(["Error: Please sign in to view account usage.", "Gemini 4 Neon: 3% used, resets in 4h 2m", "Weekly"]), []);
+});
+
+test("w9097: each check, a sign-in going and a Refresh mid-pass tell the portal (changed), and a forced tick during a pass runs after it", { skip: process.platform === "win32" && "fakeAgy is a sh script" }, async (t) => {
+  const { dir, v } = setup(t);
+  const bundle = JSON.stringify({ v: 1, files: { ".gemini/antigravity-cli/antigravity-oauth-token": Buffer.from('{"n":1}').toString("base64") } });
+  v.add({ name: "agy-ben", kind: "antigravity", value: bundle, owner: "ben", share: "owner" });
+  const { agy } = fakeAgy(dir);
+  let now = Date.parse("2026-12-05T00:00:00Z");
+  let pushes = 0;
+  const deps = { dataDir: path.join(dir, "data"), vault: () => v, agyPath: agy, now: () => now, changed: () => pushes++ };
+  fs.mkdirSync(deps.dataDir);
+  const a = new AgyAccounts(deps);
+  const plan = () => a.plans([])[0];
+  assert.equal(plan().checkedAt, 0, "listed before its first check: not checked yet");
+  await a.tick();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(pushes >= 1, "the startup check's end is pushed");
+  assert.equal(plan().ok, true);
+  assert.equal(plan().quota?.[0]?.weekly?.percent, 17);
+  const first = plan().checkedAt;
+
+  // Refresh usage while the daily pass runs: the forced pass runs after it, and both callers wait for it.
+  // Refresh usage while a pass is checking: one more pass after it, and the caller waits for that one.
+  const check = a.check.bind(a);
+  let checks = 0;
+  let second: Promise<void> | undefined;
+  a.check = (...args) => {
+    checks++;
+    second ??= a.tick(true);
+    return check(...args);
+  };
+  const running = a.tick(true);
+  await running;
+  assert.equal(second, running, "one promise: the pass that covers both calls");
+  assert.equal(checks, 2, "the Refresh asked mid-check ran a check of its own after it");
+  assert.ok(plan().checkedAt >= first);
+  pushes = 0;
+  v.remove("agy-ben");
+  await a.tick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(a.plans([]).length, 0);
+  assert.equal(pushes, 1, "a sign-in that went is pushed once (the notices of one step are one)");
 });

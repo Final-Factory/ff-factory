@@ -1942,8 +1942,8 @@ limit (measured on LothDesktop, agy 1.5.23: still waiting at 100 s). `agy -p` wo
 after 60 s ("Error: authentication timed out"), which is too short for a person. A killed agy.exe keeps its home's files
 busy until it has exited (EBUSY, measured), so a cancelled sign-in removes the home on its exit.
 
-**What the portal does with it today.** No run is given one: `eligible` is false for every `antigravity` entry. Once a day,
-and on demand ("Check now" on the vault page), the portal restores each entry's files into a fresh HOME, runs `agy usage`, and
+**What the portal does with it today.** Every config `usagePollMinutes` (default 15, the Claude accounts' poll; w9097, it was
+once a day), at start, and on demand ("Check now" on the vault page), the portal restores each entry's files into a fresh HOME, runs `agy usage`, and
 keeps what it shows (the plan and the quota lines) and the account's email; at sign-in it also asks the default model for one
 word (`agy -p ... --output-format json`) and keeps which model answered. When agy refreshed the token, the new files replace
 the sealed ones (a vault rotate). system_status shows one line per sign-in, or a `WARNING:` when agy says to sign in again.
@@ -1956,8 +1956,17 @@ quota group a session (5 h) and a weekly bar of the share used with its reset ti
 agy 1.5.23 prints the lines as "Gemini Models Weekly Limit Remaining 83% 2026-12-17T05:36:48Z" (measured: the hub's check of
 agy-ben, 2026-12-11); `parseAgyUsage` turns remaining into used. A window it cannot read shows "unknown", and a sign-in with
 no readable quota says why (not checked yet, the check failed, or no quota lines). The figures are as of the last check
-(daily); "Refresh usage" also runs every sign-in's check (`agy usage` only, no prompt). The email and the files never reach
-the browser.
+(every `usagePollMinutes`); "Refresh usage" also runs every sign-in's check (`agy usage` only, no prompt), after the one
+running if a check is under way. The email and the files never reach the browser.
+
+**Live, as the Claude accounts** (w9097): whenever what the sheet shows moves (a check ends, at start, on its poll or on
+Refresh usage; a sign-in is added, disabled or removed; an agent starts or stops on one), the portal sends open pages an
+`antigravity` event over /ws with the whole list (`AppState.antigravity`'s shape, sent only when it changed), as it sends
+`accounts` for the Claude accounts; a page that reconnects gets it in its `state`. A session on a sign-in names it in its
+details ("agy-ben", hover "Antigravity sign-in: agy-ben") as one on a Claude account names that, and the orchestrator's
+usage lines (system_status) list the sign-ins after the Claude accounts. Not the same yet, each waiting on a decision: no
+out-mark when a run hits agy's quota (a Claude token is marked out and the pool moves on), and the pick of a person's
+sign-in (vault.ts `agyFor`) reads neither quota nor its last check.
 
 **Next step toward running agents on it** (not built): an agy runtime for one role. At launch it restores the entry's files
 into the worker's HOME with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, runs `agy -p` headless, and writes refreshed files back.

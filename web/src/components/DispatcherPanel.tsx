@@ -18,7 +18,7 @@ import { contextGlance, dispatcherGlance, useWorkLive, fmtCost, fmtRelative, hre
 import { Markdown } from './Markdown';
 import { SessionView } from './SessionView';
 import { PermissionCard } from './Transcript';
-import { accountOf } from './SystemMeters';
+import { accountOf, sessionAccountName } from './SystemMeters';
 import { Chip, Confirm, Dot, Icon, Menu, ModelChip, TabRow, ToggleChip } from './ui';
 import { TimersButton } from './Timers';
 import { IntakeApproveCard, WaitingTab } from './WaitingTab';
@@ -183,7 +183,7 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
                   </button>
                   <div className="menu-foot">
                     {session.model ?? 'default model'}
-                    {account ? ` on ${account.label}` : ''} · {fmtCost(session.costUsd)} over {session.turns} turns · active {fmtRelative(session.lastActivityAt, now)}
+                    {account ? ` on ${sessionAccountName(account).label}` : ''} · {fmtCost(session.costUsd)} over {session.turns} turns · active {fmtRelative(session.lastActivityAt, now)}
                     {ctx && (
                       <>
                         <br />
