@@ -1142,7 +1142,7 @@ test('w3615: every decide_work action but ask settles a pending question, and so
   for (const id of ['w1', 'w2', 'w3', 'w4', 'w5', 'w7']) assert.equal(store.work.get(id)!.question, undefined, `${id}'s question is closed`);
   assert.equal(store.work.get('w7')!.status, 'active');
   // A new ask keeps a question open, and its card.
-  const again = await decide('w6', { action: 'ask', note: 'And what should it wait for?', questions: [{ question: 'What should w6 wait for now?', options: [{ label: 'Wait for w9 to finish first', recommended: true }, { label: 'Start it now without waiting' }] }] });
+  const again = await decide('w6', { action: 'ask', note: 'And what should it wait for?', questions: [{ question: 'What should w6 (the pending task) wait for now?', options: [{ label: 'Wait for w9 to finish first', recommended: true }, { label: 'Start it now without waiting' }] }] });
   assert.equal(again.isError, false, again.text);
   assert.ok(store.work.get('w6')!.question);
   assert.deepEqual((chat(BEN).info.openAsks ?? []).map((a) => a.request), ['w6']);

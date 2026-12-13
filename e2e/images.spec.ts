@@ -301,7 +301,7 @@ test("w1602: the Warden question's shape: a message with its clips, then a card 
   await onScreen(message);
   if (browserName === 'chromium') await expect(message.locator('.md-video video')).toHaveCount(1);
   const bare = {
-    question: `Is the Warden halo of w000 right as it is (${tag})?`,
+    question: `Is the Warden halo of w000 (Warden halo) right as it is (${tag})?`,
     about: 'The Warden boss got a glowing halo, and the clip of it is recorded; it ships once you say it looks right',
     options: [
       { label: `OK as is (${tag})`, description: 'Ship it as it is.', recommended: true },
