@@ -277,7 +277,7 @@ test('w7369: a card with no line on what it is about is refused; the line shows 
   const tag = uniq('w7369');
   const me = await appState(page.request);
   const bare = {
-    question: `Post the review of w7355 (${tag})?`,
+    question: `Post the review of w7355 (folder read change, ${tag})?`,
     options: [
       { label: `Post it from my account (${tag})`, description: 'I post the review comment under your name today.', recommended: true },
       { label: `Skip it (${tag})`, description: 'Nothing is posted; the review stays in my report.' },
