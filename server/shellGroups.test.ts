@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   MAX_LIFE_MS,
   SLACK_MS,
+  ShellGroupTracker,
   groupOwners,
   installShellGroups,
   parseShellGroups,
@@ -17,9 +18,10 @@ import {
   shellZdotdir,
   zshenvText,
   withShellGroups,
+  type KnownSessionHost,
   type ShellGroup,
 } from '../machine/shellGroups.ts';
-import { leftoversMain, type ProcEnv, type ProcReaders } from '../machine/leftovers.ts';
+import { leftoversMain, sessionScope, type ProcEnv, type ProcReaders } from '../machine/leftovers.ts';
 import { macProcs, type Proc } from '../machine/unity.ts';
 
 /**
@@ -382,4 +384,207 @@ test('w5616: readShellGroups reads the top folder and every sandbox subfolder; a
   } finally {
     fs.rmSync(slots, { recursive: true, force: true });
   }
+});
+
+test('w9136: readShellGroups enforces exact subfolder sandbox, allowSession, skipTop under slot_fence on, and skips symlinked .tsv files', () => {
+  const slots = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'shell-groups-w9136-'));
+  try {
+    const top = shellGroupsDir(slots);
+    fs.mkdirSync(path.join(top, 'slot1'), { recursive: true });
+    fs.mkdirSync(path.join(top, 'slot2'), { recursive: true });
+    fs.writeFileSync(path.join(top, 'top-only.tsv'), line(100, 'top-only'));
+    // slot1/s1.tsv: valid record for slot1, plus forged records naming slot2 or empty sandbox.
+    fs.writeFileSync(
+      path.join(top, 'slot1', 's1.tsv'),
+      line(200, 's1', 'slot1') + line(201, 's1', 'slot2') + line(202, 's1', ''),
+    );
+    // slot1/s2.tsv: forged file naming a peer session that actually runs in slot2.
+    fs.writeFileSync(path.join(top, 'slot1', 's2.tsv'), line(210, 's2', 'slot1'));
+    // slot1/unknown.tsv: forged file naming an unknown session.
+    fs.writeFileSync(path.join(top, 'slot1', 'unknown.tsv'), line(220, 'unknown', 'slot1'));
+    // slot2/s2.tsv: real peer session in slot2.
+    fs.writeFileSync(path.join(top, 'slot2', 's2.tsv'), line(300, 's2', 'slot2'));
+    // A symlinked .tsv file inside slot1 is ignored.
+    const outside = path.join(slots, 'outside.tsv');
+    fs.writeFileSync(outside, line(299, 'sym', 'slot1'));
+    try {
+      fs.symlinkSync(outside, path.join(top, 'slot1', 'sym.tsv'));
+    } catch {
+      // Windows without symlink privilege: skip only the symlink assertion below.
+    }
+
+    // Subfolder records must name their exact subfolder sandbox even without allowSession.
+    const s1Only = readShellGroups(top, { session: 's1' }).map((g) => g.leader);
+    assert.deepEqual(s1Only, [200], 'forged sandbox (slot2 or empty) inside shell-groups/slot1 is dropped');
+
+    // allowSession restricts each subfolder to sessions the daemon knows run (or were verified) there.
+    const allowed = new Set(['slot1\0s1', 'slot2\0s2']);
+    const withAllow = readShellGroups(top, {
+      allowSession: (sb, s) => allowed.has(`${sb}\0${s}`),
+    }).map((g) => g.leader).sort((a, b) => a - b);
+    assert.deepEqual(withAllow, [100, 200, 300], 'unknown session, wrong-sandbox session, and symlinked file are ignored');
+
+    // Under slot_fence on (skipTop: true), the shared top folder is no longer read.
+    const fenceOn = readShellGroups(top, {
+      skipTop: true,
+      allowSession: (sb, s) => allowed.has(`${sb}\0${s}`),
+    }).map((g) => g.leader).sort((a, b) => a - b);
+    assert.deepEqual(fenceOn, [200, 300], 'top folder is not read when skipTop is true');
+  } finally {
+    fs.rmSync(slots, { recursive: true, force: true });
+  }
+});
+
+test('w9136: ShellGroupTracker accepts only leaders descending from the session host, remembers them across orphanhood, and rejects forged records', async () => {
+  const tracker = new ShellGroupTracker();
+  const s1Env: ProcEnv = { session: 's1', sandbox: 'slot1', machine: 'm3', root: '/Users/u/ffw' };
+  const hosts: KnownSessionHost[] = [
+    { session: 's1', pid: 50, startedAt: T0 - 60_000, sandbox: 'slot1' },
+    { session: 's2', pid: 60, startedAt: T0 - 60_000, sandbox: 'slot2' },
+  ];
+  const procsLive: Proc[] = [
+    { pid: 50, ppid: 1, pgid: 50, cmd: 'node agentHost.ts /Users/u/ffw/daemon/hosts/s1' },
+    { pid: 100, ppid: 50, pgid: 100, cmd: 'claude --print' },
+    { pid: 500, ppid: 100, pgid: 500, cmd: '/bin/zsh -c sleep 600' },
+    { pid: 501, ppid: 500, pgid: 500, cmd: 'sleep 600' },
+    // Peer s2's tree in slot2
+    { pid: 60, ppid: 1, pgid: 60, cmd: 'node agentHost.ts /Users/u/ffw/daemon/hosts/s2' },
+    { pid: 200, ppid: 60, pgid: 200, cmd: 'claude --print' },
+    { pid: 600, ppid: 200, pgid: 600, cmd: '/bin/zsh -c build' },
+    // Person's Terminal tree
+    { pid: 800, ppid: 1, pgid: 800, cmd: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal' },
+    { pid: 899, ppid: 800, pgid: 899, cmd: 'login -fp ben' },
+    { pid: 900, ppid: 899, pgid: 900, cmd: '-zsh' },
+    { pid: 901, ppid: 900, pgid: 900, cmd: 'vim notes.txt' },
+    // Unverified dead-leader orphan
+    { pid: 750, ppid: 1, pgid: 749, cmd: 'sleep 999' },
+  ];
+  const bornMap = new Map<number, number>([
+    [50, T0 - 60_000],
+    [100, T0 - 59_000],
+    [500, T0],
+    [501, T0 + 500],
+    [60, T0 - 60_000],
+    [200, T0 - 59_000],
+    [600, T0],
+    [800, T0 - 300_000],
+    [899, T0 - 200_000],
+    [900, T0 - 100_000],
+    [901, T0 - 50_000],
+    [750, T0 + 1_000],
+  ]);
+  const groups: ShellGroup[] = [
+    shell(500, T0, undefined, s1Env), // real worker shell under host 50
+    shell(900, T0 - 100_000, undefined, s1Env), // forged: person's Terminal shell
+    shell(600, T0, undefined, s1Env), // forged: peer s2's zsh
+    shell(749, T0, undefined, s1Env), // forged: dead leader never seen under host 50
+    shell(50, T0 - 60_000, undefined, s1Env), // forged: host itself (must be strict descendant)
+    shell(500, T0, undefined, { ...s1Env, sandbox: 'slot2' }), // forged: wrong sandbox vs host
+  ];
+
+  const inspected: number[] = [];
+  const inspect = async (pids: number[]) => {
+    inspected.push(...pids);
+    return pids.filter((pid) => bornMap.has(pid)).map((pid) => ({ pid, startedAt: bornMap.get(pid)! }));
+  };
+
+  // Look 1: live. Only real shell 500 is accepted and remembered; forged leaders are ignored without even inspecting 900/600.
+  const merged1 = await withShellGroups(procsLive, new Map(), groups, inspect, {
+    verify: { tracker, hosts, allProcs: procsLive, now: T0 + 5_000 },
+  });
+  assert.deepEqual([...merged1.keys()].sort((a, b) => a - b), [500, 501]);
+  assert.ok(!inspected.includes(900) && !inspected.includes(600), 'forged leaders outside the host tree incur no inspect calls');
+  assert.equal(tracker.hasVerified('slot1', 's1'), true);
+  assert.equal(tracker.hasVerified('slot2', 's1'), false);
+
+  // Look 2: host 50 and claude 100 exit; shell 500 becomes orphaned (ppid 1) with child 501; hosts is now empty.
+  const procsOrphanLeader: Proc[] = [
+    { pid: 500, ppid: 1, pgid: 500, cmd: '/bin/zsh -c sleep 600' },
+    { pid: 501, ppid: 500, pgid: 500, cmd: 'sleep 600' },
+    { pid: 900, ppid: 899, pgid: 900, cmd: '-zsh' },
+  ];
+  const merged2 = await withShellGroups(procsOrphanLeader, new Map(), groups, inspect, {
+    verify: { tracker, hosts: [], allProcs: procsOrphanLeader, now: T0 + 60_000 },
+  });
+  assert.deepEqual([...merged2.keys()].sort((a, b) => a - b), [500, 501], 'remembered leader stays claimed after becoming orphaned');
+
+  // Look 3: shell 500 also exits (writing end line), leaving orphan 501 (ppid 1, pgid 500).
+  const procsOrphanChild: Proc[] = [
+    { pid: 501, ppid: 1, pgid: 500, cmd: 'sleep 600' },
+    { pid: 750, ppid: 1, pgid: 749, cmd: 'sleep 999' },
+  ];
+  const groupsEnded: ShellGroup[] = [
+    shell(500, T0, T0 + 30_000, s1Env),
+    shell(749, T0, undefined, s1Env),
+  ];
+  const merged3 = await withShellGroups(procsOrphanChild, new Map(), groupsEnded, inspect, {
+    verify: { tracker, hosts: [], allProcs: procsOrphanChild, now: T0 + 120_000 },
+  });
+  assert.deepEqual([...merged3.keys()], [501], 'orphaned child of verified leader stays claimed; unverified dead leader stays ignored');
+});
+
+test('w9136: ShellGroupTracker rejects host PID reuse, intermediate parent PID reuse, and clamped far-future end times', () => {
+  const tracker = new ShellGroupTracker();
+  const s1Env: ProcEnv = { session: 's1', sandbox: 'slot1', machine: 'm3' };
+  const procs: Proc[] = [
+    { pid: 50, ppid: 1, pgid: 50, cmd: 'node agentHost.ts' },
+    { pid: 100, ppid: 50, pgid: 100, cmd: 'claude' },
+    { pid: 500, ppid: 100, pgid: 500, cmd: 'zsh' },
+  ];
+  // Host PID reused: started 10 min after host.startedAt.
+  const hostReused = new Map([
+    [50, T0 + 600_000],
+    [100, T0 + 601_000],
+    [500, T0 + 602_000],
+  ]);
+  assert.deepEqual(
+    tracker.verify([shell(500, T0 + 602_000, undefined, s1Env)], procs, [{ session: 's1', pid: 50, startedAt: T0 - 60_000, sandbox: 'slot1' }], (p) => hostReused.get(p), T0 + 605_000),
+    [],
+    'host PID reuse is rejected',
+  );
+  // Intermediate parent PID reused: parent 100 born AFTER child 500.
+  const parentReused = new Map([
+    [50, T0 - 60_000],
+    [100, T0 + 10_000],
+    [500, T0],
+  ]);
+  assert.deepEqual(
+    tracker.verify([shell(500, T0, undefined, s1Env)], procs, [{ session: 's1', pid: 50, startedAt: T0 - 60_000, sandbox: 'slot1' }], (p) => parentReused.get(p), T0 + 15_000),
+    [],
+    'intermediate parent PID reuse is rejected',
+  );
+  // Far-future forged end line cannot extend groupOwners beyond MAX_LIFE_MS.
+  const late = groupOwners(
+    [{ pid: 501, ppid: 1, pgid: 500, cmd: 'sleep 600' }],
+    new Map(),
+    () => T0 + MAX_LIFE_MS + SLACK_MS + 60_000,
+    [shell(500, T0, T0 + 10 * MAX_LIFE_MS, s1Env)],
+  );
+  assert.equal(late.size, 0, 'forged far-future end time is clamped to MAX_LIFE_MS');
+});
+
+test('w9136: sessionScope (procsBroker) refuses to expose forged shell-group processes when verify is wired', async () => {
+  const tracker = new ShellGroupTracker();
+  const s1Env: ProcEnv = { session: 's1', sandbox: 'slot1', machine: 'm3' };
+  const procs: Proc[] = [
+    { pid: 50, ppid: 1, pgid: 50, cmd: 'node agentHost.ts' },
+    { pid: 100, ppid: 50, pgid: 100, cmd: 'claude' },
+    { pid: 500, ppid: 100, pgid: 500, cmd: '/bin/zsh -c ff-leftovers list' },
+    { pid: 501, ppid: 500, pgid: 500, cmd: 'sleep 600' },
+    { pid: 900, ppid: 1, pgid: 900, cmd: '-zsh (Terminal)' },
+  ];
+  const readers: ProcReaders = {
+    procs: async () => procs,
+    envs: async (pids) => new Map(pids.map((p) => [p, p === 100 ? s1Env : {}])),
+    inspect: async (pids) => pids.map((pid) => ({ pid, startedAt: pid === 50 ? T0 - 60_000 : T0, cpuMs: 0 })),
+  };
+  const scope = await sessionScope(
+    { pid: 500, session: 's1' },
+    readers,
+    () => [shell(500, T0, undefined, s1Env), shell(900, T0, undefined, s1Env)],
+    () => ({ tracker, hosts: [{ session: 's1', pid: 50, startedAt: T0 - 60_000, sandbox: 'slot1' }] }),
+  );
+  const pids = scope.procs.map((p) => p.pid).sort((a, b) => a - b);
+  assert.ok(pids.includes(500) && pids.includes(501), 'real shell and its child are in scope');
+  assert.ok(!pids.includes(900), 'forged Terminal shell is never exposed in scope');
 });

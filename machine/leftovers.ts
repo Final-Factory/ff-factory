@@ -62,7 +62,7 @@ import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
 import { gamePlayers, isUnityBinary, slotsDir, splitArgs, unityProcesses } from './unitySlots.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
-import { readShellGroups, shellGroupsDir, withShellGroups, type ShellGroup } from './shellGroups.ts';
+import { ShellGroupTracker, readShellGroups, shellGroupsDir, withShellGroups, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { isLink } from '../server/fsLink.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -179,6 +179,13 @@ export interface LeftoverDeps {
   inspect(pids: number[]): Promise<ProcFacts[]>;
   /** w5401: macOS worker shells' records (machine/shellGroups.ts), for processes whose environment shows no session. */
   shellGroups?(): ShellGroup[];
+  /**
+   * w9136: live known agent hosts on this daemon, for verifying that a shell-group record's leader descends
+   * from its session's own agent host before it is trusted.
+   */
+  shellHosts?(): KnownSessionHost[];
+  /** w9136: shared tracker of verified shell-group leaders (defaults to a per-reaper tracker when `shellHosts` is set). */
+  shellGroupTracker?: ShellGroupTracker;
   /** The session's agent process runs here (the daemon's entry, or its agent host still up). */
   sessionLive(id: string): boolean;
   /** A session this machine runs or ran (the daemon's entries, the portal's list in its welcome). */
@@ -561,9 +568,11 @@ export class LeftoverReaper {
   /** w4589: the CPU time of each worker's own job at the last look (by pid and command line), and the busy ones of the last look. */
   private jobCpu = new Map<string, { cpuMs: number; at: number; busyAt?: number; perMin?: number }>();
   private busyJobs: BusyJob[] = [];
+  private readonly groupTracker: ShellGroupTracker;
 
   constructor(d: LeftoverDeps) {
     this.d = d;
+    this.groupTracker = d.shellGroupTracker ?? new ShellGroupTracker();
   }
 
   async tick(): Promise<void> {
@@ -728,11 +737,13 @@ export class LeftoverReaper {
       if (!INIT.test(c) && !WORKER_CLI.test(c) && prot.some((re) => re.test(c))) spare(p.pid);
     }
     // w5401: on a Mac an Apple program's environment reads empty; the worker shells' records name its session.
+    // w9136: verify each record's leader against the full process list (including spared agent hosts) before accepting it.
     const env = await withShellGroups(
       procs.filter((p) => p.pid > 0 && !spared.has(p.pid)),
       await d.envOf(procs.map((p) => p.pid).filter((pid) => pid > 0 && !spared.has(pid))),
       d.shellGroups?.() ?? [],
       (pids) => d.inspect(pids),
+      d.shellHosts ? { verify: { tracker: this.groupTracker, hosts: d.shellHosts(), allProcs: procs, now: d.now() } } : undefined,
     );
     // w4047: a program a worker started for a person (`ff-leftovers launch`) is the person's, and so is what it runs, whatever
     // its path or arguments name (an installer in the worker's temp folder): said once in the log, never ended.
@@ -1201,11 +1212,22 @@ export interface ProcsScope {
  * under them that carries no other session, and the parents of those (the agent's host; launchd for an orphan) without
  * their environment, unless one carries another session.
  */
-export async function sessionScope(who: ProcsWho, readers: ProcReaders, groups: (session: string) => ShellGroup[] = () => []): Promise<ProcsScope> {
+export async function sessionScope(
+  who: ProcsWho,
+  readers: ProcReaders,
+  groups: (session: string) => ShellGroup[] = () => [],
+  verify?: () => { tracker: ShellGroupTracker; hosts: KnownSessionHost[] },
+): Promise<ProcsScope> {
   const all = await readers.procs();
   const byPid = new Map(all.map((p) => [p.pid, p]));
   if (!byPid.has(who.pid)) throw new Error(`process ${who.pid} is not running: the daemon answers a worker only about its own processes`);
-  const env = await withShellGroups(all, await readers.envs(all.map((p) => p.pid)), groups(who.session), (pids) => readers.inspect(pids));
+  const env = await withShellGroups(
+    all,
+    await readers.envs(all.map((p) => p.pid)),
+    groups(who.session),
+    (pids) => readers.inspect(pids),
+    verify ? { verify: { ...verify(), allProcs: all } } : undefined,
+  );
   let claimed: string | undefined;
   const seen = new Set<number>();
   for (let x = byPid.get(who.pid); x && !seen.has(x.pid) && !claimed; x = byPid.get(x.ppid)) {
@@ -1248,10 +1270,14 @@ export function censusLine(cmd: string, root: string | undefined): boolean {
  * limited to the asking worker's own processes (w5558, sessionScope); the census for the clean-up's KEEP checks.
  * `root`: the install folder the census lines must name; `groups`: a session's shell records (machine/shellGroups.ts).
  */
-export function answerProcsAsk(platform: UnityPlatform, readers: ProcReaders = localReaders(platform), o: { root?: string; groups?: (session: string) => ShellGroup[] } = {}) {
+export function answerProcsAsk(
+  platform: UnityPlatform,
+  readers: ProcReaders = localReaders(platform),
+  o: { root?: string; groups?: (session: string) => ShellGroup[]; verify?: () => { tracker: ShellGroupTracker; hosts: KnownSessionHost[] } } = {},
+) {
   return async (a: ProcsAsk): Promise<unknown> => {
     if (!a.who) throw new Error('the ask names no session: the daemon answers a worker only about its own processes');
-    const scope = await sessionScope(a.who, readers, o.groups);
+    const scope = await sessionScope(a.who, readers, o.groups, o.verify);
     // Without the install folder the census would miss what uses it, and the clean-up would take that for idle: no answer.
     if (a.op === 'census' && !o.root) throw new Error('the daemon knows no install folder to take a census of');
     if (a.op === 'census') return scope.all.filter((p) => censusLine(p.cmd, o.root)).map((p) => ({ pid: p.pid, ppid: p.ppid, cmd: p.cmd, ...(p.pgid !== undefined ? { pgid: p.pgid } : {}) }));

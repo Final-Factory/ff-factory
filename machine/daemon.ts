@@ -21,7 +21,7 @@ import { probeFence, probeFenceAsync } from './fenceProbe.ts';
 import { integrityArgv, lowSlotStatus, measureAgentIntegrity, slotStatusArgv } from './agentIntegrity.ts';
 import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
-import { installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir } from './shellGroups.ts';
+import { ShellGroupTracker, installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
 import { deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
 import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
@@ -1070,6 +1070,8 @@ export class Daemon {
   readonly leftovers: LeftoverReaper;
   /** w5401: <slots>/zsh is written, so sandbox agents get ZDOTDIR (a real daemon on a Mac only). */
   private shellGroupsOn = false;
+  /** w9136: remembers verified shell-group leaders across looks so orphaned leaders stay owned while forged ones are ignored. */
+  private readonly shellGroupTracker = new ShellGroupTracker();
   /** Answers fenced workers' process reads (machine/procsBroker.ts, w5397); a real daemon on a Mac only. */
   private procsBroker?: ProcsBroker;
   /** Closes the other editors and players while another worker's timed run holds the bench lock (machine/benchTurn.ts, w1829). */
@@ -1124,6 +1126,34 @@ export class Daemon {
   /** The worker sessions placed in sandbox `id` now (w6850: the bench turn ranks what runs there by them). */
   private placedIn(id: string): string[] {
     return [...this.entries].filter(([, e]) => e.spec?.sandbox === id).map(([sid]) => sid);
+  }
+  /**
+   * w9136: live/stopping agent hosts this daemon owns, for verifying that a shell-group record's leader descends
+   * from its session's known host (machine/shellGroups.ts).
+   */
+  private knownShellHosts(): KnownSessionHost[] {
+    const out: KnownSessionHost[] = [];
+    for (const [session, h] of this.hostSessions) {
+      if ((!h.live && !h.followed) || !h.hostPid) continue;
+      const sandbox = this.entries.get(session)?.spec?.sandbox ?? hostPlace(h.dir)?.sandbox;
+      const startedAt = hostStartedAt(h.dir);
+      out.push({ session, pid: h.hostPid, ...(startedAt !== undefined ? { startedAt } : {}), ...(sandbox ? { sandbox } : {}) });
+    }
+    return out;
+  }
+  /**
+   * w9136: read shell-group records for this daemon. Under `slot_fence` on, the shared top folder is no longer read;
+   * in a sandbox subfolder `shell-groups/<sandbox>`, only sessions known to run (or already verified) there are read.
+   */
+  private readDaemonShellGroups(o: { session?: string; prune?: boolean } = {}): ShellGroup[] {
+    const hosts = this.knownShellHosts();
+    const liveInSandbox = new Set(hosts.filter((h) => h.sandbox).map((h) => `${h.sandbox}\0${h.session}`));
+    const skipTop = slotFenceMode(slotFenceSetting(this.cfg.slotFence)) === 'on';
+    return readShellGroups(shellGroupsDir(this.slotMailbox), {
+      ...o,
+      skipTop,
+      allowSession: (sandbox, session) => liveInSandbox.has(`${sandbox}\0${session}`) || this.shellGroupTracker.hasVerified(sandbox, session),
+    });
   }
   /** w1962: the portal's last bench_priorities (its marks as sent), the passed shared tickets, and what was written last. */
   private benchSent?: { singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark };
@@ -1626,7 +1656,14 @@ export class Daemon {
       envOf: (pids) => readEnvs(platform, pids),
       inspect: realInspect(platform),
       // w5401: macOS worker shells' records, for Apple programs whose environment reads empty (machine/shellGroups.ts).
-      ...(real && platform === 'darwin' ? { shellGroups: () => readShellGroups(shellGroupsDir(this.slotMailbox), { prune: true }) } : {}),
+      // w9136: verified against the daemon's known agent hosts and sandbox placements; top folder skipped under slot_fence on.
+      ...(real && platform === 'darwin'
+        ? {
+            shellGroups: () => this.readDaemonShellGroups({ prune: true }),
+            shellHosts: () => this.knownShellHosts(),
+            shellGroupTracker: this.shellGroupTracker,
+          }
+        : {}),
       sessionLive: (id) => this.sessionLive(id),
       sessionKnown: (id) => this.entries.has(id) || this.portalSessions.has(id) || this.hostSessions.has(id),
       resumable: (id) => this.resumable.has(id),
@@ -1669,7 +1706,18 @@ export class Daemon {
         log(`leftovers: could not write the worker shells' zsh files: ${(e as Error).message}`);
       }
     }
-    this.procsBroker = real && platform === 'darwin' ? new ProcsBroker({ dir: procsMailbox(this.slotMailbox), answer: answerProcsAsk(platform, undefined, { root: this.cfg.root, groups: (session) => readShellGroups(shellGroupsDir(this.slotMailbox), { session }) }), log: (line) => log(line) }) : undefined;
+    this.procsBroker =
+      real && platform === 'darwin'
+        ? new ProcsBroker({
+            dir: procsMailbox(this.slotMailbox),
+            answer: answerProcsAsk(platform, undefined, {
+              root: this.cfg.root,
+              groups: (session) => this.readDaemonShellGroups({ session }),
+              verify: () => ({ tracker: this.shellGroupTracker, hosts: this.knownShellHosts() }),
+            }),
+            log: (line) => log(line),
+          })
+        : undefined;
     this.benchTurn = new BenchTurn({
       // w1894: a timed run's turn first (it ends within its 30 minutes; no new one is granted while a person plays), then a
       // person's game
