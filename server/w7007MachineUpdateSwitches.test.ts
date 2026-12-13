@@ -42,8 +42,8 @@ const WIN_NOT_SETTINGS = ['Root', 'PortalUrl', 'Slots', 'Service', 'Instance', '
 // --machine-config-file (w7001) is a fresh install's own machine config file path, passed to worker.ts install only.
 const SH_NOT_SETTINGS = ['--root', '--portal-url', '--slots', '--service', '--instance', '--claude-config-dir', '--unity-slots-dir', '--firewall-suffix', '--source', '--ref', '--machine-config-file', '--repo-url', '--absolute-worktrees', '--no-cleanup', '--no-ssh', '--no-unity', '--ssh-host', '--voice-whisper', '--credential-file', '--update', '--tools', '--reinstall', '--daemon-ref'];
 /** The settings that are not an on/off/warn switch: the limits, the Dev Drive and the Windows helpers. */
-const WIN_OTHER_SETTINGS = ['MaxSandboxes', 'MaxAgentsPerSandbox', 'MaxUnity', 'DevDrive', 'MoveToDevDrive', 'DevDriveMaxGB', 'InstallHelpers'];
-const SH_OTHER_SETTINGS = ['--max-sandboxes', '--max-agents-per-sandbox', '--max-unity'];
+const WIN_OTHER_SETTINGS = ['MaxSandboxes', 'MaxAgentsPerSandbox', 'MaxUnity', 'DevDrive', 'MoveToDevDrive', 'DevDriveMaxGB', 'InstallHelpers', 'RustBuildJobs'];
+const SH_OTHER_SETTINGS = ['--max-sandboxes', '--max-agents-per-sandbox', '--max-unity', '--rust-build-jobs'];
 
 const snakeOfWin = (p: string) => p.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
 const snakeOfSh = (o: string) => o.slice(2).replace(/-/g, '_');

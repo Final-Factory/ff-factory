@@ -290,7 +290,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
     [ValidateSet('off', 'on')][string]$FfuCacheShare,
-    [ValidatePattern('^[0-9]{1,3}$')][string]$RustBuildJobs,
+    [string]$RustBuildJobs,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
     [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
