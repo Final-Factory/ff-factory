@@ -1683,6 +1683,18 @@ then:
   there before `on` is replaced, not written through (review w9115 R2). At each daemon start `zsh` keeps only its five
   files, each written new and renamed in even when its text is equal (review w9118 R2′): a `.zshenv.zwc`, which zsh loads
   in place of `.zshenv` when it is newer, is removed, and so is a hard link at `.zshenv` to a file in a slot's own folder.
+- **Shell-group records are verified against known hosts (w9136).** Because each slot writes its own
+  `shell-groups/<sandbox>/<session>.tsv`, the daemon (`LeftoverReaper` and `procsBroker`, via `ShellGroupTracker` in
+  `machine/shellGroups.ts`) never trusts a record's fields on their own:
+  - A record is accepted only when its leader strictly descends (by parent pid) from that session's known live agent host
+    (with consistent leader, host, and intermediate parent start times). The daemon records verified leaders the first
+    time they are seen alive so later looks still claim the group after the host exits (orphanhood) or the leader exits
+    leaving orphans; unverified leaders (a person's Terminal/apps, a peer's shell tree, or a dead leader never seen under
+    the host) are ignored, and recorded end times are clamped to `start + MAX_LIFE_MS`.
+  - A record in `shell-groups/<sandbox>/<session>.tsv` must come from a regular file (symlinks skipped), must name that
+    exact `<sandbox>`, and the daemon reads only sessions it knows run (or already verified a leader) in that sandbox.
+  - Under `slot_fence` `on`, the daemon stops reading the shared top folder `shell-groups/` (`skipTop: true`) and reads
+    only the per-sandbox subfolders.
 - **`on` with nothing under it.** With the write lock (Linux) or the worker fence (macOS) off, `on` enforces nothing;
   the daemon logs that once (review w9113 N5).
 - **Temp root.** The sessions' temp folders are found under `agentTempRoot(tempDir)`, the system temp when `tempDir` is
