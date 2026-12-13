@@ -281,6 +281,9 @@ test('settings: model lists (w9100) start on Auto, are the operator\'s own, reor
   await expect(lists.getByTestId('model-list-chat-fallback').getByTestId('model-row-chat-opus')).toBeVisible();
   // Primary and Fallback hover/focus tooltips (w9133)
   const tip = page.getByTestId('model-tier-tip');
+  if (await lists.getByTestId('model-list-dispatcher').isVisible()) {
+    await expect(lists.getByTestId('model-list-dispatcher')).toContainText('This is a global portal setting.');
+  }
   for (const kind of ['chat', 'worker', 'small', 'dispatcher']) {
     if (!(await lists.getByTestId(`model-list-${kind}`).isVisible())) continue;
     const primaryLabel = lists.getByTestId(`model-tier-label-${kind}-primary`);

@@ -61,7 +61,7 @@ export const MODEL_LIST_INFO: Readonly<Record<AnyModelList, { title: string; hin
   chat: { title: 'Chat', hint: 'Your orchestrator: the chat you talk to.' },
   worker: { title: 'Workers', hint: 'Implementation and review workers started for your requests.' },
   small: { title: 'Workers, small tasks', hint: 'Workers the dispatcher is sure have a small, contained task.' },
-  dispatcher: { title: 'Dispatcher', hint: 'The portal’s dispatcher, for everyone. Owners set it.' },
+  dispatcher: { title: 'Dispatcher', hint: 'The portal’s dispatcher, for everyone. This is a global portal setting.' },
 };
 
 /** Short hover explanations for the Primary and Fallback tier labels in Settings → Models (w9133). */
