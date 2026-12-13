@@ -193,6 +193,10 @@ every leg included, and the reply says the model either way (`... on opus, reque
 job's `Model:` line stay suggestions under the same test. Tests: `server/workerModel.test.ts`, and the two w2010 tests in
 `server/orchestrators*.test.ts`.
 
+**A person's Workers and Small tasks lists (w9100).** A worker started for a person starts on their Workers list's pick, a
+`start_agent` whose `model_reason` starts "small:" on their Small tasks list's, and a running worker follows a change within
+its engine only (docs/vault.md section 4, "Model lists"). The w8628 setting below migrated into those lists.
+
 **A person's Default model (w8628).** When the person a worker is started for picked a Default model (Settings, "Claude pool";
 docs/vault.md section 4, "Default model"), every worker started for them runs on it: a `start_agent` that names no model,
 or names one with `small: …`, starts on the person's model, and only `asked: <their words>` (or a person's own start) keeps

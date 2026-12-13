@@ -2,7 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
-import { claudeModelOf } from './modelPrefs.ts';
+import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
 import { crashHoldLine, crashHoldNote, liveCrashHolds } from './crashHolds.ts';
 import fs from 'node:fs';
@@ -1104,7 +1104,7 @@ export class Orchestrators {
     const p = portal && this.holdsPortal(r.userId);
     return (
       this.personalOf(r.userId, p) ??
-      this.sessions.create({ kind: 'orchestrator', orchestratorRole: 'personal', title: p ? `${r.displayName} · FF Factory` : r.displayName, model: claudeModelOf(this.store.settings.model, r.userId) ?? this.d.cfg.orchestrator.model, permissionMode: 'default', options: this.d.options, requestedBy: asRequester(r), ...(p ? { portal: true as const } : {}) })
+      this.sessions.create({ kind: 'orchestrator', orchestratorRole: 'personal', title: p ? `${r.displayName} · FF Factory` : r.displayName, model: firstOfEngine(storedModelTiers(this.store.settings.modelLists ?? migrateModelSettings(this.store.settings), r.userId, 'chat'), 'claude') ?? this.d.cfg.orchestrator.model, permissionMode: 'default', options: this.d.options, requestedBy: asRequester(r), ...(p ? { portal: true as const } : {}) })
     );
   }
 

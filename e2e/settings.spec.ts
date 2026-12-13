@@ -266,31 +266,44 @@ test("settings: the Claude pool row (w1717) is the signed-in operator's own, def
   await expect.poll(async () => Object.hasOwn((await appState(page.request)).settings.pool ?? {}, 'tester')).toBe(false);
 });
 
-test("settings: Default model and Default Gemini model under Claude pool (w8628) start on Auto, are the operator's own, and the server checks them", async ({ page }) => {
+test('settings: model lists (w9100) start on Auto, are the operator\'s own, reorder live, and the server checks them', async ({ page }) => {
   await signIn(page);
   await page.goto('/');
   const sidebar = await openSidebar(page);
   await sidebar.getByRole('button', { name: 'Settings' }).click();
-  const pools = page.getByRole('dialog').getByTestId('pool-settings');
-  const model = pools.getByRole('combobox', { name: 'Default model' });
-  const gemini = pools.getByRole('combobox', { name: 'Default Gemini model' });
-  await expect(model).toHaveValue('auto');
-  await expect(gemini).toHaveValue('auto');
-  await expect(model.locator('option')).toContainText(['Auto', 'Fable', 'Opus', 'Sonnet']);
-  await expect(gemini.locator('option')).toContainText(['Auto', 'Neon', 'Neon, extra-high effort']);
-  await model.selectOption('sonnet');
-  await expect.poll(async () => (await appState(page.request)).settings.model).toEqual({ tester: 'sonnet' });
-  await gemini.selectOption('neon');
-  await expect.poll(async () => (await appState(page.request)).settings.geminiModel).toEqual({ tester: 'neon' });
+  const lists = page.getByRole('dialog').getByTestId('model-lists');
+  for (const kind of ['chat', 'worker', 'small']) {
+    await expect(lists.getByTestId(`model-list-${kind}-auto`)).toBeVisible();
+    await expect(lists.getByTestId(`model-list-${kind}-now`)).not.toBeEmpty();
+  }
+  // Auto chat: Neon first, Opus as its fallback
+  await expect(lists.getByTestId('model-list-chat-primary').getByTestId('model-row-chat-gemini-4-neon')).toBeVisible();
+  await expect(lists.getByTestId('model-list-chat-fallback').getByTestId('model-row-chat-opus')).toBeVisible();
+  // Workers: add Sonnet to Primary, then move it up; the server keeps the order
+  const worker = lists.getByTestId('model-list-worker');
+  await worker.getByTestId('model-add-worker-primary').selectOption('sonnet');
+  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['opus', 'sonnet']);
+  await worker.getByRole('button', { name: 'Move Sonnet 5.5 up' }).click();
+  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['sonnet', 'opus']);
+  await expect(worker.getByTestId('model-list-worker-auto')).toBeHidden();
+  const models = await (await page.request.get('/api/models')).json();
+  expect(models.lists.worker.primary).toEqual(['sonnet', 'opus']);
+  expect(models.catalog.map((m: { id: string }) => m.id)).toContain('gemini-4-neon');
+  // the server checks a list: an unknown model, a model twice, an unknown kind
+  for (const tiers of [{ primary: ['haiku'] }, { primary: ['opus'], fallback: ['opus'] }]) {
+    const bad = await page.request.post('/api/settings', { data: { modelList: { kind: 'chat', tiers } } });
+    expect(bad.status(), JSON.stringify(tiers)).toBe(400);
+  }
+  expect((await page.request.post('/api/settings', { data: { modelList: { kind: 'nope', tiers: null } } })).status()).toBe(400);
+  // the legacy keys are still checked
   const bad = await page.request.post('/api/settings', { data: { model: 'haiku' } });
   expect(bad.status()).toBe(400);
   expect(await bad.text()).toContain('model: one of auto, fable, opus, sonnet');
-  const badG = await page.request.post('/api/settings', { data: { geminiModel: 'opus' } });
-  expect(badG.status()).toBe(400);
-  await model.selectOption('auto');
-  await gemini.selectOption('auto');
-  await expect.poll(async () => (await appState(page.request)).settings.model).toEqual({});
-  await expect.poll(async () => (await appState(page.request)).settings.geminiModel).toEqual({});
+  expect((await page.request.post('/api/settings', { data: { geminiModel: 'opus' } })).status()).toBe(400);
+  // back to Auto
+  await worker.getByTestId('model-list-worker-reset').click();
+  await expect(worker.getByTestId('model-list-worker-auto')).toBeVisible();
+  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker).toBeUndefined();
 });
 
 test('settings: notifications the browser blocks show a warning with the way to allow them, and the choices dimmed (w8984)', async ({ page, browserName }) => {

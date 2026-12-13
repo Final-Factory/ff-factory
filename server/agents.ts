@@ -51,6 +51,7 @@ import { ciPushHold } from './savePushHold.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
+import { LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_LIST_KINDS, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
@@ -119,7 +120,7 @@ import { ReportError, audienceOf, type ReportStore } from './reports.ts';
 import { REPORT_FILTER, TEST_HISTORY_ARGS } from './launch.ts';
 import { REPORT_KINDS, questionFor, type ReportSummary } from '../shared/types.ts';
 import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentOf, publishedAttachmentText } from '../shared/attachments.ts';
-import { MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
+import { MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { isAgyEnv } from './agyQuery.ts';
 import { Identity, forLine } from './identity.ts';
 import { crossOwnerLine, DECISION_WORDS_HOURS, DECISION_WORDS_MIN, INVESTIGATE_AT, loopGuards, moveBeforeOf, type MoveBefore, Orchestrators, personsResume, OWNER_LOOP_MESSAGES_PER_HOUR, PERSON_MESSAGE_CHARS, timerFilings, unpushedText } from './orchestrators.ts';
@@ -189,7 +190,7 @@ import { describeTrigger } from './schedule.ts';
 import { describeGit } from './gitStatus.ts';
 import { branchNow, handBackBranch, isReleaseBranch, nextReleaseSwitch } from './releaseHandBack.ts';
 import { displayName } from '../shared/labels.ts';
-import type { StandingAgentInput, StandingTrigger } from '../shared/types.ts';
+import type { ModelListView, StandingAgentInput, StandingTrigger } from '../shared/types.ts';
 import { collectResume, orchestratorWasBusy, readUpdateResult, restartSummary, resumeMessage, systemdSupervised, versionLine, waitingOnWakeLine, writeUpdateWanted, type AppNow, type RestartRequest, type ResumeFile, type ResumeOutcome } from './restart.ts';
 import { appVersion, formatVersion } from './version.ts';
 import { ffuSlotLines, type FfuHolder } from './ffuSlotsView.ts';
@@ -812,6 +813,9 @@ export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<
 
 /** w8934: why an owner's worker a member now drives restarts without the right to change FF Factory's own repository. */
 const OWNER_ONLY_MOVE = 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
+/** w9100: a model list as set_default_model takes it: its two tiers, or "auto". */
+const MODEL_TIERS_ARG = z.union([z.literal('auto'), z.object({ primary: z.array(z.string()), fallback: z.array(z.string()).optional() })]).optional();
+
 export class Agents {
   private readonly cfg: Config;
   private readonly store: Store;
@@ -1106,10 +1110,11 @@ export class Agents {
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
     // The coordinators' routine turns on the routine model, a person's on their own (w1158, server/turnModel.ts).
     // w8628: a person's default model (Settings, "Claude pool") forces their orchestrator's every turn; the dispatcher stays on Auto.
-    const turnModels = new TurnModels(() => this.cfg, Date.now, (info) => this.claudeModelFor(this.orchestrators.ownerOf(info)?.userId));
+    // w9100: a coordinator's turns follow its Chat (or the dispatcher's) list when that picks a Claude model off Auto.
+    const turnModels = new TurnModels(() => this.cfg, Date.now, (info) => this.chatForcedModel(info));
     sessions.turnModel = (info, from, text, opens) => turnModels.pick(info, from, text, opens);
     // w8996: a coordinator on Gemini whose agy failed answers on Claude for a while, and its chat says so.
-    sessions.agyFailed = (info, why) => (info.kind === 'orchestrator' && coordinatorGeminiModel(this.cfg.orchestrator.gemini) ? this.agyFellBack(info.id, why) : undefined);
+    sessions.agyFailed = (info, why) => (info.kind === 'orchestrator' ? this.agyFellBack(info.id, why) : undefined);
     // What each agent waits on between turns (w475): its wake_me and a queued message, on its session for the page.
     this.waker.onChange = () => this.syncWaiting();
     // w6768: a due check-in nothing can deliver (its worker gone, its computer away past the grace) is said on its requests.
@@ -3668,7 +3673,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
   }
 
-  startWorker(req: { sandbox?: string; machine?: string; prompt: string; title?: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; effort?: EffortLevel; permissionMode?: PermissionMode; from: 'human' | 'orchestrator'; requestedBy?: Requester; attachments?: AttachmentRef[]; workId?: string }) {
+  startWorker(req: { sandbox?: string; machine?: string; prompt: string; title?: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; small?: boolean; effort?: EffortLevel; permissionMode?: PermissionMode; from: 'human' | 'orchestrator'; requestedBy?: Requester; attachments?: AttachmentRef[]; workId?: string }) {
     const files = (req.attachments ?? []).map(publicRef);
     const t = this.target(req.sandbox, req.machine);
     if (req.effort && !EFFORT_LEVELS.includes(req.effort)) throw new Error(`effort must be one of ${EFFORT_LEVELS.join(', ')}`);
@@ -3686,7 +3691,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     // w8703: a start on its person's default model remembers the model Auto gives, so a return to Auto moves it back; a
     // model a person named, and the dispatcher's own start for nobody, are pinned (SessionInfo.modelPinned).
-    const forced = req.modelPinned === 'auto' ? undefined : this.claudeModelFor(this.modelPersonFor(req.workId, req.requestedBy?.userId));
+    // w9100: the person's Workers list, or their small-task list for a "small:" start.
+    const forced = req.modelPinned === 'auto' ? undefined : this.workerForcedModel(this.modelPersonFor(req.workId, req.requestedBy?.userId), !!req.small);
     const model = req.model || forced || autoWorkerModel(this.cfg);
     // A person's own start from the dashboard naming another model than the form's preselected one (their default): asked.
     const pinned = req.modelPinned ?? (req.from === 'human' && req.model && !sameModel(req.model, forced ?? autoWorkerModel(this.cfg)) ? ('asked' as const) : undefined);
@@ -3697,6 +3703,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       model,
       ...(pinned ? { modelPinned: pinned } : {}),
       ...(modelAuto ? { modelAuto } : {}),
+      ...(req.small ? { modelList: 'small' as const } : {}),
       effort: req.effort,
       permissionMode: req.permissionMode || this.cfg.worker.permissionMode,
       requestedBy: req.requestedBy,
@@ -4328,7 +4335,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w8742: a worker its start put on a default model, with no modelAuto recorded (started before w8703, or named by a
     // dispatcher's stale copy of the default), returns to the model Auto starts workers on.
     const auto = i.modelAuto ?? (logs.some((x) => startedOnDefault(x.log, i.id)) ? autoWorkerModel(this.cfg) : undefined);
-    const want = workerModelWant({ ...i, ...(auto ? { modelAuto: auto } : {}) }, this.claudeModelFor(person));
+    const want = workerModelWant({ ...i, ...(auto ? { modelAuto: auto } : {}) }, this.workerForcedModel(person, i.modelList === 'small', i.model));
     if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
     const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
     return { ...want, why, ...(want.auto ? {} : { person }), ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id) };
@@ -4514,9 +4521,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       if (i.kind !== 'orchestrator' || !h.live || isMidTurn(i) || i.backgroundTasks || !i.account) continue;
       // w8996: config orchestrator.gemini moves every coordinator between Claude and Gemini (agy), each runtime's conversation kept
       const onAgy = i.account.startsWith('agy:');
-      if (onAgy !== this.coordinatorOnAgy(i.id) && (onAgy || (this.agyReady?.() ?? true))) {
-        const model = coordinatorGeminiModel(this.cfg.orchestrator.gemini);
-        const runtimeWhy = onAgy ? (model ? `its ${model} fall back to Claude is due` : 'config orchestrator.gemini is off now, so it runs on Claude') : `config orchestrator.gemini runs coordinators on ${model} (the Antigravity CLI) now`;
+      // w9100: its Chat list (the dispatcher's list for the dispatcher) moves it too, the same way.
+      const gemini = this.coordinatorGemini(i.id);
+      if (onAgy !== !!gemini && (onAgy || (this.agyReady?.() ?? true))) {
+        const r = this.coordinatorModels(i);
+        const runtimeWhy = onAgy ? `its model list picks ${r?.model ?? 'Claude'} now${r?.skipped.length ? ` (${r.skipped.map((x) => `${x.model}: ${x.why}`).join('; ')})` : ''}, so it runs on Claude` : `its model list picks ${gemini} (the Antigravity CLI) now`;
         console.log(`runtime move (w8996): ${i.id} restarts between turns: ${runtimeWhy} (${cause})`);
         this.store.append(i.id, { kind: 'system', text: `Stopped by FF Factory between turns: ${runtimeWhy}. Its next message starts it there, with the conversation it had there before (w8996).` });
         h.stop(false);
@@ -4610,7 +4619,190 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * leaves it on its own config (claudeAccounts.dispatcher).
    */
   claudeModelFor(person: string | undefined): string | undefined {
-    return claudeModelOf(this.store.settings.model, person);
+    return this.workerForcedModel(person, false);
+  }
+
+  /**
+   * w9100: an Antigravity sign-in's Gemini quota at its last check (index.ts sets it from AgyAccounts): `out` when used up,
+   * else when its quota resets (its Gemini group's weekly window, or the 5-hour one when it has no weekly).
+   */
+  agyQuota?: (signInName: string) => ModelState;
+
+  /**
+   * w9100: a new Claude session on `person`'s pool: `out` when it would be refused (no token, or every one used up or at its
+   * cap), else the soonest weekly reset of its usable tokens (the quota that goes unused if not spent first).
+   */
+  claudePool(person: string | undefined, ownPool = false): ModelState {
+    const ctx = vaultContext();
+    if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
+    if (!person) return { out: 'no pool' };
+    const pool = (ownPool ? person : (ctx.poolOf?.(person) ?? person)).toLowerCase();
+    const list = ctx.vault.pools({ usageOf: ctx.usageOf, limits: ctx.limits, now: ctx.now }).get(pool) ?? [];
+    if (!list.length) return { out: `${pool}'s pool has no Claude token` };
+    const usable = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
+    if (!usable.length) return { out: `${pool}'s Claude pool is used up` };
+    const resets = usable.map((t) => t.view.weeklyResetsAt).filter((x): x is string => !!x && Number.isFinite(Date.parse(x))).sort((a, b) => Date.parse(a) - Date.parse(b));
+    return resets.length ? { resetsAt: resets[0] } : {};
+  }
+
+  /**
+   * w9100: why Gemini cannot run now for a session of `person` (or the dispatcher): no Antigravity sign-in in the pool their
+   * pool setting names (vault.agyFor, the sign-in agySessionEnv gives a run), or its Gemini quota used up at its last check;
+   * for a coordinator also the portal's agy not in place yet, or a failed agy run of that chat (agyFellBack).
+   */
+  gemini(o: { person?: string; coordinator?: boolean; dispatcher?: boolean; sessionId?: string }): ModelState {
+    if (o.sessionId) {
+      const fb = this.agyFallback.get(o.sessionId);
+      if (fb && fb.until > Date.now()) return { out: `its agy failed (${clip(fb.why.replace(/\s+/g, ' '), 120)}); tried again after ${new Date(fb.until).toISOString().slice(11, 16)} UTC` };
+      // Just after a start the portal's agy may still be downloading: the start waits for it (coordinatorAgy), as before.
+      if (this.agyReady && !this.agyReady() && process.uptime() >= 600) return { out: "this portal's Antigravity CLI is not in place" };
+    }
+    const ctx = vaultContext();
+    if (!ctx) return { out: 'no vault' };
+    let got: { entry: { name: string } } | undefined;
+    let whose: string;
+    const pin = o.coordinator ? this.cfg.orchestrator.agySignIn : undefined;
+    if (pin) {
+      // config orchestrator.agySignIn: the one sign-in every coordinator runs on (w8996)
+      got = ctx.vault.agyForPin(pin);
+      whose = `config orchestrator.agySignIn (${pin})`;
+    } else if (o.dispatcher) {
+      got = ctx.vault.agyFor(this.identity.systemPayer().userId);
+      whose = "the system payer's pool";
+    } else {
+      const pool = o.person ? (ctx.poolOf?.(o.person) ?? o.person) : undefined;
+      got = ctx.vault.agyFor(pool);
+      whose = `${pool ?? 'nobody'}'s pool`;
+    }
+    if (!got) return { out: `no Antigravity sign-in in ${whose}` };
+    const q = this.agyQuota?.(got.entry.name) ?? {};
+    return q.out ? { out: `${got.entry.name}: ${q.out}` } : q;
+  }
+
+  /** w9100: a list's tiers as kept, and whether it is Auto. */
+  modelList(kind: AnyModelList, person: string | undefined): { tiers: ModelTiers; auto: boolean } {
+    const stored = kind === 'dispatcher' ? normalizeModelTiers(this.store.settings.dispatcherModels) : storedModelTiers(this.modelLists(), person, kind);
+    if (stored) return { tiers: stored, auto: false };
+    const gemini = coordinatorGeminiModel(this.cfg.orchestrator.gemini);
+    const geminiOff = (this.cfg.orchestrator.gemini ?? '').trim() === 'off';
+    return { tiers: autoModelTiers(kind, { gemini, geminiOff, orchestratorModel: this.cfg.orchestrator.model, workerModel: autoWorkerModel(this.cfg) }), auto: true };
+  }
+
+  /**
+   * w9100: everyone's lists: the ones kept, or (none kept yet) the w8628 settings read as lists, so a value written the old
+   * way (an older tool, a test, a hand edit) still means the same.
+   */
+  modelLists(): ModelListsByPerson | undefined {
+    return this.store.settings.modelLists ?? migrateModelSettings(this.store.settings);
+  }
+
+  /** w9100: the model a list picks now for `person` (or the dispatcher), each entry asked whether its engine can run it. */
+  resolveModels(kind: AnyModelList, person: string | undefined, sessionId?: string): ModelResolution {
+    const { tiers, auto } = this.modelList(kind, person);
+    const dispatcher = kind === 'dispatcher';
+    const pinned = dispatcher && pinnedDispatcherEntry(this.cfg) !== undefined;
+    const ownPool = dispatcher ? dispatcherPoolPerson(this.cfg) : undefined;
+    const claudeWho = dispatcher ? (ownPool ?? this.identity.systemPayer().userId) : person;
+    // A check that throws (a vault without that call, a sign-in half read) judges nothing: never a start refused by it.
+    const ask = (f: () => ModelState): ModelState => {
+      try {
+        return f();
+      } catch (e) {
+        console.warn(`model lists (w9100): availability check failed, model kept: ${(e as Error).message}`);
+        return {};
+      }
+    };
+    return resolveModelTiers(tiers, (_m, engine) =>
+      ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : pinned ? {} : this.claudePool(claudeWho, !!ownPool))),
+    auto);
+  }
+
+  /**
+   * w9100: the model a worker start for `person` is forced onto (their Workers list, or the small-task list for a "small:"
+   * start), or undefined for Auto: today's rules (defaultModel, a small start's Sonnet). An Auto list whose Claude model
+   * cannot run (its pool used up) moves on to its next entry too, so Auto forces that one. `runsOn`: a running worker's
+   * model; it is never moved to the other engine (its conversation lives in its runtime), only within its own.
+   */
+  workerForcedModel(person: string | undefined, small: boolean, runsOn?: string): string | undefined {
+    if (!person) return undefined;
+    const r = this.resolveModels(small ? 'small' : 'worker', person);
+    if (runsOn && engineOf(r.model) !== engineOf(runsOn)) return undefined;
+    // Auto that picks its first entry, or can pick none (it waits for its pool, as before w9100): today's rules.
+    if (r.auto && (r.none || r.model === r.tiers.primary[0])) return undefined;
+    return r.model;
+  }
+
+  /** w9100: what start_agent's "small: <why>" reason marks, so the small-task list applies. */
+  static smallStart(reason: string | undefined): boolean {
+    return /^\s*small\s*:/i.test(reason ?? '');
+  }
+
+  /**
+   * w9100: the Claude model a coordinator's every turn is forced onto (TurnModels): its list's pick when that is on Claude
+   * and the list is not Auto. Auto on Claude keeps the routine and own models of w1158; a Gemini pick runs on agy
+   * (coordinatorOnAgy), where no Claude per-turn model applies.
+   */
+  chatForcedModel(info: Pick<SessionInfo, 'id' | 'kind' | 'orchestratorRole' | 'requestedBy'>): string | undefined {
+    const r = this.coordinatorModels(info);
+    if (!r || r.engine !== 'claude') return undefined;
+    return r.auto && sameModel(r.model, this.cfg.orchestrator.model) ? undefined : r.model;
+  }
+
+  /** w9100: a coordinator's list pick: the dispatcher's list for the dispatcher, its person's Chat list for a person's own. */
+  coordinatorModels(info: Pick<SessionInfo, 'id' | 'kind' | 'orchestratorRole' | 'requestedBy'>): ModelResolution | undefined {
+    if (info.kind !== 'orchestrator') return undefined;
+    const owner = this.orchestrators.ownerOf(info as SessionInfo)?.userId;
+    if (owner) return this.resolveModels('chat', owner, info.id);
+    if (info.orchestratorRole === 'dispatcher') return this.resolveModels('dispatcher', undefined, info.id);
+    return undefined;
+  }
+
+  /** w9100: the Settings page's view of the signed-in person's lists (and the dispatcher's, for an owner). */
+  modelListViews(person: string, owner: boolean): Partial<Record<AnyModelList, ModelListView>> {
+    const out: Partial<Record<AnyModelList, ModelListView>> = {};
+    for (const kind of [...MODEL_LIST_KINDS, ...(owner ? (['dispatcher'] as const) : [])]) {
+      const r = this.resolveModels(kind, kind === 'dispatcher' ? undefined : person);
+      out[kind] = { primary: r.tiers.primary, fallback: r.tiers.fallback, auto: r.auto, model: r.model, tier: r.tier, ...(r.resetsAt ? { resetsAt: r.resetsAt } : {}), skipped: r.skipped, passed: r.passed, ...(r.none ? { none: true as const } : {}) };
+    }
+    return out;
+  }
+
+  /**
+   * w9100: set `person`'s `kind` list (null or empty: Auto), or the dispatcher's. Running workers follow at their next turn
+   * (modelPlan, within their engine) and orchestrators at their next turn or, across engines, between turns
+   * (applyAccountConfig). Returns the list kept, or "auto". Throws, nothing changed, on an unknown login or model.
+   */
+  setModelList(person: string, kind: AnyModelList, list: unknown, by: string): string {
+    const bad = modelListProblem(list);
+    if (bad) throw new Error(bad);
+    const keep = normalizeModelTiers(list);
+    const line = (t: ModelTiers) => `primary ${t.primary.join(', ')}${t.fallback.length ? `; fallback ${t.fallback.join(' > ')}` : ''}`;
+    if (kind === 'dispatcher') {
+      this.store.putSettings({ dispatcherModels: keep });
+      console.log(`model lists (w9100): the dispatcher's list is now ${keep ? line(keep) : 'Auto'}, set by ${by}`);
+      this.afterModelChange(undefined);
+      return keep ? line(keep) : 'auto';
+    }
+    const people = this.identity.list().map((u) => u.userId);
+    const who = people.find((u) => isSamePerson(u, person));
+    if (!who) throw new Error(`${person} is not a login here (${people.join(', ')})`);
+    const before = this.modelList(kind, who);
+    this.store.putSettings({ modelLists: withModelTiers(this.modelLists(), who, kind, keep) });
+    const after = this.modelList(kind, who);
+    if (line(before.tiers) !== line(after.tiers) || before.auto !== after.auto) {
+      console.log(`model lists (w9100): ${who}'s ${kind} list is now ${after.auto ? `Auto (${line(after.tiers)})` : line(after.tiers)}, set by ${by}`);
+      this.afterModelChange(who);
+    }
+    return after.auto ? 'auto' : line(after.tiers);
+  }
+
+  /** w9100: after a list changed, ask the workers of that person (everyone's, for none) again, as w8703 did for a default model. */
+  private afterModelChange(who: string | undefined) {
+    for (const sid of [...this.modelTried.keys()]) {
+      const w = this.orchestrators.requestsInHand(sid)[0];
+      if (!who || !w || isSamePerson(this.modelPersonFor(w.id, undefined), who)) this.modelTried.delete(sid);
+    }
+    this.dueMemo = undefined;
   }
 
   /**
@@ -4636,30 +4828,35 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * Returns the value kept. Throws, nothing changed, on an unknown login or value.
    */
   setModelPref(person: string, kind: 'claude' | 'gemini', value: string | null | undefined, by: string): string {
+    // w9100: the w8628 settings are model lists now; this keeps set_default_model's and old clients' calls meaning the same.
     const people = this.identity.list().map((u) => u.userId);
-    const who = people.find((u) => isSamePerson(u, person)) ?? person;
+    const who = people.find((u) => isSamePerson(u, person));
+    if (!who) throw new Error(`${person} is not a login here (${people.join(', ')})`);
+    const v = (value ?? '').trim().toLowerCase() || 'auto';
+    // The old key is kept too, so a portal rolled back past w9100 still reads the person's choice.
+    this.store.putSettings(kind === 'claude' ? { model: withModelPref(this.store.settings.model, who, v, people, CLAUDE_MODEL_CHOICES, 'model') } : { geminiModel: withModelPref(this.store.settings.geminiModel, who, v, people, GEMINI_MODEL_CHOICES, 'gemini_model') });
+    const stored = storedModelTiers(this.modelLists(), who, 'worker');
+    const gem = tierModels(stored).filter((m) => engineOf(m) === 'agy');
     if (kind === 'claude') {
-      const before = this.claudeModelFor(who) ?? 'auto';
-      this.store.putSettings({ model: withModelPref(this.store.settings.model, who, value, people, CLAUDE_MODEL_CHOICES, 'the default model') });
-      const after = this.claudeModelFor(who) ?? 'auto';
-      if (before !== after) {
-        // Their workers are asked again; another person's worker whose move did not take is not restarted for this change.
-        for (const sid of [...this.modelTried.keys()]) {
-          const w = this.orchestrators.requestsInHand(sid)[0];
-          if (!w || isSamePerson(this.modelPersonFor(w.id, undefined), who)) this.modelTried.delete(sid);
-        }
-        this.dueMemo = undefined;
-        const due = this.modelMovesDue().filter((d) => isSamePerson(d.owner, who));
-        console.log(`default model (w8628): ${who}'s Claude sessions now start on ${after} (was ${before}), set by ${by}; ${due.length} of their workers restart on ${after === 'auto' ? 'their Auto model' : after} at their next turn (w8703)${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}`);
+      if (v !== 'auto' && !(LEGACY_CLAUDE as readonly string[]).includes(v)) throw new Error(`the default model is one of ${CLAUDE_MODEL_CHOICES.join(', ')} (got "${value}")`);
+      // "auto": every list back to Auto (a Gemini pick stays as the Workers fallback); a model: forced on all three, as w8628's was.
+      for (const k of MODEL_LIST_KINDS) {
+        const primary = v === 'auto' ? (k === 'worker' && gem.length ? ['opus'] : undefined) : [v];
+        this.setModelList(who, k, primary ? { primary, fallback: k === 'worker' ? gem : [] } : null, by);
       }
-      return after;
+      this.afterModelChange(who);
+      return v;
     }
-    const before = geminiChoiceOf(this.store.settings.geminiModel, who);
-    this.store.putSettings({ geminiModel: withModelPref(this.store.settings.geminiModel, who, value, people, GEMINI_MODEL_CHOICES, 'the default Gemini model') });
-    const after = geminiChoiceOf(this.store.settings.geminiModel, who);
-    if (before !== after) console.log(`default Gemini model (w8628): ${who}'s Antigravity runs now use ${after} (was ${before}), set by ${by}`);
-    return after;
+    const id = v === 'auto' ? undefined : LEGACY_GEMINI[v];
+    if (v !== 'auto' && !id) throw new Error(`the default Gemini model is one of ${GEMINI_MODEL_CHOICES.join(', ')} (got "${value}")`);
+    const claude = tierModels(stored).filter((m) => engineOf(m) === 'claude');
+    const primary = claude.length ? claude : ['opus'];
+    const onlyOpus = primary.length === 1 && primary[0] === 'opus';
+    this.setModelList(who, 'worker', id ? { primary, fallback: [id] } : onlyOpus ? null : { primary, fallback: [] }, by);
+    this.afterModelChange(who);
+    return v;
   }
+
 
   /**
    * Why a message to this agent must wait because its computer is on hold (w1376, config placement.hold): a hold keeps
@@ -8055,7 +8252,8 @@ A report is for a person who asked for one, and people want very few. File one w
     requestedBy: Requester,
     override: string | undefined,
   ): Promise<string> {
-    const picked = workerModelChoice(this.cfg, a, from, this.claudeModelFor(this.modelPersonFor(w.id, requestedBy.userId)));
+    const small = Agents.smallStart(a.model_reason);
+    const picked = workerModelChoice(this.cfg, a, from, this.workerForcedModel(this.modelPersonFor(w.id, requestedBy.userId), small));
     const crossOs = w.pair?.crossOs;
     const want = w.pair?.legs;
     const refs = [a.sandbox, ...(a.pair_sandboxes ?? [])].filter((x): x is string => !!x?.trim());
@@ -8156,7 +8354,7 @@ A report is for a person who asked for one, and people want very few. File one w
       const others = legs.map((x, k) => `leg ${k + 1}${k ? '' : ' (host)'} ${x.label}`).join(', ');
       const role = `\n\n## Your leg of this pair run (w1945)\n${legs.length === 1 ? `You are the only leg of this pair run, in ${l.label}: run the host and the client on this computer, side by side (an ffnightly.py MP scenario on the default lab starts both), the host held at 20 fps with --slow-host 20 (w4596). No other leg or worker is waiting for you, so there is nobody to message_pair.` : `You are leg ${i + 1} of ${legs.length}${i ? ', a client: join the host once it says it listens' : ', the host: start the run and say where it listens'}, in ${l.label}. The legs, all started together just now: ${others}. Talk to the other legs with \`mcp__machine__message_pair\` (each message reaches every other leg's worker; theirs come back to you as messages, and a message resumes a leg that ended its turn): the host says its address and port once it listens, a client says when it has joined. Wait for each other in one call (an until loop) or end your turn; never poll with short check-ins. Build and run the same commit on every leg.`} ${PLAYERS_IN_SANDBOX}${w.pair?.for ? `. The host leg ends with the result in a line "For ${w.pair.for}:" (what ran, the commit every leg ran, what the check compared and found, any desync report files), which resumes ${w.pair.for}'s worker` : ''}. ${legs.length > 1 ? 'A leg that fails says so to the others with message_pair before it ends. ' : ''}Every leg ends with DONE: ${w.id} once the run is over (Learned: as the request rules say).${this.cachedPlayerLine(w, l.machine) || this.fetchPlayerLine(w, l.machine)}`;
       const prompt = `${a.prompt}${role}${requestAsFiled(w, a.prompt)}${this.handoverFor(w, this.target(l.ref), handed.branch)}${w.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(l.ref))) : ''}${requestLineRule(w)}`;
-      const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: picked.model, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
+      const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: picked.model, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
       if (s.info.status === 'error') {
         for (const x of started) this.sessions.get(x.session)?.stop();
         throw new Error(`leg ${i + 1} on ${l.label} did not start: ${s.info.statusDetail}.${started.length ? ` The leg${started.length > 1 ? 's' : ''} started before it (${started.map((x) => x.session).join(', ')}) ${started.length > 1 ? 'were' : 'was'} stopped, so no sandbox waits for a pair that is not running.` : ''} Start the pair again on free sandboxes, or queue it.`);
@@ -9310,7 +9508,9 @@ A report is for a person who asked for one, and people want very few. File one w
             // w8744: work billed to a person (the system payer's start for nobody, vault.unattributed's payer) takes that
             // person's own default model, as their own requests do.
             const modelPerson = this.modelPersonFor(a.work_id, modelBy);
-            const forcedModel = this.claudeModelFor(modelPerson);
+            // w9100: a "small: <why>" start follows the person's small-task list, any other their Workers list.
+            const small = Agents.smallStart(a.model_reason);
+            const forcedModel = this.workerForcedModel(modelPerson, small);
             const modelWho = modelPerson && this.identity.get(modelPerson)?.displayName || modelPerson;
             const picked = workerModelChoice(this.cfg, a, from, forcedModel, modelWho);
             // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
@@ -9446,8 +9646,8 @@ ${w.repo ?? ''}
               // w8888: a model that only follows the person's default is left to startWorker, which reads it live: the default
               // read above can be a minute old by now (w8872 started on fable at 09:04:31Z on 2026-12-07, 23 s after lothsahn
               // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
-              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? (picked.asked ? forcedModel : undefined), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
-              const modelNote = picked.model || picked.asked ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.claudeModelFor(modelPerson), modelWho);
+              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? (picked.asked ? forcedModel : undefined), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+              const modelNote = picked.model || picked.asked ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small), modelWho);
               const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
               if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
               if (newOn) this.lastPlaced = newOn;
@@ -9984,33 +10184,50 @@ ${w.repo ?? ''}
         ),
         tool(
           'set_default_model',
-          "Set your person's default models (w8628, docs/vault.md section 4, \"Default model\"), the same as their Settings, \"Claude pool\". model: \"auto\" (the default: today's per-role models, Opus for you, and Opus or Sonnet for each worker as the dispatcher picks), or \"fable\", \"opus\" or \"sonnet\" to put all of their Claude work on it: you (from your next turn), and the workers, and ops jobs started for them from now on; their running, idle and stopped workers restart on it too, each at its next turn, between turns and never mid-turn, its conversation kept (w8703: one prompt-cache write of its context per worker; the answer says how many move). A worker the person named a model for (a start with \"asked: …\") keeps that. gemini_model: the Antigravity CLI's (agy) model for their Google accounts: \"auto\" (agy's default, Neon), \"neon\" (gemini-4-neon) or \"neon-xhigh\" (gemini-4-neon-xhigh). The dispatcher and work nobody asked for stay on Auto. Only when your person asks for it, in their own words.",
+          "Set your person's model lists (w9100, docs/vault.md section 4, \"Model lists\"), the same as their Settings page. Each list is a Primary tier and a Fallback tier of model ids across Claude and Antigravity (Gemini): of the Primary models that can run now (their pool has a usable token or sign-in with quota left), the one whose quota resets soonest is used, ties and unknown resets in list order, so no plan resets with quota unused; the Fallback models are used in strict order only when no Primary one can run. One Primary model pins it. chat: their orchestrator (you, from your next turn; across Claude and Gemini between turns, each runtime's conversation kept). workers: implementation and review workers started for them, and their running workers at their next turn (within the engine they run on; one prompt-cache write each, the answer says how many move). small_workers: workers you start with model_reason \"small: <why>\". dispatcher: the portal's dispatcher, an owner's orchestrator only. Each is {primary: [...], fallback: [...]} or \"auto\" (Auto: chat Gemini 4 Neon then Opus as fallback, workers Opus, small tasks Sonnet as the dispatcher picks, dispatcher config orchestrator.model). Models: " + MODEL_CATALOG.map((m) => m.id).join(', ') + ". The older model (\"auto\", \"fable\", \"opus\", \"sonnet\": all three of their lists) and gemini_model (\"auto\", \"neon\", \"neon-xhigh\": their Workers fallback) still work. A worker the person named a model for (\"asked: …\") keeps that. Only when your person asks for it, in their own words.",
           {
-            model: z.string().optional().describe('"auto", "fable", "opus" or "sonnet".'),
-            gemini_model: z.string().optional().describe('"auto", "neon" or "neon-xhigh".'),
+            chat: MODEL_TIERS_ARG.describe('Their Chat list: {primary, fallback} or "auto".'),
+            workers: MODEL_TIERS_ARG.describe('Their Workers list.'),
+            small_workers: MODEL_TIERS_ARG.describe('Their small-task Workers list.'),
+            dispatcher: MODEL_TIERS_ARG.describe("The dispatcher's list, for everyone: an owner's orchestrator only."),
+            model: z.string().optional().describe('Older form: "auto", "fable", "opus" or "sonnet", for all three of their lists.'),
+            gemini_model: z.string().optional().describe('Older form: "auto", "neon" or "neon-xhigh", their Workers fallback.'),
             words: OWN_WORDS,
-            person: z.string().optional().describe("An owner's orchestrator only: another login whose setting to change. Default: your person."),
+            person: z.string().optional().describe("An owner's orchestrator only: another login whose lists to change. Default: your person."),
           },
-          wrap(async ({ model, gemini_model, person, words }) => {
-            if (model === undefined && gemini_model === undefined) throw new Error('name model, gemini_model or both');
+          wrap(async ({ chat, workers, small_workers, dispatcher, model, gemini_model, person, words }) => {
+            const lists = { chat, worker: workers, small: small_workers, dispatcher } as const;
+            const named = Object.entries(lists).filter(([, v]) => v !== undefined) as [AnyModelList, unknown][];
+            if (!named.length && model === undefined && gemini_model === undefined) throw new Error('name chat, workers, small_workers, dispatcher, model or gemini_model');
             if (ctx.role === 'personal') {
               const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
-              if (caller && !this.personTurn(caller.id, words)) throw new Error(`the default model changes only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words)}`);
+              if (caller && !this.personTurn(caller.id, words)) throw new Error(`the model lists change only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words)}`);
             }
             const by = ctx.owner ?? actor();
+            const owner = this.identity.get(by.userId)?.role === 'owner';
             const other = person?.trim() && !isSamePerson(person.trim(), by.userId) ? person.trim() : undefined;
-            if (other && this.identity.get(by.userId)?.role !== 'owner') throw new Error(`only an owner's orchestrator sets another person's default model; ${other} sets their own in Settings, "Claude pool"`);
+            if (other && !owner) throw new Error(`only an owner's orchestrator sets another person's model lists; ${other} sets their own in Settings`);
+            if (dispatcher !== undefined && !owner) throw new Error("only an owner's orchestrator sets the dispatcher's model list");
             const who = other ?? by.userId;
-            // Both checked before either is written, so a bad value changes nothing (withModelPref throws).
+            // Every value checked before any is written, so a bad one changes nothing.
             const people = this.identity.list().map((u) => u.userId);
+            if (!people.some((u) => isSamePerson(u, who))) throw new Error(`${who} is not a login here (${people.join(', ')})`);
+            const asList = (v: unknown) => (v === 'auto' ? null : v);
+            for (const [k, v] of named) {
+              const bad = modelListProblem(asList(v));
+              if (bad) throw new Error(`${k}: ${bad}`);
+            }
             if (model !== undefined) withModelPref(this.store.settings.model, who, model, people, CLAUDE_MODEL_CHOICES, 'model');
             if (gemini_model !== undefined) withModelPref(this.store.settings.geminiModel, who, gemini_model, people, GEMINI_MODEL_CHOICES, 'gemini_model');
             const canon = people.find((u) => isSamePerson(u, who)) ?? who;
+            const from = `${by.displayName}'s orchestrator`;
             const out: string[] = [];
-            if (model !== undefined) out.push(`default model ${this.setModelPref(who, 'claude', model, `${by.displayName}'s orchestrator`)}`);
-            if (gemini_model !== undefined) out.push(`default Gemini model ${this.setModelPref(who, 'gemini', gemini_model, `${by.displayName}'s orchestrator`)}`);
-            const due = model !== undefined ? this.modelMovesDue().filter((d) => isSamePerson(d.owner, canon)) : [];
-            return `${canon}: ${out.join(', ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn${model !== undefined ? `; ${due.length} of ${other ? 'their' : 'your'} workers restart on it at their next turn, between turns, conversation kept (w8703${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}); a worker a person named a model for ("asked: …") keeps that one` : ''}.`;
+            if (model !== undefined) out.push(`all lists ${this.setModelPref(who, 'claude', model, from)}`);
+            if (gemini_model !== undefined) out.push(`Gemini ${this.setModelPref(who, 'gemini', gemini_model, from)}`);
+            for (const [k, v] of named) out.push(`${k} ${this.setModelList(who, k, asList(v), from)}`);
+            const now = [...MODEL_LIST_KINDS, ...(dispatcher !== undefined ? (['dispatcher'] as const) : [])].map((k) => `${k} now picks ${resolutionLine(this.resolveModels(k, k === 'dispatcher' ? undefined : canon))}`);
+            const due = this.modelMovesDue().filter((d) => isSamePerson(d.owner, canon));
+            return `${canon}: ${out.join('; ')}. ${now.join('. ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn; ${due.length} of ${other ? 'their' : 'your'} workers restart at their next turn, between turns, conversation kept (w8703${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}); a worker a person named a model for ("asked: …") keeps that one.`;
           }),
         ),
         tool(
@@ -12167,11 +12384,23 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
   /** w8996: coordinators on Gemini that fell back to Claude, until when and why (agyFellBack). */
   private readonly agyFallback = new Map<string, { until: number; why: string }>();
 
-  /** w8996: whether this coordinator runs on Gemini through agy now: config orchestrator.gemini, outside a fall back. */
-  coordinatorOnAgy(sessionId: string): boolean {
-    if (!coordinatorGeminiModel(this.cfg.orchestrator.gemini)) return false;
+  /**
+   * w8996, w9100: the Gemini model this coordinator runs on through agy now, or undefined (Claude): its Chat list's pick (the
+   * dispatcher's list for the dispatcher), which skips Gemini during a fall back (agyFellBack) and when its sign-in is out.
+   * When nothing in the list can run, a coordinator that fell back stays on Claude.
+   */
+  coordinatorGemini(sessionId: string, owner?: string | null): string | undefined {
+    const info = this.sessions.sessions.get(sessionId)?.info;
+    // A session not made yet (orchestratorEnv before its record): its owner's Chat list, or with none the dispatcher's.
+    const r = info ? this.coordinatorModels(info) : owner ? this.resolveModels('chat', owner, sessionId) : this.resolveModels('dispatcher', undefined, sessionId);
+    if (!r || r.engine !== 'agy') return undefined;
     const fb = this.agyFallback.get(sessionId);
-    return !fb || fb.until <= Date.now();
+    if (r.none && fb && fb.until > Date.now()) return undefined;
+    return r.model;
+  }
+
+  coordinatorOnAgy(sessionId: string): boolean {
+    return !!this.coordinatorGemini(sessionId);
   }
 
   /**
@@ -12182,20 +12411,31 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     const at = retryAt ? Date.parse(retryAt) : NaN;
     const until = Number.isFinite(at) && at > Date.now() ? at : Date.now() + AGY_FALLBACK_MS;
     this.agyFallback.set(sessionId, { until, why });
-    const model = coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'Gemini';
+    const info = this.sessions.sessions.get(sessionId)?.info;
+    const model = (info?.runtime === 'agy' ? info.model : undefined) ?? coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'Gemini';
     const hhmm = new Date(until).toISOString().slice(11, 16);
-    const line = `${model} (the Antigravity CLI) failed for this chat: ${clip(why.replace(/\s+/g, ' '), 240)}. It answers on Claude (${this.cfg.orchestrator.model}) for now and tries ${model} again after ${hhmm} UTC (w8996).`;
+    const next = info ? this.coordinatorModels(info) : undefined;
+    const then = next && next.engine === 'claude' && !next.none ? next.model : this.cfg.orchestrator.model;
+    const line = `${model} (the Antigravity CLI) failed for this chat: ${clip(why.replace(/\s+/g, ' '), 240)}. It answers on Claude (${then}) for now and tries ${model} again after ${hhmm} UTC (w8996).`;
     console.warn(`agy fallback (w8996): ${sessionId}: ${line}`);
     return line;
   }
 
   /** w8996: the agy environment of a coordinator on Gemini now, or undefined (Claude): its fall back starts here when agy cannot. */
-  private coordinatorAgy(sessionId: string): Record<string, string | undefined> | undefined {
-    const model = coordinatorGeminiModel(this.cfg.orchestrator.gemini);
-    if (!model || !this.coordinatorOnAgy(sessionId)) return undefined;
+  private coordinatorAgy(sessionId: string, ownerId?: string | null): Record<string, string | undefined> | undefined {
+    const model = this.coordinatorGemini(sessionId, ownerId);
+    if (!model) return undefined;
     this.agyFallback.delete(sessionId);
+    const info = this.sessions.sessions.get(sessionId)?.info;
+    const owner = info ? this.orchestrators.ownerOf(info)?.userId : (ownerId ?? undefined);
+    // w9100: config orchestrator.agySignIn, when set, is every coordinator's sign-in (w8996); else a person's own orchestrator
+    // runs on the Antigravity sign-in of the pool their pool setting names, as their workers do, and the dispatcher on the
+    // system payer's.
+    const ctx = vaultContext();
+    const pin = this.cfg.orchestrator.agySignIn;
+    const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: ctx?.poolOf?.(owner) ?? owner };
     try {
-      return coordinatorAgyEnv({ model, signIn: this.cfg.orchestrator.agySignIn, payer: this.identity.systemPayer().userId, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
+      return coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
     } catch (e) {
       const err = e as Error & { next?: string };
       // Just after a start the portal's agy is still downloading (server/index.ts): the start waits for it rather than fall back.
@@ -12219,7 +12459,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
   }
 
   orchestratorEnv(owner: Requester | undefined, sessionId?: string): Record<string, string | undefined> {
-    const agy = sessionId ? this.coordinatorAgy(sessionId) : undefined;
+    const agy = sessionId ? this.coordinatorAgy(sessionId, owner?.userId ?? null) : undefined;
     if (agy) return agy;
     if (owner) return poolRunEnv({ role: 'orchestrator', personId: owner.userId, sessionId }).env;
     // w5891: "pool:<login>": any token of that person's own pool with room, never another pool (their pool setting included).
@@ -12245,7 +12485,11 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
 
   /** w8628: an ops process lives one job: the job's person's default model when they picked one, else the ops worker's own. */
   opsModelFor(info: Pick<SessionInfo, 'requestedBy'>): string {
-    return this.claudeModelFor(info.requestedBy?.userId) ?? OPS_LIMITS.model;
+    // w9100: the ops worker runs on Claude only: its person's Workers list's Claude pick, when the list is theirs (not Auto).
+    const person = info.requestedBy?.userId;
+    const r = person ? this.resolveModels('worker', person) : undefined;
+    const claude = r && !r.auto ? (r.engine === 'claude' ? r.model : tierModels(r.tiers).find((m) => engineOf(m) === 'claude')) : undefined;
+    return claude ?? OPS_LIMITS.model;
   }
 
   /**

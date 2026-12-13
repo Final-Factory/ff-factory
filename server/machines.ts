@@ -2789,7 +2789,7 @@ export class MachineManager {
 
   // ---------------------------------------------------------------- sessions
 
-  createSession(machineId: string, opts: { kind: 'worker' | 'standing'; title: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; effort?: EffortLevel; permissionMode: PermissionMode; standingId?: string; requestedBy?: Requester; sandbox?: string }) {
+  createSession(machineId: string, opts: { kind: 'worker' | 'standing'; title: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; modelList?: 'small'; effort?: EffortLevel; permissionMode: PermissionMode; standingId?: string; requestedBy?: Requester; sandbox?: string }) {
     const m = this.require(machineId);
     const sb = opts.sandbox ? this.requireSandbox(m.id, opts.sandbox) : undefined;
     const now = new Date().toISOString();
@@ -2804,6 +2804,7 @@ export class MachineManager {
       model: opts.model,
       ...(opts.modelPinned ? { modelPinned: opts.modelPinned } : {}),
       ...(opts.modelAuto ? { modelAuto: opts.modelAuto } : {}),
+      ...(opts.modelList ? { modelList: opts.modelList } : {}),
       effort: opts.effort,
       permissionMode: opts.permissionMode,
       createdAt: now,

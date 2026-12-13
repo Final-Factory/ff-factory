@@ -57,16 +57,11 @@ test('a tab says when its project is not running, and a phone tab is 44 px tall'
   }
 });
 
-test('the Default model: model names, and a line on what each is for', async ({ authed: page }) => {
+test('the model lists: model names, and a line on what each list uses now (w9100)', async ({ authed: page }) => {
   const sidebar = await openSidebar(page);
   await sidebar.getByRole('button', { name: 'Settings' }).click();
-  const pools = page.getByRole('dialog').getByTestId('pool-settings');
-  const model = pools.getByRole('combobox', { name: 'Default model' });
-  await expect(model.locator('option')).toHaveText(['Auto', 'Fable 5.2', 'Opus 5.5', 'Sonnet 5.5']);
-  await expect(pools.getByTestId('default-model-note')).not.toBeEmpty();
-  const auto = await pools.getByTestId('default-model-note').textContent();
-  await model.selectOption('sonnet');
-  await expect(pools.getByTestId('default-model-note')).not.toHaveText(auto!);
-  await model.selectOption('auto');
-  await expect(pools.getByTestId('default-model-note')).toHaveText(auto!);
+  const lists = page.getByRole('dialog').getByTestId('model-lists');
+  await expect(lists.getByTestId('model-add-worker-primary').locator('option')).toContainText(['Add a model…', 'Fable 5.2', 'Sonnet 5.5']);
+  await expect(lists.getByTestId('model-list-worker-now')).toContainText('Opus');
+  await expect(lists.getByTestId('model-list-chat-now')).not.toBeEmpty();
 });
