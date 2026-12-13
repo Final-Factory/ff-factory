@@ -7,7 +7,7 @@ import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
-import { LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
+import { idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
 import { renameAway } from './renameAway.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
@@ -97,6 +97,11 @@ export interface CleanupRule {
   overBytesTogether?: boolean;
   /** `dir` is a Unity project's Library: what of its caches nothing current uses goes, entry by entry (cacheTrim.ts staleCacheEntries). */
   staleCacheEntries?: boolean;
+  /**
+   * `dir` is a Unity project's Library: its Burst JIT libraries nobody loaded for JIT_IDLE_DAYS go (cacheTrim.ts idleJitEntries,
+   * w9081), as one item for the JIT folder with the idle files as its members (one log line, with the bytes freed).
+   */
+  idleJitEntries?: boolean;
   /** Of all the folders `dir` expands to, only the one whose project was opened longest ago (staleUnityLibraries' measure). */
   idlestOnly?: boolean;
 }
@@ -341,6 +346,9 @@ export function cleanupRules(env: CleanupEnv, policy: CleanupPolicy): CleanupRul
   for (const r of env.cacheRoots ?? []) {
     const common = { dir: j(r, '*', 'Library'), insideKept: true, unityIdle: true, olderThanHours: H };
     rules.push({ ...common, id: 'sandbox-lib-cache-stale', staleCacheEntries: true, what: "a sandbox's Unity cache entry nothing current uses" });
+    // w9081: the editor's Burst JIT libraries (BurstCache/JIT) nobody loaded for 14 days. Before this only `ff-leftovers` took
+    // them; biscuit's slot1 kept 20.7 GB of 14-28-day-idle Linux .so files through every hourly and low pass (2026-12-12).
+    rules.push({ ...common, id: 'sandbox-lib-jit-idle', idleJitEntries: true, what: "a sandbox's Burst JIT libraries nobody loaded for days" });
     rules.push({ ...common, id: 'sandbox-lib-cache-last-resort', names: [...LIBRARY_CACHES], when: 'critical', idlestOnly: true, what: "the Unity build caches of the sandbox opened longest ago (the disk is critically low; rebuilt on demand)" });
   }
   rules.push({ id: 'worker-archives', dir: j(env.home, 'ff-worker'), names: ['*.tar', '*.tgz', '*.tar.gz', '*.zip', '*.bundle'], olderThanHours: policy.buildsOlderThanDays * D, what: 'a build or bundle archive' });
@@ -1109,11 +1117,22 @@ export async function planCleanup(opts: {
     }
     // An editor or a batchmode build has the project open while Temp/UnityLockfile exists: its caches are not ours.
     if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) continue;
-    if (rule.staleCacheEntries) {
+    if (rule.staleCacheEntries || rule.idleJitEntries) {
       // Not while a build or an editor wrote its caches in the last olderThanHours (one between two of its passes).
       if (await anyTouchedSince(LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), now - rule.olderThanHours * 3_600_000)) continue;
-      for (const e of (await staleCacheEntries(path.dirname(rule.dir))).stale) {
-        if (!items.has(e.path) && !neverDelete(e.path, guard)) items.set(e.path, { path: e.path, rule: rule.id, why: `${rule.what}: ${e.why}`, base: dir });
+      if (rule.staleCacheEntries) {
+        for (const e of (await staleCacheEntries(path.dirname(rule.dir))).stale) {
+          if (!items.has(e.path) && !neverDelete(e.path, guard)) items.set(e.path, { path: e.path, rule: rule.id, why: `${rule.what}: ${e.why}`, base: dir });
+        }
+      }
+      if (rule.idleJitEntries) {
+        const jit = path.join(rule.dir, 'BurstCache', 'JIT');
+        const idle = (await idleJitEntries(path.dirname(rule.dir), JIT_IDLE_DAYS, now)).filter((e) => !items.has(e.path) && !neverDelete(e.path, guard));
+        if (idle.length && !items.has(jit)) {
+          const libs = new Set(idle.map((e) => path.basename(e.path).split('.')[0].toLowerCase())).size;
+          const bytes = idle.reduce((n, e) => n + e.bytes, 0);
+          items.set(jit, { path: jit, rule: rule.id, why: `${rule.what}: ${libs} Burst JIT librar${libs === 1 ? 'y' : 'ies'} with their debug files (${idle.length} entries, ${(bytes / 1024 ** 3).toFixed(2)} GB) nobody loaded for ${JIT_IDLE_DAYS} days (w5280, w9081); Burst compiles one again on its next load`, base: dir, members: idle.map((e) => e.path) });
+        }
       }
       continue;
     }

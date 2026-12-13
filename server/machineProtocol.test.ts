@@ -257,7 +257,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w8946 (no bump): `fullProfileChild` on hello (daemon to portal, optional) and `profile` on `project_assign` (portal to daemon,
 // optional). An older portal ignores fullProfileChild and never sends profile; an older daemon sends no fullProfileChild, so the
 // hub refuses/defers full-profile assignment until the daemon updates.
-const DECIDED = { protocol: 9, fingerprint: 'b8baeb8180acc86b' };
+// w5616 stage 3 (no bump): LaunchSpec.ffuWorker (portal to daemon, optional) and DaemonSettings.ffuSlotLease 'start'. An older
+// daemon ignores ffuWorker, so its ffu workers take their slot themselves as before; an older portal never sends it, and a daemon
+// only runs 'start' once its own update wrote it (the update's flag parser is the new code's).
+const DECIDED = { protocol: 9, fingerprint: 'b1c78f2177e3421c' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -2867,8 +2867,8 @@ export interface UpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. Every OS (docs/worker-fence.md "Per-slot Claude Code home"). */
   slotClaudeHome?: 'off' | 'warn' | 'on';
-  /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
-  ffuSlotLease?: 'off' | 'on';
+  /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
+  ffuSlotLease?: 'off' | 'on' | 'start';
   /** w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`) and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. A prototype on LothDesktop only. Takes effect at the daemon's next start. */
   ffuCacheShare?: 'off' | 'on';
   /** w5768: daemon.json `rustBuildJobs`, every OS: 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts (CARGO_BUILD_JOBS, FF_RUST_BUILD_JOBS); 0 deletes the key (the default: unset, cargo's own default); unset carries daemon.json's. Takes effect for each worker started after the update. */
@@ -3195,10 +3195,10 @@ export function slotClaudeHomeFlag(v: string | undefined): 'off' | 'warn' | 'on'
   return v;
 }
 
-/** `--ffu-slot-lease off|on` (w5616): anything else is refused, never guessed at. Exported for tests. */
-export function ffuSlotLeaseFlag(v: string | undefined): 'off' | 'on' | undefined {
+/** `--ffu-slot-lease off|on|start` (w5616; start: lease stage 3): anything else is refused, never guessed at. Exported for tests. */
+export function ffuSlotLeaseFlag(v: string | undefined): 'off' | 'on' | 'start' | undefined {
   if (v === undefined) return undefined;
-  if (v !== 'off' && v !== 'on') throw new Error(`--ffu-slot-lease is off or on, not "${v}"`);
+  if (v !== 'off' && v !== 'on' && v !== 'start') throw new Error(`--ffu-slot-lease is off, on or start, not "${v}"`);
   return v;
 }
 
@@ -3353,7 +3353,7 @@ export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateF
 }
 
 /** daemon.json with ffuSlotLease set (w5616); every platform. Exported for tests. */
-export function applyFfuSlotLease(config: Record<string, unknown>, setting: 'off' | 'on' | undefined): Record<string, unknown> {
+export function applyFfuSlotLease(config: Record<string, unknown>, setting: 'off' | 'on' | 'start' | undefined): Record<string, unknown> {
   return setting ? { ...config, ffuSlotLease: setting } : config;
 }
 
@@ -5469,8 +5469,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              else in the shared home as before; off, the default and the way back, starts every sandbox agent in the shared home; daemon.json
              slotClaudeHome; send on only after warn shows each slot ready;
              default: as daemon.json has it, off if it has none)
-            [--ffu-slot-lease off|on] (w5616, every OS: on has the daemon run ffu-slot take and release for the caller's
-             session (the daemon writes the slot table, lock and shared clone) and each slot build with its own cargo home; off, the
+            [--ffu-slot-lease off|on|start] (w5616, every OS: on has the daemon run ffu-slot take and release for the caller's
+             session (the daemon writes the slot table, lock and shared clone) and each slot build with its own cargo home; start
+             does that and also takes an ffu slot for an ffu request's worker as it starts (lease stage 3); off, the
              default and the way back, has the worker's ffu-slot write them itself; daemon.json ffuSlotLease; takes effect at the daemon's
              next start; default: as daemon.json has it, off if it has none)
             [--ffu-cache-share off|on] (w8814, every OS, a prototype on LothDesktop only: on has the ffu slots share one cargo home

@@ -141,7 +141,7 @@ import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBrok
 import { installPrShim } from './prFlow.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { FFU_SLOT_LEASE_VAR, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -575,10 +575,10 @@ export interface DaemonConfig {
   /**
    * w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only):
    * daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the
-   * daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; off or unset: the
+   * daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the
    * worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start.
    */
-  ffuSlotLease?: 'off' | 'on';
+  ffuSlotLease?: 'off' | 'on' | 'start';
   /**
    * w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`)
    * and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is
@@ -5633,7 +5633,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && this.cfg.ffuSlotLease === 'on' ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && this.cfg.ffuCacheShare === 'on' ? { [FFU_CACHE_SHARE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && this.cfg.ffuCacheShare === 'on' ? { [FFU_CACHE_SHARE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**
@@ -5663,13 +5663,47 @@ export class Daemon {
     });
   }
 
+  /**
+   * w5616 (lease stage 3): take an ffu slot for session `session` in `sandbox` as its agent starts (ffuSlots.ts leaseAtStart),
+   * through the same `ffu/slot` run a worker's own take asks for, so it is the daemon's write, seeded and logged alike.
+   */
+  private async ffuLeaseAtStart(session: string, sandbox: string, taken: (slot: string) => void): Promise<string | undefined> {
+    const root = this.cfg.root;
+    const take = this.ffuSlotHandlers()['ffu/slot'];
+    if (!root || !take) return undefined;
+    let branch: string | undefined;
+    try {
+      branch = lastBranchOf(readSlotState(root), session);
+    } catch {
+      // no slot table yet: a branchless take
+    }
+    return leaseAtStart({
+      held: () => heldSlots(readSlotState(root), session).map((s) => s.id),
+      take: async (b) => (await take({ session, sandbox }, { cmd: 'take', ...(b ? { branch: b } : {}) })) as { code: number; slot?: string; say: string },
+      branch,
+      taken,
+      boundMs: LEASE_AT_START_BOUND_MS,
+      log,
+    });
+  }
+
+  /** Review w9084 L2: give back the ffu slot a refused start's lease took, through the same `ffu/slot` run (release --slot). */
+  private ffuReleaseLeased(session: string, sandbox: string, slot: string): void {
+    const run = this.ffuSlotHandlers()['ffu/slot'];
+    if (!run) return;
+    log(`ffu slots: the start of ${session} was refused: giving back ${slot}, which its lease took`);
+    void Promise.resolve(run({ session, sandbox }, { cmd: 'release', slot }))
+      .then((a) => log(`ffu slots: release of ${slot} for ${session}: exit ${(a as { code?: number }).code}`))
+      .catch((e: unknown) => log(`ffu slots: release of ${slot} for ${session} failed: ${(e as Error).message}`));
+  }
+
   private ffuSlotHandlers(): Record<string, RpcHandler> {
     const root = this.cfg.root;
     if (!root) return {};
     return {
       'ffu/slot': ffuSlotRpcHandler({
         root,
-        leaseOn: () => this.cfg.ffuSlotLease === 'on',
+        leaseOn: () => ffuLeaseOn(this.cfg.ffuSlotLease),
         shareOn: () => this.cfg.ffuCacheShare === 'on',
         factsFile: () => cleanupFactsFile(appDirOfConfig(this.cfg)),
         checkoutPin: () => {
@@ -5904,7 +5938,7 @@ export class Daemon {
     if (line) log(line);
     if (slotFenceMode(asked) === 'off' || !this.cfg.root || this.stopSlotFenceWatch) return;
     try {
-      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off', ffuSlotLease: this.cfg.ffuSlotLease === 'on' };
+      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off', ffuSlotLease: ffuLeaseOn(this.cfg.ffuSlotLease) };
       this.stopSlotFenceWatch = watchSlotFence(watch, (l) => log(l), { daemonOwns: (file, t, changed) => this.sharedWrites.owns(file, t, changed) });
     } catch (e) {
       log(`slot fence: could not start the watch: ${(e as Error).message}`);
@@ -8106,6 +8140,10 @@ export class Daemon {
         // w8913 S3: a child's start also needs its parent's admission (asked below, before delivery); its refusal goes back to
         // the queue like a cap's (server/machines.ts AGENT_CAP_REFUSAL).
         let parentWhy: string | undefined;
+        // w5616 (lease stage 3): the note of the ffu slot the daemon took for this worker as it started (below), with its first message.
+        let leaseNote: string | undefined;
+        // Review w9084 L2: the slot that lease took, given back if this start is refused (before or after the take ends).
+        let lease: ReturnType<typeof startLease> | undefined;
         const refusal = () => (this.entries.get(id)?.s.live ? undefined : (this.startRefusal(msg.spec, id) ?? parentWhy));
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           try {
@@ -8113,6 +8151,7 @@ export class Daemon {
             if (why) {
               // w5972: which agents a refusal counted, in this log too (the portal's queue line quotes it).
               log(`start of ${id} refused: ${why}`);
+              lease?.refused();
               throw new Error(why);
             }
             const e = this.entry(msg.info, msg.lastSeq);
@@ -8129,7 +8168,7 @@ export class Daemon {
             const bench = [this.pool.takeBenchNote(msg.spec.sandbox), this.benchPlayerNotes.get(id)];
             this.benchPlayerNotes.delete(id);
             const text = this.withLiveNotes(id, msg.text);
-            const notes = [reopened, ...bench].filter(Boolean).join('\n\n');
+            const notes = [reopened, ...bench, leaseNote].filter(Boolean).join('\n\n');
             e.s.send(notes ? `${notes}\n\n${text}` : text, msg.from, msg.uuid, msg.images, msg.requestedBy, attachments);
           } catch (err) {
             this.out({ type: 'failed', sessionId: id, error: (err as Error).message });
@@ -8149,6 +8188,16 @@ export class Daemon {
             parentWhy = await askAdmission(parentFile, id, this.census().midTurn.map((a) => a.id));
           });
         }
+        // w5616 (lease stage 3): under daemon.json `ffuSlotLease` "start", an ffu request's worker (spec.ffuWorker, set by the portal)
+        // gets an ffu slot as it starts, after its admission, before its first message. A resumed worker that holds one takes none.
+        const sandbox = msg.spec.sandbox;
+        if (sandbox && wantsLeaseAtStart(msg.spec, this.cfg.ffuSlotLease, !!this.entries.get(id)?.s.live)) {
+          before = (before ?? Promise.resolve()).then(async () => {
+            if (this.entries.get(id)?.s.live || refusal()) return;
+            lease = startLease((slot) => this.ffuReleaseLeased(id, sandbox, slot));
+            leaseNote = await this.ffuLeaseAtStart(id, sandbox, lease.taken);
+          });
+        }
         if (!files.length && !before) return deliver();
         // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
         // message sent meanwhile waits its turn behind this one.
@@ -8164,6 +8213,7 @@ export class Daemon {
             fetched = await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files);
           } catch (err) {
             // Never left showing "fetching" with nothing coming: the portal records the failure, as a refused start's.
+            if (!this.entries.get(id)?.s.live) lease?.refused();
             this.out({ type: 'failed', sessionId: id, error: `could not fetch its attachments: ${(err as Error).message}` });
             return;
           }

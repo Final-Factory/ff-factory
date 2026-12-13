@@ -1877,6 +1877,13 @@ release, the trim kept pending) while a run lives there.
 
 **Backstop** (`cleanupRules`, for sandboxes nobody releases): `sandbox-lib-cache-stale` takes the same stale entries in every
 pass, once nothing in the two caches was written for an hour, no `Temp/UnityLockfile` is there and no agent uses the sandbox.
+Beside it, `sandbox-lib-jit-idle` (w9081) takes the editor's Burst JIT libraries (`Library/BurstCache/JIT`, `<hash>.so`,
+`.bundle` or `.dll` with their debug files) nobody loaded for 14 days (cacheTrim.ts `idleJitEntries`), under the same conditions,
+as one item per sandbox whose log line names the JIT folder and the bytes freed. On a volume that keeps no access times (V: on
+Windows, a noatime mount) it takes nothing. Before it only `ff-leftovers` reached them: biscuit's slot1 kept 20.7 GB of idle
+Linux `.so` files through every pass (2026-12-12). `ff-leftovers` keeps a sandbox's cache entries only while the project is held
+open (cleanupFolders.ts `projectHolder`): a Unity editor, batchmode build or editor helper naming the sandbox, or a process
+working inside it. A command line that only names the path, such as a script run from the checkout or a `du`, does not keep them.
 **Last resort**, `sandbox-lib-cache-last-resort`: only while free space is below the critical line (the pool's
 `disk_critical_gb`, `CleanupSettings.criticalFreeGB`, or a `critical` trigger; an asked or low-space pass is not enough), the two
 caches whole of the one idle sandbox whose project was opened longest ago, costing its next build the cold numbers above. Before

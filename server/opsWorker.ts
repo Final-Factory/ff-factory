@@ -799,7 +799,7 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
 }
 
 /** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
-export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; workerIsolation?: string; workerSsh?: 'off' | 'refuse'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; machineStandard?: 'warn' | 'heal'; runnerPlace?: 'warn' | 'move' | 'off'; integrityLockGameData?: 'on' | 'off'; transcriptLabels?: 'on' | 'off'; slotClaudeHome?: 'off' | 'warn' | 'on'; ffuSlotLease?: 'off' | 'on'; ffuCacheShare?: 'off' | 'on'; ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; editorFence?: 'true' | 'false'; workerPrefFence?: 'true' | 'false'; playerMaxFps?: number; playerRefusedArgs?: string[]; rustBuildJobs?: number };
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; workerIsolation?: string; workerSsh?: 'off' | 'refuse'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; machineStandard?: 'warn' | 'heal'; runnerPlace?: 'warn' | 'move' | 'off'; integrityLockGameData?: 'on' | 'off'; transcriptLabels?: 'on' | 'off'; slotClaudeHome?: 'off' | 'warn' | 'on'; ffuSlotLease?: 'off' | 'on' | 'start'; ffuCacheShare?: 'off' | 'on'; ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; editorFence?: 'true' | 'false'; workerPrefFence?: 'true' | 'false'; playerMaxFps?: number; playerRefusedArgs?: string[]; rustBuildJobs?: number };
 
 /**
  * w5616: an update that turns slotClaudeHome to warn or on runs the agent tools publish after it. The new daemon makes each
@@ -859,7 +859,7 @@ export function workerUpdateFlags(
   updateLock?: 'warn' | 'enforce',
   workerIsolation?: string,
   workerSsh?: 'off' | 'refuse',
-  ffuSlotLease?: 'off' | 'on',
+  ffuSlotLease?: 'off' | 'on' | 'start',
   machineStandard?: 'warn' | 'heal',
   runnerPlace?: 'warn' | 'move' | 'off',
   integrityLockGameData?: 'on' | 'off',
@@ -1286,7 +1286,7 @@ export class OpsWorker {
     // w5616: each sandbox slot's own Claude Code home (daemon.json `slotClaudeHome`), every OS (lothsahn: workers look as similar as possible).
     if (o.slotClaudeHome !== undefined && o.slotClaudeHome !== 'off' && o.slotClaudeHome !== 'warn' && o.slotClaudeHome !== 'on') throw new Error('slot_claude_home: off, warn or on');
     // w5616: the daemon-held ffu slot lease (daemon.json `ffuSlotLease`), every OS.
-    if (o.ffuSlotLease !== undefined && o.ffuSlotLease !== 'off' && o.ffuSlotLease !== 'on') throw new Error('ffu_slot_lease: off or on');
+    if (o.ffuSlotLease !== undefined && o.ffuSlotLease !== 'off' && o.ffuSlotLease !== 'on' && o.ffuSlotLease !== 'start') throw new Error('ffu_slot_lease: off, on or start');
     // w8814: daemon.json `ffuCacheShare` (the slots' shared cargo home and sccache store), every OS; off by default, a prototype on LothDesktop only.
     if (o.ffuCacheShare !== undefined && o.ffuCacheShare !== 'off' && o.ffuCacheShare !== 'on') throw new Error('ffu_cache_share: off or on');
     // w8623: the delete rules' switches (daemon.json `ffuTakeSweepMode` w8544, `ffuFirstSweepMode` w8522, `deadSlotCacheMode` w8594, `ffuTakeAdmissionMode` w8726), every OS: the way back and the per-machine switch for their enforce rollout.

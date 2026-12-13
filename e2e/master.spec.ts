@@ -576,7 +576,9 @@ test('the project chat’s question notice opens to the person’s part of it on
   await page.route(new RegExp(`/api/sessions/${orch}/events\\?limit=`), async (route) => {
     const res = await route.fetch();
     const evs = (await res.json()) as { seq: number }[];
-    evs.push({ seq: (evs.at(-1)?.seq ?? 0) + 1, t: new Date().toISOString(), kind: 'user', from: 'system', text: NEEDS_YOU } as never);
+    // Far above any live seq: tests in other workers talk to this same orchestrator meanwhile, and a live event that took
+    // last+1 replaced this one in the page (store.ts mergeEvents keeps the newer of a seq), so the notice never drew (w9081).
+    evs.push({ seq: (evs.at(-1)?.seq ?? 0) + 100_000, t: new Date().toISOString(), kind: 'user', from: 'system', text: NEEDS_YOU } as never);
     return route.fulfill({ response: res, json: evs });
   });
   await page.goto('/');
