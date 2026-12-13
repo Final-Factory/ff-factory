@@ -134,10 +134,14 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
   // claude locked before the switch keeps its own transcript once the switch moves them there (w5718's review).
   if (!p.transcriptLock) args.push('--rw', path.join(root, TRANSCRIPTS));
   // w5616: the slot's own folders and Claude home; with no transcript lock, its transcripts in the shared home's `projects`
-  // (under the lock, its own conversation's rules: writeLockSpawner).
+  // (under the lock, its own conversation's rules: writeLockSpawner). Each at its anchored real path when the daemon gave
+  // them (review w9113 B2: --rw-at grants only an open that lands there, so a link planted at the folder or on the way to it
+  // leads the grant nowhere); a folder with no anchor is not granted.
   if (p.slot) {
-    for (const d of [...p.slot.own, p.slot.claudeHome]) args.push('--rw', d);
-    if (!p.transcriptLock) args.push('--rw', p.slot.projects);
+    const slot = p.slot;
+    const grant = (d: string) => (!slot.at ? ['--rw', d] : slot.at[d] ? ['--rw-at', d, slot.at[d]] : []);
+    for (const d of [...slot.own, slot.claudeHome]) args.push(...grant(d));
+    if (!p.transcriptLock) args.push(...grant(slot.projects));
   }
   // w5899: a grant over a locked folder would open it (tools-medium/shims is first on every agent's PATH).
   const locked = [...except].map((c) => path.join(root, c));
@@ -148,6 +152,8 @@ export function writeLockArgs(p: WriteLockPaths): string[] {
     return !l;
   };
   for (const r of (p.extraRoots ?? []).filter(keep)) args.push('--rw', r);
+  // w5616 (review w9113 B1): whole under "on" too. Landlock cannot refuse its procs, shell-groups and zsh below it, which
+  // only macOS uses (slotFence.ts slotShut); a slot's own folders in it are granted --rw-at above all the same.
   if (p.unitySlots) args.push('--rw', p.unitySlots);
   if (p.runtimeDir) args.push('--sock', path.join(p.runtimeDir, 'cc-socks'));
   // w5562: the user bus and the systemd user manager's own sockets, through which `systemd-run --user` starts a job
@@ -201,13 +207,15 @@ export const AGENT_SCOPE_ARGS = ['--scope-abstract-unix'];
 
 /**
  * w5616: slot fence "on", a launch's Claude home. Its slot's own home: nothing more (writeLockArgs opened it). Any other (the
- * shared home, a slot home not ready, server/claudeHome.ts agentClaudeEnv): `claude` is opened whole for it, logged, so the
- * agent is never cut off from the home it was given.
+ * shared home, a slot home not ready, server/claudeHome.ts agentClaudeEnv): `claude` is opened child by child less every
+ * slot's home (`ff-slots`: review w9113 B3, a peer's settings.json would run its hooks as the peer), logged, so the agent
+ * keeps the home it was given. A file made directly in `claude` after the start is refused it (ff-landlock.py
+ * --rw-children); the files already there stay writable.
  */
 export function slotClaudeArgs(c: { sandbox: string; claudeHome: string; claudeDir: string }, home: string | undefined, log: (line: string) => void): string[] {
   if (home && path.isAbsolute(home) && path.resolve(home) === path.resolve(c.claudeHome)) return [];
-  log(`slot fence: slot ${c.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${c.claudeHome}): ${c.claudeDir} stays open to it`);
-  return ['--rw', c.claudeDir];
+  log(`slot fence: slot ${c.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${c.claudeHome}): ${c.claudeDir} stays open to it, but ${SLOT_HOMES_CHILD}`);
+  return ['--rw-children', c.claudeDir, '--except', SLOT_HOMES_CHILD];
 }
 
 export function writeLockSpawner(args: string[], o: { python?: string; script?: string; transcripts?: string; log?: (line: string) => void; slotClaude?: { sandbox: string; claudeHome: string; claudeDir: string } } = {}) {

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildOptions, type LaunchSpec } from './launch.ts';
-import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, ownTranscriptOf, seatbeltProfile, sessionIdOf, slotForHome, TASK_RULES, type WorkerFence } from './workerFence.ts';
+import { SANDBOX_EXEC, fenceEnv, fenceFor, fencedArgv, ownTranscriptOf, seatbeltProfile, sessionIdOf, slotFenceFor, slotForHome, TASK_RULES, type WorkerFence } from './workerFence.ts';
 import type { SlotScope } from '../machine/slotFence.ts';
 import { ensureReadBackDirs, LOGIN_LABEL_ON_SYSTEM_DRIVE, loginFenceFiles, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, secretsDirs, writeInPlace, writeReadFenceMode } from '../machine/readFence.ts';
 import { ensureSlotHome, projectSlug } from './claudeHome.ts';
@@ -528,6 +528,7 @@ const SLOT: SlotScope = {
   claudeDir: '/Users/p/ffw/claude',
   projects: '/Users/p/ffw/claude/projects',
   wide: [],
+  shut: ['/Users/p/ffw/cache/unity-slots/procs', '/Users/p/ffw/cache/unity-slots/shell-groups', '/Users/p/ffw/cache/unity-slots/zsh', '/Users/p/ffw/ffu-sandboxes/build-gate'],
 };
 
 test("w5616 the slot fence's profile: the closed children not opened whole, a peer's slot folders denied, its own allowed after, task ports fenced", () => {
@@ -538,7 +539,7 @@ test("w5616 the slot fence's profile: the closed children not opened whole, a pe
     assert.ok(!p.includes(`(subpath "/Users/p/ffw/${c}")`), `${c} is not open whole`);
   }
   assert.ok(p.includes('(subpath "/Users/p/ffw/cache")'), 'cache stays open but its slots');
-  const deny = p.indexOf('(deny file-link file-write* (subpath "/Users/p/ffw/cache/slots") (subpath "/Users/p/ffw/home/workers") (subpath "/Users/p/ffw/home/editors"))');
+  const deny = p.indexOf(`(deny file-link file-write* (subpath "/Users/p/ffw/cache/slots") (subpath "/Users/p/ffw/home/workers") (subpath "/Users/p/ffw/home/editors") ${SLOT.shut.map((d) => `(subpath "${d}")`).join(' ')})`);
   assert.ok(deny > 0, "the peers' slot folders in cache and home are denied");
   for (const d of [...SLOT.own, SLOT.claudeHome, SLOT.projects]) assert.ok(p.indexOf(`  (subpath "${d}")`, deny) > deny, `${d} is allowed after the deny`);
   for (const r of TASK_RULES) assert.ok(p.includes(r), r);
@@ -547,9 +548,21 @@ test("w5616 the slot fence's profile: the closed children not opened whole, a pe
   const own = seatbeltProfile({ ...F, slot: SLOT }, { projects: SLOT.projects, sid: '2e0b7acb-0000-4000-8000-000000000000' });
   const block = own.slice(own.indexOf(';; slot fence'), own.indexOf(')', own.indexOf('(allow file-link file-write*', own.indexOf(';; slot fence'))));
   assert.ok(!block.includes(SLOT.projects), 'projects is not granted whole under the transcript lock');
-  // An agent not in its slot's Claude home keeps the whole claude folder.
+  // An agent not in its slot's Claude home keeps the whole claude folder but every slot's home (review w9113 B3), its own after.
   const open = seatbeltProfile({ ...F, slot: { ...SLOT, claudeOpen: true } });
   assert.ok(open.includes('(subpath "/Users/p/ffw/claude")'));
+  const homes = open.indexOf('(deny file-link file-write* (subpath "/Users/p/ffw/claude/ff-slots"))');
+  assert.ok(homes > open.indexOf('(subpath "/Users/p/ffw/claude")'), 'ff-slots is denied after claude is opened');
+  assert.ok(open.indexOf(`(allow file-link file-write* (subpath "${SLOT.claudeHome}"))`) > homes, 'its own home is allowed after that');
+  assert.ok(!p.includes('claude/ff-slots"))'), 'no such deny in its own home');
+});
+
+test('w5616 slotFenceFor (review w9113 B2): the anchored paths are granted, a folder with no anchor is left out', () => {
+  const at = Object.fromEntries([...SLOT.own.slice(1), SLOT.claudeHome, SLOT.projects, ...SLOT.shut].map((d) => [d, `/private${d}`]));
+  const f = slotFenceFor(F, { ...SLOT, at });
+  assert.deepEqual(f.slot!.own, SLOT.own.slice(1).map((d) => `/private${d}`));
+  assert.equal(f.slot!.claudeHome, `/private${SLOT.claudeHome}`);
+  assert.deepEqual(f.slot!.shut, SLOT.shut.map((d) => `/private${d}`));
 });
 
 test("w5616 slotForHome: the slot's own Claude home keeps claude closed; any other home opens it, logged", () => {

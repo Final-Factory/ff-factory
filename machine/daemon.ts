@@ -45,7 +45,7 @@ import { ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SC
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
-import { slotDirsToMake, slotFenceLine, slotFenceMode, slotFenceSetting, slotScope, watchSlotFence, type SlotScope } from './slotFence.ts';
+import { slotAnchor, slotDirsToMake, slotFenceLine, slotFenceMode, slotFenceSetting, slotLinkOnTheWay, slotScope, watchSlotFence, type SlotScope } from './slotFence.ts';
 import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
@@ -5583,8 +5583,14 @@ export class Daemon {
     const baseLock = spec.sandbox ? this.writeLock : undefined;
     // w5616: slot fence "on": this sandbox agent's own grants (slotFence.ts slotScope), its folders made first. On Linux its
     // rules are built per launch from the memoized ones' inputs; the memoized probe stays the check that Landlock runs.
-    const scope = spec.sandbox && (baseLock || (process.platform === 'darwin' && this.workerFence)) ? this.slotScopeFor(info.id, spec.sandbox) : undefined;
-    const lockArgs = baseLock && scope && this.cfg.root ? this.lockRules(this.cfg.root, os.homedir(), !!this.lockMemo?.transcripts, undefined, scope) : baseLock;
+    const layer = !!baseLock || (process.platform === 'darwin' && !!this.workerFence);
+    const scope = spec.sandbox && layer ? this.slotScopeFor(info.id, spec.sandbox) : undefined;
+    // Review w9113 N5: "on" with no fence or lock under it enforces nothing; said once, not on every launch.
+    if (spec.sandbox && !layer && !this.slotNoLayerLogged && slotFenceMode(slotFenceSetting(this.cfg.slotFence)) === 'on') {
+      this.slotNoLayerLogged = true;
+      log(`slot fence: on, but this machine's ${process.platform === 'darwin' ? 'worker fence' : 'write lock'} is off: sandbox agents start with no per-slot fence`);
+    }
+    const lockArgs = baseLock && scope && this.cfg.root ? this.lockRules(this.cfg.root, os.homedir(), !!this.lockMemo?.transcripts, (f, why) => this.slotDropped(f, why), scope) : baseLock;
     // w5676: ff-landlock.py skips an open root folder that does not exist yet, and the locked worker cannot make it.
     if (lockArgs && this.cfg.root) {
       const made = makeOpenRootChildren(this.cfg.root, lockArgs, appDirOfConfig(this.cfg), [this.sandboxRoot()]);
@@ -5940,27 +5946,50 @@ export class Daemon {
   /**
    * w5616: slot fence "on" (macOS and Linux), one sandbox agent's per-slot grants, or undefined (off, warn, Windows, no root, a
    * name with no write set). The slot's own folders are made first (slotDirsToMake, ensureOwnDir: a link planted there is
-   * replaced, not followed), since the agent cannot make them in a closed folder and Landlock skips a missing one.
+   * replaced, not followed), since the agent cannot make them in a closed folder and Landlock skips a missing one; none is
+   * made behind a link on the way to it (review w9113 B2: a recursive mkdir follows one). Each grant is then given at its
+   * anchored real path (slotFence.ts slotAnchor), and one with no anchor is not given.
    */
   private slotScopeFor(session: string, sandbox: string): SlotScope | undefined {
     if (slotFenceMode(slotFenceSetting(this.cfg.slotFence)) !== 'on' || !this.cfg.root) return undefined;
-    const input = { root: this.cfg.root, sandbox, sandboxRoot: this.sandboxRoot(), tempDir: this.cfg.tempDir, gameDataBase: gameDataOverride(), sessions: [session], slotsDir: this.slotMailbox, nightly: this.benchMarks[session]?.exempt === 'nightly' };
+    // Review w9113 N6: the temp root the sessions' folders are really in (agentTempRoot), not `<root>/tmp` when unset.
+    const input = { root: this.cfg.root, sandbox, sandboxRoot: this.sandboxRoot(), tempDir: agentTempRoot(this.cfg.tempDir), gameDataBase: gameDataOverride(), sessions: [session], slotsDir: this.slotMailbox, nightly: this.benchMarks[session]?.exempt === 'nightly' };
     const s = slotScope(input);
     if (!s) return undefined;
     for (const d of slotDirsToMake(s, input)) {
+      const link = slotLinkOnTheWay(d, input);
+      if (link) {
+        this.slotDropped(d, `${link} on the way to it is a link or a file, so it was not made`);
+        continue;
+      }
       try {
         ensureOwnDir(d);
       } catch (e) {
         log(`slot fence: could not make ${d} for slot ${sandbox} (${(e as Error).message}); its writes there are refused`);
       }
     }
+    const at: Record<string, string> = {};
+    for (const d of [...s.own, s.claudeHome, s.projects, ...s.shut]) {
+      const a = slotAnchor(d, input);
+      if (a) at[d] = a;
+      else if (s.own.includes(d)) this.slotDropped(d, 'the folder it is in is missing, so it has no anchor');
+    }
     if (s.wide.length && !this.slotWideLogged) {
       this.slotWideLogged = true;
       log(`slot fence: wider than one slot: ${s.wide.join('; ')}`);
     }
-    return s;
+    return { ...s, at };
   }
+  /** Review w9113 N3: a slot grant left out (a link on the way, a folder under a closed one), logged once per folder. */
+  private slotDropped(folder: string, why: string): void {
+    if (this.slotDroppedLogged.has(folder)) return;
+    if (this.slotDroppedLogged.size > 500) this.slotDroppedLogged.clear();
+    this.slotDroppedLogged.add(folder);
+    log(`slot fence: ${folder} is not granted: ${why}`);
+  }
+  private slotDroppedLogged = new Set<string>();
   private slotWideLogged = false;
+  private slotNoLayerLogged = false;
   private startSlotFence(): void {
     const asked = slotFenceSetting(this.cfg.slotFence);
     const line = slotFenceLine(asked);

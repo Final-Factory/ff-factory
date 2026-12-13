@@ -97,13 +97,16 @@ export const TASK_RULES = [
 
 /**
  * w5616: slot fence "on": the per-slot block. Its closed children are already left out of the open list; here the
- * partly-open ones lose their per-slot folder (`cache/slots`, `home/workers`, `home/editors`), then the slot's own folders,
- * its own Claude home and, with no rule for its own conversation, the transcripts are given back.
+ * partly-open ones lose their per-slot folder (`cache/slots`, `home/workers`, `home/editors`) and the shut folders of the
+ * open ones (`unity-slots/{procs,shell-groups,zsh}`, `ffu-sandboxes/build-gate`, slotFence.ts slotShut: review w9113 B1),
+ * then the slot's own folders, its own Claude home and, with no rule for its own conversation, the transcripts are given
+ * back. A Claude home that is not the slot's own opens `claude` less every slot's home (`claude/ff-slots`), its own given
+ * back (review w9113 B3: a peer's settings.json would run its hooks as the peer).
  */
 export function slotRules(f: WorkerFence, own?: OwnTranscript): string[] {
   const s = f.slot;
   if (!s) return [];
-  const partly = Object.entries(s.partly).flatMap(([c, names]) => names.map((n) => mac.join(f.root, c, n)));
+  const partly = [...Object.entries(s.partly).flatMap(([c, names]) => names.map((n) => mac.join(f.root, c, n))), ...s.shut];
   return [
     `;; slot fence (w5616): this agent writes only slot ${s.sandbox}'s own folders where each slot has one`,
     ...(partly.length ? [`(deny file-link file-write* ${partly.map((p) => `(subpath ${lit(p)})`).join(' ')})`] : []),
@@ -113,6 +116,7 @@ export function slotRules(f: WorkerFence, own?: OwnTranscript): string[] {
     ...(s.claudeOpen ? [`  (subpath ${lit(s.claudeDir)})`] : []),
     ...(own ? [] : [`  (subpath ${lit(s.projects)})`]),
     ')',
+    ...(s.claudeOpen ? [`(deny file-link file-write* (subpath ${lit(mac.join(s.claudeDir, SLOT_HOMES_CHILD))}))`, `(allow file-link file-write* (subpath ${lit(s.claudeHome)}))`] : []),
   ];
 }
 
@@ -423,19 +427,24 @@ export function ownTranscriptOf(f: WorkerFence, o: { args: string[]; cwd?: strin
   return { projects, sid };
 }
 
-/** w5616: the fence with one sandbox agent's slot scope (machine/slotFence.ts slotScope), its paths resolved as Seatbelt matches them. */
+/**
+ * w5616: the fence with one sandbox agent's slot scope (machine/slotFence.ts slotScope), its paths as Seatbelt matches them:
+ * each at its anchored real path when the daemon gave them (`at`, slotFence.ts slotAnchor: review w9113 B2), so a link
+ * planted at a granted folder or on the way to it carries no grant to where it leads; a grant with no anchor is not given.
+ */
 export function slotFenceFor(f: WorkerFence, s: SlotScope): WorkerFence {
-  return { ...f, slot: { ...s, own: s.own.map(real), claudeHome: real(s.claudeHome), claudeDir: real(s.claudeDir), projects: real(s.projects) } };
+  const at = (p: string) => (s.at ? s.at[p] : real(p));
+  return { ...f, slot: { ...s, own: s.own.map(at).filter((p): p is string => !!p), shut: s.shut.map((p) => s.at?.[p] ?? real(p)), claudeHome: at(s.claudeHome) ?? real(s.claudeHome), claudeDir: real(s.claudeDir), projects: at(s.projects) ?? real(s.projects) } };
 }
 
 /**
  * w5616: the slot scope for the Claude home this process runs in. Its slot's own home: as is. Any other (the shared home, a
- * slot home not ready, claudeHome.ts agentClaudeEnv): `claude` stays open to it, logged, so the agent is never cut off from
- * the home it was given.
+ * slot home not ready, claudeHome.ts agentClaudeEnv): `claude` stays open to it less every slot's home (slotRules), logged, so
+ * the agent is never cut off from the home it was given.
  */
 export function slotForHome(s: NonNullable<WorkerFence['slot']>, home: string | undefined, log: (line: string) => void): NonNullable<WorkerFence['slot']> {
   if (home && path.isAbsolute(home) && real(home) === s.claudeHome) return s;
-  log(`slot fence: slot ${s.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${s.claudeHome}): ${s.claudeDir} stays open to it`);
+  log(`slot fence: slot ${s.sandbox}'s agent runs in the Claude home ${home ?? '(none)'}, not its slot's own (${s.claudeHome}): ${s.claudeDir} stays open to it, but ${SLOT_HOMES_CHILD}`);
   return { ...s, claudeOpen: true };
 }
 

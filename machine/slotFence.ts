@@ -16,9 +16,10 @@
  * marks as its own (slotCaches.ts DaemonWrites). It does not watch the slots' own folders, so a write into a peer slot
  * is not seen; the enforcing fence refuses that (measured: w5600 on m5, w5601 on biscuit).
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { SLOT_HOMES_CHILD } from '../server/claudeHome.ts';
-import { buildGateClaimsDir } from './buildGate.ts';
+import { buildGateClaimsDir, buildGateDir } from './buildGate.ts';
 import { sessionTempDir } from '../server/cleanup.ts';
 import { editorHomeDir, EDITOR_HOMES_CHILD } from './editorHome.ts';
 import { isLightId, LIGHT_DIR } from './lightFolders.ts';
@@ -26,7 +27,7 @@ import { sandboxGameDataDir } from './gameData.ts';
 import { openChildren } from './lowIntegrity.ts';
 import { procsMailbox } from './procsBroker.ts';
 import { sharedLockParents } from './sharedLockPaths.ts';
-import { shellGroupsDir, shellGroupsSlotDir } from './shellGroups.ts';
+import { shellGroupsDir, shellGroupsSlotDir, shellZdotdir } from './shellGroups.ts';
 import { sharedLockedFolders, slotCacheDir, SLOTS_CHILD, watchShared, type SharedWatchOptions } from './slotCaches.ts';
 import { STORE_CHILD } from './storeLock.ts';
 import { WORKER_HOMES_CHILD, workerHomeDir } from '../server/workerIsolation.ts';
@@ -185,6 +186,85 @@ export interface SlotScope {
   projects: string;
   /** Grants that stay wider than the slot, each with why (the sandboxes or temp folder deeper in the root). */
   wide: string[];
+  /**
+   * Folders inside open root children that are closed to the slot but for its own entry in them (slotShut): denied on macOS.
+   */
+  shut: string[];
+  /**
+   * The real path each grant (own, claudeHome, projects) and each shut folder is given at (slotAnchor), set by the daemon per
+   * launch: a grant whose path is missing here is not given. Unset (tests, a scope built by hand): each path as it resolves.
+   */
+  at?: Record<string, string>;
+}
+
+/**
+ * w5616 (review w9113 B1): the folders inside root children every worker writes that hold an entry per slot, or a startup
+ * file every sandbox agent's shell runs: the Unity slots mailbox's `procs` and `shell-groups` (each slot's own subfolder is in
+ * its set) and `zsh` (its `.zshenv` is the ZDOTDIR of every macOS sandbox agent's shell, shellGroups.ts), and the ffu build
+ * gate `ffu-sandboxes/build-gate` (each slot's own claims folder is in its set; its lock files are opened read-only). Under
+ * "on" macOS denies each, then gives the slot's own entry back (server/workerFence.ts slotRules). Landlock cannot refuse a
+ * folder below a granted one: on Linux the mailbox's three are not used (the shell groups and the procs broker are macOS
+ * only, daemon.ts), and the gate's claims are granted only at their own real path (slotAnchor), so a link planted in the
+ * gate leads no grant elsewhere.
+ */
+export function slotShut(i: Pick<SlotWriteSetInput, 'root' | 'slotsDir'>): string[] {
+  const slots = i.slotsDir ? path.resolve(i.slotsDir) : undefined;
+  return [...(slots ? [path.join(slots, 'procs'), shellGroupsDir(slots), shellZdotdir(slots)] : []), buildGateDir(i.root)];
+}
+
+/**
+ * w5616 (review w9113 B2): the folder a path of a slot's own set is anchored at: the deepest configured folder holding it
+ * (the sandboxes, temp, game data or Unity slots folder), else its root child. A sandbox agent can replace neither (each is
+ * a child of a folder it cannot write, or holds a folder it cannot change), so each is taken as it resolves.
+ */
+export function slotAnchorBase(d: string, i: SlotWriteSetInput): string | undefined {
+  const root = path.resolve(i.root);
+  const p = path.resolve(d);
+  const under = (b: string) => p === b || p.startsWith(b + path.sep);
+  const top = p.startsWith(root + path.sep) ? path.join(root, path.relative(root, p).split(path.sep)[0]) : undefined;
+  const bases = [i.sandboxRoot ?? path.join(root, 'sandboxes'), i.tempDir ?? path.join(root, 'tmp'), i.gameDataBase ?? path.join(root, 'gamedata'), i.slotsDir, top]
+    .filter((b): b is string => !!b)
+    .map((b) => path.resolve(b))
+    .filter(under);
+  return bases.sort((a, b) => b.length - a.length)[0];
+}
+
+/**
+ * w5616 (review w9113 B2, N7): the real path a slot's own folder is granted at: its anchor folder as it resolves, then the
+ * rest of the path as written, never through a link below the anchor. A link a slot plants at the folder or on the way to it
+ * (its own folder swapped for one into a peer's sandbox, a shared parent swapped for one) then leads the grant nowhere:
+ * Seatbelt names this path, and ff-landlock.py's --rw-at grants only an open that lands here. Undefined when the anchor is
+ * missing (no grant).
+ */
+export function slotAnchor(d: string, i: SlotWriteSetInput, realpath: (p: string) => string = fs.realpathSync): string | undefined {
+  const base = slotAnchorBase(d, i);
+  if (!base) return undefined;
+  try {
+    return path.join(realpath(base), path.relative(base, path.resolve(d)));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * w5616 (review w9113 B2): the first link (or file) on the way from the anchor folder to `d`, or undefined when every part
+ * that exists is a real folder. The daemon makes no slot folder behind one: a recursive mkdir follows a link in a parent.
+ */
+export function slotLinkOnTheWay(d: string, i: SlotWriteSetInput): string | undefined {
+  const base = slotAnchorBase(d, i);
+  if (!base) return undefined;
+  let q = base;
+  for (const part of path.relative(base, path.resolve(d)).split(path.sep).filter(Boolean)) {
+    q = path.join(q, part);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(q);
+    } catch {
+      return undefined;
+    }
+    if (!st.isDirectory()) return q;
+  }
+  return undefined;
 }
 
 /**
@@ -205,7 +285,7 @@ export function slotScope(i: SlotWriteSetInput): SlotScope | undefined {
     if (top && top !== c) wide.push(`the ${c === 'tmp' ? 'temp' : c} folder ${r} is in the root child ${top}, which stays open whole`);
   }
   const claudeDir = path.join(root, 'claude');
-  return { sandbox: i.sandbox, closed: [...SLOT_CLOSED_CHILDREN], partly: SLOT_PARTLY_CHILDREN, own, claudeHome: path.join(claudeDir, SLOT_HOMES_CHILD, i.sandbox), claudeDir, projects: path.join(claudeDir, 'projects'), wide };
+  return { sandbox: i.sandbox, closed: [...SLOT_CLOSED_CHILDREN], partly: SLOT_PARTLY_CHILDREN, own, claudeHome: path.join(claudeDir, SLOT_HOMES_CHILD, i.sandbox), claudeDir, projects: path.join(claudeDir, 'projects'), wide, shut: slotShut(i) };
 }
 
 /**
