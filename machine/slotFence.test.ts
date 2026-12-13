@@ -394,7 +394,7 @@ test("w5616 slotClaudeArgs: nothing more for an agent in its slot's own Claude h
   const c = { sandbox: 'slot2', claudeHome: path.resolve('/w/claude/ff-slots/slot2'), claudeDir: path.resolve('/w/claude') };
   const lines: string[] = [];
   assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude/ff-slots/slot2'), (l) => lines.push(l)), []);
-  assert.deepEqual(lines, []);
+  assert.equal(lines.length, 0);
   assert.deepEqual(slotClaudeArgs(c, path.resolve('/w/claude'), (l) => lines.push(l)), ['--rw', c.claudeDir]);
   assert.deepEqual(slotClaudeArgs(c, undefined, (l) => lines.push(l)), ['--rw', c.claudeDir]);
   assert.equal(lines.length, 2);
