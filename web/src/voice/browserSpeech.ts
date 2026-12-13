@@ -40,7 +40,7 @@ export class BrowserSpeech {
   private interim = '';
   private ended = false;
   private error?: string;
-  private onEnd?: () => void;
+  private endListeners: (() => void)[] = [];
 
   /**
    * Starts listening at once: call it from the gesture handler. `continuous: false` (voice mode's
@@ -71,7 +71,7 @@ export class BrowserSpeech {
     };
     this.rec.onend = () => {
       this.ended = true;
-      this.onEnd?.();
+      for (const fn of this.endListeners.splice(0)) fn();
     };
     this.rec.start();
   }
@@ -81,7 +81,7 @@ export class BrowserSpeech {
     const text = () => [...this.finals, this.interim].filter(Boolean).join(' ');
     if (this.ended) return this.error ? Promise.reject(new Error(this.error)) : Promise.resolve(text());
     return new Promise((resolve, reject) => {
-      this.onEnd = () => (this.error ? reject(new Error(this.error)) : resolve(text()));
+      this.endListeners.push(() => (this.error ? reject(new Error(this.error)) : resolve(text())));
     });
   }
 
@@ -90,7 +90,7 @@ export class BrowserSpeech {
     const text = () => [...this.finals, this.interim].filter(Boolean).join(' ');
     if (this.ended) return this.error ? Promise.reject(new Error(this.error)) : Promise.resolve(text());
     return new Promise((resolve) => {
-      this.onEnd = () => resolve(text());
+      this.endListeners.push(() => resolve(text()));
       this.rec.stop();
       // Some browsers never fire end after stop(): take what we have.
       setTimeout(() => resolve(text()), 2500);
@@ -98,7 +98,7 @@ export class BrowserSpeech {
   }
 
   cancel() {
-    this.onEnd = undefined;
+    this.endListeners = [];
     try {
       this.rec.abort();
     } catch {
