@@ -4663,14 +4663,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const pin = o.coordinator ? this.cfg.orchestrator.agySignIn : undefined;
     if (pin) {
       // config orchestrator.agySignIn: the one sign-in every coordinator runs on (w8996)
-      got = ctx.vault.agyForPin(pin);
+      got = ctx.vault.agyForPin?.(pin);
       whose = `config orchestrator.agySignIn (${pin})`;
     } else if (o.dispatcher) {
-      got = ctx.vault.agyFor(this.identity.systemPayer().userId);
+      got = ctx.vault.agyFor?.(this.identity.systemPayer().userId);
       whose = "the system payer's pool";
     } else {
       const pool = o.person ? (ctx.poolOf?.(o.person) ?? o.person) : undefined;
-      got = ctx.vault.agyFor(pool);
+      got = ctx.vault.agyFor?.(pool);
       whose = `${pool ?? 'nobody'}'s pool`;
     }
     if (!got) return { out: `no Antigravity sign-in in ${whose}` };
@@ -4726,8 +4726,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!person) return undefined;
     const r = this.resolveModels(small ? 'small' : 'worker', person);
     if (runsOn && engineOf(r.model) !== engineOf(runsOn)) return undefined;
-    // Auto that picks its first entry, or can pick none (it waits for its pool, as before w9100): today's rules.
-    if (r.auto && (r.none || r.model === r.tiers.primary[0])) return undefined;
+    // Auto that picks its Claude default (workerModel for workers, sonnet for small starts) or can pick none (it waits
+    // for its pool, as before w9100): today's rules. When Auto picks another model (such as gemini-4-neon, w9135), force
+    // it so the worker starts on it.
+    if (r.auto && (r.none || sameModel(r.model, small ? 'sonnet' : autoWorkerModel(this.cfg)))) return undefined;
     return r.model;
   }
 

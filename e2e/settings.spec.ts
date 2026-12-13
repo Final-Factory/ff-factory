@@ -277,8 +277,8 @@ test('settings: model lists (w9100) start on Auto, are the operator\'s own, reor
     await expect(lists.getByTestId(`model-list-${kind}-now`)).not.toBeEmpty();
   }
   // Auto chat: Neon first, Opus as its fallback
-  await expect(lists.getByTestId('model-list-chat-primary').getByTestId('model-row-chat-gemini-4-neon')).toBeVisible();
-  await expect(lists.getByTestId('model-list-chat-fallback').getByTestId('model-row-chat-opus')).toBeVisible();
+  await expect(lists.getByTestId('model-list-chat-primary').getByTestId('model-row-chat-opus')).toBeVisible();
+  await expect(lists.getByTestId('model-list-chat-fallback').getByTestId('model-row-chat-gemini-4-neon')).toBeVisible();
   // Primary and Fallback hover/focus tooltips (w9133)
   const tip = page.getByTestId('model-tier-tip');
   if (await lists.getByTestId('model-list-dispatcher').isVisible()) {
@@ -311,12 +311,12 @@ test('settings: model lists (w9100) start on Auto, are the operator\'s own, reor
   // Workers: add Sonnet to Primary, then move it up; the server keeps the order
   const worker = lists.getByTestId('model-list-worker');
   await worker.getByTestId('model-add-worker-primary').selectOption('sonnet');
-  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['opus', 'sonnet']);
+  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['gemini-4-neon', 'opus', 'sonnet']);
   await worker.getByRole('button', { name: 'Move Sonnet 5.5 up' }).click();
-  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['sonnet', 'opus']);
+  await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['gemini-4-neon', 'sonnet', 'opus']);
   await expect(worker.getByTestId('model-list-worker-auto')).toBeHidden();
   const models = await (await page.request.get('/api/models')).json();
-  expect(models.lists.worker.primary).toEqual(['sonnet', 'opus']);
+  expect(models.lists.worker.primary).toEqual(['gemini-4-neon', 'sonnet', 'opus']);
   expect(models.catalog.map((m: { id: string }) => m.id)).toContain('gemini-4-neon');
   // the server checks a list: an unknown model, a model twice, an unknown kind
   for (const tiers of [{ primary: ['haiku'] }, { primary: ['opus'], fallback: ['opus'] }]) {

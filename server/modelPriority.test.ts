@@ -61,14 +61,42 @@ test('w9100: one Primary model pins it, even with a fallback that resets sooner'
   assert.equal(r.model, 'fable');
 });
 
-test('w9100: Auto lists: chat Neon then Opus (Claude only with gemini off), dispatcher by config, workers Opus, small Sonnet', () => {
-  assert.deepEqual(autoModelTiers('chat', { orchestratorModel: 'opus' }), { primary: ['gemini-4-neon'], fallback: ['opus'] });
-  assert.deepEqual(autoModelTiers('chat', { orchestratorModel: 'opus', gemini: 'gemini-4-carbon' }), { primary: ['gemini-4-carbon'], fallback: ['opus'] });
+test('w9135: Auto lists: chat Opus then Neon (Claude only with gemini off), workers Neon+Opus, small Neon+Sonnet, dispatcher unchanged', () => {
+  assert.deepEqual(autoModelTiers('chat', { orchestratorModel: 'opus' }), { primary: ['opus'], fallback: ['gemini-4-neon'] });
+  assert.deepEqual(autoModelTiers('chat', { orchestratorModel: 'opus', gemini: 'gemini-4-carbon' }), { primary: ['opus'], fallback: ['gemini-4-carbon'] });
   assert.deepEqual(autoModelTiers('chat', { orchestratorModel: 'opus', geminiOff: true }), { primary: ['opus'], fallback: [] });
   assert.deepEqual(autoModelTiers('dispatcher', { orchestratorModel: 'opus' }), { primary: ['opus'], fallback: [] });
   assert.deepEqual(autoModelTiers('dispatcher', { orchestratorModel: 'opus', gemini: 'gemini-4-neon' }), { primary: ['gemini-4-neon'], fallback: ['opus'] });
-  assert.deepEqual(autoModelTiers('worker', {}).primary, ['opus']);
-  assert.deepEqual(autoModelTiers('small', {}).primary, ['sonnet']);
+  assert.deepEqual(autoModelTiers('worker', {}), { primary: ['gemini-4-neon', 'opus'], fallback: [] });
+  assert.deepEqual(autoModelTiers('small', {}), { primary: ['gemini-4-neon', 'sonnet'], fallback: [] });
+});
+
+test('w9135: Auto tier resolution: chat pins Opus with Neon fallback; workers and small pick soonest reset between Neon and Claude', () => {
+  const chatAuto = autoModelTiers('chat', { orchestratorModel: 'opus' });
+  const chatPin = resolveModelTiers(chatAuto, avail({ opus: { resetsAt: iso(NOW + 48 * H) }, 'gemini-4-neon': { resetsAt: iso(NOW + 2 * H) } }), true, NOW);
+  assert.equal(chatPin.model, 'opus', 'Chat Primary opus wins even when fallback Neon resets sooner');
+  assert.equal(chatPin.tier, 'primary');
+  const chatFb = resolveModelTiers(chatAuto, avail({ opus: { out: 'pool used up' }, 'gemini-4-neon': { resetsAt: iso(NOW + 2 * H) } }), true, NOW);
+  assert.equal(chatFb.model, 'gemini-4-neon', 'Chat falls back to Neon when Opus is unavailable');
+  assert.equal(chatFb.tier, 'fallback');
+
+  const workerAuto = autoModelTiers('worker', {});
+  assert.equal(
+    resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': { resetsAt: iso(NOW + 5 * H) }, opus: { resetsAt: iso(NOW + 48 * H) } }), true, NOW).model,
+    'gemini-4-neon',
+  );
+  assert.equal(
+    resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': { resetsAt: iso(NOW + 48 * H) }, opus: { resetsAt: iso(NOW + 5 * H) } }), true, NOW).model,
+    'opus',
+  );
+  assert.equal(resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': { out: 'no sign-in' } }), true, NOW).model, 'opus');
+
+  const smallAuto = autoModelTiers('small', {});
+  assert.equal(
+    resolveModelTiers(smallAuto, avail({ 'gemini-4-neon': { resetsAt: iso(NOW + 5 * H) }, sonnet: { resetsAt: iso(NOW + 48 * H) } }), true, NOW).model,
+    'gemini-4-neon',
+  );
+  assert.equal(resolveModelTiers(smallAuto, avail({ 'gemini-4-neon': { out: 'no sign-in' } }), true, NOW).model, 'sonnet');
 });
 
 test('w9100: a list is checked and normalized', () => {
