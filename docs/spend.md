@@ -304,7 +304,14 @@ turn log recorded for it (else the attribution rule) and the same day, off the s
 marked `fix: "w9202"` with the difference, which the export adds to the turn's sums (it counts no turn). Coordinators are always read (an agy
 turn bills $0 and may leave no model in the record); other sessions only when their models or runs name two engines. A copy of the record is
 kept first (`spend.json.pre-w9202`). The journal line is `spend repair (w9202): N session(s) billed on two engines looked at, $X of Claude
-running totals counted again after agy turns taken out of M turn(s)`.
+running totals counted again after agy turns taken out of M turn(s), as the turn log billed them`.
+
+Its first version (`engineV` 1, deployed 2026-12-14) took out what the replay of the old rule read, and its guard left the dispatcher as
+recorded: the replay asked $7,735.08 of the dispatcher's no-request bucket, which held $6,259.91 (journal, 19:32 UTC). Version 2 (`engineV` 2)
+takes out what the turn log says each such turn was billed, net of the `fix` lines already logged for it, so a turn the first version put
+right nets to its own rise and is not corrected twice; a turn the log does not hold is left alone. A request that holds less than its share
+gives what it holds (never below zero) and the session still gives the whole; the journal line names each such cap after `capped:`. A session
+the first version read is read again only when it ran agy turns (its `gem`, below). A copy of the record is kept first (`spend.json.pre-w9202b`).
 
 ### Gemini (agy) use (w9202)
 

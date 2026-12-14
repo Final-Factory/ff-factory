@@ -7,8 +7,8 @@
  * turn is remembered (SpendStore.backfillNone), and every session is followed by a pause, so the loop answers within about a second.
  */
 import type { Store } from './store.ts';
-import { mayHoldGemini, needsEngineReplay, type SpendStore } from './spend.ts';
-import { isCoordinatorRole } from '../shared/spend.ts';
+import { engineReplayDue, mayHoldGemini, type SpendStore } from './spend.ts';
+import { isCoordinatorRole, type SessionSpend } from '../shared/spend.ts';
 
 /** The largest transcript a start-up job reads (on disk; a compressed one by a quarter of it). Bigger ones are a coordinator's, streamed by correctCarried or left as recorded. */
 export const SPEND_JOB_MAX_BYTES = 128 * 1024 * 1024;
@@ -124,16 +124,21 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
   let engineTurns = 0;
   let engineUsd = 0;
   const engineSkipped: string[] = [];
-  if ([...spend.sessions.values()].some((x) => x.engineV !== 1 && needsEngineReplay(x))) spend.backupOnce('pre-w9202');
-  for (const s of [...spend.sessions.values()].filter((x) => x.engineV !== 1)) {
+  const engineCapped: string[] = [];
+  // version 2 (engineV 2) takes out what the turn log billed; a session version 1 read is read again only when it ran agy turns
+  const engineDue = (x: SessionSpend) => x.engineV !== 2 && engineReplayDue(x, x.engineV === 1);
+  if ([...spend.sessions.values()].some(engineDue)) spend.backupOnce('pre-w9202b');
+  for (const s of [...spend.sessions.values()].filter((x) => x.engineV !== 2)) {
     try {
       const keep = (line: string) => line.includes('"kind":"result"') || line.includes('"kind":"user"');
-      const read = needsEngineReplay(s) && store.hasTranscript(s.id);
+      const due = engineDue(s);
+      const read = due && store.hasTranscript(s.id);
       const r = await spend.correctEngineSwitch(s.id, read ? store.scanTranscript(s.id, keep) : undefined, store.sessions.get(s.id));
-      if (needsEngineReplay(s)) engineLooked++;
+      if (due) engineLooked++;
       engineTurns += r.turns;
       engineUsd += r.removedUsd;
-      if (r.skipped) engineSkipped.push(`${s.id.slice(0, 8)}: ${r.skipped}`);
+      if (r.skipped && r.skipped !== 'no transcript') engineSkipped.push(`${s.id.slice(0, 8)}: ${r.skipped}`);
+      if (r.capped) engineCapped.push(`${s.id.slice(0, 8)}: ${r.capped}`);
     } catch (e) {
       out.warn(`spend repair (engine switch): ${s.id}: ${(e as Error).message}`);
     }
@@ -155,7 +160,7 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
     await pause();
   }
   if (gemLooked) out.log(`spend repair (w9202, agy): ${gemLooked} session(s) that may have run on Gemini read, ${gemTurns} earlier agy turn(s) counted`);
-  if (engineLooked) out.log(`spend repair (w9202): ${engineLooked} session(s) billed on two engines looked at, $${engineUsd.toFixed(2)} of Claude running totals counted again after agy turns taken out of ${engineTurns} turn(s)${engineSkipped.length ? `; left as recorded: ${engineSkipped.join('; ')}` : ''}`);
+  if (engineLooked) out.log(`spend repair (w9202): ${engineLooked} session(s) billed on two engines looked at, $${engineUsd.toFixed(2)} of Claude running totals counted again after agy turns taken out of ${engineTurns} turn(s), as the turn log billed them${engineCapped.length ? `; capped: ${engineCapped.join('; ')}` : ''}${engineSkipped.length ? `; left as recorded: ${engineSkipped.join('; ')}` : ''}`);
   if (carriedLooked) out.log(`spend repair (w2007): ${carriedLooked} session(s) looked at, $${carriedUsd.toFixed(2)} of carried running totals taken out of ${carriedTurns} turn(s)`);
   if (looked || tooBig) out.log(`spend repair: ${looked} session(s) looked at, ${fixed} corrected ($${removed.toFixed(2)} taken out of restart turns, $${moved.toFixed(2)} moved off requests a notice only cited), $${given.toFixed(2)} of coordination given its days${skipped.length ? `; left as recorded: ${skipped.slice(0, 8).join('; ')}${skipped.length > 8 ? `; and ${skipped.length - 8} more` : ''}` : ''}`);
   spend.syncWork();
