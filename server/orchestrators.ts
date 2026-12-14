@@ -3,6 +3,7 @@
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
+import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
 import { crashHoldLine, crashHoldNote, liveCrashHolds } from './crashHolds.ts';
 import fs from 'node:fs';
@@ -503,6 +504,9 @@ export interface OrchestratorsDeps {
   holdReadback?: (machine: string) => string;
   /** w5895: spend request `workId`'s hold ask if it is already in force as recorded (Agents.spendHoldAskIfInForce). */
   spendHoldAsk?: (workId: string) => boolean;
+  /** w9223: deterministic auto-dispatch tracker (shadow comparison & live counters) and planner/executor. */
+  autoDispatch?: AutoDispatchTracker;
+  autoAssessAndRun?: (w: WorkItem, trigger: AutoDispatchTrigger) => Promise<'handled' | 'wake_model'>;
   /** A worker's pending wake_me check-in, if any (w829: kept before a block cancels it). */
   pendingWake?: (sessionId: string) => { at: string; note: string } | undefined;
   /**
@@ -1316,6 +1320,12 @@ export class Orchestrators {
 
   /** Send the dispatcher a harness message about `by`'s work (recorded with them, so for_user can name them). */
   toDispatcher(text: string, by?: Requester) {
+    const mode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
+    if (mode !== 'off') {
+      const c = classifyDispatcherNotice(text);
+      this.d.autoDispatch?.recordNotice(c, text, mode);
+      if (mode === 'live' && c.action === 'suppress') return;
+    }
     const id = this.dispatcherId;
     // w2217: said in the journal, so a notice that never reached it can be found; undecidedBound offers a request again.
     if (!id) return void console.warn(`dispatcher: no dispatcher to tell: ${clip(text.replace(/\s+/g, ' ').trim(), 160)}`);
@@ -1325,6 +1335,33 @@ export class Orchestrators {
       // the dispatcher is gone or at a limit; the ledger and the UI still have it
       console.warn(`dispatcher: a notice did not reach ${id} (${(e as Error).message}): ${clip(text.replace(/\s+/g, ' ').trim(), 160)}`);
     }
+  }
+
+  /**
+   * w9223: run deterministic auto-dispatch for a newly filed or bumped request before waking the dispatcher model.
+   * In `shadow` mode, records the plan alongside the model and still calls `gatherForDispatcher`.
+   * In `live` mode, skips `gatherForDispatcher` when code handles the request; falls back on defer or error.
+   */
+  private dispatchOrGather(w: WorkItem, trigger: AutoDispatchTrigger, by: Requester, text: string) {
+    const mode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
+    const run = this.d.autoAssessAndRun;
+    if (mode === 'off' || !run) {
+      this.gatherForDispatcher(by, text);
+      return;
+    }
+    if (mode === 'shadow') {
+      void run(w, trigger).catch((e) => console.warn(`[auto-dispatch] shadow assess error on ${w.id}: ${(e as Error).message}`));
+      this.gatherForDispatcher(by, text);
+      return;
+    }
+    void run(w, trigger)
+      .then((res) => {
+        if (res !== 'handled') this.gatherForDispatcher(by, text);
+      })
+      .catch((e) => {
+        console.warn(`[auto-dispatch] live assess error on ${w.id}: ${(e as Error).message}`);
+        this.gatherForDispatcher(by, text);
+      });
   }
 
   /** Gather a notice for the dispatcher: a burst of filings from one person reaches it as one message. */
@@ -2957,7 +2994,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, this.now().getTime()));
     this.countFiledFollowUp(w, input.follow_up_of);
-    this.gatherForDispatcher(owner, requestNotice(w, this.blockingOverlaps(w)));
+    this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
     const overlap = `${w.overlaps.length ? ` Possible overlap: ${w.overlaps.slice(0, 3).map(overlapLine).join('; ')}. Tell ${owner.displayName}; the dispatcher decides.` : ''}${declinedLines.length && !mineDeclined.length ? ` ${declinedLines.join(' ')} Tell ${owner.displayName}.` : ''}`;
     const urgent = failure && priority !== (input.priority ?? 'normal') ? ` Filed urgent: it is a ${failure.kind} (${failure.why}); desyncs, crashes and hangs are urgent (w4810). Lower it with update_work only if it is not one.` : '';
     const relayed = !human && (chat.turnFrom ?? chat.lastFrom) === 'human' ? ` Filed as not ${owner.displayName}'s own ask${mine.hint} (w5507): the tools that need their ask refuse it until update_work with their words.` : '';
@@ -3105,7 +3142,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.stamp(w, `filed by FF Factory for ${owner.displayName} (w1867): their orchestrator reached ${INVESTIGATE_AT} filings ${hit === 'turn' ? 'in one turn' : 'since they last wrote'}; counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, now.getTime()));
-    this.gatherForDispatcher(owner, requestNotice(w, this.blockingOverlaps(w)));
+    this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
     return w;
   }
 
@@ -3170,7 +3207,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // The dispatcher's: the owners; a personal orchestrator's: its person. The people the dispatcher's own errors go to (index.ts audience).
       const users = dispatcher ? this.d.identity.list().filter((u) => u.role === 'owner').map((u) => u.userId) : [owner.userId];
       this.onTurnBudget?.(info, users, `FF Factory stopped a turn of ${who}: it made ${hit.calls} model calls and read ${(hit.tokensRead / 1_000_000).toFixed(1)}M tokens, over the per-turn budget (${caps}). ${w.id} looks into why.`);
-      this.gatherForDispatcher(owner, requestNotice(w, this.blockingOverlaps(w)));
+      this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
     } catch (e) {
       console.warn(`orchestrators: the budget request for ${s.info.id} was not filed: ${(e as Error).message}`);
     }
@@ -4905,7 +4942,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined> }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -5253,6 +5290,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (twin) this.pairFinished(w);
     this.store.putWork(w);
     if (input.action === 'block') this.tellReportWaited(w, gatesOf(w).filter((g) => !keptBefore.some((k) => sameGate(k, g))));
+    if (!input._autoDispatch && autoDispatchMode(this.d.cfg.orchestrator.autoDispatch) === 'shadow') {
+      this.d.autoDispatch?.observeModelWorkAction({ workId: w.id, action: input.action ?? 'flag_only' });
+    }
     // A question is for the person who asked, as [needs you] (w1378); the rest is news for everyone the request is for.
     if (input.action === 'ask') return `${w.id} ${w.status}: ${what}. ${this.askPerson(w)}`;
     this.toPeople([...w.requesters, ...(settled?.asked ?? [])], dispatchNotice(w, what, note));
@@ -9187,7 +9227,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.stamp(w, `${by.displayName} asked to start it now${w.priority !== was ? ` (priority ${was} → urgent)` : ''}`);
     this.takeOver(w, by, `${by.displayName} pressed "Start now"`);
     this.store.putWork(w);
-    this.gatherForDispatcher(w.requestedBy, updateNotice(w, by, `start it now: ${by.displayName} pressed "Start now" on the dashboard. Start it ahead of other queued work if any place fits (start_agent with its work_id); if nothing fits, keep it queued first in line and say why.`));
+    this.dispatchOrGather(w, 'start_now', w.requestedBy, updateNotice(w, by, `start it now: ${by.displayName} pressed "Start now" on the dashboard. Start it ahead of other queued work if any place fits (start_agent with its work_id); if nothing fits, keep it queued first in line and say why.`));
     return w;
   }
 
@@ -11409,19 +11449,47 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         console.log(`ledger: no capacity ping: ${events.map((e) => e.what).join('; ')}, but no computer with room can take ${queued.map((w) => w.id).join(', ')} now${unfit.length ? ` (room it cannot use: ${clip(unfit.join('; '), 600)})` : ''}`);
         return;
       }
-      this.capacityWakes.push(now);
-      console.log(`ledger: capacity ping: ${events.map((e) => e.what).join('; ')}; fitting ${usable.map((w) => w.id).join(', ')}`);
-      const old = (e: { what: string; at: number }) => `${e.what}, ${Math.max(0, Math.round((now - e.at) / 60_000))} min ago`;
-      const line = (w: WorkItem) => `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}${roomNeeds(w)?.length ? `; needs ${roomNeeds(w)!.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${w.status !== 'queued' ? `; a leg, its own worker elsewhere: ${clip(w.legs!.map((l) => l.what).join('; '), 120)}` : ''}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
-      const room = [facts.game.length ? `game work: ${facts.game.join(', ')}` : '', facts.agent.length ? `agent-slot work: ${facts.agent.join(', ')}` : '', facts.held.length ? heldText(facts.held) : '', ...(facts.reserved ?? []).map((r) => `${r.id} has room for ${minPriorityText(r.min)} (placement.minPriority)`)].filter(Boolean).join('; ');
-      const rest = queued.filter((w) => !usable.includes(w));
-      // w1944: why the room now is no room for one, when that is it ("w1941: m5 is a Mac, which refuses ...").
-      const restLine = (w: WorkItem) => {
-        const { unfit: u, short } = fit(w);
-        const why = [...(short ? [short] : []), ...u.map((x) => x.why)];
-        return why.length ? `${w.id} (${why.join('; ')})` : w.id;
+      const sendPing = (forUsable: WorkItem[]) => {
+        if (!forUsable.length) return;
+        this.capacityWakes.push(now);
+        console.log(`ledger: capacity ping: ${events.map((e) => e.what).join('; ')}; fitting ${forUsable.map((w) => w.id).join(', ')}`);
+        const old = (e: { what: string; at: number }) => `${e.what}, ${Math.max(0, Math.round((now - e.at) / 60_000))} min ago`;
+        const line = (w: WorkItem) => `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}${roomNeeds(w)?.length ? `; needs ${roomNeeds(w)!.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${w.status !== 'queued' ? `; a leg, its own worker elsewhere: ${clip(w.legs!.map((l) => l.what).join('; '), 120)}` : ''}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
+        const room = [facts.game.length ? `game work: ${facts.game.join(', ')}` : '', facts.agent.length ? `agent-slot work: ${facts.agent.join(', ')}` : '', facts.held.length ? heldText(facts.held) : '', ...(facts.reserved ?? []).map((r) => `${r.id} has room for ${minPriorityText(r.min)} (placement.minPriority)`)].filter(Boolean).join('; ');
+        const rest = queued.filter((w) => !forUsable.includes(w));
+        // w1944: why the room now is no room for one, when that is it ("w1941: m5 is a Mac, which refuses ...").
+        const restLine = (w: WorkItem) => {
+          const { unfit: u, short } = fit(w);
+          const why = [...(short ? [short] : []), ...u.map((x) => x.why)];
+          return why.length ? `${w.id} (${why.join('; ')})` : w.id;
+        };
+        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${forUsable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
       };
-      this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${usable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
+      const adMode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
+      const runAd = this.d.autoAssessAndRun;
+      if (adMode === 'off' || !runAd) {
+        sendPing(usable);
+        return;
+      }
+      if (adMode === 'shadow') {
+        for (const w of usable) void runAd(w, 'capacity_freed').catch((e) => console.warn(`[auto-dispatch] shadow capacity assess error on ${w.id}: ${(e as Error).message}`));
+        sendPing(usable);
+        return;
+      }
+      // live mode: try each fitting queued request in strict capacityOrder; only wake the dispatcher for any left unhandled.
+      void (async () => {
+        const remaining: WorkItem[] = [];
+        for (const w of usable) {
+          try {
+            const res = await runAd(w, 'capacity_freed');
+            if (res !== 'handled') remaining.push(w);
+          } catch (e) {
+            console.warn(`[auto-dispatch] live capacity assess error on ${w.id}: ${(e as Error).message}`);
+            remaining.push(w);
+          }
+        }
+        sendPing(remaining);
+      })();
     };
     // w1944: the quiet spell, but never past CAPACITY.maxQuietMs after the first event, so a busy fleet still gets its ping.
     this.capacityTimer = setTimeout(fire, Math.max(0, Math.min(CAPACITY.quietMs, this.capacityFirstAt + CAPACITY.maxQuietMs - at)));

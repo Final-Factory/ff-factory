@@ -126,6 +126,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'orchestrator.routineAfterMinutes': 30,
   'orchestrator.gemini': 'neon',
   'orchestrator.agySignIn': 'agy-ben',
+  'orchestrator.autoDispatch': 'live',
 };
 
 /** Keys that take a machine id (they are kept per machine). */

@@ -829,6 +829,12 @@ export interface Config {
     /** Tests only (e2e/server.ts): how long after a turn's end the automatic compaction checks, ms (default 2,000, SETTLE_MS). */
     compactSettleMs?: number;
     /**
+     * Deterministic dispatcher (w9223, server/autoDispatch.ts): "off", "shadow" (compute and log agreements/disagreements
+     * alongside the dispatcher model) or "live" (execute routine mechanical dispatch decisions in server code and
+     * suppress purely informational no-op notices from waking the model). Default "shadow".
+     */
+    autoDispatch?: 'off' | 'shadow' | 'live';
+    /**
      * The loop guards (w571, server/orchestrators.ts loopGuards, docs/orchestrators.md "Loops, limits and safety"), each
      * a whole number from 1 to 100 that a person's own message starts again. Filings (request_work, update_work) a
      * person's orchestrator makes between two of their messages, default 3.

@@ -486,10 +486,8 @@ if (!projectFeaturesOn(cfg) && cfg.cellMode) offInCell.push('FFBox provider');
 machines.maxEvent = (machineId, line) => max.ingestLine(line, machineId);
 // A daemon that has not come back 2 minutes after a restart (or a drop) while ssh reaches its Mac is redeployed.
 // The machines' own Unity watch: tell the orchestrator and the user, and the machine's agents after a restart.
-machines.unityEvent = (machineId, text, restarted, sandbox) => {
-  const line = `[unity] machine ${machineId}: ${text}`;
-  console.log(line);
-  notifier.host(`Unity on ${machineId}${sandbox ? `/${sandbox}` : ''}${restarted ? ' restarted' : ''}`, text);
+// w9223: route harness notices through orchestrators.toDispatcher once `agents` exists so auto-dispatch shadow/live filtering applies uniformly.
+let sendDispatcherNotice = (line: string) => {
   const orch = store.orchestratorId;
   if (orch) {
     try {
@@ -498,6 +496,12 @@ machines.unityEvent = (machineId, text, restarted, sandbox) => {
       // no orchestrator right now
     }
   }
+};
+machines.unityEvent = (machineId, text, restarted, sandbox) => {
+  const line = `[unity] machine ${machineId}: ${text}`;
+  console.log(line);
+  notifier.host(`Unity on ${machineId}${sandbox ? `/${sandbox}` : ''}${restarted ? ' restarted' : ''}`, text);
+  sendDispatcherNotice(line);
   if (!restarted) return;
   const recent = Date.now() - 30 * 60_000;
   for (const s of store.sessions.values()) {
@@ -515,14 +519,7 @@ machines.sandboxEvent = (machineId, text, e) => {
   const line = `[sandboxes] ${machineId}: ${text}`;
   console.log(line);
   if (e.checkpoint) notifier.host(`Disk critical on ${machineId}`, text);
-  const orch = store.orchestratorId;
-  if (orch) {
-    try {
-      sessions.send(orch, line, 'system');
-    } catch {
-      // no orchestrator right now
-    }
-  }
+  sendDispatcherNotice(line);
   if (!e.checkpoint) return;
   // The machine's disk guard: its sandbox agents mid-turn commit, push and stop (as the host's guard asks its own).
   const notice = diskCriticalNotice(new Date(), /^disk space critical: ([^;]*)/.exec(text)?.[1]);
@@ -568,14 +565,7 @@ const joinHttp = machineJoinHttp({
 });
 machines.report = (text) => {
   console.log(text);
-  const orch = store.orchestratorId;
-  if (orch) {
-    try {
-      sessions.send(orch, text, 'system');
-    } catch {
-      // no orchestrator right now
-    }
-  }
+  sendDispatcherNotice(text);
 };
 // Each machine's own clean-up (docs/self-recovery.md): its settings, and a notice when it cannot free enough.
 // The portal's own host as a machine (docs/beast-machine.md) cleans nothing itself: this host's guard already cleans
@@ -1613,15 +1603,9 @@ const ciRead = new CiReadWatch({
 function hostNotice(title: string, body: string) {
   console.warn(`${title}: ${body}`);
   notifier.host(title, body);
-  const orch = store.orchestratorId;
-  if (orch) {
-    try {
-      sessions.send(orch, `[host] ${title}. ${body}`, 'system');
-    } catch {
-      // the orchestrator is not there; the notification still went out
-    }
-  }
+  sendDispatcherNotice(`[host] ${title}. ${body}`);
 }
+sendDispatcherNotice = (line) => agents.orchestrators.toDispatcher(line);
 agents.daemonSha = (id) => machines.daemonVersions().find((d) => d.id === id.toLowerCase())?.sha;
 agents.lastDaemonSha = (id) => machines.lastDaemonCommit(id.toLowerCase());
 // The orchestrators' base clone, kept on origin's newest code (w467, server/baseRefresh.ts; config repo.refreshMinutes).
