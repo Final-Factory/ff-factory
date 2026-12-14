@@ -90,9 +90,10 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
     return { action: 'suppress', rule: 'no_github_token_warning' };
   }
 
-  // 9. Clean portal restart where nothing failed to resume
+  // 9. Clean portal/cell restart where nothing failed to resume (brand-agnostic across all projects)
   if (
-    /^\[app restarted\] FF Factory restarted \(/.test(s) &&
+    /^\[app restarted\] .+ restarted \(/.test(s) &&
+    !s.includes('WITHOUT a clean stop') &&
     s.includes('No worker sessions needed resuming.') &&
     !s.includes('Could not resume:') &&
     !/failed/i.test(s)

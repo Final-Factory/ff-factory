@@ -330,3 +330,56 @@ test('integration: shadow mode logs plan alongside model and still wakes dispatc
   assert.equal(k.agents.autoDispatch.stats().workAgree, 1);
   assert.equal(k.agents.autoDispatch.stats().workDisagree, 0);
 });
+
+test('integration: one shared auto-dispatch path covers multiple projects (Final Factory + Wingman cell)', async (t) => {
+  // Project 1: Final Factory (Unity game project, hub/default)
+  const ff = await setupOnMachine(t);
+  ff.cfg.project = { name: 'Final Factory', unity: true };
+  ff.cfg.orchestrator.autoDispatch = 'live';
+
+  // Project 2: Wingman (non-Unity project cell in cellMode)
+  const wingman = setup(t);
+  wingman.cfg.project = { name: 'Wingman', unity: false };
+  wingman.cfg.repo = { url: 'https://github.com/bryding/wingman.git', basePath: wingman.cfg.repo.basePath };
+  wingman.cfg.cellMode = { project: 'wingman', hubPeer: '127.0.0.1', secretFile: '' };
+  wingman.cfg.orchestrator.autoDispatch = 'live';
+
+  // Both projects suppress brand-agnostic informational notices without waking their dispatchers
+  ff.o.toDispatcher('[app restarted] FF Factory restarted (update to abc123). No worker sessions needed resuming.');
+  wingman.o.toDispatcher('[app restarted] Wingman restarted (update to abc123). No worker sessions needed resuming.');
+  assert.equal(ff.agents.autoDispatch.stats().liveSuppressedNotices, 1);
+  assert.equal(wingman.agents.autoDispatch.stats().liveSuppressedNotices, 1);
+  assert.equal(ff.heard(ff.dispatcher().info.id, '[app restarted]').length, 0);
+  assert.equal(wingman.heard(wingman.dispatcher().info.id, '[app restarted]').length, 0);
+
+  // Project 1 (Final Factory): clean game request starts deterministically on its machine
+  const ffBen = ff.chat(BEN).info;
+  await ff.call(ffBen, 'request_work', {
+    title: 'Fix inserter rotation',
+    brief: 'Fix inserter rotation angle on blueprint paste.',
+  });
+  await until('Final Factory w1 started by auto-dispatch', () => ff.store.work.get('w1')?.status === 'active');
+  assert.equal(ff.agents.autoDispatch.stats().liveStarted, 1);
+  assert.equal(ff.heard(ff.dispatcher().info.id, '[work request] w1').length, 0);
+
+  // Project 2 (Wingman cell): clean agent-slot request queues deterministically (no machine attached) and preserves [dispatch]
+  const wmBen = wingman.chat(BEN).info;
+  await wingman.call(wmBen, 'request_work', {
+    title: 'Add retry backoff to Wingman webhook',
+    brief: 'Add exponential backoff to webhook delivery in bryding/wingman.',
+    repo: 'bryding/wingman',
+  });
+  await until('Wingman w1 queued by auto-dispatch', () => wingman.store.work.get('w1')?.status === 'queued');
+  assert.equal(wingman.agents.autoDispatch.stats().liveQueued, 1);
+  assert.equal(wingman.heard(wingman.dispatcher().info.id, '[work request] w1').length, 0);
+  await until('Wingman requester orchestrator gets [dispatch]', () => wingman.heard(wmBen.id, '[dispatch] w1').length >= 1);
+
+  // Project 2 (Wingman cell): judgement case still wakes Wingman's dispatcher
+  await wingman.call(wmBen, 'request_work', {
+    title: 'Roll out webhook v2 (after w1 merges)',
+    brief: 'Once w1 merges, enable webhook v2.',
+    repo: 'bryding/wingman',
+  });
+  await until('Wingman dispatcher woken for gated w2', () => wingman.heard(wingman.dispatcher().info.id, '[work request] w2').length === 1);
+  assert.equal(wingman.agents.autoDispatch.stats().liveDeferred, 1);
+});
