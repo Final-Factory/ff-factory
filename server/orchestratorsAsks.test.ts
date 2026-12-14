@@ -1835,3 +1835,22 @@ test('w6925: the dispatcher\'s two questions are a card each: the first answer k
   assert.equal(done.question, undefined);
   assert.ok(done.needsYou?.answered);
 });
+
+test('w9197: close_question on a [for you] message already closed by the person’s direct reply says "already closed by their reply"', async (t) => {
+  const { store, o, chat, call } = setup(t);
+  store.onEvent = (sid, e) => o.observeAsk(sid, e);
+  const loth = chat(LOTH);
+  const fy = store.append(loth.info.id, { kind: 'assistant', text: '[for you] Should I file the monthly check?' }).seq;
+  assert.deepEqual((o.personalOf('lothsahn')!.info.forYou ?? []).map((m) => m.seq), [fy]);
+  // Lothsahn replies directly to that [for you] message, which closes it by itself.
+  store.append(loth.info.id, { kind: 'user', from: 'human', text: o.replyWords(loth.info.id, 'Yes, do it.', fy), requestedBy: LOTH });
+  assert.equal(o.personalOf('lothsahn')!.info.forYou, undefined, 'the reply closed the [for you]');
+  const r = await call(loth.info, 'close_question', { seq: fy, why: 'lothsahn replied' });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /already closed by their reply/);
+  // A seq that was never a [for you] message keeps the plain refusal.
+  const plain = store.append(loth.info.id, { kind: 'assistant', text: 'w12 started.' }).seq;
+  const r2 = await call(loth.info, 'close_question', { seq: plain, why: 'x' });
+  assert.equal(r2.isError, true);
+  assert.match(r2.text, /is not an open question or \[for you\] message of yours/);
+});

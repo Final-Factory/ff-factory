@@ -3194,7 +3194,8 @@ A timer is a standing job (`server/timers.ts`):
   `set_timer {title, note, schedule, jitter_minutes?, until?, max_fires?, skip_if_busy?}` answers its id;
   `list_timers` (an ended timer is listed with its note for a day, then only counted, w1866); `update_timer {id, …}` (any field, or `enabled` false to pause and true to resume, counting on from now
   with nothing owed for the pause); `cancel_timer {id}`. `schedule` is one of `at` (once, an ISO time), `every_minutes`
-  (at least 5) or `daily` ("HH:MM", with an optional IANA `tz`, default the server's).
+  (5 to 10080, i.e. up to 7 days), `daily` ("HH:MM"), or `monthly` (`{ day: 1..31, time: "HH:MM" }`, days 29–31 clamped to
+  the month's last day in shorter months), with an optional IANA `tz` (default the server's) for `daily` and `monthly`.
 - **Kept** in `data/timers.json` through the crash-safe writer (`server/durable.ts`), so a restart loses none. A person's
   message does not touch a timer (it still cancels `wake_me`); a timer stops only by `cancel_timer`, a pause, its `until`,
   its `max_fires`, its one fire, or its person in the UI. "New conversation" keeps them: they move to the new session
@@ -3616,7 +3617,8 @@ orchestrator's `ask_person`):
 
 - **One question per decision**, in a plain sentence a person understands without opening anything. Several decisions are
   several questions; each is a card of its own with its own buttons (w6925), its answer recorded with
-  update_work answers_question <n>, and the wait clears when the last is answered.
+  `update_work` `answers_question <n>` (1-based original question number, kept stable as earlier questions are answered, or
+  `"all"` to answer every remaining open question in one note, w9197), and the wait clears when the last is answered.
 - **2 to 4 answers**, each a full sentence in the person's voice ("Put it in, without the newest step"), the one you recommend
   marked `recommended` (shown first, marked). An action is a question too: "Have you rebooted the m3 and logged in?" with
   "Done: the m3 is back" / "Not today".

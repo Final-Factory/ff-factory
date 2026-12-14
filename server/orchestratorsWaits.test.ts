@@ -1994,3 +1994,46 @@ test('w6872: a worker\'s [needs you] card stays on the Waiting tab however many 
   assert.equal(refused.isError, true, refused.text);
   assert.match(refused.text, /Not asked: Ben already has this as a card/);
 });
+
+test('w9197: answers_question routes cleanly to the waiting worker on a 2-worker request, and answers_question "all" answers every remaining question in one call', async (t) => {
+  const { store, machines, sessions, agents, dispatcher, chat, call } = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  const loth = chat(LOTH).info;
+  await call(loth, 'request_work', { title: 'Multi-worker wait', brief: 'Two workers, multi-question wait.' });
+  const start = async (sandbox: string, title: string) => {
+    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, override_duplicate: 'parallel' });
+    assert.equal(r.isError, false, r.text);
+    const id = /Started agent (\w+)/.exec(r.text)![1];
+    await until(`${title}'s first turn`, () => store.sessions.get(id)!.status === 'idle');
+    return id;
+  };
+  const wA = await start('pc/alpha', 'w1: Worker A');
+  const wB = await start('pc/beta', 'w1: Worker B');
+  const m = store.machines.get('pc')!;
+  const h = machines.hooks!.handlersFor(store.sessions.get(wA)!, m);
+  await h.waiting_on_person!({ about: ABOUT, who: 'Lothsahn', what: 'Pick all three options', questions: [FRAME_Q, STRIP_Q, { question: 'Ship today?', options: [{ label: 'Ship it today', description: 'It ships to players today.', recommended: true }, { label: 'Wait until tomorrow', description: 'It waits until tomorrow to ship.' }] }], request: 'w1' });
+  sessions.events.emit('turnEnd', sessions.get(wA), 'w1: still open: waiting on Lothsahn to pick all three options');
+  await until('wA question is open', () => store.work.get('w1')!.needsYou?.worker === wA);
+  await until('Lothsahn chat idle', () => loth.status === 'idle');
+
+  // Answer question 1 without naming wA: answers_question routes cleanly to wA (not dropped by w3117).
+  chat(LOTH).lastFrom = 'human';
+  const q1 = await call(loth, 'update_work', { id: 'w1', note: 'Keep frames solid', answers_question: 1 });
+  assert.equal(q1.isError, false, q1.text);
+  assert.match(q1.text, /answers question 1 of the 3/);
+  assert.deepEqual(store.work.get('w1')!.needsYou!.answeredAsks, [0]);
+
+  // list_work keeps original numbers 2 of 3 and 3 of 3 (not 1 of 2 and 2 of 2).
+  const listed = await call(loth, 'list_work', { id: 'w1' });
+  assert.match(listed.text, /Question 2 of 3:/);
+  assert.match(listed.text, /Question 3 of 3:/);
+  assert.doesNotMatch(listed.text, /Question 1 of 2:/);
+
+  // Answer all remaining questions (2 and 3) in one call with answers_question: "all" (even though the note quotes Q2's option label).
+  chat(LOTH).lastFrom = 'human';
+  const rest = await call(loth, 'update_work', { id: 'w1', note: 'Lift the Station strip on top, and ship it today.', answers_question: 'all' });
+  assert.equal(rest.isError, false, rest.text);
+  assert.match(rest.text, new RegExp(`answers the \\[needs you\\] question: sent to its worker ${wA}`));
+  assert.ok(store.work.get('w1')!.needsYou!.answered, 'wait is now fully answered');
+  assert.equal(wakeOf(agents, wB), undefined, 'wB was not woken');
+  agents.cancelWake(wA);
+});

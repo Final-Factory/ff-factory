@@ -33,6 +33,10 @@ export interface WaitSummary {
   since: string;
   /** 3-4. The questions with their answers, one at a time. Empty: `question` is asked in words. */
   asks: Ask[];
+  /** 1-based original question number for each entry in `asks` (stable as earlier questions are answered, w9197). */
+  askNumbers?: number[];
+  /** Total questions in the wait, answered ones included (the "of N" in "Question 2 of 4", w9197). */
+  asksTotal?: number;
   /** 3. The question in words when there are no structured ones: whole, never clipped. */
   question: string;
   /** 4. For an input with no answers to pick (a reply in words, a permission): the one concrete step. */
@@ -349,7 +353,15 @@ export function waitSummary(item: { w: WorkItem; live: WorkLive; ask: WaitingAsk
       ...(worker ? { worker } : {}),
     };
   }
-  const asks = r?.asks?.length ? openAsksOf(r) : w.question?.asks?.length && (!r || r.kind === 'question') ? w.question.asks : [];
+  const answered = new Set(r?.answeredAsks ?? []);
+  const openEntries = r?.asks?.length
+    ? r.asks.map((ask, i) => ({ ask, num: i + 1 })).filter((_, i) => !answered.has(i))
+    : w.question?.asks?.length && (!r || r.kind === 'question')
+      ? w.question.asks.map((ask, i) => ({ ask, num: i + 1 }))
+      : [];
+  const asks = openEntries.map((e) => e.ask);
+  const asksTotal = r?.asks?.length ? r.asks.length : w.question?.asks?.length && (!r || r.kind === 'question') ? w.question.asks.length : 0;
+  const askNumbers = asksTotal > 1 ? openEntries.map((e) => e.num) : undefined;
   // The question in words: the worker's, else the dispatcher's, else the design question, else what the ledger reads.
   const raw = r && r.kind !== 'question' ? r.question : (w.question?.text ?? w.flag?.text ?? r?.question ?? item.text);
   const question = asks.length ? '' : asWords(plainQuestion(raw));
@@ -369,6 +381,7 @@ export function waitSummary(item: { w: WorkItem; live: WorkLive; ask: WaitingAsk
     who,
     since: item.since,
     asks: steps,
+    ...(askNumbers?.length ? { askNumbers, asksTotal } : {}),
     question: steps.length ? '' : question,
     // w9022: no "Type your answer below" step: the answer box under the question says so itself.
     previews,
@@ -408,14 +421,16 @@ export function asksAnsweredBy(asks: readonly Ask[], note: string): number[] {
 }
 
 /**
- * Which of [needs you] record `r`'s open questions a note answers (w6925): the one its card named (`question`, 1-based:
- * update_work answers_question), none when that one is already answered, else those whose answers it quotes
- * (asksAnsweredBy), else all of them (a note that quotes none, a short "Yes", answers the whole wait as before). `left` is
- * what stays open after it: the request still waits on its person while any is.
+ * Which of [needs you] record `r`'s open questions a note answers (w6925, w9197): `"all"` answers every remaining open
+ * question in one call; a 1-based original question number (`question`: update_work answers_question) answers that question
+ * alone (none when already answered); else those whose answers it quotes (asksAnsweredBy), else all of them (a note that
+ * quotes none, a short "Yes", answers the whole wait as before). `left` is what stays open after it: the request still waits
+ * on its person while any is.
  */
-export function asksANoteAnswers(r: { asks?: Ask[]; answeredAsks?: number[] }, note: string, question?: number): { hit: number[]; open: number[]; left: number[] } {
+export function asksANoteAnswers(r: { asks?: Ask[]; answeredAsks?: number[] }, note: string, question?: number | 'all'): { hit: number[]; open: number[]; left: number[] } {
   const asks = r.asks ?? [];
   const open = asks.map((_, i) => i).filter((i) => !(r.answeredAsks ?? []).includes(i));
+  if (question === 'all') return { hit: open, open, left: [] };
   const named = question !== undefined && question >= 1 && question <= asks.length ? question - 1 : undefined;
   const quoted = asksAnsweredBy(asks, note).filter((i) => open.includes(i));
   const hit = named !== undefined ? (open.includes(named) ? [named] : []) : quoted.length ? quoted : open;
@@ -468,8 +483,10 @@ function mediaWords(s: WaitSummary): string {
 export function summaryText(s: WaitSummary, now: number, indent = ''): string {
   const lines = [`What it is: ${s.what}`, `Who acts: ${s.who}, waiting ${waitedFor(s.since, now)}`];
   if (s.asks.length) {
+    const total = s.asksTotal ?? s.asks.length;
     s.asks.forEach((a, i) => {
-      lines.push(`${s.asks.length > 1 ? `Question ${i + 1} of ${s.asks.length}` : 'Question'}: ${splitMedia(a.question).text}`);
+      const num = s.askNumbers?.[i] ?? i + 1;
+      lines.push(`${total > 1 ? `Question ${num} of ${total}` : 'Question'}: ${splitMedia(a.question).text}`);
       if (a.options.length) lines.push(`Options: ${a.options.map((o, j) => `${j + 1}. ${o.label}${o.recommended ? ' (recommended)' : ''}${splitMedia(o.description).text ? ` - ${splitMedia(o.description).text}` : ''}`).join('; ')}`);
     });
   } else lines.push(`Question: ${s.question}`);
@@ -500,8 +517,10 @@ export function summaryBrief(s: WaitSummary, now: number, indent = '', mine = tr
   if (!mine) return `${indent}Waits on ${s.who}, ${waitedFor(s.since, now)}: ${first}${questions.length > 1 ? ` (+${questions.length - 1} more)` : ''}`;
   const lines = [`What it is: ${clip(oneLine(s.what), LIST_QUESTION_CHARS)}`, `Who acts: ${s.who}, waiting ${waitedFor(s.since, now)}`];
   if (s.asks.length) {
+    const total = s.asksTotal ?? s.asks.length;
     s.asks.forEach((a, i) => {
-      lines.push(`${s.asks.length > 1 ? `Question ${i + 1} of ${s.asks.length}` : 'Question'}: ${clip(oneLine(splitMedia(a.question).text), LIST_QUESTION_CHARS)}`);
+      const num = s.askNumbers?.[i] ?? i + 1;
+      lines.push(`${total > 1 ? `Question ${num} of ${total}` : 'Question'}: ${clip(oneLine(splitMedia(a.question).text), LIST_QUESTION_CHARS)}`);
       if (a.options.length) lines.push(`Options: ${a.options.map((o, j) => `${j + 1}. ${clip(oneLine(o.label), 120)}${o.recommended ? ' (recommended)' : ''}`).join('; ')}`);
     });
   } else lines.push(`Question: ${clip(oneLine(s.question), LIST_QUESTION_CHARS)}`);

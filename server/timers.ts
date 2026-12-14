@@ -26,11 +26,12 @@ import type { Requester } from '../shared/types.ts';
 import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
 
-/** When a timer fires. `every` and `daily` recur; `once` ends after its fire. */
+/** When a timer fires. `every`, `daily` and `monthly` recur; `once` ends after its fire. */
 export type TimerSchedule =
   | { kind: 'once'; at: string }
   | { kind: 'every'; minutes: number }
-  | { kind: 'daily'; time: string; tz?: string };
+  | { kind: 'daily'; time: string; tz?: string }
+  | { kind: 'monthly'; day: number; time: string; tz?: string };
 
 export interface TimerRecord {
   id: string;
@@ -144,6 +145,25 @@ export function nextDaily(time: string, tz: string, after: number): number {
   throw new Error('daily: no next time found');
 }
 
+/** The next time after `after` that the clock in `tz` reads `time` (HH:MM) on `day` of the month (days 29–31 clamp to the month's last day). */
+export function nextMonthly(day: number, time: string, tz: string, after: number): number {
+  if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error(`monthly.day: a whole number from 1 to 31; got ${JSON.stringify(day)}`);
+  const m = HHMM.exec(time);
+  if (!m) throw new Error(`monthly.time: a time of day as HH:MM (24-hour), e.g. "09:30"; got ${JSON.stringify(time)}`);
+  const local = new Date(after + tzOffset(after, tz));
+  const y0 = local.getUTCFullYear();
+  const m0 = local.getUTCMonth();
+  for (let offset = 0; offset < 3; offset++) {
+    const lastDay = new Date(Date.UTC(y0, m0 + offset + 1, 0)).getUTCDate();
+    const clamped = Math.min(day, lastDay);
+    const guess = Date.UTC(y0, m0 + offset, clamped, Number(m[1]), Number(m[2]));
+    let at = guess - tzOffset(guess, tz);
+    at = guess - tzOffset(at, tz);
+    if (at > after) return at;
+  }
+  throw new Error('monthly: no next time found');
+}
+
 export function validTimeZone(tz: string): boolean {
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: tz });
@@ -153,18 +173,19 @@ export function validTimeZone(tz: string): boolean {
   }
 }
 
-/** The schedule in a few words: "once at …", "every 60 min", "daily at 09:30 (Europe/Berlin)". */
+/** The schedule in a few words: "once at …", "every 60 min", "daily at 09:30 (Europe/Berlin)", "monthly on day 1 at 09:00 (America/New_York)". */
 export function scheduleText(s: TimerSchedule): string {
   if (s.kind === 'once') return `once at ${s.at}`;
   if (s.kind === 'every') return s.minutes % 60 === 0 ? `every ${s.minutes / 60} h` : `every ${s.minutes} min`;
+  if (s.kind === 'monthly') return `monthly on day ${s.day} at ${s.time}${s.tz ? ` (${s.tz})` : ' (server time)'}`;
   return `daily at ${s.time}${s.tz ? ` (${s.tz})` : ' (server time)'}`;
 }
 
 export interface TimerInput {
   title: string;
   note: string;
-  /** Exactly one of at / every_minutes / daily. */
-  schedule: { at?: string; every_minutes?: number; daily?: string; tz?: string };
+  /** Exactly one of at / every_minutes / daily / monthly. */
+  schedule: { at?: string; every_minutes?: number; daily?: string; monthly?: { day: number; time: string }; tz?: string };
   jitter_minutes?: number;
   until?: string;
   max_fires?: number;
@@ -321,7 +342,7 @@ export class Timers {
     // A fire more than MISSED_AFTER_MS late came due while FF Factory was down: it and every scheduled time it covers
     // were missed, and this one fire stands for all of them (the startup catch-up).
     const due = Date.parse(t.nextDueAt ?? t.nextFireAt!);
-    const period = t.schedule.kind === 'every' ? t.schedule.minutes * 60_000 : t.schedule.kind === 'daily' ? DAY_MS : 0;
+    const period = t.schedule.kind === 'every' ? t.schedule.minutes * 60_000 : t.schedule.kind === 'daily' ? DAY_MS : t.schedule.kind === 'monthly' ? 30 * DAY_MS : 0;
     const late = now - due;
     const missed = late > MISSED_AFTER_MS ? (period > 0 ? Math.floor(late / period) + 1 : 1) : 0;
     t.fires += 1;
@@ -435,8 +456,8 @@ export class Timers {
   }
 
   private parseSchedule(s: TimerInput['schedule'], now: number): TimerSchedule {
-    const given = [s.at !== undefined, s.every_minutes !== undefined, s.daily !== undefined].filter(Boolean).length;
-    if (given !== 1) throw new Error('schedule: exactly one of at (an ISO time), every_minutes, or daily ("HH:MM")');
+    const given = [s.at !== undefined, s.every_minutes !== undefined, s.daily !== undefined, s.monthly !== undefined].filter(Boolean).length;
+    if (given !== 1) throw new Error('schedule: exactly one of at (an ISO time), every_minutes (5 to 10080), daily ("HH:MM"), or monthly ({ day: 1..31, time: "HH:MM" })');
     if (s.at !== undefined) {
       const at = Date.parse(s.at);
       if (Number.isNaN(at) || !/(Z|[+-]\d{2}:?\d{2})$/.test(s.at)) throw new Error('schedule.at: an ISO time with a zone, e.g. 2026-10-04T15:00:00Z');
@@ -448,6 +469,14 @@ export class Timers {
       const m = Number(s.every_minutes);
       if (!Number.isInteger(m) || m < TIMER_LIMITS.minEveryMinutes || m > TIMER_LIMITS.maxEveryMinutes) throw new Error(`schedule.every_minutes: a whole number from ${TIMER_LIMITS.minEveryMinutes} to ${TIMER_LIMITS.maxEveryMinutes}`);
       return { kind: 'every', minutes: m };
+    }
+    if (s.monthly !== undefined) {
+      const day = Number(s.monthly.day);
+      if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error('schedule.monthly.day: a whole number from 1 to 31');
+      const time = String(s.monthly.time ?? '');
+      if (!HHMM.test(time)) throw new Error('schedule.monthly.time: a time of day as HH:MM (24-hour), e.g. "09:30"');
+      if (s.tz !== undefined && !validTimeZone(s.tz)) throw new Error(`schedule.tz: an IANA time zone, e.g. "America/New_York"; got ${JSON.stringify(s.tz)}`);
+      return { kind: 'monthly', day, time, ...(s.tz ? { tz: s.tz } : {}) };
     }
     const time = String(s.daily);
     if (!HHMM.test(time)) throw new Error(`schedule.daily: a time of day as HH:MM (24-hour), e.g. "09:30"`);
@@ -464,7 +493,8 @@ export class Timers {
       const step = s.minutes * 60_000;
       const last = !fresh && t.nextDueAt ? Date.parse(t.nextDueAt) : now;
       due = fresh ? now + step : last + step * Math.max(1, Math.floor((now - last) / step) + 1);
-    } else due = nextDaily(s.time, s.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone, now);
+    } else if (s.kind === 'monthly') due = nextMonthly(s.day, s.time, s.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone, now);
+    else due = nextDaily(s.time, s.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone, now);
     if (t.until && due > Date.parse(t.until)) {
       t.nextDueAt = undefined;
       t.nextFireAt = undefined;
