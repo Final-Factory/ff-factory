@@ -161,6 +161,7 @@ import type { UserRole, VaultClaudeState } from '../shared/types.ts';
 import type { AccountUsage, AppState, CreateSandboxRequest, HostStatus, Machine, TokenWarning, PermissionDecisionRequest, Requester, ServerEvent, SessionInfo, SessionKind, StandingAgentInput, StartSessionRequest, SystemStats, LiveKnobRequest, PoolPerson, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { slugify } from './sandboxes.ts';
 import { SpendStore, buildReport } from './spend.ts';
+import { QuotaCalibrationStore } from './quotaCalibration.ts';
 import { backfillSpend, repairSpend } from './spendJobs.ts';
 import type { SpendSummaryReply } from '../shared/spend.ts';
 import { warmSearchIndex } from './search.ts';
@@ -286,8 +287,19 @@ const loopWatch = new LoopWatch().start();
 const stallProfiler = isDryRun ? undefined : new StallProfiler({ dataDir: cfg.dataDir, worstLagSince: (t) => loopWatch.worstLagSince(t), blocksSince: (t) => loopWatch.blocksSince(t) }).start();
 
 const store = new Store(cfg.dataDir);
+// w9226: quota history and calibration across Claude and Gemini plans (read-only on quotas, persisted to quota-history.json).
+const quotaCalibration = new QuotaCalibrationStore(cfg.dataDir);
+let defaultAgySignIn: ((role: import('../shared/spend.ts').SpendRole, person?: string) => string | undefined) | undefined;
 // What each request costs (w859, docs/spend.md): fed by every transcript event, whether the session runs here or on a machine.
-const spend = new SpendStore(cfg.dataDir, { work: () => store.work.values(), session: (id) => store.sessions.get(id), priorResults: (id) => store.countResults(id, 2), accountLabel: (i) => (i.account ? `account ${i.account}` : undefined), effortDefault: (role) => (role === 'worker' || role === 'standing' ? cfg.worker.effort : role === 'ops' ? OPS_LIMITS.effort : cfg.orchestrator.effort) });
+const spend = new SpendStore(cfg.dataDir, {
+  work: () => store.work.values(),
+  session: (id) => store.sessions.get(id),
+  priorResults: (id) => store.countResults(id, 2),
+  accountLabel: (i) => (i.account ? `account ${i.account}` : undefined),
+  effortDefault: (role) => (role === 'worker' || role === 'standing' ? cfg.worker.effort : role === 'ops' ? OPS_LIMITS.effort : cfg.orchestrator.effort),
+  defaultProject: projectOf(cfg).name,
+  defaultAgySignIn: (role, person) => defaultAgySignIn?.(role, person),
+});
 // And each person's open ask_person questions, the cards of their Waiting on input tab (w1868), once the orchestrators exist.
 let observeAsk: ((sid: string, e: TranscriptEvent) => void) | undefined;
 store.onEvent = (sid, e) => {
@@ -358,8 +370,40 @@ github.start();
 const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.warn(line) }).start();
 // w8013: Antigravity CLI sign-ins (a person's Google account on agy, made on the vault page), read as often as the Claude accounts (w9097).
 // w9100: the Gemini model of a person's agy run that names none: the first Gemini model of their Workers list.
-const agyDeps = { dataDir: cfg.dataDir, vault: () => vault, log: (line: string) => console.warn(line), geminiModelFor: (owner: string | undefined) => firstOfEngine(storedModelTiers(store.settings.modelLists ?? migrateModelSettings(store.settings), owner, 'worker'), 'agy'), changed: () => pushAntigravity(), checkEveryMs: () => usage.intervalMs };
+const agyDeps = {
+  dataDir: cfg.dataDir,
+  vault: () => vault,
+  log: (line: string) => console.warn(line),
+  geminiModelFor: (owner: string | undefined) => firstOfEngine(storedModelTiers(store.settings.modelLists ?? migrateModelSettings(store.settings), owner, 'worker'), 'agy'),
+  changed: () => pushAntigravity(),
+  checkEveryMs: () => usage.intervalMs,
+  onQuota: (s: { at: string; name: string; fingerprint: string; weeklyPct?: number; weeklyResetsAt?: string; fiveHourPct?: number; fiveHourResetsAt?: string }) => {
+    quotaCalibration.recordSample({
+      at: s.at,
+      account: s.name,
+      aliases: [`agy:${s.fingerprint}`, `account agy:${s.fingerprint}`],
+      provider: 'gemini',
+      weeklyPct: s.weeklyPct,
+      weeklyResetsAt: s.weeklyResetsAt,
+      fiveHourPct: s.fiveHourPct,
+      fiveHourResetsAt: s.fiveHourResetsAt,
+    });
+  },
+};
 const agyAccounts = new AgyAccounts(agyDeps);
+defaultAgySignIn = (role, person) => {
+  const pin = role === 'dispatcher' || role === 'personal' || role === 'ops' ? cfg.orchestrator.agySignIn : undefined;
+  if (pin) {
+    const got = vault.agyForPin?.(pin);
+    if (got) return `Antigravity sign-in ${got.entry.name}`;
+  }
+  if (person) {
+    const got = vault.agyFor?.(person);
+    if (got) return `Antigravity sign-in ${got.entry.name}`;
+  }
+  const list = agyAccounts.list();
+  return list.length === 1 ? `Antigravity sign-in ${list[0].name}` : undefined;
+};
 if (!isDryRun) agyAccounts.start();
 const agySignIn = new AgySignIn(agyAccounts, agyDeps);
 // w8912: a portal whose config runs a role on agy (agentProvider) puts its pinned agy in place at the start, for the portal-side
@@ -1471,6 +1515,10 @@ const bugThreads = new BugThreadWatch({
   identity,
   orchestrators: agents.orchestrators,
   discord: new FfboxBugThreads(providers),
+  onSpend: (usd, models, login, account) => {
+    spend.recordSystem('_standing:bug-threads', new Date().toISOString(), models, account, login, 'bug-threads judge');
+    usage.recordExtra(usd);
+  },
   conversations: () => providers.conversations(500),
 });
 if (!projectFeatureSkips('bug threads')) bugThreads.start();
@@ -1957,7 +2005,12 @@ route('POST', '/api/for-me/orchestrator', async (req, _p, url) => {
 });
 // w8925 (docs/master-view.md §3): which of the caller's projects a message in the "All projects" chat is for. At the hub only;
 // the projects are the caller's own grants, so it names no project they do not hold.
-const masterRouter = new MasterRouter(sdkRouteModel(cfg));
+const masterRouter = new MasterRouter(
+  sdkRouteModel(cfg, undefined, (usd, models, login, account) => {
+    spend.recordSystem('_standing:master-router', new Date().toISOString(), models, account, login, 'master-router');
+    usage.recordExtra(usd);
+  }),
+);
 route('POST', '/api/master/route', async (req) => {
   if (cfg.cellMode) throw new HttpError(404, 'not found');
   const username = auth.user(req);
@@ -2650,7 +2703,7 @@ route('GET', '/api/spend/report', async (_r, _m, url) => {
   const days = Number(url.searchParams.get('days')) || 7;
   const top = Number(url.searchParams.get('top')) || 10;
   const dir = store.transcriptsDir;
-  return { report: buildReport(spend, Date.now(), { days, top }), footprint: footprint(dir, Date.now(), gzipRatioCached(dir)), guard: dataGuardSettings(cfg), backfill: spend.backfill ?? null };
+  return { report: buildReport(spend, Date.now(), { days, top, agySignIn: agents.agySignIn, planQuota: agents.planQuota }), footprint: footprint(dir, Date.now(), gzipRatioCached(dir)), guard: dataGuardSettings(cfg), backfill: spend.backfill ?? null };
 });
 // The Refresh usage button (w8737): it also clears every token-out mark (w1745) first, so the meters and the pools show the
 // readings; a token Claude still refuses is marked again at its next refusal (docs/vault.md "When a token runs out").
@@ -5060,6 +5113,63 @@ agents.agyReady = () => !!portalAgy;
 agents.agySignIn = (account) => {
   const h = agyAccounts.signInOf(account);
   return h ? agySignInLine(h) : undefined;
+};
+// w9226: feed Claude UsageTracker polls into QuotaCalibrationStore and expose live quota + calibration to spend_report.
+usage.onQuota = (key, label, u) => {
+  quotaCalibration.recordSample({
+    at: u.asOf,
+    account: key,
+    ...(label ? { aliases: [label] } : {}),
+    provider: 'claude',
+    ...(u.weekly ? { weeklyPct: u.weekly.percent, ...(u.weekly.resetsAt ? { weeklyResetsAt: u.weekly.resetsAt } : {}) } : {}),
+    ...(u.session ? { fiveHourPct: u.session.percent, ...(u.session.resetsAt ? { fiveHourResetsAt: u.session.resetsAt } : {}) } : {}),
+  });
+};
+agents.planQuota = (account, provider) => {
+  const sinceMs = Date.now() - 14 * 86_400_000;
+  const turns = spend.readCalibrationTurns(sinceMs);
+  if (provider === 'gemini') {
+    const h = agyAccounts.signInOf(account);
+    const key = h?.name ?? account;
+    const gem = h?.quota?.find((g) => /gemini/i.test(g.group)) ?? h?.quota?.[0];
+    const latest = quotaCalibration.latestFor(key);
+    const cal = quotaCalibration.calibrate(key, 'gemini', turns, (ta) => {
+      if (!ta) return false;
+      if (ta === account || ta === key) return true;
+      const th = agyAccounts.signInOf(ta);
+      return !!th && th.name === key;
+    });
+    return {
+      label: h ? h.name : account,
+      weeklyPct: gem?.weekly?.percent ?? latest?.weeklyPct,
+      fiveHourPct: gem?.fiveHour?.percent ?? latest?.fiveHourPct,
+      weeklyResetsAt: gem?.weekly?.resetsAt ?? latest?.weeklyResetsAt,
+      fiveHourResetsAt: gem?.fiveHour?.resetsAt ?? latest?.fiveHourResetsAt,
+      calibration: cal,
+    };
+  }
+  const latest = quotaCalibration.latestFor(account);
+  // Match vault token labels ("vault token <name> …xxxx") or "account token:<hash>" against recorded Claude turns
+  const bare = account.replace(/^account /, '');
+  let matchedKey: string | undefined;
+  let matchedEntry: { label?: string; usage?: import('../shared/types.ts').PlanUsage } | undefined;
+  for (const [k, e] of usage.effectiveEntries()) {
+    if (k === bare || e.label === account || (e.label && account.includes(e.label))) {
+      matchedKey = k;
+      matchedEntry = e;
+      break;
+    }
+  }
+  const calKey = matchedKey ?? bare;
+  const cal = quotaCalibration.calibrate(calKey, 'claude', turns, (ta) => ta === account || ta === calKey || ta === `account ${calKey}` || (!!matchedEntry?.label && ta.includes(matchedEntry.label)));
+  return {
+    label: matchedEntry?.label ?? account,
+    weeklyPct: matchedEntry?.usage?.weekly?.percent ?? latest?.weeklyPct,
+    fiveHourPct: matchedEntry?.usage?.session?.percent ?? latest?.fiveHourPct,
+    weeklyResetsAt: matchedEntry?.usage?.weekly?.resetsAt ?? latest?.weeklyResetsAt,
+    fiveHourResetsAt: matchedEntry?.usage?.session?.resetsAt ?? latest?.fiveHourResetsAt,
+    calibration: cal,
+  };
 };
 agents.agyQuota = (name, offsetHours) => agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota, Date.now(), offsetHours);
 if (!isDryRun) {

@@ -21,9 +21,10 @@ import { SnapshotFile, readJsonDurable, checkObject, stringifyObjectSliced } fro
 import { SESSION_REQUESTS_TOP } from './toolOutput.ts';
 import type { SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { WORK_OPEN } from '../shared/types.ts';
-import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendReport, type SpendRole } from '../shared/spend.ts';
+import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, gemBasis, gemEffectiveTokens, gemTotalTokens, allTokens, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type PlanCalibration, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendBasis, type SpendPersonRow, type SpendPlanRow, type SpendProjectRow, type SpendReport, type SpendRole, type SpendRoleRow } from '../shared/spend.ts';
 export type { How, ReportOptions, RequestSpend, SessionSpend, SpendReport, SpendRole };
 import { addCats, carriedTotals, addModels, addTok, fmtTokens, fmtUsd, listUsd, priceOf, scaleTok, sumTok, zeroTok, CATEGORY_LABEL, CHARS_PER_TOKEN, OUTPUT_TOKENS_PER_CHAR, type Cats, type MeterTurn, type ModelTok, type Tok, type TurnUsage } from '../shared/spend.ts';
+import { formatCalibration, type CalibrationTurn } from './quotaCalibration.ts';
 
 interface SpendFile {
   version: 1;
@@ -45,6 +46,10 @@ export interface SpendContext {
   accountLabel?: (info: SessionInfo) => string | undefined;
   /** w2653: the effort a session of this role runs on when none was asked for (the config's default now): an inferred value. */
   effortDefault?: (role: SpendRole) => string | undefined;
+  /** w9226: default project name for this portal (config project.name, e.g. "Final Factory"). */
+  defaultProject?: string;
+  /** w9226: fallback Antigravity sign-in label for legacy Gemini turns that did not record one. */
+  defaultAgySignIn?: (role: SpendRole, person?: string) => string | undefined;
   now?: () => number;
 }
 
@@ -81,6 +86,10 @@ export interface TurnLine {
   ev?: string;
   /** w9202: a correction of a turn logged before it, not a turn: the difference, which the export's sums add to the turn's line. */
   fix?: string;
+  /** w9226: safe account/sign-in label (never a token), used internally for quota calibration matching; omitted from spend_export. */
+  acct?: string;
+  /** w9226: Gemini (agy) per-call counts for this turn, used for exact-range quota calibration. */
+  gem?: GemUse;
 }
 
 export const TURN_LOG_DIR = 'spend-turns';
@@ -174,16 +183,25 @@ export const isGeminiTurn = (u: TurnUsage | undefined): boolean => !!u?.cum && O
 /** w9202: a session that may hold agy turns: a coordinator (it switches engines per turn, w8996) or one that ran on Gemini. */
 export const mayHoldGemini = (s: Pick<SessionSpend, 'models' | 'role' | 'runs'>): boolean =>
   isCoordinatorRole(s.role) || [...Object.keys(s.models), ...(s.runs ?? []).map((r) => r.model ?? '')].some((k) => k && engineOfModel(k) === 'gemini');
-const zeroGem = (): GemUse => ({ turns: 0, ms: 0, ctx: 0 });
-const addGemUse = (a: GemUse, b: GemUse, f = 1): GemUse => ({ turns: a.turns + b.turns * f, ms: a.ms + b.ms * f, ctx: a.ctx + b.ctx * f });
-/** w9202: one agy turn's proxies added (by weight) to a day and sign-in. */
+const zeroGem = (): GemUse => ({ turns: 0, ms: 0, ctx: 0, calls: 0, in: 0, cr: 0, out: 0, estTurns: 0 });
+const addGemUse = (a: GemUse, b: GemUse, f = 1): GemUse => ({
+  turns: a.turns + b.turns * f,
+  ms: a.ms + b.ms * f,
+  ctx: a.ctx + b.ctx * f,
+  calls: (a.calls ?? 0) + (b.calls ?? 0) * f,
+  in: (a.in ?? 0) + (b.in ?? 0) * f,
+  cr: (a.cr ?? 0) + (b.cr ?? 0) * f,
+  out: (a.out ?? 0) + (b.out ?? 0) * f,
+  estTurns: (a.estTurns ?? 0) + (b.estTurns ?? 0) * f,
+});
+/** w9202 / w9226: one agy turn's counts added (by weight) to a day and sign-in. */
 export function addGem(days: GemDays | undefined, d: string, account: string, g: GemUse, f = 1): GemDays {
   const out = days ?? {};
   const byAcct = (out[d] ??= {});
   byAcct[account] = addGemUse(byAcct[account] ?? zeroGem(), g, f);
   return out;
 }
-/** w9202: the agy use of the days from sinceDay to untilDay, in all and by sign-in. */
+/** w9202 / w9226: the agy use of the days from sinceDay to untilDay, in all and by sign-in. */
 export function gemIn(days: GemDays | undefined, sinceDay = '0000', untilDay = '9999'): { total: GemUse; byAccount: Record<string, GemUse> } {
   let total = zeroGem();
   const byAccount: Record<string, GemUse> = {};
@@ -196,13 +214,38 @@ export function gemIn(days: GemDays | undefined, sinceDay = '0000', untilDay = '
   }
   return { total, byAccount };
 }
-/** w9202: "12 turns, 1.4 h, 3.1M context": agy's proxies, never tokens. */
+/** w9202 / w9226: human-readable Gemini usage line with explicit provenance label (measured vs estimated). */
 export function gemLine(g: GemUse): string {
   const h = g.ms / 3_600_000;
-  return `${Math.round(g.turns * 10) / 10} agy turn(s), ${h >= 1 ? `${h.toFixed(1)} h` : `${Math.round(g.ms / 60_000)} min`} of turn time, ${fmtTokens(g.ctx)} of context at the turns' ends summed`;
+  const dur = h >= 1 ? `${h.toFixed(1)} h` : `${Math.round(g.ms / 60_000)} min`;
+  const hasTok = (g.in ?? 0) + (g.cr ?? 0) + (g.out ?? 0) > 0;
+  const calls = g.calls && g.calls > 0 ? ` (${Math.round(g.calls)} calls)` : '';
+  const basis = gemBasis(g);
+  if (hasTok) {
+    return `${Math.round(g.turns * 10) / 10} agy turn(s)${calls}, ${dur}, in ${fmtTokens(g.in ?? 0)}, cache read ${fmtTokens(g.cr ?? 0)}, out ${fmtTokens(g.out ?? 0)} [${basis}]`;
+  }
+  return `${Math.round(g.turns * 10) / 10} agy turn(s)${calls}, ${dur}, ${fmtTokens(g.ctx)} end-context [${basis}]`;
 }
 export const GEMINI_NOTE =
-  'Gemini (agy) use is a proxy: agy reports no token counts and $0 (its ACP usage_update carries only the context size), so its turns, their wall time and the context they ended with are counted; the quota is the sign-in\'s last `agy usage` reading.';
+  'Gemini (agy) tokens are measured per model call from agy\'s conversation DB (gen_metadata) when readable, else estimated from per-step ACP context sums and written characters (or backfilled from transcripts); plan % is calibrated against `agy usage` quota readings.';
+
+/** w9226: normalize a repository slug or work item into a human project name. */
+export function projectOfWork(w: Pick<WorkItem, 'title' | 'brief' | 'repo' | 'prs'> | undefined, defaultProject = 'Final Factory'): string {
+  const repo = w?.repo ?? w?.prs?.[0]?.repo;
+  if (repo) {
+    const low = repo.toLowerCase();
+    if (low.endsWith('/ffu') || low === 'ffu') return 'FFU';
+    if (low.endsWith('/ff-factory') || low === 'ff-factory') return 'FF Factory';
+    if (low.endsWith('/finalfactory') || low === 'finalfactory') return 'Final Factory';
+    return repo;
+  }
+  const title = w?.title ?? '';
+  if (/^FFU\b|\bFinal-Factory\/ffu\b/i.test(title)) return 'FFU';
+  if (/^FF Factory\b|\bff-factory\b/i.test(title)) return 'FF Factory';
+  return defaultProject;
+}
+
+const isAgyAccountLabel = (a: string | undefined): boolean => !!a && (a.includes('agy:') || /^Antigravity sign-in /i.test(a));
 
 /** Every count of a model's totals at or above the last ones: the totals continued. */
 const grewFrom = (c: Tok, p: Tok) => c.usd >= p.usd && c.in >= p.in && c.out >= p.out && c.cr >= p.cr && c.cw >= p.cw;
@@ -477,7 +520,7 @@ export class SpendStore {
       s.fixV = 2; // recorded by the current rules from its first turn
       s.carriedV = 1; // and by the carried-totals rule (w2007)
       s.engineV = 2; // and by the per-engine totals (w9202)
-      s.gemV = 1; // and its agy turns are counted live (w9202)
+      s.gemV = 2; // and its agy turns are counted live per call (w9226)
       this.sessions.set(id, s);
     }
     if (info) {
@@ -624,11 +667,28 @@ export class SpendStore {
     const allocs = attribute(info ?? infoOfRecord(s), items, texts, startMs);
     const run = this.runOf(s, info, u, at);
     this.noteRun(s, at, run);
-    const account = this.accountOf(info);
-    this.add({ s, at, models, total, estimated, meter: u?.meter, allocs, items, info, account });
-    if (isGeminiTurn(u)) {
-      if (s.gemV !== 1) s.gemFrom ??= seq; // backfillGemini reads only the agy turns before it
-      this.addGemTurn(s, at, account, { turns: 1, ms: durationMs, ctx: u?.main?.cr ?? 0 }, allocs, items);
+    const gemTurn = isGeminiTurn(u);
+    let account = u?.account ?? this.accountOf(info);
+    if (gemTurn && !isAgyAccountLabel(account)) {
+      account = this.ctx.defaultAgySignIn?.(s.role, s.person) ?? account;
+    }
+    const gemMeasured = gemTurn && u?.agySource === 'measured';
+    const turnEstimated = gemTurn ? !gemMeasured : estimated;
+    this.add({ s, at, models, total, estimated: turnEstimated, meter: u?.meter, allocs, items, info, account });
+    let gemUse: GemUse | undefined;
+    if (gemTurn) {
+      if (s.gemV !== 2) s.gemFrom ??= seq; // backfillGemini reads only the agy turns before it
+      gemUse = {
+        turns: 1,
+        ms: durationMs,
+        ctx: u?.agyCtxEnd ?? u?.main?.cr ?? 0,
+        calls: u?.agyCalls ?? 1,
+        in: total.in,
+        cr: total.cr,
+        out: total.out,
+        estTurns: gemMeasured ? 0 : 1,
+      };
+      this.addGemTurn(s, at, account, gemUse, allocs, items);
     }
     this.logTurn({
       at,
@@ -641,9 +701,85 @@ export class SpendStore {
       src: run.src,
       req: allocs.map((a) => [a.id, a.weight] as [string, number]),
       models: roundModels(models),
-      ...(estimated ? { est: true as const } : {}),
+      ...(turnEstimated ? { est: true as const } : {}),
+      ...(account && account !== UNRECORDED_ACCOUNT ? { acct: account } : {}),
+      ...(gemUse ? { gem: gemUse } : {}),
     });
     this.changed();
+  }
+
+  /**
+   * w9226: record a standalone Claude SDK call outside any AgentSession (e.g. MasterRouter, BugThreadWatch sdkJudge)
+   * into its standing bucket so no vault-token spend is omitted.
+   */
+  recordSystem(bucketId: string, at: string, models: ModelTok, account: string | undefined, person: string | undefined, what: string) {
+    const total = sumTok(Object.values(models));
+    if (!(total.usd > 0 || allTokens(total) > 0)) return;
+    const sid = `sys:${bucketId}`;
+    let s = this.sessions.get(sid);
+    if (!s) {
+      s = { id: sid, role: 'standing', title: bucketTitle(bucketId), person, firstAt: at, lastAt: at, turns: 0, total: zeroTok(), models: {}, estimated: zeroTok(), requests: {}, cats: {}, calls: 0, ctxMax: 0, compactions: 0, fixV: 2, carriedV: 1, engineV: 2, gemV: 2 };
+      this.sessions.set(sid, s);
+    }
+    const acct = account ?? UNRECORDED_ACCOUNT;
+    const allocs: Alloc[] = [{ id: bucketId, weight: 1, how: 'bucket' }];
+    this.add({ s, at, models, total, estimated: false, allocs, account: acct });
+    const top = Object.entries(models).sort((a, b) => b[1].usd - a[1].usd)[0]?.[0];
+    this.logTurn({
+      at,
+      s: sid,
+      role: 'standing',
+      ...(top ? { model: top } : {}),
+      src: 'recorded',
+      req: [[bucketId, 1]],
+      models: roundModels(models),
+      ...(acct !== UNRECORDED_ACCOUNT ? { acct } : {}),
+      ev: what.slice(0, 80),
+    });
+    this.changed();
+  }
+
+  /** w9226: read turn-log entries from `sinceMs` onward for quota calibration (both Claude USD and Gemini effective tokens). */
+  readCalibrationTurns(sinceMs: number): CalibrationTurn[] {
+    const out: CalibrationTurn[] = [];
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(this.turnDir).filter((f) => /^\d{4}-\d{2}\.jsonl$/.test(f)).sort();
+    } catch {
+      return out;
+    }
+    const sinceMonth = new Date(sinceMs).toISOString().slice(0, 7);
+    for (const f of files) {
+      if (f.slice(0, 7) < sinceMonth) continue;
+      let text = '';
+      try {
+        text = fs.readFileSync(path.join(this.turnDir, f), 'utf8');
+      } catch {
+        continue;
+      }
+      for (const line of text.split('\n')) {
+        if (!line) continue;
+        try {
+          const t = JSON.parse(line) as TurnLine;
+          if (t.fix) continue;
+          const atMs = Date.parse(t.at);
+          if (!Number.isFinite(atMs) || atMs < sinceMs) continue;
+          const acct = t.acct ?? '';
+          if (t.gem && t.gem.turns > 0) {
+            const units = gemEffectiveTokens(t.gem);
+            if (units > 0) out.push({ atMs, account: acct, provider: 'gemini', units });
+          } else {
+            const claudeUsd = Object.entries(t.models)
+              .filter(([m]) => engineOfModel(m) !== 'gemini')
+              .reduce((a, [, v]) => a + (v.usd ?? 0), 0);
+            if (claudeUsd > 0) out.push({ atMs, account: acct, provider: 'claude', units: claudeUsd });
+          }
+        } catch {
+          /* a torn line */
+        }
+      }
+    }
+    return out;
   }
 
   /**
@@ -748,7 +884,7 @@ export class SpendStore {
     let r = this.requests.get(id);
     if (!r) {
       const w = (items ?? [...this.ctx.work()]).find((x) => x.id.toLowerCase() === id);
-      r = { id, title: w?.title ?? bucketTitle(id), kind: w ? kindOfWork(w) : isBucket(id) ? 'overhead' : 'other', firstAt: at, lastAt: at, turns: 0, total: zeroTok(), models: {}, estimated: zeroTok(), sessions: {}, cats: {}, calls: 0, compactions: 0, days: {}, ...(w ? { filedAt: w.createdAt } : {}) };
+      r = { id, title: w?.title ?? bucketTitle(id), kind: w ? kindOfWork(w) : isBucket(id) ? 'overhead' : 'other', ...(w ? { project: projectOfWork(w, this.ctx.defaultProject) } : {}), firstAt: at, lastAt: at, turns: 0, total: zeroTok(), models: {}, estimated: zeroTok(), sessions: {}, cats: {}, calls: 0, compactions: 0, days: {}, ...(w ? { filedAt: w.createdAt } : {}) };
       this.requests.set(id, r);
     }
     return r;
@@ -772,10 +908,12 @@ export class SpendStore {
       }
       const open = (WORK_OPEN as readonly string[]).includes(w.status) || w.status === 'stalled';
       const person = w.requesters.map((x) => x.displayName).join(', ');
-      if (r.title !== w.title || r.status !== w.status || r.person !== person) changed = true;
+      const project = projectOfWork(w, this.ctx.defaultProject);
+      if (r.title !== w.title || r.status !== w.status || r.person !== person || r.project !== project) changed = true;
       r.title = w.title;
       r.status = w.status;
       r.person = person;
+      r.project = project;
       r.kind = kindOfWork(w);
       if (!r.filedAt && w.createdAt) {
         r.filedAt = w.createdAt;
@@ -1053,46 +1191,127 @@ export class SpendStore {
   }
 
   /**
-   * w9202: the agy turns a session ran before its agy turns were counted live, from its transcript, once (`gemV` 1): on the
-   * requests and weights the turn log recorded for each (else the attribution rule), on the session's agy account when it has
-   * one (the turn log keeps no account), else "agy (sign-in not recorded)". Only a session that may hold agy turns is read.
+   * w9202 / w9226: the agy turns a session ran before live per-call tracking (`gemV` 2), from its transcript:
+   * counts per-turn model calls and output characters from `assistant`/`thinking`/`tool_use` events so multi-call worker
+   * turns are not undercounted by ending-context alone, and resolves sign-ins from `Antigravity sign-in ...`, `agy:...`,
+   * `info.ranAs`, `info.account`, or `defaultAgySignIn`. Replaces v1 ending-context-only backfill cleanly without
+   * double-counting live turns (`gemFrom` onward).
    */
   async backfillGemini(sessionId: string, events: AsyncIterable<TranscriptEvent> | undefined, info: SessionInfo | undefined): Promise<{ turns: number; ms: number }> {
     const none = { turns: 0, ms: 0 };
     const s = this.sessions.get(sessionId);
-    if (!s || s.gemV === 1) return none;
-    s.gemV = 1;
+    if (!s || s.gemV === 2) return none;
+    const wasV1 = s.gemV === 1;
+    s.gemV = 2;
     this.changed();
-    if (!mayHoldGemini(s) || !events) return none;
+    if ((!mayHoldGemini(s) && !s.gem) || !events) return none;
     const items = [...this.ctx.work()];
     const known = new Set(this.requests.keys());
     const who = info ?? infoOfRecord(s);
     const logged = this.loggedTurns(sessionId);
-    const agyAccts = Object.keys(s.accounts ?? {}).filter((k) => k.includes('agy:'));
-    const account = agyAccts.length === 1 ? agyAccts[0] : 'agy (sign-in not recorded)';
+    const agyAccts = Object.keys(s.accounts ?? {}).filter((k) => isAgyAccountLabel(k));
+    const fallbackAccount =
+      (agyAccts.length === 1 ? agyAccts[0] : undefined) ??
+      (isAgyAccountLabel(info?.ranAs) ? info!.ranAs : undefined) ??
+      (info?.account?.startsWith('agy:') ? `account ${info.account}` : undefined) ??
+      this.ctx.defaultAgySignIn?.(s.role, s.person) ??
+      'agy (sign-in not recorded)';
     const until = s.gemFrom ?? Infinity;
     let pending: { uuid?: string; text: string }[] = [];
+    let turnCalls = 0;
+    let turnOutChars = 0;
+    let prevCtx = 0;
+    let lastKind = '';
+    const entries: { at: string; account: string; gem: GemUse; allocs: Alloc[] }[] = [];
     let turns = 0;
     let ms = 0;
     for await (const e of events) {
       if (e.kind === 'user') {
         pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        lastKind = 'user';
+        continue;
+      }
+      if (e.kind === 'assistant' || e.kind === 'thinking') {
+        turnOutChars += e.text.length;
+        if (lastKind !== 'assistant' && lastKind !== 'thinking' && lastKind !== 'tool_use') turnCalls++;
+        lastKind = e.kind;
+        continue;
+      }
+      if (e.kind === 'tool_use') {
+        try { turnOutChars += Math.min(20_000, JSON.stringify(e.input ?? {}).length); } catch { /* ignore */ }
+        if (lastKind !== 'assistant' && lastKind !== 'thinking' && lastKind !== 'tool_use') turnCalls++;
+        lastKind = 'tool_use';
+        continue;
+      }
+      if (e.kind === 'tool_result') {
+        lastKind = 'tool_result';
         continue;
       }
       if (e.kind !== 'result') continue;
       const mine = e.answers?.length ? pending.filter((t) => t.uuid && e.answers!.includes(t.uuid)) : [];
       const used = mine.length ? mine : pending;
       pending = mine.length ? pending.filter((t) => !mine.includes(t)) : [];
+      const callsThisTurn = Math.max(1, turnCalls);
+      const outCharsThisTurn = turnOutChars;
+      turnCalls = 0;
+      turnOutChars = 0;
+      lastKind = 'result';
       if (e.seq >= until) break;
       if (!isGeminiTurn(e.usage)) continue;
+      const ctxEnd = e.usage?.agyCtxEnd ?? e.usage?.main?.cr ?? 0;
+      const hasMeasured = e.usage?.agySource === 'measured' && e.usage.main && (e.usage.main.in + e.usage.main.cr + e.usage.main.out > 0);
+      const gemInTok = hasMeasured ? e.usage!.main!.in : 0;
+      const gemCrTok = hasMeasured
+        ? e.usage!.main!.cr
+        : callsThisTurn > 1 && prevCtx > 0
+          ? Math.round(callsThisTurn * ((prevCtx + ctxEnd) / 2))
+          : callsThisTurn * ctxEnd;
+      const gemOutTok = hasMeasured ? e.usage!.main!.out : Math.round(outCharsThisTurn * OUTPUT_TOKENS_PER_CHAR);
+      prevCtx = ctxEnd;
+      const acct = (e.usage?.account && isAgyAccountLabel(e.usage.account) ? e.usage.account : undefined) ?? fallbackAccount;
       const req = logged.get(e.t)?.req;
       const startMs = (Date.parse(e.t) || 0) - e.durationMs;
       const allocs: Alloc[] = req ? req.filter(([id]) => known.has(id)).map(([id, weight]) => ({ id, weight, how: (isBucket(id) ? 'bucket' : 'message') as How })) : attribute(who, items, used.map((t) => t.text), startMs, known);
-      this.addGemTurn(s, e.t, account, { turns: 1, ms: e.durationMs, ctx: e.usage?.main?.cr ?? 0 }, allocs, items);
+      entries.push({
+        at: e.t,
+        account: acct,
+        gem: { turns: 1, ms: e.durationMs, ctx: ctxEnd, calls: hasMeasured ? (e.usage?.agyCalls ?? callsThisTurn) : callsThisTurn, in: gemInTok, cr: gemCrTok, out: gemOutTok, estTurns: hasMeasured ? 0 : 1 },
+        allocs,
+      });
       turns++;
       ms += e.durationMs;
     }
-    if (turns) this.changed();
+    if (turns) {
+      // If upgrading from v1 backfill (ending-context-only, no per-call breakdown), replace v1 entries on this session
+      // and its requests cleanly while preserving any live turns recorded at/after `gemFrom`.
+      if (wasV1 && s.gem && until === Infinity) {
+        const oldDays = s.gem;
+        s.gem = undefined;
+        // Subtract old v1 session contribution from requests (only for days present in oldDays and without per-call counts).
+        for (const r of this.requests.values()) {
+          if (!r.gem || !(sessionId in r.sessions)) continue;
+          // If this session was the sole contributor on a request, recompute cleanly by subtracting proportional v1 share
+          for (const [d, accts] of Object.entries(oldDays)) {
+            if (!r.gem[d]) continue;
+            for (const [a, g] of Object.entries(accts)) {
+              const cur = r.gem[d][a];
+              if (!cur || (cur.calls ?? 0) > 0) continue;
+              const next: GemUse = {
+                turns: Math.max(0, cur.turns - g.turns),
+                ms: Math.max(0, cur.ms - g.ms),
+                ctx: Math.max(0, cur.ctx - g.ctx),
+              };
+              if (next.turns <= 1e-6 && next.ms <= 1e-6) delete r.gem[d][a];
+              else r.gem[d][a] = next;
+            }
+            if (!Object.keys(r.gem[d]).length) delete r.gem[d];
+          }
+          if (!Object.keys(r.gem).length) delete r.gem;
+        }
+      }
+      for (const ent of entries) this.addGemTurn(s, ent.at, ent.account, ent.gem, ent.allocs, items);
+      this.changed();
+    }
     return { turns, ms };
   }
 
@@ -1499,9 +1718,10 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
   let models: ModelTok = {};
   let byAccount: Record<string, Tok> = {};
   for (const x of rows) {
-    if (x.r.total.usd <= 0) continue;
-    models = addModels(models, x.r.models, x.window.usd / x.r.total.usd);
-    byAccount = addModels(byAccount, x.r.accounts ?? { [UNRECORDED_ACCOUNT]: x.r.total }, x.window.usd / x.r.total.usd);
+    const f = x.r.total.usd > 0 ? x.window.usd / x.r.total.usd : allTokens(x.r.total) > 0 ? allTokens(x.window) / allTokens(x.r.total) : 0;
+    if (f <= 0) continue;
+    models = addModels(models, x.r.models, f);
+    byAccount = addModels(byAccount, x.r.accounts ?? { [UNRECORDED_ACCOUNT]: x.r.total }, f);
   }
   const catShare = (r: RequestSpend, usd: number) => {
     const sum = Object.values(r.cats).reduce((a, c) => a + c.usd, 0);
@@ -1584,38 +1804,280 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     });
     phases = { fleet, machines: machines.sort((a, b) => phaseSum(b) - phaseSum(a)), requests };
   }
-  const gemini = geminiInWindow(spend, sinceDay, untilDay, o.agySignIn, o.top ?? 15);
-  return { sinceDay, untilDay, total, estimated, models, accounts, top, workers, coordination, topCoordination, kinds, where, buckets, measuredCats: measured, ...(reread ? { reread } : {}), ...(phases ? { phases } : {}), ...(gemini ? { gemini } : {}) };
-}
+  const gemini = geminiInWindow(spend, sinceDay, untilDay, o.agySignIn, o.planQuota, o.top ?? 15);
 
-/** w9202: the window's agy use: by sign-in from the sessions' turns, by request from the requests' (a turn's weight split as its dollars would be). */
-function geminiInWindow(spend: SpendStore, sinceDay: string, untilDay: string, signIn: ((account: string) => string | undefined) | undefined, top: number): SpendReport['gemini'] {
-  let total: GemUse = { turns: 0, ms: 0, ctx: 0 };
-  const byAccount: Record<string, GemUse> = {};
+  // w9226: unified breakdowns across all models (Claude + Gemini): by role, by person, by project, and by plan/account.
+  const ROLE_LABELS: Record<SpendRole, string> = {
+    worker: 'Workers',
+    dispatcher: 'Dispatcher',
+    personal: 'Personal orchestrators',
+    ops: 'Ops worker',
+    standing: 'Standing agents',
+  };
+  const roleMap = new Map<SpendRole, { tok: Tok; estUsd: number; gem: GemUse; claudeWeeklyPct: number; geminiWeeklyPct: number; hasClaudeCal: boolean; hasGemCal: boolean }>();
+  const ensureRole = (role: SpendRole) => {
+    let e = roleMap.get(role);
+    if (!e) {
+      e = { tok: zeroTok(), estUsd: 0, gem: zeroGem(), claudeWeeklyPct: 0, geminiWeeklyPct: 0, hasClaudeCal: false, hasGemCal: false };
+      roleMap.set(role, e);
+    }
+    return e;
+  };
+  for (const x of rows) {
+    // Attribute window Claude spend to roles using the request's session mix
+    const totUsd = x.r.total.usd;
+    const totTok = allTokens(x.r.total);
+    if (x.window.usd > 0 || allTokens(x.window) > 0) {
+      for (const rs of Object.values(x.r.sessions)) {
+        const shareF = totUsd > 0 ? rs.total.usd / totUsd : totTok > 0 ? allTokens(rs.total) / totTok : 0;
+        if (shareF <= 0) continue;
+        const e = ensureRole(rs.role);
+        e.tok = addTok(e.tok, scaleTok(x.window, shareF));
+        if (totUsd > 0 && x.r.estimated.usd > 0) e.estUsd += x.r.estimated.usd * (x.window.usd / totUsd) * shareF;
+      }
+    }
+  }
   for (const s of spend.sessions.values()) {
     const g = gemIn(s.gem, sinceDay, untilDay);
     if (!g.total.turns) continue;
-    total = { turns: total.turns + g.total.turns, ms: total.ms + g.total.ms, ctx: total.ctx + g.total.ctx };
-    for (const [a, u] of Object.entries(g.byAccount)) {
-      const b = byAccount[a] ?? { turns: 0, ms: 0, ctx: 0 };
-      byAccount[a] = { turns: b.turns + u.turns, ms: b.ms + u.ms, ctx: b.ctx + u.ctx };
+    const e = ensureRole(s.role);
+    e.gem = addGemUse(e.gem, g.total);
+    for (const [acct, u] of Object.entries(g.byAccount)) {
+      const q = o.planQuota?.(acct, 'gemini');
+      const unit = q?.calibration?.unitsPerWeeklyPct;
+      if (unit && unit > 0) {
+        e.geminiWeeklyPct += gemEffectiveTokens(u) / unit;
+        e.hasGemCal = true;
+      }
     }
+  }
+  // Calibrated Claude weekly % per role (proportional to each account's calibration when available)
+  const plans: SpendPlanRow[] = [];
+  const claudeAccounts = accounts.filter((a) => !isAgyAccountLabel(a.account));
+  let totalCalibratedClaudeUsd = 0;
+  let totalCalibratedClaudePct = 0;
+  for (const a of claudeAccounts) {
+    const q = o.planQuota?.(a.account, 'claude');
+    const cal = q?.calibration;
+    const wPct = cal?.unitsPerWeeklyPct && cal.unitsPerWeeklyPct > 0 ? a.usd / cal.unitsPerWeeklyPct : undefined;
+    const fPct = cal?.unitsPerFiveHourPct && cal.unitsPerFiveHourPct > 0 ? a.usd / cal.unitsPerFiveHourPct : undefined;
+    if (wPct !== undefined) {
+      totalCalibratedClaudeUsd += a.usd;
+      totalCalibratedClaudePct += wPct;
+    }
+    plans.push({
+      account: a.account,
+      label: q?.label ?? a.account,
+      provider: 'claude',
+      usd: a.usd,
+      tokens: a.tokens,
+      ...(q?.weeklyPct !== undefined ? { weeklyPct: q.weeklyPct } : {}),
+      ...(q?.fiveHourPct !== undefined ? { fiveHourPct: q.fiveHourPct } : {}),
+      ...(q?.weeklyResetsAt ? { weeklyResetsAt: q.weeklyResetsAt } : {}),
+      ...(q?.fiveHourResetsAt ? { fiveHourResetsAt: q.fiveHourResetsAt } : {}),
+      ...(wPct !== undefined ? { windowWeeklyPct: Math.round(wPct * 10) / 10 } : {}),
+      ...(fPct !== undefined ? { windowFiveHourPct: Math.round(fPct * 10) / 10 } : {}),
+      ...(cal && cal.method !== 'none' ? { calibration: cal } : {}),
+      basis: wPct !== undefined ? 'calibrated' : 'measured',
+    });
+  }
+  for (const a of gemini?.bySignIn ?? []) {
+    const q = o.planQuota?.(a.account, 'gemini');
+    const cal = q?.calibration;
+    const eff = gemEffectiveTokens(a);
+    const wPct = cal?.unitsPerWeeklyPct && cal.unitsPerWeeklyPct > 0 ? eff / cal.unitsPerWeeklyPct : undefined;
+    const fPct = cal?.unitsPerFiveHourPct && cal.unitsPerFiveHourPct > 0 ? eff / cal.unitsPerFiveHourPct : undefined;
+    plans.push({
+      account: a.account,
+      label: q?.label ?? a.signIn ?? a.account,
+      provider: 'gemini',
+      usd: 0,
+      tokens: { in: a.in ?? 0, out: a.out ?? 0, cr: a.cr ?? 0, cw: 0, usd: 0 },
+      gemini: a,
+      ...(q?.weeklyPct !== undefined ? { weeklyPct: q.weeklyPct } : {}),
+      ...(q?.fiveHourPct !== undefined ? { fiveHourPct: q.fiveHourPct } : {}),
+      ...(q?.weeklyResetsAt ? { weeklyResetsAt: q.weeklyResetsAt } : {}),
+      ...(q?.fiveHourResetsAt ? { fiveHourResetsAt: q.fiveHourResetsAt } : {}),
+      ...(wPct !== undefined ? { windowWeeklyPct: Math.round(wPct * 10) / 10 } : {}),
+      ...(fPct !== undefined ? { windowFiveHourPct: Math.round(fPct * 10) / 10 } : {}),
+      ...(cal && cal.method !== 'none' ? { calibration: cal } : {}),
+      basis: wPct !== undefined ? 'calibrated' : gemBasis(a),
+    });
+  }
+  const avgClaudePctPerUsd = totalCalibratedClaudeUsd > 0 ? totalCalibratedClaudePct / totalCalibratedClaudeUsd : undefined;
+  const byRole: SpendRoleRow[] = (['worker', 'dispatcher', 'personal', 'ops', 'standing'] as const)
+    .filter((role) => roleMap.has(role))
+    .map((role) => {
+      const e = roleMap.get(role)!;
+      const hasGem = e.gem.turns > 0;
+      const cPct = avgClaudePctPerUsd && e.tok.usd > 0 ? Math.round(e.tok.usd * avgClaudePctPerUsd * 10) / 10 : undefined;
+      const gPct = e.hasGemCal ? Math.round(e.geminiWeeklyPct * 10) / 10 : undefined;
+      const basis: SpendBasis = cPct !== undefined || gPct !== undefined ? 'calibrated' : e.estUsd > 0.005 || (hasGem && gemBasis(e.gem) === 'estimated') ? 'estimated' : 'measured';
+      return {
+        role,
+        label: ROLE_LABELS[role],
+        usd: e.tok.usd,
+        tokens: e.tok,
+        ...(hasGem ? { gemini: e.gem } : {}),
+        ...(cPct !== undefined ? { claudeWeeklyPct: cPct } : {}),
+        ...(gPct !== undefined ? { geminiWeeklyPct: gPct } : {}),
+        basis,
+      };
+    })
+    .sort((a, b) => b.usd - a.usd || gemEffectiveTokens(b.gemini ?? zeroGem()) - gemEffectiveTokens(a.gemini ?? zeroGem()));
+
+  // By person & by project across all requests (Claude + Gemini)
+  const personMap = new Map<string, { tok: Tok; estUsd: number; gem: GemUse; reqs: number }>();
+  const projectMap = new Map<string, { tok: Tok; estUsd: number; gem: GemUse; reqs: number }>();
+  const seenReqIds = new Set<string>();
+  const addDim = (map: Map<string, { tok: Tok; estUsd: number; gem: GemUse; reqs: number }>, key: string, tok: Tok, estUsd: number, gem: GemUse) => {
+    const cur = map.get(key) ?? { tok: zeroTok(), estUsd: 0, gem: zeroGem(), reqs: 0 };
+    cur.tok = addTok(cur.tok, tok);
+    cur.estUsd += estUsd;
+    if (gem.turns > 0) cur.gem = addGemUse(cur.gem, gem);
+    cur.reqs++;
+    map.set(key, cur);
+  };
+  for (const x of reqs) {
+    seenReqIds.add(x.r.id);
+    const g = gemIn(x.r.gem, sinceDay, untilDay).total;
+    const estUsd = x.r.total.usd > 0 ? (x.r.estimated.usd * x.window.usd) / x.r.total.usd : 0;
+    addDim(personMap, x.r.person || 'unassigned', x.window, estUsd, g);
+    addDim(projectMap, x.r.project || 'Final Factory', x.window, estUsd, g);
+  }
+  for (const r of spend.requests.values()) {
+    if (isBucket(r.id) || seenReqIds.has(r.id)) continue;
+    const g = gemIn(r.gem, sinceDay, untilDay).total;
+    if (!g.turns) continue;
+    addDim(personMap, r.person || 'unassigned', zeroTok(), 0, g);
+    addDim(projectMap, r.project || 'Final Factory', zeroTok(), 0, g);
+  }
+  const byPerson: SpendPersonRow[] = [...personMap]
+    .map(([person, v]) => ({
+      person,
+      usd: v.tok.usd,
+      tokens: v.tok,
+      ...(v.gem.turns > 0 ? { gemini: v.gem } : {}),
+      requests: v.reqs,
+      basis: (v.estUsd > 0.005 || (v.gem.turns > 0 && gemBasis(v.gem) === 'estimated') ? 'estimated' : 'measured') as SpendBasis,
+    }))
+    .sort((a, b) => b.usd - a.usd || gemEffectiveTokens(b.gemini ?? zeroGem()) - gemEffectiveTokens(a.gemini ?? zeroGem()));
+  const byProject: SpendProjectRow[] = [...projectMap]
+    .map(([project, v]) => ({
+      project,
+      usd: v.tok.usd,
+      tokens: v.tok,
+      ...(v.gem.turns > 0 ? { gemini: v.gem } : {}),
+      requests: v.reqs,
+      basis: (v.estUsd > 0.005 || (v.gem.turns > 0 && gemBasis(v.gem) === 'estimated') ? 'estimated' : 'measured') as SpendBasis,
+    }))
+    .sort((a, b) => b.usd - a.usd || gemEffectiveTokens(b.gemini ?? zeroGem()) - gemEffectiveTokens(a.gemini ?? zeroGem()));
+
+  return {
+    sinceDay,
+    untilDay,
+    total,
+    estimated,
+    models,
+    accounts,
+    top,
+    workers,
+    coordination,
+    topCoordination,
+    kinds,
+    where,
+    buckets,
+    measuredCats: measured,
+    ...(reread ? { reread } : {}),
+    ...(phases ? { phases } : {}),
+    ...(gemini ? { gemini } : {}),
+    ...(byRole.length ? { byRole } : {}),
+    ...(byPerson.length ? { byPerson } : {}),
+    ...(byProject.length ? { byProject } : {}),
+    ...(plans.length ? { plans } : {}),
+  };
+}
+
+const ROLE_NAME: Record<SpendRole, string> = {
+  worker: 'Workers',
+  dispatcher: 'Dispatcher',
+  personal: 'Personal orchestrators',
+  ops: 'Ops worker',
+  standing: 'Standing agents',
+};
+
+/** w9202 / w9226: the window's agy use: by sign-in, by role, and by request (ranked by effective per-call tokens). */
+function geminiInWindow(
+  spend: SpendStore,
+  sinceDay: string,
+  untilDay: string,
+  signIn: ((account: string) => string | undefined) | undefined,
+  planQuota: ReportOptions['planQuota'],
+  top: number,
+): SpendReport['gemini'] {
+  let total: GemUse = zeroGem();
+  const byAccount: Record<string, GemUse> = {};
+  const roleGem = new Map<SpendRole, { g: GemUse; wPct: number; hasCal: boolean }>();
+  for (const s of spend.sessions.values()) {
+    const g = gemIn(s.gem, sinceDay, untilDay);
+    if (!g.total.turns) continue;
+    total = addGemUse(total, g.total);
+    const r = roleGem.get(s.role) ?? { g: zeroGem(), wPct: 0, hasCal: false };
+    r.g = addGemUse(r.g, g.total);
+    for (const [a, u] of Object.entries(g.byAccount)) {
+      byAccount[a] = addGemUse(byAccount[a] ?? zeroGem(), u);
+      const unit = planQuota?.(a, 'gemini')?.calibration?.unitsPerWeeklyPct;
+      if (unit && unit > 0) {
+        r.wPct += gemEffectiveTokens(u) / unit;
+        r.hasCal = true;
+      }
+    }
+    roleGem.set(s.role, r);
   }
   if (!total.turns) return undefined;
   const bySignIn = Object.entries(byAccount)
     .map(([account, g]) => {
       const name = signIn?.(account);
-      return { account, ...(name ? { signIn: name } : {}), ...g };
+      const q = planQuota?.(account, 'gemini');
+      const unit = q?.calibration?.unitsPerWeeklyPct;
+      const wPct = unit && unit > 0 ? Math.round((gemEffectiveTokens(g) / unit) * 10) / 10 : undefined;
+      return {
+        account,
+        ...(name ? { signIn: name } : {}),
+        ...(q?.weeklyPct !== undefined ? { weeklyPct: q.weeklyPct } : {}),
+        ...(q?.fiveHourPct !== undefined ? { fiveHourPct: q.fiveHourPct } : {}),
+        ...(wPct !== undefined ? { windowWeeklyPct: wPct } : {}),
+        ...(q?.calibration && q.calibration.method !== 'none' ? { calibration: q.calibration } : {}),
+        ...g,
+      };
     })
-    .sort((a, b) => b.ms - a.ms);
+    .sort((a, b) => gemEffectiveTokens(b) - gemEffectiveTokens(a) || b.ms - a.ms);
+  const byRole = [...roleGem]
+    .map(([role, v]) => ({
+      role,
+      label: ROLE_NAME[role],
+      ...(v.hasCal ? { windowWeeklyPct: Math.round(v.wPct * 10) / 10 } : {}),
+      ...v.g,
+    }))
+    .sort((a, b) => gemEffectiveTokens(b) - gemEffectiveTokens(a) || b.ms - a.ms);
   const byRequest = [...spend.requests.values()]
     .flatMap((r) => {
-      const g = gemIn(r.gem, sinceDay, untilDay).total;
-      return g.turns ? [{ id: r.id, title: r.title, ...g }] : [];
+      const g = gemIn(r.gem, sinceDay, untilDay);
+      if (!g.total.turns) return [];
+      let wPct = 0;
+      let hasCal = false;
+      for (const [acct, u] of Object.entries(g.byAccount)) {
+        const unit = planQuota?.(acct, 'gemini')?.calibration?.unitsPerWeeklyPct;
+        if (unit && unit > 0) {
+          wPct += gemEffectiveTokens(u) / unit;
+          hasCal = true;
+        }
+      }
+      return [{ id: r.id, title: r.title, ...(r.person ? { person: r.person } : {}), ...(r.project ? { project: r.project } : {}), ...(hasCal ? { windowWeeklyPct: Math.round(wPct * 10) / 10 } : {}), ...g.total }];
     })
-    .sort((a, b) => b.ms - a.ms)
+    .sort((a, b) => gemEffectiveTokens(b) - gemEffectiveTokens(a) || b.ms - a.ms)
     .slice(0, Math.max(1, top));
-  return { total, bySignIn, byRequest };
+  return { total, basis: gemBasis(total), bySignIn, byRole, byRequest };
 }
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
@@ -1662,12 +2124,61 @@ export function renderReport(r: SpendReport): string {
     for (const m of r.phases.machines) lines.push(`- ${m.machine}: ${phaseLine(m)}`);
     for (const q of r.phases.requests) lines.push(`- ${q.id} "${q.title.slice(0, 60)}": ${phaseLine(q)}`);
   } else lines.push('', 'No phase readings yet in this window: they come from agents that run the w2018 code.');
+  if (r.byRole?.length) {
+    lines.push('', 'By role across all models (Claude + Gemini):');
+    const totalGemEff = r.byRole.reduce((a, x) => a + gemEffectiveTokens(x.gemini ?? zeroGem()), 0);
+    for (const row of r.byRole) {
+      const claudePart = row.usd > 0.005 ? `Claude ${fmtUsd(row.usd)} (${pct(r.total.usd ? row.usd / r.total.usd : 0)}${row.claudeWeeklyPct !== undefined ? `, ~${row.claudeWeeklyPct}% weekly plan [calibrated]` : ''})` : '';
+      const gemEff = gemEffectiveTokens(row.gemini ?? zeroGem());
+      const gemPart = row.gemini?.turns ? `Gemini ${gemLine(row.gemini)} (${pct(totalGemEff > 0 ? gemEff / totalGemEff : 0)} share${row.geminiWeeklyPct !== undefined ? `, ~${row.geminiWeeklyPct}% weekly plan [calibrated]` : ''})` : '';
+      lines.push(`- ${row.label}: ${[claudePart, gemPart].filter(Boolean).join(' | ')} [${row.basis}]`);
+    }
+  }
+  if (r.plans?.length) {
+    lines.push('', 'By plan / account (live quota [measured], window share [calibrated] when fitted):');
+    for (const p of r.plans) {
+      const live = [p.weeklyPct !== undefined ? `weekly ${Math.round(p.weeklyPct)}% used [measured]` : '', p.fiveHourPct !== undefined ? `5h ${Math.round(p.fiveHourPct)}% used [measured]` : ''].filter(Boolean).join(', ');
+      const win = [p.windowWeeklyPct !== undefined ? `window ~${p.windowWeeklyPct}% of weekly [calibrated]` : '', p.windowFiveHourPct !== undefined ? `~${p.windowFiveHourPct}% of 5h [calibrated]` : ''].filter(Boolean).join(', ');
+      const cal = p.calibration ? `; ${formatCalibration(p.calibration, p.provider)}` : '';
+      const usage = p.provider === 'claude' ? `${fmtUsd(p.usd)} (${pct(r.total.usd ? p.usd / r.total.usd : 0)})` : gemLine(p.gemini ?? zeroGem());
+      lines.push(`- ${p.label} (${p.provider}): ${usage}${win ? ` · ${win}` : ''}${live ? ` · live: ${live}` : ''}${cal}`);
+    }
+  }
+  if (r.byPerson?.length) {
+    lines.push('', 'By person (requests in window, Claude + Gemini):');
+    for (const p of r.byPerson.slice(0, 12)) {
+      const parts = [p.usd > 0.005 ? `Claude ${fmtUsd(p.usd)}` : '', p.gemini?.turns ? `Gemini ${gemLine(p.gemini)}` : ''].filter(Boolean);
+      lines.push(`- ${p.person}: ${parts.join(' | ')} over ${p.requests} request(s) [${p.basis}]`);
+    }
+  }
+  if (r.byProject?.length) {
+    lines.push('', 'By project (requests in window, Claude + Gemini):');
+    for (const p of r.byProject) {
+      const parts = [p.usd > 0.005 ? `Claude ${fmtUsd(p.usd)}` : '', p.gemini?.turns ? `Gemini ${gemLine(p.gemini)}` : ''].filter(Boolean);
+      lines.push(`- ${p.project}: ${parts.join(' | ')} over ${p.requests} request(s) [${p.basis}]`);
+    }
+  }
   if (r.gemini) {
     lines.push('', `Gemini (agy), not in the dollars above: ${gemLine(r.gemini.total)}. ${GEMINI_NOTE}`);
     lines.push('By sign-in:');
-    for (const a of r.gemini.bySignIn) lines.push(`- ${a.signIn ?? a.account}${a.signIn ? ` (${a.account})` : ''}: ${gemLine(a)}`);
-    lines.push(`By request (a turn naming several is split evenly), top ${r.gemini.byRequest.length} by turn time:`);
-    for (const q of r.gemini.byRequest) lines.push(`- ${q.id} "${q.title.slice(0, 70)}": ${gemLine(q)}`);
+    for (const a of r.gemini.bySignIn) {
+      const cal = a.calibration ? ` (${formatCalibration(a.calibration, 'gemini')})` : '';
+      const pctPlan = a.windowWeeklyPct !== undefined ? `, ~${a.windowWeeklyPct}% of weekly plan [calibrated]` : '';
+      lines.push(`- ${a.signIn ?? a.account}${a.signIn ? ` (${a.account})` : ''}: ${gemLine(a)}${pctPlan}${cal}`);
+    }
+    if (r.gemini.byRole?.length) {
+      const totEff = r.gemini.byRole.reduce((x, y) => x + gemEffectiveTokens(y), 0);
+      lines.push('By role (Gemini):');
+      for (const rl of r.gemini.byRole) {
+        const share = totEff > 0 ? pct(gemEffectiveTokens(rl) / totEff) : '0%';
+        lines.push(`- ${rl.label}: ${gemLine(rl)} (${share}${rl.windowWeeklyPct !== undefined ? `, ~${rl.windowWeeklyPct}% weekly plan [calibrated]` : ''})`);
+      }
+    }
+    lines.push(`By request (a turn naming several is split evenly), top ${r.gemini.byRequest.length} by effective tokens:`);
+    for (const q of r.gemini.byRequest) {
+      const pctPlan = q.windowWeeklyPct !== undefined ? `, ~${q.windowWeeklyPct}% weekly [calibrated]` : '';
+      lines.push(`- ${q.id} "${q.title.slice(0, 70)}"${q.project ? ` [${q.project}]` : ''}: ${gemLine(q)}${pctPlan}`);
+    }
   }
   return lines.join('\n');
 }

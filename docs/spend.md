@@ -338,6 +338,14 @@ agy does keep its own per-call token counts in its home (`~/.gemini/antigravity-
 `gen_metadata`, per third-party write-ups: codeburn's and agent-walker's agy docs), but no running agy home could be read to
 verify that format when this was written (a worker's agy home is a temporary folder removed at its end), so it is not read.
 
+### Gemini (agy) per-call usage, quota calibration, and unified reporting (w9226)
+
+`agyQuery` (`server/agyQuery.ts`) now reads exact per-call Gemini token counts from `agy`'s own conversation SQLite database (`<home>/.gemini/antigravity-cli/conversations/<sessionId>.db`, table `gen_metadata`, protobuf fields `1.4.2` uncached input, `1.4.5` cache read, `1.4.3` total output = `1.4.9` thinking + `1.4.10` response, `1.19` model id; verified live on `agy` 1.5.23). When the DB is absent or unreadable, it falls back to summing ACP `usage_update.used` across every model step in the turn and estimating output tokens from written text, thinking, and tool-call input characters (`OUTPUT_TOKENS_PER_CHAR`), labelled `estimated`.
+
+Every `agy` turn records its sign-in (`Antigravity sign-in <name>` or `account agy:<fingerprint>`, resolved by `AgyAccounts.signInOf`). `QuotaCalibrationStore` (`server/quotaCalibration.ts`, persisted to `data/quota-history.json` for 14 days) records every `agy usage` check and Claude `UsageTracker` poll, fits usage units per 1% of weekly and 5-hour quota across busy stretches (`Δpct >= 1%` in the same reset window), and computes MAE/MAPE calibration error (falling back to current-window calibration when `< 1` stretch exists). Standalone Claude SDK calls (`MasterRouter` and `BugThreadWatch`'s `sdkJudge`) are recorded via `SpendStore.recordSystem`.
+
+`spend_report` and the Spend dashboard (`web/src/components/Spend.tsx`) present one unified view across all models and plans: by model, by plan/account (live quota `measured`, window `% of plan` `calibrated` with error), by role (`worker`, `dispatcher`, `personal`, `ops`, `standing`), by person, by project (`Final Factory`, `FFU`, `FF Factory`), and by request, with every figure labelled `measured`, `calibrated`, or `estimated`. `backfillGemini` v2 (`gemV = 2`) re-reads transcripts to count multi-call worker steps, estimate per-call context & output tokens, and resolve previously unrecorded sign-ins.
+
 ### Audit findings (w1209, 2026-10-13; measured = from the portal's `spend_report` on 3c98743 or its journal, estimated = said so)
 
 | # | Finding | $ | Where | Fixed |

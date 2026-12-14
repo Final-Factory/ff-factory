@@ -66,6 +66,8 @@ export interface AgyDeps {
   changed?: () => void;
   /** w9097: how often each sign-in is checked, read afresh: the Claude accounts' poll interval (UsageTracker.interval). */
   checkEveryMs?: () => number;
+  /** w9226: called whenever `agy usage` returns a Gemini quota reading, so QuotaCalibration can record the time series. */
+  onQuota?: (sample: { at: string; name: string; fingerprint: string; weeklyPct?: number; weeklyResetsAt?: string; fiveHourPct?: number; fiveHourResetsAt?: string }) => void;
   fetch?: (url: string) => Promise<{
     ok: boolean;
     status: number;
@@ -537,14 +539,19 @@ export class AgyAccounts {
   }
 
   /**
-   * w9202: the sign-in a spend account key names (`account agy:<fingerprint>`, server/usage.ts accountKeyOf), by its vault
-   * entry's fingerprint now or before a sign-in again, with its last check. Nothing that names the Google account.
+   * w9202 / w9226: the sign-in a spend account key names (`account agy:<fingerprint>`, `Antigravity sign-in <name> (...)`,
+   * or a bare sign-in name), by its vault entry's fingerprint now or before a refresh, or by entry name. Nothing that names
+   * the Google account.
    */
   signInOf(account: string): AgyAccountHealth | undefined {
-    const fp = account.replace(/^account /, "").replace(/^agy:/, "");
-    if (!fp || fp === account) return undefined;
     const all = this.list();
-    return all.find((h) => h.fingerprint === fp || this.prints.get(h.name)?.has(fp));
+    const named = /^Antigravity sign-in ([a-z0-9._-]+)/i.exec(account)?.[1];
+    if (named) return all.find((h) => h.name.toLowerCase() === named.toLowerCase());
+    const fp = account.replace(/^account /, "").replace(/^agy:/, "");
+    if (fp && fp !== account) {
+      return all.find((h) => h.fingerprint === fp || this.prints.get(h.name)?.has(fp));
+    }
+    return all.find((h) => h.name.toLowerCase() === account.toLowerCase());
   }
 
   private base(e: VaultEntryMeta): AgyAccountHealth {
@@ -649,7 +656,19 @@ export class AgyAccounts {
         .filter(Boolean);
       h.usage = lines.slice(0, 20);
       const quota = parseAgyUsage(h.usage);
-      if (quota.length) h.quota = quota;
+      if (quota.length) {
+        h.quota = quota;
+        const gem = quota.find((g) => /gemini/i.test(g.group)) ?? quota[0];
+        if (gem && (gem.weekly || gem.fiveHour)) {
+          this.d.onQuota?.({
+            at: new Date(h.checkedAt).toISOString(),
+            name: entry.name,
+            fingerprint: entry.fingerprint,
+            ...(gem.weekly ? { weeklyPct: gem.weekly.percent, ...(gem.weekly.resetsAt ? { weeklyResetsAt: gem.weekly.resetsAt } : {}) } : {}),
+            ...(gem.fiveHour ? { fiveHourPct: gem.fiveHour.percent, ...(gem.fiveHour.resetsAt ? { fiveHourResetsAt: gem.fiveHour.resetsAt } : {}) } : {}),
+          });
+        }
+      }
       if (u.code !== 0 || /sign in|not logged|not signed/i.test(u.out)) {
         h.error = `agy usage: ${lines.slice(-2).join(" ").slice(0, 200) || `exit ${u.code}`}`;
         return h;
