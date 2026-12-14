@@ -19,6 +19,7 @@ import { fencedDenyTcpText } from './compileCachePorts.ts';
 import { sessionIdOf } from '../server/workerFence.ts';
 import { TRANSCRIPTS, finishNewTranscripts, linkTranscripts, ownTranscriptArgs } from './transcriptLock.ts';
 import type { SlotScope } from './slotFence.ts';
+import { markFencedSpawner } from '../server/agyQuery.ts';
 
 /** The launcher beside this file. */
 export const FF_LANDLOCK = path.join(import.meta.dirname, 'ff-landlock.py');
@@ -219,7 +220,7 @@ export function slotClaudeArgs(c: { sandbox: string; claudeHome: string; claudeD
 
 export function writeLockSpawner(args: string[], o: { python?: string; script?: string; transcripts?: string; log?: (line: string) => void; slotClaude?: { sandbox: string; claudeHome: string; claudeDir: string } } = {}) {
   const log = o.log ?? ((l: string) => console.warn(l));
-  return (s: SpawnOptions): SpawnedProcess => {
+  return markFencedSpawner((s: SpawnOptions): SpawnedProcess => {
     const display = pathDisplay(s.env.DISPLAY);
     const own = o.transcripts ? transcriptRules(o.transcripts, s, log) : undefined;
     const lockArgs = o.slotClaude ? [...args, ...slotClaudeArgs(o.slotClaude, s.env.CLAUDE_CONFIG_DIR, log)] : args;
@@ -248,7 +249,7 @@ export function writeLockSpawner(args: string[], o: { python?: string; script?: 
       });
     }
     return child as unknown as SpawnedProcess;
-  };
+  });
 }
 
 /**

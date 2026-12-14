@@ -62,6 +62,22 @@ export function isAgyEnv(env: Record<string, string | undefined> | undefined): b
   return !!env?.[AGY_BUNDLE_ENV];
 }
 
+/**
+ * w9154: marks a `spawnClaudeCodeProcess` wrapper (macOS `fenceSpawner`, Linux `writeLockSpawner`) that runs any command
+ * inside the OS worker fence, so `agyQuery` spawns `agy acp` through it too. Claude-only spawners (`agentSpawner`,
+ * `opsSpawner`, `tokenPipeSpawner`, Windows `lowTranscriptSpawner`) do not carry this mark: they speak Claude Code's
+ * protocol or launch `claude` over a socket, while Windows `agy` is fenced by its Low-integrity copy (`FF_AGY_PATH`, w9149).
+ */
+export const FENCED_COMMAND_SPAWNER = Symbol.for('ff.fencedCommandSpawner');
+
+export function markFencedSpawner<T extends (...args: never[]) => unknown>(fn: T): T {
+  return Object.assign(fn, { [FENCED_COMMAND_SPAWNER]: true });
+}
+
+export function isFencedSpawner(fn: unknown): boolean {
+  return typeof fn === 'function' && !!(fn as { [FENCED_COMMAND_SPAWNER]?: boolean })[FENCED_COMMAND_SPAWNER];
+}
+
 type Json = Record<string, unknown>;
 
 /** One JSON-RPC peer over a child's stdio, newline-delimited (ACP's stdio transport). */
@@ -596,8 +612,16 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       writePluginBridge(path.join(home, '.gemini'), marketplacePluginLists(env));
       const agy = env[AGY_PATH_ENV] || 'agy';
       const runEnv = agyRunEnv(env, home);
-      const sp = deps.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: 'pipe', windowsHide: true }));
-      proc = sp(agy, agyArgs(home), { cwd, env: runEnv });
+      const args = agyArgs(home);
+      // w9154: on Linux and macOS, sandbox workers carry the OS-fenced launcher (`writeLockSpawner` / `fenceSpawner`) in
+      // `options.spawnClaudeCodeProcess`; run `agy acp` through it so Gemini workers stay inside the same per-slot fence
+      // as Claude workers. Claude-only spawners (hub sockets, Windows transcript labels) are not marked and stay bypassed.
+      const fenced = !deps.spawn && isFencedSpawner(options?.spawnClaudeCodeProcess) ? options!.spawnClaudeCodeProcess! : undefined;
+      proc = deps.spawn
+        ? deps.spawn(agy, args, { cwd, env: runEnv })
+        : fenced
+          ? (fenced({ command: agy, args, cwd, env: runEnv, signal: abort.signal }) as unknown as ChildProcess)
+          : nodeSpawn(agy, args, { cwd, env: runEnv, stdio: 'pipe', windowsHide: true });
       const r = new Rpc(proc);
       rpc = r;
       let errTail = '';
@@ -607,7 +631,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         r.failAll(e);
         push({ error: e });
       });
-      proc.on('error', (e) => push({ error: e }));
+      proc.on('error', (e) => {
+        r.failAll(e);
+        push({ error: e });
+      });
       r.onNotify = (method, params) => {
         if (method === 'session/update' && (!sessionId || params.sessionId === sessionId)) onUpdate((params.update ?? {}) as Json);
       };
