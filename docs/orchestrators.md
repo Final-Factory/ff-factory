@@ -3200,12 +3200,18 @@ A timer is a standing job (`server/timers.ts`):
   message does not touch a timer (it still cancels `wake_me`); a timer stops only by `cancel_timer`, a pause, its `until`,
   its `max_fires`, its one fire, or its person in the UI. "New conversation" keeps them: they move to the new session
   (`Timers.rehome`).
-- **Firing.** A tick every 30 s marks each due timer and moves it on. The fire is delivered as the harness's message,
+- **Firing and batching (w9225).** A tick every 30 s marks each due timer and moves it on. The fire is delivered as the harness's message,
   `[timer <id> "<title>"] <note>`, waking the orchestrator when it is idle; mid-turn, it waits for the turn's end
-  (`turnEnd`) and is never dropped. Timers due together go in one message. A fire that comes while one still waits joins
-  it ("fired 3 times since it was last delivered"). What came due while FF Factory was down goes once at startup, with
-  the count ("5 fire(s) missed while FF Factory was down"), and the next fire is set from now, not a burst. With
-  `skip_if_busy`, a fire during a turn is skipped instead.
+  (`turnEnd`) and is never dropped. Timers due together go in one message. In addition, recurring timers of 60 min or
+  more that come due while another active timer of the same orchestrator (and same person, for ops-worker) is due within
+  the batching window (45 min, capped at 25% of the waiting timer's own period) hold briefly until that sibling fires so
+  both go in one turn carrying every timer's note — without altering anyone's timer schedule. One-shot (`at`) timers,
+  sub-hourly polls, startup catch-ups and budget-held fires never wait (though a recurring timer due shortly before a
+  one-shot timer will ride with it). `set_timer` and `list_timers` also surface overlapping or close-firing active timers
+  so orchestrators merge them (`update_timer` + `cancel_timer`) instead of adding duplicates. A fire that comes while one
+  still waits joins it ("fired 3 times since it was last delivered"). What came due while FF Factory was down goes once at
+  startup, with the count ("5 fire(s) missed while FF Factory was down"), and the next fire is set from now, not a burst.
+  With `skip_if_busy`, a fire during a turn is skipped instead.
 - **Caps, and why.** 20 active timers per orchestrator (standing jobs are a handful; more is a loop). Every N minutes
   at least 5 (anything faster belongs in code, not a model's turn). 96 timer messages per orchestrator in any 24 hours,
   one every 15 minutes all day: messages are turns, which is what costs tokens, and coalescing means one message per

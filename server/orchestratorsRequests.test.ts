@@ -333,6 +333,34 @@ test('w362: set_timer, list_timers, update_timer, cancel_timer are each orchestr
   assert.equal(agents.timers.list(o.personalFor(BEN).info.id).length, 1, 'still only Ben\'s own (ended) one');
 });
 
+test('w9225: set_timer and list_timers surface overlapping timers for every person across multiple projects', async (t) => {
+  // Two independent project instances (Final Factory & Wingman), each with two people (Ben & Lothsahn).
+  const proj1 = setup(t);
+  const proj2 = setup(t);
+  for (const [label, env] of [['Project 1', proj1], ['Project 2', proj2]] as const) {
+    for (const person of [BEN, LOTH]) {
+      const orch = env.chat(person);
+      const first = await env.call(orch.info, 'set_timer', {
+        title: 'FFBox desync PR scan',
+        note: 'Check FFBox for new desync PRs.',
+        schedule: { every_minutes: 240 },
+      });
+      assert.equal(first.isError, false, `${label} ${person.userId}: ${first.text}`);
+      assert.doesNotMatch(first.text, /overlaps existing timer/, 'first timer has no overlap');
+      const second = await env.call(orch.info, 'set_timer', {
+        title: 'Desync backlog watch',
+        note: 'Check FFBox desync backlog.',
+        schedule: { every_minutes: 240 },
+      });
+      assert.equal(second.isError, false, `${label} ${person.userId}: ${second.text}`);
+      assert.match(second.text, /overlaps existing timer\(s\):.*FFBox desync PR scan/, `${label} ${person.userId}: set_timer flags overlap`);
+      assert.match(second.text, /update_timer \+ cancel_timer/);
+      const listed = await env.call(orch.info, 'list_timers', {});
+      assert.match(listed.text, /Possible overlaps \(consider merging with update_timer \+ cancel_timer/, `${label} ${person.userId}: list_timers flags overlap`);
+    }
+  }
+});
+
 test('w362: a timer\'s turn carries no one\'s authority: a person-only tool refuses it', async (t) => {
   const { agents, store, dispatcher, call } = await setupOnMachine(t);
   const d = dispatcher();
