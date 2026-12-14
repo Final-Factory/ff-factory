@@ -303,8 +303,8 @@ test('w2785: a token at its own weekly cap (vault-ben-3 at 90%) gets no new work
   const limits = poolLimits({ vault: { pool: { weeklyCapPercent: { 'vault-ben-3': 90 } } } });
   const capped: VaultContext = { ...ctx, limits: () => limits };
   const resume = (sid: string) => machineRunEnv({ machines: [] } as never, { id: 'lothdesktop' } as never, { role: 'workers', requestedBy: { userId: 'ben', displayName: 'Ben' }, sessionId: sid }, capped);
-  // Under its cap vault-ben-3 serves as before (its weekly window resets first, so the pick takes it).
-  on(B2, usage(0, 40, 4));
+  // Under its cap vault-ben-3 serves as before (higher weighted score than vault-ben-2, so the pick takes it).
+  on(B2, usage(0, 92, 5));
   on(B3, usage(0, 89.9, 2));
   assert.match(resume('w-cap').account, /vault-ben-3/, 'below the cap: no change');
   // At the cap: no new work, and the worker that ran on it resumes on vault-ben-2.
