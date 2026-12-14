@@ -1,4 +1,5 @@
 import { PORTAL_REPO } from '../shared/portalWork.ts';
+import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, type AutoDispatchAssessContext, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { agentOthersLine } from './machineCensus.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
@@ -945,6 +946,8 @@ export class Agents {
   readonly identity: Identity;
   /** People's own orchestrators, the dispatcher and the work ledger (docs/orchestrators.md). */
   readonly orchestrators: Orchestrators;
+  /** Deterministic dispatcher (w9223, server/autoDispatch.ts): shadow comparison & live auto-dispatch. */
+  readonly autoDispatch = new AutoDispatchTracker();
   /** The one orchestration worker in the portal VM (w597, server/opsWorker.ts, docs/ops-worker.md). */
   readonly ops: OpsWorker;
   /** Sandboxes not held for workers that resume much later, and placing them again when they do (w640). */
@@ -1294,6 +1297,8 @@ export class Agents {
       holdMachine: (a, by, workId) => this.holdMachine(a, by, workId),
       holdReadback: (machine) => this.holdReadbackOf(machine),
       spendHoldAsk: (workId) => this.spendHoldAskIfInForce(workId),
+      autoDispatch: this.autoDispatch,
+      autoAssessAndRun: (w, trigger) => this.assessAndRunAutoDispatch(w, trigger),
       cfg,
       store,
       sessions,
@@ -1566,7 +1571,12 @@ export class Agents {
     // A compaction's end (w1469: workers compact by themselves too) is no report: its text is the last one again.
     sessions.events.on('turnEnd', (s: SessionHandle, text: string, meta?: TurnEndMeta) => !meta?.compaction && this.onWorkerTurnEnd(s, text));
     // A timer that fired while its orchestrator was mid-turn is delivered when that turn ends (server/timers.ts).
-    sessions.events.on('turnEnd', (s: SessionHandle) => (s.info.kind === 'orchestrator' || s.info.kind === 'ops') && this.timers.turnEnded(s.info.id));
+    sessions.events.on('turnEnd', (s: SessionHandle) => {
+      if (s.info.kind === 'orchestrator' || s.info.kind === 'ops') this.timers.turnEnded(s.info.id);
+      if (this.orchestrators.isDispatcher(s.info) && autoDispatchMode(this.cfg.orchestrator.autoDispatch) === 'shadow') {
+        this.autoDispatch.observeDispatcherTurnEnd();
+      }
+    });
     // A worker of an open request failing (a sandbox that never came up, a crash) is news for the dispatcher.
     bus.on('event', (e) => e.type === 'session' && this.orchestrators.workerStatus(e.session));
     sessions.events.on('ended', (s: SessionHandle) => this.onAgentEnded(s));
@@ -9477,271 +9487,19 @@ A report is for a person who asked for one, and people want very few. File one w
             branch: z.string().optional().describe("Start on a MOVED request's pushed branch, switched while you go on."),
           },
           wrap(async (a) => {
-            if (a.work_id && ctx.role !== 'dispatcher') throw new Error(WORK_ID_ONLY);
-            if (a.branch?.trim()) {
-              if (ctx.role !== 'dispatcher') throw new Error('branch is for the dispatcher: switch_branch the sandbox first');
-              if (a.extra_agent || ((a.work_id ? this.orchestrators.requireWork(a.work_id).needs : undefined) === 'agent')) throw new Error('branch is for game work in a FREE sandbox: a worker on an agent seat works in its own clone, and the sandbox is not switched for it');
-              if (a.pair_sandboxes?.length) throw new Error('branch is not for a pair run: switch_branch its legs first');
-            }
-            const w = a.work_id ? this.orchestrators.requireWork(a.work_id) : undefined;
-            const needs: NeedKind = w?.needs ?? 'game';
-            // w5924: work that needs only an agent slot starts in a new light agent folder on the computer named, not in a
-            // game sandbox, wherever its daemon makes them (the sandbox named only says which computer).
-            const lightOn = needs === 'agent' && !a.extra_agent && !w?.pair && !a.pair_sandboxes?.length ? this.lightTarget(a.sandbox, a.machine) : undefined;
-            // w6931: a FREE game sandbox named is where the dispatcher means to place it, never only which computer: agent-only work
-            // there is refused with the way to each place, not moved to a light folder unsaid (w5403: three starts named the free
-            // lothlaptop/slot1 and each landed in a new light folder, where its Unity checks could not run). Game work never
-            // starts in a light folder.
-            const namedFor = this.namedSandbox(a.sandbox, a.machine);
-            if (lightOn && namedFor && !isLight(namedFor.sb) && this.free(namedFor.sb, namedFor.machine)) throw new Error(agentInGameSandbox(w?.id, needsHow(w), `${namedFor.machine}/${namedFor.sb.id}`, namedFor.machine));
-            if (needs === 'game' && namedFor && isLight(namedFor.sb)) throw new Error(gameInLightFolder(w?.id, `${namedFor.machine}/${namedFor.sb.id}`));
-            const movedFrom = lightOn && namedFor && !isLight(namedFor.sb) ? `${namedFor.machine}/${namedFor.sb.id}` : undefined;
-            const override = a.override_duplicate?.trim().slice(0, 300);
-            if (w) {
-              const problem = startProblem(w);
-              if (problem) throw new Error(problem);
-              const gated = this.orchestrators.gateProblem(w, a.override_gate);
-              if (gated) throw new Error(gated);
-              const repeats = this.orchestrators.blockingOverlaps(w);
-              if (repeats.length && !override) {
-                throw new Error(
-                  `${w.id} may repeat work in flight: ${repeats.map(overlapLine).join('; ')}. Merge it into that request (decide_work merge), if it is the same work as what a worker is on, mark it so (decide_work link, then message_agent with work_id goes to that session), or pass override_duplicate saying what makes it different (it then starts its own session, w740).`,
-                );
-              }
-              // A crash request that looks like one a worker is on (w1827, lothsahn: "the orchestrator should look at the
-              // findings and see if they should be sent to the same worker"): a new worker needs what in FFBox's findings differs.
-              const working = (x: WorkItem) => x.sessionIds.some((id) => onRequest(x, id) && ['running', 'starting', 'waiting_permission', 'idle'].includes(this.store.sessions.get(id)?.status ?? 'stopped'));
-              const crashPeers = this.orchestrators.crashPeers(w).filter((x) => isOpen(x) && working(x));
-              if (crashPeers.length && !override) {
-                throw new Error(`${w.id} may be the same crash as ${crashPeers.map((x) => x.id).join(', ')}, which a worker is on.\n\n${this.orchestrators.crashPeersText(w, crashPeers)}`);
-              }
-              // w2548: a start under way (FF Factory's timed leg start, another start_agent) is refused even with an override.
-              const underWay = this.startUnderWay(w.id);
-              if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
-              const live = this.workersOn(w);
-              if (live.length && !override) {
-                throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}: send it there (message_agent with work_id), or pass override_duplicate saying why it needs another worker.`);
-              }
-            }
-            // w2010: workers start on the default model; another needs a reason, logged on the request (before any sandbox is touched).
-            // w8628: the person's own default model, when they picked one, replaces the orchestrator's pick.
-            // Work nobody asked for: the dispatcher's start with no request, on the system payer (its brief puts a restart or a
-            // stuck editor there), stays on Auto; decided once here and passed to startWorker, which does not work it out again.
-            const modelBy = actor(a.for_user, a.work_id).userId;
-            // w8744: work billed to a person (the system payer's start for nobody, vault.unattributed's payer) takes that
-            // person's own default model, as their own requests do.
-            const modelPerson = this.modelPersonFor(a.work_id, modelBy);
-            // w9100: a "small: <why>" start follows the person's small-task list, any other their Workers list.
-            const small = Agents.smallStart(a.model_reason);
-            const forcedModel = this.workerForcedModel(modelPerson, small);
-            const modelWho = modelPerson && this.identity.get(modelPerson)?.displayName || modelPerson;
-            const picked = workerModelChoice(this.cfg, a, from, forcedModel, modelWho);
-            // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
-            if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
-            if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
-            // Where it goes after what the request itself is (a repeat, a gate): w1607.
-            if (ctx.role === 'dispatcher' && !lightOn) this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
-            // w1945: a computer's last free sandbox is not taken from an older pair run that waits for it.
-            if (ctx.role === 'dispatcher' && needs === 'game' && !a.extra_agent) {
-              const hold = this.pairHoldProblem(this.newWorkOn(a.sandbox, a.machine), w);
-              if (hold) throw new Error(hold);
-              // w1995: nor from timed work Queued for a small computer, when other computers can take this.
-              const timedHold = this.timedHoldProblem(this.newWorkOn(a.sandbox, a.machine), w, !!w?.timedLeg || !!timedKind(needsTimed(w, a.prompt)));
-              if (timedHold) throw new Error(timedHold);
-            }
-            // w5860: nor, of any kind, the place an older or higher leg (w1863) waits for there: w5833's leg for biscuit lost
-            // four freed places in an hour to later work of its own priority, seat-only reviews among them.
             if (ctx.role === 'dispatcher') {
-              const on = this.machineOf(a.sandbox, a.machine);
-              const legHold = this.legHoldProblem(on, w, needs === 'game' || this.newWorkOn(a.sandbox, a.machine) ? 'sandbox' : 'seat');
-              if (legHold) throw new Error(legHold);
-            }
-            // w2544: a person named this computer for it: pinned there, so the timing order and later moves keep it there.
-            const pinOn = this.machineOf(a.sandbox, a.machine);
-            // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
-            // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
-            const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : { needs, title: '', brief: '', notes: [] }, a.prompt);
-            if (noBuild) throw new Error(`${workBarText(pinOn!, noBuild)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
-            if (a.pin_words?.trim()) {
-              if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');
-              this.orchestrators.pinByPerson(w, pinOn, a.pin_words);
-            }
-            // w3328: the dispatcher marks a clean-up request for this machine, so its low-disk gate lets the worker start.
-            if (a.disk_cleanup) {
-              if (!w || !pinOn) throw new Error('disk_cleanup goes with a work_id and a sandbox on the machine it cleans up');
-              this.orchestrators.markDiskCleanup(w, pinOn, 'the dispatcher');
-            }
-            // w2544: no new work on a computer away (offline or paused) past the grace, unless the request names it.
-            const awayNo = pinOn ? this.awayProblem(pinOn, w) : undefined;
-            if (awayNo) throw new Error(awayNo);
-            // w4868: work that draws a window never starts on a computer whose screen is locked (unfitWhy says the same).
-            const lockedNo = pinOn && w && needsWindow(w, a.prompt) ? windowLacks(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
-            if (lockedNo) throw new Error(`${w!.id} draws a window (a capture, a screenshot, play mode, the FFU client's window; read from its words, or decide_work window true) and ${lockedNo}: a window there draws no frames (w4868, lothsahn: "Only run work on m3 it can do with the screen locked"). Start it on a computer whose screen is unlocked, or leave it Queued (decide_work queue): it waits for one, never for a person. If it runs headless (batchmode, EditMode tests, code), say so with decide_work window false and start it here.`);
-            // w6311: a Linux reading is warn-only until LINUX_LOCK_ENFORCED; the portal log says what it would refuse.
-            const wouldNot = pinOn && w && needsWindow(w, a.prompt) ? linuxLockWarn(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
-            if (wouldNot) console.log(`${w!.id} on ${pinOn}: ${wouldNot}`);
-            // w3396: no new FFU (cargo) worker on a sandbox drive under 30 GB free; it stays Queued (unfitWhy says the same).
-            const cargoOn = ctx.role === 'dispatcher' && w && isCargoRepo(w.repo) && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
-            const cargoNo = cargoOn ? cargoShortOf(this.machines.diskRoom(cargoOn)?.freeBytes) : undefined;
-            if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
-            // w4553, w5197: an ffu row that would edit files other ffu work in flight edits starts all the same, told so.
-            let ffuShared: FfuClash[] = [];
-            if (ctx.role === 'dispatcher' && w && isCargoRepo(w.repo) && !a.disk_cleanup) {
-              ffuShared = await this.ffuShared(w, a.prompt);
-              // The paths its start prompt names count for the rows started after it (its brief is read again each time).
-              const named = expectedFiles(undefined, a.prompt, []);
-              if (named.length) {
-                w.ffuFiles = [...new Set([...(w.ffuFiles ?? []), ...named])].slice(0, 40);
-                this.store.putWork(w);
+              this.autoDispatch.observeModelToolCall('start_agent');
+              if (a.work_id && autoDispatchMode(this.cfg.orchestrator.autoDispatch) === 'shadow') {
+                this.autoDispatch.observeModelWorkAction({
+                  workId: a.work_id.trim().toLowerCase(),
+                  action: 'start',
+                  machine: this.machineOf(a.sandbox, a.machine),
+                  model: a.model,
+                  overrideDuplicate: a.override_duplicate,
+                });
               }
             }
-            // A computer reserved for higher work (w1643, placement.minPriority) takes no new work below its level.
-            const reserved = this.reservedProblem(this.machineOf(a.sandbox, a.machine), w);
-            if (reserved) throw new Error(reserved);
-            // Timed or exclusive-lock work pinned to a computer that takes none goes back to the caller (w1861, w1872).
-            const timedPin = this.timedPinProblem(this.machineOf(a.sandbox, a.machine), timedKind(needsTimed(w, a.prompt)));
-            if (timedPin) throw new Error(this.keepTimedBrief(w, a.prompt, timedPin));
-            // w2521: work that must run on one computer (its constraints: "must run on LothLaptop") starts there or nowhere.
-            const pinTarget = this.machineOf(a.sandbox, a.machine);
-            const pinNo = w && pinTarget ? pinRefusal(w.id, this.pinOf(w), pinTarget) : undefined;
-            if (pinNo) throw new Error(pinNo);
-            // w2168: timed work is placed by the timing order when it starts too: an idle small computer first, never a busy big one.
-            const timedOrder = a.extra_agent ? undefined : this.timedOrderProblem(this.machineOf(a.sandbox, a.machine), w, a.prompt);
-            if (timedOrder) throw new Error(this.keepTimedBrief(w, a.prompt, timedOrder));
-            // The title is the job (w575): "wNNN: <description>", checked before anything starts. Without a work_id the
-            // start is recorded as the next request, so its id is known now too.
-            if (ctx.role === 'dispatcher' && !a.title?.trim()) throw new Error(TITLE_HELP);
-            const nextId = `w${this.store.workSeq + 1}`;
-            if (a.title?.trim()) jobTitle(w?.id ?? nextId, a.title);
-            const requestedBy = actor(a.for_user, a.work_id);
-            const files = this.attachmentsFor(a.attachments, w);
-            // w7018: a machine alone for agent-only work, where its daemon makes no light folders yet (lothdesktop on an older
-            // daemon, 2026-11-29), was refused as "runs workers in sandboxes only" while the same call worked elsewhere: say why.
-            if (!lightOn && needs === 'agent' && !a.extra_agent && !a.sandbox?.trim() && a.machine?.trim()) {
-              const m = this.store.machines.get(a.machine.trim());
-              if (m && poolSettingsOf(m) && !this.machines.offersLight(m.id)) {
-                const free = gameSandboxes(m.sandboxes).filter((sb) => this.free(sb, m.id)).map((sb) => `${m.id}/${sb.id}`);
-                const lights = this.machines.list().filter((x) => x.id !== m.id && this.machines.offersLight(x.id)).map((x) => x.id);
-                throw new Error(noLightFolderRefusal(m.id, this.machines.isOnline(m.id), free, lights, w?.id));
-              }
-            }
-            if (lightOn) {
-              // w5924: the agent cap still holds as for any start (the send queue, the daemon's own count): a light folder adds no seats.
-              const made = await this.machines.createLightFolder(lightOn, w?.id ?? nextId);
-              a.sandbox = `${lightOn}/${made.id}`;
-              a.machine = undefined;
-            }
-            const newOn = lightOn ?? this.newWorkOn(a.sandbox, a.machine);
-            // Work that changes .github/workflows goes where its push is allowed (w1463): said in the note, by request, brief or prompt.
-            const workflows = changesWorkflows(`${w ? `${w.title}
-${w.brief}
-${w.repo ?? ''}
-` : ''}${a.prompt}`) ? { person: w ? personForWork(this.cfg, w) : requestedBy.userId } : undefined;
-            // Work that needs a Live view goes to placement.live first (w1600): said in the note, by request or prompt.
-            const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id, isCargoRepo(w?.repo) && !w?.pair);
-            // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
-            const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, isCargoRepo(w?.repo) && !w?.pair) : undefined;
-            // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
-            // that needs only an agent seat, nor under a worker there (w1607). branch (w5278): switched to that one instead.
-            // w2548: the request is held from here until its worker is linked, and checked again after the wait in the same
-            // run as the start, so FF Factory's timed leg start (or another start_agent) cannot start it alongside.
-            const agentSeat = !!a.extra_agent || needs === 'agent';
-            const switchTo = a.branch?.trim() ? { branch: a.branch.trim() } : undefined;
-            if (w) this.agentStarting.set(w.id, newOn ?? a.sandbox ?? '?');
-            let plan: ReturnType<Agents['planForNewWork']>;
-            try {
-              plan = this.planForNewWork(a.sandbox, a.machine, w?.id ?? nextId, w?.source, agentSeat, switchTo);
-            } catch (e) {
-              if (w) this.agentStarting.delete(w.id);
-              throw e;
-            }
-            const finish = (handed: { note: string; branch?: string }): string => {
-              if (w) {
-                const underWay = this.startUnderWay(w.id, 'agent');
-                if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
-                const live = this.workersOn(this.store.work.get(w.id) ?? w);
-                if (live.length && !override) throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}, started while this start_agent waited for its sandbox: send it there (message_agent with work_id).`);
-              }
-              if (ctx.role === 'dispatcher') this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
-              // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
-              // The request as filed goes with every brief (w496), then the intake rules and the PR line.
-              const prompt = `${a.prompt}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}`;
-              // w8888: a model that only follows the person's default is left to startWorker, which reads it live: the default
-              // read above can be a minute old by now (w8872 started on fable at 09:04:31Z on 2026-12-07, 23 s after lothsahn
-              // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
-              const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? (picked.asked ? forcedModel : undefined), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
-              const modelNote = picked.model || picked.asked ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small), modelWho);
-              const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
-              if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
-              if (newOn) this.lastPlaced = newOn;
-              if (placedLog) console.log(placedLog);
-              let item = '';
-              if (w) {
-                const why = override ? ` (not a repeat: ${override})` : '';
-                this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate });
-                this.failedStarts.delete(w.id); // w6432: started now, it holds no sandbox as a failed start any more
-                item = ` for ${w.id}; ${names(w.requesters)}'s orchestrator is told`;
-                if (ffuShared.length) this.tellFfuShared(w, ffuShared);
-              } else {
-                const id =
-                  ctx.role === 'dispatcher'
-                    ? this.orchestrators.recordDirectStart(s.info, a.prompt, requestedBy, `${where}${modelNote}`)
-                    : this.orchestrators.recordStart(s.info, a.prompt, requestedBy, `started over /mcp for ${requestedBy.displayName}: worker ${s.info.id} ${where}`, from === 'human');
-                this.sessions.setTitle(s.info.id, jobTitle(id, a.title ?? s.info.title, { clip: true }));
-                item = `; recorded in the ledger as ${id}`;
-              }
-              const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
-              const shared = ffuShared.length ? ` It may edit files other ffu work in flight edits (w5197): ${ffuShared.map(clashLine).join('; ')}; it was told, and so was each of those requests' worker: the later pull request merges origin/main in and resolves the conflicts (only on a conflict).` : '';
-              const lightNote = movedFrom ? ` It is in a new light agent folder, not in ${movedFrom} (not free): ${w ? `${w.id} needs` : 'work without a request needs'} an agent slot only${w ? ` (${needsHow(w)})` : ''}, so it has no editor, no slot player and no game tree there (w5924, w6931). If it needs them, stop_agent it, mark it needs game (decide_work seat "game") and start it in a FREE game sandbox.` : '';
-              return `Started agent ${s.info.id} "${s.info.title}" ${where}${modelNote || ` on ${s.info.model ?? autoWorkerModel(this.cfg)}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
-            };
-            if (!plan.pending) {
-              // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
-              try {
-                await null;
-                await null;
-                return finish(plan);
-              } finally {
-                if (w) this.agentStarting.delete(w.id);
-              }
-            }
-            if (ctx.role !== 'dispatcher') {
-              try {
-                return finish(await plan.pending);
-              } finally {
-                if (w) this.agentStarting.delete(w.id);
-              }
-            }
-            // w5278: the dispatcher does not wait for the switch (20 to 43 s on BEAST, measured in w5222): the worker starts
-            // when it is done, and a start that fails says so in a message. The request and the sandbox stay held meanwhile.
-            const label = w?.id ?? 'the agent';
-            const tgt = this.target(a.sandbox, a.machine);
-            const at = tgt.machineSandbox ? `${tgt.machine}/${tgt.machineSandbox}` : (a.sandbox ?? '?');
-            const failed = (e: unknown) => {
-              const why = (e as Error)?.message ?? String(e);
-              console.log(`start_agent (w5278): ${label} in ${at} did not start: ${why}`);
-              if (w && tgt.machine) this.failedStarts.set(w.id, { machine: tgt.machine, at: Date.now() });
-              if (w) this.orchestrators.noteOnRequest(w.id, `its start_agent in ${at} did not start after the sandbox was prepared (w5278): ${why}`);
-              this.notifyDispatcher(`[start failed] ${label} did not start in ${at}: ${why}. Nothing was started for it: start_agent it again (another free sandbox if this one is the problem).`, requestedBy);
-            };
-            this.track(plan.pending).then(
-              (h) => {
-                if (w) this.agentStarting.delete(w.id);
-                try {
-                  const text = finish(h);
-                  console.log(`start_agent (w5278): ${text}`);
-                  if (text.startsWith('Created agent')) failed(new Error(text));
-                } catch (e) {
-                  failed(e);
-                }
-              },
-              (e) => {
-                if (w) this.agentStarting.delete(w.id);
-                failed(e);
-              },
-            );
-            const doing = switchTo ? `switched to ${switchTo.branch}` : 'handed over (its editor stopped and its branch switched)';
-            return `Starting ${label} in ${at}: the sandbox is being ${doing} first (20 to 45 s), and the worker starts with your brief once that is done; you need not wait for it (w5278). If the start fails, a [start failed] message says why; then start it again.${hint}`;
+            return this.runStartAgent(a, { role: ctx.role, from, actor });
           }),
         ),
         ...this.machineToolSpecs(tool, from, ctx),
@@ -9797,6 +9555,12 @@ ${w.repo ?? ''}
               override_gate?: string;
             };
             if (work_id && ctx.role !== 'dispatcher') throw new Error(WORK_ID_ONLY);
+            if (ctx.role === 'dispatcher') {
+              this.autoDispatch.observeModelToolCall('message_agent');
+              if (work_id && autoDispatchMode(this.cfg.orchestrator.autoDispatch) === 'shadow') {
+                this.autoDispatch.observeModelWorkAction({ workId: work_id.trim().toLowerCase(), action: 'message' });
+              }
+            }
             if (title?.trim() && !work_id) throw new Error('title goes with work_id (the request the worker is handed); to rename a worker otherwise, use set_agent_title');
             const w = worker(session_id);
             const sent = (n: number) => (n ? `, with ${n === 1 ? 'the attachment' : `${n} attachments`} in its ${INBOX_DIR}/` : '');
@@ -9957,6 +9721,7 @@ ${w.repo ?? ''}
             pin_words: PIN_WORDS,
           },
           wrap(async ({ session_id, move_to, why, pin_words }) => {
+            if (ctx.role === 'dispatcher') this.autoDispatch.observeModelToolCall('stop_agent');
             if (pin_words?.trim() && !move_to?.trim()) throw new Error('pin_words goes with move_to: the computer the person named');
             if (move_to?.trim()) return this.moveWorker(session_id, move_to, why ?? '', pin_words);
             const stopped = worker(session_id);
@@ -10086,6 +9851,7 @@ ${w.repo ?? ''}
           "Be woken after N minutes with your note: a one-off check-in (\"see how the belt fix is going in 30 min\"). Cancelled if the user writes to you before then. One pending wake at a time.",
           CATALOG.wake_me,
           wrap(async ({ minutes, note }) => {
+            if (ctx.role === 'dispatcher') this.autoDispatch.observeModelToolCall('wake_me');
             // Each orchestrator wakes itself; a remote client's wake goes to its person's own orchestrator.
             const target = ctx.sessionId ?? (ctx.owner ? this.orchestrators.personalFor(ctx.owner).info.id : this.dispatcherId);
             return this.waker.schedule(target, minutes, note).replace('End your turn now; that message resumes you.', 'Cancelled if the user writes first.');
@@ -11890,6 +11656,7 @@ ${w.repo ?? ''}
               const ref = b?.kind === 'pr' && b.ref ? prRefOf(b.ref) : undefined;
               if (ref && !prHeads.has(ref)) prHeads.set(ref, await this.readPrHealth(ref));
             }
+          this.autoDispatch.observeModelToolCall('decide_work');
           const out = o.decide({ ...a, action: a.action as (typeof DECISIONS)[number] | undefined, ...(checked && 'asks' in checked ? { asks: checked.asks } : {}), ...(prHeads.size ? { prHeads } : {}) });
           if (a.action === 'block') this.blockerWatch?.kick();
           if (linkTitle) for (const sid of a.session_ids ?? []) this.sessions.setTitle(sid.trim(), linkTitle);
@@ -12636,6 +12403,425 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       ...(this.cfg.claudeExecutable ? { pathToClaudeCodeExecutable: this.cfg.claudeExecutable } : {}),
     };
   };
+
+  /**
+   * Shared implementation of `start_agent` (MCP tool and deterministic auto-dispatch, w9223).
+   * Enforces every placement, gate, overlap, hold, lock, disk, window, and model guard identically.
+   */
+  private async runStartAgent(
+    a: {
+      sandbox?: string;
+      machine?: string;
+      prompt: string;
+      title?: string;
+      model?: string;
+      model_reason?: string;
+      permission_mode?: PermissionMode;
+      effort?: EffortLevel;
+      for_user?: string;
+      work_id?: string;
+      attachments?: string[];
+      override_duplicate?: string;
+      override_gate?: string;
+      extra_agent?: boolean;
+      pair_sandboxes?: string[];
+      pin_words?: string;
+      disk_cleanup?: true;
+      branch?: string;
+    },
+    opts: {
+      role: BeltRole;
+      from: 'orchestrator' | 'human';
+      actor: (forUser?: string, workId?: string) => Requester;
+    },
+  ): Promise<string> {
+    const { role, from, actor } = opts;
+    if (a.work_id && role !== 'dispatcher') throw new Error(WORK_ID_ONLY);
+    if (a.branch?.trim()) {
+      if (role !== 'dispatcher') throw new Error('branch is for the dispatcher: switch_branch the sandbox first');
+      if (a.extra_agent || ((a.work_id ? this.orchestrators.requireWork(a.work_id).needs : undefined) === 'agent')) throw new Error('branch is for game work in a FREE sandbox: a worker on an agent seat works in its own clone, and the sandbox is not switched for it');
+      if (a.pair_sandboxes?.length) throw new Error('branch is not for a pair run: switch_branch its legs first');
+    }
+    const w = a.work_id ? this.orchestrators.requireWork(a.work_id) : undefined;
+    const needs: NeedKind = w?.needs ?? 'game';
+    // w5924: work that needs only an agent slot starts in a new light agent folder on the computer named, not in a
+    // game sandbox, wherever its daemon makes them (the sandbox named only says which computer).
+    const lightOn = needs === 'agent' && !a.extra_agent && !w?.pair && !a.pair_sandboxes?.length ? this.lightTarget(a.sandbox, a.machine) : undefined;
+    // w6931: a FREE game sandbox named is where the dispatcher means to place it, never only which computer: agent-only work
+    // there is refused with the way to each place, not moved to a light folder unsaid (w5403: three starts named the free
+    // lothlaptop/slot1 and each landed in a new light folder, where its Unity checks could not run). Game work never
+    // starts in a light folder.
+    const namedFor = this.namedSandbox(a.sandbox, a.machine);
+    if (lightOn && namedFor && !isLight(namedFor.sb) && this.free(namedFor.sb, namedFor.machine)) throw new Error(agentInGameSandbox(w?.id, needsHow(w), `${namedFor.machine}/${namedFor.sb.id}`, namedFor.machine));
+    if (needs === 'game' && namedFor && isLight(namedFor.sb)) throw new Error(gameInLightFolder(w?.id, `${namedFor.machine}/${namedFor.sb.id}`));
+    const movedFrom = lightOn && namedFor && !isLight(namedFor.sb) ? `${namedFor.machine}/${namedFor.sb.id}` : undefined;
+    const override = a.override_duplicate?.trim().slice(0, 300);
+    if (w) {
+      const problem = startProblem(w);
+      if (problem) throw new Error(problem);
+      const gated = this.orchestrators.gateProblem(w, a.override_gate);
+      if (gated) throw new Error(gated);
+      const repeats = this.orchestrators.blockingOverlaps(w);
+      if (repeats.length && !override) {
+        throw new Error(
+          `${w.id} may repeat work in flight: ${repeats.map(overlapLine).join('; ')}. Merge it into that request (decide_work merge), if it is the same work as what a worker is on, mark it so (decide_work link, then message_agent with work_id goes to that session), or pass override_duplicate saying what makes it different (it then starts its own session, w740).`,
+        );
+      }
+      // A crash request that looks like one a worker is on (w1827, lothsahn: "the orchestrator should look at the
+      // findings and see if they should be sent to the same worker"): a new worker needs what in FFBox's findings differs.
+      const working = (x: WorkItem) => x.sessionIds.some((id) => onRequest(x, id) && ['running', 'starting', 'waiting_permission', 'idle'].includes(this.store.sessions.get(id)?.status ?? 'stopped'));
+      const crashPeers = this.orchestrators.crashPeers(w).filter((x) => isOpen(x) && working(x));
+      if (crashPeers.length && !override) {
+        throw new Error(`${w.id} may be the same crash as ${crashPeers.map((x) => x.id).join(', ')}, which a worker is on.\n\n${this.orchestrators.crashPeersText(w, crashPeers)}`);
+      }
+      // w2548: a start under way (FF Factory's timed leg start, another start_agent) is refused even with an override.
+      const underWay = this.startUnderWay(w.id);
+      if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
+      const live = this.workersOn(w);
+      if (live.length && !override) {
+        throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}: send it there (message_agent with work_id), or pass override_duplicate saying why it needs another worker.`);
+      }
+    }
+    // w2010: workers start on the default model; another needs a reason, logged on the request (before any sandbox is touched).
+    // w8628: the person's own default model, when they picked one, replaces the orchestrator's pick.
+    // Work nobody asked for: the dispatcher's start with no request, on the system payer (its brief puts a restart or a
+    // stuck editor there), stays on Auto; decided once here and passed to startWorker, which does not work it out again.
+    const modelBy = actor(a.for_user, a.work_id).userId;
+    // w8744: work billed to a person (the system payer's start for nobody, vault.unattributed's payer) takes that
+    // person's own default model, as their own requests do.
+    const modelPerson = this.modelPersonFor(a.work_id, modelBy);
+    // w9100: a "small: <why>" start follows the person's small-task list, any other their Workers list.
+    const small = Agents.smallStart(a.model_reason);
+    const forcedModel = this.workerForcedModel(modelPerson, small);
+    const modelWho = modelPerson && this.identity.get(modelPerson)?.displayName || modelPerson;
+    const picked = workerModelChoice(this.cfg, a, from, forcedModel, modelWho);
+    // w1945: a pair run's legs start together, each in a FREE sandbox on its own computer, or none does.
+    if (w && (w.pair || a.pair_sandboxes?.length)) return this.startPairLegs(w, a, from, actor(a.for_user, a.work_id), override);
+    if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
+    // Where it goes after what the request itself is (a repeat, a gate): w1607.
+    if (role === 'dispatcher' && !lightOn) this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
+    // w1945: a computer's last free sandbox is not taken from an older pair run that waits for it.
+    if (role === 'dispatcher' && needs === 'game' && !a.extra_agent) {
+      const hold = this.pairHoldProblem(this.newWorkOn(a.sandbox, a.machine), w);
+      if (hold) throw new Error(hold);
+      // w1995: nor from timed work Queued for a small computer, when other computers can take this.
+      const timedHold = this.timedHoldProblem(this.newWorkOn(a.sandbox, a.machine), w, !!w?.timedLeg || !!timedKind(needsTimed(w, a.prompt)));
+      if (timedHold) throw new Error(timedHold);
+    }
+    // w5860: nor, of any kind, the place an older or higher leg (w1863) waits for there: w5833's leg for biscuit lost
+    // four freed places in an hour to later work of its own priority, seat-only reviews among them.
+    if (role === 'dispatcher') {
+      const on = this.machineOf(a.sandbox, a.machine);
+      const legHold = this.legHoldProblem(on, w, needs === 'game' || this.newWorkOn(a.sandbox, a.machine) ? 'sandbox' : 'seat');
+      if (legHold) throw new Error(legHold);
+    }
+    // w2544: a person named this computer for it: pinned there, so the timing order and later moves keep it there.
+    const pinOn = this.machineOf(a.sandbox, a.machine);
+    // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
+    // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
+    const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : { needs, title: '', brief: '', notes: [] }, a.prompt);
+    if (noBuild) throw new Error(`${workBarText(pinOn!, noBuild)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
+    if (a.pin_words?.trim()) {
+      if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');
+      this.orchestrators.pinByPerson(w, pinOn, a.pin_words);
+    }
+    // w3328: the dispatcher marks a clean-up request for this machine, so its low-disk gate lets the worker start.
+    if (a.disk_cleanup) {
+      if (!w || !pinOn) throw new Error('disk_cleanup goes with a work_id and a sandbox on the machine it cleans up');
+      this.orchestrators.markDiskCleanup(w, pinOn, 'the dispatcher');
+    }
+    // w2544: no new work on a computer away (offline or paused) past the grace, unless the request names it.
+    const awayNo = pinOn ? this.awayProblem(pinOn, w) : undefined;
+    if (awayNo) throw new Error(awayNo);
+    // w4868: work that draws a window never starts on a computer whose screen is locked (unfitWhy says the same).
+    const lockedNo = pinOn && w && needsWindow(w, a.prompt) ? windowLacks(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
+    if (lockedNo) throw new Error(`${w!.id} draws a window (a capture, a screenshot, play mode, the FFU client's window; read from its words, or decide_work window true) and ${lockedNo}: a window there draws no frames (w4868, lothsahn: "Only run work on m3 it can do with the screen locked"). Start it on a computer whose screen is unlocked, or leave it Queued (decide_work queue): it waits for one, never for a person. If it runs headless (batchmode, EditMode tests, code), say so with decide_work window false and start it here.`);
+    // w6311: a Linux reading is warn-only until LINUX_LOCK_ENFORCED; the portal log says what it would refuse.
+    const wouldNot = pinOn && w && needsWindow(w, a.prompt) ? linuxLockWarn(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
+    if (wouldNot) console.log(`${w!.id} on ${pinOn}: ${wouldNot}`);
+    // w3396: no new FFU (cargo) worker on a sandbox drive under 30 GB free; it stays Queued (unfitWhy says the same).
+    const cargoOn = role === 'dispatcher' && w && isCargoRepo(w.repo) && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
+    const cargoNo = cargoOn ? cargoShortOf(this.machines.diskRoom(cargoOn)?.freeBytes) : undefined;
+    if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
+    // w4553, w5197: an ffu row that would edit files other ffu work in flight edits starts all the same, told so.
+    let ffuShared: FfuClash[] = [];
+    if (role === 'dispatcher' && w && isCargoRepo(w.repo) && !a.disk_cleanup) {
+      ffuShared = await this.ffuShared(w, a.prompt);
+      // The paths its start prompt names count for the rows started after it (its brief is read again each time).
+      const named = expectedFiles(undefined, a.prompt, []);
+      if (named.length) {
+        w.ffuFiles = [...new Set([...(w.ffuFiles ?? []), ...named])].slice(0, 40);
+        this.store.putWork(w);
+      }
+    }
+    // A computer reserved for higher work (w1643, placement.minPriority) takes no new work below its level.
+    const reserved = this.reservedProblem(this.machineOf(a.sandbox, a.machine), w);
+    if (reserved) throw new Error(reserved);
+    // Timed or exclusive-lock work pinned to a computer that takes none goes back to the caller (w1861, w1872).
+    const timedPin = this.timedPinProblem(this.machineOf(a.sandbox, a.machine), timedKind(needsTimed(w, a.prompt)));
+    if (timedPin) throw new Error(this.keepTimedBrief(w, a.prompt, timedPin));
+    // w2521: work that must run on one computer (its constraints: "must run on LothLaptop") starts there or nowhere.
+    const pinTarget = this.machineOf(a.sandbox, a.machine);
+    const pinNo = w && pinTarget ? pinRefusal(w.id, this.pinOf(w), pinTarget) : undefined;
+    if (pinNo) throw new Error(pinNo);
+    // w2168: timed work is placed by the timing order when it starts too: an idle small computer first, never a busy big one.
+    const timedOrder = a.extra_agent ? undefined : this.timedOrderProblem(this.machineOf(a.sandbox, a.machine), w, a.prompt);
+    if (timedOrder) throw new Error(this.keepTimedBrief(w, a.prompt, timedOrder));
+    // The title is the job (w575): "wNNN: <description>", checked before anything starts. Without a work_id the
+    // start is recorded as the next request, so its id is known now too.
+    if (role === 'dispatcher' && !a.title?.trim()) throw new Error(TITLE_HELP);
+    const nextId = `w${this.store.workSeq + 1}`;
+    if (a.title?.trim()) jobTitle(w?.id ?? nextId, a.title);
+    const requestedBy = actor(a.for_user, a.work_id);
+    const files = this.attachmentsFor(a.attachments, w);
+    // w7018: a machine alone for agent-only work, where its daemon makes no light folders yet (lothdesktop on an older
+    // daemon, 2026-11-29), was refused as "runs workers in sandboxes only" while the same call worked elsewhere: say why.
+    if (!lightOn && needs === 'agent' && !a.extra_agent && !a.sandbox?.trim() && a.machine?.trim()) {
+      const m = this.store.machines.get(a.machine.trim());
+      if (m && poolSettingsOf(m) && !this.machines.offersLight(m.id)) {
+        const free = gameSandboxes(m.sandboxes).filter((sb) => this.free(sb, m.id)).map((sb) => `${m.id}/${sb.id}`);
+        const lights = this.machines.list().filter((x) => x.id !== m.id && this.machines.offersLight(x.id)).map((x) => x.id);
+        throw new Error(noLightFolderRefusal(m.id, this.machines.isOnline(m.id), free, lights, w?.id));
+      }
+    }
+    if (lightOn) {
+      // w5924: the agent cap still holds as for any start (the send queue, the daemon's own count): a light folder adds no seats.
+      const made = await this.machines.createLightFolder(lightOn, w?.id ?? nextId);
+      a.sandbox = `${lightOn}/${made.id}`;
+      a.machine = undefined;
+    }
+    const newOn = lightOn ?? this.newWorkOn(a.sandbox, a.machine);
+    // Work that changes .github/workflows goes where its push is allowed (w1463): said in the note, by request, brief or prompt.
+    const workflows = changesWorkflows(`${w ? `${w.title}
+${w.brief}
+${w.repo ?? ''}
+` : ''}${a.prompt}`) ? { person: w ? personForWork(this.cfg, w) : requestedBy.userId } : undefined;
+    // Work that needs a Live view goes to placement.live first (w1600): said in the note, by request or prompt.
+    const hint = this.placeNote(newOn, needs, workflows, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, w?.id, isCargoRepo(w?.repo) && !w?.pair);
+    // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
+    const placedLog = newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt)), w?.priority, isCargoRepo(w?.repo) && !w?.pair) : undefined;
+    // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
+    // that needs only an agent seat, nor under a worker there (w1607). branch (w5278): switched to that one instead.
+    // w2548: the request is held from here until its worker is linked, and checked again after the wait in the same
+    // run as the start, so FF Factory's timed leg start (or another start_agent) cannot start it alongside.
+    const agentSeat = !!a.extra_agent || needs === 'agent';
+    const switchTo = a.branch?.trim() ? { branch: a.branch.trim() } : undefined;
+    if (w) this.agentStarting.set(w.id, newOn ?? a.sandbox ?? '?');
+    let plan: ReturnType<Agents['planForNewWork']>;
+    try {
+      plan = this.planForNewWork(a.sandbox, a.machine, w?.id ?? nextId, w?.source, agentSeat, switchTo);
+    } catch (e) {
+      if (w) this.agentStarting.delete(w.id);
+      throw e;
+    }
+    const finish = (handed: { note: string; branch?: string }): string => {
+      if (w) {
+        const underWay = this.startUnderWay(w.id, 'agent');
+        if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
+        const live = this.workersOn(this.store.work.get(w.id) ?? w);
+        if (live.length && !override) throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}, started while this start_agent waited for its sandbox: send it there (message_agent with work_id).`);
+      }
+      if (role === 'dispatcher') this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
+      // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
+      // The request as filed goes with every brief (w496), then the intake rules and the PR line.
+      const prompt = `${a.prompt}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}`;
+      // w8888: a model that only follows the person's default is left to startWorker, which reads it live: the default
+      // read above can be a minute old by now (w8872 started on fable at 09:04:31Z on 2026-12-07, 23 s after lothsahn
+      // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
+      const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? (picked.asked ? forcedModel : undefined), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+      const modelNote = picked.model || picked.asked ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small), modelWho);
+      const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
+      if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
+      if (newOn) this.lastPlaced = newOn;
+      if (placedLog) console.log(placedLog);
+      let item = '';
+      if (w) {
+        const why = override ? ` (not a repeat: ${override})` : '';
+        this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate });
+        this.failedStarts.delete(w.id); // w6432: started now, it holds no sandbox as a failed start any more
+        item = ` for ${w.id}; ${names(w.requesters)}'s orchestrator is told`;
+        if (ffuShared.length) this.tellFfuShared(w, ffuShared);
+      } else {
+        const id =
+          role === 'dispatcher'
+            ? this.orchestrators.recordDirectStart(s.info, a.prompt, requestedBy, `${where}${modelNote}`)
+            : this.orchestrators.recordStart(s.info, a.prompt, requestedBy, `started over /mcp for ${requestedBy.displayName}: worker ${s.info.id} ${where}`, from === 'human');
+        this.sessions.setTitle(s.info.id, jobTitle(id, a.title ?? s.info.title, { clip: true }));
+        item = `; recorded in the ledger as ${id}`;
+      }
+      const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
+      const shared = ffuShared.length ? ` It may edit files other ffu work in flight edits (w5197): ${ffuShared.map(clashLine).join('; ')}; it was told, and so was each of those requests' worker: the later pull request merges origin/main in and resolves the conflicts (only on a conflict).` : '';
+      const lightNote = movedFrom ? ` It is in a new light agent folder, not in ${movedFrom} (not free): ${w ? `${w.id} needs` : 'work without a request needs'} an agent slot only${w ? ` (${needsHow(w)})` : ''}, so it has no editor, no slot player and no game tree there (w5924, w6931). If it needs them, stop_agent it, mark it needs game (decide_work seat "game") and start it in a FREE game sandbox.` : '';
+      return `Started agent ${s.info.id} "${s.info.title}" ${where}${modelNote || ` on ${s.info.model ?? autoWorkerModel(this.cfg)}`}, requested by ${requestedBy.displayName}${item}.${withFiles}${shared}${Agents.goneLine(files)}${lightNote}${this.queuedLine(s.info.id)}${handed.note}${hint}`;
+    };
+    if (!plan.pending) {
+      // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
+      try {
+        await null;
+        await null;
+        return finish(plan);
+      } finally {
+        if (w) this.agentStarting.delete(w.id);
+      }
+    }
+    if (role !== 'dispatcher') {
+      try {
+        return finish(await plan.pending);
+      } finally {
+        if (w) this.agentStarting.delete(w.id);
+      }
+    }
+    // w5278: the dispatcher does not wait for the switch (20 to 43 s on BEAST, measured in w5222): the worker starts
+    // when it is done, and a start that fails says so in a message. The request and the sandbox stay held meanwhile.
+    const label = w?.id ?? 'the agent';
+    const tgt = this.target(a.sandbox, a.machine);
+    const at = tgt.machineSandbox ? `${tgt.machine}/${tgt.machineSandbox}` : (a.sandbox ?? '?');
+    const failed = (e: unknown) => {
+      const why = (e as Error)?.message ?? String(e);
+      console.log(`start_agent (w5278): ${label} in ${at} did not start: ${why}`);
+      if (w && tgt.machine) this.failedStarts.set(w.id, { machine: tgt.machine, at: Date.now() });
+      if (w) this.orchestrators.noteOnRequest(w.id, `its start_agent in ${at} did not start after the sandbox was prepared (w5278): ${why}`);
+      this.notifyDispatcher(`[start failed] ${label} did not start in ${at}: ${why}. Nothing was started for it: start_agent it again (another free sandbox if this one is the problem).`, requestedBy);
+    };
+    this.track(plan.pending).then(
+      (h) => {
+        if (w) this.agentStarting.delete(w.id);
+        try {
+          const text = finish(h);
+          console.log(`start_agent (w5278): ${text}`);
+          if (text.startsWith('Created agent')) failed(new Error(text));
+        } catch (e) {
+          failed(e);
+        }
+      },
+      (e) => {
+        if (w) this.agentStarting.delete(w.id);
+        failed(e);
+      },
+    );
+    const doing = switchTo ? `switched to ${switchTo.branch}` : 'handed over (its editor stopped and its branch switched)';
+    return `Starting ${label} in ${at}: the sandbox is being ${doing} first (20 to 45 s), and the worker starts with your brief once that is done; you need not wait for it (w5278). If the start fails, a [start failed] message says why; then start it again.${hint}`;
+  }
+
+  /**
+   * Deterministic dispatcher assessment & execution (w9223).
+   * Evaluates `w` with the exact same placement, hold, lock, disk, window, pin, and priority guards as `start_agent`
+   * and `decide_work queue`. In `shadow` mode logs the plan only; in `live` mode executes `start` or `queue` and
+   * falls back to waking the dispatcher model on any refusal or error.
+   */
+  async assessAndRunAutoDispatch(w: WorkItem, trigger: AutoDispatchTrigger): Promise<'handled' | 'wake_model'> {
+    const mode = autoDispatchMode(this.cfg.orchestrator.autoDispatch);
+    if (mode === 'off') return 'wake_model';
+    const fresh = this.store.work.get(w.id) ?? w;
+    const pin = this.pinOf(fresh);
+    const pinIds = pin?.ids ?? queuedNeeds(fresh) ?? [];
+    const machineIds = this.machines.list().map((m) => m.id);
+    const allPinnedAway = pinIds.length > 0 && pinIds.every((id: string) => !!this.awayProblem(id, fresh));
+    const openRelatedLiveWorker = (fresh.relatedIds ?? []).some((rid) => {
+      const r = this.store.work.get(rid.trim().toLowerCase());
+      return !!r && isOpen(r) && isFor(r, fresh.requestedBy.userId) && this.workersOn(r).length > 0;
+    });
+
+    const kind: NeedKind = fresh.needs === 'agent' ? 'agent' : 'game';
+    const prompt = autoDispatchPrompt(fresh);
+    const facts = this.roomFacts();
+    const fitting = roomForWork(facts, fresh, pinIds);
+    const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
+    const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
+    const timed = timedKind(needsTimed(fresh, prompt));
+
+    const fittingMachines: { id: string; sandbox?: string }[] = [];
+    const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
+    if (fitting.short) unfitReasons.push(fitting.short);
+
+    for (const id of fitting.ids) {
+      if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
+      if (this.awayProblem(id, fresh)) continue;
+      if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
+      if (isCargoRepo(fresh.repo) && !fresh.diskCleanup && cargoShortOf(this.machines.diskRoom(id)?.freeBytes)) continue;
+      if (this.reservedProblem(id, fresh)) continue;
+      if (this.timedPinProblem(id, timed)) continue;
+      if (pinRefusal(fresh.id, pin, id)) continue;
+      if (this.timedOrderProblem(id, fresh, prompt)) continue;
+      if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat')) continue;
+      if (kind === 'game') {
+        if (this.pairHoldProblem(id, fresh)) continue;
+        if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed)) continue;
+        const sb = gameSandboxes(this.store.machines.get(id)?.sandboxes).find((x) => this.free(x, id));
+        if (!sb) continue;
+        fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
+      } else {
+        if (!this.machines.offersLight(id)) continue;
+        fittingMachines.push({ id });
+      }
+    }
+
+    const working = (x: WorkItem) => x.sessionIds.some((id) => onRequest(x, id) && ['running', 'starting', 'waiting_permission', 'idle'].includes(this.store.sessions.get(id)?.status ?? 'stopped'));
+    const crashPeers = this.orchestrators.crashPeers(fresh).filter((x) => isOpen(x) && working(x));
+
+    const ctx: AutoDispatchAssessContext = {
+      blockingOverlapsCount: this.orchestrators.blockingOverlaps(fresh).length,
+      allOverlapsCount: fresh.overlaps?.length ?? 0,
+      crashPeersCount: crashPeers.length,
+      gateProblem: this.orchestrators.gateProblem(fresh),
+      liveWorkersCount: this.workersOn(fresh).length,
+      startUnderWay: this.startUnderWay(fresh.id),
+      openRelatedLiveWorker,
+      machineIds,
+      pinIds,
+      allPinnedAway,
+      fittingMachines,
+      pickBest: (ids) => {
+        const allowed = new Set(ids.map((x) => placeId(x)));
+        const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
+        const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isCargoRepo(fresh.repo) && !fresh.pair), kind, workflows, first);
+        return p ? { id: p.pick.id, why: p.why } : undefined;
+      },
+      unfitSummary: unfitReasons.slice(0, 4).join('; '),
+    };
+
+    const plan = assessWork(fresh, trigger, ctx);
+    this.autoDispatch.recordWorkPlan(fresh.id, trigger, plan, mode);
+    if (mode !== 'live') return 'wake_model';
+
+    if (plan.decision === 'defer_to_model') return 'wake_model';
+    if (plan.decision === 'noop_stay_queued') return 'handled';
+
+    if (plan.decision === 'start') {
+      try {
+        const res = await this.runStartAgent(
+          {
+            work_id: fresh.id,
+            ...(plan.sandbox ? { sandbox: plan.sandbox } : { machine: plan.machine }),
+            title: jobTitle(fresh.id, fresh.title, { clip: true }),
+            prompt,
+          },
+          { role: 'dispatcher', from: 'orchestrator', actor: () => fresh.requestedBy },
+        );
+        this.autoDispatch.recordLiveOutcome(fresh.id, 'started', res);
+        return 'handled';
+      } catch (e) {
+        this.autoDispatch.recordLiveOutcome(fresh.id, 'fallback', (e as Error).message);
+        return 'wake_model';
+      }
+    }
+
+    // plan.decision === 'queue'
+    try {
+      const res = this.orchestrators.decide({
+        id: fresh.id,
+        action: 'queue',
+        ...(plan.needs.length ? { needs: plan.needs } : {}),
+        note: `Queued for capacity: ${plan.why} (auto-dispatch, w9223).`,
+        _autoDispatch: true,
+      });
+      this.autoDispatch.recordLiveOutcome(fresh.id, 'queued', res);
+      return 'handled';
+    } catch (e) {
+      this.autoDispatch.recordLiveOutcome(fresh.id, 'fallback', (e as Error).message);
+      return 'wake_model';
+    }
+  }
 }
 
 /**

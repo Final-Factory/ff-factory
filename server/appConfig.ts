@@ -243,13 +243,15 @@ export const SETTABLE_KEYS = [
   // vault sign-in they run on. The owners' only.
   'orchestrator.gemini',
   'orchestrator.agySignIn',
+  // w9223: deterministic server-side dispatch for routine mechanical decisions ("off", "shadow", "live").
+  'orchestrator.autoDispatch',
 ] as const;
 export type SettableKey = (typeof SETTABLE_KEYS)[number];
 
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -867,6 +869,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (!parseAgyPin(n)) throw new Error('orchestrator.agySignIn names a vault Antigravity sign-in as claudeAccounts names a Claude one: "vault:<entry name>" (e.g. "vault:agy-ben"), "pool:<login>" (the sign-in in that person\'s pool, e.g. "pool:ben"), or the bare entry name ("agy-ben")');
       return n;
     }
+    case 'orchestrator.autoDispatch': {
+      const m = String(value).trim();
+      if (m !== 'off' && m !== 'shadow' && m !== 'live') throw new Error('orchestrator.autoDispatch is "off", "shadow" (compute alongside the model and log agreements/disagreements) or "live" (execute routine mechanical dispatch in code), or null for the default');
+      return m;
+    }
     case 'orchestrator.routineAfterMinutes': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 0 || n > 1440) throw new Error('orchestrator.routineAfterMinutes is a whole number of minutes from 0 to 1440');
@@ -1390,6 +1397,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   // between turns within 30 s (Agents.applyAccountConfig), its conversation kept.
   else if (key === 'orchestrator.gemini') cfg.orchestrator = { ...cfg.orchestrator, gemini: v as string | undefined };
   else if (key === 'orchestrator.agySignIn') cfg.orchestrator = { ...cfg.orchestrator, agySignIn: v as string | undefined };
+  else if (key === 'orchestrator.autoDispatch') cfg.orchestrator = { ...cfg.orchestrator, autoDispatch: v as 'off' | 'shadow' | 'live' | undefined };
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
   else if (key === 'hostGuard.cleanup.everyMinutes') cfg.hostGuard.cleanup.everyMinutes = (v as number | undefined) ?? DEFAULT_CLEANUP.everyMinutes;
   else if (key === 'hostGuard.cleanup.softFreeGB') cfg.hostGuard.cleanup.softFreeGB = (v as number | undefined) ?? DEFAULT_CLEANUP.softFreeGB;
