@@ -20,7 +20,10 @@ class FakeGh implements RevertGh {
   calls: string[] = [];
   next = 5000;
   openFails?: string;
-  views = new Map<number, { state: string; head: string; mergeable?: string } | Error>();
+  views = new Map<number, { state: string; head: string; mergeable?: string; mergeCommit?: string } | Error>();
+  /** w9204: "<base> <head>" pairs where base is in head's history (GitHub compare: ahead or identical). */
+  inside = new Set<string>();
+  compareFails?: string;
   ci = new Map<number, CiState>();
   /** Checks by head, when set: a head missing here reads red (so reading another head than the one viewed shows). */
   ciAt?: Map<string, CiState>;
@@ -45,6 +48,11 @@ class FakeGh implements RevertGh {
     this.calls.push(`checks ${ref} ${head.slice(0, 7)}`);
     if (this.ciAt) return this.ciAt.get(head) ?? { done: true, failed: `no checks at ${head.slice(0, 7)}`, text: 'red' };
     return this.ci.get(Number(ref.split('#')[1])) ?? { done: false, text: 'running' };
+  }
+  async contains(_repo: string, base: string, head: string) {
+    this.calls.push(`compare ${base.slice(0, 10)}...${head.slice(0, 10)}`);
+    if (this.compareFails) throw new Error(this.compareFails);
+    return this.inside.has(`${base} ${head}`);
   }
   async merge(repo: string, pr: number, head: string) {
     this.calls.push(`merge ${repo}#${pr} ${head.slice(0, 7)}`);
@@ -282,4 +290,88 @@ test('w7754: the ops line says who was really told; a revert that cannot be read
   assert.equal(ops.length, 3);
   assert.match(ops[2], /could not be read for over 3 hours \(HTTP 502: Bad Gateway\)\. The culprit's request is not told yet/);
   assert.equal(r.pending().length, 1);
+});
+
+// ---------------------------------------------------------------- w9204: a second verdict read against the merged revert
+
+const FFU = 'Final-Factory/ffu';
+/** Opens the revert of `pr` (number 5000 on), then GitHub says it merged at `merge`; the watch's own tick has dropped it. */
+async function revertMerged(s: ReturnType<typeof setup>, pr: number, merge: string) {
+  const a = await quiet(() => s.make().open({ repo: FFU, pr, body: `Reverts #${pr}.`, by: 'first culprit run', tip: 'f'.repeat(40) }));
+  assert.ok(a.ok);
+  s.gh.views.set(a.number, { state: 'MERGED', head: HEAD, mergeCommit: merge });
+  assert.deepEqual(await quiet(() => s.make().tick()), [`${FFU}#${a.number}: merged (not by FF Factory)`]);
+  return a.number;
+}
+
+test('w9204: case 1, a verdict on a tip from before the revert merged is stale (ffu #2274, revert #2291, tip 909e321eda)', async (t) => {
+  const s = setup(t);
+  const merge = 'b0c159346da152dace2de382cef61147bab98289'; // #2291's merge commit
+  const tip = '909e321eda22d429c6264700c5f5c9317094985d'; // culprit run 49267016920's verdict tip, 51 s before #2291 merged
+  const n = await revertMerged(s, 2274, merge);
+  const b = await s.make().open({ repo: FFU, pr: 2274, body: 'x', by: 'culprit run 49267016920', tip });
+  assert.deepEqual(b, { ok: true, number: n, url: `https://github.com/${FFU}/pull/${n}`, repeat: true, stale: { merge } });
+  assert.ok(s.gh.calls.includes(`compare ${merge.slice(0, 10)}...${tip.slice(0, 10)}`), s.gh.calls.join('; '));
+  assert.equal(s.gh.calls.filter((c) => c.startsWith('open')).length, 1, 'no second revert');
+  assert.deepEqual(s.ops, []);
+});
+
+test('w9204: case 2, the same tip bisected again after the revert merged is stale (ffu #2296, revert #2302, tip 423c442d8d)', async (t) => {
+  const s = setup(t);
+  const merge = 'b236dedb4b'.padEnd(40, '0'); // #2302's merge on main, 14:15:16Z
+  const tip = '423c442d8d20bd3fe74dde01aaec90e51bff9e17'; // culprit run 49316025676's verdict tip, 12:57:09Z
+  const n = await revertMerged(s, 2296, merge);
+  const b = await s.make().open({ repo: FFU, pr: 2296, body: 'x', by: 'culprit run 49316025676', tip });
+  assert.ok(b.ok && b.stale && b.number === n, JSON.stringify(b));
+});
+
+test('w9204: a real repeat break is still a person\'s: the revert is in the tip, or it never merged; a failed read asks again later', async (t) => {
+  const s = setup(t);
+  const merge = 'a'.repeat(40);
+  const tip = 'c'.repeat(40);
+  const n = await revertMerged(s, 2274, merge);
+  // The PR landed again and broke main again: the revert's merge is in the bisected tip.
+  s.gh.inside.add(`${merge} ${tip}`);
+  const again = await s.make().open({ repo: FFU, pr: 2274, body: 'x', by: 'later', tip });
+  assert.ok(!again.ok && !again.later, JSON.stringify(again));
+  assert.match(!again.ok ? again.why : '', new RegExp(`a person's to read: its revert, PR #${n} \\(aaaaaaaaaa\\), is in the bisected tip cccccccccc, so PR #2274 landed again`));
+  // The revert never landed: closed without merging.
+  s.gh.views.set(n, { state: 'CLOSED', head: HEAD });
+  const closed = await s.make().open({ repo: FFU, pr: 2274, body: 'x', by: 'later', tip: 'd'.repeat(40) });
+  assert.match(!closed.ok ? closed.why : '', /its revert, PR #5000, is closed, not merged, so main may still hold PR #2274/);
+  // GitHub could not be read: not a person's yet, asked again at the next look.
+  s.gh.views.set(n, new Error('HTTP 502: Bad Gateway'));
+  const unread = await quiet(() => s.make().open({ repo: FFU, pr: 2274, body: 'x', by: 'later', tip }));
+  assert.ok(!unread.ok && unread.later, JSON.stringify(unread));
+  s.gh.views.set(n, { state: 'MERGED', head: HEAD, mergeCommit: merge });
+  s.gh.compareFails = 'HTTP 500';
+  const uncompared = await quiet(() => s.make().open({ repo: FFU, pr: 2274, body: 'x', by: 'later', tip }));
+  assert.ok(!uncompared.ok && uncompared.later, JSON.stringify(uncompared));
+  // No tip (the master batch asks without one), or a revert from before w9204 (no number kept): a person's, as before.
+  assert.ok(!(await s.make().open({ repo: FFU, pr: 2274, body: 'x', by: 'master batch' })).ok);
+  assert.equal(s.gh.calls.filter((c) => c.startsWith('open')).length, 1);
+});
+
+test('w9204: ghReverts reads the merge commit and asks GitHub compare whether the revert is in the tip', async () => {
+  const calls: string[][] = [];
+  let status = 'ahead';
+  const run = async (_cmd: string, args: string[]): Promise<RunResult> => {
+    calls.push(args);
+    if (args[0] === 'pr') return { code: 0, stdout: JSON.stringify({ state: 'MERGED', headRefOid: HEAD, mergeable: 'UNKNOWN', mergeCommit: { oid: 'a'.repeat(40) } }), stderr: '' };
+    return { code: 0, stdout: `${status}\n`, stderr: '' };
+  };
+  const gh = ghReverts(() => run);
+  assert.deepEqual(await gh.view(FFU, 2291), { state: 'MERGED', head: HEAD, mergeable: 'UNKNOWN', mergeCommit: 'a'.repeat(40) });
+  assert.ok(calls[0].includes('state,headRefOid,mergeable,mergeCommit'));
+  assert.equal(await gh.contains(FFU, 'a'.repeat(40), 'c'.repeat(40)), true);
+  assert.deepEqual(calls[1], ['api', `repos/${FFU}/compare/${'a'.repeat(40)}...${'c'.repeat(40)}?per_page=1`, '--jq', '.status']);
+  status = 'identical';
+  assert.equal(await gh.contains(FFU, 'a'.repeat(40), 'a'.repeat(40)), true);
+  status = 'behind';
+  assert.equal(await gh.contains(FFU, 'a'.repeat(40), 'c'.repeat(40)), false);
+  status = 'diverged';
+  assert.equal(await gh.contains(FFU, 'a'.repeat(40), 'c'.repeat(40)), false);
+  status = '';
+  await assert.rejects(gh.contains(FFU, 'a'.repeat(40), 'c'.repeat(40)), /compare answered/);
+  await assert.rejects(gh.contains(FFU, 'main', 'c'.repeat(40)), /two full shas/);
 });

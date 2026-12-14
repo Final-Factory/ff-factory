@@ -432,9 +432,20 @@ export class FfuPostMergeWatch {
       '',
       `FF Factory opened this revert and merges it by itself once its checks pass (w7754; ff-factory docs/intake.md, "Reverting a batch culprit"). The culprit's request lands the fix again on a new pull request. Do not merge another revert of #${v.pr} beside it.`,
     ].join('\n');
-    const r = await this.d.reverts.open({ repo: s.repo, pr: v.pr, body, by: `ffu's post-merge run ${run.id}` });
+    const r = await this.d.reverts.open({ repo: s.repo, pr: v.pr, body, by: `ffu's post-merge run ${run.id}`, tip: v.tip });
+    // w9204: GitHub could not be read to tell a stale verdict from a new break: read again at the next look.
+    if (!r.ok && r.later) {
+      console.warn(`ffu post-merge: run ${run.id}: PR #${v.pr} named again; read again next look: ${r.why}`);
+      return false;
+    }
     if (!r.ok) {
       this.toOps(run, `its post-merge checks were red and the ${CULPRIT_JOB} job named PR #${v.pr} (${culprit}), but FF Factory did not open its revert: ${r.why}. Main may still be red: a person reverts it.`, did);
+      return true;
+    }
+    if (r.ok && r.stale) {
+      // w9204: the bisect ran on a tip from before the revert merged; that revert already handled this break.
+      console.log(`ffu post-merge: run ${run.id}: PR #${v.pr} named again on tip ${short(v.tip)}, which is from before its revert PR #${r.number} merged (${short(r.stale.merge)}): already handled, nobody told.${run.url ? ` Run: ${run.url}` : ''}`);
+      did.push(`run ${run.id}: PR #${v.pr} named again on tip ${short(v.tip)}, from before its revert PR #${r.number} merged; already handled, nobody told`);
       return true;
     }
     if (r.repeat) {
