@@ -68,8 +68,8 @@ export function ModelLists() {
     <div className="field model-lists" data-testid="model-lists">
       <span>Models</span>
       <span className="small dim">
-        Primary: of the models that can run now, the one whose quota resets soonest is used, so no plan resets unused. Fallback: used in order only when no Primary
-        model can run. One Primary model pins it.
+        Primary: of the models that can run now, the one with the highest weighted quota score (weekly % left per effective hour to reset × 5-hour room) is used, so
+        each plan gets used up before it resets. Fallback: used in order only when no Primary model can run. One Primary model pins it.
       </span>
       {err && <span className="small error">{err}</span>}
       {lists &&
@@ -166,7 +166,8 @@ function ModelListCard({
       )}
     </ol>
   );
-  const passed = view.passed.filter((p) => p.resetsAt);
+  const passed = view.passed.filter((p) => p.resetsAt || p.score !== undefined);
+  const meta = (m: { score?: number; resetsAt?: string }) => [m.score !== undefined ? `${m.score.toFixed(1)}%/day` : undefined, m.resetsAt ? `resets ${when(m.resetsAt)}` : undefined].filter(Boolean).join(', ');
   return (
     <div className="model-list" data-testid={`model-list-${kind}`}>
       <div className="model-list-head">
@@ -189,8 +190,8 @@ function ModelListCard({
       <span className="small model-pick-note" data-testid={`model-list-${kind}-now`}>
         {view.none ? 'Nothing in this list can run now; it waits for ' : 'Now: '}
         {modelLabel(view.model)}
-        {!view.none && ` (${view.tier}${view.resetsAt ? `, quota resets ${when(view.resetsAt)}` : ''})`}
-        {passed.length > 0 && `; also ready: ${passed.map((p) => `${modelLabel(p.model)} (resets ${when(p.resetsAt)})`).join(', ')}`}
+        {!view.none && ` (${view.tier}${meta(view) ? `, ${meta(view)}` : ''})`}
+        {passed.length > 0 && `; also ready: ${passed.map((p) => `${modelLabel(p.model)} (${meta(p)})`).join(', ')}`}
       </span>
       {view.skipped.map((s) => (
         <span key={s.model} className="small dim model-pick-note">

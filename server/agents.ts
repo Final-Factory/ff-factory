@@ -51,7 +51,8 @@ import { ciPushHold } from './savePushHold.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
-import { LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_LIST_KINDS, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
+import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
+import { usable as poolViewUsable } from './tokenPool.ts';
 import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
@@ -4624,14 +4625,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /**
-   * w9100: an Antigravity sign-in's Gemini quota at its last check (index.ts sets it from AgyAccounts): `out` when used up,
-   * else when its quota resets (its Gemini group's weekly window, or the 5-hour one when it has no weekly).
+   * w9100 / w9194: an Antigravity sign-in's Gemini quota at its last check (index.ts sets it from AgyAccounts): `out` when
+   * used up, else its weighted quota score (%/day) and reset time.
    */
-  agyQuota?: (signInName: string) => ModelState;
+  agyQuota?: (signInName: string, offsetHours?: number) => ModelState;
 
   /**
-   * w9100: a new Claude session on `person`'s pool: `out` when it would be refused (no token, or every one used up or at its
-   * cap), else the soonest weekly reset of its usable tokens (the quota that goes unused if not spent first).
+   * w9100 / w9194: a new Claude session on `person`'s pool: `out` when it would be refused (no token, or every one used up or
+   * at its cap), else the highest weighted quota score (weekly % left per effective hour to reset × 5-hour room, in %/day)
+   * and reset time among its runnable tokens (or non-exhausted tokens when all are held/one-at-a-time).
    */
   claudePool(person: string | undefined, ownPool = false): ModelState {
     const ctx = vaultContext();
@@ -4640,10 +4642,29 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const pool = (ownPool ? person : (ctx.poolOf?.(person) ?? person)).toLowerCase();
     const list = ctx.vault.pools({ usageOf: ctx.usageOf, limits: ctx.limits, now: ctx.now }).get(pool) ?? [];
     if (!list.length) return { out: `${pool}'s pool has no Claude token` };
-    const usable = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
-    if (!usable.length) return { out: `${pool}'s Claude pool is used up` };
-    const resets = usable.map((t) => t.view.weeklyResetsAt).filter((x): x is string => !!x && Number.isFinite(Date.parse(x))).sort((a, b) => Date.parse(a) - Date.parse(b));
-    return resets.length ? { resetsAt: resets[0] } : {};
+    const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
+    if (!avail.length) return { out: `${pool}'s Claude pool is used up` };
+    const runnable = avail.filter((t) => poolViewUsable(t.view));
+    const poolTokens = runnable.length ? runnable : avail;
+    const nowMs = ctx.now?.() ?? Date.now();
+    const offsetHours = ctx.limits?.()?.resetOffsetHours ?? DEFAULT_RESET_OFFSET_HOURS;
+    const scored = poolTokens
+      .map((t) => ({
+        resetsAt: t.view.weeklyResetsAt,
+        score: t.view.known ? quotaScorePerDay({ weeklyPercent: t.view.weekly, weeklyResetsAt: t.view.weeklyResetsAt, sessionPercent: t.view.session, now: nowMs, offsetHours }) : undefined,
+      }))
+      .sort((a, b) => {
+        if (a.score !== b.score) {
+          if (a.score === undefined) return 1;
+          if (b.score === undefined) return -1;
+          if (Math.abs(a.score - b.score) > 1e-9 * Math.max(1, Math.abs(a.score), Math.abs(b.score))) return b.score - a.score;
+        }
+        const ax = a.resetsAt && Number.isFinite(Date.parse(a.resetsAt)) ? Date.parse(a.resetsAt) : Infinity;
+        const bx = b.resetsAt && Number.isFinite(Date.parse(b.resetsAt)) ? Date.parse(b.resetsAt) : Infinity;
+        return ax - bx;
+      });
+    const best = scored[0];
+    return { ...(best?.resetsAt ? { resetsAt: best.resetsAt } : {}), ...(best?.score !== undefined ? { score: best.score } : {}) };
   }
 
   /**
@@ -4676,7 +4697,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       whose = `${pool ?? 'nobody'}'s pool`;
     }
     if (!got) return { out: `no Antigravity sign-in in ${whose}` };
-    const q = this.agyQuota?.(got.entry.name) ?? {};
+    const q = this.agyQuota?.(got.entry.name, ctx.limits?.()?.resetOffsetHours) ?? {};
     return q.out ? { out: `${got.entry.name}: ${q.out}` } : q;
   }
 
@@ -4713,9 +4734,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         return {};
       }
     };
-    return resolveModelTiers(tiers, (_m, engine) =>
-      ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : pinned ? {} : this.claudePool(claudeWho, !!ownPool))),
-    auto);
+    return resolveModelTiers(
+      tiers,
+      (_m, engine) =>
+        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : pinned ? {} : this.claudePool(claudeWho, !!ownPool))),
+      auto,
+      vaultContext()?.now?.() ?? Date.now(),
+    );
   }
 
   /**
@@ -4765,7 +4790,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const out: Partial<Record<AnyModelList, ModelListView>> = {};
     for (const kind of [...MODEL_LIST_KINDS, ...(owner ? (['dispatcher'] as const) : [])]) {
       const r = this.resolveModels(kind, kind === 'dispatcher' ? undefined : person);
-      out[kind] = { primary: r.tiers.primary, fallback: r.tiers.fallback, auto: r.auto, model: r.model, tier: r.tier, ...(r.resetsAt ? { resetsAt: r.resetsAt } : {}), skipped: r.skipped, passed: r.passed, ...(r.none ? { none: true as const } : {}) };
+      out[kind] = { primary: r.tiers.primary, fallback: r.tiers.fallback, auto: r.auto, model: r.model, tier: r.tier, ...(r.resetsAt ? { resetsAt: r.resetsAt } : {}), ...(r.score !== undefined ? { score: r.score } : {}), skipped: r.skipped, passed: r.passed, ...(r.none ? { none: true as const } : {}) };
     }
     return out;
   }
@@ -10188,7 +10213,7 @@ ${w.repo ?? ''}
         ),
         tool(
           'set_default_model',
-          "Set your person's model lists (w9100, docs/vault.md section 4, \"Model lists\"), the same as their Settings page. Each list is a Primary tier and a Fallback tier of model ids across Claude and Antigravity (Gemini): of the Primary models that can run now (their pool has a usable token or sign-in with quota left), the one whose quota resets soonest is used, ties and unknown resets in list order, so no plan resets with quota unused; the Fallback models are used in strict order only when no Primary one can run. One Primary model pins it. chat: their orchestrator (you, from your next turn; across Claude and Gemini between turns, each runtime's conversation kept). workers: implementation and review workers started for them, and their running workers at their next turn (within the engine they run on; one prompt-cache write each, the answer says how many move). small_workers: workers you start with model_reason \"small: <why>\". dispatcher: the portal's dispatcher, an owner's orchestrator only. Each is {primary: [...], fallback: [...]} or \"auto\" (Auto: chat Gemini 4 Neon then Opus as fallback, workers Opus, small tasks Sonnet as the dispatcher picks, dispatcher config orchestrator.model). Models: " + MODEL_CATALOG.map((m) => m.id).join(', ') + ". The older model (\"auto\", \"fable\", \"opus\", \"sonnet\": all three of their lists) and gemini_model (\"auto\", \"neon\", \"neon-xhigh\": their Workers fallback) still work. A worker the person named a model for (\"asked: …\") keeps that. Only when your person asks for it, in their own words.",
+          "Set your person's model lists (w9100, updated w9194, docs/vault.md section 4, \"Model lists\"), the same as their Settings page. Each list is a Primary tier and a Fallback tier of model ids across Claude and Antigravity (Gemini): of the Primary models that can run now (their pool has a usable token or sign-in with quota left), the one with the highest weighted quota score (weekly % left per effective hour to reset × 5-hour room) is used, ties by soonest reset then list order, so no plan resets with quota unused; the Fallback models are used in strict order only when no Primary one can run. One Primary model pins it. chat: their orchestrator (you, from your next turn; across Claude and Gemini between turns, each runtime's conversation kept). workers: implementation and review workers started for them, and their running workers at their next turn (within the engine they run on; one prompt-cache write each, the answer says how many move). small_workers: workers you start with model_reason \"small: <why>\". dispatcher: the portal's dispatcher, an owner's orchestrator only. Each is {primary: [...], fallback: [...]} or \"auto\" (Auto: chat Opus then Gemini 4 Neon as fallback, workers Gemini 4 Neon and Opus, small tasks Gemini 4 Neon and Sonnet, dispatcher config orchestrator.gemini then orchestrator.model). Models: " + MODEL_CATALOG.map((m) => m.id).join(', ') + ". The older model (\"auto\", \"fable\", \"opus\", \"sonnet\": all three of their lists) and gemini_model (\"auto\", \"neon\", \"neon-xhigh\": their Workers fallback) still work. A worker the person named a model for (\"asked: …\") keeps that. Only when your person asks for it, in their own words.",
           {
             chat: MODEL_TIERS_ARG.describe('Their Chat list: {primary, fallback} or "auto".'),
             workers: MODEL_TIERS_ARG.describe('Their Workers list.'),

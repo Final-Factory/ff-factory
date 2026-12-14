@@ -1169,10 +1169,11 @@ export class Vault {
       // `priority`: the token a new worker would get now (w979), at most one per pool; none when nothing may serve a worker.
       const pick = pickPool(list.map((x) => x.t), { orchestrator: false, limits, now });
       const first = pick.token?.id;
-      // Listed as the picker reads it (w1659): the tokens a worker may take first, each part by the soonest weekly reset (w2722),
+      // Listed as the picker reads it (w1659, restored w9194): the tokens a worker may take first, each part by weighted quota score,
       // with the states it read (the near-reset caps need the whole pool, w1539).
       const takes = (x: { t: PoolToken }) => (usable(pick.views.get(x.t.id)!) ? 0 : 1);
-      out.set(person, [...list].sort((a, b) => takes(a) - takes(b) || pickOrder(a.t, b.t)).map(({ e, t }) => ({ entry: this.meta(e), view: pick.views.get(t.id)!, live: t.others, priority: t.id === first })));
+      const order = pickOrder(limits, now);
+      out.set(person, [...list].sort((a, b) => takes(a) - takes(b) || order(a.t, b.t)).map(({ e, t }) => ({ entry: this.meta(e), view: pick.views.get(t.id)!, live: t.others, priority: t.id === first })));
     }
     return out;
   }

@@ -186,7 +186,7 @@ test('pools(): every person pool as the rules read it, no token in it', (t) => {
   const pools = v.pools({ ...world(m, { [fp(B2)]: 1 }), now: () => NOW });
   assert.deepEqual([...pools.keys()].sort(), ['ben', 'lothsahn'], 'the owner-less token is in no pool');
   const ben = pools.get('ben')!;
-  assert.deepEqual(ben.map((x) => [x.entry.name, x.view.state]), [['ben-b', 'one-at-a-time'], ['ben-a', 'held']], 'neither may take a worker: by the soonest weekly reset');
+  assert.deepEqual(ben.map((x) => [x.entry.name, x.view.state]), [['ben-a', 'held'], ['ben-b', 'one-at-a-time']], 'neither may take a worker: by weighted quota score (ben-a 80% left * 0.15 > ben-b 4% left * 0.90)');
   assert.equal(ben.find((x) => x.entry.name === 'ben-b')!.live, 1);
   assert.ok(!JSON.stringify([...pools]).includes(B1.slice(13, 40)), 'no value in it');
   assert.equal(pools.get('lothsahn')![0].view.state, 'ok');
@@ -450,8 +450,10 @@ test('set_app_config: the pool limits are anyone\'s, checked, applied live and c
   assert.equal(poolLimits(cfg).nearResetFloor, 2);
   for (const bad of [169, -1, 'soon', '']) assert.throws(() => setAppConfig(file, cfg, 'vault.pool.nearResetHours', bad as never), /nearResetHours is a number of hours from 0 \(off\) to 168/, String(bad));
   for (const bad of [1.5, 11, -1]) assert.throws(() => setAppConfig(file, cfg, 'vault.pool.nearResetFloorTokens', bad as never), /nearResetFloorTokens is a whole number of tokens from 0 to 10/, String(bad));
-  // The score's soft offset (w1659) is retired with the score (w2722): no longer a key to set.
-  assert.throws(() => setAppConfig(file, cfg, 'vault.pool.resetOffsetHours' as never, 18 as never));
+  // The score's soft offset (w1659, restored w9194): hours from 0 (off) to 168.
+  setAppConfig(file, cfg, 'vault.pool.resetOffsetHours', 18);
+  assert.equal(poolLimits(cfg).resetOffsetHours, 18);
+  for (const bad of [169, -1, 'soon', '']) assert.throws(() => setAppConfig(file, cfg, 'vault.pool.resetOffsetHours', bad as never), /resetOffsetHours is a number of hours from 0 \(off\) to 168/, String(bad));
 });
 
 // ---------------------------------------------------------------- w971: the reserve is enforced, the order (w2722) ranks the rest
@@ -470,10 +472,10 @@ test("w971: the dispatcher's token in a person's pool, inside its reserve, goes 
   assert.equal(token(machineRunEnv(cfg, { id: 'm3' }, { role: 'workers', requestedBy: ben, sessionId: 'w1' }, ctx).env), B2, 'a worker');
   assert.equal(token(poolRunEnv({ role: 'ops', personId: 'ben', sessionId: 'ops1' }, ctx).env), B2, 'the ops worker');
   assert.equal(token(poolRunEnv({ role: 'orchestrator', personId: 'ben', sessionId: 'orch1' }, ctx).env), B2, 'the orchestrator');
-  // Without the reserve known (the old code), both reset together, so it goes by name to ben-a: the reserve is what decides.
+  // Without the reserve known, ben-b (73% left) outscores ben-a (3% left) on weighted quota score.
   // Read through pools(), which starts no run (a run started on ben-a would take its one-at-a-time slot below).
   const noReserve = v.pools({ usageOf: (f) => meters[f], liveOn: () => 0, limits: () => poolLimits(undefined), now: () => NOW }).get('ben')!;
-  assert.deepEqual(noReserve.filter((x) => x.priority).map((x) => x.entry.name), ['ben-a'], 'by the order alone ben-a (w2722: same reset, then the name)');
+  assert.deepEqual(noReserve.filter((x) => x.priority).map((x) => x.entry.name), ['ben-b'], 'by the weighted score alone ben-b has more weekly headroom per hour');
   // The other token fills up (5-hour window held): the worker waits, the orchestrator uses the reserve, the ops worker (w1112)
   // the held token, keeping the dispatcher's buffer.
   meters[fp(B2)] = usage(90, 27, { weeklyDays: 4, sessionHours: 2 });
@@ -516,7 +518,7 @@ test('w979: the pool listing orders by the picker, labels each token, and marks 
   assert.equal(taken.pools.get('lothsahn')!.filter((x) => x.priority).length, 0);
   // The best token fills its 5-hour window: priority moves to the next.
   const held = labels({ ...m, [fp(B2)]: usage(85, 27, { weeklyDays: 4, sessionHours: 2 }) });
-  assert.deepEqual(held.ben, ['ben-c pool:ok priority', 'ben-a pool:reserved', 'ben-b pool:held'], 'the ones no worker may take after, by their resets');
+  assert.deepEqual(held.ben, ['ben-c pool:ok priority', 'ben-b pool:held', 'ben-a pool:reserved'], 'the ones no worker may take after, by weighted quota score');
   assert.ok(!r.ben.concat(r.loth).join(' ').match(/score|%\/day|left over/));
 });
 
@@ -533,23 +535,23 @@ test('w1539/w2722: a token near its reset takes priority in the listing by its r
     const one = (p: string) => pools.get(p)!.map((x) => `${x.entry.name} ${poolLabel(x.view, x.priority)}`);
     return { ben: one('ben'), loth: one('lothsahn'), priorities: [...pools.values()].map((list) => list.filter((x) => x.priority).length) };
   };
-  // ben-a: 93% used, resets in 11 h; ben-b fresh (6 days); ben-c 60% (3 days). lothsahn's one token far from its reset.
+  // ben-a: 93% used, resets in 11 h (7% left / 2.13h eff = 79%/day); ben-b fresh (6d, 19.7%/day); ben-c 60% (3d, 19.5%/day).
   const m = { [fp(B1)]: usage(0, 93, { weeklyDays: 11 * H }), [fp(B2)]: usage(0, 1, { weeklyDays: 6 }), [fp(SHARED)]: usage(0, 60, { weeklyDays: 3 }), [fp(L1)]: usage(0, 40, { weeklyDays: 4 }) };
   const r = labels(m);
-  assert.deepEqual(r.ben, ['ben-a pool:ok priority', 'ben-c pool:ok', 'ben-b pool:ok'], 'the soonest weekly reset first (w2722)');
+  assert.deepEqual(r.ben, ['ben-a pool:ok priority', 'ben-b pool:ok', 'ben-c pool:ok'], 'highest weighted quota score first (w9194)');
   assert.deepEqual(r.loth, ['loth-a pool:ok priority']);
   assert.deepEqual(r.priorities, [1, 1], 'exactly one priority per pool');
   // The near-reset rule off: at 93% no cap is lifted, and the order is the same.
   const off = labels(m, {}, { vault: { pool: { nearResetHours: 0 } } });
-  assert.deepEqual(off.ben, ['ben-a pool:ok priority', 'ben-c pool:ok', 'ben-b pool:ok']);
+  assert.deepEqual(off.ben, ['ben-a pool:ok priority', 'ben-b pool:ok', 'ben-c pool:ok']);
   // At 97% with a job on it, inside the window: its one-at-a-time cap is lifted (pool:ok, not one-at-a-time), and it keeps
-  // the priority by its reset, on exactly one token.
+  // the priority by its weighted score (3% left / 2.13h eff = 33.8%/day > 19.7%/day), on exactly one token.
   const late = labels({ ...m, [fp(B1)]: usage(0, 97, { weeklyDays: 11 * H }) }, { [fp(B1)]: 1 });
-  assert.deepEqual(late.ben, ['ben-a pool:ok priority', 'ben-c pool:ok', 'ben-b pool:ok']);
+  assert.deepEqual(late.ben, ['ben-a pool:ok priority', 'ben-b pool:ok', 'ben-c pool:ok']);
   assert.deepEqual(late.priorities, [1, 1]);
   // The same with the rule off: one at a time with its slot taken, so it takes no worker and goes after the ones that may.
   const lateOff = labels({ ...m, [fp(B1)]: usage(0, 97, { weeklyDays: 11 * H }) }, { [fp(B1)]: 1 }, { vault: { pool: { nearResetHours: 0 } } });
-  assert.deepEqual(lateOff.ben, ['ben-c pool:ok priority', 'ben-b pool:ok', 'ben-a pool:one-at-a-time']);
+  assert.deepEqual(lateOff.ben, ['ben-b pool:ok priority', 'ben-c pool:ok', 'ben-a pool:one-at-a-time']);
   // lothsahn's case (w1659, Ben's pool at ~06:00Z 2026-10-21): the token resetting in 26 h goes before 45 h and 119 h.
   const ben = { [fp(B1)]: usage(4, 42, { weeklyDays: 119 * H }), [fp(B2)]: usage(0, 88, { weeklyDays: 26 * H }), [fp(SHARED)]: usage(8, 78, { weeklyDays: 45 * H }), [fp(L1)]: usage(0, 40, { weeklyDays: 4 }) };
   assert.deepEqual(labels(ben).ben, ['ben-b pool:ok priority', 'ben-c pool:ok', 'ben-a pool:ok']);

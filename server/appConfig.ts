@@ -136,9 +136,11 @@ export const SETTABLE_KEYS = [
   'vault.pool.reserveSessionPercent',
   // The dispatcher token's stop line (w1109): its workers are asked to save and stop, and no new one starts on it.
   'vault.pool.dispatcherStopPercent',
-  // The near-reset rule (w1539): its window in hours before a token's weekly reset (0: off), and the burst floor in tokens.
+  // The near-reset rule (w1539): its window in hours before a token's weekly reset (0: off), and the burst floor in tokens;
+  // and the weighted quota score's soft offset in hours (w1659, restored w9194).
   'vault.pool.nearResetHours',
   'vault.pool.nearResetFloorTokens',
+  'vault.pool.resetOffsetHours',
   // A token's own weekly cap (w2785, docs/vault.md section 4): a map of vault entry name to percent, merged into the one set
   // ({ "vault-ben-3": 90 }; a name set to null drops its cap; null drops them all). At its cap a token is retired for all work.
   'vault.pool.weeklyCapPercent',
@@ -794,8 +796,9 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       return Object.keys(merged).length ? merged : undefined;
     }
     case 'vault.pool.nearResetHours':
-    case 'vault.pool.nearResetFloorTokens': {
-      // The near-reset rule (w1539): hours from 0 (off) to 168, and a whole number of tokens from 0 to 10.
+    case 'vault.pool.nearResetFloorTokens':
+    case 'vault.pool.resetOffsetHours': {
+      // The near-reset rule (w1539): hours from 0 (off) to 168, and a whole number of tokens from 0 to 10; the score's soft offset (w1659, restored w9194): hours from 0 (off) to 168.
       const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
       const why = poolSettingProblem(key.slice('vault.pool.'.length) as PoolConfigKey, n);
       if (why) throw new Error(why.replace('config vault.pool.', 'vault.pool.'));

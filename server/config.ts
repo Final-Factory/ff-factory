@@ -629,8 +629,8 @@ export interface Config {
      * set_app_config: sessionHoldPercent (80), onePerWeeklyPercent (95), retireWeeklyPercent (99), reservePerDayPercent
      * (5: the dispatcher's token keeps this per day left until its weekly reset), reserveSessionPercent (20) and
      * dispatcherStopPercent (95: either meter of the dispatcher's token at or above it stops its workers, w1109),
-     * nearResetHours (12: the near-reset caps' window before a token's weekly reset, 0 off, w1539), nearResetFloorTokens (1).
-     * resetOffsetHours (w1659) is retired with the score (w2722): accepted, does nothing.
+     * nearResetHours (12: the near-reset caps' window before a token's weekly reset, 0 off, w1539), nearResetFloorTokens (1),
+     * and resetOffsetHours (24: the weighted score's soft offset off the hours to a weekly reset, 0 off, w1659, restored w9194).
      * weeklyCapPercent (w2785): a token's own weekly cap by vault entry name ({ "vault-ben-3": 90 }), docs/vault.md section 4.
      */
     pool?: PoolConfig;
