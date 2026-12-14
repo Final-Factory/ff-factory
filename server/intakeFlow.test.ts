@@ -160,7 +160,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, intakeCfg
     const r = await tool.handler(args);
     return { text: r.content.map((c) => c.text).join('\n'), isError: !!r.isError };
   };
-  const heard = (id: string, tag: string) => store.readTranscript(id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' }> => e.kind === 'user' && e.from === 'system' && e.text.split('\n').some((l) => l.startsWith(tag)));
+  const heard = (id: string, tag: string) => store.readTranscript(id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => ((e.kind === 'user' && e.from === 'system') || e.kind === 'system') && e.text.split('\n').some((l) => l.startsWith(tag)));
   const work = () => [...store.work.values()];
   return { dir, cfg, store, sessions, machines, closers, agents, o, intake, discord, dispatcher, call, heard, work, attention };
 }

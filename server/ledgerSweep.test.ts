@@ -154,7 +154,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, ledger: C
     ];
     fs.appendFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
   };
-  const heard = (who: Requester = BEN) => store.readTranscript(o.personalFor(who).info.id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' }> => e.kind === 'user' && e.from === 'system' && e.text.startsWith('[ledger cleanup]'));
+  const heard = (who: Requester = BEN) => store.readTranscript(o.personalFor(who).info.id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => ((e.kind === 'user' && e.from === 'system') || e.kind === 'system') && e.text.startsWith('[ledger cleanup]'));
   const get = (id: string) => o.requireWork(id);
   return { dir, cfg, store, sessions, agents, o, sweep, world, request, worker, pr, opened, heard, get };
 }

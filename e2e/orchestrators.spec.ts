@@ -34,7 +34,9 @@ async function transcript(request: APIRequestContext, id: string): Promise<Trans
 
 /** What a harness message said to a session, by its tag at a line start ("[dispatch]", "[worker update]"). */
 async function heard(request: APIRequestContext, id: string, tag: string, containing = ''): Promise<string[]> {
-  return (await transcript(request, id)).filter((e) => e.kind === 'user' && e.from === 'system' && e.text.split('\n').some((l) => l.startsWith(tag)) && e.text.includes(containing)).map((e) => (e as { text: string }).text);
+  return (await transcript(request, id))
+    .filter((e) => ((e.kind === 'user' && e.from === 'system') || e.kind === 'system') && e.text.split('\n').some((l) => l.startsWith(tag)) && e.text.includes(containing))
+    .map((e) => (e as { text: string }).text);
 }
 
 async function workTitled(request: APIRequestContext, title: string): Promise<WorkItem> {

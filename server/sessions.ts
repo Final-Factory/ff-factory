@@ -7,6 +7,7 @@ import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import type { CompactionTrigger, DeliveredAttachment, EffortLevel, ImageInput, ImageRef, OrchestratorRole, PendingPermission, PermissionMode, Requester, SessionInfo, SessionKind } from '../shared/types.ts';
 import { attachmentBlock } from '../shared/attachments.ts';
+import { formatDisplayDigest, MAX_DISPLAY_DIGEST } from '../shared/displayOnly.ts';
 import { JOINED_MARK, RELAYED_MARK } from '../shared/conditional.ts';
 import { emit } from './store.ts';
 import { accountKeyOf } from './usage.ts';
@@ -881,7 +882,16 @@ export class AgentSession implements SessionHandle {
       else this.meter.addUser(text.length + 200 + refs.length * IMAGE_CHARS);
       // The files come after the text, as a block the agent reads as data (shared/attachments.ts).
       const files = attachmentBlock(attachments, this.info.kind === 'orchestrator' ? 'orchestrator' : 'worker');
-      this.input!.push(promptText(this.info.kind, files ? (text ? `${text}\n\n${files}` : files) : text, from, requestedBy), uuid, images);
+      // w9224: drain any batched display-only notices shown in chat since this personal orchestrator's last real turn.
+      let digest = '';
+      if (this.info.kind === 'orchestrator' && this.info.orchestratorRole === 'personal' && (this.info.displayDigest?.length || this.info.displayDigestOmitted)) {
+        digest = formatDisplayDigest(this.info.displayDigest ?? [], this.info.displayDigestOmitted ?? 0);
+        this.info.displayDigest = undefined;
+        this.info.displayDigestOmitted = undefined;
+      }
+      const promptParts = [text, digest, files].filter(Boolean);
+      const modelInput = promptText(this.info.kind, promptParts.join('\n\n'), from, requestedBy);
+      this.input!.push(modelInput, uuid, images);
     }
     const opens = !this.info.turnOpenSince;
     // A message after a compaction: the turn that ends next is this message's, not the compaction's (w535).
@@ -2670,5 +2680,34 @@ export class SessionManager {
   /** A system line in a session's transcript (w1749: what the automatic compaction's retries did). */
   note(id: string, text: string) {
     if (this.sessions.has(id)) this.store.append(id, { kind: 'system', text });
+  }
+
+  /**
+   * w9224: deliver a display-only harness notice to a personal orchestrator without waking it: append it straight to
+   * the person's chat feed as a plain system line and batch its compact summary into `displayDigest` for the next real
+   * turn. Returns false for non-personal sessions so callers can fall back to send().
+   */
+  deliverDisplayOnly(id: string, displayLine: string, digestLine: string, now = new Date()): boolean {
+    const s = this.sessions.get(id);
+    if (!s || s.info.kind !== 'orchestrator' || s.info.orchestratorRole !== 'personal') return false;
+    this.store.append(id, { kind: 'system', text: displayLine });
+    const hhmm = now.toISOString().slice(11, 16) + 'Z';
+    const list = [...(s.info.displayDigest ?? [])];
+    const last = list.at(-1);
+    const repeat = last ? /^\d{2}:\d{2}Z ([\s\S]*?)(?: \(×(\d+)\))?$/.exec(last) : null;
+    if (repeat && repeat[1] === digestLine) {
+      const count = (Number(repeat[2]) || 1) + 1;
+      list[list.length - 1] = `${hhmm} ${digestLine} (×${count})`;
+    } else {
+      list.push(`${hhmm} ${digestLine}`);
+      if (list.length > MAX_DISPLAY_DIGEST) {
+        const drop = list.length - MAX_DISPLAY_DIGEST;
+        list.splice(0, drop);
+        s.info.displayDigestOmitted = (s.info.displayDigestOmitted ?? 0) + drop;
+      }
+    }
+    s.info.displayDigest = list;
+    this.store.putSession(s.info);
+    return true;
   }
 }

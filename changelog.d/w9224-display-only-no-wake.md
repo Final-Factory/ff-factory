@@ -1,0 +1,1 @@
+- Stop waking personal orchestrators for display-only harness messages (routine `[dispatch]` status lines, status-only `[worker update]`s, routine `[ledger cleanup]`, `[intake auto-closed]`). They go straight to the person's chat feed as plain system lines and are batched into a compact digest on the orchestrator's next real turn across all people and all projects (w9224).
