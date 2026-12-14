@@ -21,7 +21,7 @@ import { SnapshotFile, readJsonDurable, checkObject, stringifyObjectSliced } fro
 import { SESSION_REQUESTS_TOP } from './toolOutput.ts';
 import type { SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { WORK_OPEN } from '../shared/types.ts';
-import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, type Coordination, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendReport, type SpendRole } from '../shared/spend.ts';
+import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendReport, type SpendRole } from '../shared/spend.ts';
 export type { How, ReportOptions, RequestSpend, SessionSpend, SpendReport, SpendRole };
 import { addCats, carriedTotals, addModels, addTok, fmtTokens, fmtUsd, listUsd, priceOf, scaleTok, sumTok, zeroTok, CATEGORY_LABEL, CHARS_PER_TOKEN, OUTPUT_TOKENS_PER_CHAR, type Cats, type MeterTurn, type ModelTok, type Tok, type TurnUsage } from '../shared/spend.ts';
 
@@ -163,6 +163,41 @@ export function keepOtherEngines(prev: ModelTok | undefined, cum: ModelTok): Mod
  */
 export const needsEngineReplay = (s: Pick<SessionSpend, 'models' | 'role' | 'runs'>): boolean =>
   isCoordinatorRole(s.role) || new Set([...Object.keys(s.models), ...(s.runs ?? []).map((r) => r.model ?? '')].filter(Boolean).map(engineOfModel)).size > 1;
+/** w9202: a turn agy ran (Gemini): every model its running totals name is Gemini's. */
+export const isGeminiTurn = (u: TurnUsage | undefined): boolean => !!u?.cum && Object.keys(u.cum).length > 0 && Object.keys(u.cum).every((k) => engineOfModel(k) === 'gemini');
+/** w9202: a session that may hold agy turns: a coordinator (it switches engines per turn, w8996) or one that ran on Gemini. */
+export const mayHoldGemini = (s: Pick<SessionSpend, 'models' | 'role' | 'runs'>): boolean =>
+  isCoordinatorRole(s.role) || [...Object.keys(s.models), ...(s.runs ?? []).map((r) => r.model ?? '')].some((k) => k && engineOfModel(k) === 'gemini');
+const zeroGem = (): GemUse => ({ turns: 0, ms: 0, ctx: 0 });
+const addGemUse = (a: GemUse, b: GemUse, f = 1): GemUse => ({ turns: a.turns + b.turns * f, ms: a.ms + b.ms * f, ctx: a.ctx + b.ctx * f });
+/** w9202: one agy turn's proxies added (by weight) to a day and sign-in. */
+export function addGem(days: GemDays | undefined, d: string, account: string, g: GemUse, f = 1): GemDays {
+  const out = days ?? {};
+  const byAcct = (out[d] ??= {});
+  byAcct[account] = addGemUse(byAcct[account] ?? zeroGem(), g, f);
+  return out;
+}
+/** w9202: the agy use of the days from sinceDay to untilDay, in all and by sign-in. */
+export function gemIn(days: GemDays | undefined, sinceDay = '0000', untilDay = '9999'): { total: GemUse; byAccount: Record<string, GemUse> } {
+  let total = zeroGem();
+  const byAccount: Record<string, GemUse> = {};
+  for (const [d, accts] of Object.entries(days ?? {})) {
+    if (d < sinceDay || d > untilDay) continue;
+    for (const [a, g] of Object.entries(accts)) {
+      total = addGemUse(total, g);
+      byAccount[a] = addGemUse(byAccount[a] ?? zeroGem(), g);
+    }
+  }
+  return { total, byAccount };
+}
+/** w9202: "12 turns, 1.4 h, 3.1M context": agy's proxies, never tokens. */
+export function gemLine(g: GemUse): string {
+  const h = g.ms / 3_600_000;
+  return `${Math.round(g.turns * 10) / 10} agy turn(s), ${h >= 1 ? `${h.toFixed(1)} h` : `${Math.round(g.ms / 60_000)} min`} of turn time, ${fmtTokens(g.ctx)} of context at the turns' ends summed`;
+}
+export const GEMINI_NOTE =
+  'Gemini (agy) use is a proxy: agy reports no token counts and $0 (its ACP usage_update carries only the context size), so its turns, their wall time and the context they ended with are counted; the quota is the sign-in\'s last `agy usage` reading.';
+
 /** Every count of a model's totals at or above the last ones: the totals continued. */
 const grewFrom = (c: Tok, p: Tok) => c.usd >= p.usd && c.in >= p.in && c.out >= p.out && c.cr >= p.cr && c.cw >= p.cw;
 /** When the portal began recording by the rules of w1160 and w1161 (the a9d5eae restart, 2026-10-13 01:52:30 -06:00, from the journal's first spend backfill line 90 s later). Turns before it were recorded by the old ones. */
@@ -436,6 +471,7 @@ export class SpendStore {
       s.fixV = 2; // recorded by the current rules from its first turn
       s.carriedV = 1; // and by the carried-totals rule (w2007)
       s.engineV = 1; // and by the per-engine totals (w9202)
+      s.gemV = 1; // and its agy turns are counted live (w9202)
       this.sessions.set(id, s);
     }
     if (info) {
@@ -582,7 +618,12 @@ export class SpendStore {
     const allocs = attribute(info ?? infoOfRecord(s), items, texts, startMs);
     const run = this.runOf(s, info, u, at);
     this.noteRun(s, at, run);
-    this.add({ s, at, models, total, estimated, meter: u?.meter, allocs, items, info, account: this.accountOf(info) });
+    const account = this.accountOf(info);
+    this.add({ s, at, models, total, estimated, meter: u?.meter, allocs, items, info, account });
+    if (isGeminiTurn(u)) {
+      if (s.gemV !== 1) s.gemFrom ??= seq; // backfillGemini reads only the agy turns before it
+      this.addGemTurn(s, at, account, { turns: 1, ms: durationMs, ctx: u?.main?.cr ?? 0 }, allocs, items);
+    }
     this.logTurn({
       at,
       s: s.id,
@@ -993,6 +1034,60 @@ export class SpendStore {
     }
     this.changed();
     return { removedUsd, turns: diffs.length };
+  }
+
+  /** w9202: an agy turn's proxies on its session and, by weight, its requests. */
+  private addGemTurn(s: SessionSpend, at: string, account: string, g: GemUse, allocs: Alloc[], items: readonly WorkItem[] | undefined) {
+    const d = day(at);
+    s.gem = addGem(s.gem, d, account, g);
+    for (const al of allocs) {
+      const r = this.requestRec(al.id, items, at);
+      r.gem = addGem(r.gem, d, account, g, al.weight);
+    }
+  }
+
+  /**
+   * w9202: the agy turns a session ran before its agy turns were counted live, from its transcript, once (`gemV` 1): on the
+   * requests and weights the turn log recorded for each (else the attribution rule), on the session's agy account when it has
+   * one (the turn log keeps no account), else "agy (sign-in not recorded)". Only a session that may hold agy turns is read.
+   */
+  async backfillGemini(sessionId: string, events: AsyncIterable<TranscriptEvent> | undefined, info: SessionInfo | undefined): Promise<{ turns: number; ms: number }> {
+    const none = { turns: 0, ms: 0 };
+    const s = this.sessions.get(sessionId);
+    if (!s || s.gemV === 1) return none;
+    s.gemV = 1;
+    this.changed();
+    if (!mayHoldGemini(s) || !events) return none;
+    const items = [...this.ctx.work()];
+    const known = new Set(this.requests.keys());
+    const who = info ?? infoOfRecord(s);
+    const logged = this.loggedTurns(sessionId);
+    const agyAccts = Object.keys(s.accounts ?? {}).filter((k) => k.includes('agy:'));
+    const account = agyAccts.length === 1 ? agyAccts[0] : 'agy (sign-in not recorded)';
+    const until = s.gemFrom ?? Infinity;
+    let pending: { uuid?: string; text: string }[] = [];
+    let turns = 0;
+    let ms = 0;
+    for await (const e of events) {
+      if (e.kind === 'user') {
+        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        continue;
+      }
+      if (e.kind !== 'result') continue;
+      const mine = e.answers?.length ? pending.filter((t) => t.uuid && e.answers!.includes(t.uuid)) : [];
+      const used = mine.length ? mine : pending;
+      pending = mine.length ? pending.filter((t) => !mine.includes(t)) : [];
+      if (e.seq >= until) break;
+      if (!isGeminiTurn(e.usage)) continue;
+      const req = logged.get(e.t)?.req;
+      const startMs = (Date.parse(e.t) || 0) - e.durationMs;
+      const allocs: Alloc[] = req ? req.filter(([id]) => known.has(id)).map(([id, weight]) => ({ id, weight, how: (isBucket(id) ? 'bucket' : 'message') as How })) : attribute(who, items, used.map((t) => t.text), startMs, known);
+      this.addGemTurn(s, e.t, account, { turns: 1, ms: e.durationMs, ctx: e.usage?.main?.cr ?? 0 }, allocs, items);
+      turns++;
+      ms += e.durationMs;
+    }
+    if (turns) this.changed();
+    return { turns, ms };
   }
 
   /**
@@ -1455,7 +1550,38 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     });
     phases = { fleet, machines: machines.sort((a, b) => phaseSum(b) - phaseSum(a)), requests };
   }
-  return { sinceDay, untilDay, total, estimated, models, accounts, top, workers, coordination, topCoordination, kinds, where, buckets, measuredCats: measured, ...(reread ? { reread } : {}), ...(phases ? { phases } : {}) };
+  const gemini = geminiInWindow(spend, sinceDay, untilDay, o.agySignIn, o.top ?? 15);
+  return { sinceDay, untilDay, total, estimated, models, accounts, top, workers, coordination, topCoordination, kinds, where, buckets, measuredCats: measured, ...(reread ? { reread } : {}), ...(phases ? { phases } : {}), ...(gemini ? { gemini } : {}) };
+}
+
+/** w9202: the window's agy use: by sign-in from the sessions' turns, by request from the requests' (a turn's weight split as its dollars would be). */
+function geminiInWindow(spend: SpendStore, sinceDay: string, untilDay: string, signIn: ((account: string) => string | undefined) | undefined, top: number): SpendReport['gemini'] {
+  let total: GemUse = { turns: 0, ms: 0, ctx: 0 };
+  const byAccount: Record<string, GemUse> = {};
+  for (const s of spend.sessions.values()) {
+    const g = gemIn(s.gem, sinceDay, untilDay);
+    if (!g.total.turns) continue;
+    total = { turns: total.turns + g.total.turns, ms: total.ms + g.total.ms, ctx: total.ctx + g.total.ctx };
+    for (const [a, u] of Object.entries(g.byAccount)) {
+      const b = byAccount[a] ?? { turns: 0, ms: 0, ctx: 0 };
+      byAccount[a] = { turns: b.turns + u.turns, ms: b.ms + u.ms, ctx: b.ctx + u.ctx };
+    }
+  }
+  if (!total.turns) return undefined;
+  const bySignIn = Object.entries(byAccount)
+    .map(([account, g]) => {
+      const name = signIn?.(account);
+      return { account, ...(name ? { signIn: name } : {}), ...g };
+    })
+    .sort((a, b) => b.ms - a.ms);
+  const byRequest = [...spend.requests.values()]
+    .flatMap((r) => {
+      const g = gemIn(r.gem, sinceDay, untilDay).total;
+      return g.turns ? [{ id: r.id, title: r.title, ...g }] : [];
+    })
+    .sort((a, b) => b.ms - a.ms)
+    .slice(0, Math.max(1, top));
+  return { total, bySignIn, byRequest };
 }
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
@@ -1502,6 +1628,13 @@ export function renderReport(r: SpendReport): string {
     for (const m of r.phases.machines) lines.push(`- ${m.machine}: ${phaseLine(m)}`);
     for (const q of r.phases.requests) lines.push(`- ${q.id} "${q.title.slice(0, 60)}": ${phaseLine(q)}`);
   } else lines.push('', 'No phase readings yet in this window: they come from agents that run the w2018 code.');
+  if (r.gemini) {
+    lines.push('', `Gemini (agy), not in the dollars above: ${gemLine(r.gemini.total)}. ${GEMINI_NOTE}`);
+    lines.push('By sign-in:');
+    for (const a of r.gemini.bySignIn) lines.push(`- ${a.signIn ?? a.account}${a.signIn ? ` (${a.account})` : ''}: ${gemLine(a)}`);
+    lines.push(`By request (a turn naming several is split evenly), top ${r.gemini.byRequest.length} by turn time:`);
+    for (const q of r.gemini.byRequest) lines.push(`- ${q.id} "${q.title.slice(0, 70)}": ${gemLine(q)}`);
+  }
   return lines.join('\n');
 }
 
@@ -1518,7 +1651,7 @@ export function costLine(spend: SpendStore | undefined, id: string): string {
 }
 
 /** One request's spend in full: models, sessions with their transcripts, categories. `link(sessionId)` gives a session's transcript URL. */
-export function renderRequest(spend: SpendStore, id: string, link: (sessionId: string) => string, retainDays: number): string {
+export function renderRequest(spend: SpendStore, id: string, link: (sessionId: string) => string, retainDays: number, signIn?: (account: string) => string | undefined): string {
   const r = spend.request(id);
   if (!r) return `No spend recorded for ${id} (spend is recorded from the turns after the w859 deploy and backfilled from older transcripts).`;
   const lines: string[] = [];
@@ -1544,6 +1677,11 @@ export function renderRequest(spend: SpendStore, id: string, link: (sessionId: s
   if (accounts.length) {
     lines.push('Per Claude account (the account of the process that ran each turn):');
     for (const [k, v] of accounts) lines.push(`- ${k}: ${tokLine(v)}`);
+  }
+  const gem = gemIn(r.gem);
+  if (gem.total.turns) {
+    lines.push(`Gemini (agy), not in the dollars above: ${gemLine(gem.total)}. ${GEMINI_NOTE}`);
+    for (const [k, g] of Object.entries(gem.byAccount).sort((a, b) => b[1].ms - a[1].ms)) lines.push(`- on ${signIn?.(k) ?? k}: ${gemLine(g)}`);
   }
   lines.push('Sessions, the workers first, then the coordinators (a session that served several requests shows only this request\'s share):');
   const sessionRows = spend.sessionsOf(id).sort((a, b) => Number(isCoordinatorRole(a.share.role)) - Number(isCoordinatorRole(b.share.role)));
@@ -1582,12 +1720,14 @@ function daySplit(r: RequestSpend): { day: string; workers: number; coordination
 }
 
 /** One session's spend, models, context readings and the requests it served. */
-export function renderSession(spend: SpendStore, id: string, link: (sessionId: string) => string, requestsTop: number = SESSION_REQUESTS_TOP): string {
+export function renderSession(spend: SpendStore, id: string, link: (sessionId: string) => string, requestsTop: number = SESSION_REQUESTS_TOP, signIn?: (account: string) => string | undefined): string {
   const s = spend.session(id);
   if (!s) return `No spend recorded for session ${id}.`;
   const lines = [`${s.id} ${s.role}${isCoordinatorRole(s.role) ? ' (its cost is coordination)' : ''} "${s.title}"${s.machine ? ` on ${s.machine}` : ''}${s.person ? ` for ${s.person}` : ''}: ${tokLine(s.total)}, ${s.turns} turn(s), ${s.firstAt.slice(0, 16).replace('T', ' ')} to ${s.lastAt.slice(0, 16).replace('T', ' ')}.${s.estimated.usd > 0.005 ? ` ${fmtUsd(s.estimated.usd)} of it is estimated.` : ''} Transcript: ${s.transcript?.state === 'pruned' ? `pruned ${s.transcript.prunedAt?.slice(0, 10) ?? ''}` : s.transcript?.state === 'gz' ? 'compressed' : 'kept'}; ${link(s.id)}`];
   for (const [k, v] of Object.entries(s.models).sort((a, b) => b[1].usd - a[1].usd)) lines.push(`- ${k}: ${tokLine(v)}`);
   for (const [k, v] of Object.entries(s.accounts ?? {}).sort((a, b) => b[1].usd - a[1].usd)) lines.push(`- on ${k}: ${tokLine(v)}`);
+  const gem = gemIn(s.gem);
+  if (gem.total.turns) lines.push(`Gemini (agy), not in the dollars above: ${gemLine(gem.total)}; ${Object.entries(gem.byAccount).map(([k, g]) => `on ${signIn?.(k) ?? k} ${Math.round(g.turns)} turn(s)`).join(', ')}. ${GEMINI_NOTE}`);
   const reqs = Object.entries(s.requests).sort((a, b) => b[1] - a[1]);
   /** The first `requestsTop` of the requests a session served, most costly first, and what the rest came to (w1159). */
   const top = (entries: [string, number][]) => {

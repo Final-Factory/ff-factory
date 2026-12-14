@@ -807,6 +807,19 @@ export type SpendRole = 'worker' | 'dispatcher' | 'personal' | 'ops' | 'standing
 /** How a turn was tied to a request: the `[about]` line, the request the worker was last sent, the ids a message named, or none. */
 export type How = 'about' | 'link' | 'message' | 'bucket' | 'backfill';
 
+/**
+ * w9202: what agy (Antigravity, Gemini) turns used. agy reports no token counts: ACP's `usage_update` carries only the context's
+ * size and a cost, which agy leaves at $0 (server/agyQuery.ts), so these are proxies, never tokens: the turns, their wall time,
+ * and the context each turn ended with (summed over turns). The sign-in's quota is read apart (`agy usage`, server/agyAccounts.ts).
+ */
+export interface GemUse {
+  turns: number;
+  ms: number;
+  ctx: number;
+}
+/** w9202: GemUse by UTC day, then by the account the turn ran on (`account agy:<fingerprint>`: the sign-in). */
+export type GemDays = Record<string, Record<string, GemUse>>;
+
 /** One session's spend, over every request it served. */
 export interface SessionSpend {
   id: string;
@@ -857,6 +870,12 @@ export interface SessionSpend {
   carriedFrom?: number;
   /** `engineV` 1: correctEngineSwitch has looked at this session (w9202): no Claude turn after an agy turn is billed Claude's whole running total. */
   engineV?: number;
+  /** w9202: its agy turns (proxies: GemUse), by day and sign-in. */
+  gem?: GemDays;
+  /** `gemV` 1: backfillGemini has read its agy turns from before the live record (`gemFrom` on), or it had none. */
+  gemV?: number;
+  /** The seq of the first agy turn recorded live (w9202): backfillGemini reads only the turns before it. */
+  gemFrom?: number;
   /** `acctV` 1: its accounts are right after correctHistory (repairAccounts, w1209). */
   acctV?: number;
   coordFrom?: number;
@@ -903,6 +922,8 @@ export interface RequestSpend {
    * split get their days from `rebuildCoordination`, an estimate (docs/spend.md).
    */
   coordDays?: Record<string, Record<string, Tok>>;
+  /** w9202: its agy turns (proxies: GemUse), by weight like `days`, by day and sign-in. */
+  gem?: GemDays;
 }
 
 /** The sessions whose turns are billed as coordination: they run the work, they do not do it. */
@@ -927,6 +948,8 @@ export interface ReportOptions {
   days?: number;
   top?: number;
   includeBuckets?: boolean;
+  /** w9202: an agy account key's sign-in, with its last quota reading, for the Gemini lines ("agy-ben, weekly 100% used, resets …"). */
+  agySignIn?: (account: string) => string | undefined;
 }
 
 export interface SpendReport {
@@ -955,6 +978,8 @@ export interface SpendReport {
   reread?: { n: number; chars: number; afterCompact: number };
   /** w2018: the workers' metered dollars by phase and their pushes, fleet-wide, by machine and for the top requests (absent: none in the window). */
   phases?: { fleet: PhaseRow; machines: (PhaseRow & { machine: string })[]; requests: (PhaseRow & { id: string; title: string })[] };
+  /** w9202: agy (Gemini) use in the window, proxies (GemUse), by sign-in and by request (absent: no agy turn in the window). */
+  gemini?: { total: GemUse; bySignIn: ({ account: string; signIn?: string } & GemUse)[]; byRequest: ({ id: string; title: string } & GemUse)[] };
 }
 
 /** A phase reading over a window (w2018): list-price dollars by phase, worker sessions with a reading, and their pushes. */

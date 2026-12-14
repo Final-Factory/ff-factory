@@ -449,6 +449,20 @@ const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\
  * remains unless the line says "used"; the meter holds the share used, as the Claude meters do. Table rules and column bars
  * are ignored; a line without a window and a percent is not a meter, so a format agy changes reads as no quota, not a wrong one.
  */
+/**
+ * w9202: a sign-in for spend_report's Gemini lines: its name and its last quota reading ("agy-ben: Gemini weekly 100% used,
+ * resets 2026-12-17 05:36 UTC, checked 2026-12-14 18:00 UTC"). No email, no token.
+ */
+export function agySignInLine(h: Pick<AgyAccountHealth, "name" | "checkedAt" | "quota">): string {
+  const when = (iso?: string) => (iso ? ` (resets ${iso.slice(0, 16).replace("T", " ")} UTC)` : "");
+  const meters = (h.quota ?? []).flatMap((g) => [
+    ...(g.weekly ? [`${g.group} weekly ${Math.round(g.weekly.percent)}% used${when(g.weekly.resetsAt)}`] : []),
+    ...(g.fiveHour ? [`${g.group} 5-hour ${Math.round(g.fiveHour.percent)}% used${when(g.fiveHour.resetsAt)}`] : []),
+  ]);
+  const checked = h.checkedAt ? `, checked ${new Date(h.checkedAt).toISOString().slice(0, 16).replace("T", " ")} UTC` : "";
+  return meters.length ? `${h.name}: ${meters.join("; ")}${checked}` : `${h.name}${h.checkedAt ? `: no quota read${checked}` : ": not checked yet"}`;
+}
+
 export function parseAgyUsage(lines: string[]): AgyQuotaGroup[] {
   const groups = new Map<string, AgyQuotaGroup>();
   for (const raw of lines) {
@@ -520,6 +534,17 @@ export class AgyAccounts {
     return entries
       .map((e) => ({ ...this.base(e), ...(this.health.get(e.name) ?? {}) }))
       .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * w9202: the sign-in a spend account key names (`account agy:<fingerprint>`, server/usage.ts accountKeyOf), by its vault
+   * entry's fingerprint now or before a sign-in again, with its last check. Nothing that names the Google account.
+   */
+  signInOf(account: string): AgyAccountHealth | undefined {
+    const fp = account.replace(/^account /, "").replace(/^agy:/, "");
+    if (!fp || fp === account) return undefined;
+    const all = this.list();
+    return all.find((h) => h.fingerprint === fp || this.prints.get(h.name)?.has(fp));
   }
 
   private base(e: VaultEntryMeta): AgyAccountHealth {
