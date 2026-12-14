@@ -919,7 +919,7 @@ const statKey = (p: string) => {
  * running, which BEAST has at every make) removed the uv copy as planted: the uv make answered a path that was gone, and
  * BEAST's prune got spawn ENOENT. The sweep also never removes a copy this run made or is making (sweep).
  */
-export const LOW_COPY_BASES = ['claude', 'node', 'gh', 'uv', 'uvx'] as const;
+export const LOW_COPY_BASES = ['claude', 'node', 'gh', 'uv', 'uvx', 'agy'] as const;
 /** The names `LowCopies.make` gives its copies (`<base>-<size>-<mtime>[-<n>][.exe]`, base one of LOW_COPY_BASES); anything else in `tools/low` is planted. */
 export const LOW_COPY_NAME = new RegExp(`^(${LOW_COPY_BASES.join('|')})-\\d+-\\d+(-\\d+)?(\\.exe)?$`, 'i');
 
@@ -1062,6 +1062,43 @@ export function deleteBatches(paths: readonly string[]): string[][] {
  */
 export function lowCopiesWanted(cfg: { workerIntegrity?: string; root?: string }, platform: NodeJS.Platform): boolean {
   return platform === 'win32' && cfg.workerIntegrity === 'low' && !!cfg.root;
+}
+
+/**
+ * w9149: the Low copy of `agy.exe` a Windows sandbox Antigravity worker runs (`FF_AGY_PATH`), matching `checkedLowClaude`.
+ *
+ * `<root>\tools\agy` is Medium-only (`MEDIUM_TOOLS`), so without a Low copy in `<root>\tools\low` (`LowCopies`), `agy.exe`
+ * starts at Medium integrity (`S-1-16-8192`) while the worker's cargo targets, `ffu.exe`, `ffu-client` tests and
+ * `git-session\<id>\cmd\git.exe` (hard-linked from Low `tools\git`) carry `Mandatory Label\Low Mandatory Level`. Spawning a
+ * Low-labelled binary that initializes `user32.dll` / console from a Medium parent/ConPTY exits immediately with
+ * `0xC0000142` (`STATUS_DLL_INIT_FAILED`) before `main()`, and running `agy.exe` at Medium also bypasses the Low write fence.
+ *
+ * Fail-closed: if a sandbox `agy` run has `low` on and no verified Low copy of `agy.exe` can be checked or made, this throws
+ * so the run is held rather than starting at Medium.
+ */
+export function checkedLowAgy(
+  low: { agy?: string },
+  deps: {
+    check: (copy: string) => string | undefined;
+    source: () => string | undefined;
+    make: (exe: string) => string | undefined;
+    probe: (copy: string) => { ok: boolean; why?: string };
+  },
+): string {
+  if (low.agy) {
+    const ok = deps.check(low.agy);
+    if (!ok) throw new Error(`worker integrity: the Low agy copy ${low.agy} could not be checked or made again; sandbox agy runs are held (w9149)`);
+    low.agy = ok;
+    return ok;
+  }
+  const src = deps.source();
+  if (!src) throw new Error('worker integrity: pinned agy is not placed here; sandbox agy runs are held instead of starting at Medium (w9149)');
+  const made = deps.make(src);
+  if (!made) throw new Error(`worker integrity: could not make a Low agy copy from ${src}; sandbox agy runs are held instead of starting at Medium (w9149)`);
+  const p = deps.probe(made);
+  if (!p.ok) throw new Error(`worker integrity: the Low agy copy ${made} could not run (${p.why ?? 'probe failed'}); sandbox agy runs are held instead of starting at Medium (w9149)`);
+  low.agy = made;
+  return made;
 }
 
 /**
