@@ -132,3 +132,45 @@ test('w1163: the dispatcher and a person\'s orchestrator say how to load a defer
     }
   });
 });
+
+test('w9197: orchestrator MCP schemas enforce and document the five limits up front', async () => {
+  const { z } = await import('zod');
+  await withCoordinators((agents, kinds) => {
+    const info = (k: string) => kinds.find(([name]) => name.startsWith(k))![1];
+    const personalBelt = agents.orchestratorBelt(info('owner (Ben)'));
+    const dispatcherBelt = agents.orchestratorBelt(info('dispatcher'));
+
+    // 1. message_agent hides dispatcher-only fields from personal orchestrators and marks them "Dispatcher only" for the dispatcher.
+    const pMsg = personalBelt.find((t) => t.name === 'message_agent')!;
+    for (const f of ['work_id', 'title', 'session', 'session_reason', 'for_user', 'override_gate']) assert.ok(!(f in pMsg.schema), `personal message_agent omits ${f}`);
+    assert.match(pMsg.description, /\[about wNNN\]/);
+    const dMsg = dispatcherBelt.find((t) => t.name === 'message_agent')!;
+    for (const f of ['work_id', 'title', 'session', 'session_reason']) {
+      assert.ok(f in dMsg.schema, `dispatcher message_agent has ${f}`);
+      assert.match((dMsg.schema[f] as { description?: string }).description ?? '', /^Dispatcher only/);
+    }
+
+    // 2. set_timer enforces every_minutes max 10080 and supports monthly { day, time }.
+    const pTimer = personalBelt.find((t) => t.name === 'set_timer')!;
+    const timerSchema = z.object(pTimer.schema);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { every_minutes: 10080 } }).success, true);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { every_minutes: 10081 } }).success, false);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { every_minutes: 43200 } }).success, false);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { monthly: { day: 1, time: '09:00' }, tz: 'America/New_York' } }).success, true);
+    assert.equal(timerSchema.safeParse({ title: 'x', note: 'y', schedule: { monthly: { day: 32, time: '09:00' } } }).success, false);
+    assert.match(pTimer.description, /10080/);
+    assert.match(pTimer.description, /monthly/);
+
+    // 3 & 4. update_work documents multi-worker note routing and accepts answers_question 1..6 or "all".
+    const pUpdate = personalBelt.find((t) => t.name === 'update_work')!;
+    const updateSchema = z.object(pUpdate.schema);
+    assert.match((pUpdate.schema.note as { description?: string }).description ?? '', /more than one worker/);
+    assert.equal(updateSchema.safeParse({ id: 'w1', note: 'yes', answers_question: 2 }).success, true);
+    assert.equal(updateSchema.safeParse({ id: 'w1', note: 'yes', answers_question: 'all' }).success, true);
+    assert.equal(updateSchema.safeParse({ id: 'w1', note: 'yes', answers_question: 'other' }).success, false);
+
+    // 5. close_question documents that direct replies close [for you] automatically.
+    const pClose = personalBelt.find((t) => t.name === 'close_question')!;
+    assert.match(pClose.description, /closes it by itself/);
+  });
+});

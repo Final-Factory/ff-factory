@@ -272,7 +272,7 @@ interface HeldCall {
 }
 /** update_work's input (Agents' tool). */
 type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all' };
-type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
+type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number | 'all'; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
 
 /** Held calls kept per chat at most, and for how long. */
 const HELD_MAX = 10;
@@ -1518,7 +1518,7 @@ export class Orchestrators {
    * told whose question it would settle and names the worker (a note to every worker would leave the question open and
    * reach workers it is not for, the very misreading w2895 showed). With one worker it answers that worker, as before.
    */
-  private routeNote(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number): string {
+  private routeNote(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number | 'all'): string {
     const r = w.needsYou!;
     const on = this.stillOn(w);
     const others = on.filter((id) => id !== r.worker);
@@ -1530,6 +1530,8 @@ export class Orchestrators {
     const ids = r.worker && !on.includes(r.worker) ? [r.worker, ...on] : on;
     const named = workersNamedBy(note, ids.map((id) => ({ id, words: words(id) })));
     if (!named.length) {
+      // w9197: when answers_question is explicit, the caller is unambiguously answering the open [needs you] wait.
+      if (question !== undefined) return this.answerNeedsYou(w, by, note, forWho, question);
       return `names none of the ${ids.length} workers on ${w.id} (${ids.join(', ')}), so it was sent to none of them and answers nothing yet (w3117): it would settle worker ${r.worker ?? '?'}'s [needs you] question "${clip(r.question.replace(/\s+/g, ' '), 160)}". If it answers that, call update_work again naming ${r.worker ?? 'that worker'} (its session id or its PR); if it is for another worker, name that one`;
     }
     const out: string[] = [];
@@ -1562,7 +1564,7 @@ It is for your part of the work, not an answer to another worker's question.`;
    * Its declaration ends with that message, and the alert clears. A dispatcher question with no worker goes to the
    * dispatcher as before. Returns the line for the request's log and the dispatcher's [work update].
    */
-  private answerNeedsYou(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number): string {
+  private answerNeedsYou(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number | 'all'): string {
     const r = w.needsYou!;
     // w1868 (w1821): of several questions, a note that answers some of them (it quotes their answers) leaves the others on
     // the card, each with its own answered state; the worker resumes once all are answered, with every answer.
@@ -3843,7 +3845,16 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       return `${qs}${fy}Call close_question with the seq of the one to close.`;
     }
     if (this.closeForYou(chat.info.id, (m) => m.seq === seq)) return `Closed #${seq} (${why}): it left the list over your person's message box.`;
-    if (!this.closeAsks(chat.info.id, (a) => a.seq === seq)) throw new Error(`#${seq} is not an open question or [for you] message of yours (${[...open, ...waiting].map((a) => a.seq).join(', ') || 'none open'})`);
+    if (!this.closeAsks(chat.info.id, (a) => a.seq === seq)) {
+      const openList = [...open, ...waiting].map((a) => a.seq).join(', ') || 'none open';
+      const later = this.store.readTranscriptFrom(chat.info.id, seq);
+      const ev = later.find((e) => e.seq === seq);
+      if (ev?.kind === 'assistant' && splitForYou(ev.text).forYou) {
+        const replied = later.some((e) => e.kind === 'user' && e.from === 'human' && splitReply(e.text, NOTE_MARKS).quote?.seq === seq);
+        if (replied) throw new Error(`#${seq} is already closed by their reply (no close_question needed; open now: ${openList})`);
+      }
+      throw new Error(`#${seq} is not an open question or [for you] message of yours (${openList})`);
+    }
     return `Closed #${seq} (${why}): it left the Waiting on input tab.`;
   }
 

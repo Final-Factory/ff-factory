@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { TIMER_LIMITS, Timers, nextDaily, type TimerAuthority, type TimerHost } from './timers.ts';
+import { TIMER_LIMITS, Timers, nextDaily, nextMonthly, scheduleText, type TimerAuthority, type TimerHost } from './timers.ts';
 
 const T0 = Date.parse('2026-10-04T12:00:00Z');
 const MIN = 60_000;
@@ -229,4 +229,31 @@ test("w1106: the orchestration worker's timers keep their job: each fire carries
   assert.equal(sent.length, 3);
   assert.deepEqual(sent[2].authority, { person: LOTH, workIds: ['w1070'] });
   assert.match(sent[2].text, /1 fire\(s\) missed while FF Factory was down/);
+});
+
+test('w9197: every_minutes enforces 10080 max and monthly schedule fires on day-of-month with short-month clamping', (t) => {
+  const { make, sent, clock } = setup(t);
+  const ts = make();
+  assert.throws(() => ts.create('orch', { title: 'monthly?', note: 'check', schedule: { every_minutes: 43200 } }, 'lothsahn'), /from 5 to 10080/);
+  assert.throws(() => ts.create('orch', { title: 'over', note: 'check', schedule: { every_minutes: 10081 } }, 'lothsahn'), /from 5 to 10080/);
+  assert.throws(() => ts.create('orch', { title: 'bad day', note: 'check', schedule: { monthly: { day: 32, time: '09:00' } } }, 'lothsahn'), /1 to 31/);
+  assert.throws(() => ts.create('orch', { title: 'bad time', note: 'check', schedule: { monthly: { day: 1, time: '25:00' } } }, 'lothsahn'), /HH:MM/);
+  assert.throws(() => ts.create('orch', { title: 'bad tz', note: 'check', schedule: { monthly: { day: 1, time: '09:00' }, tz: 'Mars/Olympus' } }, 'lothsahn'), /IANA/);
+  assert.throws(() => ts.create('orch', { title: 'both', note: 'check', schedule: { daily: '09:00', monthly: { day: 1, time: '09:00' } } }, 'lothsahn'), /exactly one of/);
+
+  // nextMonthly: same month if still ahead, next month if passed, clamped on Feb (non-leap 2027 -> Feb 28; leap 2028 -> Feb 29), year rollover.
+  assert.equal(new Date(nextMonthly(15, '09:00', 'UTC', Date.parse('2026-10-04T12:00:00Z'))).toISOString(), '2026-10-15T09:00:00.000Z');
+  assert.equal(new Date(nextMonthly(1, '09:00', 'UTC', Date.parse('2026-10-04T12:00:00Z'))).toISOString(), '2026-11-01T09:00:00.000Z');
+  assert.equal(new Date(nextMonthly(31, '09:00', 'UTC', Date.parse('2027-01-31T10:00:00Z'))).toISOString(), '2027-02-28T09:00:00.000Z');
+  assert.equal(new Date(nextMonthly(31, '09:00', 'UTC', Date.parse('2028-01-31T10:00:00Z'))).toISOString(), '2028-02-29T09:00:00.000Z');
+  assert.equal(new Date(nextMonthly(1, '09:00', 'UTC', Date.parse('2026-12-14T12:00:00Z'))).toISOString(), '2027-01-01T09:00:00.000Z');
+
+  // Create, fire, reschedule to next month, and scheduleText.
+  const m = ts.create('orch', { title: 'Monthly audit', note: 'Run monthly audit.', schedule: { monthly: { day: 15, time: '09:00' }, tz: 'UTC' } }, 'lothsahn');
+  assert.equal(scheduleText(m.schedule), 'monthly on day 15 at 09:00 (UTC)');
+  assert.equal(m.nextFireAt, '2026-10-15T09:00:00.000Z');
+  clock.now = Date.parse('2026-10-15T09:00:00Z');
+  ts.tick();
+  assert.equal(sent.length, 1);
+  assert.equal(ts.list('orch').find((x) => x.id === m.id)!.nextFireAt, '2026-11-15T09:00:00.000Z');
 });
