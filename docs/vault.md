@@ -252,16 +252,28 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   Gemini 4 models agy runs). No key is **Auto** (w9135): Chat is Primary Opus with Fallback Neon (Opus alone with config
   `orchestrator.gemini: "off"`), Workers is Primary Neon and Opus (no Fallback), Small tasks is Primary Neon and Sonnet
   (no Fallback), and the dispatcher is unchanged (config `orchestrator.gemini` then `orchestrator.model`).
-- **The pick (`resolveModelTiers`).** Primary: of the models whose engine can run them now, the one whose quota resets
-  soonest, so no plan resets with quota left; ties and unknown or past resets go by list order, and one Primary model pins
-  it. Fallback: the first that can run, in order, only when no Primary one can. None can: the first Primary entry, which waits
-  for its pool as before. A Claude model can run when its pool (the person's, `poolOf`; the system payer's for the
-  dispatcher) has a token not used up or capped; its reset is the soonest weekly reset of those tokens. A Gemini model can run
-  when the Antigravity sign-in it would use is in the vault (config `orchestrator.agySignIn` for every coordinator when set,
-  w8996; else the person's pool's, the system payer's for the dispatcher), the portal's agy is in place, its coordinator is
-  not in an agy fall-back window, and that sign-in's last `agy usage` check (AgyAccounts, `agyGeminiQuota`) shows no Gemini
-  window at 100%; its reset is the soonest Gemini weekly reset, else the 5-hour one. A skip is silent in the chat and shown in
-  Settings ("X skipped: why").
+- **The pick (`resolveModelTiers`, updated w9194).** Primary uses hybrid quota ranking (`rankQuotaCandidates`, lothsahn
+  2026-12-14):
+  - **Weekly-only plans** (no 5-hour window, e.g. Claude Ultra): ordered among themselves strictly by **soonest weekly reset**.
+  - **Plans with a 5-hour window** (e.g. Gemini Neon, Claude Max): ordered among themselves by the **weighted quota score**
+    (`quotaScorePerDay`: `(100 - weekly %) / effectiveHours(hoursToReset, resetOffsetHours) * 24 * (100 - 5-hour %) / 100`,
+    in %/day, with default 24 h soft offset and `MIN_HOURS_TO_RESET = 1`).
+  - **Mixed (both kinds present):** the highest-scoring 5-hour plan competes against the **soonest-expiring weekly-only plan**
+    on the same `%/day` headroom-per-effective-hour scale, with a `3×` pacing weight (`FIVE_HOUR_MIXED_WEIGHT`) on the 5-hour
+    plan (and full `1.0×` 5-hour room on the weekly-only plan, never the old 50% placeholder of r36). Because a 5-hour plan
+    cannot burst-drain at the end of the week, this ensures it gets steady use in every 5-hour window while it has weekly
+    quota left, yields to the weekly-only plan as its 5-hour window fills up, and still yields when the weekly-only plan's
+    reset is imminent. Ties break by soonest future reset then list order; scored beats unscored.
+  One Primary model pins it. Fallback: the first that can run, in order, only when no Primary one can. None can: the first
+  Primary entry, which waits for its pool as before. A Claude model can run when its pool (the person's, `poolOf`; the system
+  payer's for the dispatcher) has a token not used up or capped; its candidate is the pool's winning token (`Vault.pools`),
+  carrying its `score`, `resetsAt`, and `hasSessionLimit` (`!noSessionLimit`). A Gemini model can run when the Antigravity
+  sign-in it would use is in the vault (config `orchestrator.agySignIn` for every coordinator when set, w8996; else the
+  person's pool's, the system payer's for the dispatcher), the portal's agy is in place, its coordinator is not in an agy
+  fall-back window, and that sign-in's last `agy usage` check (AgyAccounts, `agyGeminiQuota`) shows no Gemini window at 100%;
+  its score uses both the Gemini weekly meter and the 5-hour meter (a missing or already-reset 5-hour meter counts as 0% used
+  = full `1.0×` room; a 5-hour-only group with no weekly meter scores over its 5-hour window with offset 0). A skip is silent
+  in the chat and shown in Settings ("X skipped: why").
 - **Where it applies.** Every worker start reads the list then (`workerForcedModel`); an Auto list that picks its first entry
   keeps the w8628 and w8703 rules (Auto, routine turns, a small start's own Sonnet). A running worker follows a list change at
   its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`). A coordinator takes its Chat or
@@ -436,18 +448,25 @@ my default pool for another operator (ben) and then all my billing goes there, o
   person. `spend_report` attributes each turn to that account, and to the request and its person as before (`docs/spend.md`), so
   Ben's tokens show lothsahn's spend under their own account label, and lothsahn's requests stay lothsahn's.
 
-**The order (w2722).** The token whose **weekly window resets soonest** first, among the tokens the caps allow. lothsahn,
-2026-10-31: "Now that there is no session limit for most of the subscriptions, we just want to use the one that will reset soonest."
-Room left at a weekly reset is lost, so the token that resets first is used first (`pickOrder`, `server/tokenPool.ts`).
+**The order (w971, w1659, hybrid w9194).** Hybrid quota ranking (`rankPoolTokens`, `server/tokenPool.ts`; lothsahn,
+2026-12-14) among the tokens the caps allow:
+- **Weekly-only tokens** (`noSessionLimit`, w2709: weekly present, 5-hour absent, e.g. Claude Ultra): ordered among
+  themselves strictly by **soonest weekly reset**.
+- **5-hour tokens** (plans with a 5-hour window): ordered among themselves by the **weighted quota score** (`scoreOf`:
+  `((100 - weekly %) / effectiveHours(hoursToWeeklyReset, resetOffsetHours)) * 24 * (100 - 5-hour %) / 100`, in %/day, with
+  `MIN_HOURS_TO_RESET = 1` and default `resetOffsetHours = 24`).
+- **Mixed pools (both kinds present):** the highest-scoring 5-hour token competes against the **soonest-expiring weekly-only
+  token** on the same `%/day` headroom-per-effective-hour scale, with a `3×` pacing weight (`FIVE_HOUR_MIXED_WEIGHT`) on the
+  5-hour token so it consumes its 5-hour sessions steadily through the week instead of getting stranded at 5-hour caps near
+  reset, while the weekly-only token keeps full `1.0×` 5-hour room (never the old made-up 50% of r36) and still wins when the
+  5-hour token's session fills up or the weekly-only reset is imminent. Higher wins; remaining tokens follow by the same
+  two-queue merge.
 - **Every cap applies first**, as before: the 5-hour hold at 80% (only on a token with a 5-hour limit), one at a time from 95%
-  weekly, retired at 99%, used up at 100%, the dispatcher's reserve and its stop line, and the near-reset lift below. The order
-  only ranks the tokens that pass (`pickPool` filters by `usable`, then sorts).
-- **No 5-hour factor**: the 5-hour meter only holds a token at its cap; it neither scales the order nor breaks a tie.
-- **Ties** (the same weekly reset time): the fewer live runs, then the name. A token with no weekly reset time (no numbers yet)
-  goes after every one with one.
-- It replaced the headroom-per-hour score (w971, w1659: `(100 - weekly %) / hours to the reset`, scaled by the 5-hour room,
-  with `MIN_HOURS_TO_RESET` and the 24 h soft offset), which lothsahn asked for on 2026-10-11 while most tokens had a 5-hour
-  limit. The portal's pool listing (`Vault.pools`, w979) lists the tokens a worker may take first, each part in this order.
+  weekly, retired at 99%, per-token `weeklyCapPercent`, used up at 100%, the dispatcher's reserve and its stop line, and the
+  near-reset lift below. The order only ranks the tokens that pass (`pickPool` filters by `usable`, then ranks).
+- **Ties** (equal score within `1e-9` or equal weekly reset): soonest weekly reset, then soonest 5-hour reset, fewer live
+  runs, then the name. A token with no reading or no weekly reset time (unscored) goes after every scored token.
+- The portal's pool listing (`Vault.pools`, w979) lists the tokens a worker may take first, each part in this order.
 - The same order applies to workers, standing agents, a person's orchestrator and the ops worker; a session still keeps its token
   while it passes (sticky), but not one inside the dispatcher's reserve (below).
 - **A resume picks its account by the same rule as a new job (w1375).** Ben, 2026-10-15: "Resuming a worker whose vault account is

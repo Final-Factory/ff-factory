@@ -5055,8 +5055,8 @@ if (!isDryRun)
   }, 30_000).unref();
 // w8996: a coordinator moves onto Gemini only once this portal's agy is in place.
 agents.agyReady = () => !!portalAgy;
-// w9100: each sign-in's Gemini quota from its last check, for the model lists' availability and soonest-reset pick.
-agents.agyQuota = (name) => agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota);
+// w9100 / w9194: each sign-in's Gemini quota from its last check, for the model lists' availability and weighted quota score pick.
+agents.agyQuota = (name, offsetHours) => agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota, Date.now(), offsetHours);
 if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
   // A machine's session reports its last result beside the turn's end: read it a moment later, from the store.

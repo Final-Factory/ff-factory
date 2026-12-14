@@ -73,6 +73,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'vault.pool.dispatcherStopPercent': 97,
   'vault.pool.nearResetHours': 6,
   'vault.pool.nearResetFloorTokens': 5,
+  'vault.pool.resetOffsetHours': 12,
   'vault.pool.weeklyCapPercent': { 'vault-ben-1': 90 },
   systemPayer: 'ben',
   'attachments.maxMB': 50,

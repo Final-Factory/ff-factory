@@ -7,6 +7,7 @@ import {
   migrateModelSettings,
   modelListProblem,
   normalizeModelTiers,
+  quotaScorePerDay,
   resolveModelTiers,
   storedModelTiers,
   withModelTiers,
@@ -133,13 +134,119 @@ test('w9100: the w8628 Default model and Default Gemini model migrate into lists
   assert.equal(firstOfEngine(m.loth.worker, 'claude'), 'opus');
 });
 
-test("w9100: an Antigravity sign-in's Gemini quota: out at 100% until it resets, else its soonest reset", () => {
+test("w9100 / w9194: an Antigravity sign-in's Gemini quota: out at 100% until it resets, else its weighted quota score and reset", () => {
   assert.deepEqual(agyGeminiQuota(undefined, NOW), {}, 'no check yet: usable, reset unknown');
   const weekly = iso(NOW + 30 * H);
   const five = iso(NOW + 2 * H);
-  assert.deepEqual(agyGeminiQuota([{ group: 'Gemini Pro', weekly: { percent: 40, resetsAt: weekly }, fiveHour: { percent: 10, resetsAt: five } }], NOW), { resetsAt: weekly }, 'the weekly reset first');
-  assert.deepEqual(agyGeminiQuota([{ group: 'Gemini Pro', fiveHour: { percent: 10, resetsAt: five } }], NOW), { resetsAt: five });
+  const both = agyGeminiQuota([{ group: 'Gemini Pro', weekly: { percent: 40, resetsAt: weekly }, fiveHour: { percent: 10, resetsAt: five } }], NOW);
+  assert.equal(both.resetsAt, weekly, 'the weekly reset first');
+  assert.equal(both.score, quotaScorePerDay({ weeklyPercent: 40, weeklyResetsAt: weekly, sessionPercent: 10, now: NOW }));
+  // Weekly-only plan (no 5-hour meter): full 5-hour room (0% used, never halved like r36).
+  const weeklyOnly = agyGeminiQuota([{ group: 'Gemini Pro', weekly: { percent: 40, resetsAt: weekly } }], NOW);
+  assert.equal(weeklyOnly.resetsAt, weekly);
+  assert.equal(weeklyOnly.score, quotaScorePerDay({ weeklyPercent: 40, weeklyResetsAt: weekly, sessionPercent: 0, now: NOW }));
+  // Already-reset 5-hour window counts as 0% used (full 5-hour room).
+  const stale5h = agyGeminiQuota([{ group: 'Gemini Pro', weekly: { percent: 40, resetsAt: weekly }, fiveHour: { percent: 80, resetsAt: iso(NOW - H) } }], NOW);
+  assert.equal(stale5h.score, weeklyOnly.score);
+  // 5-hour-only fallback when no weekly meter exists.
+  const fiveOnly = agyGeminiQuota([{ group: 'Gemini Pro', fiveHour: { percent: 10, resetsAt: five } }], NOW);
+  assert.equal(fiveOnly.resetsAt, five);
+  assert.equal(fiveOnly.score, quotaScorePerDay({ weeklyPercent: 10, weeklyResetsAt: five, sessionPercent: 0, now: NOW, offsetHours: 0 }));
   assert.match(agyGeminiQuota([{ group: 'Gemini Pro', fiveHour: { percent: 100, resetsAt: five } }], NOW).out ?? '', /used up until/);
   assert.deepEqual(agyGeminiQuota([{ group: 'Gemini Pro', fiveHour: { percent: 100, resetsAt: iso(NOW - H) } }], NOW), {}, 'a used-up window that has reset is usable');
   assert.deepEqual(agyGeminiQuota([{ group: 'Claude', weekly: { percent: 100, resetsAt: weekly } }], NOW), {}, 'other groups do not count');
+});
+
+test('w9194: Neon vs Opus weighted quota score: Neon wins when it has more weekly quota left per hour, yields as 5-hour fills, and returns on 5-hour reset', () => {
+  const workerAuto = autoModelTiers('worker', {});
+  // Opus resets sooner (in 2 days) with 50% weekly left (weekly-only Claude Ultra: 44.1%/day, hasSessionLimit: false);
+  // Neon resets in 4 days with 80% weekly left and fresh 5-hour (0% used: base 26.5%/day, 3x mixed pacing = 79.5).
+  const opus2d = {
+    resetsAt: iso(NOW + 48 * H),
+    score: quotaScorePerDay({ weeklyPercent: 50, weeklyResetsAt: iso(NOW + 48 * H), sessionPercent: 0, now: NOW }),
+    hasSessionLimit: false,
+  };
+  const neonFresh = agyGeminiQuota(
+    [{ group: 'Gemini Models', weekly: { percent: 20, resetsAt: iso(NOW + 96 * H) }, fiveHour: { percent: 0, resetsAt: iso(NOW + 5 * H) } }],
+    NOW,
+  );
+  assert.equal(neonFresh.hasSessionLimit, true);
+  assert.ok(neonFresh.score! < opus2d.score!, 'raw base score of Neon is lower than Opus resetting in 2d');
+  const pick1 = resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': neonFresh, opus: opus2d }), true, NOW);
+  assert.equal(pick1.model, 'gemini-4-neon', '5-hour pacing weight lets Neon consume its fresh 5-hour session instead of sitting idle for 2 days');
+  assert.equal(pick1.score, neonFresh.score);
+  assert.equal(pick1.passed[0]?.model, 'opus');
+  assert.equal(pick1.passed[0]?.score, opus2d.score);
+
+  // As Neon burns 50% of its 5-hour window, its paced score (26.5 * 0.5 * 3 = 39.8) drops below Opus (44.1) so Opus takes starts instead of slamming Neon into 5-hour 100%.
+  const neonBusy5h = agyGeminiQuota(
+    [{ group: 'Gemini Models', weekly: { percent: 20, resetsAt: iso(NOW + 96 * H) }, fiveHour: { percent: 50, resetsAt: iso(NOW + 3 * H) } }],
+    NOW,
+  );
+  const pick2 = resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': neonBusy5h, opus: opus2d }), true, NOW);
+  assert.equal(pick2.model, 'opus', 'Opus takes starts while Neon 5-hour window is half full');
+
+  // Once Neon 5-hour resets (0% used again), Neon wins again.
+  const neonAfter5hReset = agyGeminiQuota(
+    [{ group: 'Gemini Models', weekly: { percent: 25, resetsAt: iso(NOW + 91 * H) }, fiveHour: { percent: 0, resetsAt: iso(NOW + 5 * H) } }],
+    NOW,
+  );
+  const pick3 = resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': neonAfter5hReset, opus: opus2d }), true, NOW);
+  assert.equal(pick3.model, 'gemini-4-neon', 'Neon gets work again in the next 5-hour window');
+
+  // When weekly-only Opus has an imminent reset with substantial quota left (40% left in 24h -> 108.7%/day > 79.5), Opus wins so it does not expire unused.
+  const opusImminent = {
+    resetsAt: iso(NOW + 24 * H),
+    score: quotaScorePerDay({ weeklyPercent: 60, weeklyResetsAt: iso(NOW + 24 * H), sessionPercent: 0, now: NOW }),
+    hasSessionLimit: false,
+  };
+  const pick4 = resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': neonFresh, opus: opusImminent }), true, NOW);
+  assert.equal(pick4.model, 'opus', 'imminent weekly-only reset overrides 5-hour pacing so Opus does not expire unused');
+});
+
+test('w9194 hybrid model lists: all weekly-only orders by soonest reset; all 5-hour orders by weighted score; mixed compares best 5-hour vs soonest weekly-only', () => {
+  const three = { primary: ['opus', 'sonnet', 'gemini-4-neon'], fallback: [] };
+  // All weekly-only: soonest reset wins even with lower score.
+  const allWeekly = resolveModelTiers(
+    three,
+    avail({
+      opus: { resetsAt: iso(NOW + 96 * H), score: 25, hasSessionLimit: false },
+      sonnet: { resetsAt: iso(NOW + 48 * H), score: 5, hasSessionLimit: false },
+      'gemini-4-neon': { resetsAt: iso(NOW + 72 * H), score: 15, hasSessionLimit: false },
+    }),
+    false,
+    NOW,
+  );
+  assert.equal(allWeekly.model, 'sonnet', 'soonest-expiring weekly-only model wins');
+  assert.deepEqual(allWeekly.passed.map((p) => p.model), ['gemini-4-neon', 'opus']);
+
+  // All 5-hour: highest weighted score wins even if another resets sooner.
+  const all5h = resolveModelTiers(
+    three,
+    avail({
+      opus: { resetsAt: iso(NOW + 48 * H), score: 10, hasSessionLimit: true },
+      sonnet: { resetsAt: iso(NOW + 72 * H), score: 30, hasSessionLimit: true },
+      'gemini-4-neon': { resetsAt: iso(NOW + 96 * H), score: 20, hasSessionLimit: true },
+    }),
+    false,
+    NOW,
+  );
+  assert.equal(all5h.model, 'sonnet', 'highest weighted score wins among 5-hour plans');
+  assert.deepEqual(all5h.passed.map((p) => p.model), ['gemini-4-neon', 'opus']);
+
+  // Mixed: weekly-only models are [sonnet (48h, score 5), opus (96h, score 40)], 5-hour model is gemini-4-neon (72h, score 20).
+  // Neon (20) is compared against the SOONEST-EXPIRING weekly-only model (sonnet, 5) — NOT opus (40) — so Neon wins,
+  // and sonnet still precedes opus because weekly-only plans stay in soonest-reset order.
+  const mixed = resolveModelTiers(
+    three,
+    avail({
+      opus: { resetsAt: iso(NOW + 96 * H), score: 40, hasSessionLimit: false },
+      sonnet: { resetsAt: iso(NOW + 48 * H), score: 5, hasSessionLimit: false },
+      'gemini-4-neon': { resetsAt: iso(NOW + 72 * H), score: 20, hasSessionLimit: true },
+    }),
+    false,
+    NOW,
+  );
+  assert.equal(mixed.model, 'gemini-4-neon', 'best 5-hour plan beats soonest-expiring weekly-only plan (20 > 5)');
+  assert.deepEqual(mixed.passed.map((p) => p.model), ['sonnet', 'opus'], 'weekly-only plans stay in soonest-reset order');
 });

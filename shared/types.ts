@@ -2472,9 +2472,9 @@ export interface AppSettings {
   /** Each person's Antigravity CLI (agy) model, by user id (w8628): "neon" or "neon-xhigh"; no key is "auto" (agy's default, Neon). */
   geminiModel?: Record<string, string>;
   /**
-   * w9100: each person's model lists, by user id (shared/modelPriority.ts): "chat" (their orchestrator), "worker" and
-   * "small" (workers the dispatcher is sure are small), each a Primary tier (across Claude and Gemini: the usable one whose
-   * quota resets soonest is used) and a Fallback tier (strict order, when no primary model can run). A list not kept is
+   * w9100 / w9194: each person's model lists, by user id (shared/modelPriority.ts): "chat" (their orchestrator), "worker" and
+   * "small" (workers the dispatcher is sure are small), each a Primary tier (across Claude and Gemini: the usable one with the
+   * highest weighted quota score is used) and a Fallback tier (strict order, when no primary model can run). A list not kept is
    * Auto. Replaces `model` and `geminiModel`, migrated into it once at load (migrateModelSettings) and not read after.
    */
   modelLists?: Record<string, { chat?: ModelTiers; worker?: ModelTiers; small?: ModelTiers }>;
@@ -2493,14 +2493,15 @@ export interface ModelListView {
   primary: string[];
   fallback: string[];
   auto: boolean;
-  /** The model in use now, its tier, and its quota's reset when known. */
+  /** The model in use now, its tier, its quota's reset and weighted score (%/day) when known. */
   model: string;
   tier: 'primary' | 'fallback';
   resetsAt?: string;
+  score?: number;
   /** Models that cannot run now, and why. */
   skipped: { model: string; why: string }[];
-  /** Usable primary models it was picked over, with their resets. */
-  passed: { model: string; resetsAt?: string }[];
+  /** Usable primary models it was picked over, with their resets and scores. */
+  passed: { model: string; resetsAt?: string; score?: number }[];
   none?: true;
 }
 

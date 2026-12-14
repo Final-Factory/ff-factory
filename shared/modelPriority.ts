@@ -67,7 +67,7 @@ export const MODEL_LIST_INFO: Readonly<Record<AnyModelList, { title: string; hin
 export const MODEL_TIER_INFO: Readonly<Record<keyof ModelTiers, { label: string; tip: string }>> = {
   primary: {
     label: 'Primary',
-    tip: 'Picks the available model whose quota resets soonest, so no plan resets with unused quota. Ties or unknown reset times follow list order; a single model pins it.',
+    tip: 'Weekly-only plans order by soonest reset; plans with a 5-hour limit use the weighted quota score (weekly % left per effective hour to reset × 5-hour room). When both are present, the best 5-hour plan competes against the soonest-expiring weekly-only plan on that score. A single model pins it.',
   },
   fallback: {
     label: 'Fallback',
@@ -75,10 +75,108 @@ export const MODEL_TIER_INFO: Readonly<Record<keyof ModelTiers, { label: string;
   },
 };
 
+/** The shortest time to the weekly reset the weighted quota score divides by (w971, restored w9194). */
+export const MIN_HOURS_TO_RESET = 1;
+
+/** Default soft offset in hours taken off time to the weekly reset so room nears the front smoothly (w1659, restored w9194). */
+export const DEFAULT_RESET_OFFSET_HOURS = 24;
+
 /**
- * A list as kept (w9100, lothsahn's "Primary + Fallback tiers with soonest-reset scheduling in Primary"): `primary` models
- * compete, and the one whose quota resets soonest is used, so neither a Claude plan nor an Antigravity plan resets with quota
- * left unused; `fallback` models are used in strict order only when no primary model can run. One primary model pins it.
+ * Mixed-plan comparison weight for a 5-hour-capped plan against a weekly-only plan (w9194, lothsahn 2026-12-14:
+ * "for a plan that has a 5-hour reset, we want to use up its sessions as we go so that we don't end up with a bunch of time
+ * at the end of the week that we can't consume"). A weekly-only plan can burn its remaining quota in a late burst, whereas
+ * a 5-hour plan loses burn capacity every 5-hour window it sits idle (~3x more calendar lead time needed). Applied ONLY when
+ * comparing a 5-hour plan against the soonest-expiring weekly-only plan; 5-hour vs 5-hour and weekly-only vs weekly-only are
+ * unaffected.
+ */
+export const FIVE_HOUR_MIXED_WEIGHT = 3;
+
+/**
+ * The hours to a weekly reset the weighted quota score divides by (w1659, restored w9194):
+ * h - offset * (1 - e^(-h / offset)), floored at MIN_HOURS_TO_RESET.
+ */
+export function effectiveHours(hours: number, offset = DEFAULT_RESET_OFFSET_HOURS): number {
+  const h = offset > 0 ? hours - offset * (1 - Math.exp(-hours / offset)) : hours;
+  return Math.max(MIN_HOURS_TO_RESET, h);
+}
+
+/**
+ * Weighted quota score in %/day (w971, w1659, restored w9194):
+ * ((100 - weeklyPercent) / effectiveHours(hoursToWeeklyReset, offsetHours)) * 24 * (100 - sessionPercent) / 100.
+ * A plan with no 5-hour limit passes sessionPercent = 0 (full 5-hour room, never the old 50% placeholder of r36).
+ * Returns undefined when weeklyResetsAt is missing or unparseable.
+ */
+export function quotaScorePerDay(o: {
+  weeklyPercent: number;
+  weeklyResetsAt?: string;
+  sessionPercent?: number;
+  now: number;
+  offsetHours?: number;
+}): number | undefined {
+  const reset = o.weeklyResetsAt ? Date.parse(o.weeklyResetsAt) : NaN;
+  if (!Number.isFinite(reset)) return undefined;
+  const hours = effectiveHours((reset - o.now) / 3_600_000, o.offsetHours ?? DEFAULT_RESET_OFFSET_HOURS);
+  const left = Math.max(0, 100 - o.weeklyPercent);
+  const sessionLeft = Math.max(0, 100 - (o.sessionPercent ?? 0));
+  return ((left / hours) * 24 * sessionLeft) / 100;
+}
+
+/**
+ * Hybrid quota ranking (w9194, lothsahn 2026-12-14):
+ * - Weekly-only plans (no 5-hour window, `hasSessionLimit === false`): ordered strictly by soonest weekly reset.
+ * - Plans with a 5-hour window (`hasSessionLimit === true`): ordered by highest weighted quota score (%/day).
+ * - Mixed (both present): repeatedly compare the highest-scoring 5-hour plan against the soonest-expiring weekly-only plan
+ *   on the same %/day headroom-per-effective-hour scale (the weekly-only plan has full 1.0x 5-hour room). Higher score wins;
+ *   ties break by `tieBreak`.
+ * - Unscored candidates (missing reading or reset) come last, in `tieBreak` order.
+ */
+export interface QuotaCandidate {
+  score?: number;
+  resetsAtMs: number;
+  hasSessionLimit: boolean;
+}
+
+const scoreDiff = (a: number, b: number) => (Math.abs(a - b) > 1e-9 * Math.max(1, Math.abs(a), Math.abs(b)) ? b - a : 0);
+
+export function rankQuotaCandidates<T extends QuotaCandidate>(items: readonly T[], tieBreak: (a: T, b: T) => number): T[] {
+  const weeklyOnly: T[] = [];
+  const fiveHour: T[] = [];
+  const unscored: T[] = [];
+  for (const x of items) {
+    if (x.score === undefined || !Number.isFinite(x.score)) unscored.push(x);
+    else if (x.hasSessionLimit) fiveHour.push(x);
+    else weeklyOnly.push(x);
+  }
+  weeklyOnly.sort((a, b) => a.resetsAtMs - b.resetsAtMs || tieBreak(a, b));
+  fiveHour.sort((a, b) => scoreDiff(a.score!, b.score!) || tieBreak(a, b));
+  unscored.sort((a, b) => a.resetsAtMs - b.resetsAtMs || tieBreak(a, b));
+
+  const out: T[] = [];
+  let wi = 0;
+  let fi = 0;
+  while (wi < weeklyOnly.length && fi < fiveHour.length) {
+    const w = weeklyOnly[wi];
+    const f = fiveHour[fi];
+    const cmp = scoreDiff(f.score! * FIVE_HOUR_MIXED_WEIGHT, w.score!) || w.resetsAtMs - f.resetsAtMs || tieBreak(f, w);
+    if (cmp <= 0) {
+      out.push(f);
+      fi++;
+    } else {
+      out.push(w);
+      wi++;
+    }
+  }
+  while (wi < weeklyOnly.length) out.push(weeklyOnly[wi++]);
+  while (fi < fiveHour.length) out.push(fiveHour[fi++]);
+  for (const u of unscored) out.push(u);
+  return out;
+}
+
+/**
+ * A list as kept (w9100, updated w9194): `primary` models compete via hybrid quota ranking (weekly-only plans by soonest
+ * reset, 5-hour plans by weighted quota score, mixed by comparing the best 5-hour plan against the soonest-expiring
+ * weekly-only plan on the same %/day scale), so Claude and Antigravity plans both get used up before they reset; `fallback`
+ * models are used in strict order only when no primary model can run. One primary model pins it.
  */
 export type { ModelTiers };
 
@@ -174,11 +272,14 @@ export function withModelTiers(byPerson: ModelListsByPerson | undefined, person:
 
 /**
  * What an engine says of a model now: `out` (why it cannot run: "Gemini quota used up until 14:00 UTC"), else usable, with
- * `resetsAt` (ISO) when its quota window that would go unused resets (the weekly one; agy's 5-hour one when it has no weekly).
+ * `resetsAt` (ISO) when its quota window resets, `score` (%/day, w9194), and `hasSessionLimit` (true when the plan has a
+ * 5-hour window; false for weekly-only plans such as Claude Ultra).
  */
 export interface ModelState {
   out?: string;
   resetsAt?: string;
+  score?: number;
+  hasSessionLimit?: boolean;
 }
 export type ModelAvailability = (model: string, engine: ModelEngine) => ModelState;
 
@@ -190,14 +291,16 @@ export interface ModelResolution {
   tier: 'primary' | 'fallback';
   /** Its quota's reset, when the pick knew it. */
   resetsAt?: string;
+  /** Its weighted quota score in %/day, when known (w9194). */
+  score?: number;
   /** The list it came from is Auto (no list stored): callers keep their per-role rules for a Claude pick (routine turns, small starts). */
   auto: boolean;
   /** The list it was picked from. */
   tiers: ModelTiers;
   /** The models that could not run now, and why. */
   skipped: { model: string; why: string }[];
-  /** Usable primary models it was picked over (a later reset), for the Settings line. */
-  passed: { model: string; resetsAt?: string }[];
+  /** Usable primary models it was picked over (a lower score or later reset), for the Settings line. */
+  passed: { model: string; resetsAt?: string; score?: number }[];
   /** Nothing in the list can run now: `model` is its first primary entry, which waits for its engine as before w9100. */
   none?: true;
 }
@@ -208,41 +311,73 @@ const resetMs = (iso: string | undefined) => {
 };
 
 /**
- * The model a list picks now (w9100). Primary: of the models whose engine can run them, the one whose quota resets soonest
- * (a reset already past or unknown counts as last; ties and unknowns keep list order). Fallback: the first that can run, in
- * order, only when no primary one can. When none can, the first primary entry is kept (it waits for its pool, as a session
- * always did).
+ * The model a list picks now (w9100, updated w9194). Primary: of the models whose engine can run them, the one with the
+ * highest weighted quota score (weekly % left per effective hour to reset × 5-hour room; a scored model beats an unscored
+ * one; ties within 1e-9 break by soonest future reset, then list order). Fallback: the first that can run, in order, only
+ * when no primary one can. When none can, the first primary entry is kept (it waits for its pool, as a session always did).
  */
 export function resolveModelTiers(t: ModelTiers, available: ModelAvailability, auto = false, now = Date.now()): ModelResolution {
   const skipped: { model: string; why: string }[] = [];
-  const ok: { model: string; resetsAt?: string; i: number }[] = [];
+  const when = (iso?: string) => {
+    const ms = resetMs(iso);
+    return ms > now ? ms : Infinity;
+  };
+  const ok: { model: string; resetsAt?: string; resetsAtMs: number; score?: number; hasSessionLimit: boolean; i: number }[] = [];
   t.primary.forEach((model, i) => {
     const st = available(model, engineOf(model));
     if (st.out) skipped.push({ model, why: st.out });
-    else ok.push({ model, resetsAt: st.resetsAt, i });
+    else {
+      const score = typeof st.score === 'number' && Number.isFinite(st.score) ? st.score : undefined;
+      ok.push({ model, resetsAt: st.resetsAt, resetsAtMs: when(st.resetsAt), score, hasSessionLimit: st.hasSessionLimit ?? true, i });
+    }
   });
-  const when = (x: { resetsAt?: string }) => {
-    const ms = resetMs(x.resetsAt);
-    return ms > now ? ms : Infinity;
-  };
   if (ok.length) {
-    const best = [...ok].sort((a, b) => when(a) - when(b) || a.i - b.i)[0];
-    return { model: best.model, engine: engineOf(best.model), tier: 'primary', resetsAt: best.resetsAt, auto, tiers: t, skipped, passed: ok.filter((x) => x !== best).map(({ model, resetsAt }) => ({ model, resetsAt })) };
+    const ranked = rankQuotaCandidates(ok, (a, b) => a.resetsAtMs - b.resetsAtMs || a.i - b.i);
+    const best = ranked[0];
+    return {
+      model: best.model,
+      engine: engineOf(best.model),
+      tier: 'primary',
+      ...(best.resetsAt ? { resetsAt: best.resetsAt } : {}),
+      ...(best.score !== undefined ? { score: best.score } : {}),
+      auto,
+      tiers: t,
+      skipped,
+      passed: ranked
+        .slice(1)
+        .map(({ model, resetsAt, score }) => ({ model, ...(resetsAt ? { resetsAt } : {}), ...(score !== undefined ? { score } : {}) })),
+    };
   }
   for (const model of t.fallback) {
     const st = available(model, engineOf(model));
-    if (!st.out) return { model, engine: engineOf(model), tier: 'fallback', resetsAt: st.resetsAt, auto, tiers: t, skipped, passed: [] };
+    if (!st.out)
+      return {
+        model,
+        engine: engineOf(model),
+        tier: 'fallback',
+        ...(st.resetsAt ? { resetsAt: st.resetsAt } : {}),
+        ...(typeof st.score === 'number' && Number.isFinite(st.score) ? { score: st.score } : {}),
+        auto,
+        tiers: t,
+        skipped,
+        passed: [],
+      };
     skipped.push({ model, why: st.out });
   }
   const first = t.primary[0] ?? 'opus';
   return { model: first, engine: engineOf(first), tier: 'primary', auto, tiers: t, skipped, passed: [], none: true };
 }
 
-/** One line for a log or a tool's reply: "gemini-4-neon (primary, resets 2026-12-14T09:00Z)" or "opus (fallback; skipped ...)". */
+/** One line for a log or a tool's reply: "gemini-4-neon (primary; score 22.7%/day; quota resets 2026-12-14T09:00Z)" or "opus (fallback; skipped ...)". */
 export function resolutionLine(r: ModelResolution): string {
   const skipped = r.skipped.map((s) => `${s.model}: ${s.why}`).join('; ');
   if (r.none) return `${r.model} (nothing in the list can run now, so it waits for its pool: ${skipped})`;
-  const bits = [r.tier, ...(r.resetsAt ? [`quota resets ${r.resetsAt.slice(0, 16)}Z`] : []), ...(skipped ? [`skipped ${skipped}`] : [])];
+  const bits = [
+    r.tier,
+    ...(r.score !== undefined ? [`score ${r.score.toFixed(1)}%/day`] : []),
+    ...(r.resetsAt ? [`quota resets ${r.resetsAt.slice(0, 16)}Z`] : []),
+    ...(skipped ? [`skipped ${skipped}`] : []),
+  ];
   return `${r.model} (${bits.join('; ')})`;
 }
 
@@ -282,20 +417,43 @@ export function migrateModelSettings(s: { model?: Record<string, string>; gemini
 export const firstOfEngine = (t: ModelTiers | undefined, engine: ModelEngine): string | undefined => tierModels(t).find((m) => engineOf(m) === engine);
 
 /**
- * w9100: an Antigravity sign-in's Gemini quota as a list sees it, from its last `agy usage` check (AgyAccounts, w9018):
- * `out` when a Gemini group's window is used up (100%) and has not reset yet; else when the quota that would go unused
- * resets (the soonest Gemini weekly reset, or 5-hour when no group has a weekly). No check yet, or no Gemini group: usable,
- * reset unknown (agy itself refuses a run past its quota, and the coordinator falls back then).
+ * w9100 / w9194: an Antigravity sign-in's Gemini quota as a list sees it, from its last `agy usage` check (AgyAccounts,
+ * w9018): `out` when a Gemini group's window is used up (100%) and has not reset yet; else its weighted quota score
+ * (weekly % left per effective hour to reset × 5-hour room, w9194) and reset time. A missing or already-reset 5-hour meter
+ * counts as 0% used (full 5-hour room, never the old 50% placeholder of r36). When a group has only a 5-hour window and no
+ * weekly window, its score is computed over the 5-hour window with offset 0. No check yet, or no Gemini group: usable,
+ * score and reset unknown (agy itself refuses a run past its quota, and the coordinator falls back then).
  */
-export function agyGeminiQuota(groups: readonly { group: string; weekly?: { percent: number; resetsAt?: string }; fiveHour?: { percent: number; resetsAt?: string } }[] | undefined, now = Date.now()): ModelState {
+export function agyGeminiQuota(
+  groups: readonly { group: string; weekly?: { percent: number; resetsAt?: string }; fiveHour?: { percent: number; resetsAt?: string } }[] | undefined,
+  now = Date.now(),
+  offsetHours = DEFAULT_RESET_OFFSET_HOURS,
+): ModelState {
   const gem = (groups ?? []).filter((g) => /gemini/i.test(g.group));
   const live = (iso: string | undefined) => !iso || !(Date.parse(iso) <= now);
+  const future = (iso: string | undefined): iso is string => !!iso && Date.parse(iso) > now;
   for (const g of gem) {
     for (const m of [g.weekly, g.fiveHour]) {
       if (m && m.percent >= 100 && live(m.resetsAt)) return { out: `Gemini quota (${g.group}) used up${m.resetsAt ? ` until ${m.resetsAt.slice(0, 16).replace('T', ' ')} UTC` : ''}` };
     }
   }
-  const soonest = (xs: (string | undefined)[]) => xs.filter((x): x is string => !!x && Date.parse(x) > now).sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+  const scored: { resetsAt: string; score: number; hasSessionLimit: boolean }[] = [];
+  for (const g of gem) {
+    if (g.weekly && future(g.weekly.resetsAt)) {
+      const hasSessionLimit = !!g.fiveHour;
+      const sessionPercent = g.fiveHour && live(g.fiveHour.resetsAt) ? g.fiveHour.percent : 0;
+      const score = quotaScorePerDay({ weeklyPercent: g.weekly.percent, weeklyResetsAt: g.weekly.resetsAt, sessionPercent, now, offsetHours });
+      if (score !== undefined) scored.push({ resetsAt: g.weekly.resetsAt, score, hasSessionLimit });
+    } else if (g.fiveHour && future(g.fiveHour.resetsAt)) {
+      const score = quotaScorePerDay({ weeklyPercent: g.fiveHour.percent, weeklyResetsAt: g.fiveHour.resetsAt, sessionPercent: 0, now, offsetHours: 0 });
+      if (score !== undefined) scored.push({ resetsAt: g.fiveHour.resetsAt, score, hasSessionLimit: true });
+    }
+  }
+  if (scored.length) {
+    scored.sort((a, b) => scoreDiff(a.score, b.score) || Date.parse(a.resetsAt) - Date.parse(b.resetsAt));
+    return { resetsAt: scored[0].resetsAt, score: scored[0].score, hasSessionLimit: scored[0].hasSessionLimit };
+  }
+  const soonest = (xs: (string | undefined)[]) => xs.filter(future).sort((a, b) => Date.parse(a) - Date.parse(b))[0];
   const resetsAt = soonest(gem.map((g) => g.weekly?.resetsAt)) ?? soonest(gem.map((g) => g.fiveHour?.resetsAt));
   return resetsAt ? { resetsAt } : {};
 }

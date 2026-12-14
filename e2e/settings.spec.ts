@@ -291,7 +291,7 @@ test('settings: model lists (w9100) start on Auto, are the operator\'s own, reor
     await primaryLabel.hover();
     await expect(tip).toBeVisible();
     await expect(tip).toHaveAttribute('role', 'tooltip');
-    await expect(tip).toContainText(/quota resets soonest/i);
+    await expect(tip).toContainText(/weighted quota score/i);
     await expect(primaryLabel).toHaveAttribute('aria-describedby', (await tip.getAttribute('id'))!);
     await fallbackLabel.hover();
     await expect(tip).toBeVisible();
@@ -304,7 +304,7 @@ test('settings: model lists (w9100) start on Auto, are the operator\'s own, reor
   const chatPrimary = lists.getByTestId('model-tier-label-chat-primary');
   await chatPrimary.focus();
   await expect(tip).toBeVisible();
-  await expect(tip).toContainText(/quota resets soonest/i);
+  await expect(tip).toContainText(/weighted quota score/i);
   await page.keyboard.press('Escape');
   await expect(tip).toBeHidden();
   await expect(page.getByRole('dialog')).toBeVisible();
