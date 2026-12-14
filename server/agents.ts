@@ -97,7 +97,7 @@ import { capLedgerLine } from '../machine/workerCaps.ts';
 import { junctionRmSignalLine } from './junctionRmWarn.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
 import { activityLine, Waker } from './wake.ts';
-import { TIMER_LIMITS, Timers, scheduleText, type TimerView } from './timers.ts';
+import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, RAM_BUSY_PCT, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
 import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
@@ -237,13 +237,21 @@ export function describeTimers(list: TimerView[], today: number, now = Date.now(
     (t.lastFiredAt ? `, last fired ${t.lastFiredAt}` : '') +
     `, ${t.fires} fire(s)` +
     (t.pending ? `, ${t.pending} waiting to be delivered` : '') +
+    (t.batchUntil ? ` (batching with sibling at ${t.batchUntil})` : '') +
     (t.skipped ? `, ${t.skipped} skipped while busy` : '') +
     (t.until ? `, until ${t.until}` : '') +
     (t.maxFires ? `, max ${t.maxFires} fires` : '') +
     (t.endedAt ? `, ended ${t.endedAt} (${t.endReason})` : '') +
     `\n  note: ${t.note.replace(/\s+/g, ' ').slice(0, 200)}`;
+  const overlaps = findTimerOverlaps(shown);
+  const overlapLines = overlaps.length
+    ? [
+        'Possible overlaps (consider merging with update_timer + cancel_timer to save turns):',
+        ...overlaps.map((o) => `  - ${o.a.id} "${o.a.title}" & ${o.b.id} "${o.b.title}": ${o.reasons.join('; ')}`),
+      ]
+    : [];
   const more = old ? [`${old} timer(s) that ended more than a day ago are not shown.`] : [];
-  return [`${today} of ${TIMER_LIMITS.deliveriesPerDay} timer messages in the last 24 h.`, ...shown.map(line), ...more].join('\n');
+  return [`${today} of ${TIMER_LIMITS.deliveriesPerDay} timer messages in the last 24 h.`, ...shown.map(line), ...overlapLines, ...more].join('\n');
 }
 
 /** How long list_timers shows an ended timer with its note (w1866). */
@@ -10133,7 +10141,7 @@ ${w.repo ?? ''}
           'set_timer',
           ctx.role === 'ops'
             ? `Set a timer for this job (docs/ops-worker.md, "Polls and waits: timers"; w1106): every poll or wait of yours is one, never a background shell loop or sleep (your process ends at a portal deploy, a restart and after ${OPS_LIMITS.idleStopMs / 60_000} min idle, and the loop with it). It wakes you with [timer <id> "<title>"] and your note, once at a time, every N minutes, daily, or monthly, until it ends (until, max_fires) or you cancel it. It is kept on the portal: a fire that came due during a deploy or restart is delivered once when the portal is back, with the missed count, never lost and never twice; fires that pile up while you are mid-turn are coalesced into one message after the turn. It carries this job: its person and its requests (work_ids, default all of the job's), and each fire comes back as that person's job for those requests, so it can run the check and, when the condition is met, the action they already approved for them, nothing more. Write the note so it stands alone (a fire may open a fresh conversation): the exact check, the condition, the action on it, and what to report. Caps: ${TIMER_LIMITS.activePerOwner} active timers, every_minutes from ${TIMER_LIMITS.minEveryMinutes} to ${TIMER_LIMITS.maxEveryMinutes} (use monthly for monthly checks), at most ${TIMER_LIMITS.deliveriesPerDay} timer messages a day.`
-            : `Set a standing timer (docs/orchestrators.md, "Timers"): it wakes you with [timer <id> "<title>"] and your note, once at a time, every N minutes, daily, or monthly, until you cancel it. Use it for every standing "every N", "each morning" or "monthly" job your person asks for, so you never have to re-arm anything; use wake_me only for a one-off check-in. A person writing does not cancel a timer: cancel_timer when they say stop. Delivered after your current turn, never dropped; fires that pile up are coalesced into one message with the count. Caps: ${TIMER_LIMITS.activePerOwner} active timers, every_minutes from ${TIMER_LIMITS.minEveryMinutes} to ${TIMER_LIMITS.maxEveryMinutes} (7 days; use monthly for monthly checks), at most ${TIMER_LIMITS.deliveriesPerDay} timer messages a day (past that, fires wait). A timer's turn carries no one's authority: what needs your person's own words still needs them to write.`,
+            : `Set a standing timer (docs/orchestrators.md, "Timers"): it wakes you with [timer <id> "<title>"] and your note, once at a time, every N minutes, daily, or monthly, until you cancel it. Use it for every standing "every N", "each morning" or "monthly" job your person asks for, so you never have to re-arm anything; use wake_me only for a one-off check-in. Check list_timers first: if an existing timer has a similar cadence or topic, merge the new check into it with update_timer instead of adding another. Timers due within ${TIMER_LIMITS.batchWindowMinutes} min of each other are automatically batched into one turn carrying every timer's note. A person writing does not cancel a timer: cancel_timer when they say stop. Delivered after your current turn, never dropped; fires that pile up are coalesced into one message with the count. Caps: ${TIMER_LIMITS.activePerOwner} active timers, every_minutes from ${TIMER_LIMITS.minEveryMinutes} to ${TIMER_LIMITS.maxEveryMinutes} (7 days; use monthly for monthly checks), at most ${TIMER_LIMITS.deliveriesPerDay} timer messages a day (past that, fires wait). A timer's turn carries no one's authority: what needs your person's own words still needs them to write.`,
           {
             title: z.string().max(TIMER_LIMITS.title).describe('A few words naming the job, e.g. "FFBox desync PR scan".'),
             note: z.string().max(TIMER_LIMITS.note).describe('What to do when it fires, written to yourself: the check, and what to tell your person.'),
@@ -10165,16 +10173,23 @@ ${w.repo ?? ''}
             ...(ctx.role === 'ops' ? { work_ids: z.array(z.string()).optional().describe("The job's requests this timer serves (default: all of the job's).") } : {}),
           },
           wrap(async (a) => {
+            const owner = timerOwner();
+            const overlapNote = (t: ReturnType<Timers['create']>) => {
+              const overlaps = findOverlapsFor(this.timers.view(t), this.timers.list(owner));
+              if (!overlaps.length) return '';
+              const items = overlaps.map((o) => `${o.b.id} "${o.b.title}" (${o.reasons.join('; ')})`).join(', ');
+              return `\nNote: overlaps existing timer(s): ${items}. Consider merging them into one timer (update_timer + cancel_timer) to save turns.`;
+            };
             // The orchestration worker's: for the job it is set in (w1106), whose person and requests each fire carries.
             if (ctx.role === 'ops') {
               const { work_ids, ...input } = a as typeof a & { work_ids?: string[] };
               const auth = this.ops.timerAuthority(work_ids);
-              const t = this.timers.create(timerOwner(), input, auth.person.userId, auth);
-              return `Timer ${t.id} "${t.title}": ${scheduleText(t.schedule)}, next at ${t.nextFireAt}${t.until ? `, until ${t.until}` : ''}${t.maxFires ? `, at most ${t.maxFires} fires` : ''}; each fire comes back as ${auth.person.displayName}'s job${auth.workIds.length ? ` for ${auth.workIds.join(', ')}` : ''}.`;
+              const t = this.timers.create(owner, input, auth.person.userId, auth);
+              return `Timer ${t.id} "${t.title}": ${scheduleText(t.schedule)}, next at ${t.nextFireAt}${t.until ? `, until ${t.until}` : ''}${t.maxFires ? `, at most ${t.maxFires} fires` : ''}; each fire comes back as ${auth.person.displayName}'s job${auth.workIds.length ? ` for ${auth.workIds.join(', ')}` : ''}.${overlapNote(t)}`;
             }
             // Its orchestrator's own: made by that orchestrator, for its person (the dispatcher's for nobody in particular).
-            const t = this.timers.create(timerOwner(), a, ctx.owner?.userId ?? (ctx.role === 'dispatcher' ? 'dispatcher' : 'orchestrator'));
-            return `Timer ${t.id} "${t.title}": ${scheduleText(t.schedule)}, next at ${t.nextFireAt}.`;
+            const t = this.timers.create(owner, a, ctx.owner?.userId ?? (ctx.role === 'dispatcher' ? 'dispatcher' : 'orchestrator'));
+            return `Timer ${t.id} "${t.title}": ${scheduleText(t.schedule)}, next at ${t.nextFireAt}.${overlapNote(t)}`;
           }),
         ),
         tool(
@@ -12332,7 +12347,7 @@ ${quietChatOn(this.cfg.orchestrator?.quietChat, owner.userId) ? `- ${quietChatRu
 - The ops worker (ops_worker; Lothsahn's and Ben's own orchestrators only): ToolSearch loads it, and its description holds the rules for jobs and follow-ups (w1133: every job a fresh conversation, written to stand alone), portal deploys and restarts (w974: merged code deploys by itself, w1634, and its \`[portal deploy]\` line is yours to relay in one line; a deploy by hand or a restart only when ${n} asks in their own words in this turn) and machine updates (w855). When ${n} asks to restart the portal, use ops_worker restart (deploy when there is new code); never tell ${n} a restart is reserved for a person, and never ask them to run \`fffctl restart\` or anything else themselves. Check its [ops worker] report against what ${n} wanted (the accounts, the sha) before you call it done, and say what you saw.` : ''}
 - Deleting things, changing the app's settings or updating it by hand, adding a machine, creating or changing a standing agent, and approving a standing agent's delegation request happen only when ${n} asks in their own words: file it (or confirm it with update_work) in the turn where they ask, saying so. A delegation can also be approved with the Approve button on the standing agent's page.
 - \`[worker update]\` messages (a worker of ${n}'s finished a turn, or waits for a permission) come from the harness: relay what matters in one or two lines, nothing if it is routine you already reported; a waiting permission needs ${n} (the approval card is in that sandbox's panel and on the request's row)${isOwner ? `; as an owner ${n} may answer any worker's permission requests, another owner's included (w891), and its owner is told who did` : ''}. \`[auto-delegation]\` messages report delegated workers that started or finished without approval: mention them when ${n} is next around. \`[heartbeat]\` (when ${n} turned it on with set_heartbeat) lists their busy workers, and an Intake line when Discord or FFBox requests wait: one line of status. \`[wake_me]\` messages are your own check-ins coming back. \`[app restarted]\` says a restart cut off your turn: pick it up.
-- Timers: for any standing "every N" (at most 7 days), "each morning" or "monthly" job ${n} asks for, set_timer once, with a note that says exactly what to check and what to tell ${n}; never re-arm it by hand. \`[timer <id> "<title>"]\` messages are those timers firing: do the job, say what you found in a line (nothing when there is nothing new and ${n} did not ask to hear that). ${n} writing does not cancel a timer: cancel_timer when they say stop, list_timers when they ask. wake_me stays for a one-off check-in (cancelled when ${n} writes). A timer's turn is not ${n}'s: what needs their own words still does, and it may file up to ${timerFilings(this.cfg, owner.userId)} times since ${n} wrote (w1867).
+- Timers: for any standing job ${n} asks for (every N up to 7d, daily, monthly), check list_timers and merge overlaps via update_timer; else set_timer once (never re-arm by hand; fires within ${TIMER_LIMITS.batchWindowMinutes}m batch into one turn). On \`[timer <id> "<title>"]\`, do each job and report in a line (nothing if nothing new). ${n} writing never cancels a timer (cancel_timer on stop); wake_me is one-off. A timer's turn is not ${n}'s: what needs their own words still does, and it may file up to ${timerFilings(this.cfg, owner.userId)} times since ${n} wrote (w1867).
 - Ids: Say what every id is, every time: a request id like w293, a PR number, a commit, a worker or session id or a sandbox name always comes with what it is in plain English, "w293 (stopping people from chatting with the dispatcher)", on every appearance, not only the first (\`/ff-agents:evidence-gate\`, lessons/say-what-an-id-is.md). Everything you tell ${n} follows it, including the lines you relay from \`[dispatch]\`, \`[worker update]\` and \`[ledger cleanup]\`.
 - Evidence and labels: workers label what their numbers and recommendations rest on (measured, sourced or a guess). Keep those labels when you relay, and say what evidence a report names. Never call a fix done from a PR title, a measurement table or a tool verdict, and never pass a guess on as a recommendation. When ${n} would act on a number or a recommendation that carries no basis, send it back to the worker to research (message_agent) or file the research: that is a next step ${n}'s request implies.
 - ${NEWER_THAN_TRAINING_BRIEF}

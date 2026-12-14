@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { TIMER_LIMITS, Timers, nextDaily, nextMonthly, scheduleText, type TimerAuthority, type TimerHost } from './timers.ts';
+import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, nextDaily, nextMonthly, scheduleText, type TimerAuthority, type TimerHost } from './timers.ts';
 
 const T0 = Date.parse('2026-10-04T12:00:00Z');
 const MIN = 60_000;
@@ -256,4 +256,158 @@ test('w9197: every_minutes enforces 10080 max and monthly schedule fires on day-
   ts.tick();
   assert.equal(sent.length, 1);
   assert.equal(ts.list('orch').find((x) => x.id === m.id)!.nextFireAt, '2026-11-15T09:00:00.000Z');
+});
+
+test('w9225: close-firing timers of the same orchestrator batch into one turn without altering schedules', (t) => {
+  const { make, sent, advance, clock } = setup(t);
+  const ts = make();
+  // Mirror lothsahn's 4-hourly timers firing 37 min apart (xx:20 and xx:57): within the 45-min batch window.
+  const first = ts.create('orch', { title: 'Desync backlog watch', note: 'Check desync backlog.', schedule: { every_minutes: 240 } }, 'lothsahn');
+  advance(37 * MIN);
+  const second = ts.create('orch', { title: 'Close + unjam requests', note: 'Close finished requests.', schedule: { every_minutes: 240 } }, 'lothsahn');
+  // First comes due at T0 + 240 min; second is due at T0 + 277 min (37 min away <= 45 min).
+  clock.now = T0 + 240 * MIN;
+  ts.tick();
+  assert.equal(sent.length, 0, 'first timer holds to batch with sibling 37 min away');
+  const waiting = ts.list('orch').find((x) => x.id === first.id)!;
+  assert.equal(waiting.pending, 1);
+  assert.equal(waiting.batchUntil, new Date(T0 + 277 * MIN).toISOString());
+  // Neither timer's schedule is altered: first's next fire is still T0 + 480 min.
+  assert.equal(waiting.nextFireAt, new Date(T0 + 480 * MIN).toISOString());
+  // When second fires at T0 + 277 min, both deliver in ONE turn carrying both notes.
+  clock.now = T0 + 277 * MIN;
+  ts.tick();
+  assert.equal(sent.length, 1, 'one turn for both timers');
+  assert.match(sent[0].text, /\[timer t-\w+ "Desync backlog watch"\] Check desync backlog\./);
+  assert.match(sent[0].text, /\[timer t-\w+ "Close \+ unjam requests"\] Close finished requests\./);
+  assert.match(sent[0].text, /2 timers batched into this turn/);
+  assert.equal(ts.list('orch').find((x) => x.id === first.id)!.nextFireAt, new Date(T0 + 480 * MIN).toISOString(), 'first schedule untouched');
+  assert.equal(ts.list('orch').find((x) => x.id === second.id)!.nextFireAt, new Date(T0 + 517 * MIN).toISOString(), 'second schedule untouched');
+});
+
+test('w9225: batching respects 25% period cap, never delays sub-hourly/once timers, and flushes if sibling is cancelled or across restart', (t) => {
+  const s = setup(t);
+  const ts = s.make();
+  // 1. Hourly timer (60 min) has maxHold = 15 min: does NOT hold for a sibling 20 min away.
+  ts.create('orch', { title: 'Hourly check', note: 'h1', schedule: { every_minutes: 60 } }, 'ben');
+  s.advance(20 * MIN);
+  ts.create('orch', { title: 'Later check', note: 'h2', schedule: { every_minutes: 240 } }, 'ben');
+  s.clock.now = T0 + 60 * MIN;
+  ts.tick();
+  assert.equal(s.sent.length, 1, 'hourly timer does not wait 20 min (> 15 min cap)');
+  assert.match(s.sent[0].text, /"Hourly check"\] h1/);
+
+  // 2. Sub-hourly (15 min) and once timers never wait, while a 4-hourly timer due 20 min before a once timer rides with it.
+  const t2 = s.make();
+  const base = T0 + 1000 * MIN;
+  s.clock.now = base;
+  const poll = t2.create('other', { title: 'Fast poll', note: 'poll', schedule: { every_minutes: 15 } }, 'ben');
+  t2.create('other', { title: 'One-shot', note: 'one', schedule: { at: new Date(base + 20 * MIN).toISOString() } }, 'ben');
+  s.clock.now = base + 15 * MIN;
+  t2.tick();
+  assert.equal(s.sent.filter((m) => m.id === 'other').length, 1, '15-min poll fires immediately');
+  t2.cancel('other', poll.id);
+  s.clock.now = base + 20 * MIN;
+  t2.tick();
+  assert.equal(s.sent.filter((m) => m.id === 'other').length, 2, 'once timer fires on time');
+
+  // 3. Cancelling the awaited sibling flushes the held timer right away; restart preserves held state.
+  const t3 = s.make();
+  const b3 = T0 + 2000 * MIN;
+  s.clock.now = b3;
+  const a = t3.create('other', { title: 'Sweep A', note: 'note A', schedule: { every_minutes: 240 } }, 'lothsahn');
+  s.advance(25 * MIN);
+  const b = t3.create('other', { title: 'Sweep B', note: 'note B', schedule: { every_minutes: 240 } }, 'lothsahn');
+  s.clock.now = b3 + 240 * MIN;
+  t3.tick();
+  assert.equal(s.sent.filter((m) => m.id === 'other').length, 2, 'Sweep A held for Sweep B');
+  // Simulate restart while Sweep A is held.
+  t3.stop();
+  const t3After = s.make();
+  t3After.start();
+  t3After.stop();
+  assert.equal(s.sent.filter((m) => m.id === 'other').length, 2, 'still held after restart before B is due');
+  // Cancel Sweep B -> Sweep A flushes immediately, never stuck.
+  t3After.cancel('other', b.id);
+  assert.equal(s.sent.filter((m) => m.id === 'other').length, 3, 'Sweep A flushed when awaited sibling cancelled');
+  assert.match(s.sent.at(-1)!.text, new RegExp(`\\[timer ${a.id} "Sweep A"\\] note A`));
+});
+
+test('w9225: ops-worker timers batch only within the same person, never across people; multi-project & multi-person share one path', (t) => {
+  // Two projects (Final Factory and Wingman), each with two people (lothsahn and ben), sharing the same Timers class.
+  const projA = setup(t);
+  const projB = setup(t);
+  const ff = projA.make();
+  const wm = projB.make();
+  const LOTH = { userId: 'lothsahn', displayName: 'Lothsahn' };
+  const BEN = { userId: 'ben', displayName: 'Ben' };
+
+  // Project A: lothsahn ('orch') has two 4h timers 30 min apart; ben ('other') has two 4h timers 20 min apart.
+  ff.create('orch', { title: 'FF loth 1', note: 'loth check 1', schedule: { every_minutes: 240 } }, 'lothsahn');
+  ff.create('other', { title: 'FF ben 1', note: 'ben check 1', schedule: { every_minutes: 240 } }, 'ben');
+  projA.advance(20 * MIN);
+  ff.create('other', { title: 'FF ben 2', note: 'ben check 2', schedule: { every_minutes: 240 } }, 'ben');
+  projA.advance(10 * MIN);
+  ff.create('orch', { title: 'FF loth 2', note: 'loth check 2', schedule: { every_minutes: 240 } }, 'lothsahn');
+
+  // Project B: lothsahn ('orch') has two 4h timers 15 min apart; ben ('other') has two ops timers for different people 15 min apart.
+  wm.create('orch', { title: 'WM loth 1', note: 'wm 1', schedule: { every_minutes: 240 } }, 'lothsahn');
+  wm.create('other', { title: 'Ops loth', note: 'ops l', schedule: { every_minutes: 240 } }, 'lothsahn', { person: LOTH, workIds: ['w1'] });
+  projB.advance(15 * MIN);
+  wm.create('orch', { title: 'WM loth 2', note: 'wm 2', schedule: { every_minutes: 240 } }, 'lothsahn');
+  wm.create('other', { title: 'Ops ben', note: 'ops b', schedule: { every_minutes: 240 } }, 'ben', { person: BEN, workIds: ['w2'] });
+
+  // Advance Project A through T0 + 240, +260, +270.
+  projA.clock.now = T0 + 240 * MIN;
+  ff.tick();
+  assert.equal(projA.sent.length, 0, 'both lothsahn and ben hold in Project A');
+  projA.clock.now = T0 + 260 * MIN;
+  ff.tick();
+  assert.equal(projA.sent.length, 1, 'ben batches at +260 while lothsahn still waits for +270');
+  assert.equal(projA.sent[0].id, 'other');
+  assert.match(projA.sent[0].text, /FF ben 1[\s\S]*FF ben 2/);
+  projA.clock.now = T0 + 270 * MIN;
+  ff.tick();
+  assert.equal(projA.sent.length, 2, 'lothsahn batches at +270');
+  assert.equal(projA.sent[1].id, 'orch');
+  assert.match(projA.sent[1].text, /FF loth 1[\s\S]*FF loth 2/);
+
+  // Advance Project B: lothsahn batches at +255, while ops-worker timers for different people do NOT batch.
+  projB.clock.now = T0 + 240 * MIN;
+  wm.tick();
+  assert.equal(projB.sent.filter((m) => m.id === 'orch').length, 0, 'WM lothsahn holds for +255');
+  assert.equal(projB.sent.filter((m) => m.id === 'other').length, 1, 'ops-worker Lothsahn timer does NOT wait for Ben timer');
+  assert.deepEqual(projB.sent[0].authority, { person: LOTH, workIds: ['w1'] });
+  projB.clock.now = T0 + 255 * MIN;
+  wm.tick();
+  assert.equal(projB.sent.filter((m) => m.id === 'orch').length, 1, 'WM lothsahn delivers batched pair');
+  assert.match(projB.sent.find((m) => m.id === 'orch')!.text, /WM loth 1[\s\S]*WM loth 2/);
+  assert.equal(projB.sent.filter((m) => m.id === 'other').length, 2, 'ops-worker Ben timer fires separately');
+  assert.deepEqual(projB.sent.filter((m) => m.id === 'other')[1].authority, { person: BEN, workIds: ['w2'] });
+});
+
+test('w9225: findTimerOverlaps and findOverlapsFor detect same cadence, close fires, and similar topics', (t) => {
+  const { make, advance } = setup(t);
+  const ts = make();
+  const a = ts.create('orch', { title: 'FFBox desync PR scan', note: 'Check FFBox for new desync PRs.', schedule: { every_minutes: 240 } }, 'lothsahn');
+  advance(30 * MIN);
+  const b = ts.create('orch', { title: 'Desync backlog watch', note: 'Check FFBox desync backlog.', schedule: { every_minutes: 240 } }, 'lothsahn');
+  const c = ts.create('orch', { title: 'Daily FFU test audit', note: 'Audit FFU tests.', schedule: { daily: '10:00', tz: 'UTC' } }, 'lothsahn');
+  const d = ts.create('orch', { title: 'Daily 6am slowest tests', note: 'Speed up slowest game tests.', schedule: { daily: '10:30', tz: 'UTC' } }, 'lothsahn');
+  const list = ts.list('orch');
+  const all = findTimerOverlaps(list);
+  const ab = all.find((o) => (o.a.id === a.id && o.b.id === b.id) || (o.a.id === b.id && o.b.id === a.id));
+  assert.ok(ab, 'detects overlap between two 4-hourly FFBox desync timers');
+  assert.ok(ab.reasons.some((r) => /same cadence/.test(r)));
+  assert.ok(ab.reasons.some((r) => /next fires 30 min apart/.test(r)));
+  assert.ok(ab.reasons.some((r) => /similar topic/.test(r)));
+  const cd = all.find((o) => (o.a.id === c.id && o.b.id === d.id) || (o.a.id === d.id && o.b.id === c.id));
+  assert.ok(cd, 'detects overlap between two daily timers 30 min apart');
+  assert.ok(cd.reasons.some((r) => /daily times 30 min apart/.test(r)));
+  // findOverlapsFor returns overlaps for a newly created timer against existing ones.
+  const forB = findOverlapsFor(ts.view(b), list);
+  assert.ok(forB.some((o) => o.b.id === a.id));
+  // Paused/ended timers are excluded.
+  ts.cancel('orch', b.id);
+  assert.ok(!findTimerOverlaps(ts.list('orch')).some((o) => o.a.id === b.id || o.b.id === b.id));
 });
