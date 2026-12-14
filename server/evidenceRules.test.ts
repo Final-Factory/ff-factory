@@ -418,3 +418,12 @@ test("Lens Scout w4: nobody calls a thing a person named non-existent from train
   assert.match(NEWER_THAN_TRAINING_BRIEF, /pass the person's name for it on unchanged and brief the worker to look it up and use it/);
   assert.ok(brief(sessions.get(agents.dispatcherId!).info).includes(`- ${NEWER_THAN_TRAINING_BRIEF}`), 'the dispatcher');
 });
+
+test('w9165: every FF1 bugfix checks and fixes FFU too, in worker system prompts and intake policies', async () => {
+  const { CRASH_FIX_POLICY, DESYNC_PR_POLICY } = await import('./intakeRules.ts');
+  assert.match(EVIDENCE_RULES, /Every FF1 bugfix checks and fixes FFU too:/);
+  assert.match(EVIDENCE_RULES, /Final-Factory\/ffu/);
+  assert.match(EVIDENCE_RULES, /`FFU:` line/);
+  assert.match(CRASH_FIX_POLICY, /Check FFU \(`Final-Factory\/ffu`\) for the same bug \(lothsahn, w9165\)/);
+  assert.match(DESYNC_PR_POLICY, /Check FFU \(`Final-Factory\/ffu`\) for the same bug \(lothsahn, w9165\)/);
+});

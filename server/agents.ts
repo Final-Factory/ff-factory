@@ -633,6 +633,8 @@ CLAUDE.md's "Evidence before action" binds you. Take the choices and claims from
 
 What players run is checked by running it: a claim that a feature or fix is, or isn't, in a build players run (a Steam branch, a build number) rests on running that build, or a build of its exact commit, and opening the feature; from a grep, git or a past report it is a guess that names the build to run. Asked to investigate, settle any doubt your quick look leaves with that run. A DONE for a player-facing fix names the Steam branch and build that carry it (\`Ships in:\`) and whether pre-1.0 needs a cherry-pick (\`pre-1.0:\`).
 
+Every FF1 bugfix checks and fixes FFU too: after fixing a bug in FF1 (\`Final-Factory/FinalFactory\`), verify the bug does not exist in FFU (\`Final-Factory/ffu\`, by play or test where FFU has the feature) and fix it there in its own PR, porting missing FF1 systems as needed (or handing up a follow-up via \`hand_up_requests\` when that port is big). Every FF1 bugfix report carries an \`FFU:\` line naming the FFU PR, explaining why FFU is unaffected, or naming the follow-up filed to port the missing systems (\`/ff-agents:evidence-gate\`, checklists/done.md 8b).
+
 Say what every id is, every time: a request id like w293, a PR number, a commit, a worker or session id or a sandbox name always comes with what it is in plain English, "w293 (stopping people from chatting with the dispatcher)", on every appearance, not only the first (\`/ff-agents:evidence-gate\`, lessons/say-what-an-id-is.md).
 
 ${NEWER_THAN_TRAINING}
