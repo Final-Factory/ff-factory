@@ -351,9 +351,70 @@ case "${1:-help}" in
     exec "$FFFCTL" migrate --help
     ;;
   migrate-h4)
+    # w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via
+    # fff-migrate-h4.service (--no-wait, outside fff-ops@.service's sandbox so it survives portal stop/start),
+    # for Ben only (--by ben).
     case "${2:-}" in
-      dry-run | help) [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"; exec "$FFFCTL" migrate-h4 "$2" ;;
-      *) refuse "migrate-h4 dry-run | help (apply and rollback are a person's)" ;;
+      dry-run)
+        shift 2
+        h4_args=()
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --port)
+              [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{2,5}$ ]] && [ "$2" -ge 1024 ] && [ "$2" -le 65535 ] || refuse "migrate-h4 dry-run: --port N (1024-65535)"
+              h4_args+=(--port "$2"); shift 2
+              ;;
+            --agy-owner)
+              if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 dry-run: --agy-owner hub|final-factory"; fi
+              h4_args+=(--agy-owner "$2"); shift 2
+              ;;
+            *) refuse "migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory]" ;;
+          esac
+        done
+        exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
+        ;;
+      status | help)
+        [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"
+        exec "$FFFCTL" migrate-h4 "$2"
+        ;;
+      apply)
+        shift 2
+        h4_args=(--no-wait)
+        h4_by=""
+        h4_re_dir='^[A-Za-z0-9._][A-Za-z0-9._/-]*$'
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --port)
+              [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{2,5}$ ]] && [ "$2" -ge 1024 ] && [ "$2" -le 65535 ] || refuse "migrate-h4 apply: --port N (1024-65535)"
+              h4_args+=(--port "$2"); shift 2
+              ;;
+            --agy-owner)
+              if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 apply: --agy-owner hub|final-factory"; fi
+              h4_args+=(--agy-owner "$2"); shift 2
+              ;;
+            --backup-target)
+              [ $# -ge 2 ] && [[ $2 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || refuse "migrate-h4 apply: --backup-target TARGET (machine alias like biscuit or user@host)"
+              h4_args+=(--backup-target "$2"); shift 2
+              ;;
+            --backup-dir)
+              [ $# -ge 2 ] && [[ $2 =~ $h4_re_dir ]] && [[ ! $2 =~ (^|/)\.\.(/|$) ]] && [[ $2 != */ ]] && [[ $2 != . ]] || refuse "migrate-h4 apply: --backup-dir DIR (relative path under target home, no '..')"
+              h4_args+=(--backup-dir "$2"); shift 2
+              ;;
+            --by)
+              [ $# -ge 2 ] && [ "$2" = ben ] || refuse "migrate-h4 apply: --by ben (portal owner approval)"
+              h4_by=$2; shift 2
+              ;;
+            *) refuse "migrate-h4 apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben" ;;
+          esac
+        done
+        [ "$h4_by" = ben ] || refuse "migrate-h4 apply requires --by ben"
+        exec "$FFFCTL" migrate-h4 apply "${h4_args[@]}" --by ben
+        ;;
+      rollback)
+        [ $# -eq 4 ] && [ "$3" = --by ] && [ "$4" = ben ] || refuse "migrate-h4 rollback --by ben (uses --join asynchronously via fff-migrate-h4.service)"
+        exec "$FFFCTL" migrate-h4 rollback --no-wait --by ben
+        ;;
+      *) refuse "migrate-h4 dry-run | status | help | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;

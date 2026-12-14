@@ -83,7 +83,7 @@ if [ "$units" = 1 ]; then
   # systemd-analyze verify checks each unit's executables and user exist, so put them where the units point.
   id fff >/dev/null 2>&1 || useradd --system --user-group fff
   install -d /usr/local/lib/fff /usr/local/lib/fff-vm /srv/fff/app/current
-  for f in fff-update fff-health fff-backup fff-backup-drill fff-base-refresh fff-ops-launch fff-ops-sync fff-agent-launch fff-agent-views fff-cell; do install -m 0755 "deploy/vm/guest/$f" /usr/local/lib/fff/; done
+  for f in fff-update fff-health fff-backup fff-backup-drill fff-base-refresh fff-migrate-h4 fff-ops-launch fff-ops-sync fff-agent-launch fff-agent-views fff-cell; do install -m 0755 "deploy/vm/guest/$f" /usr/local/lib/fff/; done
   install -m 0755 deploy/vm/host/fff-vm /usr/local/sbin/fff-vm
   install -m 0755 deploy/vm/guest/fffctl /usr/local/sbin/fffctl
   # fff-portal.service runs the execute-only node its ExecStartPre installs (w5506); verify wants it there now.

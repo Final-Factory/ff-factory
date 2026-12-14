@@ -1,0 +1,7 @@
+[Unit]
+Description=FF Factory H4 migration: back up, pause watchdog, stop portal, migrate or rollback, start cell and portal (fff-migrate-h4)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/fff/fff-migrate-h4 run-request
+TimeoutStartSec=30min
