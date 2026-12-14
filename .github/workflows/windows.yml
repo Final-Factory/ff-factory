@@ -147,6 +147,9 @@ on:
       - 'server/w5564PlayerFence.test.ts'
       - 'server/w5630MacEditorFence.test.ts'
       - 'server/w7019RunnerMove.test.ts'
+      - 'server/w9161AgyMcpRelay.test.ts'
+      - 'server/agyQuery.ts'
+      - 'server/agyMcpRelay.mjs'
       - '.github/windows-tests.txt'
       - '.github/workflows/windows.yml'
   # The safety net: the whole suite on Windows once a day, for what no list names. In the 30 days to 2026-10-10 the
