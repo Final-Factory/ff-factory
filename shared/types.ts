@@ -272,6 +272,8 @@ export interface SessionInfo {
    * ahead of it (a process that started from zero adds to costUsd, not to this). Absent on sessions older than w1161.
    */
   sdkCostUsd?: number;
+  /** w9202: the same for the session's agy processes (a coordinator switches engines per turn): sdkCostUsd stays Claude's. */
+  agySdkCostUsd?: number;
   pendingPermissions: PendingPermission[];
   /** Last assistant text of the most recent finished turn, trimmed; for cards and summaries. */
   lastResult?: string;

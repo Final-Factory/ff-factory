@@ -287,6 +287,25 @@ longest string Node makes, so correctHistory and rebuildCoordination cannot read
 messages that began it, however long it ran (`attribute`). That is exact for the usual turn of a few calls; a coordinator turn that ran away would
 bill all of it to whichever request started it. A per-turn budget stops such a turn (w2007; docs/orchestrators.md, "A per-turn budget").
 
+### A session that switches engines (w9202)
+
+The dispatcher (and an orchestrator on Gemini, w8996) runs some turns on Claude and some on agy. Each engine's process reports a running
+total of its own: Claude's `modelUsage` and `total_cost_usd`, agy's model with no tokens and $0. Until w9202 each result replaced the
+session's running totals (`SessionSpend.cum`) and its last CLI total (`SessionInfo.sdkCostUsd`), so an agy turn dropped Claude's and the
+next Claude turn read as rising from zero: it was billed Claude's whole running total. The dispatcher's transcript on 2026-12-14 shows Claude
+turns ending at $2,582-$2,584 between agy turns at $0.00 (measured, `agent_transcript f8862ae9`). spend_report then billed the dispatcher
+$38,680 in 7 days, about $2,570 on each request a Claude-after-agy turn named (lothsahn's reading). Now `delta` keeps the last totals of every
+engine a result holds no model of (`keepOtherEngines`, by model family: `engineOfModel`), so each engine's turn is the rise of its own, and the
+session keeps agy's CLI total apart (`agySdkCostUsd`), so `firstResultBase` measures a Claude process against Claude's.
+
+`correctEngineSwitch` puts the record right once per session (`engineV`): it replays the transcript (in pieces) by the old rule and the
+new, and every turn the two read differently is taken out as recorded and put back as the new rule reads it, on the requests and weights the
+turn log recorded for it (else the attribution rule) and the same day, off the session's largest Claude account. The turn log gets a line
+marked `fix: "w9202"` with the difference, which the export adds to the turn's sums (it counts no turn). Coordinators are always read (an agy
+turn bills $0 and may leave no model in the record); other sessions only when their models or runs name two engines. A copy of the record is
+kept first (`spend.json.pre-w9202`). The journal line is `spend repair (w9202): N session(s) billed on two engines looked at, $X of Claude
+running totals counted again after agy turns taken out of M turn(s)`.
+
 ### Audit findings (w1209, 2026-10-13; measured = from the portal's `spend_report` on 3c98743 or its journal, estimated = said so)
 
 | # | Finding | $ | Where | Fixed |

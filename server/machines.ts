@@ -111,7 +111,7 @@ const CLEARABLE = ['turnOpenSince', 'backgroundTasks', 'backgroundJobs', 'status
  * Exported for tests.
  */
 export const DAEMON_RUN_FIELDS = [
-  'status', 'statusDetail', 'lastActivityAt', 'turns', 'costUsd', 'sdkCostUsd', 'lastTurnCostUsd', 'pendingPermissions',
+  'status', 'statusDetail', 'lastActivityAt', 'turns', 'costUsd', 'sdkCostUsd', 'agySdkCostUsd', 'lastTurnCostUsd', 'pendingPermissions',
   'lastResult', 'lastResultAt', 'sdkSessionId', 'model', 'activeModel', 'contextTokens', 'lastCompaction', 'turnOpenSince',
   'backgroundTasks', 'backgroundJobs', 'editorRefused',
 ] as const satisfies readonly (keyof SessionInfo)[];
