@@ -7,7 +7,7 @@
  * turn is remembered (SpendStore.backfillNone), and every session is followed by a pause, so the loop answers within about a second.
  */
 import type { Store } from './store.ts';
-import { needsEngineReplay, type SpendStore } from './spend.ts';
+import { mayHoldGemini, needsEngineReplay, type SpendStore } from './spend.ts';
 import { isCoordinatorRole } from '../shared/spend.ts';
 
 /** The largest transcript a start-up job reads (on disk; a compressed one by a quarter of it). Bigger ones are a coordinator's, streamed by correctCarried or left as recorded. */
@@ -139,6 +139,22 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
     }
     await pause();
   }
+  // w9202: the agy turns that ran before they were counted live (turns, turn time, context: proxies), from the transcript read in pieces
+  let gemLooked = 0;
+  let gemTurns = 0;
+  for (const s of [...spend.sessions.values()].filter((x) => x.gemV !== 1)) {
+    try {
+      const keep = (line: string) => line.includes('"kind":"result"') || line.includes('"kind":"user"');
+      const read = mayHoldGemini(s) && store.hasTranscript(s.id);
+      const r = await spend.backfillGemini(s.id, read ? store.scanTranscript(s.id, keep) : undefined, store.sessions.get(s.id));
+      if (read) gemLooked++;
+      gemTurns += r.turns;
+    } catch (e) {
+      out.warn(`spend repair (agy turns): ${s.id}: ${(e as Error).message}`);
+    }
+    await pause();
+  }
+  if (gemLooked) out.log(`spend repair (w9202, agy): ${gemLooked} session(s) that may have run on Gemini read, ${gemTurns} earlier agy turn(s) counted`);
   if (engineLooked) out.log(`spend repair (w9202): ${engineLooked} session(s) billed on two engines looked at, $${engineUsd.toFixed(2)} of Claude running totals counted again after agy turns taken out of ${engineTurns} turn(s)${engineSkipped.length ? `; left as recorded: ${engineSkipped.join('; ')}` : ''}`);
   if (carriedLooked) out.log(`spend repair (w2007): ${carriedLooked} session(s) looked at, $${carriedUsd.toFixed(2)} of carried running totals taken out of ${carriedTurns} turn(s)`);
   if (looked || tooBig) out.log(`spend repair: ${looked} session(s) looked at, ${fixed} corrected ($${removed.toFixed(2)} taken out of restart turns, $${moved.toFixed(2)} moved off requests a notice only cited), $${given.toFixed(2)} of coordination given its days${skipped.length ? `; left as recorded: ${skipped.slice(0, 8).join('; ')}${skipped.length > 8 ? `; and ${skipped.length - 8} more` : ''}` : ''}`);

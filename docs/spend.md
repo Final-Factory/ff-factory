@@ -306,6 +306,31 @@ turn bills $0 and may leave no model in the record); other sessions only when th
 kept first (`spend.json.pre-w9202`). The journal line is `spend repair (w9202): N session(s) billed on two engines looked at, $X of Claude
 running totals counted again after agy turns taken out of M turn(s)`.
 
+### Gemini (agy) use (w9202)
+
+agy (the Antigravity CLI, Gemini) reports no token counts. Over ACP (`agy acp`, server/agyQuery.ts) a turn ends with
+`usage_update`, which carries the context in use, its size and an optional cost; agy leaves the cost at $0 (sourced: the ACP
+schema at agentclientprotocol.com; the per-turn `usage` field of a prompt's answer is still an RFD, "end-turn token usage", not
+sent by agy 1.5.x; measured: every agy turn in the dispatcher's transcript on 2026-12-14 reads "$0.00", and its model reads 0
+tokens). So the spend record counts **proxies** for each agy turn, never tokens and never dollars (`GemUse` in shared/spend.ts):
+
+- `turns`: agy turns (a turn naming several requests is split evenly, as dollars are);
+- `ms`: the turns' wall time (the result's `durationMs`);
+- `ctx`: the context each turn ended with (ACP `usage_update.used`), summed over turns: a floor on what agy read, since every
+  model call of a turn reads at least the context.
+
+They are kept by UTC day and by the account the turn ran on (`account agy:<fingerprint>`, the sign-in) on the session (`gem`) and
+on each request (`gem`). An agy turn is one whose running totals name only Gemini models (`isGeminiTurn`). spend_report shows
+them apart from the dollars: the window's total, by sign-in (named with the sign-in's last `agy usage` quota reading, from
+server/agyAccounts.ts: "agy-ben: Gemini weekly 100% used (resets …)"), and the top requests by turn time; `spend_report request`
+and `session` show their own. The agy turns from before w9202 are read once from the transcripts of the sessions that may hold
+them (coordinators, and sessions that ran a Gemini model; `backfillGemini`, `gemV`), on the requests the turn log recorded, up to
+the first turn counted live (`gemFrom`); their sign-in is the session's one `agy:` account, else "agy (sign-in not recorded)".
+
+agy does keep its own per-call token counts in its home (`~/.gemini/antigravity-cli/conversations/<id>.db`, table
+`gen_metadata`, per third-party write-ups: codeburn's and agent-walker's agy docs), but no running agy home could be read to
+verify that format when this was written (a worker's agy home is a temporary folder removed at its end), so it is not read.
+
 ### Audit findings (w1209, 2026-10-13; measured = from the portal's `spend_report` on 3c98743 or its journal, estimated = said so)
 
 | # | Finding | $ | Where | Fixed |

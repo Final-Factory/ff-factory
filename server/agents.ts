@@ -4630,6 +4630,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   agyQuota?: (signInName: string, offsetHours?: number) => ModelState;
 
+  /** w9202: a spend account key's agy sign-in and its last quota reading, for spend_report's Gemini lines (index.ts sets it from AgyAccounts). */
+  agySignIn?: (account: string) => string | undefined;
+
   /**
    * w9100 / w9194: a new Claude session on `person`'s pool: `out` when it would be refused (no token, or every one used up or
    * at its cap), else the winning token from `vault.pools` (already ranked by hybrid `rankPoolTokens`: soonest weekly reset
@@ -12065,13 +12068,14 @@ ${w.repo ?? ''}
     if (!sp) return 'Spend is not recorded on this server.';
     sp.syncWork();
     const link = (sid: string) => this.sessionLink(sid);
-    if (a.request) return renderRequest(sp, a.request.trim().toLowerCase(), link, this.retainDays());
-    if (a.session) return renderSession(sp, a.session.trim(), link, a.requests ?? SESSION_REQUESTS_TOP);
+    const signIn = this.agySignIn;
+    if (a.request) return renderRequest(sp, a.request.trim().toLowerCase(), link, this.retainDays(), signIn);
+    if (a.session) return renderSession(sp, a.session.trim(), link, a.requests ?? SESSION_REQUESTS_TOP, signIn);
     const dir = this.store.transcriptsDir;
     const guard = dataGuardSettings(this.cfg);
     const fp = renderFootprint(footprint(dir, Date.now(), gzipRatioCached(dir)), guard);
     if (a.footprint) return fp;
-    return `${renderReport(buildReport(sp, Date.now(), { days: a.days, top: a.top }))}
+    return `${renderReport(buildReport(sp, Date.now(), { days: a.days, top: a.top, agySignIn: signIn }))}
 
 ${fp}`;
   }

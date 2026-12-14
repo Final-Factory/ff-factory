@@ -104,7 +104,7 @@ import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
-import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
+import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } from './modelPrefs.ts';
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
@@ -5056,6 +5056,11 @@ if (!isDryRun)
 // w8996: a coordinator moves onto Gemini only once this portal's agy is in place.
 agents.agyReady = () => !!portalAgy;
 // w9100 / w9194: each sign-in's Gemini quota from its last check, for the model lists' availability and weighted quota score pick.
+// w9202: spend_report's Gemini lines name the sign-in an agy turn ran on, with its last quota reading.
+agents.agySignIn = (account) => {
+  const h = agyAccounts.signInOf(account);
+  return h ? agySignInLine(h) : undefined;
+};
 agents.agyQuota = (name, offsetHours) => agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota, Date.now(), offsetHours);
 if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
