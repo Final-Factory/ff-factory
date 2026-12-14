@@ -23,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { restoreBundle } from './agyAccounts.ts';
+import { shimNode } from './agentNode.ts';
 
 /** The env variable that carries the vault's sign-in into a session (and marks it as an agy session). */
 export const AGY_BUNDLE_ENV = 'FF_AGY_BUNDLE';
@@ -190,6 +191,22 @@ type SdkServer = { type: 'sdk'; name: string; instance: { connect(t: unknown): P
 /** The relay agy runs for each in-process MCP server; beside this file (and in the app folder a machine runs). */
 export function relayScript(): string {
   return path.join(path.dirname(fileURLToPath(import.meta.url)), 'agyMcpRelay.mjs');
+}
+
+/**
+ * w9161: the Node binary agy starts `agyMcpRelay.mjs` with. On Windows, sandbox `agy` runs at Low integrity (w9149),
+ * while the daemon and agentHost run on `<root>\daemon\node-v...\node.exe`, which `noReadUpTargets` closes to Low reads
+ * whenever `appDir` is not `<root>\daemon` (LothDesktop: `V:\ffw\daemon` vs `D:\work\ffw\daemon`, w6672). Using
+ * `shimNode(env.FF_WORKER_ROOT)` picks `<root>\tools\node\node.exe` (readable at Low) on Windows and falls back to
+ * `process.execPath` elsewhere.
+ */
+export function relayNode(
+  env: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+  exists: (p: string) => boolean = fs.existsSync,
+  execPath: string = process.execPath,
+): string {
+  return shimNode(env.FF_WORKER_ROOT, platform, exists, execPath);
 }
 
 /** ACP mcpServers for the session's MCP servers: stdio and http ones as they are, in-process ones through the relay. */
@@ -389,6 +406,8 @@ export interface AgyQueryDeps {
   spawn?: (cmd: string, args: string[], o: { cwd: string; env: Record<string, string> }) => ChildProcess;
   /** Where the private sign-in folders go (default the OS temp folder). */
   tmpDir?: string;
+  /** Tests: override the Node binary passed to bridgeMcp for agyMcpRelay.mjs. */
+  relayNode?: string;
 }
 
 /**
@@ -643,7 +662,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         throw Object.assign(new Error(`not offered: ${method}`), { code: -32601 });
       };
       await r.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-      const mcp = await bridgeMcp(options?.mcpServers);
+      const mcp = await bridgeMcp(options?.mcpServers, deps.relayNode ?? relayNode(env));
       mcpClose = mcp.close;
       const sp_ = options?.systemPrompt;
       const append = typeof sp_ === 'string' ? sp_ : sp_ && typeof sp_ === 'object' && 'append' in sp_ ? String(sp_.append ?? '') : '';
