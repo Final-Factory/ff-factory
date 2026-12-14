@@ -23,6 +23,7 @@ import { MAC_READ_LOG_DIR } from '../machine/readLogNames.ts';
 import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts';
 import { fencedDenyTcpPorts, SLOT_SOCKET_DIR, slotServerTag } from '../machine/compileCachePorts.ts';
 import type { SlotScope } from '../machine/slotFence.ts';
+import { markFencedSpawner } from './agyQuery.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 
@@ -454,7 +455,7 @@ export function slotForHome(s: NonNullable<WorkerFence['slot']>, home: string | 
  * the kernel refuses exits 65 before claude starts).
  */
 export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (line: string) => void = (l) => console.warn(l)) {
-  return (o: SpawnOptions): SpawnedProcess => {
+  return markFencedSpawner((o: SpawnOptions): SpawnedProcess => {
     fs.mkdirSync(o.env.CLAUDE_CODE_TMPDIR ?? fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
     const holder = o.env.FF_SESSION_ID;
     const g = { ...f, ...(holder ? { sccacheHolder: holder } : {}), ...(f.slot ? { slot: slotForHome(f.slot, o.env.CLAUDE_CONFIG_DIR, log) } : {}) };
@@ -466,5 +467,5 @@ export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (li
       if (code) log(`worker fence: claude exited ${code}${tail ? `; stderr: ${tail.trim().split('\n').slice(-5).join(' | ')}` : ''}`);
     });
     return child as unknown as SpawnedProcess;
-  };
+  });
 }

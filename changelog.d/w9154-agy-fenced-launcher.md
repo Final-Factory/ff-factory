@@ -1,0 +1,1 @@
+- w9154: Route Gemini (`agy acp`) worker sessions through the OS-fenced launcher (`writeLockSpawner` on Linux, `fenceSpawner` on macOS) so they obey `slot_fence`, `slot_claude_home`, and `path_fence` identically to Claude workers, while keeping Windows Low-integrity `FF_AGY_PATH` (w9149) and hub Claude-only spawners unchanged.

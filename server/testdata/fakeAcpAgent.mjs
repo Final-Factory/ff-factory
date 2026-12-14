@@ -115,6 +115,28 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `bundle=${!!process.env.FF_AGY_BUNDLE} claude=${!!process.env.CLAUDE_CODE_OAUTH_TOKEN} signedIn=${signedIn}` } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
+  if (text.startsWith('write:')) {
+    const target = text.slice('write:'.length);
+    let reply = 'ok';
+    try {
+      fs.writeFileSync(target, 'probe');
+    } catch (e) {
+      reply = `err:${e?.code ?? e?.message ?? String(e)}`;
+    }
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text === 'nnp') {
+    let reply = 'unknown';
+    try {
+      const m = /^NoNewPrivs:\s*(\d+)/m.exec(fs.readFileSync('/proc/self/status', 'utf8'));
+      if (m) reply = `NoNewPrivs:${m[1]}`;
+    } catch (e) {
+      reply = `err:${e?.code ?? String(e)}`;
+    }
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   send({ id, result: { stopReason: 'refusal' } });
 }
 
