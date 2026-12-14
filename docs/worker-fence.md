@@ -1740,6 +1740,24 @@ then:
 - On Linux `ffu-sandboxes/build-gate` stays open with the rest of `ffu-sandboxes`, so a slot can write a peer's claims
   there (review w9115 N-c); only macOS closes it.
 
+**Measured on m5 (macOS), w9138 (2026-12-14), by a fenced worker in m5/slot1 with `on`** (five facts for the enforce-leg checks):
+
+1. **Slot Claude homes are `<root>/claude/ff-slots/<slot>`, not `claude/slots/<slot>`.** The w9138 brief named
+   `claude/slots`; that folder does not exist on m5. Daemon log line: `slot Claude homes (on): each slot's own Claude Code
+   home in /Users/benryding/ffw/claude/ff-slots`. A leg brief names `claude/ff-slots/<slot>`.
+2. **A fenced worker on macOS cannot read Seatbelt denials.** `/usr/bin/log show` answers `log: Cannot run while
+   sandboxed` (plain `log` in zsh is a shell built-in, not the tool). A fence check's `log show --predicate 'sender ==
+   "Sandbox"'` grep goes to the ops worker over ssh.
+3. **Process listing is cut down inside the fence.** `/bin/ps` is refused (`operation not permitted: ps`), and `pgrep` and
+   `lsof` show only the session's own processes. A signal probe finds peer pids from `daemon.log` and the socket table.
+4. **One `slot fence (warn): .../claude/plugins/known_marketplaces.json changed` line per daemon update over the link is
+   expected noise.** It is the tools update job refreshing the marketplace: the daemon's own write, not a worker's. Seen
+   at 22:12Z, 23:10Z, 01:12Z, 18:11Z, 19:11Z, 20:01Z and 20:21Z.
+5. **`claude -p` from a fenced worker's shell on macOS answered `Not logged in · Please run /login`.** The login is in the
+   Keychain, and the read fence refuses `security` (exit 152). **The cause is not measured yet:** it may be the read fence
+   (the Keychain is unreachable from the child) or the token not being passed to child shells. No probe has told them
+   apart; do not state either as the cause.
+
 **Rollout.**
 
 1. `warn` comes first, on each machine.
