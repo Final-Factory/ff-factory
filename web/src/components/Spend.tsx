@@ -4,7 +4,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { AppState } from '../../../shared/types';
 import { modelName } from '../../../shared/models';
-import { CATEGORY_LABEL, COORDINATION_NOTE, isCoordinatorRole, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
+import { CATEGORY_LABEL, COORDINATION_NOTE, gemBasis, isCoordinatorRole, type GemUse, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
 import { api } from '../api';
 import { onBaseChange } from '../base';
 import { sessionRoute } from '../attention';
@@ -44,6 +44,15 @@ const pct = (x: number) => `${Math.round(x * 100)}%`;
 /** w8984: "1 turn", "2 turns": a count with its noun, never "turn(s)" or "1 turns". */
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const tokLine = (t: { in: number; out: number; cr: number; cw: number }) => `in ${fmtTokens(t.in)} · out ${fmtTokens(t.out)} · cache read ${fmtTokens(t.cr)} · cache write ${fmtTokens(t.cw)}`;
+const gemSummary = (g: GemUse) => {
+  const h = g.ms / 3_600_000;
+  const dur = h >= 1 ? `${h.toFixed(1)} h` : `${Math.round(g.ms / 60_000)} min`;
+  const hasTok = (g.in ?? 0) + (g.cr ?? 0) + (g.out ?? 0) > 0;
+  const calls = g.calls && g.calls > 0 ? ` (${Math.round(g.calls)} calls)` : '';
+  return hasTok
+    ? `${Math.round(g.turns)} turns${calls} · ${dur} · in ${fmtTokens(g.in ?? 0)} · read ${fmtTokens(g.cr ?? 0)} · out ${fmtTokens(g.out ?? 0)} [${gemBasis(g)}]`
+    : `${Math.round(g.turns)} turns · ${dur} · ${fmtTokens(g.ctx)} end-ctx [${gemBasis(g)}]`;
+};
 
 /** A request's cost so far, small, for its row. */
 export function CostChip({ id, summary }: { id: string; summary: Summary }) {
@@ -233,7 +242,123 @@ export function SpendTab() {
         </p>
       )}
       <h3 className="small">By model</h3>
-      <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd).map(([m, t]) => ({ key: m, label: modelName(m) ?? m, title: m, pct: t.usd / total, note: `${money(t.usd)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} empty="No spend in this window yet." />
+      <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd || (b[1].in + b[1].cr + b[1].out) - (a[1].in + a[1].cr + a[1].out)).map(([m, t]) => ({ key: m, label: modelName(m) ?? m, title: m, pct: t.usd > 0 ? t.usd / total : 0, note: `${t.usd > 0 ? `${money(t.usd)} · ` : ''}in ${fmtTokens(t.in)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} empty="No spend in this window yet." />
+      {p.byRole && p.byRole.length > 0 && (
+        <>
+          <h3 className="small">By role (all models)</h3>
+          <table className="spend-table small" data-testid="spend-by-role">
+            <thead>
+              <tr>
+                <th>Role</th>
+                <th>Claude</th>
+                <th>Gemini (agy)</th>
+                <th>Basis</th>
+              </tr>
+            </thead>
+            <tbody>
+              {p.byRole.map((row) => (
+                <tr key={row.role}>
+                  <td>{row.label}</td>
+                  <td className="mono">
+                    {row.usd > 0.005 ? `${money(row.usd)}${row.claudeWeeklyPct !== undefined ? ` (~${row.claudeWeeklyPct}% wk)` : ''}` : '–'}
+                  </td>
+                  <td className="mono">
+                    {row.gemini?.turns ? `${gemSummary(row.gemini)}${row.geminiWeeklyPct !== undefined ? ` · ~${row.geminiWeeklyPct}% wk` : ''}` : '–'}
+                  </td>
+                  <td className="dim">{row.basis}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {p.plans && p.plans.length > 0 && (
+        <>
+          <h3 className="small">By plan / account</h3>
+          <table className="spend-table small" data-testid="spend-plans">
+            <thead>
+              <tr>
+                <th>Plan / Account</th>
+                <th>Window usage</th>
+                <th>Live quota (measured)</th>
+                <th>Plan % (calibrated)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {p.plans.map((pl) => (
+                <tr key={`${pl.provider}:${pl.account}`}>
+                  <td>
+                    {pl.label} <span className="dim">({pl.provider})</span>
+                  </td>
+                  <td className="mono">{pl.provider === 'claude' ? money(pl.usd) : pl.gemini ? gemSummary(pl.gemini) : '–'}</td>
+                  <td className="mono">
+                    {[pl.weeklyPct !== undefined ? `wk ${Math.round(pl.weeklyPct)}%` : '', pl.fiveHourPct !== undefined ? `5h ${Math.round(pl.fiveHourPct)}%` : ''].filter(Boolean).join(' · ') || '–'}
+                  </td>
+                  <td className="mono">
+                    {pl.windowWeeklyPct !== undefined ? `~${pl.windowWeeklyPct}% wk` : '–'}
+                    {pl.calibration?.weeklyMaePct !== undefined ? <span className="dim"> (±{pl.calibration.weeklyMaePct.toFixed(1)}pp, {pl.calibration.weeklyStretches} stretches)</span> : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {p.byPerson && p.byPerson.length > 0 && (
+        <>
+          <h3 className="small">By person</h3>
+          <Bars
+            rows={p.byPerson.slice(0, 10).map((row) => ({
+              key: row.person,
+              label: row.person,
+              pct: row.usd > 0 ? row.usd / total : 0,
+              note: [row.usd > 0.005 ? money(row.usd) : '', row.gemini?.turns ? `Gemini ${gemSummary(row.gemini)}` : '', `${count(row.requests, 'request')} [${row.basis}]`].filter(Boolean).join(' · '),
+            }))}
+          />
+        </>
+      )}
+      {p.byProject && p.byProject.length > 0 && (
+        <>
+          <h3 className="small">By project</h3>
+          <Bars
+            rows={p.byProject.map((row) => ({
+              key: row.project,
+              label: row.project,
+              pct: row.usd > 0 ? row.usd / total : 0,
+              note: [row.usd > 0.005 ? money(row.usd) : '', row.gemini?.turns ? `Gemini ${gemSummary(row.gemini)}` : '', `${count(row.requests, 'request')} [${row.basis}]`].filter(Boolean).join(' · '),
+            }))}
+          />
+        </>
+      )}
+      {p.gemini && (
+        <>
+          <h3 className="small">Gemini (agy) — top requests</h3>
+          <p className="small dim">
+            Total: {gemSummary(p.gemini.total)} · ranked by effective per-call tokens.
+          </p>
+          <table className="spend-table small" data-testid="spend-gemini-requests">
+            <thead>
+              <tr>
+                <th>Request</th>
+                <th>Usage</th>
+                <th>Plan %</th>
+              </tr>
+            </thead>
+            <tbody>
+              {p.gemini.byRequest.slice(0, 10).map((q) => (
+                <tr key={q.id}>
+                  <td>
+                    <a href={href({ view: 'dispatcher', tab: q.id })}>{q.id}</a> {q.title.slice(0, 70)}
+                    {q.project ? <span className="dim"> [{q.project}]</span> : null}
+                  </td>
+                  <td className="mono">{gemSummary(q)}</td>
+                  <td className="mono">{q.windowWeeklyPct !== undefined ? `~${q.windowWeeklyPct}% wk` : '–'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
       <h3 className="small">Top requests by the workers’ own cost</h3>
       {p.top.length === 0 ? (
         <p className="small dim spend-none">No request has spent anything in this window yet.</p>

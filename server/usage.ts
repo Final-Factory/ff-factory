@@ -1196,11 +1196,17 @@ export class UsageTracker {
     if (this.spendSnap.pending) this.spendSnap.flushSync();
   }
 
+  /** w9226: called whenever a Claude account/token poll returns an available PlanUsage, for QuotaCalibrationStore. */
+  onQuota?: (key: string, label: string | undefined, u: PlanUsage) => void;
+
   /** A machine daemon reported its Mac's own login (protocol 4). */
   report(machineId: string, account: AccountIdentity, usage: PlanUsage) {
     const key = machineLogin(machineId);
     const prev = this.entries.get(key);
-    if (usage.available) this.freshKeys.add(key);
+    if (usage.available) {
+      this.freshKeys.add(key);
+      this.onQuota?.(key, account.email ?? machineId, usage);
+    }
     // As for this host: a failed fetch keeps the last good numbers (stale by their asOf) and who it was.
     const failed = !usage.available && /^could not fetch/.test(usage.why ?? '');
     const kept = failed && prev?.usage?.available ? { ...prev.usage, error: usage.why?.slice(0, 200) } : usage;
@@ -1316,6 +1322,7 @@ export class UsageTracker {
       return;
     }
     if (!u.available) u.spendWeekUsd = weekSpend(this.ledger, localDay());
+    else this.onQuota?.(key, label, u);
     this.entries.set(key, { kind: 'token', label, usage: u, direct: true });
     this.log(`usage: ${label} (${key}, asked with that token itself, via ${via}): ${u.available ? 'ok' : 'failed'}, ${brief(u)}`);
   }

@@ -8,9 +8,12 @@ import { poolRunEnv } from './secrets.ts';
 import { agentProcessOptions } from './agentAccount.ts';
 import { isProbeLogin } from './probeChat.ts';
 import { parseRoute, quickRoute, routePrompt, ROUTE_SYSTEM, type RouteAnswer, type RouteProject } from '../shared/masterRoute.ts';
+import type { ModelTok } from '../shared/spend.ts';
 
 /** The model's call: the prompt to its text. `login` pays for it. */
 export type RouteModel = (prompt: string, login: string) => Promise<string>;
+/** w9226: optional hook to record each router turn's real Claude usage in SpendStore. */
+export type RouteSpendHook = (usd: number, models: ModelTok, login: string, account?: string) => void;
 
 /** The model the router runs on (a small fast one: it answers one JSON line). */
 export const ROUTER_MODEL = 'haiku';
@@ -19,12 +22,13 @@ export const PROBE_WHY = 'A probe login asks no model (it never takes a vault to
 /** A person's router calls a minute; past it the view asks with buttons instead. */
 export const ROUTES_PER_MINUTE = 20;
 
-export function sdkRouteModel(cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>, model = ROUTER_MODEL): RouteModel {
+export function sdkRouteModel(cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>, model = ROUTER_MODEL, onSpend?: RouteSpendHook): RouteModel {
   return async (prompt, login) => {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 60_000);
     timer.unref();
     try {
+      const run = poolRunEnv({ role: 'orchestrator', personId: login });
       const q = query({
         prompt,
         options: {
@@ -36,7 +40,7 @@ export function sdkRouteModel(cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>,
           settingSources: [],
           persistSession: false,
           maxTurns: 1,
-          env: poolRunEnv({ role: 'orchestrator', personId: login }).env,
+          env: run.env,
           abortController: abort,
           ...agentProcessOptions(),
           ...(cfg.claudeExecutable ? { pathToClaudeCodeExecutable: cfg.claudeExecutable } : {}),
@@ -44,6 +48,14 @@ export function sdkRouteModel(cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>,
       });
       for await (const m of q) {
         if (m.type !== 'result') continue;
+        if (onSpend) {
+          const models: ModelTok = {};
+          for (const [k, u] of Object.entries(m.modelUsage ?? {})) {
+            if (!u) continue;
+            models[k] = { in: u.inputTokens ?? 0, out: u.outputTokens ?? 0, cr: u.cacheReadInputTokens ?? 0, cw: u.cacheCreationInputTokens ?? 0, usd: u.costUSD ?? 0 };
+          }
+          onSpend(m.total_cost_usd ?? 0, models, login, run.account);
+        }
         if (m.subtype !== 'success') throw new Error(`the router's turn ended ${m.subtype}`);
         return m.result;
       }

@@ -4632,6 +4632,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w9202: a spend account key's agy sign-in and its last quota reading, for spend_report's Gemini lines (index.ts sets it from AgyAccounts). */
   agySignIn?: (account: string) => string | undefined;
+  /** w9226: live quota and calibration lookup per account key (Claude or Gemini), for spend_report's plan % and calibration error. */
+  planQuota?: import('../shared/spend.ts').ReportOptions['planQuota'];
 
   /**
    * w9100 / w9194: a new Claude session on `person`'s pool: `out` when it would be refused (no token, or every one used up or
@@ -12121,7 +12123,7 @@ ${w.repo ?? ''}
     const guard = dataGuardSettings(this.cfg);
     const fp = renderFootprint(footprint(dir, Date.now(), gzipRatioCached(dir)), guard);
     if (a.footprint) return fp;
-    return `${renderReport(buildReport(sp, Date.now(), { days: a.days, top: a.top, agySignIn: signIn }))}
+    return `${renderReport(buildReport(sp, Date.now(), { days: a.days, top: a.top, agySignIn: signIn, planQuota: this.planQuota }))}
 
 ${fp}`;
   }

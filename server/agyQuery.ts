@@ -22,8 +22,10 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { restoreBundle } from './agyAccounts.ts';
 import { shimNode } from './agentNode.ts';
+import { OUTPUT_TOKENS_PER_CHAR } from '../shared/spend.ts';
 
 /** The env variable that carries the vault's sign-in into a session (and marks it as an agy session). */
 export const AGY_BUNDLE_ENV = 'FF_AGY_BUNDLE';
@@ -476,6 +478,143 @@ export function thoughtLevelFor(configOptions: unknown, effort: string): { confi
   return undefined;
 }
 
+/**
+ * w9226: one model call's real token usage decoded from agy's `conversations/<sessionId>.db` (`gen_metadata.data` protobuf).
+ * Measured live on agy 1.5.23: outer field 1 -> field 4 holds usage varints: f2 = uncached input tokens, f5 = cache read
+ * input tokens, f3 = total output tokens (f9 thinking + f10 response); outer field 1 -> f19 = model id, f21 = display label.
+ */
+export interface AgyGenCallUsage {
+  idx: number;
+  model?: string;
+  modelLabel?: string;
+  inputTokens: number;
+  cacheReadInputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  responseTokens: number;
+}
+
+function readVarint(buf: Uint8Array, pos: number): { val: number; pos: number } | undefined {
+  let val = 0;
+  let mult = 1;
+  while (pos < buf.length) {
+    const b = buf[pos++];
+    val += (b & 0x7f) * mult;
+    if ((b & 0x80) === 0) return { val, pos };
+    mult *= 128;
+    if (mult > 2 ** 53) {
+      // skip remaining varint bytes safely for 64-bit values we do not use
+      while (pos < buf.length && (buf[pos++] & 0x80) !== 0) {}
+      return { val: 0, pos };
+    }
+  }
+  return undefined;
+}
+
+function walkProto(buf: Uint8Array, onField: (field: number, wire: number, val: number | Uint8Array) => void): boolean {
+  let pos = 0;
+  while (pos < buf.length) {
+    const tag = readVarint(buf, pos);
+    if (!tag) return false;
+    pos = tag.pos;
+    const field = Math.floor(tag.val / 8);
+    const wire = tag.val & 7;
+    if (wire === 0) {
+      const v = readVarint(buf, pos);
+      if (!v) return false;
+      pos = v.pos;
+      onField(field, wire, v.val);
+    } else if (wire === 1) {
+      if (pos + 8 > buf.length) return false;
+      pos += 8;
+    } else if (wire === 2) {
+      const len = readVarint(buf, pos);
+      if (!len || pos + len.val > buf.length) return false;
+      const slice = buf.subarray(len.pos, len.pos + len.val);
+      pos = len.pos + len.val;
+      onField(field, wire, slice);
+    } else if (wire === 5) {
+      if (pos + 4 > buf.length) return false;
+      pos += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Decode one `gen_metadata.data` blob from agy's conversation SQLite DB (w9226). Returns undefined on malformed blobs. */
+export function decodeGenMetadataRow(idx: number, buf: Uint8Array): AgyGenCallUsage | undefined {
+  let inner: Uint8Array | undefined;
+  if (!walkProto(buf, (f, w, v) => { if (f === 1 && w === 2 && v instanceof Uint8Array && !inner) inner = v; })) return undefined;
+  if (!inner) return undefined;
+  let usageBuf: Uint8Array | undefined;
+  let model: string | undefined;
+  let modelLabel: string | undefined;
+  const dec = new TextDecoder('utf-8', { fatal: false });
+  if (!walkProto(inner, (f, w, v) => {
+    if (f === 4 && w === 2 && v instanceof Uint8Array && !usageBuf) usageBuf = v;
+    else if (f === 19 && w === 2 && v instanceof Uint8Array && !model) model = dec.decode(v);
+    else if (f === 21 && w === 2 && v instanceof Uint8Array && !modelLabel) modelLabel = dec.decode(v);
+  })) return undefined;
+  if (!usageBuf) return undefined;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadInputTokens = 0;
+  let thoughtTokens = 0;
+  let responseTokens = 0;
+  if (!walkProto(usageBuf, (f, w, v) => {
+    if (w !== 0 || typeof v !== 'number') return;
+    if (f === 2) inputTokens = v;
+    else if (f === 3) outputTokens = v;
+    else if (f === 5) cacheReadInputTokens = v;
+    else if (f === 9) thoughtTokens = v;
+    else if (f === 10) responseTokens = v;
+  })) return undefined;
+  if (inputTokens === 0 && outputTokens === 0 && cacheReadInputTokens === 0) return undefined;
+  return { idx, ...(model ? { model } : {}), ...(modelLabel ? { modelLabel } : {}), inputTokens, cacheReadInputTokens, outputTokens, thoughtTokens, responseTokens };
+}
+
+/** Read the highest `idx` already present in `gen_metadata` (for session/resume, so prior turns are not re-counted). */
+export function readAgyGenMaxIdx(dbPath: string): number {
+  if (!fs.existsSync(dbPath)) return -1;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db.prepare('SELECT COALESCE(MAX(idx), -1) AS m FROM gen_metadata').get() as { m?: number } | undefined;
+    return typeof row?.m === 'number' ? row.m : -1;
+  } catch {
+    return -1;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+/** Read all new `gen_metadata` rows (`idx > afterIdx`) from agy's conversation SQLite DB (w9226). Never throws. */
+export function readAgyGenMetadata(dbPath: string, afterIdx: number): { lastIdx: number; calls: AgyGenCallUsage[] } | undefined {
+  if (!fs.existsSync(dbPath)) return undefined;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx').all(afterIdx) as { idx: number; data: Uint8Array }[];
+    if (!rows.length) return { lastIdx: afterIdx, calls: [] };
+    const calls: AgyGenCallUsage[] = [];
+    let lastIdx = afterIdx;
+    for (const r of rows) {
+      if (typeof r.idx === 'number' && r.idx > lastIdx) lastIdx = r.idx;
+      if (r.data instanceof Uint8Array) {
+        const parsed = decodeGenMetadataRow(r.idx, r.data);
+        if (parsed) calls.push(parsed);
+      }
+    }
+    return { lastIdx, calls };
+  } catch {
+    return undefined;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
 /** A `query()` that runs the session on agy over ACP. */
 export function agyQuery(deps: AgyQueryDeps = {}) {
   return ({ prompt, options }: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options }): Query => {
@@ -500,6 +639,81 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     let context = { used: 0, size: 1_000_000 };
     let costUSD = 0;
     let turn: { cancelled: boolean } | undefined;
+    // w9226: cumulative per-model token totals across turns of this agyQuery session (measured from conversations/<id>.db
+    // gen_metadata when readable, else estimated from per-step ACP usage_update sums and written characters).
+    type ModelAccum = { inputTokens: number; outputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number; costUSD: number; contextWindow: number };
+    const cumByModel: Record<string, ModelAccum> = {};
+    let lastGenIdx = -1;
+    let turnStepCtxSum = 0;
+    let turnSteps = 0;
+    let turnOutChars = 0;
+    let stepSeenSinceUpdate = false;
+    const convDbPath = () => (sessionId ? path.join(home, '.gemini', 'antigravity-cli', 'conversations', `${sessionId}.db`) : '');
+    const resetTurnTracking = () => {
+      turnStepCtxSum = 0;
+      turnSteps = 0;
+      turnOutChars = 0;
+      stepSeenSinceUpdate = false;
+    };
+    const recordStepFallback = () => {
+      if (stepSeenSinceUpdate) {
+        turnSteps++;
+        if (context.used > 0) turnStepCtxSum += context.used;
+        stepSeenSinceUpdate = false;
+      }
+    };
+    const collectTurnUsage = (): {
+      modelUsage: Record<string, ModelAccum>;
+      usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number };
+      calls: number;
+      source: 'measured' | 'estimated';
+    } => {
+      const db = convDbPath();
+      const got = db ? readAgyGenMetadata(db, lastGenIdx) : undefined;
+      if (got && got.calls.length > 0) {
+        lastGenIdx = got.lastIdx;
+        let turnIn = 0;
+        let turnOut = 0;
+        let turnCr = 0;
+        for (const c of got.calls) {
+          const m = c.model || model;
+          const acc = (cumByModel[m] ??= { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0, contextWindow: context.size });
+          acc.inputTokens += c.inputTokens;
+          acc.outputTokens += c.outputTokens;
+          acc.cacheReadInputTokens += c.cacheReadInputTokens;
+          acc.contextWindow = context.size;
+          turnIn += c.inputTokens;
+          turnOut += c.outputTokens;
+          turnCr += c.cacheReadInputTokens;
+        }
+        if (costUSD > 0) {
+          const acc = (cumByModel[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0, contextWindow: context.size });
+          acc.costUSD = costUSD;
+        }
+        return {
+          modelUsage: structuredClone(cumByModel),
+          usage: { input_tokens: turnIn, output_tokens: turnOut, cache_read_input_tokens: turnCr, cache_creation_input_tokens: 0 },
+          calls: got.calls.length,
+          source: 'measured',
+        };
+      }
+      // Fallback when gen_metadata DB is absent/unreadable: sum per-step context and estimate output from written characters.
+      recordStepFallback();
+      const estCr = turnStepCtxSum > 0 ? turnStepCtxSum : context.used;
+      const estOut = Math.round(turnOutChars * OUTPUT_TOKENS_PER_CHAR);
+      const calls = Math.max(1, turnSteps);
+      const acc = (cumByModel[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0, contextWindow: context.size });
+      acc.cacheReadInputTokens += estCr;
+      acc.outputTokens += estOut;
+      acc.costUSD = costUSD;
+      acc.contextWindow = context.size;
+      return {
+        modelUsage: structuredClone(cumByModel),
+        usage: { input_tokens: 0, output_tokens: estOut, cache_read_input_tokens: estCr, cache_creation_input_tokens: 0 },
+        calls,
+        source: 'estimated',
+      };
+    };
     const cleanup = () => {
       mcpClose();
       if (proc) killTree(proc);
@@ -555,6 +769,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         case 'agent_message_chunk': {
           const t = blocksText(u.content);
           if (!t) return;
+          turnOutChars += t.length;
+          stepSeenSinceUpdate = true;
           if (thought) {
             const keep = text;
             text = '';
@@ -565,17 +781,26 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           push({ msg: { type: 'stream_event', ...base(), event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } } } as never });
           return;
         }
-        case 'agent_thought_chunk':
-          thought += blocksText(u.content);
+        case 'agent_thought_chunk': {
+          const th = blocksText(u.content);
+          if (th) {
+            turnOutChars += th.length;
+            stepSeenSinceUpdate = true;
+            thought += th;
+          }
           return;
+        }
         case 'tool_call':
         case 'tool_call_update': {
           const id = String(u.toolCallId);
           if (!toolsSeen.has(id) && (u.sessionUpdate === 'tool_call' || u.title || u.kind)) {
             toolsSeen.add(id);
+            const inp = toolInputOf(u);
+            try { turnOutChars += Math.min(20_000, JSON.stringify(inp).length); } catch { /* ignore */ }
+            stepSeenSinceUpdate = true;
             const said = flush();
             if (said) lastSaid = said;
-            push({ msg: { type: 'assistant', ...base(), message: { id: `m${msgId}`, role: 'assistant', model, content: [{ type: 'tool_use', id, name: toolNameOf(u, servers), input: toolInputOf(u) }], usage: usage() } } as never });
+            push({ msg: { type: 'assistant', ...base(), message: { id: `m${msgId}`, role: 'assistant', model, content: [{ type: 'tool_use', id, name: toolNameOf(u, servers), input: inp }], usage: usage() } } as never });
           }
           if ((u.status === 'completed' || u.status === 'failed') && !done.has(id)) {
             done.add(id);
@@ -585,7 +810,12 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           return;
         }
         case 'usage_update': {
-          if (typeof u.used === 'number') context.used = u.used;
+          if (typeof u.used === 'number') {
+            context.used = u.used;
+            turnSteps++;
+            turnStepCtxSum += u.used;
+            stepSeenSinceUpdate = false;
+          }
           if (typeof u.size === 'number' && u.size > 0) context.size = u.size;
           const cost = u.cost as { amount?: number; currency?: string } | null | undefined;
           if (cost && typeof cost.amount === 'number' && (!cost.currency || cost.currency === 'USD')) costUSD = cost.amount;
@@ -675,6 +905,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       if (sessionId) {
         try {
           offered = (await r.request<{ configOptions?: unknown }>('session/resume', { sessionId, ...common }))?.configOptions;
+          lastGenIdx = readAgyGenMaxIdx(convDbPath());
         } catch {
           sessionId = '';
         }
@@ -689,6 +920,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const made = await rpc!.request<{ sessionId: string; configOptions?: unknown }>('session/new', common);
       sessionId = String(made.sessionId);
       offered = made.configOptions;
+      lastGenIdx = -1;
       await tune();
     }
 
@@ -732,6 +964,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           const mine = { cancelled: false };
           turn = mine;
           lastSaid = '';
+          resetTurnTracking();
           yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
           rpc!.request('session/prompt', { sessionId, prompt: blocks }).then(
             (r) => push({ end: r as Json }),
@@ -753,15 +986,19 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
             const stop = String(it.end.stopReason ?? 'end_turn');
             if (stop === 'cancelled' || mine.cancelled) break; // the portal ended this turn itself (interrupt)
             const ok = stop === 'end_turn' || stop === 'max_turn_requests';
+            const tu = collectTurnUsage();
             yield {
               type: 'result',
               subtype: ok ? 'success' : 'error_during_execution',
               is_error: !ok,
               result: ok ? lastSaid : `${lastSaid}${lastSaid ? '\n\n' : ''}(agy stopped: ${stop})`,
               total_cost_usd: costUSD,
-              modelUsage: { [model]: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD, contextWindow: context.size } },
-              usage: usage(),
-              num_turns: 1,
+              modelUsage: tu.modelUsage,
+              usage: tu.usage,
+              _agyUsageSource: tu.source,
+              _agyCalls: tu.calls,
+              _agyCtxEnd: context.used,
+              num_turns: tu.calls,
               duration_ms: Date.now() - t0,
               user_message_uuids: m.uuid ? [m.uuid] : [],
               session_id: sessionId,
@@ -805,9 +1042,13 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
       let failed = '';
       quiet = true;
+      resetTurnTracking();
       try {
         const summary = (await hidden(`${COMPACT_ASK}${focus ? `\n\nFocus the summary on: ${focus}` : ''}`, mine)).trim();
         if (!summary) throw new Error('agy wrote no summary');
+        // collect usage from the pre-compaction summary call before switching to the new session DB
+        collectTurnUsage();
+        resetTurnTracking();
         await newSession();
         context.used = 0;
         await hidden(`${COMPACT_SEED}${summary}${COMPACT_SEED_END}`, mine);
@@ -826,15 +1067,19 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         yield { type: 'system', subtype: 'init', session_id: sessionId, model, cwd, tools: [], mcp_servers: [], uuid: `i${++msgId}` } as never;
         yield { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: pre, post_tokens: context.used, duration_ms: Date.now() - t0 }, session_id: sessionId, uuid: `c${++msgId}` } as never;
       }
+      const ctu = collectTurnUsage();
       yield {
         type: 'result',
         subtype: failed ? 'error_during_execution' : 'success',
         is_error: !!failed,
         result: failed ? `(agy compaction failed: ${failed})` : '',
         total_cost_usd: costUSD,
-        modelUsage: { [model]: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD, contextWindow: context.size } },
-        usage: usage(),
-        num_turns: 1,
+        modelUsage: ctu.modelUsage,
+        usage: ctu.usage,
+        _agyUsageSource: ctu.source,
+        _agyCalls: ctu.calls,
+        _agyCtxEnd: context.used,
+        num_turns: ctu.calls,
         duration_ms: Date.now() - t0,
         user_message_uuids: uuid ? [uuid] : [],
         session_id: sessionId,

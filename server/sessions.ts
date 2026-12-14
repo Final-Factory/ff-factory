@@ -1428,10 +1428,16 @@ export class AgentSession implements SessionHandle {
       cum[model] = { in: u.inputTokens ?? 0, out: u.outputTokens ?? 0, cr: u.cacheReadInputTokens ?? 0, cw: u.cacheCreationInputTokens ?? 0, usd: u.costUSD ?? 0 };
     }
     const u = m.usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null } | undefined;
+    const raw = m as unknown as { _agyUsageSource?: 'measured' | 'estimated'; _agyCalls?: number; _agyCtxEnd?: number };
+    const acct = this.info.ranAs ?? (this.info.account ? `account ${this.info.account}` : undefined);
     return {
       ...(Object.keys(cum).length ? { cum } : {}),
       ...(u ? { main: { in: u.input_tokens ?? 0, out: u.output_tokens ?? 0, cr: u.cache_read_input_tokens ?? 0, cw: u.cache_creation_input_tokens ?? 0 } } : {}),
       ...(drain ? { meter: this.drainMeter() } : {}),
+      ...(raw._agyUsageSource ? { agySource: raw._agyUsageSource } : {}),
+      ...(typeof raw._agyCalls === 'number' ? { agyCalls: raw._agyCalls } : {}),
+      ...(typeof raw._agyCtxEnd === 'number' ? { agyCtxEnd: raw._agyCtxEnd } : {}),
+      ...(acct ? { account: acct } : {}),
       // w2653: what this process ran the turn on, for the per-session record (server/spend.ts).
       run: { ...((this.liveModel ?? this.info.model) ? { model: this.liveModel ?? this.info.model } : {}), ...(this.liveEffort ? { effort: this.liveEffort } : {}) },
     };
