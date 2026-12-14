@@ -25,6 +25,7 @@ type ToolUse = Extract<TranscriptEvent, { kind: 'tool_use' }>;
 type ToolResult = Extract<TranscriptEvent, { kind: 'tool_result' }>;
 type PermissionEv = Extract<TranscriptEvent, { kind: 'permission' }>;
 type UserEv = Extract<TranscriptEvent, { kind: 'user' }>;
+type SystemEv = Extract<TranscriptEvent, { kind: 'system' }>;
 type AssistantEv = Extract<TranscriptEvent, { kind: 'assistant' }>;
 type ThinkingEv = Extract<TranscriptEvent, { kind: 'thinking' }>;
 type ResultEv = Extract<TranscriptEvent, { kind: 'result' }>;
@@ -40,7 +41,7 @@ type Step = { kind: 'tool'; use: ToolUse; result?: ToolResult } | { kind: 'orpha
 type Item =
   | { type: 'divider'; key: string; label: string }
   | { type: 'user'; key: string; ev: UserEv }
-  | { type: 'notice'; key: string; ev: UserEv }
+  | { type: 'notice'; key: string; ev: UserEv | SystemEv }
   | { type: 'assistant'; key: string; ev: AssistantEv; end?: ResultEv }
   | { type: 'activity'; key: string; steps: Step[] }
   | { type: 'event'; key: string; ev: TranscriptEvent }
@@ -124,6 +125,9 @@ function buildItems(events: TranscriptEvent[], now: number): Item[] {
       items.push({ type: e.from === 'system' ? 'notice' : 'user', key: `u${e.seq}`, ev: e });
       replyIdx = -1;
       if (e.from === 'human') answerSeq = undefined;
+    } else if (e.kind === 'system' && NOTICE_TAG.test(e.text)) {
+      // w9224: display-only harness notices (kind 'system') render as the same notice row in the person's chat.
+      items.push({ type: 'notice', key: `s${e.seq}`, ev: e });
     } else if (e.kind === 'assistant') {
       items.push({ type: 'assistant', key: `m${e.seq}`, ev: e });
       replyIdx = items.length - 1;
@@ -908,7 +912,7 @@ function describeNotice(n: Notice, { s, m, standing, orchestratorId }: NoticeRef
 }
 
 /** A message from the harness, not from the user: one quiet line with an icon; amber when it needs the user. */
-function NoticeRow({ ev }: { ev: UserEv }) {
+function NoticeRow({ ev }: { ev: UserEv | SystemEv }) {
   const n = useMemo(() => parseNotice(ev.text), [ev.text]);
   const d = describeNotice(n, useNoticeRefs(n));
   // A message from another person, or a question for you (w1378), is to be read, not skimmed: it starts open.
