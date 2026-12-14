@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { POOL_DEFAULTS, MIN_HOURS_TO_RESET, byScore, bySoonestReset, effectiveHours, judgePool, pickOrder, scoreOf, checkPoolConfig, clock, heldReason, judge, metersOf, outOfPool, poolLabel, usable, pickPool, poolBanner, poolKind, poolLimits, reserveOf, reserveReason, resetIn, warningsForUser, type PoolToken } from './tokenPool.ts';
+import { POOL_DEFAULTS, MIN_HOURS_TO_RESET, byScore, bySoonestReset, effectiveHours, judgePool, pickOrder, rankPoolTokens, scoreOf, checkPoolConfig, clock, heldReason, judge, metersOf, outOfPool, poolLabel, usable, pickPool, poolBanner, poolKind, poolLimits, reserveOf, reserveReason, resetIn, warningsForUser, type PoolToken } from './tokenPool.ts';
 import type { PlanUsage } from '../shared/types.ts';
 
 const NOW = Date.parse('2026-10-09T12:00:00Z');
@@ -356,6 +356,35 @@ test('w9194: 5-hour room scales the score, and a plan with no 5-hour limit keeps
   const a = tok('a', { weekly: 20, weeklyDays: 2, session: 10, sessionHours: 4 });
   const b = tok('b', { weekly: 20, weeklyDays: 2, session: 10, sessionHours: 1 });
   assert.deepEqual([a, b].sort(order).map((t) => t.name), ['b', 'a'], 'equal score breaks by 5-hour reset');
+});
+
+test('w9194 hybrid: all weekly-only tokens order by soonest weekly reset; mixed compares best 5-hour against soonest-expiring weekly-only', () => {
+  const ultra = (name: string, weekly: number, weeklyDays: number) => {
+    const t = tok(name, { weekly, weeklyDays });
+    delete t.usage!.session;
+    return t;
+  };
+  // Case 1: All weekly-only (no 5-hour limit): soonest weekly reset wins even with less headroom (3%-left in 2d before 80%-left in 4d).
+  const uSoon = ultra('ultra-soon', 97, 2);
+  const uMid = ultra('ultra-mid', 20, 4);
+  const uLate = ultra('ultra-late', 5, 6);
+  for (const list of [[uSoon, uMid, uLate], [uLate, uMid, uSoon], [uMid, uSoon, uLate]]) {
+    assert.deepEqual(rankPoolTokens(list, L, NOW).map((t) => t.name), ['ultra-soon', 'ultra-mid', 'ultra-late']);
+    assert.equal(pickAt(list, { orchestrator: false, limits: L }).token?.name, 'ultra-soon');
+  }
+
+  // Case 2: Mixed — 5-hour token vs soonest-expiring weekly-only token:
+  // uSoon has 3% left in 2d (eff ~27.2h -> 2.65%/day); uMid has 80% left in 4d (eff ~72.4h -> 26.5%/day).
+  // max5h has 70% left in 3d with 0% 5-hour used (eff ~49.2h -> 34.1%/day).
+  // max5h beats uSoon (34.1 > 2.65), and even after max5h is picked, uSoon STILL comes before uMid because weekly-only tokens stay in soonest-reset order.
+  const max5hFresh = tok('max-5h', { weekly: 30, weeklyDays: 3, session: 0 });
+  assert.deepEqual(rankPoolTokens([uMid, max5hFresh, uSoon], L, NOW).map((t) => t.name), ['max-5h', 'ultra-soon', 'ultra-mid']);
+  assert.equal(pickAt([uMid, max5hFresh, uSoon], { orchestrator: false, limits: L }).token?.name, 'max-5h');
+
+  // If uSoon has plenty of room (60% left in 2d -> 52.9%/day > max5hFresh 34.1%/day), uSoon wins over max5hFresh.
+  const uSoonRoomy = ultra('ultra-soon', 40, 2);
+  assert.deepEqual(rankPoolTokens([uMid, max5hFresh, uSoonRoomy], L, NOW).map((t) => t.name), ['ultra-soon', 'max-5h', 'ultra-mid']);
+  assert.equal(pickAt([uMid, max5hFresh, uSoonRoomy], { orchestrator: false, limits: L }).token?.name, 'ultra-soon');
 });
 
 test('w9194: every cap still applies first: the highest-scoring token is skipped when held, one-at-a-time and busy, retired, used up or reserved', () => {

@@ -4632,8 +4632,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /**
    * w9100 / w9194: a new Claude session on `person`'s pool: `out` when it would be refused (no token, or every one used up or
-   * at its cap), else the highest weighted quota score (weekly % left per effective hour to reset × 5-hour room, in %/day)
-   * and reset time among its runnable tokens (or non-exhausted tokens when all are held/one-at-a-time).
+   * at its cap), else the winning token from `vault.pools` (already ranked by hybrid `rankPoolTokens`: soonest weekly reset
+   * for weekly-only tokens, weighted score for 5-hour tokens, or winner between them when mixed) with its `score`, `resetsAt`,
+   * and `hasSessionLimit` so Primary model lists compare it against 5-hour plans like Gemini Neon on the same scale.
    */
   claudePool(person: string | undefined, ownPool = false): ModelState {
     const ctx = vaultContext();
@@ -4645,26 +4646,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) return { out: `${pool}'s Claude pool is used up` };
     const runnable = avail.filter((t) => poolViewUsable(t.view));
-    const poolTokens = runnable.length ? runnable : avail;
+    const best = (runnable.length ? runnable : avail)[0];
     const nowMs = ctx.now?.() ?? Date.now();
     const offsetHours = ctx.limits?.()?.resetOffsetHours ?? DEFAULT_RESET_OFFSET_HOURS;
-    const scored = poolTokens
-      .map((t) => ({
-        resetsAt: t.view.weeklyResetsAt,
-        score: t.view.known ? quotaScorePerDay({ weeklyPercent: t.view.weekly, weeklyResetsAt: t.view.weeklyResetsAt, sessionPercent: t.view.session, now: nowMs, offsetHours }) : undefined,
-      }))
-      .sort((a, b) => {
-        if (a.score !== b.score) {
-          if (a.score === undefined) return 1;
-          if (b.score === undefined) return -1;
-          if (Math.abs(a.score - b.score) > 1e-9 * Math.max(1, Math.abs(a.score), Math.abs(b.score))) return b.score - a.score;
-        }
-        const ax = a.resetsAt && Number.isFinite(Date.parse(a.resetsAt)) ? Date.parse(a.resetsAt) : Infinity;
-        const bx = b.resetsAt && Number.isFinite(Date.parse(b.resetsAt)) ? Date.parse(b.resetsAt) : Infinity;
-        return ax - bx;
-      });
-    const best = scored[0];
-    return { ...(best?.resetsAt ? { resetsAt: best.resetsAt } : {}), ...(best?.score !== undefined ? { score: best.score } : {}) };
+    const score = best.view.known
+      ? quotaScorePerDay({ weeklyPercent: best.view.weekly, weeklyResetsAt: best.view.weeklyResetsAt, sessionPercent: best.view.session, now: nowMs, offsetHours })
+      : undefined;
+    return {
+      ...(best.view.weeklyResetsAt ? { resetsAt: best.view.weeklyResetsAt } : {}),
+      ...(score !== undefined ? { score } : {}),
+      ...(best.view.known ? { hasSessionLimit: !best.view.noSessionLimit } : {}),
+    };
   }
 
   /**

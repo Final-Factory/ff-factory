@@ -4,7 +4,7 @@ import path from 'node:path';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { withFileLock, writeJsonOwned } from './machineTokens.ts';
 import type { PlanUsage, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultStatus, WorkItem } from '../shared/types.ts';
-import { POOL_DEFAULTS, pickOrder, pickPool, reserveOf, usable, type PoolLimits, type PoolToken, type PoolView } from './tokenPool.ts';
+import { POOL_DEFAULTS, pickPool, rankPoolTokens, reserveOf, usable, type PoolLimits, type PoolToken, type PoolView } from './tokenPool.ts';
 
 /**
  * The token vault (docs/vault.md, w512): the secrets worker runs need, kept by the portal, encrypted value by value with a
@@ -1169,11 +1169,19 @@ export class Vault {
       // `priority`: the token a new worker would get now (w979), at most one per pool; none when nothing may serve a worker.
       const pick = pickPool(list.map((x) => x.t), { orchestrator: false, limits, now });
       const first = pick.token?.id;
-      // Listed as the picker reads it (w1659, restored w9194): the tokens a worker may take first, each part by weighted quota score,
+      // Listed as the picker reads it (w1659, hybrid w9194): the tokens a worker may take first, each part ranked by
+      // rankPoolTokens (weekly-only by soonest reset, 5-hour by weighted score, mixed by best 5-hour vs soonest weekly-only),
       // with the states it read (the near-reset caps need the whole pool, w1539).
-      const takes = (x: { t: PoolToken }) => (usable(pick.views.get(x.t.id)!) ? 0 : 1);
-      const order = pickOrder(limits, now);
-      out.set(person, [...list].sort((a, b) => takes(a) - takes(b) || order(a.t, b.t)).map(({ e, t }) => ({ entry: this.meta(e), view: pick.views.get(t.id)!, live: t.others, priority: t.id === first })));
+      const byId = new Map(list.map((x) => [x.t.id, x] as const));
+      const okTokens = rankPoolTokens(list.filter((x) => usable(pick.views.get(x.t.id)!)).map((x) => x.t), limits, now);
+      const restTokens = rankPoolTokens(list.filter((x) => !usable(pick.views.get(x.t.id)!)).map((x) => x.t), limits, now);
+      out.set(
+        person,
+        [...okTokens, ...restTokens].map((t) => {
+          const e = byId.get(t.id)!.e;
+          return { entry: this.meta(e), view: pick.views.get(t.id)!, live: t.others, priority: t.id === first };
+        }),
+      );
     }
     return out;
   }

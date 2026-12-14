@@ -67,7 +67,7 @@ export const MODEL_LIST_INFO: Readonly<Record<AnyModelList, { title: string; hin
 export const MODEL_TIER_INFO: Readonly<Record<keyof ModelTiers, { label: string; tip: string }>> = {
   primary: {
     label: 'Primary',
-    tip: 'Picks the available model with the highest weighted quota score (weekly % left per effective hour to reset × 5-hour room), so each plan gets used up before it resets. Ties follow soonest reset then list order; a single model pins it.',
+    tip: 'Weekly-only plans order by soonest reset; plans with a 5-hour limit use the weighted quota score (weekly % left per effective hour to reset × 5-hour room). When both are present, the best 5-hour plan competes against the soonest-expiring weekly-only plan on that score. A single model pins it.',
   },
   fallback: {
     label: 'Fallback',
@@ -112,9 +112,61 @@ export function quotaScorePerDay(o: {
 }
 
 /**
- * A list as kept (w9100, updated w9194): `primary` models compete on the weighted quota score (weekly % left per effective
- * hour to reset × 5-hour room, ties by soonest reset then list order), so Claude and Antigravity plans both get used up
- * before they reset; `fallback` models are used in strict order only when no primary model can run. One primary model pins it.
+ * Hybrid quota ranking (w9194, lothsahn 2026-12-14):
+ * - Weekly-only plans (no 5-hour window, `hasSessionLimit === false`): ordered strictly by soonest weekly reset.
+ * - Plans with a 5-hour window (`hasSessionLimit === true`): ordered by highest weighted quota score (%/day).
+ * - Mixed (both present): repeatedly compare the highest-scoring 5-hour plan against the soonest-expiring weekly-only plan
+ *   on the same %/day headroom-per-effective-hour scale (the weekly-only plan has full 1.0x 5-hour room). Higher score wins;
+ *   ties break by `tieBreak`.
+ * - Unscored candidates (missing reading or reset) come last, in `tieBreak` order.
+ */
+export interface QuotaCandidate {
+  score?: number;
+  resetsAtMs: number;
+  hasSessionLimit: boolean;
+}
+
+const scoreDiff = (a: number, b: number) => (Math.abs(a - b) > 1e-9 * Math.max(1, Math.abs(a), Math.abs(b)) ? b - a : 0);
+
+export function rankQuotaCandidates<T extends QuotaCandidate>(items: readonly T[], tieBreak: (a: T, b: T) => number): T[] {
+  const weeklyOnly: T[] = [];
+  const fiveHour: T[] = [];
+  const unscored: T[] = [];
+  for (const x of items) {
+    if (x.score === undefined || !Number.isFinite(x.score)) unscored.push(x);
+    else if (x.hasSessionLimit) fiveHour.push(x);
+    else weeklyOnly.push(x);
+  }
+  weeklyOnly.sort((a, b) => a.resetsAtMs - b.resetsAtMs || tieBreak(a, b));
+  fiveHour.sort((a, b) => scoreDiff(a.score!, b.score!) || tieBreak(a, b));
+  unscored.sort((a, b) => a.resetsAtMs - b.resetsAtMs || tieBreak(a, b));
+
+  const out: T[] = [];
+  let wi = 0;
+  let fi = 0;
+  while (wi < weeklyOnly.length && fi < fiveHour.length) {
+    const w = weeklyOnly[wi];
+    const f = fiveHour[fi];
+    const cmp = scoreDiff(f.score!, w.score!) || w.resetsAtMs - f.resetsAtMs || tieBreak(f, w);
+    if (cmp <= 0) {
+      out.push(f);
+      fi++;
+    } else {
+      out.push(w);
+      wi++;
+    }
+  }
+  while (wi < weeklyOnly.length) out.push(weeklyOnly[wi++]);
+  while (fi < fiveHour.length) out.push(fiveHour[fi++]);
+  for (const u of unscored) out.push(u);
+  return out;
+}
+
+/**
+ * A list as kept (w9100, updated w9194): `primary` models compete via hybrid quota ranking (weekly-only plans by soonest
+ * reset, 5-hour plans by weighted quota score, mixed by comparing the best 5-hour plan against the soonest-expiring
+ * weekly-only plan on the same %/day scale), so Claude and Antigravity plans both get used up before they reset; `fallback`
+ * models are used in strict order only when no primary model can run. One primary model pins it.
  */
 export type { ModelTiers };
 
@@ -210,12 +262,14 @@ export function withModelTiers(byPerson: ModelListsByPerson | undefined, person:
 
 /**
  * What an engine says of a model now: `out` (why it cannot run: "Gemini quota used up until 14:00 UTC"), else usable, with
- * `resetsAt` (ISO) when its quota window resets and `score` (%/day, w9194: weekly % left per effective hour × 5-hour room).
+ * `resetsAt` (ISO) when its quota window resets, `score` (%/day, w9194), and `hasSessionLimit` (true when the plan has a
+ * 5-hour window; false for weekly-only plans such as Claude Ultra).
  */
 export interface ModelState {
   out?: string;
   resetsAt?: string;
   score?: number;
+  hasSessionLimit?: boolean;
 }
 export type ModelAvailability = (model: string, engine: ModelEngine) => ModelState;
 
@@ -254,26 +308,22 @@ const resetMs = (iso: string | undefined) => {
  */
 export function resolveModelTiers(t: ModelTiers, available: ModelAvailability, auto = false, now = Date.now()): ModelResolution {
   const skipped: { model: string; why: string }[] = [];
-  const ok: { model: string; resetsAt?: string; score?: number; i: number }[] = [];
+  const when = (iso?: string) => {
+    const ms = resetMs(iso);
+    return ms > now ? ms : Infinity;
+  };
+  const ok: { model: string; resetsAt?: string; resetsAtMs: number; score?: number; hasSessionLimit: boolean; i: number }[] = [];
   t.primary.forEach((model, i) => {
     const st = available(model, engineOf(model));
     if (st.out) skipped.push({ model, why: st.out });
-    else ok.push({ model, resetsAt: st.resetsAt, score: typeof st.score === 'number' && Number.isFinite(st.score) ? st.score : undefined, i });
-  });
-  const when = (x: { resetsAt?: string }) => {
-    const ms = resetMs(x.resetsAt);
-    return ms > now ? ms : Infinity;
-  };
-  const byScoreThenReset = (a: { resetsAt?: string; score?: number; i: number }, b: { resetsAt?: string; score?: number; i: number }) => {
-    if (a.score !== b.score) {
-      if (a.score === undefined) return 1;
-      if (b.score === undefined) return -1;
-      if (Math.abs(a.score - b.score) > 1e-9 * Math.max(1, Math.abs(a.score), Math.abs(b.score))) return b.score - a.score;
+    else {
+      const score = typeof st.score === 'number' && Number.isFinite(st.score) ? st.score : undefined;
+      ok.push({ model, resetsAt: st.resetsAt, resetsAtMs: when(st.resetsAt), score, hasSessionLimit: st.hasSessionLimit ?? true, i });
     }
-    return when(a) - when(b) || a.i - b.i;
-  };
+  });
   if (ok.length) {
-    const best = [...ok].sort(byScoreThenReset)[0];
+    const ranked = rankQuotaCandidates(ok, (a, b) => a.resetsAtMs - b.resetsAtMs || a.i - b.i);
+    const best = ranked[0];
     return {
       model: best.model,
       engine: engineOf(best.model),
@@ -283,8 +333,8 @@ export function resolveModelTiers(t: ModelTiers, available: ModelAvailability, a
       auto,
       tiers: t,
       skipped,
-      passed: ok
-        .filter((x) => x !== best)
+      passed: ranked
+        .slice(1)
         .map(({ model, resetsAt, score }) => ({ model, ...(resetsAt ? { resetsAt } : {}), ...(score !== undefined ? { score } : {}) })),
     };
   }
@@ -377,20 +427,21 @@ export function agyGeminiQuota(
       if (m && m.percent >= 100 && live(m.resetsAt)) return { out: `Gemini quota (${g.group}) used up${m.resetsAt ? ` until ${m.resetsAt.slice(0, 16).replace('T', ' ')} UTC` : ''}` };
     }
   }
-  const scored: { resetsAt: string; score: number }[] = [];
+  const scored: { resetsAt: string; score: number; hasSessionLimit: boolean }[] = [];
   for (const g of gem) {
     if (g.weekly && future(g.weekly.resetsAt)) {
+      const hasSessionLimit = !!g.fiveHour;
       const sessionPercent = g.fiveHour && live(g.fiveHour.resetsAt) ? g.fiveHour.percent : 0;
       const score = quotaScorePerDay({ weeklyPercent: g.weekly.percent, weeklyResetsAt: g.weekly.resetsAt, sessionPercent, now, offsetHours });
-      if (score !== undefined) scored.push({ resetsAt: g.weekly.resetsAt, score });
+      if (score !== undefined) scored.push({ resetsAt: g.weekly.resetsAt, score, hasSessionLimit });
     } else if (g.fiveHour && future(g.fiveHour.resetsAt)) {
       const score = quotaScorePerDay({ weeklyPercent: g.fiveHour.percent, weeklyResetsAt: g.fiveHour.resetsAt, sessionPercent: 0, now, offsetHours: 0 });
-      if (score !== undefined) scored.push({ resetsAt: g.fiveHour.resetsAt, score });
+      if (score !== undefined) scored.push({ resetsAt: g.fiveHour.resetsAt, score, hasSessionLimit: true });
     }
   }
   if (scored.length) {
-    scored.sort((a, b) => (Math.abs(a.score - b.score) > 1e-9 * Math.max(1, Math.abs(a.score), Math.abs(b.score)) ? b.score - a.score : Date.parse(a.resetsAt) - Date.parse(b.resetsAt)));
-    return { resetsAt: scored[0].resetsAt, score: scored[0].score };
+    scored.sort((a, b) => scoreDiff(a.score, b.score) || Date.parse(a.resetsAt) - Date.parse(b.resetsAt));
+    return { resetsAt: scored[0].resetsAt, score: scored[0].score, hasSessionLimit: scored[0].hasSessionLimit };
   }
   const soonest = (xs: (string | undefined)[]) => xs.filter(future).sort((a, b) => Date.parse(a) - Date.parse(b))[0];
   const resetsAt = soonest(gem.map((g) => g.weekly?.resetsAt)) ?? soonest(gem.map((g) => g.fiveHour?.resetsAt));

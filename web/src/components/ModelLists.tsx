@@ -68,8 +68,9 @@ export function ModelLists() {
     <div className="field model-lists" data-testid="model-lists">
       <span>Models</span>
       <span className="small dim">
-        Primary: of the models that can run now, the one with the highest weighted quota score (weekly % left per effective hour to reset × 5-hour room) is used, so
-        each plan gets used up before it resets. Fallback: used in order only when no Primary model can run. One Primary model pins it.
+        Primary: weekly-only plans order by soonest reset; plans with a 5-hour limit use the weighted quota score (weekly % left per effective hour to reset ×
+        5-hour room); mixed plans compare the best 5-hour plan against the soonest-expiring weekly-only plan on that score. Fallback: used in order only when no
+        Primary model can run. One Primary model pins it.
       </span>
       {err && <span className="small error">{err}</span>}
       {lists &&
