@@ -336,27 +336,29 @@ export function SpendTab() {
           <p className="small dim">
             Total: {gemSummary(p.gemini.total)} · ranked by effective per-call tokens.
           </p>
-          <table className="spend-table small" data-testid="spend-gemini-requests">
-            <thead>
-              <tr>
-                <th>Request</th>
-                <th>Usage</th>
-                <th>Plan %</th>
-              </tr>
-            </thead>
-            <tbody>
-              {p.gemini.byRequest.slice(0, 10).map((q) => (
-                <tr key={q.id}>
-                  <td>
-                    <a href={href({ view: 'dispatcher', tab: q.id })}>{q.id}</a> {q.title.slice(0, 70)}
-                    {q.project ? <span className="dim"> [{q.project}]</span> : null}
-                  </td>
-                  <td className="mono">{gemSummary(q)}</td>
-                  <td className="mono">{q.windowWeeklyPct !== undefined ? `~${q.windowWeeklyPct}% wk` : '–'}</td>
+          {p.gemini.byRequest.length > 0 && (
+            <table className="spend-table small" data-testid="spend-gemini-requests">
+              <thead>
+                <tr>
+                  <th>Request</th>
+                  <th>Usage</th>
+                  <th>Plan %</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {p.gemini.byRequest.slice(0, 10).map((q) => (
+                  <tr key={q.id}>
+                    <td>
+                      <a href={href({ view: 'dispatcher', tab: q.id })}>{q.id}</a> {q.title.slice(0, 70)}
+                      {q.project ? <span className="dim"> [{q.project}]</span> : null}
+                    </td>
+                    <td className="mono">{gemSummary(q)}</td>
+                    <td className="mono">{q.windowWeeklyPct !== undefined ? `~${q.windowWeeklyPct}% wk` : '–'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </>
       )}
       <h3 className="small">Top requests by the workers’ own cost</h3>

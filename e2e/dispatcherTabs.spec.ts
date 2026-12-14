@@ -194,6 +194,11 @@ test('the Spend tab says so in one line where a section has nothing to show, and
       top: rows ? [{ id: 'w1', title: 'A request that spent', kind: 'fix', usd: 1.5, tokens: tok, coordination: { usd: 0, tokens: tok, by: [] }, estimatedUsd: 0, sessions: 1, closed: false, cats: [] }] : [],
       kinds: rows ? [{ kind: 'fix', usd: 1.5, requests: 1, avg: 1.5, coordination: 0 }] : [],
       where: [],
+      byRole: [],
+      plans: [],
+      byPerson: [],
+      byProject: [],
+      gemini: undefined,
     });
     await route.fulfill({ response: res, json: reply });
   });
