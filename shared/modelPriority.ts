@@ -82,6 +82,16 @@ export const MIN_HOURS_TO_RESET = 1;
 export const DEFAULT_RESET_OFFSET_HOURS = 24;
 
 /**
+ * Mixed-plan comparison weight for a 5-hour-capped plan against a weekly-only plan (w9194, lothsahn 2026-12-14:
+ * "for a plan that has a 5-hour reset, we want to use up its sessions as we go so that we don't end up with a bunch of time
+ * at the end of the week that we can't consume"). A weekly-only plan can burn its remaining quota in a late burst, whereas
+ * a 5-hour plan loses burn capacity every 5-hour window it sits idle (~3x more calendar lead time needed). Applied ONLY when
+ * comparing a 5-hour plan against the soonest-expiring weekly-only plan; 5-hour vs 5-hour and weekly-only vs weekly-only are
+ * unaffected.
+ */
+export const FIVE_HOUR_MIXED_WEIGHT = 3;
+
+/**
  * The hours to a weekly reset the weighted quota score divides by (w1659, restored w9194):
  * h - offset * (1 - e^(-h / offset)), floored at MIN_HOURS_TO_RESET.
  */
@@ -147,7 +157,7 @@ export function rankQuotaCandidates<T extends QuotaCandidate>(items: readonly T[
   while (wi < weeklyOnly.length && fi < fiveHour.length) {
     const w = weeklyOnly[wi];
     const f = fiveHour[fi];
-    const cmp = scoreDiff(f.score!, w.score!) || w.resetsAtMs - f.resetsAtMs || tieBreak(f, w);
+    const cmp = scoreDiff(f.score! * FIVE_HOUR_MIXED_WEIGHT, w.score!) || w.resetsAtMs - f.resetsAtMs || tieBreak(f, w);
     if (cmp <= 0) {
       out.push(f);
       fi++;

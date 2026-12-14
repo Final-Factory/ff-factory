@@ -259,8 +259,11 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
     (`quotaScorePerDay`: `(100 - weekly %) / effectiveHours(hoursToReset, resetOffsetHours) * 24 * (100 - 5-hour %) / 100`,
     in %/day, with default 24 h soft offset and `MIN_HOURS_TO_RESET = 1`).
   - **Mixed (both kinds present):** the highest-scoring 5-hour plan competes against the **soonest-expiring weekly-only plan**
-    on the same `%/day` headroom-per-effective-hour scale (the weekly-only plan gets full `1.0×` 5-hour room, never the old
-    50% placeholder of r36). Higher score wins; ties break by soonest future reset then list order; scored beats unscored.
+    on the same `%/day` headroom-per-effective-hour scale, with a `3×` pacing weight (`FIVE_HOUR_MIXED_WEIGHT`) on the 5-hour
+    plan (and full `1.0×` 5-hour room on the weekly-only plan, never the old 50% placeholder of r36). Because a 5-hour plan
+    cannot burst-drain at the end of the week, this ensures it gets steady use in every 5-hour window while it has weekly
+    quota left, yields to the weekly-only plan as its 5-hour window fills up, and still yields when the weekly-only plan's
+    reset is imminent. Ties break by soonest future reset then list order; scored beats unscored.
   One Primary model pins it. Fallback: the first that can run, in order, only when no Primary one can. None can: the first
   Primary entry, which waits for its pool as before. A Claude model can run when its pool (the person's, `poolOf`; the system
   payer's for the dispatcher) has a token not used up or capped; its candidate is the pool's winning token (`Vault.pools`),
@@ -453,8 +456,11 @@ my default pool for another operator (ben) and then all my billing goes there, o
   `((100 - weekly %) / effectiveHours(hoursToWeeklyReset, resetOffsetHours)) * 24 * (100 - 5-hour %) / 100`, in %/day, with
   `MIN_HOURS_TO_RESET = 1` and default `resetOffsetHours = 24`).
 - **Mixed pools (both kinds present):** the highest-scoring 5-hour token competes against the **soonest-expiring weekly-only
-  token** on the same `%/day` headroom-per-effective-hour scale, where the weekly-only token gets full `1.0×` 5-hour room
-  (never the old made-up 50% of r36). Higher score wins; the remaining tokens follow by the same two-queue merge.
+  token** on the same `%/day` headroom-per-effective-hour scale, with a `3×` pacing weight (`FIVE_HOUR_MIXED_WEIGHT`) on the
+  5-hour token so it consumes its 5-hour sessions steadily through the week instead of getting stranded at 5-hour caps near
+  reset, while the weekly-only token keeps full `1.0×` 5-hour room (never the old made-up 50% of r36) and still wins when the
+  5-hour token's session fills up or the weekly-only reset is imminent. Higher wins; remaining tokens follow by the same
+  two-queue merge.
 - **Every cap applies first**, as before: the 5-hour hold at 80% (only on a token with a 5-hour limit), one at a time from 95%
   weekly, retired at 99%, per-token `weeklyCapPercent`, used up at 100%, the dispatcher's reserve and its stop line, and the
   near-reset lift below. The order only ranks the tokens that pass (`pickPool` filters by `usable`, then ranks).

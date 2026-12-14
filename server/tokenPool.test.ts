@@ -381,10 +381,17 @@ test('w9194 hybrid: all weekly-only tokens order by soonest weekly reset; mixed 
   assert.deepEqual(rankPoolTokens([uMid, max5hFresh, uSoon], L, NOW).map((t) => t.name), ['max-5h', 'ultra-soon', 'ultra-mid']);
   assert.equal(pickAt([uMid, max5hFresh, uSoon], { orchestrator: false, limits: L }).token?.name, 'max-5h');
 
-  // If uSoon has plenty of room (60% left in 2d -> 52.9%/day > max5hFresh 34.1%/day), uSoon wins over max5hFresh.
-  const uSoonRoomy = ultra('ultra-soon', 40, 2);
-  assert.deepEqual(rankPoolTokens([uMid, max5hFresh, uSoonRoomy], L, NOW).map((t) => t.name), ['ultra-soon', 'max-5h', 'ultra-mid']);
-  assert.equal(pickAt([uMid, max5hFresh, uSoonRoomy], { orchestrator: false, limits: L }).token?.name, 'ultra-soon');
+  // If uSoon has an imminent reset with substantial quota left (40% left in 1d -> 108.7%/day > max5hFresh 34.1*3 = 102.4), uSoon wins over max5hFresh.
+  const uSoonUrgent = ultra('ultra-soon', 60, 1);
+  assert.deepEqual(rankPoolTokens([uMid, max5hFresh, uSoonUrgent], L, NOW).map((t) => t.name), ['ultra-soon', 'max-5h', 'ultra-mid']);
+  assert.equal(pickAt([uMid, max5hFresh, uSoonUrgent], { orchestrator: false, limits: L }).token?.name, 'ultra-soon');
+
+  // If uSoon resets in 2d with 50% left (44.1%/day), max5hFresh (34.1*3 = 102.4) STILL wins when its 5-hour window is fresh
+  // so it consumes its 5-hour sessions as it goes, and yields to uSoon once its 5-hour window fills (e.g. 60% used -> 41.0 < 44.1).
+  const uSoon2d = ultra('ultra-soon', 50, 2);
+  assert.equal(pickAt([uMid, max5hFresh, uSoon2d], { orchestrator: false, limits: L }).token?.name, 'max-5h', 'fresh 5-hour plan gets steady use even when weekly-only resets sooner');
+  const max5hBusy = tok('max-5h', { weekly: 30, weeklyDays: 3, session: 60 });
+  assert.equal(pickAt([uMid, max5hBusy, uSoon2d], { orchestrator: false, limits: L }).token?.name, 'ultra-soon', 'once 5-hour window fills up, weekly-only plan takes over');
 });
 
 test('w9194: every cap still applies first: the highest-scoring token is skipped when held, one-at-a-time and busy, retired, used up or reserved', () => {
