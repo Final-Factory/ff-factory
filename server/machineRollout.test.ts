@@ -998,3 +998,25 @@ The portal sees ${id} online running ${NEW.slice(0, 7)}.`, before: OLD.slice(0, 
   for (const c of w.linkCalls.filter((x) => x.form === 'tools')) assert.equal(c.timeoutMs, 95 * 60_000);
   assert.ok(ROLLOUT_LIMITS.toolsLinkMs > TOOLS_JOB_MS && ROLLOUT_LIMITS.toolsDeadlineMs > ROLLOUT_LIMITS.toolsLinkMs);
 });
+
+test('w9199: a link job deferred because the Mac slept on battery is pending, not failed, and sent again after asleepRetryMs', async () => {
+  let tries = 0;
+  const m = mac('m5', {
+    linkRun: () => (++tries === 1 ? { report: { ok: false, exit: 0, deferred: 'asleep', note: 'machine asleep on battery, update deferred: it slept 2614 s', log: '' } } : { report: { ok: true }, after: { online: true, daemon: NEW.slice(0, 7) } }),
+  });
+  const w = world([m], { tools: false });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(w.linkCalls.length, 1);
+  assert.equal(r.state.machines.m5.status, 'pending');
+  assert.equal(r.state.machines.m5.rollback, undefined);
+  assert.match(r.state.machines.m5.note ?? '', /^asleep: its update job deferred \(machine asleep on battery/);
+  assert.ok(!w.told.some((t) => /m5: FAILED/.test(t.text)), 'not reported as a failed update');
+  await r.tick();
+  assert.equal(w.linkCalls.length, 1, 'not sent again before asleepRetryMs');
+  w.advance(ROLLOUT_LIMITS.asleepRetryMs);
+  await r.tick();
+  assert.equal(w.linkCalls.length, 2);
+  assert.equal(r.state.machines.m5.status, 'ok');
+});

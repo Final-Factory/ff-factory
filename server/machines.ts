@@ -3806,7 +3806,7 @@ export class MachineManager {
       case 'self_update_report': {
         const r = msg.report;
         if (!r || typeof r.id !== 'string') return;
-        console.log(`machine ${id}: its ${r.form} job ${r.id.slice(0, 8)} ${r.ok ? 'finished' : 'FAILED'}${r.rollback ? ` (put back: ${r.rollback})` : ''}${r.note ? `: ${r.note}` : ''}`);
+        console.log(`machine ${id}: its ${r.form} job ${r.id.slice(0, 8)} ${r.ok ? 'finished' : r.deferred ? 'DEFERRED (the machine slept)' : 'FAILED'}${r.rollback ? ` (put back: ${r.rollback})` : ''}${r.note ? `: ${r.note}` : ''}`);
         // The job ran, so the daemon took the call, whether or not its answer made it across the link (w1641).
         this.linkAcks.settle(r.id, true);
         this.linkReports.settle(r.id, r);

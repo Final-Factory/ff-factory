@@ -28,7 +28,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkMode, MAX_STEPS_BYTES, SUFFIX_RE, type CheckMode, type ElevatedStep } from './elevatedCheck.ts';
 import { newLinuxCode, swapInLinuxCode } from './linuxCode.ts';
-import { daemonLogWatch, healable, healBrokenCode } from './codeHeal.ts';
+import { daemonLogWatch, daemonStarted, healable, healBrokenCode } from './codeHeal.ts';
+import { awakeClock, deferredNote, powerState, waitForDaemon } from './sleepAware.ts';
 import { updateLockModeOf, withUpdateLock, type UpdateLock } from './updateLock.ts';
 import { LABEL, MIN_NODE, agentPath, bundle, macControlScript, macProbeScript, macReloadLines, nodeSupport, parseMacProbe, parseWinProbe, plist } from '../../server/machineDeploy.ts';
 import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitFile, unitName, unitPathOf, withUnitPath } from '../../server/machineDeployLinux.ts';
@@ -2803,6 +2804,8 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
 
 /** What `worker.ts update` takes on its command line; every setting it does not name comes from the install there. */
 export interface UpdateFlags {
+  /** w9199, not a flag: the link job's hook, called when the wait for the new daemon saw the machine sleep and ended deferred (the code stays). */
+  onDeferred?: (note: string) => void;
   /** reinstall (w1070): the folder for the new drive, the daemon and the credential (default: the old root's). */
   anchor?: string;
   maxSandboxes?: number;
@@ -3956,39 +3959,40 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   // One that writes nothing for wait.quietMs is restarted once, and given that long again.
   const wait = updateWaitFor(m, config);
   const busy = daemonLogWatch(path.join(l.logs, 'daemon.log'), Date.now, installStart);
-  const t0 = Date.now();
-  let restartedAt: number | undefined;
+  // w9199: the wait counts awake time only (a Mac on battery in Maintenance Sleep slept 15 min at a time through it).
+  const clock = awakeClock();
   if (!installed) {
     say(`The install did not end cleanly: restarting the daemon once (${serviceNoun(o.service)})...`);
     await restart();
-    restartedAt = Date.now();
   }
   const p = new Progress();
-  let view = await portalLook(portalUrl, token);
-  let saidBusy = false;
-  while (!verdict(view).ok) {
-    const waited = Date.now() - t0;
-    if (waited >= wait.maxMs) break;
-    // w8913: a cell refuses this daemon whatever it runs (light-tree on BEAST, 2026-12-09: 40 min waited, then the code
-    // before put back, which the cell refused the same way): its portalUrl is wrong, so the wait ends here.
-    if (view.refused) break;
-    if (busy()) {
-      if (!saidBusy && waited >= wait.quietMs) {
-        saidBusy = true;
-        p.done();
-        say(`The portal does not see the new daemon yet, but it is writing its log (still starting): waiting for it, up to ${Math.round(wait.maxMs / 60_000)} min, without restarting it (w7646).`);
-      }
-    } else if (waited >= wait.quietMs) {
-      if (restartedAt === undefined) {
-        p.done();
-        say(`The portal does not see the new daemon, and its log has not moved for ${wait.quietMs % 60_000 === 0 ? `${wait.quietMs / 60_000} min` : `${Math.round(wait.quietMs / 1000)} s`}: restarting it once (${serviceNoun(o.service)})...`);
-        await restart();
-        restartedAt = Date.now();
-      } else if (Date.now() - restartedAt >= wait.quietMs) break;
-    }
-    p.update(`waiting for the portal to see daemon ${code.commit.slice(0, 12)} online (${Math.round(waited / 1000)}s)`);
-    await new Promise((r) => setTimeout(r, 2000));
-    view = await portalLook(portalUrl, token);
+  const waited = await waitForDaemon({
+    look: () => portalLook(portalUrl, token),
+    ok: (v) => verdict(v).ok,
+    refused: (v) => !!v.refused,
+    busy,
+    started: () => daemonStarted(path.join(l.logs, 'daemon.log'), installStart),
+    restart,
+    restartWhat: serviceNoun(o.service),
+    restarted: !installed,
+    quietMs: wait.quietMs,
+    maxMs: wait.maxMs,
+    clock,
+    say: (line) => {
+      p.done();
+      say(line);
+    },
+    progress: (ms) => p.update(`waiting for the portal to see daemon ${code.commit.slice(0, 12)} online (${Math.round(ms / 1000)}s awake)`),
+  });
+  clock.stop();
+  const view = waited.view;
+  if (waited.deferred !== undefined) {
+    p.done();
+    const note = deferredNote(waited.deferred, powerState());
+    say(`\nDEFERRED: ${note}.`);
+    f.onDeferred?.(note);
+    process.exitCode = 1;
+    return false;
   }
   p.done();
   const v = verdict(view);

@@ -263,6 +263,12 @@ export interface LinkUpdateReport {
   exit: number;
   /** The new daemon was not seen healthy, so the job put the code that ran before back: did it come back? */
   rollback?: 'ok' | 'failed';
+  /**
+   * w9199: the machine slept (a laptop on battery), so the job neither failed nor put anything back: before it began (nothing
+   * changed), or during the wait for a new daemon that had started (the new code stays). The portal sends the update again later.
+   * Absent from an older daemon's report.
+   */
+  deferred?: 'asleep';
   note?: string;
   /** The end of the job's log: since w5394 only this job's own section; an older daemon's holds earlier jobs' too. */
   log: string;
