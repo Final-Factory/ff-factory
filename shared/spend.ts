@@ -868,7 +868,7 @@ export interface SessionSpend {
   carriedV?: number;
   /** The seq of the first result the carried-totals rule recorded (w2007): the turns from it on are right already. */
   carriedFrom?: number;
-  /** `engineV` 1: correctEngineSwitch has looked at this session (w9202): no Claude turn after an agy turn is billed Claude's whole running total. */
+  /** `engineV` 2: correctEngineSwitch has looked at this session (w9202; 1: its first version, which read the old rule's replay, not the turn log): no Claude turn after an agy turn is billed Claude's whole running total. */
   engineV?: number;
   /** w9202: its agy turns (proxies: GemUse), by day and sign-in. */
   gem?: GemDays;
