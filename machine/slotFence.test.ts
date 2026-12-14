@@ -162,7 +162,7 @@ test('slotFenceWatched (w9186): watches only folders the enforcing fence actuall
     if (!rel.includes(path.sep)) {
       assert.ok(!profile.includes(`(subpath "${path.posix.join(root, rel)}")`), `macOS watched root child ${rel} must not be open whole`);
     } else {
-      assert.ok(profile.includes(`(subpath "${w.replace(/\\/g, '/')}")`), `macOS watched slotShut ${w} must be denied in profile`);
+      assert.ok(profile.includes(`(subpath ${JSON.stringify(w)})`), `macOS watched slotShut ${w} must be denied in profile`);
     }
   }
 });
