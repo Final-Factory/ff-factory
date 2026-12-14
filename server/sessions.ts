@@ -1281,7 +1281,8 @@ export class AgentSession implements SessionHandle {
         // A process's first result: did the CLI continue from its saved total, or begin again from zero (w859, w1161)?
         let restarted = false;
         if (this.firstResult) {
-          const first = firstResultBase(this.info.costUsd, this.info.sdkCostUsd, total, this.carriedFirst(m, total));
+          // w9202: agy's running total is its own (always $0 today); Claude's must not be measured against it
+          const first = this.agyRun ? firstResultBase(this.info.costUsd, this.info.agySdkCostUsd ?? 0, total) : firstResultBase(this.info.costUsd, this.info.sdkCostUsd, total, this.carriedFirst(m, total));
           this.costBase = first.base;
           restarted = first.restarted;
         }
@@ -1292,7 +1293,7 @@ export class AgentSession implements SessionHandle {
           for (const u of answered) this.compactUuids.delete(u);
           if (m.subtype !== 'success' || m.is_error) this.compactFailed(m.subtype === 'success' ? m.result || 'an error result' : m.subtype);
           // Its cost is in the SDK's cumulative totals, so the next turn's result carries it (w859): no line of its own.
-          this.update({ costUsd: this.costBase + total, sdkCostUsd: total });
+          this.update({ costUsd: this.costBase + total, ...this.sdkTotal(total) });
           if (!this.stateEvents) {
             this.update({ status: this.pending.size ? 'waiting_permission' : 'idle', turnOpenSince: undefined });
             this.emitTurnEnd(this.lastTurnText);
@@ -1329,7 +1330,7 @@ export class AgentSession implements SessionHandle {
         });
         this.lastTurnText = text;
         const spent = this.costBase + total;
-        this.update({ turns: this.info.turns + 1, costUsd: spent, sdkCostUsd: total, lastResult: reportClip(text), lastResultAt: new Date().toISOString(), lastTurnCostUsd: Math.max(0, spent - this.costAtTurnOpen) });
+        this.update({ turns: this.info.turns + 1, costUsd: spent, ...this.sdkTotal(total), lastResult: reportClip(text), lastResultAt: new Date().toISOString(), lastTurnCostUsd: Math.max(0, spent - this.costAtTurnOpen) });
         this.events.emit('result', this, m.subtype);
         if (!this.stateEvents) {
           // Older CLI without state events: best effort from the result itself.
@@ -1415,6 +1416,11 @@ export class AgentSession implements SessionHandle {
    * What this turn cost, from Claude Code's own numbers (w859): the SDK's cumulative per-model totals at its end (the portal
    * takes the difference against the last it saw), the main loop's own usage for this turn, and the context meter's reading.
    */
+  /** w9202: the running total a result reported, kept for the engine that reported it (a session switches between Claude and agy). */
+  private sdkTotal(total: number): Pick<SessionInfo, 'sdkCostUsd' | 'agySdkCostUsd'> {
+    return this.agyRun ? { agySdkCostUsd: total } : { sdkCostUsd: total };
+  }
+
   private turnUsage(m: Extract<SDKMessage, { type: 'result' }>, drain = true): TurnUsage {
     const cum: Cumulative = {};
     for (const [model, u] of Object.entries(m.modelUsage ?? {})) {

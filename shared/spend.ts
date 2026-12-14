@@ -855,6 +855,8 @@ export interface SessionSpend {
   carriedV?: number;
   /** The seq of the first result the carried-totals rule recorded (w2007): the turns from it on are right already. */
   carriedFrom?: number;
+  /** `engineV` 1: correctEngineSwitch has looked at this session (w9202): no Claude turn after an agy turn is billed Claude's whole running total. */
+  engineV?: number;
   /** `acctV` 1: its accounts are right after correctHistory (repairAccounts, w1209). */
   acctV?: number;
   coordFrom?: number;

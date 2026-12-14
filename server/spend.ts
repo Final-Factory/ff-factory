@@ -79,6 +79,8 @@ export interface TurnLine {
   est?: true;
   /** w8920: not a turn of the session's own but spend it made outside them: the ff-eval script it ran (recordExtra). */
   ev?: string;
+  /** w9202: a correction of a turn logged before it, not a turn: the difference, which the export's sums add to the turn's line. */
+  fix?: string;
 }
 
 export const TURN_LOG_DIR = 'spend-turns';
@@ -146,6 +148,21 @@ export function backfillTurnUsd(cost: number, prev: number | undefined): number 
   if (prev === undefined || cost >= prev) return cost - (prev ?? 0);
   return cost >= prev * 0.5 ? 0 : cost;
 }
+/** The engine a model of the cumulative totals runs on, by its family ("claude", "gemini", ...): each engine's process keeps totals of its own (w9202). */
+export const engineOfModel = (model: string): string => model.toLowerCase().split(/[-_.:\/ ]/)[0] || 'unknown';
+/** The totals after a result: its own, and the last ones of every engine it holds no model of (w9202). */
+export function keepOtherEngines(prev: ModelTok | undefined, cum: ModelTok): ModelTok {
+  const engines = new Set(Object.keys(cum).map(engineOfModel));
+  const kept = Object.fromEntries(Object.entries(prev ?? {}).filter(([k]) => !engines.has(engineOfModel(k))));
+  return { ...structuredClone(kept), ...structuredClone(cum) };
+}
+/**
+ * w9202: a session that ran on two engines (Claude and agy) may hold Claude turns billed Claude's whole running total. An agy turn
+ * bills $0 and may leave no model in the record, so a coordinator (they switch engines per turn, w8996) is always read, and any
+ * other session whose models or runs name two engines.
+ */
+export const needsEngineReplay = (s: Pick<SessionSpend, 'models' | 'role' | 'runs'>): boolean =>
+  isCoordinatorRole(s.role) || new Set([...Object.keys(s.models), ...(s.runs ?? []).map((r) => r.model ?? '')].filter(Boolean).map(engineOfModel)).size > 1;
 /** Every count of a model's totals at or above the last ones: the totals continued. */
 const grewFrom = (c: Tok, p: Tok) => c.usd >= p.usd && c.in >= p.in && c.out >= p.out && c.cr >= p.cr && c.cw >= p.cw;
 /** When the portal began recording by the rules of w1160 and w1161 (the a9d5eae restart, 2026-10-13 01:52:30 -06:00, from the journal's first spend backfill line 90 s later). Turns before it were recorded by the old ones. */
@@ -418,6 +435,7 @@ export class SpendStore {
       if (isCoordinatorRole(s.role)) s.coordV = 2;
       s.fixV = 2; // recorded by the current rules from its first turn
       s.carriedV = 1; // and by the carried-totals rule (w2007)
+      s.engineV = 1; // and by the per-engine totals (w9202)
       this.sessions.set(id, s);
     }
     if (info) {
@@ -493,12 +511,15 @@ export class SpendStore {
   }
 
   /** The turn's own spend: the difference of the SDK's cumulative totals, or an estimate when there is no baseline. */
-  private delta(s: SessionSpend, id: string, u: TurnUsage | undefined, cost: number | undefined, info: SessionInfo | undefined, fromStart = false, legacy = false, carriedAware = true): { models: ModelTok; estimated: boolean } {
+  private delta(s: SessionSpend, id: string, u: TurnUsage | undefined, cost: number | undefined, info: SessionInfo | undefined, fromStart = false, legacy = false, carriedAware = true, engineAware = true): { models: ModelTok; estimated: boolean } {
     const cum = u?.cum && Object.keys(u.cum).length ? u.cum : undefined;
     const fallbackModel = info?.model ?? Object.keys(s.models)[0] ?? 'unknown';
     if (cum) {
       const prev = s.cum;
-      s.cum = structuredClone(cum);
+      // w9202: a session that runs some turns on Claude and some on agy (the dispatcher, w8996) has two running totals; each
+      // engine's turn is the rise of its own. Replacing them all dropped Claude's at every agy turn, and the next Claude turn
+      // was billed its whole running total (about $2,580 a time in December).
+      s.cum = engineAware ? keepOtherEngines(prev, cum) : structuredClone(cum);
       if (cost !== undefined) s.lastCost = cost;
       if (!prev) {
         // The first result this store saw for the session. A session that had no result before it started from zero: exact.
@@ -513,7 +534,8 @@ export class SpendStore {
       const m = u?.main;
       if (!legacy && carriedAware && m && !Object.entries(cum).every(([k, c]) => grewFrom(c, prev[k] ?? zeroTok()))) {
         const now = sumTok(Object.values(cum));
-        if (carriedTotals(now.in + now.cr + now.cw, m.in + m.cr + m.cw, now.usd, sumTok(Object.values(prev)).usd)) {
+        const engines = new Set(Object.keys(cum).map(engineOfModel));
+        if (carriedTotals(now.in + now.cr + now.cw, m.in + m.cr + m.cw, now.usd, sumTok(Object.entries(prev).filter(([k]) => engines.has(engineOfModel(k))).map(([, t]) => t)).usd)) {
           return { models: { [fallbackModel]: { in: m.in, out: m.out, cr: m.cr, cw: m.cw, usd: listUsd(fallbackModel, m) } }, estimated: true };
         }
       }
@@ -971,6 +993,112 @@ export class SpendStore {
     }
     this.changed();
     return { removedUsd, turns: diffs.length };
+  }
+
+  /**
+   * w9202: take back what a session that switches engines was billed twice. Until w9202 each result replaced the session's
+   * running totals, so an agy turn (Gemini, $0) dropped Claude's and the next Claude turn was billed Claude's whole running
+   * total: the dispatcher's turns in December read about $2,580 each, billed to whatever requests they named. The transcript is
+   * replayed by the old rule and the new one (`delta`, engineAware); every turn the two read differently is taken out as the old
+   * rule recorded it and put back as the new one reads it, on the requests and day the turn log recorded for it (else the
+   * attribution rule), on the session's largest Claude account (the turn ran on Claude; the log keeps no account). The session's
+   * running totals are left as the replay ends, so its next turn is read right. Guarded like correctCarried: what comes out must
+   * be in the session and in each request, else nothing changes. Only a session that billed two engines needs the replay; the
+   * rest are marked. Once per session (`engineV` 1).
+   */
+  async correctEngineSwitch(sessionId: string, events: AsyncIterable<TranscriptEvent> | undefined, info: SessionInfo | undefined): Promise<{ removedUsd: number; turns: number; skipped?: string }> {
+    const none = { removedUsd: 0, turns: 0 };
+    const s = this.sessions.get(sessionId);
+    if (!s || s.engineV === 1) return none;
+    s.engineV = 1;
+    this.changed();
+    if (!needsEngineReplay(s)) return none;
+    if (!events) return { ...none, skipped: 'no transcript' };
+    const items = [...this.ctx.work()];
+    const known = new Set(this.requests.keys());
+    const who = info ?? infoOfRecord(s);
+    const logged = this.loggedTurns(sessionId);
+    const scO = { models: {} } as SessionSpend;
+    const scN = { models: {} } as SessionSpend;
+    const liveFrom = s.liveFrom ?? Infinity;
+    const diffs: { at: string; mO: ModelTok; mN: ModelTok; tO: Tok; tN: Tok; allocs: Alloc[]; line?: TurnLine }[] = [];
+    let pending: { uuid?: string; text: string }[] = [];
+    for await (const e of events) {
+      if (e.kind === 'user') {
+        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        continue;
+      }
+      if (e.kind !== 'result') continue;
+      const mine = e.answers?.length ? pending.filter((t) => t.uuid && e.answers!.includes(t.uuid)) : [];
+      const used = mine.length ? mine : pending;
+      pending = mine.length ? pending.filter((t) => !mine.includes(t)) : [];
+      if (e.seq < liveFrom) continue; // backfilled from cost totals, not read here
+      const o = this.delta(scO, sessionId, e.usage, e.costUsd, info, true, false, true, false);
+      const n = this.delta(scN, sessionId, e.usage, e.costUsd, info, true, false, true, true);
+      const tO = sumTok(Object.values(o.models));
+      const tN = sumTok(Object.values(n.models));
+      if (Math.abs(tO.usd - tN.usd) < 1e-9 && Math.abs(tO.cr - tN.cr) < 1 && Math.abs(tO.in - tN.in) < 1) continue;
+      const req = logged.get(e.t)?.req;
+      const startMs = (Date.parse(e.t) || 0) - e.durationMs;
+      const allocs: Alloc[] = req ? req.filter(([id]) => known.has(id)).map(([id, weight]) => ({ id, weight, how: (isBucket(id) ? 'bucket' : 'message') as How })) : attribute(who, items, used.map((t) => t.text), startMs, known);
+      diffs.push({ at: e.t, mO: o.models, mN: n.models, tO, tN, allocs, line: logged.get(e.t) });
+    }
+    if (scN.cum) s.cum = scN.cum; // the session's running totals by engine, for its next turn
+    if (!diffs.length) return none;
+    const out = new Map<string, number>();
+    let removedUsd = 0;
+    for (const d of diffs) {
+      removedUsd += d.tO.usd - d.tN.usd;
+      for (const al of d.allocs) out.set(al.id, (out.get(al.id) ?? 0) + (d.tO.usd - d.tN.usd) * al.weight);
+    }
+    if (removedUsd > s.total.usd + 0.01) return { ...none, skipped: `the replay takes out $${removedUsd.toFixed(2)} where the session holds $${s.total.usd.toFixed(2)}` };
+    for (const [id, usd] of out) {
+      const have = this.requests.get(id)?.total.usd ?? 0;
+      if (usd > have + 0.01) return { ...none, skipped: `the replay takes $${usd.toFixed(2)} out of ${id}, which holds $${have.toFixed(2)}` };
+    }
+    const account = Object.entries(s.accounts ?? {})
+      .filter(([k]) => !k.startsWith('agy:'))
+      .sort((x, y) => y[1].usd - x[1].usd)[0]?.[0];
+    for (const d of diffs) {
+      this.add({ s, at: d.at, models: d.mO, total: d.tO, estimated: false, allocs: d.allocs, items, account, sign: -1 });
+      this.add({ s, at: d.at, models: d.mN, total: d.tN, estimated: false, allocs: d.allocs, items, account, sign: 1 });
+      // the export sums the turn log: a line that takes the difference back out, on the same requests
+      const back = addModels(addModels({}, d.mN), d.mO, -1);
+      const l = d.line;
+      this.logTurn({ at: d.at, s: s.id, role: s.role, ...(s.machine ? { m: s.machine } : {}), ...(l?.sb ? { sb: l.sb } : {}), ...(l?.model ? { model: l.model } : {}), ...(l?.effort ? { effort: l.effort } : {}), src: l?.src ?? 'recorded', req: d.allocs.map((a) => [a.id, a.weight] as [string, number]), models: roundModels(back), fix: 'w9202' });
+    }
+    this.changed();
+    return { removedUsd, turns: diffs.length };
+  }
+
+  /** w9202: the requests and weights the turn log recorded for a session's live turns, by the turn's time. */
+  private loggedTurns(sessionId: string): Map<string, TurnLine> {
+    const out = new Map<string, TurnLine>();
+    let files: string[] = [];
+    try {
+      files = fs.readdirSync(this.turnDir).filter((f) => /^\d{4}-\d{2}\.jsonl$/.test(f));
+    } catch {
+      return out;
+    }
+    const needle = `"s":${JSON.stringify(sessionId)}`;
+    for (const f of files) {
+      let text = '';
+      try {
+        text = fs.readFileSync(path.join(this.turnDir, f), 'utf8');
+      } catch {
+        continue;
+      }
+      for (const line of text.split('\n')) {
+        if (!line.includes(needle)) continue;
+        try {
+          const t = JSON.parse(line) as TurnLine;
+          if (t.s === sessionId && !t.ev && !t.fix) out.set(t.at, t);
+        } catch {
+          /* a torn line */
+        }
+      }
+    }
+    return out;
   }
 
   /**
