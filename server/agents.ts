@@ -9486,7 +9486,7 @@ A report is for a person who asked for one, and people want very few. File one w
             disk_cleanup: z.literal(true).optional().describe('With work_id: a disk clean-up here (w3328).'),
             branch: z.string().optional().describe("Start on a MOVED request's pushed branch, switched while you go on."),
           },
-          wrap(async (a) => {
+          wrap((a) => {
             if (ctx.role === 'dispatcher') {
               this.autoDispatch.observeModelToolCall('start_agent');
               if (a.work_id && autoDispatchMode(this.cfg.orchestrator.autoDispatch) === 'shadow') {
