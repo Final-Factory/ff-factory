@@ -806,7 +806,14 @@ pull request runs the same required checks any merge does, and opening it needs 
 - **Open.** GitHub's own revert (GraphQL `revertPullRequest` on the culprit PR's node id, the PR must be MERGED), on the
   system payer's token, with a body that says `Reverts #<pr>.`, which run named it and why, and "Do not merge another revert
   beside it". Once per repo and culprit PR, ever (`<dataDir>/batch-reverts.json`, the last 400): a later run naming the same
-  PR while the revert is open only adds a line; after it closed, nothing is opened again (a person reads it). A culprit with
+  PR while the revert is open only adds a line; after it closed, nothing is opened again (a person reads it), except a stale
+  verdict (w9204, ben): a later verdict whose bisected tip is from before the revert merged (the revert PR's merge commit is
+  not in the tip, `gh api repos/<repo>/compare/<merge>...<tip>`: behind or diverged) was handled already, so ffu's watch
+  logs `named again on tip …, from before its revert PR #R merged … already handled, nobody told` and tells nobody. Twice
+  on 2026-12-14 a culprit run bisected an older red tip (run 49267016920 on 909e321eda, before revert #2291 of #2274 merged;
+  run 49316025676 on 423c442d8d, before revert #2302 of #2296 merged). A revert in the tip (the PR landed again and broke
+  main again), one that never merged, or one opened before w9204 (no revert number kept) is still a person's; an unreadable
+  GitHub is asked again at the next look. A culprit with
   no PR number, a dry run or a refusal (a revert that does not apply) opens nothing: the master batch's request reverts by
   hand with the reason in its brief, and ffu's run goes to the ops people.
 - **Merge.** Every 2 minutes each open revert is read (`gh pr view`: state, head, mergeable) and its checks at that head

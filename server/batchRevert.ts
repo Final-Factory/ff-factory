@@ -18,6 +18,12 @@
 //   again on the next ticks, up to MERGE_TRIES. Still pending after PENDING_MS: only the ops people hear, once (it may still
 //   merge, so nobody reverts beside it). Nothing is merged on anything but green.
 // A merged or closed revert, or one merged by a person, drops out. The culprit's request still lands the fix again.
+// w9204 (ben: "stop 'person must look' alarms when it bisects a tip from before a revert already merged"): a second culprit
+// verdict on a PR whose revert was opened here is read against that revert. The culprit job bisects the tip of the red run it
+// was started for, which can be older than the revert (twice on 2026-12-14: ffu culprit run 49267016920 bisected 909e321eda,
+// from before revert #2291 of #2274 merged; run 49316025676 bisected 423c442d8d, from before revert #2302 of #2296 merged).
+// When the revert merged and its merge commit is not in the verdict's tip, the verdict is stale: handled, nobody told. A revert
+// that merged and is in the tip (the PR landed again and broke main again), or one that never merged, is still a person's.
 import fs from 'node:fs';
 import path from 'node:path';
 import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
@@ -43,7 +49,9 @@ export interface RevertGh {
   /** GitHub's revert of a merged pull request: the new pull request's number and link. Throws with what GitHub said. */
   open(repo: string, pr: number, title: string | undefined, body: string): Promise<{ number: number; url: string }>;
   /** The pull request's state (OPEN, MERGED, CLOSED), head commit and mergeability. */
-  view(repo: string, pr: number): Promise<{ state: string; head: string; mergeable?: string }>;
+  view(repo: string, pr: number): Promise<{ state: string; head: string; mergeable?: string; mergeCommit?: string }>;
+  /** w9204: whether commit `base` is in `head`'s history (GitHub's compare: ahead or identical). Throws with what GitHub said. */
+  contains(repo: string, base: string, head: string): Promise<boolean>;
   /** Its checks at `head` (blockerWatch.ts ghChecks). */
   checks(ref: string, head: string): Promise<CiState>;
   /** `gh pr merge --merge --match-head-commit head`. Throws with what GitHub said. */
@@ -73,9 +81,17 @@ interface Persisted {
   pending: PendingRevert[];
   /** "<repo>#<culprit pr>" whose revert was opened (or asked for and refused), newest last: never opened twice. */
   opened: string[];
+  /** w9204: "<repo>#<culprit pr>" to its revert's pull request number, so a later verdict can be read against that revert. */
+  reverts?: Record<string, number>;
 }
 
-export type RevertOpened = { ok: true; number: number; url: string; repeat: boolean } | { ok: false; why: string };
+/**
+ * What open() did. `stale` (w9204): the revert already merged and the verdict's tip is from before it, so the verdict was
+ * handled already. `later`: GitHub could not be read to settle that; ask again at the next look.
+ */
+export type RevertOpened =
+  | { ok: true; number: number; url: string; repeat: boolean; stale?: { merge: string } }
+  | { ok: false; why: string; later?: true };
 
 export interface BatchRevertsDeps {
   dataDir: string;
@@ -117,6 +133,7 @@ export class BatchReverts {
       v: 1,
       pending: Array.isArray(raw?.pending) ? raw.pending.filter(ok) : [],
       opened: Array.isArray(raw?.opened) ? raw.opened.filter((x): x is string => typeof x === 'string') : [],
+      reverts: Object.fromEntries(Object.entries(raw?.reverts && typeof raw.reverts === 'object' ? raw.reverts : {}).filter((e): e is [string, number] => Number.isInteger(e[1]))),
     };
   }
 
@@ -141,6 +158,8 @@ export class BatchReverts {
 
   private save() {
     this.data.opened = this.data.opened.slice(-KEEP_OPENED);
+    const keep = new Set(this.data.opened);
+    this.data.reverts = Object.fromEntries(Object.entries(this.data.reverts ?? {}).filter(([k]) => keep.has(k)));
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       writeJsonDurable(this.file, this.data);
@@ -151,19 +170,21 @@ export class BatchReverts {
 
   /**
    * Opens the revert of merged pull request `pr` in `repo`, once: a second ask for the same one answers the first's (repeat),
-   * or why it was not opened. Never throws.
+   * or why it was not opened. `tip` (w9204): the commit the verdict bisected; a second ask whose tip is from before the first
+   * revert merged answers that revert as stale. Never throws.
    */
-  async open(a: { repo: string; pr: number; title?: string; body: string; by: string }): Promise<RevertOpened> {
+  async open(a: { repo: string; pr: number; title?: string; body: string; by: string; tip?: string }): Promise<RevertOpened> {
     const k = key(a.repo, a.pr);
     const had = this.data.pending.find((p) => key(p.repo, p.culprit) === k);
     if (had) return { ok: true, number: had.revert, url: had.url, repeat: true };
-    if (this.data.opened.includes(k)) return { ok: false, why: `FF Factory already opened (or tried to open) a revert of PR #${a.pr} once; a second culprit verdict on it is a person's to read` };
+    if (this.data.opened.includes(k)) return this.again(a.repo, a.pr, this.data.reverts?.[k], a.tip);
     if (dryRun()) return { ok: false, why: 'a dry run opens nothing' };
     this.data.opened.push(k);
     this.save();
     try {
       const r = await this.gh.open(a.repo, a.pr, a.title, a.body);
       this.data.pending.push({ repo: a.repo, culprit: a.pr, revert: r.number, url: r.url, opened: new Date(this.now()).toISOString(), by: a.by });
+      (this.data.reverts ??= {})[k] = r.number;
       this.save();
       console.log(`batch reverts: opened ${a.repo}#${r.number}, the revert of PR #${a.pr} (${a.by})`);
       return { ok: true, number: r.number, url: r.url, repeat: false };
@@ -171,6 +192,34 @@ export class BatchReverts {
       console.warn(`batch reverts: could not open the revert of ${a.repo}#${a.pr}: ${said(e)}`);
       return { ok: false, why: `GitHub did not open the revert: ${said(e)}` };
     }
+  }
+
+  /**
+   * w9204: a second culprit verdict on a PR whose revert FF Factory opened (or tried to) once, its own revert no longer open.
+   * Stale when that revert merged and its merge commit is not in the verdict's tip: the bisect ran on main from before the
+   * revert. Anything else (no revert recorded, it never merged, or it merged and is in the tip, so the PR broke main again
+   * after landing again) is a person's to read.
+   */
+  private async again(repo: string, pr: number, revert: number | undefined, tip: string | undefined): Promise<RevertOpened> {
+    const person = `FF Factory already opened (or tried to open) a revert of PR #${pr} once; a second culprit verdict on it is a person's to read`;
+    if (!revert || !tip) return { ok: false, why: person };
+    let v: { state: string; mergeCommit?: string };
+    try {
+      v = await this.gh.view(repo, revert);
+    } catch (e) {
+      console.warn(`batch reverts: could not read ${repo}#${revert}, the revert of PR #${pr}: ${said(e)}`);
+      return { ok: false, why: `could not read its revert PR #${revert}: ${said(e)}`, later: true };
+    }
+    if (v.state !== 'MERGED' || !v.mergeCommit) return { ok: false, why: `${person}: its revert, PR #${revert}, is ${(v.state || 'unknown').toLowerCase()}, not merged, so main may still hold PR #${pr}` };
+    let inTip: boolean;
+    try {
+      inTip = await this.gh.contains(repo, v.mergeCommit, tip);
+    } catch (e) {
+      console.warn(`batch reverts: could not compare ${v.mergeCommit.slice(0, 10)} with ${tip.slice(0, 10)} in ${repo}: ${said(e)}`);
+      return { ok: false, why: `could not compare its revert's merge ${v.mergeCommit.slice(0, 10)} with the bisected tip ${tip.slice(0, 10)}: ${said(e)}`, later: true };
+    }
+    if (inTip) return { ok: false, why: `${person}: its revert, PR #${revert} (${v.mergeCommit.slice(0, 10)}), is in the bisected tip ${tip.slice(0, 10)}, so PR #${pr} landed again and broke main again` };
+    return { ok: true, number: revert, url: `https://github.com/${repo}/pull/${revert}`, repeat: true, stale: { merge: v.mergeCommit } };
   }
 
   /**
@@ -337,10 +386,18 @@ export function ghReverts(runner: (what: string) => Runner): RevertGh {
       return { number: n.number, url: n.url ?? `https://github.com/${repo}/pull/${n.number}` };
     },
     async view(repo, pr) {
-      const r = await runner(`reading ${repo}#${pr}`)('gh', ['pr', 'view', String(pr), '-R', repo, '--json', 'state,headRefOid,mergeable'], opts);
+      const r = await runner(`reading ${repo}#${pr}`)('gh', ['pr', 'view', String(pr), '-R', repo, '--json', 'state,headRefOid,mergeable,mergeCommit'], opts);
       if (r.code !== 0) throw fail(`gh pr view ${repo}#${pr}`, r);
-      const j = JSON.parse(r.stdout) as { state?: string; headRefOid?: string; mergeable?: string };
-      return { state: j.state ?? '', head: j.headRefOid ?? '', mergeable: j.mergeable };
+      const j = JSON.parse(r.stdout) as { state?: string; headRefOid?: string; mergeable?: string; mergeCommit?: { oid?: string } | null };
+      return { state: j.state ?? '', head: j.headRefOid ?? '', mergeable: j.mergeable, ...(j.mergeCommit?.oid ? { mergeCommit: j.mergeCommit.oid } : {}) };
+    },
+    async contains(repo, base, head) {
+      if (!REPO.test(repo) || !/^[0-9a-f]{40}$/.test(base) || !/^[0-9a-f]{40}$/.test(head)) throw new Error(`not a repo and two full shas: ${repo} ${base} ${head}`);
+      const r = await runner(`comparing ${repo} ${base.slice(0, 10)}...${head.slice(0, 10)}`)('gh', ['api', `repos/${repo}/compare/${base}...${head}?per_page=1`, '--jq', '.status'], opts);
+      if (r.code !== 0) throw fail(`compare ${base.slice(0, 10)}...${head.slice(0, 10)}`, r);
+      const status = r.stdout.trim();
+      if (!['ahead', 'identical', 'behind', 'diverged'].includes(status)) throw new Error(`compare answered "${status}"`);
+      return status === 'ahead' || status === 'identical';
     },
     checks(ref, head) {
       return ghChecks(ref, runner(`the checks of ${ref}`), undefined, { refused: new Map(), head });
