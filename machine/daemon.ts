@@ -148,7 +148,7 @@ import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
-import { installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
+import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, refreshSessionTokens, sessionTokensDir, writeGhAppTokens, type GhAppSetup } from './ghApp.ts';
 import { fetchAttachment, fetchAttachments, publishAttachmentFromMachine } from './attachments.ts';
 import { prepareInbox } from '../server/attachments.ts';
@@ -3909,7 +3909,7 @@ export class Daemon {
       key: this.rpcKey,
       infoFile: rpcInfoFile(appDirOfConfig(this.cfg)),
       alsoInfoFile: legacyRpcInfoFile(appDirOfConfig(this.cfg)),
-      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers(), ...this.evalRunsHandlers() },
+      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers(), ...this.evalRunsHandlers(), ...this.evidenceRefreshHandlers() },
       bodyLimits: { 'eval/run': EVAL_BODY_LIMIT },
       ...(this.cfg.root ? { benchLock: benchLockDir(this.cfg.root) } : {}),
       log: (line) => log(line),
@@ -5725,6 +5725,12 @@ export class Daemon {
     });
   }
 
+  /** w9186: `evidence/refresh`, so `ff-pr` refreshes `<root>/tools-medium/final-factory-agents` outside the worker fence. */
+  private evidenceRefreshHandlers(): Record<string, RpcHandler> {
+    if (!this.cfg.root) return {};
+    return { [EVIDENCE_REFRESH_OP]: evidenceRefreshRpcHandler({ root: this.cfg.root, log: (l) => log(l) }) };
+  }
+
   /**
    * w5616 (lease stage 3): take an ffu slot for session `session` in `sandbox` as its agent starts (ffuSlots.ts leaseAtStart),
    * through the same `ffu/slot` run a worker's own take asks for, so it is the daemon's write, seeded and logged alike.
@@ -6086,7 +6092,7 @@ export class Daemon {
     if (line) log(line);
     if (slotFenceMode(asked) === 'off' || !this.cfg.root || this.stopSlotFenceWatch) return;
     try {
-      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off', ffuSlotLease: ffuLeaseOn(this.cfg.ffuSlotLease) };
+      const watch = { root: this.cfg.root, tempDir: this.cfg.tempDir, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(this.cfg), lockStore: this.storeLock.locked, sharedLock: sharedLockSetting(this.cfg.sharedLock) !== 'off', ffuSlotLease: ffuLeaseOn(this.cfg.ffuSlotLease), slotsDir: this.slotMailbox };
       this.stopSlotFenceWatch = watchSlotFence(watch, (l) => log(l), { daemonOwns: (file, t, changed) => this.sharedWrites.owns(file, t, changed) });
     } catch (e) {
       log(`slot fence: could not start the watch: ${(e as Error).message}`);

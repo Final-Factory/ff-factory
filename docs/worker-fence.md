@@ -1387,14 +1387,19 @@ and no fence. It needs nobody at the machine. Before `on` ships, that route is t
 
 On Linux, TMPDIR stays in the session's own temp folder and `/dev` stays writable.
 
-**What `warn` logs** (`watchSlotFence`). The daemon watches every root folder the per-slot fence would close to every
-sandbox worker that workers may write today. That is `slotFenceWatched`:
+**What `warn` logs** (`watchSlotFence`). The daemon watches only the folders the enforcing per-slot fence (`on`) actually
+closes to sandbox workers (`slotFenceWatched`, w9186):
 
-- It takes every `openChildren` folder.
-- It skips the sandboxes folder, the folders locked already (the daemon's, secrets, transcripts, `repo` under the store
-  lock), and, with `shared_lock` warn or on, the shared lock's folders (stage 2 watches those itself).
-- Inside a folder it skips a first-level entry that belongs to one slot or session (`slotOwnedTop`): `tmp/ffa-*`,
-  `tmp/editor-*`, `cache/slots`, `gamedata/sandboxes`, `claude/projects`.
+- It takes `SLOT_CLOSED_CHILDREN` (`claude`, `gamedata`, `nightly-history`, `test-history`, `tmp`) less `sandboxes` and any
+  folder already locked (the daemon's, secrets, transcripts, `repo` under the store lock, or the shared lock's folders).
+- On macOS it also watches `slotShut` (`unity-slots/{procs,shell-groups,zsh}` and `ffu-sandboxes/build-gate`), which Seatbelt
+  denies and gives back per slot. On Linux Landlock leaves those open whole, so they are not watched.
+- Folders that stay open to every worker under `on` (`cache/sccache` and the other non-slot children of `cache`, `home`
+  outside `workers`/`editors`, `player-cache`, `gamedata-home`, and on Linux `unity-slots` and `ffu-sandboxes`) are not
+  watched, so a `slot fence (warn): ... is refused` line never names a folder where writes actually succeed.
+- Inside a watched folder it skips a first-level entry that belongs to one slot or session (`slotOwnedTop`): `tmp/ffa-*`,
+  `tmp/editor-*`, `gamedata/sandboxes`, `claude/projects`, `claude/ff-slots`, `test-history/<slot>`, and on macOS
+  `unity-slots/{procs,shell-groups}/<slot>` and `ffu-sandboxes/build-gate/claims`.
 - A changed folder below a watched one gives one line an hour: `slot fence (warn): <file> changed; ...`. At a watched
   folder's top each changed name gives one line an hour, at most 20 names an hour per folder; past that, one line says
   the rest are not logged until the hour is over (w6851's review).
@@ -1707,8 +1712,24 @@ then:
 - On Linux `unity-slots` stays open whole; on macOS only its shared `procs`, `shell-groups` and `zsh` are closed.
 - `tools`, the shared tool installs, stays as the worker fence and the write lock leave it, the same for every slot
   (review w9113 N1); so does `repo`, below.
-- `ffu-sandboxes` stays open: a slot taken in the middle of a turn cannot be granted to a process that is already
-  running.
+- `ffu-sandboxes` stays open whole on Linux, and on macOS every `ffu-sandboxes/slotN` (and `repo`, `slots.json`, etc.)
+  stays open too — only `ffu-sandboxes/build-gate` is closed on macOS (w9139 measured `ffu-sandboxes/slot2` writable from
+  a fenced worker on biscuit; review w9115 N-c had named only `build-gate`). **Decision (w9186):** a worker **should**
+  eventually be limited to the ffu slot(s) it holds (because today any fenced worker, even an FF1 worker holding no ffu
+  slot, can write into a peer's active `ffu-sandboxes/slotN/ffu` checkout or `target/`, including build scripts and
+  `.cargo/config.toml`), **but it is not enforced yet** because closing `ffu-sandboxes` is not cheap or safe today:
+  Seatbelt and Landlock write rules are fixed at process spawn, `ffuSlotLease` is still `"on"` (not `"start"`) on every
+  machine, and workers take ffu slots mid-turn (every FFU worker under `"on"`, FF1 workers checking FFU, second-branch
+  takes, and workers starting when all slots were busy). Closing `ffu-sandboxes` without pre-leasing (`ffuSlotLease:
+  "start"`) plus a restage/re-spawn route for mid-turn takes would break those builds with `Permission denied`. Once
+  `ffuSlotLease: "start"` rolls out and mid-turn takes have a restage route, `ffu-sandboxes` can join `SLOT_CLOSED_CHILDREN`
+  warn-first with `slotWriteSet`'s existing `ffuSlots` grant.
+- **Stale `pr_evidence.py` refresh outside the fence (w9186):** when `ff-pr` sees `STALE_EVIDENCE` between portal deploys,
+  it asks the daemon's `evidence/refresh` RPC (`machine/evidenceGate.ts`) to refresh `<root>/tools-medium/final-factory-agents`
+  outside the fence instead of running `claude plugin marketplace update` inside the fenced worker (which hit
+  `Permission denied` on the closed shared `<root>/claude/plugins/marketplaces/final-factory-agents..clone` in w9171 on
+  biscuit). If the daemon does not yet support `evidence/refresh`, `ff-pr` skips in-fence updates against a closed shared
+  Claude home rather than hitting a refusal.
 - `repo` stays open unless the store lock holds it.
 - These stay open: `players`, `player-cache`, `gamedata-home`, the `cache` children other than `slots`, and the `home`
   entries other than `workers` and `editors`.

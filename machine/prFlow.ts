@@ -22,7 +22,7 @@ import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunne
 import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
 import { pinnedClaude } from './baseline.ts';
-import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateLocalPlugin } from './evidenceGate.ts';
+import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateEvidencePlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
 
 export interface Ran {
@@ -762,7 +762,7 @@ export const realPrDeps: PrDeps = {
   write: (s) => void process.stdout.write(s),
   sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   evidenceScript: () => findLocalPrEvidence(),
-  updatePlugin: () => updateLocalPlugin(process.env, process.platform, pluginClaude(process.env)),
+  updatePlugin: () => updateEvidencePlugin(process.env, process.platform, pluginClaude(process.env)),
   env: process.env,
   cwd: process.cwd(),
 };

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { sharedEventHandler } from './slotCaches.ts';
 import { SLOT_CLOSED_CHILDREN, slotAnchor, slotAnchorBase, slotDirsToMake, slotFenceCapLine, slotFenceLine, slotFenceMode, slotFenceSetting, slotFenceWarnLine, slotFenceWatched, slotLinkOnTheWay, slotOwnedTop, slotScope, slotShut, slotWriteSet, TOP_NAMES_PER_HOUR, watchSlotFence } from './slotFence.ts';
 import { slotClaudeArgs, writeLockArgs } from './writeLock.ts';
+import { seatbeltProfile } from '../server/workerFence.ts';
 
 const tmp = (t: TestContext) => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'slotfence-'));
@@ -114,19 +115,69 @@ test("slotWriteSet: the ffu slots its sessions hold, each its own folder, and no
   assert.deepEqual(slotWriteSet({ root, sandbox: '../x', ffuSlots: ['slot1'] }), [], 'a bad sandbox id still gets nothing');
 });
 
-test('slotFenceWatched: every open root folder but the sandboxes and those locked already', () => {
+test('slotFenceWatched (w9186): watches only folders the enforcing fence actually closes on that OS, never open folders like cache/sccache or Linux unity-slots/ffu-sandboxes', () => {
   const root = '/w';
-  const all = slotFenceWatched({ root, appDir: '/w/daemon' }).map((d) => path.basename(d));
-  assert.ok(!all.includes('sandboxes'), 'the slots themselves are not watched');
-  for (const shut of ['daemon', 'secrets', 'transcripts']) assert.ok(!all.includes(shut), shut);
-  for (const open of ['claude', 'tmp', 'cache', 'gamedata', 'repo', 'unity-slots', 'ffu-sandboxes', 'player-cache', 'players', 'seed', 'tools']) assert.ok(all.includes(open), open);
-  // The store lock and the shared lock have closed theirs already (and stage 2 watches its own in warn).
-  const locked = slotFenceWatched({ root, lockStore: true, sharedLock: true }).map((d) => path.basename(d));
-  for (const shut of ['repo', 'players', 'seed', 'tools']) assert.ok(!locked.includes(shut), shut);
-  assert.ok(locked.includes('cache'), 'cache stays: only its locked children are skipped');
-  // A sandboxes folder elsewhere in the root is skipped by its own name.
-  const scratch = slotFenceWatched({ root, sandboxRoot: '/w/scratch' });
-  assert.ok(scratch.includes(path.resolve('/w/tmp')) && !scratch.includes(path.resolve('/w/scratch')));
+  const slotsDir = '/w/unity-slots';
+  const linux = slotFenceWatched({ root, appDir: '/w/daemon', slotsDir, platform: 'linux' });
+  const linuxNames = linux.map((d) => path.basename(d)).sort();
+  assert.deepEqual(linuxNames, ['claude', 'gamedata', 'nightly-history', 'test-history', 'tmp']);
+  // Folders that stay open to every worker under slot_fence on (Linux) must NOT be watched:
+  for (const open of ['sandboxes', 'cache', 'home', 'unity-slots', 'ffu-sandboxes', 'player-cache', 'players', 'seed', 'tools', 'repo', 'gamedata-home']) {
+    assert.ok(!linux.includes(path.resolve(root, open)), `Linux open folder ${open} must not be watched`);
+  }
+  for (const shut of ['daemon', 'secrets', 'transcripts']) assert.ok(!linuxNames.includes(shut), shut);
+
+  // macOS Seatbelt additionally closes slotShut (unity-slots/{procs,shell-groups,zsh}, ffu-sandboxes/build-gate).
+  const mac = slotFenceWatched({ root, appDir: '/w/daemon', slotsDir, platform: 'darwin' });
+  assert.deepEqual(
+    mac.slice().sort(),
+    [
+      path.resolve(root, 'claude'),
+      path.resolve(root, 'ffu-sandboxes', 'build-gate'),
+      path.resolve(root, 'gamedata'),
+      path.resolve(root, 'nightly-history'),
+      path.resolve(root, 'test-history'),
+      path.resolve(root, 'tmp'),
+      path.resolve(slotsDir, 'procs'),
+      path.resolve(slotsDir, 'shell-groups'),
+      path.resolve(slotsDir, 'zsh'),
+    ].sort(),
+  );
+  // cache (including cache/sccache) and home (including home/.unity-mcp) stay open outside their slot subfolders on macOS too.
+  assert.ok(!mac.includes(path.resolve(root, 'cache')) && !mac.includes(path.resolve(root, 'home')));
+
+  // Pin watched list directly against the enforcing fences:
+  // 1) Linux writeLockArgs: every watched folder is excluded from whole --rw grants; cache/sccache, unity-slots, ffu-sandboxes stay open.
+  const scope = slotScope({ root, sandbox: 'slot2', sessions: ['abc'], slotsDir })!;
+  const args = writeLockArgs({ root, appDir: '/w/daemon', unitySlots: slotsDir, slot: scope });
+  const wholeRw = new Set(args.flatMap((x, i) => (args[i - 1] === '--rw' ? [path.resolve(x)] : [])));
+  for (const w of linux) assert.ok(!wholeRw.has(path.resolve(w)), `Linux watched folder ${w} must be closed in writeLockArgs`);
+  assert.ok(wholeRw.has(path.resolve(slotsDir)), 'Linux unity-slots stays open whole');
+  assert.ok(wholeRw.has(path.resolve(root, 'ffu-sandboxes')), 'Linux ffu-sandboxes stays open whole');
+
+  // 2) macOS seatbeltProfile: every watched folder is either excluded from open children or explicitly denied in slotRules.
+  const profile = seatbeltProfile({ kind: 'seatbelt', root, home: '/Users/u', darwinTemp: '/private/var/folders/x/T', darwinCache: '/private/var/folders/x/C', extraWritable: [], slot: scope });
+  for (const w of mac) {
+    const rel = path.relative(path.resolve(root), path.resolve(w));
+    if (!rel.includes(path.sep)) {
+      assert.ok(!profile.includes(`(subpath "${path.posix.join(root, rel)}")`), `macOS watched root child ${rel} must not be open whole`);
+    } else {
+      assert.ok(profile.includes(`(subpath ${JSON.stringify(w)})`), `macOS watched slotShut ${w} must be denied in profile`);
+    }
+  }
+});
+
+test('slotOwnedTop (w9186): skips per-slot subfolders inside macOS slotShut folders (procs, shell-groups, build-gate/claims)', () => {
+  const own = slotOwnedTop({ root: '/w', slotsDir: '/w/unity-slots' });
+  assert.ok(own('/w/unity-slots/procs', 'agent3'));
+  assert.ok(own('/w/unity-slots/procs', 'slot1'));
+  assert.ok(!own('/w/unity-slots/procs', 'ask-1.json'));
+  assert.ok(!own('/w/unity-slots/procs', 'agent-work'));
+  assert.ok(own('/w/unity-slots/shell-groups', 'agent3'));
+  assert.ok(!own('/w/unity-slots/shell-groups', 'stray.tsv'));
+  assert.ok(own('/w/ffu-sandboxes/build-gate', 'claims'));
+  assert.ok(!own('/w/ffu-sandboxes/build-gate', 'claim-123.new'));
+  assert.ok(!own('/w/ffu-sandboxes/build-gate', 'admit.lock'));
 });
 
 test("slotOwnedTop: a slot's or a session's own entry in a shared folder is skipped, a shared one is not", () => {
