@@ -184,7 +184,11 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
   // w8936 (ben: "when i ask questions about general access, you can answer it") gave the personal brief one line on
   // answering portal questions itself (trimmed from 480 characters to 230; the rest is in ask_project's description and
   // docs/master-view.md): the owner's measured 30,325, so the cap moved there.
-  const PROMPT_MAX = 30_325;
+  // w9224 (lothsahn: "stop waking orchestrators for messages that are only shown to you") gave the personal brief one
+  // sentence on display-only notices showing straight in chat and arriving as a digest on the next turn (trimmed from
+  // 416 characters to 119; the rest is in docs/orchestrators.md and the digest header): the owner's measured 30,422, so
+  // the cap moved to 30,425.
+  const PROMPT_MAX = 30_425;
   // w1163: the always-loaded sets now follow measured use (docs/tool-manifest.md); the dispatcher's is 23,436 characters
   // since w1159 gave list_work, list_sandboxes, list_machines and agent_transcript their output options. w1597 gave decide_work
   // its questions (one plain question per decision with its answers, as the person's card asks them; Ben, 2026-10-19: "just ask
