@@ -525,6 +525,23 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
    request asked for. A portal that refuses the daemon as a project's cell (403 "not from the hub": its daemon.json
    `portalUrl` names the cell, not `<hub>/p/<project>`) ends the wait at once and nothing is put back: the old code would
    be refused the same way, and the report says which `portalUrl` to set (w8913, docs/multi-project.md §4.6).
+5a. **A sleeping laptop is deferred, not rolled back** (w9199, `scripts/worker/sleepAware.ts`). On 2026-12-14 m5, a
+   MacBook on battery in Maintenance Sleep (awake a few seconds about every 15 min; caffeinate's PreventSystemSleep does
+   not hold on battery), rolled back two updates whose new daemon had started and connected: the waits counted 680 to
+   1037 s of sleep at a time as a silent daemon. Now, on every OS (the waits are the same TypeScript on macOS, Windows and
+   Linux):
+   - **Before it starts**, a Mac on battery (`pmset -g batt`) that slept in the last 30 min (`sysctl kern.sleeptime`) changes nothing and reports **"machine
+     asleep on battery, update deferred"**.
+   - **The waits count awake time only**: the installer's wait for the new daemon (5 min of log silence, 40 min at most)
+     and the job's put-back wait read a clock that leaves out every gap where a 5 s timer fired over 30 s late (the
+     machine slept or the process was frozen).
+   - **A wait that saw sleep** ends after 45 min of wall time (under the portal's 90 min wait for the report): when the
+     new daemon wrote a start of its own since the install (and is not crash-looping), the job reports **deferred**, the
+     new code stays and nothing is put back. When it never started, the code before is put back as for any failure.
+   - The report carries `deferred: 'asleep'`; the portal's rollout marks the machine **pending** ("asleep: its update job
+     deferred ..."), not failed, sends the update again 15 min later (`ROLLOUT_LIMITS.asleepRetryMs`), and counts it
+     current once its daemon says hello on the new commit.
+   A daemon that crashes, never starts, or stays unseen for the whole wait while awake is still put back.
 6. **The report**: `<daemon>/update/result.json`, sent by the daemon that runs afterwards (`self_update_report`, the new one
    or the old one put back); then the job's task or LaunchAgent is removed. The report carries the installer's lines
    (`Before:`, `After:`, any `~ key: before -> after`), never a credential (any `ffm_` token is cut to its machine id).

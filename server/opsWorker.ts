@@ -794,6 +794,8 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
   const commits = r.before || r.after ? ` ${r.before?.slice(0, 9) ?? '?'} → ${r.after?.slice(0, 9) ?? '?'}.` : '';
   const head = r.ok
     ? `${machine} updated over its daemon's link.${commits}`
+    : r.deferred === 'asleep'
+    ? `${machine}'s update over its daemon's link was DEFERRED, not failed: ${r.note ?? 'the machine slept'}.${commits} Nothing was put back; it is not a broken update.`
     : `${machine}'s update over its daemon's link FAILED: ${r.note ?? `its job exited ${r.exit}`}.${commits}${r.rollback ? ` Put back: ${r.rollback}.` : ''}`;
   return `[machine update for ${workId}] ${head}${lines.length ? `\n${lines.join('\n')}` : ''}\nCheck with list_machines that ${machine} shows what was asked, tell the person, and close ${workId} with update_work once it is done.${r.rollback === 'failed' ? ' Its daemon needs a person (its daemon log): say so first.' : ''}`;
 }

@@ -75,6 +75,8 @@ export const ROLLOUT_LIMITS = {
   /** w5593: times one rollout sends an update or tools run again whose bundle download was cut, each cutRetryMs after it failed. */
   cutRetries: 3,
   cutRetryMs: 5 * 60_000,
+  /** w9199: a machine whose update job deferred because it slept (a laptop on battery) is sent the update again this much later. */
+  asleepRetryMs: 15 * 60_000,
 };
 
 /** w4421: an update that failed because the machine's disk was full (ENOSPC on Linux and macOS, Windows' own words). */
@@ -180,6 +182,8 @@ export interface MachineOutcome {
   diskFull?: { at: string; retries: number };
   /** w5593: its update's (or tools run's) bundle download was cut: sent again by itself cutRetryMs later, up to cutRetries. */
   cutDownload?: { at: string; retries: number };
+  /** w9199: its update job deferred because the machine slept (a laptop on battery): pending, and sent again from this time. */
+  asleepUntil?: string;
 }
 
 export interface RolloutState {
@@ -401,6 +405,9 @@ export class MachineRollout {
           // A connected daemon is not sent to ssh (w1918): said why, and tried again at the next deploy.
           Object.assign(o, { status: 'failed', note: this.d.host.linkProblem(m.id), at: new Date(this.now()).toISOString() });
           console.log(`machine rollout: ${m.id}: failed (${o.note})`);
+        } else if (o.asleepUntil && this.needsUpdate(m.id, sha) && Date.parse(o.asleepUntil) > this.now()) {
+          // w9199: the machine slept through its last try (a laptop on battery): looked at again from asleepUntil.
+          continue;
         } else if (!this.needsUpdate(m.id, sha)) {
           Object.assign(o, { status: 'current', before: this.d.host.daemon(m.id), after: this.d.host.daemon(m.id), at: new Date(this.now()).toISOString() });
         } else {
@@ -538,7 +545,14 @@ export class MachineRollout {
     const changed = own.settings ? changedSettings(own.settings.join('\n')) : changedSettings(jobSection(r.log ?? '', r.id));
     if (changed.length) o.settingsChanged = changed;
     if (r.ok) {
+      delete o.asleepUntil;
       Object.assign(o, { status: 'ok', after: host.daemon(m.id) ?? r.after ?? sha.slice(0, 12) });
+      return;
+    }
+    if (r.deferred === 'asleep') {
+      // w9199: the machine slept (a laptop on battery): not a broken update, nothing was put back; sent again later, and
+      // counted current once its daemon says hello on the commit (the new code stays when it had started).
+      Object.assign(o, { status: 'pending', after: r.after, note: `asleep: its update job deferred (${r.note ?? 'the machine slept'}); looked at again in ${Math.round(this.lim.asleepRetryMs / 60_000)} min`, asleepUntil: new Date(this.now() + this.lim.asleepRetryMs).toISOString() });
       return;
     }
     if (r.rollback) o.rollback = r.rollback;
