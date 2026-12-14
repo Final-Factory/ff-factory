@@ -306,6 +306,13 @@ export interface SessionInfo {
    */
   forYou?: ForYouMark[];
   /**
+   * w9224: compact one-line digest of display-only harness notices appended as plain system lines in this personal
+   * orchestrator's chat feed while it slept. Delivered to the orchestrator on its next real turn and then cleared.
+   */
+  displayDigest?: string[];
+  /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
+  displayDigestOmitted?: number;
+  /**
    * Where this chat's transcript was (its last seq) when it last messaged each person, by lowercased user id (w2758): their
    * [person message]s after it are the ones a message to them may answer (Orchestrators.answersFor).
    */

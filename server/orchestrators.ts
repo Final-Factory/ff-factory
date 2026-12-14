@@ -15,6 +15,7 @@ import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
 import { isPortalWork, portalWorkProblem } from '../shared/portalWork.ts';
+import { classifyOrchestratorNotice } from '../shared/displayOnly.ts';
 import {
   subjectKeys,
   STRONG,
@@ -2274,12 +2275,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   toPeople(people: readonly Requester[], text: string, existing = false) {
     const seen = new Set<string>();
     const portal = this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
+    // w9224: shared no-wake rule for EVERY personal orchestrator (every person, every project, hub and cells).
+    const route = classifyOrchestratorNotice(text);
     for (const r of people) {
       if (seen.has(r.userId.toLowerCase())) continue;
       seen.add(r.userId.toLowerCase());
       try {
         const to = existing ? this.personalOf(r.userId, portal && this.holdsPortal(r.userId)) : this.personalFor(r, portal);
         if (!to) continue;
+        if (route.displayOnly && route.digestLine && this.sessions.deliverDisplayOnly(to.info.id, text, route.digestLine, this.now())) continue;
         this.sessions.send(to.info.id, text, 'system', undefined, { requestedBy: asRequester(r) });
       } catch {
         // that orchestrator could not be started (a limit); the ledger and the UI still have it

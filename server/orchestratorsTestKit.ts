@@ -169,9 +169,9 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     const r = await tool.handler(args);
     return { text: r.content.map((c) => c.text).join('\n'), isError: !!r.isError };
   };
-  /** Harness messages a session got carrying `tag` (notices gathered into one message each keep their tag at a line start). */
+  /** Harness messages a session got carrying `tag` (woken user/system turns or display-only system feed lines, w9224). */
   const heard = (id: string, tag: string) =>
-    store.readTranscript(id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' }> => e.kind === 'user' && e.from === 'system' && e.text.split('\n').some((l) => l.startsWith(tag)));
+    store.readTranscript(id).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => ((e.kind === 'user' && e.from === 'system') || e.kind === 'system') && e.text.split('\n').some((l) => l.startsWith(tag)));
   /** What a personal orchestrator is told about message_person: its tool's description and its brief. */
   const toldAbout = (info: SessionInfo) =>
     `${agents.orchestratorBelt(info).find((x) => x.name === 'message_person')!.description}

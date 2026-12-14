@@ -2873,6 +2873,38 @@ breaking the site?", and: "Make that setting a toggle in case I want to debug, b
 - **Not changed**: the turn-end push and in-page notice (`server/notify.ts`) still fire for a hidden turn (a follow-up
   of w7859 may quiet them too).
 
+### Display-only harness messages skip waking personal orchestrators (w9224)
+
+Routine harness status notices that need no orchestrator action do not wake personal orchestrators (`shared/displayOnly.ts`
+`classifyOrchestratorNotice`, `Orchestrators.toPeople`, `SessionManager.deliverDisplayOnly`). This is a single shared code path
+for **every** personal orchestrator the portal runs — every person (`lothsahn`, `ben`, and any future person), both their
+project and portal orchestrators, and every project cell on the multi-project portal — with no per-person config.
+
+- **What skips waking** (explicit allowlist; everything else fails open to wake):
+  - Routine `[dispatch]` status lines: `started worker`, `sent to worker` / `sent to FFBox`, `linked to`, `queued for capacity`
+    (without a repeat-reject note), `blocked on` (without `coming back online` or a portal auto-deploy deadlock note),
+    `unblocked: it waited on` CI / request / PR / portal deploy / disk / usage (machine-online and machine-update unblocks still wake),
+    `the deploy happened (...); its worker ... carries on`, and `merged into wNNN`.
+  - Status-only `[worker update]` lines: a non-empty, short (<= 400 chars) final message with no published files, no `DONE:` /
+    `SUPERSEDED:` / `PERF-ESCALATION`, no errors/quota/questions/person-waits, where every line is a routine `wNNN: still open:`
+    wait on CI, a PR, another request, a check-in, deploy, or build.
+  - `[intake auto-closed]` notices (work already merged; nothing to approve or do).
+  - Routine `[ledger cleanup]` notices with no `escalated to you`, `stalled`, `for your attention`, or error items.
+- **What ALWAYS keeps waking** (hard guard checked first, fail-open):
+  - Anything `parseNotice(text).attention` marks (`[needs you]`, `[person message]`, worker permission waits, `[unity blocked]`,
+    `[standing agent]` delegations, `[dispatch]` `a question`).
+  - Anything quiet chat's `ALWAYS_SHOWS` marks (`[heartbeat]`, `[from another owner]`, `[from another person]`, `[app restarted]`
+    picking up a cut-off turn, `[dispatch]` `stalled:`, `may wait forever:`, `handed to you`).
+  - `[orchestrator step]`, `[follow-ups to file]`, `[ledger]` closed-as-done notices, empty/error/quota/substantive `[worker update]`s,
+    non-CI machine unblocks, `[ops worker]`, `[wake_me]`, `[timer ...]`, `[ffu main RED]`, and any unrecognized notice.
+- **What the person and the orchestrator see**:
+  - The notice is appended straight to the person's chat feed as a plain system line (`kind: 'system'`, rendered as `.sys-line`),
+    so the person still sees every update in the feed with zero orchestrator turns spent.
+  - A compact one-line summary (`HH:MMZ ...`, collapsing consecutive duplicates with `(×N)`, capped at 40 entries with an omitted
+    count) is persisted on `SessionInfo.displayDigest` (surviving portal restarts) and injected into the orchestrator's prompt at
+    its next real turn under `[digest of routine updates shown in chat since your last turn]`, then cleared. The person's own
+    transcript bubble stays clean.
+
 ## Evidence and labels
 
 In October 2026 an ad campaign went live on click caps nobody had researched, relayed to the person as recommendations,
@@ -3436,8 +3468,8 @@ request to add a route (evidence-gate lesson `research-the-route-before-you-say-
 | message | to |
 |---|---|
 | `[work request]`, `[work update]` | the dispatcher, gathered for 1.5 s per person |
-| `[dispatch]` (a decision) | the orchestrators of the people the request is for; a question only to its filer |
-| `[worker update]` (a turn an orchestrator started ended, or a permission is waiting) | the orchestrators of the people the worker works for: its requests' requesters, else whoever started it, else the system payer. The ledger records the worker's last line; the dispatcher is not woken |
+| `[dispatch]` (a decision) | the orchestrators of the people the request is for; a question only to its filer. Routine status decisions (`started`, `queued`, `blocked`, CI `unblocked`, `sent`, `linked`, `merged`) go straight to chat as plain system lines without waking the orchestrator and batch into its next real turn's digest ([Display-only harness messages](#display-only-harness-messages-skip-waking-personal-orchestrators-w9224)) |
+| `[worker update]` (a turn an orchestrator started ended, or a permission is waiting) | the orchestrators of the people the worker works for: its requests' requesters, else whoever started it, else the system payer. Status-only `still open:` updates skip waking the orchestrator and go straight to chat + next-turn digest (w9224). The ledger records the worker's last line; the dispatcher is not woken |
 | `[ledger]` | the dispatcher: after a restart or a fresh conversation, the requests still waiting (what it had not answered died with its process); and when requests are queued and a worker ends a turn, after 30 s of quiet, at least 2 minutes apart and at most 20 an hour (a wake that comes too soon waits) |
 | a failed worker of an open request | the dispatcher, as a `[work update]` |
 | a worker's still-open line handing the dispatcher legs to start ("the dispatcher starts the ten rows above"), with its report; a request running fewer legs than its people's standing "keep N running" (w2956) | the dispatcher, as a `[work update]` |
