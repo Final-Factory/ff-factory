@@ -168,7 +168,7 @@ test('daemon.ts: every runner start route and the look are gated by the ban (w84
   assert.match(src, /RunnerAdopt\.offered\(cfg\.id\)\) \{\s*this\.runnerAdopter = new RunnerAdopt/);
   // the look on its timers
   assert.match(src, /if \((?:real|machineReal) && noCiRunnersWhy\(cfg\.id\)\) \{\s*this\.noCiRunners = new NoCiRunners/);
-  assert.match(src, /timer noCiRunners\.first[\s\S]{0,200}timer noCiRunners\.tick/);
+  assert.match(src, /(?:timer |timerFn\(')noCiRunners\.first[\s\S]{0,200}(?:timer |timerFn\(')noCiRunners\.tick/);
 });
 
 test('windows: the script parses, and its files-only form sets a runner\'s registration aside', { skip: !onWindowsCi && 'Windows CI only' }, (t) => {
