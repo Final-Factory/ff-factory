@@ -741,6 +741,14 @@ if [ "$START" = 1 ]; then
         journalctl -u fff-vm-lan-proxy.service --no-pager -n 20 >&2 || true
         die "fff-vm-lan-proxy.service did not bind $LAN_PROXY_BIND:$LAN_PROXY_PORT within 10s"
       fi
+      log "LAN proxy listening on https://$LAN_PROXY_BIND:$LAN_PROXY_PORT"
+    fi
+    if command -v ufw >/dev/null; then
+      ufw_out=$(ufw status 2>/dev/null || true)
+      if printf '%s\n' "$ufw_out" | matches '^Status: active' &&
+        ! printf '%s\n' "$ufw_out" | matches -E "(^|[[:space:]])${LAN_PROXY_PORT}/tcp[[:space:]]+ALLOW"; then
+        warn "ufw is active and has no ALLOW rule for $LAN_PROXY_PORT/tcp (install.sh never edits ufw); allow it from the LAN with: sudo ufw allow from $LAN_PROXY_ALLOW to $LAN_PROXY_BIND port $LAN_PROXY_PORT proto tcp comment 'FF Factory portal LAN proxy (w9237)'"
+      fi
     fi
   fi
 fi
