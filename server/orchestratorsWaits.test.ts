@@ -1416,7 +1416,7 @@ test('w1384: review media reaches the person inline: a [needs you] for a folder 
   fs.utimesSync(still, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
   const ben = chat(BEN).info;
   await call(ben, 'request_work', { title: 'Fog of war', brief: 'Explored stays explored.' });
-  await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'Ben: does fog preview v4 at /srv/fff/review/w1-fog-look-v4/ look right?', questions: [{ question: `Does fog v4 look right? ![fog v4](<${clip}>)`, options: [{ label: 'Yes, ship it', recommended: true }, { label: 'No, change it' }] }] });
+  await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'Ben: does fog preview v4 at /srv/fff/review/w1-fog-look-v4/ look right?', questions: [{ question: `Does fog v4 look right? ![fog of war preview clip](<${clip}>)`, options: [{ label: 'Yes, ship it', recommended: true }, { label: 'No, change it' }] }] });
   await until('Ben hears it', () => heard(ben.id, '[needs you]').length === 1);
   const msg = heard(ben.id, '[needs you]')[0].text;
   assert.ok(msg.includes(`- ![fog-v4-1920.mp4](<${clip}>)\n- ![sheet.png](<${still}>)`), msg);

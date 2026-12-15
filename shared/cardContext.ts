@@ -312,7 +312,9 @@ export function bundledDecisionProblem(
         return `${qName}: answer ${i + 1} ("${o.label.slice(0, 60)}") splits two changes on one card. Ask one decision per card instead of bundling two changes together (w9238).`;
       }
     }
-    const bare = qWords.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    // Only inspect the question sentence itself (not a preceding context sentence separated by ". ").
+    const qSentence = qWords.replace(/^.*\.\s+(?=[A-Z])/, '');
+    const bare = qSentence.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
     if (!SEQUENTIAL_ACTION_RE.test(bare)) {
       const bothM = /\bboth\s+([^,.;?]{3,60}?)\s+and\s+([^,.;?]{3,60}?)(?=[,.;?]|$|\s+(?:look|looks|should|are|is|work|ready|fine|good|right|to\s+ship|to\s+merge)\b)/i.exec(bare);
       if (bothM) {
@@ -329,8 +331,9 @@ export function bundledDecisionProblem(
         const pair = `${leftRaw} and ${rightRaw}`;
         const leftWords = plainWords(leftRaw);
         const rightWords = plainWords(rightRaw);
-        const hasSecondChangeMod = Boolean(mod) && rightWords.length >= 3 && leftWords.length >= 3;
-        const hasTwoHeavySubjects = leftWords.length >= 4 && rightWords.length >= 4 && !/\b(?:whether|if|that|when|where|because|so|while|before|after)\b/i.test(rightRaw);
+        const isContextClause = /\b(?:is|are|was|were|has|have|had|whether|if|that|when|where|because|so|while|before|after)\b/i.test(rightRaw);
+        const hasSecondChangeMod = Boolean(mod) && rightWords.length >= 3 && leftWords.length >= 3 && !isContextClause;
+        const hasTwoHeavySubjects = leftWords.length >= 4 && rightWords.length >= 4 && !isContextClause;
         if (!PAIRED_SCOPE_RE.test(pair) && (hasSecondChangeMod || hasTwoHeavySubjects)) {
           return `${qName}: joins two changes ("${leftRaw.slice(0, 50)}" and "${rightRaw.slice(0, 50)}") in one card. Split them into one decision per card (w9238).`;
         }
@@ -365,10 +368,10 @@ export function visualCueProblem(
       }
     }
     const cueText = `${opts.about ?? ''} ${allMedia.map((m) => m.alt).join(' ')}`;
-    const hasLookAt = LOOK_AT_CUE_RE.test(cueText);
     const hasComparison = allMedia.some((m) => COMPARISON_STILL_RE.test(m.alt) || COMPARISON_STILL_RE.test(m.url));
+    const hasLookAt = LOOK_AT_CUE_RE.test(cueText);
     const hasSide = SIDE_CUE_RE.test(cueText);
-    if (!hasLookAt) {
+    if ((hasComparison || allMedia.length >= 2) && !hasLookAt) {
       return `${qName}: carries ${allMedia.length} still${allMedia.length === 1 ? '' : 's'} without saying what to look at or compare (e.g. jagged vs smooth edges, soft vs sharp shadows). Add a look_at cue in each still caption or about (w9238).`;
     }
     if (hasComparison && !hasSide) {
@@ -392,9 +395,10 @@ export function optionCostProblem(
 ): string | undefined {
   for (const [qi, a] of asks.entries()) {
     const qName = asks.length > 1 ? `question ${qi + 1}` : 'question';
-    const hasMedia = splitMedia(a.question).media.length > 0 || a.options.some((o) => splitMedia(o.description ?? '').media.length > 0);
+    const media = [...splitMedia(a.question).media, ...a.options.flatMap((o) => splitMedia(o.description ?? '').media)];
+    const hasComparisonMedia = media.some((m) => COMPARISON_STILL_RE.test(m.alt) || COMPARISON_STILL_RE.test(m.url));
     const allText = `${opts.about ?? ''} ${a.options.map((o) => splitMedia(o.description ?? '').text).join(' ')}`;
-    if (!hasMedia && !CARD_HAS_COST_RE.test(allText)) continue;
+    if (!hasComparisonMedia && !CARD_HAS_COST_RE.test(allText)) continue;
     for (const [i, o] of a.options.entries()) {
       const d = o.description ?? '';
       const own = !o.label.endsWith('…') ? d : d.includes(' - ') ? d.slice(d.indexOf(' - ') + 3) : '';

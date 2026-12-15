@@ -98,23 +98,31 @@ export const questionsShape = (bare = false) => {
     look_at: str(200, 1, d('What to look at or compare in this still ("jagged vs smooth station edges").')),
     sides: str(120, 0, d('Which side is which in a comparison ("left: off, right: 2x").')).optional(),
   });
-  const stills = bare ? z.array(stillShape).optional() : z.array(stillShape).max(4).optional().describe('Structured stills/clips (<=4): portal assembles each into a captioned preview (w9238).');
+  const stills = z.array(stillShape).max(4).optional().describe('Structured stills/clips (<=4): portal assembles each into a captioned preview (w9238).');
   const options = z.array(
-    z.object({
-      label: str(LABEL_INPUT_CHARS, 1, label),
-      description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
-      changes: str(160, 0, changes).optional(),
-      cost: str(120, 0, cost).optional(),
-      stills,
-      recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
-    }),
+    bare
+      ? z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          recommended: z.boolean().optional(),
+        })
+      : z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          changes: str(160, 0, changes).optional(),
+          cost: str(120, 0, cost).optional(),
+          stills,
+          recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
+        }),
   );
   const asks = z.array(
-    z.object({
-      question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words),
-      stills,
-      options: bare ? options : options.min(MIN_OPTIONS).max(MAX_OPTIONS),
-    }),
+    bare
+      ? z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options })
+      : z.object({
+          question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words),
+          stills,
+          options: options.min(MIN_OPTIONS).max(MAX_OPTIONS),
+        }),
   );
   return bare ? asks : asks.min(1).max(MAX_ASKS);
 };
