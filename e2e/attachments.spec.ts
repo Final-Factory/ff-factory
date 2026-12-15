@@ -149,10 +149,11 @@ test('w528: the paperclip opens the phone chooser (photos, camera, files), never
   const bubble = page.locator('.orch .msg-user', { hasText: `from my phone ${tag}` });
   await expect(bubble.locator('.img-strip img')).toHaveCount(1);
   const id = (await bubble.locator('.attach-chip').getAttribute('href'))!.match(/^\/api\/attachments\/(att_[a-z0-9]{12})\/download$/)![1];
-  // The orchestrator got the image and the video, by its id and SHA-256.
+  // The orchestrator got the image and the video, by its id and SHA-256; its echoed bare att_ id renders as a download chip (w9241).
   const reply = page.locator('.orch .msg-assistant', { hasText: `from my phone ${tag}` });
   await expect(reply).toContainText('(1 image)');
-  await expect(reply).toContainText(`${id} "PXL_${tag}.mp4": file, 3.0 MB (3,145,728 bytes)`);
+  await expect(reply.locator(`a.attach-chip[href="/api/attachments/${id}/download"]`).first()).toContainText(`PXL_${tag}.mp4`);
+  await expect(reply).toContainText(`"PXL_${tag}.mp4": file, 3.0 MB (3,145,728 bytes)`);
   await expect(reply).toContainText(`sha256 ${sha(video)}`);
 });
 
