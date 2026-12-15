@@ -1,5 +1,5 @@
 import { PORTAL_REPO } from '../shared/portalWork.ts';
-import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, type AutoDispatchAssessContext, type AutoDispatchTrigger } from './autoDispatch.ts';
+import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, earlyDeferReason, type AutoDispatchAssessContext, type AutoDispatchEarlyContext, type AutoDispatchPlan, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { agentOthersLine } from './machineCensus.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
@@ -12739,44 +12739,9 @@ ${w.repo ?? ''}
       return !!r && isOpen(r) && isFor(r, fresh.requestedBy.userId) && this.workersOn(r).length > 0;
     });
 
-    const kind: NeedKind = fresh.needs === 'agent' ? 'agent' : 'game';
-    const prompt = autoDispatchPrompt(fresh);
-    const facts = this.roomFacts();
-    const fitting = roomForWork(facts, fresh, pinIds);
-    const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
-    const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
-    const timed = timedKind(needsTimed(fresh, prompt));
-
-    const fittingMachines: { id: string; sandbox?: string }[] = [];
-    const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
-    if (fitting.short) unfitReasons.push(fitting.short);
-
-    for (const id of fitting.ids) {
-      if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
-      if (this.awayProblem(id, fresh)) continue;
-      if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-      if (isCargoRepo(fresh.repo) && !fresh.diskCleanup && cargoShortOf(this.machines.diskRoom(id)?.freeBytes)) continue;
-      if (this.reservedProblem(id, fresh)) continue;
-      if (this.timedPinProblem(id, timed)) continue;
-      if (pinRefusal(fresh.id, pin, id)) continue;
-      if (this.timedOrderProblem(id, fresh, prompt)) continue;
-      if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat')) continue;
-      if (kind === 'game') {
-        if (this.pairHoldProblem(id, fresh)) continue;
-        if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed)) continue;
-        const sb = gameSandboxes(this.store.machines.get(id)?.sandboxes).find((x) => this.free(x, id));
-        if (!sb) continue;
-        fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
-      } else {
-        if (!this.machines.offersLight(id)) continue;
-        fittingMachines.push({ id });
-      }
-    }
-
     const working = (x: WorkItem) => x.sessionIds.some((id) => onRequest(x, id) && ['running', 'starting', 'waiting_permission', 'idle'].includes(this.store.sessions.get(id)?.status ?? 'stopped'));
     const crashPeers = this.orchestrators.crashPeers(fresh).filter((x) => isOpen(x) && working(x));
-
-    const ctx: AutoDispatchAssessContext = {
+    const earlyCtx: AutoDispatchEarlyContext = {
       blockingOverlapsCount: this.orchestrators.blockingOverlaps(fresh).length,
       allOverlapsCount: fresh.overlaps?.length ?? 0,
       crashPeersCount: crashPeers.length,
@@ -12787,17 +12752,65 @@ ${w.repo ?? ''}
       machineIds,
       pinIds,
       allPinnedAway,
-      fittingMachines,
-      pickBest: (ids) => {
-        const allowed = new Set(ids.map((x) => placeId(x)));
-        const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
-        const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isCargoRepo(fresh.repo) && !fresh.pair), kind, workflows, first);
-        return p ? { id: p.pick.id, why: p.why } : undefined;
-      },
-      unfitSummary: unfitReasons.slice(0, 4).join('; '),
     };
 
-    const plan = assessWork(fresh, trigger, ctx);
+    // Short-circuit before expensive roomFacts()/places() calculation if the request already defers to the model.
+    const earlyDefer = earlyDeferReason(fresh, trigger, earlyCtx);
+    const kind: NeedKind = fresh.needs === 'agent' ? 'agent' : 'game';
+    const prompt = autoDispatchPrompt(fresh);
+
+    const plan: AutoDispatchPlan = earlyDefer
+      ? { decision: 'defer_to_model', reason: earlyDefer }
+      : this.machines.withLiveCounts(() =>
+          this.withPlacesOnce(() =>
+            this.placeAgain.withClaimsMemo(() => {
+              const facts = this.roomFacts();
+              const fitting = roomForWork(facts, fresh, pinIds);
+              const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
+              const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
+              const timed = timedKind(needsTimed(fresh, prompt));
+
+              const fittingMachines: { id: string; sandbox?: string }[] = [];
+              const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
+              if (fitting.short) unfitReasons.push(fitting.short);
+
+              for (const id of fitting.ids) {
+                if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
+                if (this.awayProblem(id, fresh)) continue;
+                if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
+                if (isCargoRepo(fresh.repo) && !fresh.diskCleanup && cargoShortOf(this.machines.diskRoom(id)?.freeBytes)) continue;
+                if (this.reservedProblem(id, fresh)) continue;
+                if (this.timedPinProblem(id, timed)) continue;
+                if (pinRefusal(fresh.id, pin, id)) continue;
+                if (this.timedOrderProblem(id, fresh, prompt)) continue;
+                if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat')) continue;
+                if (kind === 'game') {
+                  if (this.pairHoldProblem(id, fresh)) continue;
+                  if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed)) continue;
+                  const sb = gameSandboxes(this.store.machines.get(id)?.sandboxes).find((x) => this.free(x, id));
+                  if (!sb) continue;
+                  fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
+                } else {
+                  if (!this.machines.offersLight(id)) continue;
+                  fittingMachines.push({ id });
+                }
+              }
+
+              const ctx: AutoDispatchAssessContext = {
+                ...earlyCtx,
+                fittingMachines,
+                pickBest: (ids) => {
+                  const allowed = new Set(ids.map((x) => placeId(x)));
+                  const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
+                  const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isCargoRepo(fresh.repo) && !fresh.pair), kind, workflows, first);
+                  return p ? { id: p.pick.id, why: p.why } : undefined;
+                },
+                unfitSummary: unfitReasons.slice(0, 4).join('; '),
+              };
+              return assessWork(fresh, trigger, ctx);
+            }),
+          ),
+        );
     this.autoDispatch.recordWorkPlan(fresh.id, trigger, plan, mode);
     if (mode !== 'live') return 'wake_model';
 

@@ -16,8 +16,8 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trim
  */
 export type AutoDispatchMode = 'off' | 'shadow' | 'live';
 
-/** Default mode when `cfg.orchestrator.autoDispatch` is unset. Starts in `shadow` for rollout observation (w9223). */
-export const AUTO_DISPATCH_DEFAULT: AutoDispatchMode = 'shadow';
+/** Default mode when `cfg.orchestrator.autoDispatch` is unset. Live after shadow-mode verification (w9223). */
+export const AUTO_DISPATCH_DEFAULT: AutoDispatchMode = 'live';
 
 export const AUTO_DISPATCH_MODES: readonly AutoDispatchMode[] = ['off', 'shadow', 'live'];
 
@@ -116,6 +116,21 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
     return { action: 'suppress', rule: 'work_update_already_routed' };
   }
 
+  // 12. Routine Library cache trim outcome (sandbox handed back as-is or trimmed cleanly)
+  if (/^\[sandboxes\] \S+: sandbox \S+: Library cache trim /.test(s) && !/\b(?:error|failed)\b/i.test(s)) {
+    return { action: 'suppress', rule: 'library_cache_trim' };
+  }
+
+  // 13. Routine Unity editor close for a timed run (reopens automatically when the run ends; w1829)
+  if (/^\[sandboxes\] \S+: Editor closed for a timed run /.test(s) && s.includes('it reopens when that run ends')) {
+    return { action: 'suppress', rule: 'editor_closed_for_timed' };
+  }
+
+  // 14. Redundant cleanup trigger while an automatic cleanup pass is already running
+  if (/^\[clean-up\] The clean-up pass you started on \S+ failed: a clean-up pass is already running/.test(s)) {
+    return { action: 'suppress', rule: 'cleanup_already_running' };
+  }
+
   return { action: 'wake_model', reason: 'actionable_or_unknown' };
 }
 
@@ -164,7 +179,7 @@ export function hasJudgementSignals(
   return undefined;
 }
 
-export interface AutoDispatchAssessContext {
+export interface AutoDispatchEarlyContext {
   blockingOverlapsCount: number;
   allOverlapsCount: number;
   crashPeersCount: number;
@@ -175,6 +190,9 @@ export interface AutoDispatchAssessContext {
   machineIds: readonly string[];
   pinIds: readonly string[];
   allPinnedAway: boolean;
+}
+
+export interface AutoDispatchAssessContext extends AutoDispatchEarlyContext {
   /** Machines that pass every room, hold, lock, bar, disk, window, priority, and sandbox/light check right now. */
   fittingMachines: readonly { id: string; sandbox?: string }[];
   /** Pick the preferred machine from `fittingMachines` using `placement.pickComputer`. */
@@ -184,22 +202,22 @@ export interface AutoDispatchAssessContext {
 }
 
 /**
- * Pure deterministic planner for a single work item.
- * Never mutates state; returns what deterministic dispatch would do (`start`, `queue`, `noop_stay_queued`, or `defer_to_model`).
+ * Cheap pre-placement deferral checks (no `roomFacts()` or `places()` needed).
+ * Returns a defer reason string if the request must go to the dispatcher model, or `undefined` if placement should run.
  */
-export function assessWork(w: WorkItem, trigger: AutoDispatchTrigger, ctx: AutoDispatchAssessContext): AutoDispatchPlan {
-  if (w.source) return { decision: 'defer_to_model', reason: `intake:${w.source.kind}` };
-  if (w.approval?.state === 'pending') return { decision: 'defer_to_model', reason: 'approval_pending' };
-  if (w.declined?.length) return { decision: 'defer_to_model', reason: 'previously_declined' };
-  if (w.pair && (w.pair.legs ?? 2) > 1) return { decision: 'defer_to_model', reason: `pair_multi_leg:${w.pair.legs}` };
-  if (w.legs?.length && w.status === 'active') return { decision: 'defer_to_model', reason: 'active_with_queued_leg' };
-  if (w.status !== 'new' && w.status !== 'queued') return { decision: 'defer_to_model', reason: `status:${w.status}` };
-  if (ctx.blockingOverlapsCount > 0) return { decision: 'defer_to_model', reason: `blocking_overlaps:${ctx.blockingOverlapsCount}` };
-  if (ctx.allOverlapsCount > 0) return { decision: 'defer_to_model', reason: `overlaps:${ctx.allOverlapsCount}` };
-  if (ctx.crashPeersCount > 0) return { decision: 'defer_to_model', reason: `crash_peers:${ctx.crashPeersCount}` };
-  if (ctx.gateProblem) return { decision: 'defer_to_model', reason: 'open_gate' };
-  if (ctx.liveWorkersCount > 0) return { decision: 'defer_to_model', reason: `live_workers:${ctx.liveWorkersCount}` };
-  if (ctx.startUnderWay) return { decision: 'defer_to_model', reason: 'start_under_way' };
+export function earlyDeferReason(w: WorkItem, trigger: AutoDispatchTrigger, ctx: AutoDispatchEarlyContext): string | undefined {
+  if (w.source) return `intake:${w.source.kind}`;
+  if (w.approval?.state === 'pending') return 'approval_pending';
+  if (w.declined?.length) return 'previously_declined';
+  if (w.pair && (w.pair.legs ?? 2) > 1) return `pair_multi_leg:${w.pair.legs}`;
+  if (w.legs?.length && w.status === 'active') return 'active_with_queued_leg';
+  if (w.status !== 'new' && w.status !== 'queued') return `status:${w.status}`;
+  if (ctx.blockingOverlapsCount > 0) return `blocking_overlaps:${ctx.blockingOverlapsCount}`;
+  if (ctx.allOverlapsCount > 0) return `overlaps:${ctx.allOverlapsCount}`;
+  if (ctx.crashPeersCount > 0) return `crash_peers:${ctx.crashPeersCount}`;
+  if (ctx.gateProblem) return 'open_gate';
+  if (ctx.liveWorkersCount > 0) return `live_workers:${ctx.liveWorkersCount}`;
+  if (ctx.startUnderWay) return 'start_under_way';
 
   // For new filings and Start-now, check textual judgement signals.
   // For capacity_freed, the request was already triaged as queued for capacity.
@@ -209,12 +227,22 @@ export function assessWork(w: WorkItem, trigger: AutoDispatchTrigger, ctx: AutoD
       machineIds: ctx.machineIds,
       pinIds: ctx.pinIds,
     });
-    if (sig) return { decision: 'defer_to_model', reason: sig };
+    if (sig) return sig;
   }
 
   if (ctx.pinIds.length && ctx.allPinnedAway) {
-    return { decision: 'defer_to_model', reason: `pinned_away:${ctx.pinIds.join(',')}` };
+    return `pinned_away:${ctx.pinIds.join(',')}`;
   }
+  return undefined;
+}
+
+/**
+ * Pure deterministic planner for a single work item.
+ * Never mutates state; returns what deterministic dispatch would do (`start`, `queue`, `noop_stay_queued`, or `defer_to_model`).
+ */
+export function assessWork(w: WorkItem, trigger: AutoDispatchTrigger, ctx: AutoDispatchAssessContext): AutoDispatchPlan {
+  const defer = earlyDeferReason(w, trigger, ctx);
+  if (defer) return { decision: 'defer_to_model', reason: defer };
 
   const kind: NeedKind = w.needs === 'agent' ? 'agent' : 'game';
   if (ctx.fittingMachines.length > 0) {

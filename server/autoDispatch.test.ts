@@ -66,6 +66,9 @@ test('classifyDispatcherNotice suppresses purely informational no-op notices', (
     ['[app restarted] FF Factory restarted (update to a32ad4301). Version 0.1.0. Update OK. No worker sessions needed resuming.', 'app_restarted_clean'],
     ['[machine updates] Portal a32ad4301 deployed and verified, so FF Factory updated the machines\' daemons by itself.', 'machine_updates_clean'],
     ['[work update] w8515 "firewall" (cancelled) from lothsahn: answers the [needs you] question: sent to its worker d31c645a, which resumes with it (nothing for you to do).', 'work_update_already_routed'],
+    ['[sandboxes] beast: sandbox slot3: Library cache trim (released): removed 0 files, 0.0 GB, kept 0.0 GB; stopped early (timed out after 600 s), handed back as it is', 'library_cache_trim'],
+    ['[sandboxes] lothdesktop: Editor closed for a timed run on loth2800/agent21 (w8880) (w1829); it reopens when that run ends (closed)', 'editor_closed_for_timed'],
+    ['[clean-up] The clean-up pass you started on m3 failed: a clean-up pass is already running; try again in a few minutes', 'cleanup_already_running'],
   ];
   for (const [text, rule] of suppressed) {
     const res = classifyDispatcherNotice(text);
@@ -245,9 +248,10 @@ test('AutoDispatchTracker records shadow agreements, disagreements, conservative
   assert.ok(logs.some((l) => l.includes('verdict=DISAGREE') && l.includes('work=w2')));
 });
 
-test('autoDispatchMode defaults to shadow and autoDispatchPrompt includes requester, brief, and constraints', () => {
-  assert.equal(autoDispatchMode(undefined), 'shadow');
+test('autoDispatchMode defaults to live and autoDispatchPrompt includes requester, brief, and constraints', () => {
+  assert.equal(autoDispatchMode(undefined), 'live');
   assert.equal(autoDispatchMode('off'), 'off');
+  assert.equal(autoDispatchMode('shadow'), 'shadow');
   assert.equal(autoDispatchMode('live'), 'live');
   const p = autoDispatchPrompt(baseWork({ constraints: 'Do not touch shaders.' }));
   assert.match(p, /^\[from the orchestrator, for lothsahn\]/);
@@ -382,4 +386,34 @@ test('integration: one shared auto-dispatch path covers multiple projects (Final
   });
   await until('Wingman dispatcher woken for gated w2', () => wingman.heard(wingman.dispatcher().info.id, '[work request] w2').length === 1);
   assert.equal(wingman.agents.autoDispatch.stats().liveDeferred, 1);
+});
+
+test('integration: unblocked fresh request auto-dispatches in live mode without waking dispatcher', async (t) => {
+  const k = await setupOnMachine(t, { autoDispatch: 'live' });
+  const ben = k.chat(BEN).info;
+  // Block w1 on a PR gate before it has any worker
+  await k.call(ben, 'request_work', {
+    title: 'Follow-up after PR 4727',
+    brief: 'Once PR #4727 merges, clean up the old asset path.',
+  });
+  await until('dispatcher wakes for gated w1', () => k.heard(k.dispatcher().info.id, '[work request] w1').length === 1);
+  await k.call(k.dispatcher().info, 'decide_work', {
+    id: 'w1',
+    action: 'block',
+    note: 'Waiting on PR #4727',
+    blocker: { kind: 'pr', ref: 'Final-Factory/FinalFactory#4727', what: 'PR #4727 to merge' },
+  });
+  assert.equal(k.store.work.get('w1')?.status, 'blocked');
+
+  // Remove the gate phrase from title/brief (simulating a request blocked externally without a textual gate phrase)
+  const w1 = k.store.work.get('w1')!;
+  w1.title = 'Clean up old asset path';
+  w1.brief = 'Remove the deprecated duplicate asset loader.';
+  k.store.putWork(w1);
+
+  const beforeMsgs = k.heard(k.dispatcher().info.id, 'is unblocked').length;
+  k.o.unblock('w1', 'Final-Factory/FinalFactory#4727 merged');
+  await until('w1 started by auto-dispatch on unblock', () => k.store.work.get('w1')?.status === 'active');
+  assert.equal(k.agents.autoDispatch.stats().liveStarted, 1);
+  assert.equal(k.heard(k.dispatcher().info.id, 'is unblocked').length, beforeMsgs);
 });

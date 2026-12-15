@@ -831,7 +831,7 @@ export interface Config {
     /**
      * Deterministic dispatcher (w9223, server/autoDispatch.ts): "off", "shadow" (compute and log agreements/disagreements
      * alongside the dispatcher model) or "live" (execute routine mechanical dispatch decisions in server code and
-     * suppress purely informational no-op notices from waking the model). Default "shadow".
+     * suppress purely informational no-op notices from waking the model). Default "live".
      */
     autoDispatch?: 'off' | 'shadow' | 'live';
     /**
