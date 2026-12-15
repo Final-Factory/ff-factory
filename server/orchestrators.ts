@@ -81,6 +81,16 @@ import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, n
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
+import {
+  extractAskRequestId,
+  findCrossChatDuplicate,
+  formatCrossChatRefusal,
+  formatOtherChatsLookup,
+  RECENT_ASK_WINDOW_MS,
+  RECENT_ASKS_KEPT,
+  type CrossChatSnapshot,
+  type CrossChatTimer,
+} from '../shared/crossChatAsk.ts';
 import { aboutProblem, answersProblem, cardClarityProblem } from '../shared/cardContext.ts';
 import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, REPLY_MARK, replyText, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
 import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
@@ -103,7 +113,7 @@ import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOw
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -528,6 +538,10 @@ export interface OrchestratorsDeps {
   poolOf?: (person: string) => string;
   /** w8685: keep a worker's parked messages parked after its usage gate is released quietly (SessionManager.keepParked). */
   keepParked?: (sessionId: string) => number;
+  /** w9232: timers of an orchestrator session, for cross-chat duplicate checks and other_chat_asks. */
+  timersOf?: (sessionId: string) => CrossChatTimer[];
+  /** w9232: display name of this portal's built-in project (default "Final Factory"), for labelling chats in cross-chat notices. */
+  projectName?: string;
   now?: () => Date;
   /** How long intake notices gather before they reach the dispatcher (tests shorten it). */
   intakeGatherMs?: number;
@@ -2223,7 +2237,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const since = Date.parse(h.at) || 0;
     let n = 0;
     for (const u of new Set([...h.to, ...(h.for ? [h.for.userId] : [])].map((x) => x.toLowerCase()))) {
-      for (const chat of this.chatsOf(u)) n += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since && HAND_UP_ASK_RE.test(`${a.ask.question} ${a.ask.about ?? ''}`));
+      for (const chat of this.chatsOf(u)) n += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since && HAND_UP_ASK_RE.test(`${a.ask.question} ${a.ask.about ?? ''}`), { outcome: 'closed', answer: 'follow-ups settled' });
     }
     if (n) console.log(`ledger: ${HAND_UP_TAG} ${w.id}: settled, ${n} open question${n === 1 ? '' : 's'} about its follow-ups closed (w9032)`);
   }
@@ -3644,8 +3658,87 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   // ---------------------------------------------------------------- questions with buttons (ask_person, w1397)
 
+  /** w9232: hub-side hook that fetches open/recent cards and timers for `userId` from remote project cells. */
+  remotePersonAsks?: (userId: string) => Promise<CrossChatSnapshot[]>;
+
+  /** Cross-chat duplicates refused once by crossChatRefusal (w9232): the same call again goes through. */
+  private readonly crossChatDupes = new Set<string>();
+
+  /** Label for a local orchestrator chat in cross-chat notices and lookup (w9232). */
+  private chatLabel(info: Pick<SessionInfo, 'portal'>): string {
+    return info.portal ? 'All projects (master)' : (this.d.projectName ?? this.d.cfg.cellMode?.project ?? 'Final Factory');
+  }
+
+  /** Snapshot of one local orchestrator chat's open cards, recently answered/closed cards (30d), and timers (w9232). */
+  private localSnapshotOf(handle: SessionHandle): CrossChatSnapshot {
+    const nowMs = this.now().getTime();
+    const recent = (handle.info.recentAsks ?? []).filter((r) => {
+      const ms = Date.parse(r.closedAt || r.at) || 0;
+      return ms === 0 || nowMs - ms <= RECENT_ASK_WINDOW_MS;
+    });
+    return {
+      chat: this.chatLabel(handle.info),
+      sessionId: handle.info.id,
+      open: handle.info.openAsks ?? [],
+      recent,
+      timers: this.d.timersOf?.(handle.info.id) ?? [],
+    };
+  }
+
+  /** Snapshot of `userId`'s local project orchestrator chat, for a cell's POST /internal/person-asks endpoint (w9232). */
+  personAsksFor(userId: string): CrossChatSnapshot | undefined {
+    const mine = this.personalOf(userId, false);
+    return mine ? this.localSnapshotOf(mine) : undefined;
+  }
+
+  /** Snapshots of all OTHER orchestrator chats belonging to `person` (local sibling chats + remote project cells, w9232). */
+  private async otherChatsOf(person: Requester, excludeSessionId: string): Promise<CrossChatSnapshot[]> {
+    const local = this.chatsOf(person.userId)
+      .filter((c) => c.info.id !== excludeSessionId)
+      .map((c) => this.localSnapshotOf(c));
+    let remote: CrossChatSnapshot[] = [];
+    if (this.remotePersonAsks) {
+      try {
+        remote = await this.remotePersonAsks(person.userId);
+      } catch {
+        remote = [];
+      }
+    }
+    return [...local, ...remote];
+  }
+
+  /**
+   * w9232: refuse an ask_person card that duplicates an open card, a recently answered/closed card (30 days), or an active
+   * standing timer in another orchestrator chat of the same person. Refused once per asker/match/question so a deliberate
+   * retry goes through if it truly is a different question.
+   */
+  private async crossChatRefusal(asker: string, person: Requester, ask: Ask, input: unknown): Promise<string | undefined> {
+    const others = await this.otherChatsOf(person, asker);
+    if (!others.length) return undefined;
+    const raw = (input ?? {}) as { request?: unknown };
+    const req = extractAskRequestId(ask, typeof raw.request === 'string' ? raw.request : undefined);
+    const match = findCrossChatDuplicate({ ask, ...(req ? { request: req } : {}) }, others, this.now().getTime());
+    if (!match) return undefined;
+    const matchId = match.kind === 'timer' ? `timer:${match.timer.id}` : `${match.kind}:${match.card.seq}`;
+    const key = `${asker}\n${match.chat}\n${matchId}\n${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
+    if (this.crossChatDupes.has(key)) return undefined;
+    this.crossChatDupes.add(key);
+    console.log(`ask_person refused (w9232) for ${person.displayName}: duplicates ${match.kind} in "${match.chat}" (${match.by})`);
+    return formatCrossChatRefusal(person.displayName, match);
+  }
+
+  /** w9232: read-only lookup of a person's open cards, recently answered/closed cards, and active timers in all their OTHER chats. */
+  async otherChatAsks(chat: SessionHandle, input: { query?: unknown; days?: unknown } = {}): Promise<string> {
+    const owner = this.isDispatcher(chat.info) ? undefined : this.ownerOf(chat.info);
+    if (!owner) throw new Error('only a person’s own orchestrator can inspect their other chats');
+    const others = await this.otherChatsOf(owner, chat.info.id);
+    const query = typeof input.query === 'string' ? input.query.trim() : undefined;
+    const days = typeof input.days === 'number' && Number.isFinite(input.days) ? input.days : undefined;
+    return formatOtherChatsLookup(owner.displayName, others, this.now().getTime(), { ...(query ? { query } : {}), ...(days !== undefined ? { days } : {}) });
+  }
+
   /** The orchestrator's ask_person call: checked, and answered so it ends its turn. The page draws the call as buttons. */
-  askWithButtons(chat: SessionHandle, input: unknown): string {
+  async askWithButtons(chat: SessionHandle, input: unknown): Promise<string> {
     const owner = this.isDispatcher(chat.info) ? undefined : this.ownerOf(chat.info);
     if (!owner) throw new Error('only a person’s own orchestrator asks with buttons');
     const checked = checkAsk(input);
@@ -3661,6 +3754,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (again) throw new Error(again);
     const copy = this.cardCopyRefusal(chat.info.id, owner, checked.ask, input);
     if (copy) throw new Error(copy);
+    // w9232: cross-chat duplicate guard across all of this person's other orchestrator chats (open, recent 30d, active timers).
+    const cross = await this.crossChatRefusal(chat.info.id, owner, checked.ask, input);
+    if (cross) throw new Error(cross);
     const settled = this.settledByNotes(owner, checked.ask, input);
     if (settled) throw new Error(settled);
     const missing = this.previewsMissing(checked.ask, input, owner.displayName);
@@ -3746,7 +3842,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const reply = splitReply(e.text, NOTE_MARKS);
       const seq = reply.quote?.seq;
       // w6813: a reply that only asks back answers nothing: its card stays open until it is answered or closed.
-      if (seq !== undefined) this.closeAsks(sid, (a) => a.seq === seq && !onlyAsksBack(reply.words, a.ask));
+      if (seq !== undefined) this.closeAsks(sid, (a) => a.seq === seq && !onlyAsksBack(reply.words, a.ask), { outcome: 'answered', answer: clip(reply.words.trim(), 300) });
       if (seq !== undefined) this.closeForYou(sid, (m) => m.seq === seq);
     }
   }
@@ -3799,16 +3895,35 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putSession(info);
   }
 
-  /** Close the open questions of chat `sid` that `which` picks; returns how many went. */
-  private closeAsks(sid: string, which: (a: OpenAsk) => boolean): number {
+  /** Close the open questions of chat `sid` that `which` picks; returns how many went. When `record` is set, keeps them in `recentAsks` (w9232). */
+  private closeAsks(sid: string, which: (a: OpenAsk) => boolean, record?: { outcome: 'answered' | 'closed'; answer?: string }): number {
     const info = this.sessions.sessions.get(sid)?.info ?? this.store.sessions.get(sid);
     const before = info?.openAsks ?? [];
     const kept = before.filter((a) => !which(a));
     if (!info || kept.length === before.length) return 0;
+    const closed = before.filter((x) => !kept.includes(x));
     info.openAsks = kept.length ? kept : undefined;
+    if (record) {
+      const nowIso = this.now().toISOString();
+      const nowMs = this.now().getTime();
+      const prev = (info.recentAsks ?? []).filter((r) => {
+        const ms = Date.parse(r.closedAt || r.at) || 0;
+        return ms === 0 || nowMs - ms <= RECENT_ASK_WINDOW_MS;
+      });
+      const added: RecentAsk[] = closed.map((a) => ({
+        seq: a.seq,
+        at: a.at,
+        closedAt: nowIso,
+        ask: a.ask,
+        ...(a.request ? { request: a.request } : {}),
+        outcome: record.outcome,
+        ...(record.answer ? { answer: clip(record.answer.trim(), 300) } : {}),
+      }));
+      info.recentAsks = [...prev, ...added].slice(-RECENT_ASKS_KEPT);
+    }
     this.store.putSession(info);
-    for (const a of before.filter((x) => !kept.includes(x))) this.handUpCardAnswered(a, info.requestedBy);
-    return before.length - kept.length;
+    for (const a of closed) this.handUpCardAnswered(a, info.requestedBy);
+    return closed.length;
   }
 
   /**
@@ -3841,7 +3956,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const hit = about.filter((a) => asksAnsweredBy([a.ask], note).length);
     const go = hit.length ? hit : about.length === 1 ? about : [];
     const twins = record ? (chat.info.openAsks ?? []).filter((a) => !go.includes(a) && asksWhatItAsks(a.ask, record)) : [];
-    if (go.length || twins.length) this.closeAsks(chat.info.id, (a) => go.includes(a) || twins.includes(a));
+    if (go.length || twins.length) this.closeAsks(chat.info.id, (a) => go.includes(a) || twins.includes(a), { outcome: 'answered', answer: clip(note.trim(), 300) });
   }
 
   /**
@@ -3863,7 +3978,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (r && !opts.keepRecord) r.answered = { by, at: this.now().toISOString(), ...(w.outcome ? { outcome: w.outcome } : {}) };
     let cards = 0;
     for (const p of asked) {
-      for (const chat of this.chatsOf(p.userId)) cards += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since);
+      for (const chat of this.chatsOf(p.userId)) cards += this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= since, { outcome: 'closed', answer: `settled by ${by}` });
     }
     if (!asked.length) return { asked, line: `it settles the question asked at ${(q?.at ?? r!.at).slice(11, 16)} UTC (w3615)` };
     return { asked, line: `it settles the question that waited on ${names(asked)} (asked ${(q?.at ?? r!.at).slice(11, 16)} UTC): nothing waits on ${asked.length > 1 ? 'them' : 'their answer'} now${cards ? `, and ${cards > 1 ? `${cards} cards about it are` : 'their card about it is'} withdrawn` : ''} (w3615)` };
@@ -3912,7 +4027,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       return `${qs}${fy}Call close_question with the seq of the one to close.`;
     }
     if (this.closeForYou(chat.info.id, (m) => m.seq === seq)) return `Closed #${seq} (${why}): it left the list over your person's message box.`;
-    if (!this.closeAsks(chat.info.id, (a) => a.seq === seq)) {
+    if (!this.closeAsks(chat.info.id, (a) => a.seq === seq, { outcome: 'closed', answer: why })) {
       const openList = [...open, ...waiting].map((a) => a.seq).join(', ') || 'none open';
       const later = this.store.readTranscriptFrom(chat.info.id, seq);
       const ev = later.find((e) => e.seq === seq);

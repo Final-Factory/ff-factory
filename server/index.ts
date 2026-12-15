@@ -3738,6 +3738,15 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
           return { status: 200, body: routeReplyTo(store.readTranscript(mine.info.id, CHAT_TAIL), b.id) };
         },
+        // w9232: read-only open/recent ask_person cards and timers for a person in this cell, for cross-chat duplicate checks.
+        personAsks: (body) => {
+          const person = typeof (body as { person?: unknown })?.person === 'string' ? (body as { person: string }).person.trim() : '';
+          if (!person) return { status: 400, body: { error: 'person required' } };
+          const me = auth.userInfo(person);
+          if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
+          const snap = agents.orchestrators.personAsksFor(me.userId);
+          return { status: 200, body: { snapshot: snap ?? null } };
+        },
         census: (body) => {
           const c = checkCensus(body);
           if (typeof c === 'string') return { status: 400, body: { error: c } };
@@ -4816,6 +4825,28 @@ if (cellProxy) {
     log: (line) => console.log(line),
   });
   agents.routeToProject = (a) => routes.route(a);
+  // w9232: fetch open/recent ask_person cards and timers for a person from their remote project cells (best-effort).
+  agents.orchestrators.remotePersonAsks = async (userId) => {
+    const tabs = projects.tabsFor(auth, userId).filter((t) => t.id !== HUB_PROJECT);
+    if (!tabs.length) return [];
+    const results = await Promise.all(
+      tabs.map(async (t) => {
+        const cell = projects.cellOf(t.id);
+        if (!cell) return undefined;
+        try {
+          const r = await proxy.call(cell, 'POST', '/internal/person-asks', { person: userId }, true);
+          if (r.status !== 200) return undefined;
+          const parsed = JSON.parse(r.body) as { snapshot?: { chat?: string; sessionId?: string; open?: unknown[]; recent?: unknown[]; timers?: unknown[] } | null };
+          const s = parsed?.snapshot;
+          if (!s || !Array.isArray(s.open) || !Array.isArray(s.recent) || !Array.isArray(s.timers)) return undefined;
+          return { ...s, chat: t.name || s.chat || t.id };
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    return results.filter((x): x is NonNullable<typeof x> => !!x) as import('../shared/crossChatAsk.ts').CrossChatSnapshot[];
+  };
 }
 // w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
 agents.ownerDeviceEnforced = () => auth.endUnapprovedOwnerSessions('set_app_config');

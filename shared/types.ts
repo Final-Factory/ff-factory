@@ -363,6 +363,11 @@ export interface SessionInfo {
    */
   openAsks?: OpenAsk[];
   /**
+   * w9232: recently answered or closed ask_person cards of this orchestrator chat (bounded to 30 days / RECENT_ASKS_KEPT),
+   * so other chats of the same person can detect cross-chat duplicates and relay existing decisions instead of re-asking.
+   */
+  recentAsks?: RecentAsk[];
+  /**
    * Machine sessions (w691): a message to it found no agent host to run in ("could not start its agent host: …"). Nothing
    * runs for it whatever its status says (an older daemon went on reporting it mid-turn): the ledger shows its request
    * Blocked on its machine and the agent as Blocked. Kept by the portal; gone when its host's first event arrives.
@@ -3331,6 +3336,18 @@ export interface OpenAsk {
   request?: string;
   /** What happens once it is answered, as the orchestrator put it. */
   after?: string;
+}
+
+/** An ask_person question recently answered or closed (w9232, SessionInfo.recentAsks). */
+export interface RecentAsk {
+  seq: number;
+  at: string;
+  closedAt: string;
+  ask: Ask;
+  request?: string;
+  outcome: 'answered' | 'closed';
+  /** The person's chosen option/reply, or the reason it was closed. */
+  answer?: string;
 }
 
 export interface WorkPr {
