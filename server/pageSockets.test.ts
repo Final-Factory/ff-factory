@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PageSockets, fromThisMachine, readyOf, reconnectOf, viaOf } from './pageSockets.ts';
+import { CONNECT_BUDGET_MS, PageSockets, fromThisMachine, readyOf, reconnectOf, viaOf } from './pageSockets.ts';
 
 const req = (addr: string, headers: Record<string, string> = {}, url = '/ws') => ({ socket: { remoteAddress: addr }, headers, url }) as never;
 
@@ -89,4 +89,42 @@ test("w6382: the open line names a build's slowest phases, leaving out the quick
   const p = new PageSockets<object>((l) => lines.push(l), () => 0);
   p.opened({}, 'lothsahn', req('127.0.0.1', {}, '/ws?why=closed'), { ms: 700, bytes: 2048, buildMs: 640, jsonMs: 60, phases: [['work', 20.4], ['sessions', 310.2], ['reports', 1], ['accounts', 300]] });
   assert.equal(lines[0], 'page socket open: lothsahn from 127.0.0.1 via local, why=closed, state 700ms (build 640ms [sessions 310, accounts 300, work 20] json 60ms) 2KB (1 open)');
+});
+
+test('w9264: live connect-time probe records rolling stats in /api/health, warns over budget, and restart closes do not count as drops', () => {
+  let t = 1_000_000;
+  const lines: string[] = [];
+  const p = new PageSockets<object>((l) => lines.push(l), () => t);
+  const a = {};
+  const b = {};
+  const c = {};
+  // Fast connect under budget: recorded in health().connect, no slow-connect warning.
+  p.opened(a, 'lothsahn', req('127.0.0.1', { 'x-forwarded-for': '136.33.114.159', 'tailscale-funnel-request': '?1' }, '/ws?why=first'), { ms: 211, bytes: 123 * 1024 });
+  p.ready(a, JSON.stringify({ type: 'ready', open: 259, state: 325, parse: 2, render: 61, load: 894 }));
+  assert.equal(lines.filter((l) => l.startsWith('page socket slow connect:')).length, 0);
+  // Slow connect (replaying 2026-12-15 08:07:07 UTC): warns and increments overBudget.
+  t += 10_000;
+  p.opened(b, 'lothsahn', req('127.0.0.1', { 'x-forwarded-for': '136.33.114.159', 'tailscale-funnel-request': '?1' }, '/ws?why=error&code=1006&tries=3'), { ms: 308, bytes: 1335 * 1024 });
+  p.ready(b, JSON.stringify({ type: 'ready', open: 32115, state: 993, parse: 24, render: 165 }));
+  const warnLines = lines.filter((l) => l.startsWith('page socket slow connect:'));
+  assert.equal(warnLines.length, 1);
+  assert.match(warnLines[0], /33297ms \(budget 3000ms;/);
+  const h = p.health(false);
+  assert.deepEqual(h.connect, {
+    windowMin: 60,
+    count: 2,
+    medianMs: Math.round((647 + 33297) / 2),
+    p95Ms: 647,
+    worstMs: 33297,
+    overBudget: 1,
+    budgetMs: CONNECT_BUDGET_MS,
+    lastMs: 33297,
+    lastAt: t,
+  });
+  // Planned server restart close (1012) logs `by restart` and does not count as a drop.
+  p.opened(c, 'lothsahn', req('127.0.0.1', {}, '/ws?why=first'));
+  p.serverClosing(c, 'restart');
+  p.closed(c, 1012, 'portal restarting');
+  assert.match(lines.at(-1)!, /code 1012 "portal restarting", by restart/);
+  assert.equal(p.health(false).dropsLastHour, 0);
 });

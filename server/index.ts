@@ -4526,11 +4526,24 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   testHistoryCi.close();
   gateTuning.close();
   agents.rollout.close();
+  // w9264: close open page sockets with 1012 (Service Restart) so browsers reset backoff and reconnect fast after deploy.
+  closePageSocketsForRestart();
   store.flush();
   flushSessionRevs();
   spend.flush();
   usage.flush();
   process.exit(0);
+}
+
+function closePageSocketsForRestart() {
+  for (const ws of wss.clients) {
+    try {
+      pageSockets.serverClosing(ws, 'restart');
+      ws.close(1012, 'portal restarting');
+    } catch {
+      // Already closing.
+    }
+  }
 }
 
 // The user's Claude plan usage (server/usage.ts): polled at startup, then every config usagePollMinutes (default 15).
@@ -5567,6 +5580,7 @@ setTimeout(() => {
       // Hand it to the supervisor as a clean update would, with everything to bring back in the resume file.
       writeResumeFile(cfg.dataDir, { ...f, reason: pending.reason, update: true });
       fs.writeFileSync(path.join(cfg.dataDir, 'update.request'), new Date().toISOString());
+      closePageSocketsForRestart();
       store.flush();
       flushSessionRevs();
       spend.flush();

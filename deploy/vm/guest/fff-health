@@ -33,8 +33,21 @@ started_us=$(sc show -p ExecMainStartTimestampMonotonic --value fff-portal.servi
 up_s=${FFF_UPTIME:-$(cut -d. -f1 /proc/uptime)}
 age=$((up_s - started_us / 1000000))
 [ "$age" -ge "$HEALTH_START_GRACE_SEC" ] || exit 0
-if health_json >/dev/null 2>&1; then
+if health_out=$(health_json 2>/dev/null); then
   rm -f "$state"
+  # w9264: live connect-time probe: warn (rate-limited, never restart) when /api/health reports page connects over budget.
+  if [ -n "$health_out" ] && command -v jq >/dev/null 2>&1; then
+    over=$(jq -r '.pageSockets.connect.overBudget // 0' <<<"$health_out" 2>/dev/null || echo 0)
+    if [[ ${over:-0} =~ ^[0-9]+$ ]] && [ "$over" -gt 0 ]; then
+      slow_mark=$RUN/health.slow-connect
+      last_warn=$(cat "$slow_mark" 2>/dev/null || echo 0)
+      if [ $((now - last_warn)) -ge 600 ]; then
+        echo "$now" >"$slow_mark"
+        summary=$(jq -r '.pageSockets.connect | "overBudget=\(.overBudget)/\(.count) median=\(.medianMs)ms p95=\(.p95Ms)ms worst=\(.worstMs)ms budget=\(.budgetMs)ms"' <<<"$health_out" 2>/dev/null || true)
+        warn "slow page connects in the last hour ($summary)"
+      fi
+    fi
+  fi
   exit 0
 fi
 
