@@ -42,7 +42,7 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 | tool calls in the transcript | `tool_call` / `tool_call_update` → tool_use and tool_result |
 | permission, guards and fences | `session/request_permission` → the PreToolUse hooks, then the session's own rules as Claude Code applies them (disallowedTools refused; bypassPermissions, allowedTools and acceptEdits edits allowed), then canUseTool; allow or reject is sent back. agy's MCP title `Run mcp_<server>_<tool>` is seen as `mcp__<server>__<tool>` (w8946) |
 | Stop / interrupt | `session/cancel`: no result for that turn, and the next message runs |
-| the portal's MCP tools (mcp__machine__*) | in-process servers become stdio servers through server/agyMcpRelay.mjs and a loopback socket with a one-time key; stdio and http servers pass through as they are |
+| the portal's MCP tools (mcp__machine__*) | in-process servers become stdio servers through server/agyMcpRelay.mjs and a loopback socket with a one-time key; stdio and http servers pass through as they are. On agy 1.5.26+ (pinned 1.5.30, w9251), ACP client-configured MCP servers load tools lazily through `call_mcp_tool` by default so large toolsets (`machine` + `UnityMCP`) never overflow the eager schema budget and drop tools |
 | context meter | `usage_update` (used / size) |
 
 ## What does not carry over

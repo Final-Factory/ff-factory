@@ -7,8 +7,11 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { agyQuery, agyArgs, isAgyEnv, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
+import { agyQuery, agyArgs, bridgeMcp, isAgyEnv, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
+import { CATALOG } from './launch.ts';
+import { toolsOf } from './toolManifest.ts';
+import { PINNED_AGY } from './uvGhPin.ts';
 import { tmpDir } from './testTmp.ts';
 
 /** w8912: sessions on the Antigravity CLI over ACP (server/agyQuery.ts), against a fake `agy acp` (testdata/fakeAcpAgent.mjs). */
@@ -398,4 +401,75 @@ test("w8998: a coordinator's portal tools (mcp__sandboxes__*) run call after cal
   const names = r.seen.flatMap((m) => (m.type === 'assistant' ? ((m as { message: { content: { type: string; name?: string }[] } }).message.content.filter((c) => c.type === 'tool_use').map((c) => c.name)) : []));
   assert.deepEqual(names.slice(0, 3), ['mcp__sandboxes__list_work', 'mcp__sandboxes__read_work', 'mcp__sandboxes__message_agent']);
   r.q.close();
+});
+
+test('w9251: PINNED_AGY is >= 1.5.26 so ACP client MCP servers lazy-load instead of dropping large machine tools', () => {
+  // agy 1.5.23 loaded ACP mcpServers eagerly into a ~60 KB budget and silently dropped timed_place, blocked_on,
+  // waiting_on_person, timed_run, request_pair, test_history, list_ffbox_files (and read_work beside UnityMCP).
+  // agy 1.5.26+ switches ACP MCP servers to lazy loading through call_mcp_tool by default.
+  const parts = PINNED_AGY.version.split('.').map(Number);
+  assert.equal(parts.length, 3, `expected semver, got ${PINNED_AGY.version}`);
+  const [major, minor, patch] = parts;
+  const atLeast1526 = major > 1 || (major === 1 && minor > 5) || (major === 1 && minor === 5 && patch >= 26);
+  assert.ok(atLeast1526, `PINNED_AGY.version (${PINNED_AGY.version}) must be >= 1.5.26 for ACP lazy MCP tool loading`);
+});
+
+test('w9251: bridgeMcp relays every worker machine tool intact and call_mcp_tool maps them to mcp__machine__*', async () => {
+  const workerTools = toolsOf('worker');
+  for (const required of ['timed_place', 'blocked_on', 'waiting_on_person', 'read_work', 'timed_run', 'request_pair']) {
+    assert.ok(workerTools.includes(required as never), `worker manifest includes ${required}`);
+    // Lazy call_mcp_tool shape from agy 1.5.26+: { ServerName, ToolName, Arguments }
+    const call = { title: `MCP Tool ${required}`, kind: 'execute', rawInput: { ServerName: 'machine', ToolName: required, Arguments: { what: 'check' } } };
+    assert.equal(toolNameOf(call, ['machine']), `mcp__machine__${required}`);
+    assert.deepEqual(toolInputOf(call), { what: 'check' });
+    assert.equal(permissionRule(`mcp__machine__${required}`, { permissionMode: 'bypassPermissions' }), 'allow');
+  }
+  const srv = createSdkMcpServer({
+    name: 'machine',
+    version: '1.0.0',
+    tools: workerTools.map((name) => tool(name, `desc for ${name}`, CATALOG[name as keyof typeof CATALOG], async () => ({ content: [{ type: 'text', text: 'ok' }] }))),
+  });
+  const mcp = await bridgeMcp({ machine: srv });
+  try {
+    const entry = mcp.list[0] as { name: string; command: string; args: string[]; env: { name: string; value: string }[] };
+    assert.equal(entry.name, 'machine');
+    const relayEnv = Object.fromEntries(entry.env.map((e) => [e.name, e.value]));
+    const child = spawn(entry.command, entry.args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...relayEnv } });
+    try {
+      const lines: Record<string, unknown>[] = [];
+      let buf = '';
+      child.stdout.setEncoding('utf8');
+      const waitForId = (id: number) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const check = () => {
+            const found = lines.find((m) => m.id === id);
+            if (found) resolve(found);
+          };
+          child.stdout.on('data', (chunk: string) => {
+            buf += chunk;
+            let i: number;
+            while ((i = buf.indexOf('\n')) >= 0) {
+              const line = buf.slice(0, i).trim();
+              buf = buf.slice(i + 1);
+              if (line) lines.push(JSON.parse(line) as Record<string, unknown>);
+            }
+            check();
+          });
+          child.once('error', reject);
+          child.once('exit', (code) => reject(new Error(`relay exited ${code}`)));
+          check();
+        });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } }) + '\n');
+      await waitForId(1);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+      const res = await waitForId(2);
+      const listed = ((res.result as { tools?: { name: string }[] })?.tools ?? []).map((t) => t.name).sort();
+      assert.deepEqual(listed, [...workerTools].sort(), 'every worker machine tool crosses agyMcpRelay intact');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    mcp.close();
+  }
 });

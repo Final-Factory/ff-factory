@@ -211,7 +211,7 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
  * each equal to its source. A tool with no pin here (git and bash on a Mac or Linux) is compared with its peers only
  * (`baselineDrift`).
  */
-const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323', gh: '2.106.0', agy: '1.5.23', shellcheck: '0.11.0', gitleaks: '8.30.1', uv: '0.13.10', rustc: '1.94.0', cargo: '1.94.0' };
+const UNIX_PINS = { daemonNode: '24.22.1', agentNode: '24.22.1', python: '3.13.17', agentPython: '3.13.17', claude: '2.1.323', gh: '2.106.0', agy: '1.5.30', shellcheck: '0.11.0', gitleaks: '8.30.1', uv: '0.13.10', rustc: '1.94.0', cargo: '1.94.0' };
 export const PINNED_TOOLS: Record<MachinePlatform, Record<string, string>> = {
   win32: { ...UNIX_PINS, git: '2.56.1.windows.1' },
   darwin: UNIX_PINS,
