@@ -150,6 +150,14 @@ user, and adds `table inet fff_vm` rules allowing only the host's connected LAN 
 non-LAN, IPv6, VM, and non-root host/container connections). The portal's existing login, `Secure` cookies, HSTS, CSP
 and WebSocket origin checks all apply unchanged.
 
+`install.sh` intentionally never edits `ufw` or other host firewall tables. If the host runs `ufw` (or another
+default-deny `input` firewall), allow `LAN_PROXY_PORT/tcp` from the LAN subnet only (`install.sh` prints the exact
+command as a warning when `ufw` is active without an `ALLOW` rule for that port):
+
+```bash
+sudo ufw allow from <LAN_PROXY_ALLOW> to <LAN_PROXY_BIND> port <LAN_PROXY_PORT> proto tcp comment 'FF Factory portal LAN proxy (w9237)'
+```
+
 ### The backups' age keys (Ben and Lothsahn, each on their own computer)
 
 The backups are encrypted to age public keys, one per person. As of 2026-11-25 nobody is known to have made one
