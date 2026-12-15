@@ -728,6 +728,20 @@ if [ "$START" = 1 ]; then
   [ -z "$changed" ] || run_cmd systemctl try-restart fff-vm-events.service
   if [ -n "$LAN_PROXY_BIND" ]; then
     if [ -n "$lan_proxy_changed" ]; then run_cmd systemctl restart fff-vm-lan-proxy.service; else run_cmd systemctl start fff-vm-lan-proxy.service; fi
+    if [ "$DRY_RUN" != 1 ]; then
+      lan_bound=0
+      for _ in $(seq 50); do
+        if ss -Hltn "sport = :$LAN_PROXY_PORT" 2>/dev/null | matches -F "$LAN_PROXY_BIND:$LAN_PROXY_PORT"; then
+          lan_bound=1
+          break
+        fi
+        sleep 0.2
+      done
+      if [ "$lan_bound" != 1 ]; then
+        journalctl -u fff-vm-lan-proxy.service --no-pager -n 20 >&2 || true
+        die "fff-vm-lan-proxy.service did not bind $LAN_PROXY_BIND:$LAN_PROXY_PORT within 10s"
+      fi
+    fi
   fi
 fi
 if [ "$WAIT" = 1 ] && [ "$DRY_RUN" != 1 ] && [ "$START" = 1 ]; then
