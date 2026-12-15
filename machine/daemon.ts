@@ -198,6 +198,7 @@ import { timedRunFromMachine } from './timedRunPack.ts';
 import { readBenchState } from './benchState.ts';
 import { attachmentLine, fetchingDetail, playerAttachmentOf } from '../shared/attachments.ts';
 import { PauseKeeper, pauseFile } from './pause.ts';
+import { DAEMON_TIMER_POLICIES, pauseGated, type PauseTimerState } from './pauseTimers.ts';
 import { PauseStop } from './pauseStop.ts';
 import { trayView } from './pauseRules.ts';
 import { TrayHost, trayInstance } from './tray.ts';
@@ -1478,15 +1479,23 @@ export class Daemon {
         log: (line) => log(line),
       });
     }
+    let wasPaused = false;
     this.pause = new PauseKeeper({
       file: pauseFile(appDirOfConfig(cfg)),
       log: (line) => log(line),
       changed: (p) => {
+        const unpaused = wasPaused && !p.paused;
+        wasPaused = p.paused;
         this.send({ type: 'pause', pause: p });
         this.trayState();
         this.pauseStop?.update(p.paused, p.detail);
+        if (unpaused) {
+          if (this.gameOwner()) void this.pool.tick();
+          this.writeCleanupFacts();
+        }
       },
     });
+    wasPaused = this.pause.paused;
     this.pauseStop = new PauseStop({
       machineId: cfg.id,
       timedRuns: () => this.timed?.active() ?? [],
@@ -2571,7 +2580,7 @@ export class Daemon {
       root: () => this.cfg.root,
       staleAt: staleAtFile(appDirOfConfig(cfg)),
       // w1755: on Windows a home folder off the install drive (C:) is not searched for Unity projects.
-      stale: async () => (await staleUnityLibraries(onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], DEFAULT_CLEANUP.libraryReportDays)).filter((l) => !neverDelete(l.path, this.cleanupGuard())),
+      stale: async (stop) => (await staleUnityLibraries(onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], DEFAULT_CLEANUP.libraryReportDays, Date.now(), 3, stop)).filter((l) => !neverDelete(l.path, this.cleanupGuard())),
       log: (e) => {
         appendCleanupLog(appDirOfConfig(cfg), e);
         // The portal keeps every pass too (w459): what went, why, and what was listed, where people can see it.
@@ -3437,7 +3446,7 @@ export class Daemon {
     // w8913 S3: the child daemons of the projects this machine is assigned to, again (none assigned: nothing at all), and a
     // child's census to its parent every 15 s.
     void this.children?.start().catch((e) => log(`child daemons: could not start them: ${(e as Error).message}`));
-    if (this.cfg.parentAdmission) this.timers.push(setInterval(loopLabel('timer parentReport', () => this.reportToParent(this.welcomed && this.ws?.readyState === WebSocket.OPEN)), 15_000));
+    if (this.cfg.parentAdmission) this.timers.push(setInterval(this.timerFn('parentReport', () => this.reportToParent(this.welcomed && this.ws?.readyState === WebSocket.OPEN)), 15_000));
     this.startGuard();
     this.startSlotFence();
     this.startWorkerIsolation();
@@ -3460,6 +3469,8 @@ export class Daemon {
         log: (line) => log(line),
         // the portal keeps it beside the clean-up passes (portal_logs cleanup, this machine): paths and counts only
         report: (r: CliScrubReport) => this.out({ type: 'cleanup_log', entry: { ...r } }),
+        // w9235: skip periodic transcript walks while paused and idle; pending back-scan runs on unpause
+        paused: () => this.pauseTimerState().quiet,
       }).start();
     }
     // The pause (w1532): its schedule and a person's 90 minutes run here; the tray app shows it and feeds it on a Windows PC.
@@ -3482,7 +3493,7 @@ export class Daemon {
         message: (m) => this.onTray(m),
       });
       void this.tray.start();
-      this.timers.push(setInterval(loopLabel('timer trayState', () => this.trayState()), 30_000));
+      this.timers.push(setInterval(this.timerFn('trayState', () => this.trayState()), 30_000));
     } else this.pause.setTray(process.platform === 'win32' ? 'off (daemon.json tray)' : 'none (Windows only)');
     // w7646: after the link to the portal and the tray: the slot homes are filled in the background, never before them.
     this.startSlotHomes();
@@ -3492,14 +3503,14 @@ export class Daemon {
     if (this.probes.gh) {
       const probe = this.probes.gh;
       this.ghLogin = new GhLoginWatch({ run: (cmd, args, o) => probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o), look: () => lookHostsFile(), now: () => new Date(), send: (gh) => this.send({ type: 'gh_login', gh }), log: (line) => log(line) });
-      this.timers.push(setInterval(loopLabel('timer ghLogin.tick', () => void this.ghLogin!.tick()), GH_LOOK_EVERY_MS));
-      void this.ghLogin.tick();
+      this.timers.push(setInterval(this.timerFn('ghLogin.tick', () => void this.ghLogin!.tick()), GH_LOOK_EVERY_MS));
+      if (!this.pause.paused) void this.ghLogin.tick();
     }
     // The machine's Steam client (w2459): read now and every 5 minutes, for pair runs that need Steam.
     if (this.probes.steam) {
       this.steamClient = new SteamClientWatch({ ...this.probes.steam(), send: (steam, desktop) => this.send({ type: 'steam_client', steam, ...(desktop ? { desktop } : {}) }), log: (line) => log(line) });
-      this.timers.push(setInterval(loopLabel('timer steamClient.tick', () => void this.steamClient!.tick()), STEAM_READ_EVERY_MS));
-      void this.steamClient.tick();
+      this.timers.push(setInterval(this.timerFn('steamClient.tick', () => void this.steamClient!.tick()), STEAM_READ_EVERY_MS));
+      if (!this.pause.paused) void this.steamClient.tick();
     }
     // The GPU Whisper (w615): installs in the background if needed, then loads and stays loaded while VRAM allows.
     if (this.voice) {
@@ -3508,15 +3519,15 @@ export class Daemon {
     }
     // The sandboxes' editors (state, hang/crash watch), their git status, the disk guard and the idle-editor stop.
     // A first look at once: until it, the portal shows every sandbox's git as "not read yet" (and its editor stopped).
-    this.timers.push(setInterval(loopLabel('timer pool.tick', () => { if (this.gameOwner()) void this.pool.tick(); }), 30_000));
+    this.timers.push(setInterval(this.timerFn('pool.tick', () => { if (this.gameOwner()) void this.pool.tick(); }), 30_000));
     // w7132: sample the boot each minute, so a clock step between lock reads cannot move the anchor later (pids.ts bootedAtMs).
-    this.timers.push(setInterval(loopLabel('timer bootAnchor', () => void bootedAtMs()), 60_000));
-    if (this.gameOwner()) void this.pool.tick();
+    this.timers.push(setInterval(this.timerFn('bootAnchor', () => void bootedAtMs()), 60_000));
+    if (this.gameOwner() && !this.pauseTimerState().quiet) void this.pool.tick();
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.
-    this.timers.push(setInterval(loopLabel('timer offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
+    this.timers.push(setInterval(this.timerFn('offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
     // w7093: the baseline again every hour, so a read taken while an update had the firewall rules down is not shown for days.
-    this.timers.push(setInterval(loopLabel('timer resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
+    this.timers.push(setInterval(this.timerFn('resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
     // w5377: the worker fence, set up in the background (Windows labels folders); w5555: sandbox workers wait until it is
     // decided, and are held if it failed, never started unfenced.
     this.fenceReady = this.fenceSetup().catch(() => undefined);
@@ -3615,48 +3626,49 @@ export class Daemon {
     } catch (e) {
       log(`github apps: could not write the gh shim: ${(e as Error).message}`);
     }
-    this.timers.push(setInterval(loopLabel('timer slotTick', () => void this.slotTick()), 5_000));
-    if (this.runnerCache) this.timers.push(setInterval(loopLabel('timer runnerCache.tick', () => void this.runnerCache?.tick()), 60_000));
-    if (this.compileBreaker) this.timers.push(setInterval(loopLabel('timer compileBreaker.tick', () => void this.compileBreaker?.tick()), BREAKER_EVERY_MS));
+    this.timers.push(setInterval(this.timerFn('slotTick', () => void this.slotTick()), 5_000));
+    if (this.runnerCache) this.timers.push(setInterval(this.timerFn('runnerCache.tick', () => void this.runnerCache?.tick()), 60_000));
+    if (this.compileBreaker) this.timers.push(setInterval(this.timerFn('compileBreaker.tick', () => void this.compileBreaker?.tick()), BREAKER_EVERY_MS));
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
-    this.timers.push(setInterval(loopLabel('timer benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
-    this.timers.push(setInterval(loopLabel('timer benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
-    this.timers.push(setInterval(loopLabel('timer benchQuiet.tick', () => void this.benchQuiet.tick()), 5_000));
-    this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
-    this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
-    this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));
-    if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
+    this.timers.push(setInterval(this.timerFn('benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
+    this.timers.push(setInterval(this.timerFn('benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
+    this.timers.push(setInterval(this.timerFn('benchQuiet.tick', () => void this.benchQuiet.tick()), 5_000));
+    this.timers.push(setInterval(this.timerFn('loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
+    this.timers.push(setInterval(this.timerFn('runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
+    this.timers.push(setInterval(this.timerFn('machineConfig', () => this.sendMachineConfig()), 60_000));
+    if (this.runnerEnv) this.timers.push(setInterval(this.timerFn('runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
     // w8413: a machine that runs no CI runner sets aside and ends what it finds, 5 s after the start, then every 10 minutes
     if (this.noCiRunners) {
-      this.timers.push(setTimeout(loopLabel('timer noCiRunners.first', () => void this.noCiRunners?.tick()), NO_CI_FIRST_MS).unref());
-      this.timers.push(setInterval(loopLabel('timer noCiRunners.tick', () => void this.noCiRunners?.tick()), NO_CI_EVERY_MS));
+      this.timers.push(setTimeout(this.timerFn('noCiRunners.first', () => void this.noCiRunners?.tick()), NO_CI_FIRST_MS).unref());
+      this.timers.push(setInterval(this.timerFn('noCiRunners.tick', () => void this.noCiRunners?.tick()), NO_CI_EVERY_MS));
     }
     // w7019: a first look two minutes after the start, then every 10 minutes (it says each runner once a daemon run)
-    this.timers.push(setTimeout(loopLabel('timer runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());
-    this.timers.push(setInterval(loopLabel('timer runnerPlace.tick', () => void this.runnerPlace.tick()), 10 * 60_000));
+    this.timers.push(setTimeout(this.timerFn('runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());
+    this.timers.push(setInterval(this.timerFn('runnerPlace.tick', () => void this.runnerPlace.tick()), 10 * 60_000));
     // w7115: a first look 150 s after the start, then every 10 minutes (it says each runner once a daemon run)
-    this.timers.push(setTimeout(loopLabel('timer runnerStart.first', () => void this.runnerStart.tick()), 150_000).unref());
-    this.timers.push(setInterval(loopLabel('timer runnerStart.tick', () => void this.runnerStart.tick()), 10 * 60_000));
-    this.timers.push(setInterval(loopLabel('timer hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
+    this.timers.push(setTimeout(this.timerFn('runnerStart.first', () => void this.runnerStart.tick()), 150_000).unref());
+    this.timers.push(setInterval(this.timerFn('runnerStart.tick', () => void this.runnerStart.tick()), 10 * 60_000));
+    this.timers.push(setInterval(this.timerFn('hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
-    this.timers.push(setTimeout(loopLabel('timer licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
-    if (process.platform !== 'win32') this.timers.push(setInterval(loopLabel('timer licenseHeal.tick', () => void this.licenseHeal.tick()), LICENSE_LOOK_EVERY_MS));
-    if (this.ciFirst.enabled) this.timers.push(setInterval(loopLabel('timer ciFirst.tick', () => void this.ciFirst.tick()), 60_000));
+    this.timers.push(setTimeout(this.timerFn('licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
+    if (process.platform !== 'win32') this.timers.push(setInterval(this.timerFn('licenseHeal.tick', () => void this.licenseHeal.tick()), LICENSE_LOOK_EVERY_MS));
+    if (this.ciFirst.enabled) this.timers.push(setInterval(this.timerFn('ciFirst.tick', () => void this.ciFirst.tick()), 60_000));
     if (this.runnerPriority.mode !== 'off') {
       let tickFailing = false; // said once, not every minute
-      const tick = () =>
+      const tick = this.timerFn('runnerPriority.tick', () =>
         void this.runnerPriority.tick().then(
           () => { if (tickFailing) log('runner priority: the tick runs again'); tickFailing = false; },
           (e) => { if (!tickFailing) log(`runner priority: the tick failed: ${(e as Error).message}`); tickFailing = true; },
-        );
-      this.timers.push(setInterval(loopLabel('timer runnerPriority.tick', tick), 60_000));
+        ),
+      );
+      this.timers.push(setInterval(tick, 60_000));
       setTimeout(tick, 15_000).unref();
     }
     this.readLog.start();
-    if (this.readLog.enabled) this.timers.push(setInterval(loopLabel('timer readLog.tick', () => this.readLog.tick()), 15_000));
+    if (this.readLog.enabled) this.timers.push(setInterval(this.timerFn('readLog.tick', () => this.readLog.tick()), 15_000));
     if (this.winCiFirst.enabled) {
-      const tick = () => void this.winCiFirst.tick().catch((e) => log(`ci first: the tick failed: ${(e as Error).message}`));
-      this.timers.push(setInterval(loopLabel('timer winCiFirst.tick', tick), 60_000));
+      const tick = this.timerFn('winCiFirst.tick', () => void this.winCiFirst.tick().catch((e) => log(`ci first: the tick failed: ${(e as Error).message}`)));
+      this.timers.push(setInterval(tick, 60_000));
       // what an earlier daemon lowered is raised back (or kept, in enforce) soon after the start, not a minute later
       if (Object.keys(this.winCiFirst.loweredNow()).length) setTimeout(tick, 10_000).unref();
       // a bench or a person's turn that begins (or ends) is acted on within 5 s, not at the next minute's tick
@@ -3664,7 +3676,7 @@ export class Daemon {
         let wasHeld = false;
         this.timers.push(
           setInterval(
-            loopLabel('timer winCiFirst.held', () => {
+            this.timerFn('winCiFirst.held', () => {
               const held = !!(this.timedHolderHere() ?? this.personHolder());
               if (held !== wasHeld) {
                 wasHeld = held;
@@ -3677,24 +3689,24 @@ export class Daemon {
       }
     }
     // priorities.json: the portal's marks plus each editor start's session (w1962; w4620: nothing is raised, strict priority)
-    this.timers.push(setInterval(loopLabel('timer benchPriorities', () => this.benchPriorities()), 5_000));
-    void this.slotTick();
+    this.timers.push(setInterval(this.timerFn('benchPriorities', () => this.benchPriorities()), 5_000));
+    if (!this.pauseTimerState().quiet) void this.slotTick();
     // Orphaned and hung batch builds (w791): looked at once a minute, and when a worker asks (unity clear_batch).
-    this.timers.push(setInterval(loopLabel('timer reaper.tick', () => void this.reaper.tick()), 15_000));
-    if (this.procsBroker) this.timers.push(setInterval(loopLabel('timer procsBroker.tick', () => void this.procsBroker?.tick()), PROCS_POLL_MS));
+    this.timers.push(setInterval(this.timerFn('reaper.tick', () => void this.reaper.tick()), 15_000));
+    if (this.procsBroker) this.timers.push(setInterval(this.timerFn('procsBroker.tick', () => void this.procsBroker?.tick()), PROCS_POLL_MS));
     // w5615: each sandbox's own clones of the tool caches, made, merged back and refreshed while it is idle.
     if (this.slotCaches) {
       // w6274: a tick's merge-back and clones are the daemon's writes for the shared-lock watch, its in-process steps too.
-      const tick = () => void this.sharedWrite(() => this.slotCaches?.tick(), this.cacheSeeds());
+      const tick = this.timerFn('slotCaches.tick', () => void this.sharedWrite(() => this.slotCaches?.tick(), this.cacheSeeds()));
       tick();
-      this.timers.push(setInterval(loopLabel('timer slotCaches.tick', tick), SLOT_CACHES_EVERY_MS));
+      this.timers.push(setInterval(tick, SLOT_CACHES_EVERY_MS));
     }
     // What stopped workers left running (w1196, w1197): looked at once a minute.
     // w1894: each look also feeds the person's-game watch (machine/personPlay.ts)
-    if (this.cfg.leftovers !== false) this.timers.push(setInterval(loopLabel('timer leftovers.tick', () => void this.leftovers.tick().then(() => this.feedPersonPlay())), 15_000));
+    if (this.cfg.leftovers !== false) this.timers.push(setInterval(this.timerFn('leftovers.tick', () => void this.leftovers.tick().then(() => this.feedPersonPlay())), 15_000));
     // The ledger facts for a clean-up worker's deletes (w1379): written every 30 s, so a stale file means a daemon that is not running.
-    this.timers.push(setInterval(loopLabel('timer writeCleanupFacts', () => this.writeCleanupFacts()), 30_000));
-    this.writeCleanupFacts();
+    this.timers.push(setInterval(this.timerFn('writeCleanupFacts', () => this.writeCleanupFacts()), 30_000));
+    if (!this.pause.paused) this.writeCleanupFacts();
     // Agent hosts nobody follows (w799): an orphan is stopped, a gone host's folder removed after a while.
     if (this.hosted) {
       this.hostWatch = new HostWatch({
@@ -3712,7 +3724,7 @@ export class Daemon {
         now: () => Date.now(),
       });
       this.timers.push(
-        setInterval(loopLabel('timer hostWatch.tick', () => {
+        setInterval(this.timerFn('hostWatch.tick', () => {
           for (const [id, s] of this.hostSessions) if (!s.followed && this.entries.get(id)?.s !== s) this.hostSessions.delete(id);
           void this.hostWatch!.tick().catch((e) => log(`agent hosts: the watch failed: ${(e as Error).message}`));
         }), HOST_WATCH.LOOK_EVERY_MS),
@@ -3753,20 +3765,20 @@ export class Daemon {
       }
       addMcpStatusDir(editors);
     }
-    this.timers.push(setInterval(loopLabel('timer refreshMcpScopes', () => void this.refreshMcpScopes()), 5_000));
-    this.timers.push(setInterval(loopLabel('timer syncHostEditors', () => this.syncHostEditors()), 5_000));
+    this.timers.push(setInterval(this.timerFn('refreshMcpScopes', () => void this.refreshMcpScopes()), 5_000));
+    this.timers.push(setInterval(this.timerFn('syncHostEditors', () => this.syncHostEditors()), 5_000));
     // Watch the portal's host from outside, with the config the portal last sent (it works while the portal is down).
     const watch = readOutsideWatch(outsideWatchFile(appDirOfConfig(this.cfg)));
     if (watch) this.outsideWatch = new OutsideWatch(watch);
-    this.timers.push(setInterval(loopLabel('timer outsideWatch.tick', () => void this.outsideWatch?.tick()), 60_000));
-    this.timers.push(setInterval(loopLabel('timer heartbeat', () => this.heartbeat()), LINK_BEAT_MS));
+    this.timers.push(setInterval(this.timerFn('outsideWatch.tick', () => void this.outsideWatch?.tick()), 60_000));
+    this.timers.push(setInterval(this.timerFn('heartbeat', () => this.heartbeat()), LINK_BEAT_MS));
     // w5973: the machine gh login's token is read off the loop; read it now, so the first runs after a start get it.
     if (this.cfg.root) void this.readMachineGh();
     // w5973: the Linux scope probes answer from what this keeps, so an editor's or agent's launch runs no systemd-run on the loop.
-    void warmScopeProbes();
+    if (!this.pause.paused) void warmScopeProbes();
     // w5973 (w5998's review): the trusted bench copy is fetched at start, so the first tickets find it.
     if (this.cfg.root) void refreshTrustedBenchAsync({ appDir: appDirOfConfig(this.cfg), background: true }, this.cfg.root);
-    this.timers.push(setInterval(loopLabel('timer warmScopeProbes', () => void warmScopeProbes()), 60_000));
+    this.timers.push(setInterval(this.timerFn('warmScopeProbes', () => void warmScopeProbes()), 60_000));
     // w8416: a machine whose cores are all busy starved this loop past the portal's 45 s ping (BEAST, 2026-12-05); run above Normal.
     log(raiseDaemonPriority());
     this.loopWatch = new LoopWatch({ log: (l) => log(l), who: 'the daemon', stallLogMs: DAEMON_STALL_LOG_MS }).start();
@@ -3787,7 +3799,7 @@ export class Daemon {
     // w6792: tells run-daemon.ps1 this daemon works (linked to the portal), which ends a stuck episode before any reboot, and
     // sends the portal what the supervisor wrote about rebooting this machine (machine/selfReboot.ts).
     const rebootLogs = path.join(appDirOfConfig(this.cfg), 'logs');
-    this.timers.push(setInterval(loopLabel('timer selfReboot', () => this.selfRebootTick(rebootLogs)), DAEMON_ALIVE_EVERY_MS));
+    this.timers.push(setInterval(this.timerFn('selfReboot', () => this.selfRebootTick(rebootLogs)), DAEMON_ALIVE_EVERY_MS));
     this.selfRebootTick(rebootLogs);
     if (fw && process.env.FF_FREEZE_WATCH !== 'off') {
       try {
@@ -3811,11 +3823,11 @@ export class Daemon {
       this.stallProfiler = new StallProfiler({ dataDir: appDirOfConfig(this.cfg), worstLagSince: (t) => lw.worstLagSince(t), blocksSince: (t) => lw.blocksSince(t), log: (l) => log(l), stallMs: DAEMON_STALL_LOG_MS, whose: "the daemon's" }).start();
     }
     // An update job's result (w1596): sent once the link is up, then the job's task or LaunchAgent removed.
-    this.timers.push(setInterval(loopLabel('timer selfUpdate.tick', () => void this.selfUpdate.tick().catch((e) => log(`update job report: ${(e as Error).message}`))), 10_000));
-    this.timers.push(setInterval(loopLabel('timer reportStats', () => void this.reportStats()), STATS_MS));
-    this.timers.push(setInterval(loopLabel('timer reportBenchHours', () => void this.reportBenchHours()), BENCH_HOURS_MS));
+    this.timers.push(setInterval(this.timerFn('selfUpdate.tick', () => void this.selfUpdate.tick().catch((e) => log(`update job report: ${(e as Error).message}`))), 10_000));
+    this.timers.push(setInterval(this.timerFn('reportStats', () => void this.reportStats()), STATS_MS));
+    this.timers.push(setInterval(this.timerFn('reportBenchHours', () => void this.reportBenchHours()), BENCH_HOURS_MS));
     this.timers.push(
-      setInterval(loopLabel('timer testHistory.tick', () => {
+      setInterval(this.timerFn('testHistory.tick', () => {
         if (this.ws?.readyState !== WebSocket.OPEN) return;
         try {
           this.testHistory.tick();
@@ -3825,13 +3837,13 @@ export class Daemon {
       }), TEST_HISTORY_MS),
     );
     // A stopped worker's temp folder (w913): swept a few minutes after its process ended, its clones after six hours.
-    this.timers.push(setInterval(loopLabel('timer sweeper.tick', () => void this.sweeper.tick().catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
+    this.timers.push(setInterval(this.timerFn('sweeper.tick', () => void this.sweeper.tick().catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
     // Clean-up: every minute it looks whether a pass is due (every everyMinutes, sooner below softFreeGB).
     // w1946: not while a timed run plays here (its disk work would be in the legs' numbers); the pass comes after it.
     // A timed run defers the clean-up (its legs measure the disk), but not below disk_warn_gb + 5 GB (w3700: CleanupRunnerDeps.hold).
-    this.timers.push(setInterval(loopLabel('timer cleaner.tick', () => void this.cleaner.tick().catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
+    this.timers.push(setInterval(this.timerFn('cleaner.tick', () => void this.cleaner.tick().catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
     // w8091: the disk breakdown, daily (every 3 h while space is short); its first turn 10 min after the start, off the start's rush.
-    const diskUsageTick = loopLabel('timer diskUsage.tick', () => void this.diskUsage.tick()?.catch((e) => log(`disk usage failed: ${(e as Error).message}`)));
+    const diskUsageTick = this.timerFn('diskUsage.tick', () => void this.diskUsage.tick()?.catch((e) => log(`disk usage failed: ${(e as Error).message}`)));
     this.timers.push(
       setTimeout(() => {
         diskUsageTick();
@@ -3839,7 +3851,7 @@ export class Daemon {
       }, 10 * 60_000).unref(), // never what keeps a process alive
     );
     // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
-    this.timers.push(setInterval(loopLabel('timer ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
+    this.timers.push(setInterval(this.timerFn('ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
     const logsDir = path.join(appDirOfConfig(this.cfg), 'logs');
     const keepLogs = () => {
@@ -3847,11 +3859,11 @@ export class Daemon {
       if (line) log(line);
     };
     keepLogs();
-    this.timers.push(setInterval(loopLabel('timer keepLogs', keepLogs), LOG_MAINTAIN_EVERY_MS));
+    this.timers.push(setInterval(this.timerFn('keepLogs', keepLogs), LOG_MAINTAIN_EVERY_MS));
     // Git Bash's /tmp (Windows, w603): kept out of clean-up and made again if anything else removes it.
     if (process.platform === 'win32') {
-      void this.ensureBashTmp();
-      this.timers.push(setInterval(loopLabel('timer ensureBashTmp', () => void this.ensureBashTmp()), 5 * 60_000));
+      if (!this.pause.paused) void this.ensureBashTmp();
+      this.timers.push(setInterval(this.timerFn('ensureBashTmp', () => void this.ensureBashTmp()), 5 * 60_000));
     }
     // What agents here did as Max (the ffdiscord CLI's lines of the agents that are not fenced): forwarded, and queued while
     // the link is down. w5552: only this one file, in the daemon's folder; the root's `max` folder and the daemon folder's
@@ -3877,7 +3889,7 @@ export class Daemon {
       if (file === maxFile) this.maxTail = tail;
       let saved = offset;
       this.timers.push(
-        setInterval(loopLabel('timer maxTail.poll', () => {
+        setInterval(this.timerFn('maxTail.poll', () => {
           tail.poll();
           if (tail.position !== saved) {
             saved = tail.position;
@@ -6837,7 +6849,7 @@ export class Daemon {
   private strayServerWatch(root: string | undefined): void {
     const said = new Map<number, string>();
     let looking = false;
-    this.timers.push(setInterval(loopLabel('timer strayServerWatch', async () => {
+    this.timers.push(setInterval(this.timerFn('strayServerWatch', () => void (async () => {
       if (looking) return;
       looking = true;
       try {
@@ -6861,7 +6873,7 @@ export class Daemon {
       } finally {
         looking = false;
       }
-    }), 60_000));
+    })()), 60_000));
   }
 
   /**
@@ -7021,7 +7033,7 @@ export class Daemon {
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.
       let looking = false;
-      this.timers.push(setInterval(loopLabel('timer strayLowServers', async () => {
+      this.timers.push(setInterval(this.timerFn('strayLowServers', () => void (async () => {
         if (looking) return;
         looking = true;
         try {
@@ -7038,7 +7050,7 @@ export class Daemon {
         } finally {
           looking = false;
         }
-      }), 15_000));
+      })()), 15_000));
     } catch (e) {
       this.lowFail((e as Error).message);
     }
@@ -7158,7 +7170,7 @@ export class Daemon {
    */
   private watchLoginLabels(exec: Exec, say: (line: string) => void): void {
     if (this.loginRelabel || !this.loginFiles.closed.length) return;
-    this.loginRelabel = setInterval(loopLabel('timer loginRelabel', () => void this.relabelLoginsInTurn(exec, say)), 60_000);
+    this.loginRelabel = setInterval(this.timerFn('loginRelabel', () => void this.relabelLoginsInTurn(exec, say)), 60_000);
     this.loginRelabel.unref();
   }
 
@@ -7820,6 +7832,18 @@ export class Daemon {
     }
   }
 
+  /** w9235: current pause state for recurring timers (paused, and quiet once no agent or editor runs). */
+  private pauseTimerState(): PauseTimerState {
+    if (!this.pause.paused) return { paused: false, quiet: false };
+    const busy = this.liveCount() > 0 || [...this.hostSessions.values()].some((h) => h.live) || this.pool.list().some((sb) => this.pool.editorUp(sb.id));
+    return { paused: true, quiet: !busy };
+  }
+
+  /** w9235: wrap a recurring daemon timer callback with its pause policy and LoopWatch label. */
+  private timerFn<T extends keyof typeof DAEMON_TIMER_POLICIES>(name: T, fn: () => void): () => void {
+    return loopLabel(`timer ${name}`, pauseGated(DAEMON_TIMER_POLICIES[name], () => this.pauseTimerState(), fn));
+  }
+
   private liveCount() {
     return [...this.entries.values()].filter((e) => e.s.live).length;
   }
@@ -8093,9 +8117,9 @@ export class Daemon {
         this.portalSshCfg = { addrs: Array.isArray(msg.addrs) ? msg.addrs.filter((x) => typeof x === 'string') : [], mode: msg.mode === 'enforce' ? 'enforce' : 'warn', ...(typeof msg.blob === 'string' && msg.blob ? { blob: msg.blob } : {}), ...(msg.unused ? { unused: true } : {}) };
         // One pending first audit: a reconnect replaces it rather than adding another timer (w7729).
         if (this.portalSshFirst) clearTimeout(this.portalSshFirst);
-        this.portalSshFirst = setTimeout(loopLabel('timer portalSshAudit.first', () => void this.auditPortalSshKey()), 3 * 60_000).unref();
+        this.portalSshFirst = setTimeout(this.timerFn('portalSshAudit.first', () => void this.auditPortalSshKey()), 3 * 60_000).unref();
         if (!this.portalSshTimer) {
-          this.portalSshTimer = setInterval(loopLabel('timer portalSshAudit', () => void this.auditPortalSshKey()), 60 * 60_000);
+          this.portalSshTimer = setInterval(this.timerFn('portalSshAudit', () => void this.auditPortalSshKey()), 60 * 60_000);
           this.timers.push(this.portalSshTimer);
         }
         return;

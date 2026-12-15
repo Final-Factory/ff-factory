@@ -395,7 +395,9 @@ export interface SlotCachesDeps {
   /** w8594: how long a dead slot cache must be untouched before the rule takes it (default DEAD_MS). */
   deadMs?: number;
   /** w8594: a folder's bytes, for the warn line (default treeBytes, off the loop). */
-  sizeOf?: (dir: string) => Promise<number>;
+  sizeOf?: (dir: string, o?: { budget?: number; stop?: () => boolean }) => Promise<number>;
+  /** w9235: total time budget for sizing dead caches in one pruneDead warn pass (default DEAD_SIZE_BUDGET_MS). */
+  deadSizeBudgetMs?: number;
   /**
    * w9062: a clone may hard-link the seed's content-addressed entries (SlotCacheTool.link) where the disk has no block
    * clone, never under "on". The daemon sets it on Linux (daemon.json slotCacheLinks "off" unsets it). Missing: never.
@@ -1401,9 +1403,21 @@ export class SlotCaches {
     if (fresh.length) {
       let total = 0;
       // review w8594 3: measured off the loop (a dead clone is 80k to 110k files; entrySize's walk blocked 8 to 13 s each)
+      // w9235: bound the whole sizing pass so many dead clones never burn a core indefinitely.
       const sizes: number[] = [];
+      const sizeDeadline = this.now() + (this.d.deadSizeBudgetMs ?? DEAD_SIZE_BUDGET_MS);
+      const sizeStop = () => this.now() >= sizeDeadline;
       // review of #2045 N3: the kept line is said inside the gone lane, so it is not sized (warn sizes with the lane let go)
-      if (!keep) for (const f of fresh) sizes.push(await (this.d.sizeOf ?? treeBytes)(f.dir).catch(() => 0));
+      if (!keep) {
+        const sizer = this.d.sizeOf ?? treeBytes;
+        for (const f of fresh) {
+          if (sizeStop()) {
+            sizes.push(0);
+            continue;
+          }
+          sizes.push(await sizer(f.dir, { stop: sizeStop }).catch(() => 0));
+        }
+      }
       const parts = fresh.map((f, i) => {
         this.deadWarned.set(f.id.toLowerCase(), f.touched);
         if (keep) return `${f.id} (untouched ${hours(f.touched)}, ${f.why})`;
@@ -2089,14 +2103,22 @@ export function watchShared(
   };
 }
 
+/** w9235: max entries walked by one treeBytes call, and max wall time for one pruneDead warn sizing pass. */
+export const TREE_BYTES_MAX_ENTRIES = 500_000;
+export const DEAD_SIZE_BUDGET_MS = 60_000;
+
 /**
  * w8594 (review 3): the bytes of the files under `dir` by their sizes, read with fs.promises so the daemon's loop keeps
  * running (a dead slot cache is 80k to 110k files). Links are counted, never followed; an unreadable entry counts 0.
+ * w9235: bounded by `budget` entries (default TREE_BYTES_MAX_ENTRIES) and `stop()` so a huge tree never burns a core
+ * unboundedly.
  */
-export async function treeBytes(dir: string): Promise<number> {
+export async function treeBytes(dir: string, o?: { budget?: number; stop?: () => boolean }): Promise<number> {
+  const budget = o?.budget ?? TREE_BYTES_MAX_ENTRIES;
   let total = 0;
+  let seen = 0;
   const stack = [dir];
-  while (stack.length) {
+  while (stack.length && seen < budget && !o?.stop?.()) {
     const d = stack.pop()!;
     let es: fs.Dirent[];
     try {
@@ -2105,6 +2127,7 @@ export async function treeBytes(dir: string): Promise<number> {
       continue;
     }
     for (const e of es) {
+      if (seen++ >= budget || o?.stop?.()) break;
       const p = path.join(d, e.name);
       if (e.isDirectory()) stack.push(p);
       else if (e.isFile()) total += await fs.promises.lstat(p).then((st) => st.size, () => 0);

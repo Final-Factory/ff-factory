@@ -150,6 +150,8 @@ export interface CliScrubOptions {
    * tasks' output files).
    */
   extraRoots?: () => string[];
+  /** w9235: skip periodic sweeps while the machine is paused and idle (keeps any pending back-scan for unpause). */
+  paused?: () => boolean;
 }
 
 /**
@@ -260,6 +262,7 @@ export class CliScrubber {
    * is forgotten by its own pass (ENOENT), so only the files the walk no longer lists are looked at here, by the pool.
    */
   async sweep(): Promise<void> {
+    if (this.o.paused?.()) return;
     this.watch();
     // w6494: a file made again under its name at the same size is a new file too (its identity differs), scanned whole
     const nowIds = new Map<string, string>();
