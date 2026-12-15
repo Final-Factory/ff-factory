@@ -330,6 +330,8 @@ export type HostCommand = { n: number } & (
   | { op: 'decide'; requestId: string; allow: boolean; message?: string }
   | { op: 'rpc_result'; id: string; ok: boolean; text: string }
   | { op: 'editor'; up: boolean }
+  /** w9269: a machine-level notice for the worker's next tool result (ci first lowered or bench quiet suspended its processes). */
+  | { op: 'note'; text: string }
   | { op: 'clear_marks' }
   /** A daemon took the host back: the host says its state again and asks its unanswered tool calls again. */
   | { op: 'attach' }
@@ -780,6 +782,11 @@ export class HostedSession implements SessionHandle {
   /** Its sandbox's editor came up or went down: the guard in the host asks. */
   editor(up: boolean) {
     if (this.running) this.command({ op: 'editor', up });
+  }
+
+  /** Deliver a machine-level notice to the worker's next tool result (w9269). */
+  note(text: string) {
+    if (this.running) this.command({ op: 'note', text });
   }
 
   /** The daemon is going (a restart, an update): stop reading, leave the host running for the next daemon. */
@@ -1713,6 +1720,9 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
       }
       case 'editor':
         editorUp = c.up;
+        return;
+      case 'note':
+        pushCapNote(c.text);
         return;
       case 'clear_marks':
         session.clearRestartMarks();

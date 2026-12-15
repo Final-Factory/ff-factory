@@ -118,6 +118,7 @@ import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
 import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
+import { appendThrottleLog } from './throttleLog.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
@@ -633,6 +634,7 @@ machines.onActivitySet = (id, a) => {
 // at connect and every 10 minutes, and its every pass is kept here too (data/cleanup/<machine>/cleanup-log.jsonl).
 machines.cleanupContext = () => staleContextOf(store.work.values());
 machines.cleanupLog = (machineId, entry) => appendCleanupLog(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry });
+machines.processThrottle = (machineId, event) => appendThrottleLog(path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_')), event);
 setInterval(() => machines.pushCleanupContext(), 10 * 60_000).unref();
 machines.cleanupNotice = (machineId, text) => {
   notifier.host(`Disk space on ${machineId}`, text);

@@ -715,11 +715,11 @@ tools' processes run above Idle. Editors the daemon starts are not under a host 
 `belowNormal` setting runs them BelowNormal where it is on); batch builds go to Idle.
 
 With `winCiFirst` `enforce` (set by `ops_worker machine_update win_ci_first enforce`, Windows only; read at the daemon's
-start) the same tick lowers those tools' processes to Idle while a job runs, and what they start inherits it. Idle, not
-BelowNormal: the runners run their jobs at BelowNormal themselves (the daemon restarts a runner with its scheduled task,
-whose default priority 7 is BelowNormal; measured 2026-11-26, both workers at BelowNormal), so on the morning of
-2026-11-26 Normal-priority busy loops beside them did not share the CPU with the jobs but went ahead of them. Below the
-jobs means Idle:
+start) the same tick lowers those tools' processes to `BelowNormal` while a job runs (w9269; originally `Idle` before
+`machine/runnerPriority.ts` raised LothDesktop's runners to `Normal` in w6163 — `Idle` starved agents' `ffu.exe` to
+fake hangs beside CI builds, w9252), and what they start inherits it. Lower/raise events (and `bench quiet`
+suspend/resume events) are delivered inline to the affected session's next tool result (`machine/agentHost.ts` `note`)
+and recorded in `portal_logs` under `source: "process_throttle"`:
 - **What is lowered**: an agent's tools only, what its claude starts (shells, cargo, rustc, python, players). The host and
   its direct children (claude) keep their priority, so the agent's own loop and its heartbeat are not starved. No Unity
   editor or what it started is lowered (one a lowered tool starts later inherits Idle), nor the daemon, another

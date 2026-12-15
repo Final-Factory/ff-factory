@@ -23,6 +23,7 @@ import { Occupancy } from './machineCensus.ts';
 import { CensusWatch, censusOf, placementCountMode, placementCountOf, type PlacementCount, type PortalCounted, type PortalSeen } from './agentCensus.ts';
 import type { CatalogTool, LaunchSpec, ToolHandler } from './launch.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
+import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { AnsweredCalls } from './answeredCalls.ts';
 import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
 import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, unwaitedAnswer } from './machineLink.ts';
@@ -1273,6 +1274,8 @@ export class MachineManager {
   cleanupContext?: () => StaleContext;
   /** A machine's clean-up pass, in full (what it removed, planned and listed, with why): kept on the portal (wired by index.ts). */
   cleanupLog?: (machineId: string, entry: Record<string, unknown>) => void;
+  /** w9269: ci first / bench quiet event from a machine daemon, kept on the portal for portal_logs (wired by index.ts). */
+  processThrottle?: (machineId: string, event: ProcessThrottleEvent) => void;
   private readonly cleanupCalls = new Map<string, { resolve: (s: CleanupSummary) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8518: firewall_remove_gone runs waiting for their daemon's remove_gone_result. */
   private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
@@ -3879,6 +3882,9 @@ export class MachineManager {
         return;
       case 'cleanup_log':
         if (msg.entry && typeof msg.entry === 'object') this.cleanupLog?.(id, msg.entry);
+        return;
+      case 'process_throttle':
+        if (msg.event && typeof msg.event === 'object') this.processThrottle?.(id, msg.event);
         return;
       case 'disk_usage_result': {
         const call = this.diskUsageCalls.get(msg.id);
