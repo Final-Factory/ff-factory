@@ -115,7 +115,7 @@ export async function untilTurns(what: string, cond: () => boolean, turns = 500)
   }
 }
 
-export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number } = {}) {
+export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live' } = {}) {
   useFakeVault();
   t.after(() => setVaultContext(undefined));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-orch-'));
@@ -129,7 +129,8 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     defaultModel: 'opus',
     protectedPaths: [],
     limits: { maxSessions: 30, maxUnity: 2, maxSandboxes: 4, minFreeGB: 0, minFreeRamGB: 0 },
-    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: opts.notify ?? true },
+    // Existing dispatcher tests call decide_work/start_agent directly as the simulated dispatcher; keep shadow by default here while production defaults to live (w9223).
+    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: opts.notify ?? true, autoDispatch: opts.autoDispatch ?? 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
   } as unknown as Config;

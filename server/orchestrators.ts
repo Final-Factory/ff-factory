@@ -1365,6 +1365,32 @@ export class Orchestrators {
       });
   }
 
+  /**
+   * w9223: run deterministic auto-dispatch for a newly unblocked fresh request before waking the dispatcher directly.
+   * Mirrors `dispatchOrGather`, but falls back to `toDispatcher` directly.
+   */
+  private dispatchOrSend(w: WorkItem, trigger: AutoDispatchTrigger, by: Requester, text: string) {
+    const mode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
+    const run = this.d.autoAssessAndRun;
+    if (mode === 'off' || !run) {
+      this.toDispatcher(text, by);
+      return;
+    }
+    if (mode === 'shadow') {
+      void run(w, trigger).catch((e) => console.warn(`[auto-dispatch] shadow assess error on ${w.id}: ${(e as Error).message}`));
+      this.toDispatcher(text, by);
+      return;
+    }
+    void run(w, trigger)
+      .then((res) => {
+        if (res !== 'handled') this.toDispatcher(text, by);
+      })
+      .catch((e) => {
+        console.warn(`[auto-dispatch] live assess error on ${w.id}: ${(e as Error).message}`);
+        this.toDispatcher(text, by);
+      });
+  }
+
   /** Gather a notice for the dispatcher: a burst of filings from one person reaches it as one message. */
   private gatherForDispatcher(by: Requester, text: string, lane?: 'intake') {
     // w6152: a worker failure heard after close() (ledgerSweep.test.ts, as its sessions stopped) was sent 100 ms later,
@@ -10849,10 +10875,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     const worker = newestFirst(w).find((sid) => this.store.sessions.get(sid));
     this.toPeople(w.requesters, dispatchNotice(w, `unblocked: it waited on ${name} (${b.what}), and ${why}; the dispatcher starts it next`));
-    this.toDispatcher(
-      `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is unblocked: it waited on ${name} (${b.what}), and ${why}. Start it now: start_agent with work_id "${w.id}"${worker ? `, or message_agent with work_id to its worker ${worker}` : ''}. If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that.`,
-      w.requestedBy,
-    );
+    const msg = `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is unblocked: it waited on ${name} (${b.what}), and ${why}. Start it now: start_agent with work_id "${w.id}"${worker ? `, or message_agent with work_id to its worker ${worker}` : ''}. If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that.`;
+    if (worker) this.toDispatcher(msg, w.requestedBy);
+    else this.dispatchOrSend(w, 'start_now', w.requestedBy, msg);
   }
 
   /**
