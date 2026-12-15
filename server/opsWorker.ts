@@ -192,8 +192,13 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   // Secrets already on disk (w1584): the dry run counts them, paths and counts only; the scrub rewrites files (a person's).
   'scrub-secrets': { allowed: ['--dry-run'], changes: [''] },
   migrate: { allowed: ['--help'], changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over'] },
-  // w8946 H4: dry-run snapshots live data to scratch and checks the split + --join round-trip without touching live files; apply and rollback are a person's.
-  'migrate-h4': { allowed: ['dry-run', 'help'], changes: ['apply', 'rollback'] },
+  // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
+  'migrate-h4': {
+    allowed: ['dry-run', 'status', 'help'],
+    changes: ['apply', 'rollback'],
+    ops: ['apply', 'rollback'],
+    grant: 'apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+  },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },
   restart: { allowed: [], changes: [''], grant: "only with the restart grant of a person's own turn (ops_worker restart)" },

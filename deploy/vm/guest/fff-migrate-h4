@@ -1,17 +1,31 @@
 #!/usr/bin/env bash
 # fff-migrate-h4 (w8946, H4 PR 7): root VM wrapper for the Final Factory -> /p/final-factory/ cell migration.
-# Exposed via `fffctl migrate-h4 <dry-run|apply|rollback> [options]`.
+# Exposed via `fffctl migrate-h4 <dry-run|status|apply|rollback|help> [options]`.
 #
 #   fff-migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory]
 #       Safe on a live portal: snapshots /srv/fff/{config,data,secrets,home} into $FFF_ROOT/.h4-dryrun.XXXXXX, runs
 #       h4FinalFactoryCell.ts --apply --on-copy, runs vaultCli.ts verify on BOTH vaults against $FFF_VAULT_KEY,
 #       runs --join round-trip verification, and removes the scratch directory. Touches zero live files.
-#   fff-migrate-h4 apply --port N [--public-url URL] [--agy-owner hub|final-factory]
-#       Requires fff-portal.service stopped. Provisions final-factory cell (--copy-vault-key --memory-max 1.5G --no-start),
-#       splits data via h4FinalFactoryCell.ts --apply, sets ownership, verifies both vaults and fff-agent-views.
-#   fff-migrate-h4 rollback [--restore-backup DIR]
-#       Requires both fff-portal.service and fff-cell@final-factory.service stopped. Archives final-factory cell,
-#       runs h4FinalFactoryCell.ts --join (or restores backup DIR), restores fff:fff ownership, verifies hub vault.
+#   fff-migrate-h4 status
+#       Read-only: prints the last migration result (data/migrate-h4.result.json), any pending request,
+#       fff-migrate-h4.service / fff-portal.service / fff-cell@final-factory.service states, and watchdog pause state.
+#   fff-migrate-h4 apply [--port N] [--public-url URL] [--agy-owner hub|final-factory]
+#                        [--backup-target TARGET] [--backup-dir DIR] [--by LOGIN] [--no-wait]
+#       --no-wait: validates options, writes data/migrate-h4.request and starts fff-migrate-h4.service (the ops-worker
+#       route, outside fff-ops@.service's sandbox so it survives fff-portal.service stopping).
+#       Without --no-wait: requires fff-portal.service stopped. Provisions final-factory cell (--copy-vault-key
+#       --memory-max 1.5G --no-start), splits data via h4FinalFactoryCell.ts --apply, sets ownership, verifies both
+#       vaults and fff-agent-views.
+#   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
+#       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service.
+#       Without --no-wait: requires both fff-portal.service and fff-cell@final-factory.service stopped. Archives
+#       final-factory cell, runs h4FinalFactoryCell.ts --join (or restores backup DIR), restores fff:fff ownership,
+#       verifies hub vault.
+#   fff-migrate-h4 run-request
+#       Run by fff-migrate-h4.service: pauses watchdog, stops portal, runs and verifies the off-VM backup (fff-backup
+#       when BACKUP_SSH_TARGET is set, or streamed tar.gz over fff-ops-ssh to --backup-target with sha256 check),
+#       runs apply or rollback, starts fff-cell@final-factory.service (on apply) and fff-portal.service, waits for
+#       /api/health, resumes watchdog, and writes data/migrate-h4.result.json.
 set -o errexit -o nounset -o pipefail
 # shellcheck source=lib.sh
 . "${FFF_LIB:-/usr/local/lib/fff}/lib.sh"
@@ -20,12 +34,173 @@ load_conf
 
 FF_CELL_ID=final-factory
 FF_CELL_ROOT=$FFF_ROOT/projects/$FF_CELL_ID
+RUN_DIR=${FFF_RUN_DIR:-/run/fff}
+PAUSE_FILE=$RUN_DIR/watchdog.pause
+REQ_FILE=$DATA/migrate-h4.request
+RES_FILE=$DATA/migrate-h4.result.json
 DRY_RUN_SCRATCH=""
+BACKUP_WORK=""
+PAUSED_BY_US=0
+MUTATING=0
+PORTAL_WAS_STOPPED=0
+BACKUP_JSON='null'
 
 usage() { sed -n '2,/^set -o/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; }
 
 cleanup_dry_run() {
   [ -z "${DRY_RUN_SCRATCH:-}" ] || rm -rf "$DRY_RUN_SCRATCH"
+}
+
+ssh_as_fff() {
+  if [ -n "${FFF_OPS_SSH_WRAPPER:-}" ]; then
+    "$FFF_OPS_SSH_WRAPPER" "$@"
+  else
+    runuser -u "$FFF_USER" -- "$FFF_LIB/fff-ops-ssh" "$@"
+  fi
+}
+
+cell_health_json() {
+  local port=$1
+  "${FFF_CURL:-curl}" -fsS -m 10 "http://127.0.0.1:$port/api/health"
+}
+
+hub_health_json() {
+  "${FFF_CURL:-curl}" -fsS -m 10 "http://127.0.0.1:$FFF_PORT/api/health"
+}
+
+wait_url_healthy() {
+  local label=$1 port=$2 secs=${3:-60} _
+  for _ in $(seq "$secs"); do
+    if "${FFF_CURL:-curl}" -fsS -m 5 "http://127.0.0.1:$port/api/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  log "ERROR: $label on 127.0.0.1:$port did not answer /api/health within ${secs}s"
+  return 1
+}
+
+validate_port() {
+  [[ $1 =~ ^[0-9]{2,5}$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ] || die "invalid --port: $1"
+}
+
+validate_agy_owner() {
+  case "$1" in hub | final-factory) ;; *) die "invalid --agy-owner: $1 (want hub or final-factory)" ;; esac
+}
+
+validate_backup_target() {
+  [[ $1 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] ||
+    die "invalid --backup-target: $1 (machine alias like biscuit or user@host)"
+}
+
+validate_backup_dir() {
+  local re='^[A-Za-z0-9._][A-Za-z0-9._/-]*$'
+  [[ $1 =~ $re ]] && [[ ! $1 =~ (^|/)\.\.(/|$) ]] && [[ $1 != */ ]] && [[ $1 != . ]] ||
+    die "invalid --backup-dir: $1 (relative path under target home, no '..')"
+}
+
+resolve_public_url() {
+  local given=$1 hub_pub
+  if [ -n "$given" ]; then
+    echo "$given"
+    return 0
+  fi
+  hub_pub=$(jq -r '.publicUrl // empty' "$FFF_ROOT/config/config.json" 2>/dev/null || true)
+  [ -n "$hub_pub" ] || die "--public-url is required (hub config.json has no publicUrl)"
+  echo "${hub_pub%/}/p/$FF_CELL_ID"
+}
+
+check_no_vault_key_leak() {
+  local parts=("$@") leak
+  case "$(readlink -f "$FFF_VAULT_KEY" 2>/dev/null || echo "$FFF_VAULT_KEY")" in
+    "$(readlink -f "$FFF_ROOT")"/*) die "the vault key $FFF_VAULT_KEY is inside $FFF_ROOT, which the backup archives; move it out first" ;;
+  esac
+  case "$(readlink -f "$FFF_CELLS_ETC" 2>/dev/null || echo "$FFF_CELLS_ETC")/" in
+    "$(readlink -f "$FFF_ROOT")"/*) die "the cells' keys ($FFF_CELLS_ETC) are inside $FFF_ROOT, which the backup archives; move it out first" ;;
+  esac
+  leak=$( (cd "$FFF_ROOT" && find "${parts[@]}" \( -name 'vault.key*' -o -name 'vault-key*' \) -print -quit 2>/dev/null) || true)
+  [ -z "$leak" ] || die "$FFF_ROOT/$leak looks like a copy of the vault key; the backup never holds the key with the vault"
+}
+
+# off_vm_backup TARGET DIR: takes a verified off-VM backup before H4 cut-over and sets BACKUP_JSON.
+# When TARGET is non-empty, streams a tar.gz (without vault.key or ephemeral data/attachments) over fff-ops-ssh to
+# TARGET:~/$DIR/ and verifies the remote file's non-zero size and exact SHA-256 match.
+# Otherwise runs fff-backup (when BACKUP_SSH_TARGET is configured) and verifies $FFF_STATE_DIR/backup.json.
+off_vm_backup() {
+  local target=$1 dir=$2
+  if [ -z "$target" ]; then
+    [ -n "${BACKUP_SSH_TARGET:-}" ] || die "backups are off (BACKUP_SSH_TARGET is empty in $FFF_CONF); pass --backup-target TARGET (e.g. biscuit) for an off-VM backup before cut-over"
+    log "backup: running fff-backup to $BACKUP_SSH_TARGET:$BACKUP_REMOTE_DIR"
+    "$FFF_LIB/fff-backup"
+    local bj=$FFF_STATE_DIR/backup.json res sha size bname bdir btarget verified
+    [ -f "$bj" ] || die "fff-backup wrote no status file $bj"
+    res=$(jq -r '.result // ""' "$bj")
+    sha=$(jq -r '.sha256 // ""' "$bj")
+    size=$(jq -r '.size // 0' "$bj")
+    bname=$(jq -r '.name // ""' "$bj")
+    bdir=$(jq -r '.dir // ""' "$bj")
+    btarget=$(jq -r '.target // ""' "$bj")
+    verified=$(jq -r '.verified // ""' "$bj")
+    [ "$res" = ok ] && [ -n "$sha" ] && [ "${size:-0}" -gt 0 ] ||
+      die "fff-backup did not succeed (result=${res:-none}, size=${size:-0}, sha256=${sha:-none})"
+    BACKUP_JSON=$(jq -nc --arg kind "fff-backup" --arg target "$btarget" --arg path "$bdir/$bname" \
+      --argjson size "$size" --arg sha256 "$sha" --arg verified "$verified" \
+      '{kind: $kind, target: $target, path: $path, size: $size, sha256: $sha256, verified: $verified}')
+    log "backup: verified fff-backup at $btarget:$bdir/$bname ($size bytes, sha256 $sha)"
+    return 0
+  fi
+
+  validate_backup_target "$target"
+  validate_backup_dir "$dir"
+  local existing=() p
+  for p in config data secrets; do
+    [ ! -e "$FFF_ROOT/$p" ] || existing+=("$p")
+  done
+  [ ! -d "$FFF_ROOT/home/.claude/projects" ] || existing+=("home/.claude/projects")
+  [ "${#existing[@]}" -gt 0 ] || die "backup: nothing to archive under $FFF_ROOT"
+  check_no_vault_key_leak "${existing[@]}"
+
+  local name
+  name="fff-h4-$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+  BACKUP_WORK=$(mktemp -d)
+  chmod 0700 "$BACKUP_WORK"
+  local fifo=$BACKUP_WORK/hash.fifo
+  mkfifo "$fifo"
+  (sha256sum <"$fifo" | awk '{print $1}' >"$BACKUP_WORK/local.sha") &
+  local hash_pid=$!
+
+  log "backup: streaming ${existing[*]} (excluding data/vault.json.* and data/attachments) to $target:~/$dir/$name"
+  local remote_out tar_rc=0
+  local tar_excludes=(--exclude='data/vault.json.*' --exclude='data/attachments')
+  set +o pipefail
+  tar -C "$FFF_ROOT" "${tar_excludes[@]}" -czf - "${existing[@]}" |
+    tee "$fifo" |
+    ssh_as_fff "$target" "umask 077 && mkdir -p ~/$dir && cat > ~/$dir/$name.part && mv -f ~/$dir/$name.part ~/$dir/$name && ls -ln ~/$dir/$name && (sha256sum ~/$dir/$name 2>/dev/null || shasum -a 256 ~/$dir/$name)" >"$BACKUP_WORK/remote.out"
+  local pipe_rc=("${PIPESTATUS[@]}")
+  set -o pipefail
+  wait "$hash_pid" || true
+  if [ "${pipe_rc[0]:-1}" -ne 0 ] || [ "${pipe_rc[1]:-1}" -ne 0 ] || [ "${pipe_rc[2]:-1}" -ne 0 ]; then
+    tar_rc=1
+  fi
+  [ "$tar_rc" -eq 0 ] || die "off-VM backup to $target:~/$dir/$name failed (tar=${pipe_rc[0]:-?} tee=${pipe_rc[1]:-?} ssh=${pipe_rc[2]:-?})"
+  remote_out=$(cat "$BACKUP_WORK/remote.out")
+
+  local local_sha remote_size remote_sha
+  local_sha=$(tr -d ' \n' <"$BACKUP_WORK/local.sha" 2>/dev/null || true)
+  remote_size=$(printf '%s\n' "$remote_out" | head -n 1 | awk '{print $5}')
+  remote_sha=$(printf '%s\n' "$remote_out" | tail -n 1 | awk '{print $1}')
+  rm -rf "$BACKUP_WORK"
+  BACKUP_WORK=""
+
+  [ -n "$local_sha" ] || die "backup: failed to compute local sha256"
+  [[ ${remote_size:-} =~ ^[0-9]+$ ]] && [ "$remote_size" -gt 0 ] || die "backup: remote file $target:~/$dir/$name has invalid size '${remote_size:-none}'"
+  [ "$remote_sha" = "$local_sha" ] || die "backup: sha256 mismatch on $target:~/$dir/$name (local=$local_sha remote=${remote_sha:-none})"
+
+  # shellcheck disable=SC2088 # remote home tilde, literal on purpose
+  BACKUP_JSON=$(jq -nc --arg kind "ssh-tar" --arg target "$target" --arg path "~/$dir/$name" \
+    --argjson size "$remote_size" --arg sha256 "$remote_sha" --arg verified "sha256" \
+    '{kind: $kind, target: $target, path: $path, size: $size, sha256: $sha256, verified: $verified, excluded: ["data/vault.json.*", "data/attachments"]}')
+  log "backup: verified off-VM archive at $target:~/$dir/$name ($remote_size bytes, sha256 $remote_sha)"
 }
 
 cmd_dry_run() {
@@ -38,6 +213,8 @@ cmd_dry_run() {
     esac
     shift
   done
+  validate_port "$port"
+  validate_agy_owner "$agy_owner"
   # Remove any stale scratch left behind by earlier runs that used /var/tmp/fff-h4-dryrun (w8946).
   rm -rf "${FFF_H4_LEGACY_SCRATCH:-/var/tmp/fff-h4-dryrun}"
   # Scratch lives under $FFF_ROOT (main /srv disk and inside fff-ops@.service's ReadWritePaths),
@@ -64,23 +241,62 @@ cmd_dry_run() {
   log "dry-run: ALL CHECKS PASSED (live data untouched)"
 }
 
+cmd_status() {
+  [ $# -eq 0 ] || die "status takes no options"
+  echo "service: $(unit_get fff-migrate-h4.service ActiveState) (result=$(unit_get fff-migrate-h4.service Result))"
+  echo "portal: $(unit_get fff-portal.service ActiveState); cell@$FF_CELL_ID: $(unit_get "fff-cell@$FF_CELL_ID.service" ActiveState)"
+  echo "watchdog paused: $([ -e "$PAUSE_FILE" ] && echo yes || echo no)"
+  if [ -f "$REQ_FILE" ] && [ ! -L "$REQ_FILE" ]; then
+    echo "pending request: $(cat "$REQ_FILE")"
+  else
+    echo "pending request: none"
+  fi
+  if [ -f "$RES_FILE" ] && [ ! -L "$RES_FILE" ]; then
+    echo "last result:"
+    cat "$RES_FILE"
+  else
+    echo "last result: none"
+  fi
+}
+
 cmd_apply() {
-  local port=7411 public_url="" agy_owner=hub
+  local port=7411 public_url="" agy_owner=hub backup_target="" backup_dir="fff-h4-backups" by="" no_wait=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port=${2:-}; shift ;;
       --public-url) public_url=${2:-}; shift ;;
       --agy-owner) agy_owner=${2:-}; shift ;;
+      --backup-target) backup_target=${2:-}; shift ;;
+      --backup-dir) backup_dir=${2:-}; shift ;;
+      --by) by=${2:-}; shift ;;
+      --no-wait) no_wait=1 ;;
       *) die "unknown option $1" ;;
     esac
     shift
   done
+  validate_port "$port"
+  validate_agy_owner "$agy_owner"
+  [ -z "$backup_target" ] || validate_backup_target "$backup_target"
+  validate_backup_dir "$backup_dir"
+  public_url=$(resolve_public_url "$public_url")
+
+  if [ "$no_wait" = 1 ]; then
+    if [ -z "$backup_target" ] && [ -z "${BACKUP_SSH_TARGET:-}" ]; then
+      die "backups are off (BACKUP_SSH_TARGET is empty in $FFF_CONF); pass --backup-target TARGET (e.g. biscuit) for an off-VM backup before cut-over"
+    fi
+    jq -n --arg action "apply" --argjson port "$port" --arg publicUrl "$public_url" \
+      --arg agyOwner "$agy_owner" --arg backupTarget "$backup_target" --arg backupDir "$backup_dir" \
+      --arg by "${by:-root}" --arg requestedAt "$(date -u +%FT%TZ)" \
+      '{action: $action, port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, backupTarget: $backupTarget, backupDir: $backupDir, by: $by, requestedAt: $requestedAt}' |
+      data_write migrate-h4.request
+    sc start --no-block fff-migrate-h4.service
+    echo "H4 apply requested (port=$port, agy_owner=$agy_owner, backup_target=${backup_target:-fff-backup}, by=${by:-root}): fff-migrate-h4.service will pause the watchdog, stop the portal, take and verify the off-VM backup, split into /p/$FF_CELL_ID, start fff-cell@$FF_CELL_ID.service and fff-portal.service, and resume the watchdog. Check progress with: fffctl migrate-h4 status"
+    return 0
+  fi
+
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before running fff-migrate-h4 apply"
-  if [ -z "$public_url" ]; then
-    local hub_pub
-    hub_pub=$(jq -r '.publicUrl // empty' "$FFF_ROOT/config/config.json" 2>/dev/null || true)
-    [ -n "$hub_pub" ] || die "--public-url is required (hub config.json has no publicUrl)"
-    public_url="${hub_pub%/}/p/$FF_CELL_ID"
+  if [ -n "$backup_target" ]; then
+    off_vm_backup "$backup_target" "$backup_dir"
   fi
   # Ensure hub secret for final-factory exists
   local sec=$FFF_ROOT/secrets/cells/$FF_CELL_ID
@@ -92,8 +308,8 @@ cmd_apply() {
   fi
   "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$port" --name "Final Factory" --public-url "$public_url" --copy-vault-key --memory-max 1.5G --no-start
   (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner")
-  chown -R "fff-$FF_CELL_ID:fff-$FF_CELL_ID" "$FF_CELL_ROOT"
-  chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data"
+  [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "fff-$FF_CELL_ID:fff-$FF_CELL_ID" "$FF_CELL_ROOT"
+  [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data"
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$FFF_ROOT/config/config.json node server/vaultCli.ts verify --file "$FFF_ROOT/data/vault.json")
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_CELLS_ETC/$FF_CELL_ID/vault.key FFSB_CONFIG=$FF_CELL_ROOT/config/config.json node server/vaultCli.ts verify --file "$FF_CELL_ROOT/data/vault.json")
   "$FFF_LIB/fff-agent-views" check "$FF_CELL_ID"
@@ -101,14 +317,26 @@ cmd_apply() {
 }
 
 cmd_rollback() {
-  local backup_dir=""
+  local backup_dir="" by="" no_wait=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --restore-backup) backup_dir=${2:-}; shift ;;
+      --by) by=${2:-}; shift ;;
+      --no-wait) no_wait=1 ;;
       *) die "unknown option $1" ;;
     esac
     shift
   done
+  if [ "$no_wait" = 1 ]; then
+    [ -z "$backup_dir" ] || die "--restore-backup is not allowed with --no-wait (uses --join)"
+    jq -n --arg action "rollback" --arg by "${by:-root}" --arg requestedAt "$(date -u +%FT%TZ)" \
+      '{action: $action, by: $by, requestedAt: $requestedAt}' |
+      data_write migrate-h4.request
+    sc start --no-block fff-migrate-h4.service
+    echo "H4 rollback (--join) requested (by=${by:-root}): fff-migrate-h4.service will pause the watchdog, stop the portal and final-factory cell, run --join, start fff-portal.service, and resume the watchdog. Check progress with: fffctl migrate-h4 status"
+    return 0
+  fi
+
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before rollback"
   ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
@@ -122,15 +350,178 @@ cmd_rollback() {
   else
     (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join "$FFF_ROOT" "$FF_CELL_ROOT")
   fi
-  chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data" "$FFF_ROOT/home" "$FFF_ROOT/secrets"
+  [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data" "$FFF_ROOT/home" "$FFF_ROOT/secrets"
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$FFF_ROOT/config/config.json node server/vaultCli.ts verify --file "$FFF_ROOT/data/vault.json")
   log "rollback: hub restored; start fff-portal.service"
 }
 
+write_result() {
+  local ok=$1 state=$2 action=$3 started=$4 by=$5 err=${6:-} extra=${7:-"{}"}
+  jq -n --argjson ok "$ok" --arg state "$state" --arg action "$action" \
+    --arg startedAt "$started" --arg finishedAt "$(date -u +%FT%TZ)" \
+    --arg by "$by" --arg error "$err" --argjson backup "$BACKUP_JSON" --argjson extra "$extra" \
+    '{ok: $ok, state: $state, action: $action, startedAt: $startedAt, finishedAt: $finishedAt, by: $by, backup: $backup}
+     + (if $error != "" then {error: $error} else {} end) + $extra' |
+    data_write migrate-h4.result.json || warn "could not write $RES_FILE"
+}
+
+cmd_run_request() {
+  [ ! -L "$REQ_FILE" ] || { rm -f "$REQ_FILE"; die "migrate-h4.request is a symbolic link: refused"; }
+  [ -f "$REQ_FILE" ] || { log "run-request: no $REQ_FILE; nothing to do"; return 0; }
+  local req_json started action by port public_url agy_owner backup_target backup_dir
+  req_json=$(cat "$REQ_FILE")
+  rm -f "$REQ_FILE"
+  started=$(date -u +%FT%TZ)
+  action=$(jq -r '.action // ""' <<<"$req_json")
+  by=$(jq -r '.by // "unknown"' <<<"$req_json")
+  write_result false running "${action:-unknown}" "$started" "$by" ""
+
+  local req_err=""
+  on_request_exit() {
+    local rc=$?
+    [ -z "${BACKUP_WORK:-}" ] || rm -rf "$BACKUP_WORK"
+    if [ "$rc" -ne 0 ]; then
+      if [ "$PORTAL_WAS_STOPPED" = 1 ] && [ "$MUTATING" = 0 ]; then
+        log "run-request: failed before mutating live data; starting fff-portal.service again"
+        sc start fff-portal.service || warn "could not restart fff-portal.service after pre-mutation failure"
+      fi
+      write_result false failed "${action:-unknown}" "$started" "$by" "${req_err:-failed with exit $rc (see journalctl -u fff-migrate-h4)}"
+    fi
+    if [ "$PAUSED_BY_US" = 1 ]; then
+      rm -f "$PAUSE_FILE"
+      log "run-request: watchdog resumed ($PAUSE_FILE removed)"
+    fi
+  }
+  trap on_request_exit EXIT
+
+  case "$action" in
+    apply)
+      port=$(jq -r '.port // 7411' <<<"$req_json")
+      public_url=$(jq -r '.publicUrl // ""' <<<"$req_json")
+      agy_owner=$(jq -r '.agyOwner // "hub"' <<<"$req_json")
+      backup_target=$(jq -r '.backupTarget // ""' <<<"$req_json")
+      backup_dir=$(jq -r '.backupDir // "fff-h4-backups"' <<<"$req_json")
+      validate_port "$port"
+      validate_agy_owner "$agy_owner"
+      validate_backup_dir "$backup_dir"
+      public_url=$(resolve_public_url "$public_url")
+
+      # Pre-flight backup check while the portal is STILL RUNNING (zero downtime if unreachable).
+      if [ -n "$backup_target" ]; then
+        validate_backup_target "$backup_target"
+        local probe
+        if ! probe=$(ssh_as_fff "$backup_target" 'uname -s' </dev/null 2>&1); then
+          req_err="backup target $backup_target is unreachable over ssh: ${probe:0:200}"
+          die "$req_err"
+        fi
+        case "$probe" in
+          Linux* | Darwin*) ;;
+          *)
+            req_err="backup target $backup_target is not POSIX ($probe); pick a Linux or macOS machine (e.g. biscuit)"
+            die "$req_err"
+            ;;
+        esac
+      elif [ -z "${BACKUP_SSH_TARGET:-}" ]; then
+        req_err="backups are off (BACKUP_SSH_TARGET is empty in $FFF_CONF) and no --backup-target was given"
+        die "$req_err"
+      fi
+
+      install -d -m 0755 "$RUN_DIR"
+      touch "$PAUSE_FILE"
+      PAUSED_BY_US=1
+      log "run-request: watchdog paused ($PAUSE_FILE)"
+
+      log "run-request: stopping fff-portal.service"
+      sc stop fff-portal.service
+      PORTAL_WAS_STOPPED=1
+      ! sc is-active --quiet fff-portal.service || { req_err="fff-portal.service is still active after stop"; die "$req_err"; }
+      rm -f "$DATA/alive.json"
+
+      off_vm_backup "$backup_target" "$backup_dir"
+
+      MUTATING=1
+      cmd_apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner"
+
+      log "run-request: enabling and starting fff-cell@$FF_CELL_ID.service"
+      sc enable "fff-cell@$FF_CELL_ID.service" || true
+      sc start "fff-cell@$FF_CELL_ID.service"
+      wait_url_healthy "fff-cell@$FF_CELL_ID.service" "$port" "${FFF_H4_HEALTH_TIMEOUT_SEC:-60}" || {
+        req_err="fff-cell@$FF_CELL_ID.service did not become healthy on 127.0.0.1:$port"
+        die "$req_err"
+      }
+      local cell_health
+      cell_health=$(cell_health_json "$port" 2>/dev/null || echo '{}')
+
+      log "run-request: starting fff-portal.service"
+      sc start fff-portal.service
+      wait_url_healthy "fff-portal.service" "$FFF_PORT" "${FFF_H4_HEALTH_TIMEOUT_SEC:-60}" || {
+        req_err="fff-portal.service did not become healthy on 127.0.0.1:$FFF_PORT"
+        die "$req_err"
+      }
+      local hub_health
+      hub_health=$(hub_health_json 2>/dev/null || echo '{}')
+
+      rm -f "$PAUSE_FILE"
+      PAUSED_BY_US=0
+      log "run-request: watchdog resumed ($PAUSE_FILE removed)"
+
+      local extra
+      extra=$(jq -nc --argjson port "$port" --arg publicUrl "$public_url" --arg agyOwner "$agy_owner" \
+        --arg cellHealth "$cell_health" --arg hubHealth "$hub_health" \
+        '{port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, cellHealth: ($cellHealth | fromjson? // $cellHealth), hubHealth: ($hubHealth | fromjson? // $hubHealth)}')
+      write_result true "done" apply "$started" "$by" "" "$extra"
+      log "run-request: H4 apply complete and healthy"
+      ;;
+
+    rollback)
+      install -d -m 0755 "$RUN_DIR"
+      touch "$PAUSE_FILE"
+      PAUSED_BY_US=1
+      log "run-request: watchdog paused ($PAUSE_FILE)"
+
+      log "run-request: stopping fff-portal.service and fff-cell@$FF_CELL_ID.service"
+      sc stop fff-portal.service || true
+      sc stop "fff-cell@$FF_CELL_ID.service" || true
+      PORTAL_WAS_STOPPED=1
+      ! sc is-active --quiet fff-portal.service || { req_err="fff-portal.service is still active after stop"; die "$req_err"; }
+      ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || { req_err="fff-cell@$FF_CELL_ID.service is still active after stop"; die "$req_err"; }
+      rm -f "$DATA/alive.json"
+
+      MUTATING=1
+      cmd_rollback
+
+      log "run-request: starting fff-portal.service"
+      sc start fff-portal.service
+      wait_url_healthy "fff-portal.service" "$FFF_PORT" "${FFF_H4_HEALTH_TIMEOUT_SEC:-60}" || {
+        req_err="fff-portal.service did not become healthy after rollback on 127.0.0.1:$FFF_PORT"
+        die "$req_err"
+      }
+      local hub_health
+      hub_health=$(hub_health_json 2>/dev/null || echo '{}')
+
+      rm -f "$PAUSE_FILE"
+      PAUSED_BY_US=0
+      log "run-request: watchdog resumed ($PAUSE_FILE removed)"
+
+      local extra
+      extra=$(jq -nc --arg hubHealth "$hub_health" '{hubHealth: ($hubHealth | fromjson? // $hubHealth)}')
+      write_result true "done" rollback "$started" "$by" "" "$extra"
+      log "run-request: H4 rollback (--join) complete and healthy"
+      ;;
+
+    *)
+      req_err="unknown migrate-h4 request action: '$action'"
+      die "$req_err"
+      ;;
+  esac
+}
+
 case "${1:-help}" in
   dry-run) shift; cmd_dry_run "$@" ;;
+  status) shift; cmd_status "$@" ;;
   apply) shift; cmd_apply "$@" ;;
   rollback) shift; cmd_rollback "$@" ;;
+  run-request) shift; cmd_run_request "$@" ;;
   -h | --help | help) usage ;;
   *) die "unknown command $1 (fff-migrate-h4 help)" ;;
 esac
