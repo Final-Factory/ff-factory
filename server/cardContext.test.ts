@@ -1,7 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ABOUT_MIN_WORDS, CARD_DESCRIPTION_MAX, CARD_QUESTION_MAX, aboutProblem, answersProblem, cardClarityProblem, clarityProblem, plainWords } from '../shared/cardContext.ts';
+import {
+  ABOUT_MIN_WORDS,
+  CARD_DESCRIPTION_MAX,
+  CARD_QUESTION_MAX,
+  aboutProblem,
+  answersProblem,
+  bundledDecisionProblem,
+  cardClarityProblem,
+  cardQualityStats,
+  cardReviewProblem,
+  clarityProblem,
+  optionCostProblem,
+  plainWords,
+  unpublishedMediaProblem,
+  visualCueProblem,
+} from '../shared/cardContext.ts';
 import { checkAsk } from '../shared/ask.ts';
+import { cardCriticPrompt, parseCardCritic } from '../shared/cardCritic.ts';
+import { CardCritic } from './cardCritic.ts';
 import { whatOf } from '../shared/waitSummary.ts';
 import type { WorkItem } from '../shared/types.ts';
 
@@ -243,4 +260,284 @@ test('w9137: catches today\'s two example cards and recent complex cards, and ac
   };
   assert.equal(aboutProblem(w9072Clean.about), undefined);
   assert.equal(cardClarityProblem(w9072Clean.asks, { about: w9072Clean.about }), undefined);
+});
+
+// ---------------------------------------------------------------- w9238: one decision, visual cues, option costs, structured fields, critic, ask-back stats
+
+test('w9238: refuses today\'s two failed w9233 cards and accepts both replacement cards', () => {
+  // Failed card 1 (2026-12-15 02:20Z, #231335): LothDesktop F:/ paths + bundled decisions + no visual cues + no AA cost
+  const badLocalCard = {
+    about: "You asked to see these before they merge. Medium gets 2x smoothing by default, and FF1's Medium shadows halve to save video memory.",
+    asks: [
+      {
+        question: "Do 2x anti-aliasing on Medium in both games and FF1's smaller Medium shadows (4096 to 2048) look right to ship? ![FF1 4K Medium, AA off vs 2x](<F:/ffw/tmp/ff1-4k-aa.png>)",
+        options: [
+          { label: 'Looks good, ship it', description: 'Merges both pull requests now.' },
+          { label: 'Hold both', description: 'Holds both pull requests for changes.' },
+        ],
+      },
+    ],
+  };
+  assert.match(unpublishedMediaProblem(badLocalCard.asks)!, /on a worker machine, not published to the portal/);
+  assert.ok(cardReviewProblem(badLocalCard.asks, { about: badLocalCard.about }), 'Card #231335 must be refused');
+
+  // Failed card 2 (2026-12-15 02:29Z, #231359): passed w9137 wording check, but bundled 2 decisions, no look-at/side cues, missing AA cost
+  const badBundledCard = {
+    about: "You asked to see these before they merge. FF1's Medium shadows save 24 MB; FFU's Medium shadows cost 24 MB more.",
+    asks: [
+      {
+        question: 'Do 2x smoothing on Medium in both games and the new Medium shadow sizes (both games now 2048) look right to ship? ![FF1 4K Medium, smoothing off vs 2x](</srv/fff/review/w9233-medium-2x-aa-and-2048-shadows/ff1-4k-med-off-vs-2x.png>) ![FF1 Medium shadows 4096 vs 2048](</srv/fff/review/w9233-medium-2x-aa-and-2048-shadows/ff1-shadow-4096-vs-2048.png>)',
+        options: [
+          { label: 'Looks good, ship it', description: 'Merges both changes once checks pass.' },
+          { label: 'Ship smoothing, keep the old shadows', description: 'Merges smoothing and reverts shadow changes.' },
+          { label: 'Hold both', description: 'Leaves both open until you say go.' },
+        ],
+      },
+    ],
+  };
+  // Confirm why w9137 let it through:
+  assert.equal(cardClarityProblem(badBundledCard.asks, { about: badBundledCard.about }), undefined, 'w9137 alone let #231359 pass');
+  // Confirm w9238 catches all three failures:
+  assert.match(bundledDecisionProblem(badBundledCard.asks)!, /splits two changes|joins two changes/);
+  assert.match(visualCueProblem(badBundledCard.asks, { about: badBundledCard.about })!, /without saying what to look at/);
+  assert.match(optionCostProblem(badBundledCard.asks, { about: badBundledCard.about })!, /does not state its cost, saving, or impact/);
+  assert.ok(cardReviewProblem(badBundledCard.asks, { about: badBundledCard.about }), 'Card #231359 must be refused');
+
+  // Replacement card 1 (2026-12-15 02:30Z, #231375): AA only, look-at + side cues, option costs
+  const goodAaCard = {
+    about: 'Compare jagged vs smooth station edges (left: smoothing off, right: 2x). Video memory rises slightly; frame time not measured yet.',
+    asks: [
+      {
+        question: 'Should Medium quality smooth jagged edges (2x) by default in both games? ![FF1 at 1080p: left off vs right 2x, compare jagged vs smooth edges](</srv/fff/review/w9233-medium-2x-aa-and-2048-shadows/ff1-1080p-med-off-vs-2x.png>) ![FFU at 1080p: left off vs right 2x, compare jagged vs smooth edges](</srv/fff/review/w9233-medium-2x-aa-and-2048-shadows/ffu-1080p-med-off-vs-2x.png>)',
+        options: [
+          { label: 'Yes, 2x on Medium', description: 'Smoother edges on Medium in both games, for a little more video memory (frame time not measured).' },
+          { label: 'No, keep Medium without smoothing', description: 'Nothing changes on Medium; players can still turn smoothing on themselves.' },
+        ],
+      },
+    ],
+  };
+  assert.equal(aboutProblem(goodAaCard.about), undefined);
+  assert.equal(answersProblem(goodAaCard.asks), undefined);
+  assert.equal(cardClarityProblem(goodAaCard.asks, { about: goodAaCard.about }), undefined);
+  assert.equal(cardReviewProblem(goodAaCard.asks, { about: goodAaCard.about }), undefined);
+
+  // Replacement card 2 (2026-12-15 02:30Z, #231377): Shadows only, look-at + side cues, option costs
+  const goodShadowCard = {
+    about: "Compare soft vs sharp shadow edges on buildings (left: today, right: new 2048 size). FF1 saves 24 MB; FFU costs 24 MB more (measured).",
+    asks: [
+      {
+        question: 'Do Medium shadows look fine at the new size in both games? ![FF1 Medium shadows: today vs smaller, compare sharp vs soft shadow edges](</srv/fff/review/w9233-medium-2x-aa-and-2048-shadows/ff1-shadow-4096-vs-2048.png>) ![FFU Medium shadows: today vs larger, compare soft vs sharp shadow edges](</srv/fff/review/w9233-medium-2x-aa-and-2048-shadows/ffu-shadow-1024-vs-2048.png>)',
+        options: [
+          { label: 'Looks fine, ship both', description: "FF1 saves 24 MB; FFU's Medium shadows get sharper for 24 MB more." },
+          { label: "Keep FF1's Medium shadows as today", description: "FF1 keeps its sharper shadows and doesn't save the 24 MB." },
+        ],
+      },
+    ],
+  };
+  assert.equal(aboutProblem(goodShadowCard.about), undefined);
+  assert.equal(answersProblem(goodShadowCard.asks), undefined);
+  assert.equal(cardClarityProblem(goodShadowCard.asks, { about: goodShadowCard.about }), undefined);
+  assert.equal(cardReviewProblem(goodShadowCard.asks, { about: goodShadowCard.about }), undefined);
+});
+
+test('w9238: structured fields assemble a short uniform card and pass all checks', () => {
+  const assembled = checkAsk({
+    question: 'Should Medium quality smooth jagged edges (2x) by default in both games?',
+    what_changed: 'Medium quality now turns on 2x edge smoothing by default; compare the station edges below before it merges.',
+    stills: [
+      {
+        path: '/srv/fff/review/w9233-medium-2x-aa-and-2048-shadows/ff1-1080p-med-off-vs-2x.png',
+        sides: 'FF1 1080p: left off, right 2x',
+        look_at: 'compare jagged vs smooth station edges',
+      },
+    ],
+    options: [
+      {
+        label: 'Yes, 2x on Medium',
+        changes: 'Smoother edges on Medium in both games',
+        cost: '+60 MB video memory at 1080p (estimated); frame time not measured',
+        recommended: true,
+      },
+      {
+        label: 'No, keep Medium without smoothing',
+        changes: 'Nothing changes on Medium',
+        cost: 'no memory or frame-time cost',
+      },
+    ],
+  });
+  assert.ok('ask' in assembled);
+  assert.match(assembled.ask.question, /!\[FF1 1080p: left off, right 2x — compare jagged vs smooth station edges\]\(<\/srv\/fff\/review\/w9233-medium-2x-aa-and-2048-shadows\/ff1-1080p-med-off-vs-2x\.png>\)/);
+  assert.equal(assembled.ask.options[0].description, 'Smoother edges on Medium in both games — +60 MB video memory at 1080p (estimated); frame time not measured.');
+  assert.equal(aboutProblem(assembled.ask.about), undefined);
+  assert.equal(answersProblem([assembled.ask]), undefined);
+  assert.equal(cardClarityProblem([assembled.ask], { about: assembled.ask.about }), undefined);
+  assert.equal(cardReviewProblem([assembled.ask], { about: assembled.ask.about }), undefined);
+
+  // Structured still without look_at is refused at checkAsk time
+  const missingLookAt = checkAsk({
+    question: 'Do shadows look fine?',
+    stills: [{ path: '/srv/fff/review/w9233/a.png', look_at: '' }],
+    options: [
+      { label: 'Ship it', changes: 'Ships it', cost: 'saves 24 MB' },
+      { label: 'Hold it', changes: 'Holds it', cost: 'no change' },
+    ],
+  });
+  assert.ok('problem' in missingLookAt);
+  assert.match(missingLookAt.problem, /missing look_at/);
+});
+
+test('w9238: keeps false refusals low across recent cards from the last few days', () => {
+  const recentGoodCards = [
+    // 1. Card #231170 (2026-12-15 00:53): FF1 Medium 2x AA default
+    {
+      about: 'Medium quality currently has no edge smoothing while High uses 4x; turning on 2x smooths jagged edges for a small video memory cost.',
+      asks: [
+        {
+          question: "Should FF1's Medium quality use 2x smoothing by default?",
+          options: [
+            { label: 'Yes, 2x on Medium with review stills', description: 'Adds 2x smoothing on Medium (about 60 MB at 1080p, estimated) and brings stills before merging.' },
+            { label: 'Keep Medium without smoothing', description: 'No change to Medium quality or video memory.' },
+          ],
+        },
+      ],
+    },
+    // 2. Card #230557 (2026-12-14 21:01): Tiered default graphics quality by VRAM
+    {
+      about: 'The FF1 video memory study found 2 GB cards crash on High; picking the starting quality from card memory avoids crashes on first launch.',
+      asks: [
+        {
+          question: "Should FF1 pick its default graphics quality from how much memory the player's graphics card has?",
+          options: [
+            { label: 'Yes, pick quality by card memory', description: 'Starts 2 GB cards on Low and 4 GB cards on Medium; saves crashes with no cost to bigger cards.' },
+            { label: 'Keep the same default for everyone', description: 'Leaves all new players on the current default with no change.' },
+          ],
+        },
+      ],
+    },
+    // 3. Card #230559 (2026-12-14 21:01): Out-of-memory crash tips dialog
+    {
+      about: 'About half of recent graphics crashes happen when a 2 GB card runs out of video memory; a short tip tells players how to lower quality.',
+      asks: [
+        {
+          question: 'After FF1 crashes because the graphics card ran out of memory, should it show a message with tips?',
+          options: [
+            { label: 'Yes, show the out-of-memory tips', description: 'Shows a one-line tip on next launch; no runtime cost.' },
+            { label: 'Skip the message for now', description: 'Nothing changes after a graphics crash.' },
+          ],
+        },
+      ],
+    },
+    // 4. Card #229677 (2026-12-14 08:09): Two small graphics safety steps for weak cards
+    {
+      about: 'Half of graphics crashes happen on 2 GB cards running out of memory; these two safety caps keep weak cards under their limit.',
+      asks: [
+        {
+          question: 'Should we add the two small graphics safety steps for weak cards?',
+          options: [
+            { label: 'Yes, add both safety steps', description: 'Caps texture and shadow memory on 2 GB cards; no change on 4 GB+ cards.' },
+            { label: 'Skip them for now', description: 'Leaves weak cards unchanged with no new safety cap.' },
+          ],
+        },
+      ],
+    },
+    // 5. Card #229987 (2026-12-14 12:43): Fence Gemini workers like Claude workers
+    {
+      about: 'A check on biscuit found that Gemini workers are not kept inside their own folder the way Claude workers are.',
+      asks: [
+        {
+          question: 'Should I file a fix so Gemini workers are kept in their own folder like Claude workers?',
+          options: [
+            { label: 'Yes, file the fix', description: 'Opens a high-priority task to apply the same folder fence to Gemini workers.' },
+            { label: 'Skip it for now', description: 'Leaves Gemini workers unchanged with no new task.' },
+          ],
+        },
+      ],
+    },
+    // 6. Paired scope & sequential action false-positive guards
+    {
+      about: 'Workers on Mac and Linux currently only log when one touches another worker\'s folder; we are ready to start blocking those writes on two test machines.',
+      asks: [
+        {
+          question: 'Can we start blocking workers from touching other folders on one Mac and biscuit?',
+          options: [
+            { label: 'Start blocking on one Mac and biscuit', description: 'Tests turning it off remotely first, then blocks cross-worker writes on those two machines.' },
+            { label: 'Keep logging only for now', description: 'Nothing changes; all machines keep logging without blocking.' },
+          ],
+        },
+      ],
+    },
+    {
+      about: 'The m3 finished its macOS update and needs a local sign-in before workers can run graphics tests on it again.',
+      asks: [
+        {
+          question: 'Have you rebooted the m3 and logged in?',
+          options: [
+            { label: 'Done: the m3 is back', description: 'Resumes graphics tests on the m3 right away.' },
+            { label: 'Not today', description: 'Keeps the m3 paused until you log in.' },
+          ],
+        },
+      ],
+    },
+  ];
+  for (const [idx, c] of recentGoodCards.entries()) {
+    assert.equal(aboutProblem(c.about), undefined, `recent card ${idx + 1} about failed`);
+    assert.equal(answersProblem(c.asks), undefined, `recent card ${idx + 1} answers failed`);
+    assert.equal(cardClarityProblem(c.asks, { about: c.about }), undefined, `recent card ${idx + 1} clarity failed`);
+    assert.equal(cardReviewProblem(c.asks, { about: c.about }), undefined, `recent card ${idx + 1} review check false refusal`);
+  }
+});
+
+test('w9238: CardCritic prompt, JSON parser, loop cap, probe skip, and fail-open behavior', async () => {
+  const prompt = cardCriticPrompt({
+    question: 'Do Medium shadows look fine? ![left: today, right: 2048 — compare shadow edges](</srv/fff/review/w9233/s.png>)',
+    about: 'FF1 saves 24 MB; FFU costs 24 MB more (measured).',
+    options: [
+      { label: 'Ship both', description: 'FF1 saves 24 MB; FFU costs 24 MB more.', recommended: true },
+      { label: 'Keep today', description: 'No change to shadows or memory.' },
+    ],
+  });
+  assert.match(prompt, /Question: Do Medium shadows look fine\?/);
+  assert.match(prompt, /caption: "left: today, right: 2048 — compare shadow edges"/);
+  assert.deepEqual(parseCardCritic('{"ok":true}'), { ok: true });
+  assert.deepEqual(parseCardCritic('{"ok":false,"reason":"Missing frame-time cost on option 1."}'), { ok: false, reason: 'Missing frame-time cost on option 1.' });
+  assert.deepEqual(parseCardCritic('not json at all'), { ok: true }, 'unparseable critic reply fails open');
+
+  const ask = { question: 'Ship smoothing and shadows?', about: 'Some context.', options: [{ label: 'Yes', description: 'Ships it.' }, { label: 'No', description: 'Holds it.' }] };
+  let calls = 0;
+  const refusing = new CardCritic(async () => {
+    calls++;
+    return '{"ok":false,"reason":"Bundles two decisions."}';
+  });
+  // Probe login skips the model completely
+  assert.deepEqual(await refusing.review('s1', 'probe-deadbeef', ask), { ok: true });
+  assert.equal(calls, 0);
+  // Real user: refuses up to 2 times, then passes so an author never loops forever
+  assert.deepEqual(await refusing.review('s1', 'lothsahn', ask), { ok: false, reason: 'Bundles two decisions.' });
+  assert.deepEqual(await refusing.review('s1', 'lothsahn', ask), { ok: false, reason: 'Bundles two decisions.' });
+  assert.deepEqual(await refusing.review('s1', 'lothsahn', ask), { ok: true });
+  assert.equal(calls, 2);
+
+  // Model error fails open
+  const broken = new CardCritic(async () => {
+    throw new Error('timeout');
+  }, () => {});
+  assert.deepEqual(await broken.review('s2', 'lothsahn', ask), { ok: true });
+});
+
+test('w9238: cardQualityStats computes click, typed, and ask-back rates', () => {
+  const stats = cardQualityStats([
+    { outcome: 'answered' },
+    { outcome: 'answered' },
+    { outcome: 'answered', typedReply: true, askedBack: 1 },
+    { outcome: 'closed', askedBack: 1 },
+  ]);
+  assert.deepEqual(stats, {
+    total: 4,
+    answered: 3,
+    closed: 1,
+    clicked: 2,
+    typed: 1,
+    askedBack: 2,
+    askBackRate: 0.5,
+  });
 });

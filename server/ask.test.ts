@@ -362,8 +362,8 @@ test("w1602, w2478: a question that names a request with review media and carrie
 const CALC = {
   question: 'Are the new operator rows and buttons of the Calculation window OK as they are?',
   options: [
-    { label: 'Yes, the window looks good as it is', description: 'Keep it and open the pull request.', recommended: true },
-    { label: 'Change the operator rows', description: 'Say what to change.' },
+    { label: 'Yes, the window looks good as it is', description: 'Keep it as is and open the pull request.', recommended: true },
+    { label: 'Change the operator rows', description: 'Holds the pull request; say what to change.' },
   ],
   request: 'w2186',
 };
@@ -387,10 +387,10 @@ test("w2478: accepted with media: a still of the request's, in the question or a
   const env = setup(t);
   const dir = reviewFolder(env, 'w2186-calc', ['after_en.png']);
   const ben = env.o.personalFor(BEN);
-  const r = await env.call(ben.info, ASK_TOOL, { ...CALC, question: `${CALC.question} ![the window in English](<${dir}/after_en.png>)` });
+  const r = await env.call(ben.info, ASK_TOOL, { ...CALC, question: `${CALC.question} ![compare operator row spacing in English](<${dir}/after_en.png>)` });
   assert.equal(r.isError, false, r.text);
   assert.match(r.text, /Shown to Ben as 2 buttons/);
-  const inOption = await env.call(ben.info, ASK_TOOL, { ...CALC, options: [{ ...CALC.options[0], description: `Keep it as it is. ![en](<${dir}/after_en.png>)` }, CALC.options[1]] });
+  const inOption = await env.call(ben.info, ASK_TOOL, { ...CALC, options: [{ ...CALC.options[0], description: `Keep it as it is, no change. ![compare operator row spacing in English](<${dir}/after_en.png>)` }, CALC.options[1]] });
   assert.equal(inOption.isError, false, inOption.text);
 });
 
@@ -436,8 +436,8 @@ test('w2478: the opt-out: no_previews with a reason shows a non-visual question 
 function stationPick(env: ReturnType<typeof setup>, bare: string[] = []) {
   const names = ['q-desk', 'q-dock', ...['strip', 'card', 'tiles', 'banner'].flatMap((n) => [`${n}-desk`, `${n}-dock`])];
   const dir = reviewFolder(env, 'w2580-station-info-redesign', names.map((n) => `${n}.png`));
-  const p = (n: string) => `![${n}](<${dir}/${n}.png>)`;
-  const opt = (l: string, n: string) => ({ label: l, description: `What ${l} does.${bare.includes(l) ? '' : ` ${p(`${n}-desk`)} ${p(`${n}-dock`)}`}` });
+  const p = (n: string) => `![compare ${n} layout spacing](<${dir}/${n}.png>)`;
+  const opt = (l: string, n: string) => ({ label: l, description: `Uses ${l} layout with no runtime cost.${bare.includes(l) ? '' : ` ${p(`${n}-desk`)} ${p(`${n}-dock`)}`}` });
   return {
     question: `Which Station Info design should I build? ${p('q-desk')} ${p('q-dock')}`,
     options: [{ ...opt('A Strip', 'strip'), recommended: true }, opt('B Card', 'card'), opt('C Tiles', 'tiles'), opt('D Banner', 'banner')],
@@ -477,10 +477,10 @@ test('w2664: an approval is no pick: a still on "OK as is" and none on "Change i
   const env = setup(t);
   const dir = reviewFolder(env, 'w2186-calc', ['after_en.png']);
   const ben = env.o.personalFor(BEN);
-  const ok = await env.call(ben.info, ASK_TOOL, { ...CALC, options: [{ ...CALC.options[0], description: `Keep it as it is. ![en](<${dir}/after_en.png>)` }, CALC.options[1]] });
+  const ok = await env.call(ben.info, ASK_TOOL, { ...CALC, options: [{ ...CALC.options[0], description: `Keep it as it is, no change. ![compare operator row spacing in English](<${dir}/after_en.png>)` }, CALC.options[1]] });
   assert.equal(ok.isError, false, ok.text);
   const input = stationPick(env);
-  const withNone = await env.call(ben.info, ASK_TOOL, { ...input, options: [...input.options.slice(0, 3), { label: 'None of these', description: 'Say what to change.' }] });
+  const withNone = await env.call(ben.info, ASK_TOOL, { ...input, options: [...input.options.slice(0, 3), { label: 'None of these', description: 'Keep current layout with no change.' }] });
   assert.equal(withNone.isError, false, withNone.text);
 });
 
@@ -518,9 +518,9 @@ test('w1602: media in the question or in any option lets the call through at onc
   const env = setup(t);
   const dir = reviewFolder(env, 'w77', ['clip.mp4']);
   const ben = env.o.personalFor(BEN);
-  const inQuestion = await env.call(ben.info, ASK_TOOL, { ...WARDEN, question: `Is the Warden halo of w77 (Warden halo) right? ![clip](<${dir}/clip.mp4>)` });
+  const inQuestion = await env.call(ben.info, ASK_TOOL, { ...WARDEN, question: `Is the Warden halo of w77 (Warden halo) right? ![watch the Warden halo glow clip](<${dir}/clip.mp4>)`, options: [{ label: 'OK as is', description: 'Ships as is with no extra cost.', recommended: true }, { label: 'Re-record', description: 'Keeps it held to record again.' }] });
   assert.equal(inQuestion.isError, false, inQuestion.text);
-  const inOption = await env.call(ben.info, ASK_TOOL, { question: 'Is the halo of w77 (Warden halo) right?', options: [{ label: 'OK as is', description: `Ship it as it is. ![clip](<${dir}/clip.mp4>)` }, { label: 'Re-record', description: 'Record it again with beads.' }] });
+  const inOption = await env.call(ben.info, ASK_TOOL, { question: 'Is the halo of w77 (Warden halo) right?', options: [{ label: 'OK as is', description: `Ships as is with no extra cost. ![watch the Warden halo glow clip](<${dir}/clip.mp4>)` }, { label: 'Re-record', description: 'Keeps it held to record again.' }] });
   assert.equal(inOption.isError, false, inOption.text);
   const noFolder = await env.call(ben.info, ASK_TOOL, { question: 'Merge w999 (the belt fix)?', options: [{ label: 'Merge w999', description: 'Merge it right now.' }, { label: 'Hold w999', description: 'Hold it until later.' }] });
   assert.equal(noFolder.isError, false, noFolder.text);

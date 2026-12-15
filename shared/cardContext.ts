@@ -233,3 +233,229 @@ export function cardClarityProblem(
   }
   return undefined;
 }
+
+// ---------------------------------------------------------------- review card structure & completeness (w9238)
+
+const LOCAL_MEDIA_WIN = /^[A-Za-z]:[\\/]/;
+const PORTAL_REVIEW_PREFIX = '/srv/fff/review/';
+
+/**
+ * Whether `url` is a local machine path instead of a published portal review path (w9238: today's first w9233 card put
+ * LothDesktop `F:/...` paths into ask_person, so the card showed no pictures).
+ */
+export function isLocalMachineMedia(url: string, reviewRoot?: string): boolean {
+  const norm = url.replace(/\\/g, '/').trim();
+  if (!norm) return false;
+  if (norm.toLowerCase().startsWith(PORTAL_REVIEW_PREFIX)) return false;
+  if (reviewRoot) {
+    const rootNorm = reviewRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (norm.toLowerCase().startsWith(`${rootNorm.toLowerCase()}/`)) return false;
+  }
+  return LOCAL_MEDIA_WIN.test(url) || norm.startsWith('/');
+}
+
+/**
+ * Every still/clip on a card must be published to the portal (`/srv/fff/review/...`), never a worker's local path (w9238).
+ */
+export function unpublishedMediaProblem(
+  asks: readonly { question: string; options: readonly { label: string; description?: string }[] }[],
+  opts: { reviewRoot?: string } = {},
+): string | undefined {
+  for (const [qi, a] of asks.entries()) {
+    const qName = asks.length > 1 ? `question ${qi + 1}` : 'question';
+    for (const m of splitMedia(a.question).media) {
+      if (isLocalMachineMedia(m.url, opts.reviewRoot)) {
+        return `${qName}: "${m.url}" is on a worker machine, not published to the portal, so the card would show no picture (w9238). Publish it with publish_review and use the /srv/fff/review/... path.`;
+      }
+    }
+    for (const [i, o] of a.options.entries()) {
+      for (const m of splitMedia(o.description ?? '').media) {
+        if (isLocalMachineMedia(m.url, opts.reviewRoot)) {
+          return `${qName}, answer ${i + 1}: "${m.url}" is on a worker machine, not published to the portal, so the card would show no picture (w9238). Publish it with publish_review and use the /srv/fff/review/... path.`;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Paired scopes/targets joined by "and" that are ONE decision, never two bundled features. */
+const PAIRED_SCOPE_RE = /^(?:ff1\s+and\s+ffu|ffu\s+and\s+ff1|mac\s+and\s+linux|linux\s+and\s+mac|windows\s+and\s+(?:mac|linux)|(?:mac|linux)\s+and\s+windows|macos\s+and\s+linux|ben\s+and\s+lothsahn|lothsahn\s+and\s+ben|one\s+mac\s+and\s+\w+|startup\s+and\s+over\s+time|before\s+and\s+after|left\s+and\s+right|top\s+and\s+bottom|read\s+and\s+write|host\s+and\s+client|open\s+and\s+closed|off\s+and\s+on|on\s+and\s+off|cost\s+and\s+benefit|memory\s+and\s+frame\s+time|stills\s+and\s+clips?)$/i;
+/** Sequential single-action verb pairs joined by "and" ("rebooted the m3 and logged in", "approve and merge"). */
+const SEQUENTIAL_ACTION_RE = /\b(?:reboot(?:ed)?|restart(?:ed)?|approve|merge|commit|build|save|stop|close|check|file|open|sign(?:ed)?\s+in)\b[^?]{0,35}\band\s+(?:log(?:ged)?\s+in|merge|push|test|load|restart|reopen|fix|start|run|continue|unlock)\b/i;
+/** Option cross-product smoking gun: "Ship smoothing, keep the old shadows" / "Enable X, skip Y". */
+const SPLIT_DECISION_OPTION_RE = /\b(?:ship|apply|enable|use|merge|take|do|keep|turn\s+on)\s+(?:the\s+)?[a-z0-9][a-z0-9' -]{2,35},\s*(?:keep|hold|skip|drop|leave|revert|without)\s+(?:the\s+)?[a-z0-9][a-z0-9' -]{2,35}/i;
+/** Leading auxiliary/question words stripped before counting subject words on the left of "and". */
+const LEAD_Q_RE = /^(?:should|do|does|did|can|could|may|will|would|is|are|was|were|have|has|pick|choose|confirm|approve)\s+(?:we|i|you|it|the|this|these|they)?\s*/i;
+/** Trailing predicate words stripped before counting subject words on the right of "and". */
+const TRAIL_PRED_RE = /\s+(?:look|looks|seem|seems|work|works|ready|fine|good|ok|okay|right|worth|better|worse|ship|merge|go|pass|need|needs|should|by\s+default|to\s+ship|to\s+merge|for\s+now|now|yet|today)\b.*$/i;
+
+/**
+ * Detect a card that bundles two separate decisions into one question (w9238):
+ * - multiple question marks in one card;
+ * - a split-decision option ("Ship smoothing, keep the old shadows");
+ * - "both <X> and <Y>" over separate features/settings;
+ * - "<change A> and <the/new/smaller/... change B>" joining two substantial subjects.
+ */
+export function bundledDecisionProblem(
+  asks: readonly { question: string; options: readonly { label: string; description?: string }[] }[],
+): string | undefined {
+  for (const [qi, a] of asks.entries()) {
+    const qName = asks.length > 1 ? `question ${qi + 1}` : 'question';
+    const qWords = splitMedia(a.question).text;
+    if ((qWords.match(/\?/g) ?? []).length > 1) {
+      return `${qName}: asks more than one question in one card. Split it into one card per decision (w9238).`;
+    }
+    for (const [i, o] of a.options.entries()) {
+      const optText = `${o.label} ${splitMedia(o.description ?? '').text}`;
+      if (SPLIT_DECISION_OPTION_RE.test(optText)) {
+        return `${qName}: answer ${i + 1} ("${o.label.slice(0, 60)}") splits two changes on one card. Ask one decision per card instead of bundling two changes together (w9238).`;
+      }
+    }
+    const bare = qWords.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!SEQUENTIAL_ACTION_RE.test(bare)) {
+      const bothM = /\bboth\s+([^,.;?]{3,60}?)\s+and\s+([^,.;?]{3,60}?)(?=[,.;?]|$|\s+(?:look|looks|should|are|is|work|ready|fine|good|right|to\s+ship|to\s+merge)\b)/i.exec(bare);
+      if (bothM) {
+        const pair = `${bothM[1].trim()} and ${bothM[2].trim()}`;
+        if (!PAIRED_SCOPE_RE.test(pair) && plainWords(bothM[1]).length >= 2 && plainWords(bothM[2]).length >= 2) {
+          return `${qName}: bundles two changes ("both ${bothM[1].trim()} and ${bothM[2].trim()}") into one card. Split them into one decision per card (w9238).`;
+        }
+      }
+      const andM = /^(.+?)\s+and\s+(?:(the|new|smaller|larger|updated|other|separate|also)\s+)?(.+?)[?.!]?$/i.exec(bare);
+      if (andM) {
+        const leftRaw = andM[1].replace(LEAD_Q_RE, '').trim();
+        const mod = (andM[2] ?? '').trim();
+        const rightRaw = `${mod ? `${mod} ` : ''}${andM[3]}`.replace(TRAIL_PRED_RE, '').trim();
+        const pair = `${leftRaw} and ${rightRaw}`;
+        const leftWords = plainWords(leftRaw);
+        const rightWords = plainWords(rightRaw);
+        const hasSecondChangeMod = Boolean(mod) && rightWords.length >= 3 && leftWords.length >= 3;
+        const hasTwoHeavySubjects = leftWords.length >= 4 && rightWords.length >= 4 && !/\b(?:whether|if|that|when|where|because|so|while|before|after)\b/i.test(rightRaw);
+        if (!PAIRED_SCOPE_RE.test(pair) && (hasSecondChangeMod || hasTwoHeavySubjects)) {
+          return `${qName}: joins two changes ("${leftRaw.slice(0, 50)}" and "${rightRaw.slice(0, 50)}") in one card. Split them into one decision per card (w9238).`;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+const BARE_MEDIA_FILENAME_RE = /^[\w./\\-]+\.(?:png|jpe?g|gif|webp|mp4|webm|mov)$/i;
+const PLACEHOLDER_CAPTION_RE = /^(?:image|still|screenshot|preview|picture|photo|clip|video|before|after|render|capture)\s*\d*$/i;
+const COMPARISON_STILL_RE = /\bvs\.?\b|\bbefore\b.*\bafter\b|\bold\b.*\bnew\b/i;
+const SIDE_CUE_RE = /\b(?:left|right|top|bottom|first|second|before|after|today\s+vs|old\s+vs|current\s+vs|above|below)\b/i;
+const LOOK_AT_CUE_RE = /\b(?:look\s+at|compare|comparing|check\s+the|notice|watch|focus\s+on|jagged|smooth(?:er)?\s+edges?|sharp(?:er)?|soft(?:er)?|blur(?:ry)?|crisp|contrast|spacing|overlap(?:ping)?|align(?:ment)?|clipping|glow|bright(?:er|ness)?|dark(?:er)?|colou?r|detail|layout|grid|silhouette|plume|particles?|hologram|today\s+vs\s+(?:smaller|larger|new)|edges?)\b/i;
+
+/**
+ * Every visual review card (one carrying stills or clips) must have a descriptive caption on every still and tell the
+ * person what to look at — and for comparison stills (`vs`), which side is which (w9238).
+ */
+export function visualCueProblem(
+  asks: readonly { question: string; options: readonly { label: string; description?: string }[] }[],
+  opts: { about?: string } = {},
+): string | undefined {
+  for (const [qi, a] of asks.entries()) {
+    const qName = asks.length > 1 ? `question ${qi + 1}` : 'question';
+    const allMedia = [...splitMedia(a.question).media, ...a.options.flatMap((o) => splitMedia(o.description ?? '').media)];
+    if (!allMedia.length) continue;
+    for (const [mi, m] of allMedia.entries()) {
+      const alt = m.alt.trim();
+      if (!alt || BARE_MEDIA_FILENAME_RE.test(alt) || PLACEHOLDER_CAPTION_RE.test(alt) || plainWords(alt).length < 3) {
+        return `${qName}, still ${mi + 1}: caption "${alt || '(empty)'}" must describe what to look at in at least 3 plain words (not a filename or generic label, w9238). Use stills: [{ path, look_at, sides }] or ![left: off, right: 2x — compare jagged vs smooth edges](<path>).`;
+      }
+    }
+    const cueText = `${opts.about ?? ''} ${allMedia.map((m) => m.alt).join(' ')}`;
+    const hasLookAt = LOOK_AT_CUE_RE.test(cueText);
+    const hasComparison = allMedia.some((m) => COMPARISON_STILL_RE.test(m.alt) || COMPARISON_STILL_RE.test(m.url));
+    const hasSide = SIDE_CUE_RE.test(cueText);
+    if (!hasLookAt) {
+      return `${qName}: carries ${allMedia.length} still${allMedia.length === 1 ? '' : 's'} without saying what to look at or compare (e.g. jagged vs smooth edges, soft vs sharp shadows). Add a look_at cue in each still caption or about (w9238).`;
+    }
+    if (hasComparison && !hasSide) {
+      return `${qName}: carries comparison still${allMedia.length === 1 ? '' : 's'} without saying which side is which (left/right, top/bottom, or today vs new). Add side labels in each still caption or about (w9238).`;
+    }
+  }
+  return undefined;
+}
+
+const CARD_HAS_COST_RE = /\b\d+(?:\.\d+)?\s*(?:mb|gb|kb|ms|µs|us|sec|seconds?|%|fps|weeks?|days?|hours?|minutes?)\b|\$\d|\b(?:cost|costs|save|saves|saving|savings|video\s+memory|vram|frame\s+time|budget)\b/i;
+const OPTION_COST_OR_IMPACT_RE = /\b\d+(?:\.\d+)?\s*(?:mb|gb|kb|ms|µs|us|s|sec|seconds?|%|fps|weeks?|days?|hours?|minutes?)\b|\$\d|\b(?:cost|costs|save|saves|saving|savings|memory|vram|frame\s+time|faster|slower|heavier|lighter|sharper|softer|smoother|not\s+measured|unmeasured|no\s+cost|free|no\s+change|nothing\s+changes|unchanged|stays?|keeps?|leaves?|holds?|none|same|risk|without)\b/i;
+
+/**
+ * On visual-review and trade-off cards (cards with stills, or cards whose `about`/options mention a cost, saving, memory,
+ * frame time, or budget), every option must state what it changes and its cost/saving/impact — or "not measured" /
+ * "no change" (w9238).
+ */
+export function optionCostProblem(
+  asks: readonly { question: string; options: readonly { label: string; description?: string }[] }[],
+  opts: { about?: string } = {},
+): string | undefined {
+  for (const [qi, a] of asks.entries()) {
+    const qName = asks.length > 1 ? `question ${qi + 1}` : 'question';
+    const hasMedia = splitMedia(a.question).media.length > 0 || a.options.some((o) => splitMedia(o.description ?? '').media.length > 0);
+    const allText = `${opts.about ?? ''} ${a.options.map((o) => splitMedia(o.description ?? '').text).join(' ')}`;
+    if (!hasMedia && !CARD_HAS_COST_RE.test(allText)) continue;
+    for (const [i, o] of a.options.entries()) {
+      const d = o.description ?? '';
+      const own = !o.label.endsWith('…') ? d : d.includes(' - ') ? d.slice(d.indexOf(' - ') + 3) : '';
+      const words = splitMedia(own).text;
+      if (!OPTION_COST_OR_IMPACT_RE.test(words)) {
+        return `${qName}, answer ${i + 1} ("${o.label.slice(0, 60)}"): does not state its cost, saving, or impact (or "not measured" / "no change"). Use option fields changes + cost or include the cost/basis in description (w9238).`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Combined review-card check (w9238):
+ * 1. Every still/clip must be a published portal path, never a worker's local machine path.
+ * 2. One decision per card (refuses bundled decisions).
+ * 3. Cards with stills carry per-still captions saying what to look at and which side is which.
+ * 4. Visual-review / trade-off cards state each option's cost/saving/impact (or "not measured" / "no change").
+ */
+export function cardReviewProblem(
+  asks: readonly { question: string; options: readonly { label: string; description?: string }[] }[],
+  opts: { about?: string; reviewRoot?: string } = {},
+): string | undefined {
+  return (
+    unpublishedMediaProblem(asks, opts) ??
+    bundledDecisionProblem(asks) ??
+    visualCueProblem(asks, opts) ??
+    optionCostProblem(asks, opts)
+  );
+}
+
+/** Summary of how often a person clicked an option vs typed a reply vs asked a question back on recent cards (w9238). */
+export interface CardQualityStats {
+  total: number;
+  answered: number;
+  closed: number;
+  clicked: number;
+  typed: number;
+  askedBack: number;
+  /** Share of cards where the person typed a question back instead of clicking (0..1, or 0 when total is 0). */
+  askBackRate: number;
+}
+
+export function cardQualityStats(
+  recent: readonly { outcome: 'answered' | 'closed'; askedBack?: number; typedReply?: boolean }[],
+): CardQualityStats {
+  const total = recent.length;
+  let answered = 0;
+  let closed = 0;
+  let clicked = 0;
+  let typed = 0;
+  let askedBack = 0;
+  for (const r of recent) {
+    if (r.outcome === 'answered') {
+      answered++;
+      if (r.typedReply) typed++;
+      else clicked++;
+    } else {
+      closed++;
+    }
+    if ((r.askedBack ?? 0) > 0) askedBack++;
+  }
+  return { total, answered, closed, clicked, typed, askedBack, askBackRate: total ? askedBack / total : 0 };
+}

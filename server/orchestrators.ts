@@ -82,7 +82,7 @@ import { repoCi } from './repoCi.ts';
 import { MASS_MERGE_MAX_MS } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
-import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
+import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
 import {
   extractAskRequestId,
   findCrossChatDuplicate,
@@ -93,13 +93,14 @@ import {
   type CrossChatSnapshot,
   type CrossChatTimer,
 } from '../shared/crossChatAsk.ts';
-import { aboutProblem, answersProblem, cardClarityProblem } from '../shared/cardContext.ts';
+import { aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem } from '../shared/cardContext.ts';
+import type { CardCritic } from './cardCritic.ts';
 import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, REPLY_MARK, replyText, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
 import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
 import { NOTICE_TAG, parseNotice } from '../shared/notices.ts';
 import { MD_IMAGE } from '../shared/imagePaths.ts';
 import { PermissionAnswers } from './forMePoll.ts';
-import { reviewRootOf } from './reviewMedia.ts';
+import { outsideReview, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
@@ -3767,6 +3768,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   /** w9232: hub-side hook that fetches open/recent cards and timers for `userId` from remote project cells. */
   remotePersonAsks?: (userId: string) => Promise<CrossChatSnapshot[]>;
+  /** w9238: cheap reader-critic pass before a card is shown to a person (wired in server/index.ts; optional in tests). */
+  cardCritic?: CardCritic;
 
   /** Cross-chat duplicates refused once by crossChatRefusal (w9232): the same call again goes through. */
   private readonly crossChatDupes = new Set<string>();
@@ -3868,6 +3871,29 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (settled) throw new Error(settled);
     const missing = this.previewsMissing(checked.ask, input, owner.displayName);
     if (missing) throw new Error(missing);
+    // w9238: every still/clip on an ask_person card must be published to the portal, never a local machine path,
+    // and review cards must ask one decision, caption stills with what to look at, and state option costs.
+    const reviewRoot = reviewRootOf(this.d.cfg);
+    const localMedia = [checked.ask.question, ...checked.ask.options.map((o) => o.description)]
+      .flatMap((t) => splitMedia(t).media.map((m) => m.url))
+      .find((u) => outsideReview(u, reviewRoot));
+    if (localMedia) {
+      console.log(`ask_person refused (w9238) for ${owner.displayName}: unpublished local media "${localMedia}"`);
+      throw new Error(`"${localMedia}" is on a worker machine, not published to the portal, so the card would show no picture (w9238). Ask the worker to publish it with publish_review and use the /srv/fff/review/... path. Nothing was shown.`);
+    }
+    const reviewBad = cardReviewProblem([checked.ask], { about: checked.ask.about, reviewRoot });
+    if (reviewBad) {
+      console.log(`ask_person refused (w9238) for ${owner.displayName}: ${reviewBad.slice(0, 160)}`);
+      throw new Error(`${reviewBad} Nothing was shown: call ask_person again with it.`);
+    }
+    // w9238: cheap reader-critic pass ("Can I decide from this card alone? What's missing or extra?").
+    if (this.cardCritic) {
+      const verdict = await this.cardCritic.review(chat.info.id, owner.userId, checked.ask);
+      if (!verdict.ok && verdict.reason) {
+        console.log(`ask_person refused by card critic (w9238) for ${owner.displayName}: ${verdict.reason.slice(0, 160)}`);
+        throw new Error(`Card review check failed (w9238): ${verdict.reason} Fix the card and call ask_person again. Nothing was shown.`);
+      }
+    }
     const pick = checked.ask.options[0].recommended ? `, ${checked.ask.options[0].label} recommended` : '';
     const media = cardMedia(checked.ask);
     const shown = `Shown to ${owner.displayName} as ${checked.ask.options.length} buttons${pick}, and a last "Chat more about this" that only opens their reply box.${media.size ? ` The card shows its ${media.size} still${media.size === 1 ? '' : 's'} and clips itself: do not show them again in a message (w2664).` : ''} End your turn now. Their click arrives as their own message (their words are the label, your question quoted under the reply mark), in their own turn; they may also just type. Do not ask it again in text.`;
@@ -3948,8 +3974,28 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       this.cardShown.delete(sid);
       const reply = splitReply(e.text, NOTE_MARKS);
       const seq = reply.quote?.seq;
-      // w6813: a reply that only asks back answers nothing: its card stays open until it is answered or closed.
-      if (seq !== undefined) this.closeAsks(sid, (a) => a.seq === seq && !onlyAsksBack(reply.words, a.ask), { outcome: 'answered', answer: clip(reply.words.trim(), 300) });
+      // w6813 & w9238: a reply that only asks back answers nothing and is counted on the card for ask-back rate tracking.
+      if (seq !== undefined) {
+        const info = this.sessions.sessions.get(sid)?.info ?? this.store.sessions.get(sid);
+        let askedBackHit = false;
+        for (const a of info?.openAsks ?? []) {
+          if (a.seq === seq && onlyAsksBack(reply.words, a.ask)) {
+            a.askedBack = (a.askedBack ?? 0) + 1;
+            askedBackHit = true;
+            console.log(`ask_person ask-back (w9238) on #${seq}: "${clip(reply.words.trim(), 120)}"`);
+          }
+        }
+        if (askedBackHit && info) this.store.putSession(info);
+        this.closeAsks(
+          sid,
+          (a) => a.seq === seq && !onlyAsksBack(reply.words, a.ask),
+          {
+            outcome: 'answered',
+            answer: clip(reply.words.trim(), 300),
+            typedReply: (a) => chosenIn(a.ask, e.text, NOTE_MARKS) === undefined,
+          },
+        );
+      }
       if (seq !== undefined) this.closeForYou(sid, (m) => m.seq === seq);
     }
   }
@@ -4003,7 +4049,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /** Close the open questions of chat `sid` that `which` picks; returns how many went. When `record` is set, keeps them in `recentAsks` (w9232). */
-  private closeAsks(sid: string, which: (a: OpenAsk) => boolean, record?: { outcome: 'answered' | 'closed'; answer?: string }): number {
+  private closeAsks(sid: string, which: (a: OpenAsk) => boolean, record?: { outcome: 'answered' | 'closed'; answer?: string; typedReply?: (a: OpenAsk) => boolean }): number {
     const info = this.sessions.sessions.get(sid)?.info ?? this.store.sessions.get(sid);
     const before = info?.openAsks ?? [];
     const kept = before.filter((a) => !which(a));
@@ -4017,15 +4063,20 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         const ms = Date.parse(r.closedAt || r.at) || 0;
         return ms === 0 || nowMs - ms <= RECENT_ASK_WINDOW_MS;
       });
-      const added: RecentAsk[] = closed.map((a) => ({
-        seq: a.seq,
-        at: a.at,
-        closedAt: nowIso,
-        ask: a.ask,
-        ...(a.request ? { request: a.request } : {}),
-        outcome: record.outcome,
-        ...(record.answer ? { answer: clip(record.answer.trim(), 300) } : {}),
-      }));
+      const added: RecentAsk[] = closed.map((a) => {
+        const typed = record.typedReply ? record.typedReply(a) : false;
+        return {
+          seq: a.seq,
+          at: a.at,
+          closedAt: nowIso,
+          ask: a.ask,
+          ...(a.request ? { request: a.request } : {}),
+          outcome: record.outcome,
+          ...(record.answer ? { answer: clip(record.answer.trim(), 300) } : {}),
+          ...(a.askedBack ? { askedBack: a.askedBack } : {}),
+          ...(typed ? { typedReply: true } : {}),
+        };
+      });
       info.recentAsks = [...prev, ...added].slice(-RECENT_ASKS_KEPT);
     }
     this.store.putSession(info);

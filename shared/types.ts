@@ -3366,6 +3366,8 @@ export interface OpenAsk {
   request?: string;
   /** What happens once it is answered, as the orchestrator put it. */
   after?: string;
+  /** How many times the person typed a question back instead of clicking an option (w9238). */
+  askedBack?: number;
 }
 
 /** An ask_person question recently answered or closed (w9232, SessionInfo.recentAsks). */
@@ -3378,6 +3380,10 @@ export interface RecentAsk {
   outcome: 'answered' | 'closed';
   /** The person's chosen option/reply, or the reason it was closed. */
   answer?: string;
+  /** How many times the person typed a question back on this card before it closed (w9238). */
+  askedBack?: number;
+  /** True when the person typed a free-text reply instead of clicking one of the card's options (w9238). */
+  typedReply?: boolean;
 }
 
 export interface WorkPr {

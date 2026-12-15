@@ -89,16 +89,33 @@ export const questionsShape = (bare = false) => {
   };
   const words = d(`ONE plain question of at most ${CARD_QUESTION_CHARS} characters (its stills aside), readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).`);
   const label = d('A full-sentence answer in their voice, sent as their words; never just "Yes". Over 90 characters it is shortened and the full text goes in its description.');
-  const desc = d('One line: what it means.');
+  const desc = d('One line: what it changes and what it costs/saves (or "not measured"). Prefer structured changes + cost fields.');
+  const changes = d('Structured: what picking this option changes, in a few plain words (w9238).');
+  const cost = d('Structured: what it costs or saves with basis, or "not measured" / "no change" (w9238).');
   const rec = d('true on the ONE you recommend.');
+  const stillShape = z.object({
+    path: str(400, 1, d('Published portal path (/srv/fff/review/...) from publish_review.')),
+    look_at: str(200, 1, d('What to look at or compare in this still ("jagged vs smooth station edges").')),
+    sides: str(120, 0, d('Which side is which in a comparison ("left: off, right: 2x").')).optional(),
+  });
+  const stills = bare ? z.array(stillShape).optional() : z.array(stillShape).max(4).optional().describe('Structured stills/clips (<=4): portal assembles each into a captioned preview (w9238).');
   const options = z.array(
     z.object({
       label: str(LABEL_INPUT_CHARS, 1, label),
       description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+      changes: str(160, 0, changes).optional(),
+      cost: str(120, 0, cost).optional(),
+      stills,
       recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
     }),
   );
-  const asks = z.array(z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options: bare ? options : options.min(MIN_OPTIONS).max(MAX_OPTIONS) }));
+  const asks = z.array(
+    z.object({
+      question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words),
+      stills,
+      options: bare ? options : options.min(MIN_OPTIONS).max(MAX_OPTIONS),
+    }),
+  );
   return bare ? asks : asks.min(1).max(MAX_ASKS);
 };
 
