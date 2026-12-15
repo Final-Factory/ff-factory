@@ -3,10 +3,36 @@
  * stores them by their SHA-256 and never opens them; agents get a copy in an Inbox folder of their working folder.
  * Shared by the server, the machine daemon (which writes the copies there) and the page.
  */
+import { linkIdsInTree, type IdHastNode } from './idLinks.ts';
 import type { AttachmentRef, DeliveredAttachment } from './types.ts';
 
 /** An attachment id: "att_" and 12 lowercase letters or digits. What orchestrators pass on (attachments: [id]). */
 export const ATTACHMENT_ID = /^att_[a-z0-9]{12}$/;
+
+/**
+ * A portal attachment download path written in a Markdown link (`/api/attachments/<id>/download`, or with a cell prefix
+ * `/p/<project>/api/attachments/<id>/download`): extracts the attachment id so the renderer resolves it through the
+ * project's base-path helper instead of treating it as a local file path (w9241).
+ */
+export const ATTACHMENT_DOWNLOAD_PATH = /^(?:\/p\/[a-z0-9][a-z0-9-]{1,31})?\/api\/attachments\/(att_[a-z0-9]{12})\/download$/;
+
+/** The attachment id named by a portal download path in a Markdown link, or undefined for any other URL. */
+export function attachmentDownloadId(href: string | undefined): string | undefined {
+  if (!href) return undefined;
+  return ATTACHMENT_DOWNLOAD_PATH.exec(href.trim())?.[1];
+}
+
+/**
+ * Wrap bare attachment ids (`att_` + 12 lowercase letters/digits) in a rendered Markdown tree outside links and code
+ * into `<span data-att-id="…">` so the web UI renders each as a download chip with its name and size (w9241).
+ */
+export function linkAttachmentsInTree(tree: IdHastNode): void {
+  linkIdsInTree(tree, (token) =>
+    ATTACHMENT_ID.test(token)
+      ? { type: 'element', tagName: 'span', properties: { dataAttId: token }, children: [{ type: 'text', value: token }] }
+      : undefined,
+  );
+}
 
 /**
  * The default of config attachments.maxPerMessage (w3558, was a fixed 10): at most this many files per message, and
@@ -130,8 +156,8 @@ export function attachmentLine(a: DeliveredAttachment): string {
  */
 export function publishedAttachmentText(a: AttachmentRef, who: 'worker' | 'orchestrator'): string {
   const pass = who === 'worker'
-    ? `Pass it on by its id: put ${a.id} in your report (or answer), and your orchestrator or the dispatcher hands it to another worker with attachments: ["${a.id}"] (message_agent, start_agent or request_work). That worker gets its own copy in ${INBOX_DIR}/, on this computer or any machine. Never copy files between machines yourself (ssh, scp, shares).`
-    : `Hand it to a worker with attachments: ["${a.id}"] on message_agent, start_agent or request_work: it gets its own copy in ${INBOX_DIR}/, on this host or any machine.`;
+    ? `Pass it on by its id: put ${a.id} in your report (or answer), and your orchestrator or the dispatcher hands it to another worker with attachments: ["${a.id}"] (message_agent, start_agent or request_work). That worker gets its own copy in ${INBOX_DIR}/, on this computer or any machine. Never copy files between machines yourself (ssh, scp, shares). To hand a person a file in chat, write its bare id (${a.id}, no backticks or URL): the chat renders it as a download chip.`
+    : `Hand it to a worker with attachments: ["${a.id}"] on message_agent, start_agent or request_work: it gets its own copy in ${INBOX_DIR}/, on this host or any machine. To hand a person the file in chat, write its bare id (${a.id}, no backticks or URL): the chat renders it as a download chip.`;
   return `Published as attachment ${a.id}:\n${attachmentLine(a)}\n${pass}`;
 }
 

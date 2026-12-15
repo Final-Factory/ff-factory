@@ -3604,6 +3604,13 @@ button.react-chip:hover {
   text-decoration: none;
 }
 
+.md a.attach-chip {
+  color: var(--text);
+  text-decoration: none;
+  vertical-align: middle;
+  margin: 2px 2px;
+}
+
 .attach-chip:hover {
   border-color: var(--accent);
 }
