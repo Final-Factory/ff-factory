@@ -317,6 +317,8 @@ export interface CellInternalDeps {
    */
   route?: (body: unknown) => { status: number; body: unknown };
   routeReply?: (body: unknown) => { status: number; body: unknown };
+  /** w9232: POST /internal/person-asks, read-only open/recent ask_person cards and timers for a person in this cell. */
+  personAsks?: (body: unknown) => { status: number; body: unknown };
 }
 
 /**
@@ -375,6 +377,10 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/route-reply' && req.method === 'POST' && d.routeReply) {
     const r = d.routeReply(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/person-asks' && req.method === 'POST' && d.personAsks) {
+    const r = d.personAsks(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

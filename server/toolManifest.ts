@@ -52,6 +52,7 @@ export const TOOL_MANIFEST = {
   delete_memory: { group: 'core', kinds: [D, P] },
   restore_memory: { group: 'core', kinds: [D, P] },
   ask_person: { group: 'core', kinds: [P], always: [P] },
+  other_chat_asks: { group: 'core', kinds: [P] },
   close_question: { group: 'core', kinds: [P] },
   message_person: { group: 'core', kinds: [P], always: [P] },
   // ledger
