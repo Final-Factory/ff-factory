@@ -134,6 +134,7 @@ test('take (Windows, a port per slot): the local level alone, READ_WRITE at the 
     'export SCCACHE_CACHE_SIZE=10G',
     'export SCCACHE_LOCAL_RW_MODE=READ_WRITE',
     "export SCCACHE_BASEDIRS='/w/ffu-sandboxes/slot3/ffu;/w/cache/cargo'",
+    'export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH',
     'export SCCACHE_SERVER_PORT=4703',
     'export SCCACHE_IDLE_TIMEOUT=600',
     'export SCCACHE_ALLOW_INCREMENTAL=1',
@@ -238,7 +239,7 @@ const CONF_LINE = (tmp: string | undefined) => `export SCCACHE_CONF='${CONF_PATH
 test('take: a server that answers puts the WebDAV level in the slot\'s conf file (READ_ONLY too, writes failing quietly, the endpoint and key prefix of ci-actions\' rust-cache.sh) and exports SCCACHE_CONF, not the WebDAV variables', () => {
   const { out, probed, started, tmp } = lines({ env: { ...ENV, url: 'http://192.168.1.5:8791' } });
   assert.deepEqual(probed, ['http://192.168.1.5:8791'], 'one probe');
-  assert.deepEqual(out.slice(10).filter((l) => !l.startsWith('export CARGO_')), [
+  assert.deepEqual(out.slice(11).filter((l) => !l.startsWith('export CARGO_')), [
     CONF_LINE(tmp),
     'export SCCACHE_SKIP_CACHE_CHECK=true',
     'export SCCACHE_CACHE_READ_TIMEOUT_SECS=2',
@@ -299,7 +300,7 @@ test('take: a server that does not answer leaves the local level alone and says 
   let tries = 0;
   const { out, said, started, tmp } = lines({ env: { ...ENV, url: 'http://10.0.0.9:8791' }, probe: () => (tries++, false) });
   assert.equal(tries, 1);
-  assert.equal(out.length, 14, 'the local level\'s twelve, the cargo home remap (w8324) and SCCACHE_CONF');
+  assert.equal(out.length, 15, 'the local level\'s thirteen, the cargo home remap (w8324) and SCCACHE_CONF');
   assert.ok(out.includes(CONF_LINE(tmp)));
   assert.ok(!out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'the file says local only, so a server that a build\'s client starts later has no remote level either');
@@ -324,7 +325,7 @@ test('take: a slot with no port (an agent the daemon did not start) runs without
   assert.deepEqual(a.started, []);
   assert.match(a.said[0]!, /WARNING: slot3 has no compile cache server port/);
   assert.deepEqual(lines({ env: { sccache: ENV.sccache, dir: ENV.dir } }).out, [UNSET], 'no ports at all');
-  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 13, 'slot03 is slot 3');
+  assert.equal(lines({ slot: 'slot03', env: { ...ENV, ports: { '3': 4703 } } }).out.length, 14, 'slot03 is slot 3');
 });
 
 test('slotCacheEnv reads FF_SCCACHE_SLOT_PORTS: whole `n:port` pairs, anything else left out', () => {
@@ -352,7 +353,7 @@ test('take: a missing or unreadable cache folder, or a missing program, adds not
   assert.deepEqual(lines({ slot: 'other' }).out, [UNSET]);
   const dir = tmpDir('w7864-');
   assert.deepEqual(lines({ env: { ...ENV, dir: path.join(dir, 'missing') }, dirOk: undefined, sccacheOk: () => true }).out, [UNSET], 'the real folder check');
-  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 13);
+  assert.equal(lines({ env: { ...ENV, dir }, dirOk: undefined }).out.length, 14);
 });
 
 test('take on Windows: the base dirs are joined with ; and every path is written with forward slashes', () => {
@@ -360,7 +361,8 @@ test('take on Windows: the base dirs are joined with ; and every path is written
   assert.equal(out[0], "export RUSTC_WRAPPER='D:/ffw/tools/sccache-0.20.1/sccache.exe'");
   assert.equal(out[1], "export SCCACHE_DIR='D:/ffw/cache/sccache'");
   assert.equal(out[4], "export SCCACHE_BASEDIRS='D:/ffw/ffu-sandboxes/slot2/ffu;D:/ffw/cache/cargo'");
-  assert.equal(out[5], 'export SCCACHE_SERVER_PORT=4702');
+  assert.equal(out[5], 'export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH');
+  assert.equal(out[6], 'export SCCACHE_SERVER_PORT=4702');
 });
 
 /**
@@ -611,7 +613,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   assert.equal(starts.length, 2, 'once with the remote level, once without');
   assert.equal(starts[0]!.SCCACHE_CONF, starts[1]!.SCCACHE_CONF, 'the same file');
   assert.deepEqual(calls, ['stop port 4703', 'stop port 4703'], 'the server on the slot port is stopped before each try');
-  assert.equal(a.out.length, 14, 'the printed lines are the local level\'s, the cargo home remap (w8324) and the conf file\'s');
+  assert.equal(a.out.length, 15, 'the printed lines are the local level\'s, the cargo home remap (w8324) and the conf file\'s');
   assert.ok(!a.out.some((l) => /WEBDAV|MULTILEVEL|SKIP_CACHE_CHECK|READ_TIMEOUT/.test(l)));
   assert.equal(fs.readFileSync(path.join(a.tmp!, SLOT_CONF_FILE), 'utf8'), LOCAL_ONLY_CONF, 'what stays on disk is what the working server has: no remote level');
   assert.match(a.said.join(''), /compile cache server http:\/\/192\.168\.1\.5:8791 could not be used by this slot's sccache: this build uses the local compile cache only/);
@@ -627,7 +629,7 @@ test('take with a remote level: a server that is not this slot\'s with it is sto
   calls.length = 0;
   const c = lines({ env: web, stop, start: (_e, env) => !confRemote(env) });
   assert.deepEqual(calls, []);
-  assert.equal(c.out.length, 14);
+  assert.equal(c.out.length, 15);
   // no remote level, no second try
   starts.length = 0;
   lines({ stop, start: (_e, env) => (starts.push(env), false) });
