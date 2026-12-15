@@ -2,7 +2,7 @@ import { at, atOrHub, BASE, hub, isHubPath, onBaseChange, socketUrl } from './ba
 import { SOCKET_PING_MS } from '../../shared/types';
 import type { ModelListView, ModelTiers } from '../../shared/types';
 import type { AnyModelList, CatalogModel } from '../../shared/modelPriority';
-import { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict } from '../../shared/socketPolicy';
+import { SOCKET_CLOSE_RESTART, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict, socketWakeAction } from '../../shared/socketPolicy';
 import type {
   Report,
   ReportHit,
@@ -602,11 +602,18 @@ export function connectSocket(h: SocketHandlers): () => void {
       const wasOpen = opened;
       why = wasOpen ? 'closed' : 'error';
       lastCode = e.code;
-      if (wasOpen) lostAt = Date.now();
-      else {
+      if (wasOpen) {
+        lostAt = Date.now();
+        // w9264: planned portal restart (1012): reconnect on the fast schedule immediately.
+        if (e.code === SOCKET_CLOSE_RESTART) {
+          attempt = 0;
+          slow = 0;
+        }
+      } else {
         tries++;
-        // Refused at once (a portal down or restarting), not hung by a slow one: the slow waits start again (w7668).
-        slow = socketSlowAfterFailure(slow, Date.now() - startedAt);
+        // Refused at once (a portal down or restarting), or 1012 Service Restart: the slow waits start again (w7668, w9264).
+        slow = socketSlowAfterFailure(slow, Date.now() - startedAt, e.code);
+        if (e.code === SOCKET_CLOSE_RESTART) attempt = 0;
       }
       h.onStatus('closed');
       if (!wasOpen) {
@@ -694,15 +701,22 @@ export function connectSocket(h: SocketHandlers): () => void {
   // Reconnect promptly when a phone wakes up / the tab comes back: no socket, a silent one, or an attempt that hung.
   const wake = (e: Event) => {
     if (document.visibilityState !== 'visible' || stopped) return;
-    if (!ws) {
+    const state = !ws ? 'none' : ws.readyState === WebSocket.OPEN ? 'open' : ws.readyState === WebSocket.CONNECTING ? 'connecting' : 'none';
+    const action = socketWakeAction(state, e.type, verdict());
+    if (action === 'keep') return;
+    // w9264: waking a tab or regaining network never inherits a stale 40-60 s timeout or 15-45 s slow backoff.
+    slow = 0;
+    attempt = 0;
+    if (action === 'open') {
       if (e.type === 'online') why = 'online';
-      attempt = 0;
       open();
-      return;
+    } else if (action === 'abandon-stale') {
+      abandon(e.type === 'online' ? 'stale' : 'visible', true);
+    } else if (action === 'abandon-timeout') {
+      abandon('timeout', true);
+      // abandon('timeout') increments slow for background timeouts; keep fresh 10 s timeout for the wake attempt.
+      slow = 0;
     }
-    const v = verdict();
-    if (v === 'stale') abandon(e.type === 'online' ? 'stale' : 'visible', true);
-    else if (v === 'timeout') abandon('timeout', true);
   };
   document.addEventListener('visibilitychange', wake);
   window.addEventListener('online', wake);
