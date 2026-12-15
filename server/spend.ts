@@ -447,6 +447,8 @@ export class SpendStore {
   private readonly now: () => number;
   /** w2653: where each live turn is appended, one file per UTC month. */
   readonly turnDir: string;
+  /** w9226: incremental per-month byte-offset cache for readCalibrationTurns so buildReport never re-parses the full turn log. */
+  private readonly calCache = new Map<string, { offset: number; turns: CalibrationTurn[] }>();
 
   constructor(dataDir: string, ctx: SpendContext) {
     this.ctx = ctx;
@@ -749,34 +751,79 @@ export class SpendStore {
       return out;
     }
     const sinceMonth = new Date(sinceMs).toISOString().slice(0, 7);
+    for (const key of this.calCache.keys()) {
+      if (key.slice(0, 7) < sinceMonth) this.calCache.delete(key);
+    }
     for (const f of files) {
       if (f.slice(0, 7) < sinceMonth) continue;
-      let text = '';
+      const fullPath = path.join(this.turnDir, f);
+      let stat: fs.Stats;
       try {
-        text = fs.readFileSync(path.join(this.turnDir, f), 'utf8');
+        stat = fs.statSync(fullPath);
       } catch {
         continue;
       }
-      for (const line of text.split('\n')) {
-        if (!line) continue;
+      let entry = this.calCache.get(f);
+      if (!entry || stat.size < entry.offset) {
+        entry = { offset: 0, turns: [] };
+        this.calCache.set(f, entry);
+      }
+      if (stat.size > entry.offset) {
+        const toRead = stat.size - entry.offset;
+        const buf = Buffer.allocUnsafe(toRead);
+        let bytesRead = 0;
+        let fd: number | undefined;
         try {
-          const t = JSON.parse(line) as TurnLine;
-          if (t.fix) continue;
-          const atMs = Date.parse(t.at);
-          if (!Number.isFinite(atMs) || atMs < sinceMs) continue;
-          const acct = t.acct ?? '';
-          if (t.gem && t.gem.turns > 0) {
-            const units = gemEffectiveTokens(t.gem);
-            if (units > 0) out.push({ atMs, account: acct, provider: 'gemini', units });
-          } else {
-            const claudeUsd = Object.entries(t.models)
-              .filter(([m]) => engineOfModel(m) !== 'gemini')
-              .reduce((a, [, v]) => a + (v.usd ?? 0), 0);
-            if (claudeUsd > 0) out.push({ atMs, account: acct, provider: 'claude', units: claudeUsd });
+          fd = fs.openSync(fullPath, 'r');
+          while (bytesRead < toRead) {
+            const n = fs.readSync(fd, buf, bytesRead, toRead - bytesRead, entry.offset + bytesRead);
+            if (n <= 0) break;
+            bytesRead += n;
           }
         } catch {
-          /* a torn line */
+          bytesRead = 0;
+        } finally {
+          if (fd !== undefined) {
+            try {
+              fs.closeSync(fd);
+            } catch {
+              /* ignore */
+            }
+          }
         }
+        if (bytesRead > 0) {
+          const slice = buf.subarray(0, bytesRead);
+          const lastNl = slice.lastIndexOf(0x0a);
+          const parseLen = lastNl >= 0 ? lastNl + 1 : 0;
+          if (parseLen > 0) {
+            const text = slice.subarray(0, parseLen).toString('utf8');
+            for (const line of text.split('\n')) {
+              if (!line) continue;
+              try {
+                const t = JSON.parse(line) as TurnLine;
+                if (t.fix) continue;
+                const atMs = Date.parse(t.at);
+                if (!Number.isFinite(atMs)) continue;
+                const acct = t.acct ?? '';
+                if (t.gem && t.gem.turns > 0) {
+                  const units = gemEffectiveTokens(t.gem);
+                  if (units > 0) entry.turns.push({ atMs, account: acct, provider: 'gemini', units });
+                } else {
+                  const claudeUsd = Object.entries(t.models)
+                    .filter(([m]) => engineOfModel(m) !== 'gemini')
+                    .reduce((a, [, v]) => a + (v.usd ?? 0), 0);
+                  if (claudeUsd > 0) entry.turns.push({ atMs, account: acct, provider: 'claude', units: claudeUsd });
+                }
+              } catch {
+                /* a torn line */
+              }
+            }
+            entry.offset += parseLen;
+          }
+        }
+      }
+      for (const t of entry.turns) {
+        if (t.atMs >= sinceMs) out.push(t);
       }
     }
     return out;
@@ -1804,7 +1851,18 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     });
     phases = { fleet, machines: machines.sort((a, b) => phaseSum(b) - phaseSum(a)), requests };
   }
-  const gemini = geminiInWindow(spend, sinceDay, untilDay, o.agySignIn, o.planQuota, o.top ?? 15);
+  // w9226: memoize planQuota per (provider, account) within a single report build so we never repeat calibration per session/request.
+  const planQuotaCache = new Map<string, ReturnType<NonNullable<ReportOptions['planQuota']>>>();
+  const planQuota: ReportOptions['planQuota'] = o.planQuota
+    ? (account, provider) => {
+        const k = `${provider}\0${account}`;
+        if (planQuotaCache.has(k)) return planQuotaCache.get(k);
+        const v = o.planQuota!(account, provider);
+        planQuotaCache.set(k, v);
+        return v;
+      }
+    : undefined;
+  const gemini = geminiInWindow(spend, sinceDay, untilDay, o.agySignIn, planQuota, o.top ?? 15);
 
   // w9226: unified breakdowns across all models (Claude + Gemini): by role, by person, by project, and by plan/account.
   const ROLE_LABELS: Record<SpendRole, string> = {
@@ -1843,7 +1901,7 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     const e = ensureRole(s.role);
     e.gem = addGemUse(e.gem, g.total);
     for (const [acct, u] of Object.entries(g.byAccount)) {
-      const q = o.planQuota?.(acct, 'gemini');
+      const q = planQuota?.(acct, 'gemini');
       const unit = q?.calibration?.unitsPerWeeklyPct;
       if (unit && unit > 0) {
         e.geminiWeeklyPct += gemEffectiveTokens(u) / unit;
@@ -1857,7 +1915,7 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
   let totalCalibratedClaudeUsd = 0;
   let totalCalibratedClaudePct = 0;
   for (const a of claudeAccounts) {
-    const q = o.planQuota?.(a.account, 'claude');
+    const q = planQuota?.(a.account, 'claude');
     const cal = q?.calibration;
     const wPct = cal?.unitsPerWeeklyPct && cal.unitsPerWeeklyPct > 0 ? a.usd / cal.unitsPerWeeklyPct : undefined;
     const fPct = cal?.unitsPerFiveHourPct && cal.unitsPerFiveHourPct > 0 ? a.usd / cal.unitsPerFiveHourPct : undefined;
@@ -1882,7 +1940,7 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     });
   }
   for (const a of gemini?.bySignIn ?? []) {
-    const q = o.planQuota?.(a.account, 'gemini');
+    const q = planQuota?.(a.account, 'gemini');
     const cal = q?.calibration;
     const eff = gemEffectiveTokens(a);
     const wPct = cal?.unitsPerWeeklyPct && cal.unitsPerWeeklyPct > 0 ? eff / cal.unitsPerWeeklyPct : undefined;

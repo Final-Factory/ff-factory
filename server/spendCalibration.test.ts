@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { decodeGenMetadataRow, readAgyGenMaxIdx, readAgyGenMetadata } from './agyQuery.ts';
@@ -276,4 +277,66 @@ test('w9226: unified spend_report breaks down by role, plan, person, project, an
   assert.ok((gOld.total.out ?? 0) > 0, 'output tokens estimated from assistant + tool_use chars');
   assert.equal(gOld.total.estTurns, 1, 'backfilled turn labelled estimated');
   assert.deepEqual(Object.keys(gOld.byAccount), [oldWorker.ranAs], 'resolved Antigravity sign-in label instead of sign-in not recorded');
+});
+
+test('w9226: buildReport memoizes planQuota per (provider, account) and readCalibrationTurns caches incrementally', () => {
+  const T0 = Date.parse('2026-12-14T10:00:00Z');
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const NEON = 'gemini-4-neon';
+  const OPUS = 'claude-opus-5-5';
+  const tok = (o: Partial<ModelTok[string]>) => ({ ...zeroTok(), ...o });
+  const w1 = { id: 'w1', title: 'req 1', brief: '', priority: 'normal', keys: [], status: 'active', createdAt: iso(T0), updatedAt: iso(T0), sessionIds: ['s1', 's2'], links: {}, overlaps: [], asks: 0, log: [] } as unknown as WorkItem;
+  const s1 = { id: 's1', kind: 'worker', title: 's1', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON, ranAs: 'agy-ben' } as unknown as SessionInfo;
+  const s2 = { id: 's2', kind: 'worker', title: 's2', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON, ranAs: 'agy-ben' } as unknown as SessionInfo;
+  const s3 = { id: 's3', kind: 'worker', title: 's3', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: OPUS, ranAs: 'vault-ben-1' } as unknown as SessionInfo;
+  const spend = new SpendStore(tmpDir('spend-calcache-'), {
+    work: () => [w1],
+    session: (id) => [s1, s2, s3].find((s) => s.id === id),
+    priorResults: () => 1,
+    now: () => T0 + 3_600_000,
+  });
+
+  const gemTurn: TurnUsage = {
+    cum: { [NEON]: tok({ in: 10_000, cr: 50_000, out: 1_000, usd: 0 }) },
+    main: { in: 10_000, cr: 50_000, out: 1_000, cw: 0 },
+    agySource: 'measured',
+    agyCalls: 2,
+    account: 'agy-ben',
+  };
+  spend.observe('s1', { seq: 1, t: iso(T0 + 1000), kind: 'user', text: '[about w1]', from: 'orchestrator' });
+  spend.observe('s1', { seq: 2, t: iso(T0 + 2000), kind: 'result', ok: true, text: 'ok', costUsd: 0, turns: 2, durationMs: 1000, usage: gemTurn });
+  spend.observe('s2', { seq: 3, t: iso(T0 + 3000), kind: 'user', text: '[about w1]', from: 'orchestrator' });
+  spend.observe('s2', { seq: 4, t: iso(T0 + 4000), kind: 'result', ok: true, text: 'ok', costUsd: 0, turns: 2, durationMs: 1000, usage: gemTurn });
+
+  // Incremental readCalibrationTurns: first read parses 2 turns
+  const first = spend.readCalibrationTurns(T0);
+  assert.equal(first.length, 2);
+  assert.equal(first.every((t) => t.provider === 'gemini'), true);
+
+  // Append a Claude turn; second read picks up only the new turn and returns 3 total
+  spend.observe('s3', { seq: 5, t: iso(T0 + 5000), kind: 'user', text: '[about w1]', from: 'orchestrator' });
+  spend.observe('s3', { seq: 6, t: iso(T0 + 6000), kind: 'result', ok: true, text: 'ok', costUsd: 2.5, turns: 1, durationMs: 1000, usage: { cum: { [OPUS]: tok({ in: 1000, out: 500, usd: 2.5 }) }, account: 'vault-ben-1' } });
+  const second = spend.readCalibrationTurns(T0);
+  assert.equal(second.length, 3);
+  assert.equal(second.filter((t) => t.provider === 'claude').length, 1);
+
+  // Truncating/rewriting the turn log resets the cached offset safely
+  const logFile = path.join(spend.turnDir, '2026-12.jsonl');
+  const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n');
+  fs.writeFileSync(logFile, `${lines[0]}\n`, 'utf8');
+  const afterTrunc = spend.readCalibrationTurns(T0);
+  assert.equal(afterTrunc.length, 1);
+
+  // buildReport calls planQuota at most once per unique (provider, account) despite multiple sessions/requests
+  const calls = new Map<string, number>();
+  buildReport(spend, T0 + 3_600_000, {
+    planQuota: (acct, provider) => {
+      const k = `${provider}:${acct}`;
+      calls.set(k, (calls.get(k) ?? 0) + 1);
+      return { label: acct, weeklyPct: 10, calibration: { unitsPerWeeklyPct: 100_000, weeklyStretches: 1, fiveHourStretches: 0, method: 'stretches' } };
+    },
+  });
+  for (const [k, n] of calls) {
+    assert.equal(n, 1, `expected planQuota(${k}) called once per buildReport, got ${n}`);
+  }
 });
