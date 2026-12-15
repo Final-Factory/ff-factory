@@ -31,7 +31,7 @@ export type IconName =
   | 'menu' | 'plus' | 'send' | 'stop' | 'trash' | 'copy' | 'check' | 'x' | 'chevron' | 'back'
   | 'expand' | 'play' | 'power' | 'log' | 'refresh' | 'bell' | 'chat' | 'branch' | 'folder' | 'bot' | 'logout'
   | 'clock' | 'pause' | 'edit' | 'wallet' | 'image' | 'download' | 'paperclip' | 'bellOff' | 'search' | 'mic' | 'wave' | 'more'
-  | 'pulse' | 'alert' | 'inbox' | 'info' | 'tools' | 'arrowDown' | 'bulb' | 'settings' | 'monitor' | 'file' | 'camera' | 'reply' | 'smile';
+  | 'pulse' | 'alert' | 'inbox' | 'info' | 'tools' | 'arrowDown' | 'bulb' | 'settings' | 'monitor' | 'file' | 'camera' | 'reply' | 'smile' | 'external';
 
 const PATHS: Record<IconName, ReactNode> = {
   pulse: <path d="M3 12h4l2.5-6 4 12 2.5-6H21" />,
@@ -62,6 +62,7 @@ const PATHS: Record<IconName, ReactNode> = {
   ),
   tools: <path d="M14.7 6.3a4 4 0 0 0-5.4 5.1L4.5 16.2a1.8 1.8 0 0 0 2.5 2.5l4.8-4.8a4 4 0 0 0 5.1-5.4l-2.4 2.4-2.1-.4-.4-2.1z" />,
   arrowDown: <path d="M12 5v14M6.5 13.5L12 19l5.5-5.5" />,
+  external: <path d="M14 4h6v6M10 14L20 4M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />,
   bulb: <path d="M9.5 18h5M10.5 21h3M12 3.5a5.5 5.5 0 0 0-3.3 9.9c.6.5.9 1.1.9 1.9V16h4.8v-.7c0-.8.3-1.4.9-1.9A5.5 5.5 0 0 0 12 3.5z" />,
   settings: (
     <>

@@ -1,8 +1,22 @@
-// FF Factory service worker: Web Push notifications (server/notify.ts). No offline caching: the app
-// is live data over a WebSocket, and a stale cached shell would only confuse.
+// FF Factory service worker: Web Push notifications (server/notify.ts) and minimal offline app-shell caching (w9248).
+// Only the static HTML shell and static assets (/assets/*, icons, manifest) are cached so the page can load and offer
+// the LAN fallback link when the Tailscale address is unreachable. API responses, WebSockets and private data are NEVER cached.
+
+const SHELL_CACHE = 'ffsb-shell-v1';
+const STATIC_SHELL_FILES = new Set(['/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/voice-tap.js']);
 
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (e) =>
+  e.waitUntil(
+    (async () => {
+      if (typeof caches !== 'undefined') {
+        const names = await caches.keys();
+        await Promise.all(names.filter((n) => n.startsWith('ffsb-shell-') && n !== SHELL_CACHE).map((n) => caches.delete(n)));
+      }
+      await self.clients.claim();
+    })(),
+  ),
+);
 
 // w8913: the project page a notification belongs to, `/` (Final Factory's) or `/p/<id>/` (web/src/base.ts PAGE_PATH); any
 // other value opens Final Factory's. A page's project is its path's `/p/<id>` ('' for Final Factory's).
@@ -12,6 +26,92 @@ const baseOf = (pathname) => {
   const m = CELL_PATH.exec(pathname);
   return m ? `/p/${m[1]}` : '';
 };
+
+const isShellNav = (pathname) => pathname === '/' || pathname === '/index.html' || /^\/p\/[a-z0-9][a-z0-9-]{1,31}\/?$/.test(pathname);
+const shellKey = (pathname) => (pathname === '/index.html' ? '/' : /^\/p\/[a-z0-9][a-z0-9-]{1,31}$/.test(pathname) ? `${pathname}/` : pathname);
+const isHtml = (res) => (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('content-type') || '').includes('text/html') : false);
+
+async function matchShell(cache, key) {
+  return (await cache.match(key)) || (key !== '/' ? await cache.match('/') : undefined);
+}
+
+async function networkFirstShell(req, key) {
+  const cache = typeof caches !== 'undefined' ? await caches.open(SHELL_CACHE) : undefined;
+  try {
+    const res = await fetch(req);
+    if (cache && res && res.ok && isHtml(res)) {
+      void cache.put(key, res.clone()).catch(() => {});
+    }
+    if (cache && res && (res.status === 502 || res.status === 503 || res.status === 504)) {
+      const hit = await matchShell(cache, key);
+      if (hit) return hit;
+    }
+    return res;
+  } catch (err) {
+    if (cache) {
+      const hit = await matchShell(cache, key);
+      if (hit) return hit;
+    }
+    throw err;
+  }
+}
+
+async function cacheFirstAsset(req) {
+  const cache = typeof caches !== 'undefined' ? await caches.open(SHELL_CACHE) : undefined;
+  if (cache) {
+    const hit = await cache.match(req);
+    if (hit) return hit;
+  }
+  const res = await fetch(req);
+  if (cache && res && res.ok) {
+    void cache.put(req, res.clone()).catch(() => {});
+  }
+  return res;
+}
+
+async function networkFirstStatic(req) {
+  const cache = typeof caches !== 'undefined' ? await caches.open(SHELL_CACHE) : undefined;
+  try {
+    const res = await fetch(req);
+    if (cache && res && res.ok) {
+      void cache.put(req, res.clone()).catch(() => {});
+    }
+    return res;
+  } catch (err) {
+    if (cache) {
+      const hit = await cache.match(req);
+      if (hit) return hit;
+    }
+    throw err;
+  }
+}
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (!req || req.method !== 'GET') return;
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+  if (url.origin !== self.location.origin) return;
+  // Never intercept or cache API calls, WebSockets, live streams, login or internal endpoints.
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws') || url.pathname.startsWith('/live/') || url.pathname.startsWith('/internal/') || url.pathname === '/mcp') {
+    return;
+  }
+  if (req.mode === 'navigate' && isShellNav(url.pathname)) {
+    event.respondWith(networkFirstShell(req, shellKey(url.pathname)));
+    return;
+  }
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(cacheFirstAsset(req));
+    return;
+  }
+  if (STATIC_SHELL_FILES.has(url.pathname)) {
+    event.respondWith(networkFirstStatic(req));
+  }
+});
 
 // "Turn off" on this device (web/src/notify.ts) leaves this flag in the Cache API, the one store a worker and the page
 // share; the push service should have no subscription left, but a push that still arrives is dropped here.
