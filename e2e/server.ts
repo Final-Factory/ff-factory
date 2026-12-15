@@ -198,7 +198,7 @@ fs.writeFileSync(
       // Worker updates reach people's own orchestrators (docs/orchestrators.md; e2e/orchestrators.spec.ts).
       // Automatic compaction (w535) only when a test asks for it ("#ctx 950000"): the fake's context grows 5k a message.
       // It checks 200 ms after a turn's end, not 2 s: another test's turn ending meanwhile puts the check off again.
-      orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true, compactAtTokens: 900_000, compactAtTurnUsd: 0, compactSettleMs: 200 },
+      orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true, compactAtTokens: 900_000, compactAtTurnUsd: 0, compactSettleMs: 200, autoDispatch: 'shadow' },
       worker: { permissionMode: 'bypassPermissions', effort: 'low' },
       voice: { enabled: false, autoInstall: false, tts: false },
       // The live view (w1398, e2e/live.spec.ts): on here, with a stand-in game in the machine "pc" (server/testLiveGame.ts).
