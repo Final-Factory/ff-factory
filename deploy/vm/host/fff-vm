@@ -446,6 +446,9 @@ cmd_status() {
   echo "  autostart: $(v dominfo "$VM_NAME" 2>/dev/null | awk '/^Autostart:/ {print $2}'); QEMU process age: $(qemu_age) s, since the guest's last boot: $(boot_age) s"
   echo "  guest agent: $(agent_ok && echo answers || echo 'no answer')"
   echo "  portal http://$NET_VM_IP:$PORTAL_PORT/api/health: $(curl -fsS -m 10 "http://$NET_VM_IP:$PORTAL_PORT/api/health" 2>/dev/null || echo 'no answer')"
+  if [ -n "${LAN_PROXY_BIND:-}" ]; then
+    echo "  lan-proxy: https://$LAN_PROXY_BIND:$LAN_PROXY_PORT (unit $(systemctl is-active fff-vm-lan-proxy.service 2>/dev/null || true), allow ${LAN_PROXY_ALLOW:-auto} on ${LAN_PROXY_IFACE:-auto})"
+  fi
   echo "  firewall table inet fff_vm: $(firewall_ok && echo loaded || echo MISSING)"
   echo "  network $NET_NAME: $(v net-info "$NET_NAME" 2>/dev/null | awk '/^Active:/ {print "active " $2}')"
   ws=$(paste -sd' ' "$WATCH_STATE" 2>/dev/null || true)

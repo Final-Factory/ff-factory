@@ -523,6 +523,29 @@ if printf '%s' "$out" | matches 'ci-dummy'; then fail "fffctl migrate printed th
 g 'test ! -e /srv/fff/migrate/dry-run.json' || fail "fffctl migrate --key changed something"
 echo "ok: fffctl migrate runs in the guest: it says when BEAST cannot be reached, with the key line to authorize"
 
+step "optional LAN HTTPS proxy (w9237): bind, TLS, auth, non-root blocked"
+printf 'LAN_PROXY_BIND=%s\nLAN_PROXY_PORT=18790\n' "$lan" >>/etc/fff-vm/fff-vm.conf
+deploy/vm/host/install.sh --host-only --yes
+systemctl is-active --quiet fff-vm-lan-proxy.service || fail "fff-vm-lan-proxy.service is not active"
+systemctl is-enabled --quiet fff-vm-lan-proxy.service || fail "fff-vm-lan-proxy.service is not enabled"
+lan_ss=$(ss -Hltn "sport = :18790")
+printf '%s\n' "$lan_ss" | matches -F "$lan:18790" || fail "LAN proxy not bound to $lan:18790: $lan_ss"
+if printf '%s\n' "$lan_ss" | matches -E '(0\.0\.0\.0|\*|\[::\]):18790'; then fail "LAN proxy bound to wildcard: $lan_ss"; fi
+openssl x509 -in /etc/fff-vm/lan-tls/cert.pem -noout -ext subjectAltName | matches -F "IP Address:$lan" || fail "LAN proxy cert missing SAN IP:$lan"
+lan_hdr=$(curl -fsSk -D - -o /tmp/lan-index.html "https://$lan:18790/")
+printf '%s\n' "$lan_hdr" | matches -i '^strict-transport-security:' || fail "LAN proxy response missing HSTS header"
+printf '%s\n' "$lan_hdr" | matches -iF "$lan:18790" || fail "LAN proxy CSP missing Host $lan:18790"
+curl -fsSk "https://$lan:18790/api/health" | matches '"ok":true' || fail "LAN proxy /api/health failed"
+lan_me=$(curl -sk -o /dev/null -w '%{http_code}' "https://$lan:18790/api/me")
+[ "$lan_me" = 401 ] || fail "LAN proxy /api/me unauthenticated returned $lan_me, want 401"
+lan_state=$(curl -sk -o /dev/null -w '%{http_code}' "https://$lan:18790/api/state")
+[ "$lan_state" = 401 ] || fail "LAN proxy /api/state unauthenticated returned $lan_state, want 401"
+runuser -u nobody -- timeout 5 bash -c "</dev/tcp/$lan/18790" && fail "a non-root host account reached the LAN proxy"
+g "timeout 5 bash -c '</dev/tcp/$lan/18790'" && fail "the VM reached the host LAN proxy"
+nft list table inet fff_vm | matches 'LAN proxy from allowed LAN subnet' || fail "LAN proxy nftables rule missing"
+/usr/local/sbin/fff-vm status | matches -F "https://$lan:18790" || fail "fff-vm status missing lan-proxy line"
+echo "ok: LAN HTTPS proxy serves https://$lan:18790 (TLS SAN, HSTS, CSP, 401 unauth, non-root and VM blocked)"
+
 step "the orchestration worker (w597): its account, its capped scratch, its socket, its two sudo rights, its launcher"
 g 'id fff-ops' | matches 'fff-ops' || fail "no fff-ops account"
 g 'sudo passwd -S fff-ops' | matches ' L ' || fail "fff-ops has a usable password"
@@ -1152,7 +1175,7 @@ deploy/vm/host/uninstall.sh --delete-disk
 ! virsh dominfo $VM >/dev/null 2>&1 || fail "the domain is still defined"
 ! virsh net-info fff-isolated >/dev/null 2>&1 || fail "the network is still defined"
 ! nft list table inet fff_vm >/dev/null 2>&1 || fail "the firewall table is still loaded"
-if [ -e /usr/local/sbin/fff-vm ] || [ -e /etc/systemd/system/fff-vm-watch.timer ]; then fail "files left"; fi
+if [ -e /usr/local/sbin/fff-vm ] || [ -e /etc/systemd/system/fff-vm-watch.timer ] || [ -e /etc/systemd/system/fff-vm-lan-proxy.service ]; then fail "files left"; fi
 echo "libvirt default network autostart after uninstall: $(virsh net-info default 2>/dev/null | awk '/^Autostart:/ {print $2}')"
 echo
 echo "ALL PASSED ($MODE)"
