@@ -160,3 +160,17 @@ test('w8993: the hub lets anyone signed in use its voice, with no Final Factory 
   }
   for (const p of ['/api/voices', '/api/voice/other', '/api/state']) assert.ok(!voiceOpenWithoutProject(p, false), p);
 });
+
+test('w9241: attachment download and metadata URLs carry the project cell prefix on cell tabs and in All projects chat', () => {
+  setBase('/');
+  assert.equal(base.at('/api/attachments/att_4jzi7uujice4/download'), '/api/attachments/att_4jzi7uujice4/download');
+  assert.equal(base.projectApi('', '/attachments/att_4jzi7uujice4/download'), '/api/attachments/att_4jzi7uujice4/download');
+  assert.equal(base.projectApi('/p/wingman', '/attachments/att_4jzi7uujice4/download'), '/p/wingman/api/attachments/att_4jzi7uujice4/download');
+  setBase('/p/wingman/');
+  try {
+    assert.equal(base.at('/api/attachments/att_4jzi7uujice4/download'), '/p/wingman/api/attachments/att_4jzi7uujice4/download');
+    assert.equal(base.at('/api/attachments/att_4jzi7uujice4'), '/p/wingman/api/attachments/att_4jzi7uujice4');
+  } finally {
+    setBase('/');
+  }
+});

@@ -7,7 +7,8 @@ import { tmpDir } from './testTmp.ts';
 import { execFileSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { AttachmentError, AttachmentStore, attachmentForMachine, downloadDisposition, machineAttachment, prepareInbox, publicRef, publishableFile, publishedFilesBlock, uploadForMachine, pairPlayerIds } from './attachments.ts';
-import { attachmentBlock, attachmentKind, attachmentName, fmtBytes, inboxName } from '../shared/attachments.ts';
+import { attachmentBlock, attachmentDownloadId, attachmentKind, attachmentName, fmtBytes, inboxName, linkAttachmentsInTree } from '../shared/attachments.ts';
+import type { IdHastNode } from '../shared/idLinks.ts';
 
 /**
  * The attachment store (docs/attachments.md): chunked uploads that resume, content-addressed files, the size cap,
@@ -381,4 +382,51 @@ test('w4613 (w4622): a packed player an open pair run names is kept however long
   store.prune();
   assert.equal(store.get(held.id), undefined, 'once its run closes');
   assert.throws(() => store.resolve(['att_k2m9x0q7p3a1']), /a packed game player once no open pair run names it/);
+});
+
+test('w9241: attachmentDownloadId extracts ids from portal download paths and ignores other URLs and local paths', () => {
+  assert.equal(attachmentDownloadId('/api/attachments/att_4jzi7uujice4/download'), 'att_4jzi7uujice4');
+  assert.equal(attachmentDownloadId('  /api/attachments/att_cqkhkytyqt6d/download  '), 'att_cqkhkytyqt6d');
+  assert.equal(attachmentDownloadId('/p/wingman/api/attachments/att_4jzi7uujice4/download'), 'att_4jzi7uujice4');
+  for (const other of [
+    undefined,
+    '',
+    '/Users/ben/file.txt',
+    '/api/attachments/att_4jzi7uujice4',
+    '/api/attachments/att_short/download',
+    '/api/attachments/ATT_4JZI7UUJICE4/download',
+    '/api/attachments/att_4jzi7uujice4/download?x=1',
+    'https://example.com/api/attachments/att_4jzi7uujice4/download',
+    '/p/Bad_Id/api/attachments/att_4jzi7uujice4/download',
+  ]) {
+    assert.equal(attachmentDownloadId(other), undefined, String(other));
+  }
+});
+
+test('w9241: linkAttachmentsInTree wraps bare att_ ids outside links and code without touching paths or inline code', () => {
+  const tree: IdHastNode = {
+    type: 'root',
+    children: [
+      {
+        type: 'element',
+        tagName: 'p',
+        children: [
+          { type: 'text', value: 'Download att_4jzi7uujice4 or (att_cqkhkytyqt6d). Not /api/attachments/att_4jzi7uujice4/download or Inbox/att_4jzi7uujice4-a.md or att_short. ' },
+          { type: 'element', tagName: 'code', children: [{ type: 'text', value: 'att_4jzi7uujice4' }] },
+          { type: 'text', value: ' ' },
+          { type: 'element', tagName: 'a', properties: { href: '/api/attachments/att_4jzi7uujice4/download' }, children: [{ type: 'text', value: 'att_4jzi7uujice4' }] },
+        ],
+      },
+      { type: 'element', tagName: 'pre', children: [{ type: 'element', tagName: 'code', children: [{ type: 'text', value: 'att_4jzi7uujice4' }] }] },
+    ],
+  };
+  const attIds = (n: IdHastNode): string[] => [
+    ...(n.properties?.dataAttId ? [String(n.properties.dataAttId)] : []),
+    ...(n.children ?? []).flatMap(attIds),
+  ];
+  linkAttachmentsInTree(tree);
+  assert.deepEqual(attIds(tree), ['att_4jzi7uujice4', 'att_cqkhkytyqt6d']);
+  const p = tree.children![0];
+  assert.equal(p.children!.find((c) => c.tagName === 'code')!.children!.length, 1, 'inline code untouched');
+  assert.equal(p.children!.find((c) => c.tagName === 'a')!.children!.length, 1, 'existing link untouched');
 });

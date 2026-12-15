@@ -17,6 +17,7 @@ import { fmtClock, fmtDay, href } from '../util';
 import { AnsweredQuotes } from './AnsweredQuotes';
 import { Composer, type ComposerMessage, type ComposerTarget } from './Composer';
 import { ImageStrip, MentionedImages } from './Images';
+import { AttachmentBase } from './Attachments';
 import { IdLinkScopeContext, type IdLinkScope } from './IdLink';
 import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
@@ -478,9 +479,11 @@ function MasterChat({ projects, known, reading, onAnswer }: { projects: MasterPr
                       <span>{fmtDay(l.at, now)}</span>
                     </div>
                   )}
-                  <IdLinkScopeContext.Provider value={scopes.get(p.id)}>
-                    <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} link={links.get(k)} onAnswer={onAnswer} />
-                  </IdLinkScopeContext.Provider>
+                  <AttachmentBase.Provider value={p.base}>
+                    <IdLinkScopeContext.Provider value={scopes.get(p.id)}>
+                      <MasterLine l={l} pid={p.id} pname={p.name} base={p.base} sid={p.orchestrator?.id ?? ''} head={head} onReply={reply} link={links.get(k)} onAnswer={onAnswer} />
+                    </IdLinkScopeContext.Provider>
+                  </AttachmentBase.Provider>
                 </Fragment>
               );
             })}
