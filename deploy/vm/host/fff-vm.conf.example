@@ -49,6 +49,18 @@ DEFAULT_NET_ACTION=auto
 # ---------------------------------------------------------------- the portal inside
 PORTAL_PORT=8790
 
+# ---------------------------------------------------------------- optional LAN HTTPS proxy (w9237)
+# Expose the portal on a LAN address and unused high port on this host, over HTTPS (self-signed cert with SAN in
+# /etc/fff-vm/lan-tls/), strictly LAN-only via table inet fff_vm. Empty LAN_PROXY_BIND (the default) leaves it off
+# and opens no port on the host.
+LAN_PROXY_BIND=
+LAN_PROXY_PORT=18790
+# LAN CIDR allowed to reach LAN_PROXY_BIND:LAN_PROXY_PORT. Empty: auto-detected from the connected route of
+# LAN_PROXY_BIND's interface (e.g. 192.168.48.0/20).
+LAN_PROXY_ALLOW=
+# Host interface carrying LAN_PROXY_BIND. Empty: auto-detected from `ip -4 -o addr show`.
+LAN_PROXY_IFACE=
+
 # ---------------------------------------------------------------- hang detection (fff-vm-watch.timer)
 WATCH_INTERVAL_SEC=60
 # A check fails when the guest agent does not answer AND the portal's /api/health does not either.

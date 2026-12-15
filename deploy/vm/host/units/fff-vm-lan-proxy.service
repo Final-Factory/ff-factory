@@ -1,0 +1,25 @@
+[Unit]
+Description=fff-vm: LAN-only HTTPS reverse proxy to the FF Factory portal VM (w9237)
+Documentation=https://github.com/Final-Factory/ff-factory/blob/main/docs/portal-on-ffbox-host.md
+After=network-online.target fff-vm-firewall.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=fff-lan-proxy
+Group=fff-lan-proxy
+ExecStartPre=/usr/sbin/haproxy -c -q -f /etc/fff-vm/lan-proxy.cfg
+ExecStart=/usr/sbin/haproxy -db -f /etc/fff-vm/lan-proxy.cfg
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

@@ -91,6 +91,8 @@ if [ "$units" = 1 ]; then
   tmp=$(mktemp -d)
   id fff-ops >/dev/null 2>&1 || useradd --system --user-group fff-ops
   id fff-agent >/dev/null 2>&1 || useradd --system --user-group fff-agent
+  id fff-lan-proxy >/dev/null 2>&1 || useradd --system --user-group fff-lan-proxy
+  [ -x /usr/sbin/haproxy ] || apt-get install -y -q --no-install-recommends haproxy >/dev/null
   # verify instantiates a template as test_instance: fff-cell@.service's User=fff-%i is then fff-test_instance (w8913).
   id fff-test_instance >/dev/null 2>&1 || useradd --system --user-group fff-test_instance
   # The e2e cell's agents' units (fff-cell agent-units e2e-cell, w8913 S2c): its socket's owner and its agents' account.

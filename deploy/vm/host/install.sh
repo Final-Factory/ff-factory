@@ -171,11 +171,38 @@ for g in libvirt disk; do
   members=$(getent group "$g" | cut -d: -f4 || true)
   [ -z "$members" ] || warn "group $g has members ($members): they can $([ "$g" = libvirt ] && echo 'control every VM through libvirt' || echo 'read raw disks such as the VM volume'). No FFBox account may be in it"
 done
+# Optional LAN HTTPS proxy (w9237): validate bind address, port, interface, LAN subnet, and port conflicts.
+LAN_PROXY_BIND=${LAN_PROXY_BIND:-}
+LAN_PROXY_PORT=${LAN_PROXY_PORT:-18790}
+LAN_PROXY_ALLOW=${LAN_PROXY_ALLOW:-}
+LAN_PROXY_IFACE=${LAN_PROXY_IFACE:-}
+if [ -n "$LAN_PROXY_BIND" ]; then
+  [[ $LAN_PROXY_BIND =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$LAN_PROXY_BIND" != "0.0.0.0" ] ||
+    die "LAN_PROXY_BIND must be a specific IPv4 address (never 0.0.0.0), got '$LAN_PROXY_BIND'"
+  [[ $LAN_PROXY_PORT =~ ^[0-9]+$ ]] && [ "$LAN_PROXY_PORT" -ge 1024 ] && [ "$LAN_PROXY_PORT" -le 65535 ] ||
+    die "LAN_PROXY_PORT must be an unprivileged port (1024..65535), got '$LAN_PROXY_PORT'"
+  if [ -z "$LAN_PROXY_IFACE" ]; then
+    LAN_PROXY_IFACE=$(ip -4 -o addr show | awk -v ip="$LAN_PROXY_BIND" '$4 ~ ("^" ip "/") {print $2; exit}')
+  fi
+  [ -n "$LAN_PROXY_IFACE" ] || refuse "LAN_PROXY_BIND=$LAN_PROXY_BIND is not assigned to any interface on this host"
+  if [ -z "$LAN_PROXY_ALLOW" ]; then
+    LAN_PROXY_ALLOW=$(ip -4 route show dev "$LAN_PROXY_IFACE" proto kernel scope link | awk '$1 ~ /\// {print $1; exit}')
+  fi
+  [ -n "$LAN_PROXY_ALLOW" ] || refuse "could not detect LAN subnet for $LAN_PROXY_IFACE ($LAN_PROXY_BIND); set LAN_PROXY_ALLOW"
+  lan_listeners=$(ss -Hltnp "sport = :$LAN_PROXY_PORT" 2>/dev/null || true)
+  if [ -n "$lan_listeners" ]; then
+    if ! systemctl is-active --quiet fff-vm-lan-proxy.service 2>/dev/null || ! printf '%s\n' "$lan_listeners" | matches -F '"haproxy"'; then
+      refuse "port $LAN_PROXY_PORT is already in use on this host: $lan_listeners"
+    fi
+  fi
+  log "LAN proxy: https://$LAN_PROXY_BIND:$LAN_PROXY_PORT on $LAN_PROXY_IFACE (allow $LAN_PROXY_ALLOW)"
+fi
 
 # ---------------------------------------------------------------- 3. packages
 log "3/12 packages"
 # ubuntu-keyring holds /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg (ubuntu-cloudimage-keyring is a dummy since noble).
 pkgs=(qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients cloud-image-utils ubuntu-keyring gpgv nftables jq curl age)
+[ -z "$LAN_PROXY_BIND" ] || pkgs+=(haproxy openssl)
 missing=()
 for p in "${pkgs[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | matches 'install ok installed' || missing+=("$p"); done
 libvirt_was_installed=yes
@@ -240,6 +267,18 @@ for n in $(ip -4 route show scope link | awk -v br="$NET_BRIDGE" '$0 !~ ("dev " 
   if ! is_private4 "$n"; then connected+="${connected:+, }$n"; fi
 done
 blocked="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4${connected:+, $connected}${NET_EXTRA_BLOCK:+, $NET_EXTRA_BLOCK}"
+lan_input_rules=""
+lan_output_rules=""
+if [ -n "$LAN_PROXY_BIND" ]; then
+  if ! id fff-lan-proxy >/dev/null 2>&1; then
+    run_cmd useradd --system --user-group --no-create-home --shell /usr/sbin/nologin --comment 'FF Factory portal LAN proxy (w9237)' fff-lan-proxy
+  fi
+  lan_proxy_uid=$(id -u fff-lan-proxy 2>/dev/null || echo 65534)
+  lan_input_rules=$(printf '\n    iifname "%s" ip saddr %s ip daddr %s tcp dport %s counter accept comment "fff-vm: LAN proxy from allowed LAN subnet"\n    iifname "lo" ip daddr %s tcp dport %s accept comment "fff-vm: host root self-check of LAN proxy (non-root dropped in output)"\n    tcp dport %s counter drop comment "fff-vm: LAN proxy closed to non-LAN, IPv6 and other interfaces"' \
+    "$LAN_PROXY_IFACE" "$LAN_PROXY_ALLOW" "$LAN_PROXY_BIND" "$LAN_PROXY_PORT" "$LAN_PROXY_BIND" "$LAN_PROXY_PORT" "$LAN_PROXY_PORT")
+  lan_output_rules=$(printf '\n    oifname "%s" meta skuid %s ip daddr %s tcp dport %s accept comment "fff-vm: LAN proxy to the portal only (never ssh)"\n    oifname "lo" meta skuid != 0 ip daddr %s tcp dport %s counter drop comment "fff-vm: host non-root and FFBox containers cannot reach LAN proxy"' \
+    "$NET_BRIDGE" "$lan_proxy_uid" "$NET_VM_IP" "$PORTAL_PORT" "$LAN_PROXY_BIND" "$LAN_PROXY_PORT")
+fi
 run_cmd install -d -m 0755 "$FFF_VM_ETC"
 nft_text=$(cat <<EOF
 #!/usr/sbin/nft -f
@@ -263,7 +302,7 @@ table inet fff_vm {
   chain input {
     type filter hook input priority filter - 10; policy accept;
     iifname "$NET_BRIDGE" ct state established,related accept
-    iifname "$NET_BRIDGE" counter drop comment "fff-vm: the VM reaches no host service"
+    iifname "$NET_BRIDGE" counter drop comment "fff-vm: the VM reaches no host service"$lan_input_rules
   }
 
   # Out of the VM: the internet only, never the LAN, the host's other networks or a private range. Into the VM:
@@ -282,7 +321,7 @@ table inet fff_vm {
   chain output {
     type filter hook output priority filter - 10; policy accept;
     oifname "$NET_BRIDGE" ct state established,related accept
-    oifname "$NET_BRIDGE" meta skuid 0 ip daddr $NET_VM_IP tcp dport { 22, $PORTAL_PORT } accept
+    oifname "$NET_BRIDGE" meta skuid 0 ip daddr $NET_VM_IP tcp dport { 22, $PORTAL_PORT } accept$lan_output_rules
     oifname "$NET_BRIDGE" counter drop comment "fff-vm: nobody but root on the host reaches the VM"
   }
 }
@@ -607,9 +646,73 @@ EOF
 [ -z "$changed" ] || run_cmd systemctl daemon-reload
 run_cmd systemctl enable fff-vm-watch.timer fff-vm-events.service
 if [ "$NIGHTLY_MODE" = off ]; then run_cmd systemctl disable --now fff-vm-nightly.timer; else run_cmd systemctl enable fff-vm-nightly.timer; fi
+lan_proxy_changed=""
+if [ -n "$LAN_PROXY_BIND" ]; then
+  lan_tls_dir="$FFF_VM_ETC/lan-tls"
+  lan_cert="$lan_tls_dir/cert.pem"
+  lan_key="$lan_tls_dir/key.pem"
+  lan_combined="$lan_tls_dir/combined.pem"
+  if [ "$DRY_RUN" = 1 ]; then
+    [ -f "$lan_combined" ] || log "DRY-RUN would mint self-signed TLS cert for IP:$LAN_PROXY_BIND in $lan_tls_dir"
+  else
+    install -d -m 0750 -o root -g fff-lan-proxy "$lan_tls_dir"
+    if [ ! -f "$lan_cert" ] || [ ! -f "$lan_key" ]; then
+      san="subjectAltName=IP:$LAN_PROXY_BIND,DNS:$(hostname -s),DNS:localhost,IP:127.0.0.1"
+      openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
+        -keyout "$lan_key" -out "$lan_cert" -subj "/CN=fff-portal-lan" -addext "$san" 2>/dev/null ||
+        die "openssl could not mint self-signed certificate for $LAN_PROXY_BIND"
+      chmod 0600 "$lan_key"
+      chmod 0644 "$lan_cert"
+      log "minted self-signed TLS cert in $lan_tls_dir ($san)"
+    fi
+    if [ ! -f "$lan_combined" ] || [ "$lan_cert" -nt "$lan_combined" ] || [ "$lan_key" -nt "$lan_combined" ]; then
+      (umask 027 && cat "$lan_cert" "$lan_key" >"$lan_combined")
+      chown root:fff-lan-proxy "$lan_combined"
+      chmod 0640 "$lan_combined"
+      lan_proxy_changed+=" combined"
+    fi
+  fi
+  lan_proxy_changed+=$(write_file "$FFF_VM_ETC/lan-proxy.cfg" 0644 <<EOF
+# Generated by deploy/vm/host/install.sh (w9237): LAN-only HTTPS reverse proxy to the FF Factory portal VM.
+global
+  maxconn 256
+  ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+  log stdout format raw local0 warning
+
+defaults
+  mode http
+  log global
+  option httplog
+  option dontlognull
+  timeout connect 10s
+  timeout client  60s
+  timeout server  60s
+  timeout tunnel  1h
+  timeout http-keep-alive 30s
+
+frontend fff_lan
+  bind $LAN_PROXY_BIND:$LAN_PROXY_PORT ssl crt $lan_combined alpn http/1.1
+  http-request del-header X-Forwarded-Proto
+  http-request set-header X-Forwarded-Proto https
+  http-request del-header X-Forwarded-For
+  option forwardfor
+  default_backend fff_portal
+
+backend fff_portal
+  server vm $NET_VM_IP:$PORTAL_PORT
+EOF
+  )
+  lan_unit_changed=$(write_file /etc/systemd/system/fff-vm-lan-proxy.service 0644 <"$here/units/fff-vm-lan-proxy.service")
+  [ -z "$lan_unit_changed" ] || run_cmd systemctl daemon-reload
+  lan_proxy_changed+="$lan_unit_changed"
+  [ "$DRY_RUN" = 1 ] || haproxy -c -q -f "$FFF_VM_ETC/lan-proxy.cfg" || die "haproxy refused $FFF_VM_ETC/lan-proxy.cfg"
+  run_cmd systemctl enable fff-vm-lan-proxy.service
+elif systemctl cat fff-vm-lan-proxy.service >/dev/null 2>&1; then
+  run_cmd systemctl disable --now fff-vm-lan-proxy.service
+fi
 # Every host unit starts at boot, and so does the VM (w698): checked, not assumed. The nightly timer is off only by NIGHTLY_MODE=off.
 if [ "$DRY_RUN" != 1 ]; then
-  for u in fff-vm-firewall.service fff-vm-watch.timer fff-vm-events.service $([ "$NIGHTLY_MODE" = off ] || echo fff-vm-nightly.timer); do
+  for u in fff-vm-firewall.service fff-vm-watch.timer fff-vm-events.service $([ "$NIGHTLY_MODE" = off ] || echo fff-vm-nightly.timer) $([ -z "$LAN_PROXY_BIND" ] || echo fff-vm-lan-proxy.service); do
     case $(systemctl is-enabled "$u" 2>/dev/null || true) in
       enabled | enabled-runtime) ;;
       *) die "$u is not enabled after systemctl enable ($(systemctl is-enabled "$u" 2>&1 || true)): it would not start after the host reboots" ;;
@@ -623,6 +726,23 @@ if [ "$START" = 1 ]; then
   run_cmd systemctl start fff-vm-watch.timer fff-vm-events.service
   [ "$NIGHTLY_MODE" = off ] || run_cmd systemctl start fff-vm-nightly.timer
   [ -z "$changed" ] || run_cmd systemctl try-restart fff-vm-events.service
+  if [ -n "$LAN_PROXY_BIND" ]; then
+    if [ -n "$lan_proxy_changed" ]; then run_cmd systemctl restart fff-vm-lan-proxy.service; else run_cmd systemctl start fff-vm-lan-proxy.service; fi
+    if [ "$DRY_RUN" != 1 ]; then
+      lan_bound=0
+      for _ in $(seq 50); do
+        if ss -Hltn "sport = :$LAN_PROXY_PORT" 2>/dev/null | matches -F "$LAN_PROXY_BIND:$LAN_PROXY_PORT"; then
+          lan_bound=1
+          break
+        fi
+        sleep 0.2
+      done
+      if [ "$lan_bound" != 1 ]; then
+        journalctl -u fff-vm-lan-proxy.service --no-pager -n 20 >&2 || true
+        die "fff-vm-lan-proxy.service did not bind $LAN_PROXY_BIND:$LAN_PROXY_PORT within 10s"
+      fi
+    fi
+  fi
 fi
 if [ "$WAIT" = 1 ] && [ "$DRY_RUN" != 1 ] && [ "$START" = 1 ]; then
   log "waiting for the guest agent (first boot: cloud-init upgrades, installs it and may reboot once; minutes)"

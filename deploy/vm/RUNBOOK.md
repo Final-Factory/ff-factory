@@ -139,6 +139,17 @@ mountpoint, the owner name and the tokens), and inside the VM it does only what 
 where to put it: exit code 2. `GUEST_TAILSCALE=skip` and `GUEST_GITHUB=skip` in `fff-vm.conf` leave those out on
 purpose (CI does). Parts on their own: `--host-only`, `--guest-only`.
 
+### Optional LAN-only HTTPS access (w9237)
+
+To also reach the portal from computers on the FFBox host's home LAN without touching Tailscale Funnel or the VM's
+existing ports, set `LAN_PROXY_BIND` (the host's LAN IPv4, e.g. `192.168.51.10`) and an unused high `LAN_PROXY_PORT`
+(default `18790`) in `/etc/fff-vm/fff-vm.conf`, then re-run `sudo deploy/vm/host/install.sh --host-only --yes`.
+`install.sh` installs `haproxy` (without touching `/etc/haproxy`), mints a self-signed TLS certificate with SAN
+`IP:<LAN_PROXY_BIND>` in `/etc/fff-vm/lan-tls/`, runs `fff-vm-lan-proxy.service` as an unprivileged `fff-lan-proxy`
+user, and adds `table inet fff_vm` rules allowing only the host's connected LAN subnet on that interface (dropping
+non-LAN, IPv6, VM, and non-root host/container connections). The portal's existing login, `Secure` cookies, HSTS, CSP
+and WebSocket origin checks all apply unchanged.
+
 ### The backups' age keys (Ben and Lothsahn, each on their own computer)
 
 The backups are encrypted to age public keys, one per person. As of 2026-11-25 nobody is known to have made one
