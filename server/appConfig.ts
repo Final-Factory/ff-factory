@@ -55,6 +55,8 @@ export const SETTABLE_KEYS = [
   'usagePollMinutes',
   // The address machines and the outside watchdog reach this portal at (the Tailscale Funnel URL).
   'publicUrl',
+  // Optional LAN-only HTTPS address offered in the offline/reconnecting banner when publicUrl is unreachable (w9248).
+  'lanUrl',
   // The front door (docs/identity.md), the owner's only: believe a local proxy's X-Forwarded-For/-Proto (Tailscale Funnel),
   // and whether a member's login from a new browser waits for an owner's approval ("off" or "members").
   'trustProxy',
@@ -658,6 +660,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (typeof value !== 'string' || !/^https?:\/\/[^/\s]+\/?$/.test(value.trim())) throw new Error("publicUrl is the portal's base URL, e.g. https://<host>.<tailnet>.ts.net");
       return value.trim().replace(/\/+$/, '');
     }
+    case 'lanUrl': {
+      if (value === null || value === undefined || value === '') return undefined;
+      if (typeof value !== 'string' || !/^https?:\/\/[^/\s]+\/?$/.test(value.trim())) throw new Error("lanUrl is the portal's LAN base URL, e.g. https://192.168.1.10:18790 (or null to clear)");
+      return value.trim().replace(/\/+$/, '');
+    }
     case 'trustProxy': {
       if (value === true || value === 'true') return true;
       if (value === false || value === 'false') {
@@ -1236,7 +1243,7 @@ export function setMachineAppConfigFields(file: string, cfg: Config, id: string,
 export function setAppConfig(file: string, cfg: Config, key: SettableKey, value: unknown, opts: { machine?: string; users?: readonly string[] } = {}): { before: unknown; after: unknown } {
   if (!SETTABLE_KEYS.includes(key)) throw new Error(`${key} cannot be changed by an agent; allowed: ${SETTABLE_KEYS.join(', ')}`);
   // w8913 (docs/multi-project.md §3.1): a cell's publicUrl is the hub's to set, over /internal/project.
-  if (cfg.cellMode && key === 'publicUrl') throw new Error('publicUrl of a project cell is set by the hub (docs/multi-project.md §3.1)');
+  if (cfg.cellMode && (key === 'publicUrl' || key === 'lanUrl')) throw new Error(`${key} of a project cell is set by the hub (docs/multi-project.md §3.1)`);
   const perMachine = key === 'machines.githubFromVault' || key.startsWith('machines.activityPause.') || key.startsWith('machines.personPlay.') || (key.startsWith('machines.cleanup.') && key !== 'machines.cleanup.staleOutput');
   if (opts.machine !== undefined && (!perMachine || !MACHINE_KEY.test(opts.machine))) throw new Error(`machine is only for machines.githubFromVault, machines.activityPause.*, machines.personPlay.* and machines.cleanup.*, and is a machine id such as "m5"`);
   const v = normalizeSetting(key, value, cfg, opts.users);
@@ -1261,6 +1268,10 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'voice.ttsVoice') cfg.voice.ttsVoice = (v as string | undefined) ?? VOICE_DEFAULTS.ttsVoice;
   else if (key === 'hostGuard.devDriveVhdx') cfg.hostGuard.devDriveVhdx = (v as string | undefined) ?? '';
   else if (key === 'publicUrl') cfg.publicUrl = v as string | undefined;
+  else if (key === 'lanUrl') {
+    if (v === undefined) delete cfg.lanUrl;
+    else cfg.lanUrl = v as string;
+  }
   else if (key === 'trustProxy') cfg.trustProxy = v as boolean;
   else if (key === 'deviceApproval') cfg.deviceApproval = v as 'off' | 'members' | undefined;
   else if (key === 'ownerDeviceApproval') {

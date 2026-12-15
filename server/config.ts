@@ -439,6 +439,11 @@ export interface Config {
    */
   publicUrl?: string;
   /**
+   * Optional LAN-only HTTPS address for the portal (w9237 / w9248), e.g. "https://192.168.51.10:18790".
+   * Offered by the offline/reconnecting banner when the Tailscale/public address cannot connect.
+   */
+  lanUrl?: string;
+  /**
    * The name of the person who runs this portal. Agents' prompts call them "the user"; with a name set,
    * each prompt adds one line saying who that is (ownerLine), so agents can address them by name.
    */

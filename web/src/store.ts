@@ -3,6 +3,7 @@ import type { AppState, ServerEvent, SessionInfo, TranscriptEvent } from '../../
 import { api, connectSocket, setNoAccessHandler, setProjectDownHandler, setUnauthorizedHandler, UnauthorizedError, type Me, type ProjectTab, type WsStatus } from './api';
 import { noteServedBuild } from './freshness';
 import { initNotifications, onNotice } from './notify';
+import { forgetPortalUrls, rememberPortalUrls, warmOfflineShell } from './altUrl';
 import { noteMachineStats, PageBaseContext, setKeptHash } from './util';
 import { SOCKET_FAILURE_CHECK_MS, SOCKET_STATE_REFRESH_MS } from '../../shared/socketPolicy';
 import { sessionsHave } from '../../shared/pageSessions';
@@ -539,6 +540,7 @@ setUnauthorizedHandler(() => {
   forgetPageCache(true);
   // w8938: the login is gone, and so is its tab bar: whoever signs in next is asked for theirs.
   forgetTabs();
+  forgetPortalUrls();
   set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined });
 });
 
@@ -747,10 +749,12 @@ function gotState(next: AppState) {
   stateAt = Date.now();
   // w8938: the bar with the page's first paint, from this browser's copy, until the hub's answer lands.
   set({ app: got.app, auth: 'ok', shell: null, ...savedTabs(got.app.me?.userId) });
+  rememberPortalUrls(got.app.config);
   if (got.missing.length) void fetchSessions(got.missing, false);
   if (!notificationsStarted) {
     notificationsStarted = true;
     void initNotifications();
+    void warmOfflineShell();
   }
   savePageSoon();
 }
@@ -1189,6 +1193,7 @@ export async function logout() {
   } finally {
     forgetPageCache(true);
     forgetTabs();
+    forgetPortalUrls();
     set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }

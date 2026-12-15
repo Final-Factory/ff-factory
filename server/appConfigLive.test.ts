@@ -39,6 +39,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'machines.cleanup.staleOutput': { tempHours: 12 },
   usagePollMinutes: 30,
   publicUrl: 'https://portal.example.ts.net',
+  lanUrl: 'https://192.168.1.10:18790',
   trustProxy: true,
   deviceApproval: 'members',
   ownerDeviceApproval: 'enforce',

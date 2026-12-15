@@ -25,6 +25,7 @@ import { scopeOf, usePortalViews } from './ledgerScope';
 import { Toasts } from './components/Toasts';
 import { SearchView } from './components/SearchView';
 import { reloadNow, useNewVersion } from './freshness';
+import { altPortalLink } from './altUrl';
 import { BASE } from './base';
 import { getState, PageBaseContext, setDrawer, toast, toastError, useMountedPages, useProject, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
@@ -91,12 +92,7 @@ function Page() {
   if (auth === 'elsewhere') return <NoAccess />;
   if (auth === 'down' && !app) return <ProjectDown />;
   if (auth === 'unknown' || !app) {
-    return (
-      <div className="splash">
-        <span className="spinner" /> Connecting…
-        <Toasts />
-      </div>
-    );
+    return <ConnectingSplash />;
   }
   return (
     <OnYouProvider app={app}>
@@ -190,14 +186,20 @@ async function recheckGithub() {
   }
 }
 
-function Bar({ kind, text, children, onDismiss, busy, action }: { kind: 'warn' | 'error'; text: string; children: ReactNode; onDismiss?: () => void; busy?: boolean; action?: { label: string; onClick: () => void } }) {
+function Bar({ kind, text, children, onDismiss, busy, action, link }: { kind: 'warn' | 'error'; text: string; children: ReactNode; onDismiss?: () => void; busy?: boolean; action?: { label: string; onClick: () => void }; link?: { label: string; href: string; title?: string } }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className={`gbar gbar-${kind}${open ? ' open' : ''}`} role="status">
+    <div className={`gbar gbar-${kind}${open ? ' open' : ''}${link ? ' gbar-has-link' : ''}`} role="status">
       {busy && <span className="spinner spinner-sm" />}
       <button type="button" className="gbar-text" title={text} aria-expanded={open} onClick={() => setOpen(!open)}>
         {children}
       </button>
+      {link && (
+        <a href={link.href} target="_blank" rel="noopener noreferrer" className="btn btn-sm gbar-link" title={link.title ?? link.href} data-testid="connection-alt-link">
+          <span>{link.label}</span>
+          <Icon name="external" size={12} />
+        </a>
+      )}
       {action && (
         <button type="button" className="btn btn-sm gbar-x" onClick={action.onClick}>
           {action.label}
@@ -212,31 +214,66 @@ function Bar({ kind, text, children, onDismiss, busy, action }: { kind: 'warn' |
   );
 }
 
+/**
+ * Splash screen before the first state lands (including an offline reload when IndexedDB has no saved copy, w9248):
+ * after a moment, offer the alternate portal address (LAN or Tailscale) if this browser remembers one from login.
+ */
+function ConnectingSplash() {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setSlow(true), 2500);
+    return () => clearTimeout(t);
+  }, []);
+  const alt = slow ? altPortalLink() : undefined;
+  return (
+    <div className="splash">
+      <div className="splash-box">
+        <div className="splash-status">
+          <span className="spinner" /> Connecting…
+        </div>
+        {alt && (
+          <div className="splash-alt" role="status">
+            <p className="splash-alt-hint">Can’t reach this address right now.</p>
+            <a href={alt.url} target="_blank" rel="noopener noreferrer" className="btn btn-primary splash-alt-btn" title={`Open ${alt.url} in a new tab`} data-testid="connection-alt-link">
+              <span>{alt.label}</span>
+              <Icon name="external" size={14} />
+            </a>
+          </div>
+        )}
+      </div>
+      <Toasts />
+    </div>
+  );
+}
+
 /** The live connection dropped: say so (after a moment, so a quick reconnect does not flash). */
 function ConnectionBanner() {
-  const ws = useStore((s) => s.ws);
+  const open = useStore((s) => s.ws === 'open');
   const shell = useStore((s) => s.shell);
+  const appConfig = useStore((s) => s.app?.config);
   const [show, setShow] = useState(false);
   useEffect(() => {
-    if (ws === 'open') {
+    if (open) {
       setShow(false);
       return;
     }
     const t = setTimeout(() => setShow(true), 2500);
     return () => clearTimeout(t);
-  }, [ws]);
+  }, [open]);
   if (!show) return null;
+  const alt = altPortalLink(appConfig);
+  const link = alt ? { label: alt.label, href: alt.url, title: `Open ${alt.url} in a new tab` } : undefined;
   // w6763: a fresh load drawn from the page's saved copy says how old what it shows is until the live state lands.
   if (shell !== null) {
     const at = new Date(shell).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     return (
-      <Bar kind="warn" busy text={`Showing the copy saved at ${at}. Connecting…`}>
+      <Bar kind="warn" busy text={`Showing the copy saved at ${at}. Connecting…${alt ? ` (${alt.url})` : ''}`} link={link}>
         <b>Showing the copy saved at {at}.</b> Connecting…
       </Bar>
     );
   }
   return (
-    <Bar kind="warn" busy text="Connection lost. Reconnecting…">
+    <Bar kind="warn" busy text={`Connection lost. Reconnecting…${alt ? ` (${alt.url})` : ''}`} link={link}>
       <b>Connection lost.</b> Reconnecting…
     </Bar>
   );

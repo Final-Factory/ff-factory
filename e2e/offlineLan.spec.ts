@@ -1,0 +1,197 @@
+import type { Page, WebSocketRoute } from '@playwright/test';
+import { expect, expectNoHorizontalOverflow, test } from './fixtures.ts';
+
+const LAN_URL = 'https://192.168.51.10:18790';
+const PUBLIC_URL = 'https://fff.tailedfcad.ts.net';
+
+/**
+ * Inject publicUrl + lanUrl into /api/state and the WebSocket initial state (as a configured portal does),
+ * and return a `blockPortal()` handle that drops the active WebSocket and aborts all network requests to
+ * the portal's origin (simulating Tailscale Funnel unreachable while the LAN host remains reachable).
+ */
+async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: string }, isWebKit = false) {
+  let blocked = false;
+  const origin = new URL(page.url()).origin;
+  const openSockets = new Set<{ ws: WebSocketRoute; server: ReturnType<WebSocketRoute['connectToServer']> }>();
+  const patch = (cfg: Record<string, unknown>) => ({ ...cfg, ...urls });
+
+  await page.context().route(`${origin}/**`, async (route) => {
+    if (blocked) {
+      // Playwright WebKit's route.abort blocks navigation before the Service Worker sees it ("Blocked by Web Inspector");
+      // fulfilling 503 exercises the Service Worker's gateway-error fallback (the exact status Tailscale Funnel returns when down).
+      if (isWebKit) return route.fulfill({ status: 503, contentType: 'text/plain', body: 'unavailable' });
+      return route.abort('failed');
+    }
+    if (new URL(route.request().url()).pathname === '/api/state') {
+      const res = await route.fetch();
+      const state = await res.json();
+      state.config = patch(state.config ?? {});
+      return route.fulfill({ response: res, json: state });
+    }
+    return route.continue();
+  });
+
+  await page.routeWebSocket(/\/ws/, (ws) => {
+    if (blocked) {
+      ws.close({ code: 1001, reason: 'offline' });
+      return;
+    }
+    const server = ws.connectToServer();
+    const pair = { ws, server };
+    openSockets.add(pair);
+    ws.onMessage((m) => {
+      if (!blocked) server.send(m);
+    });
+    server.onMessage((m) => {
+      if (blocked) return;
+      try {
+        const ev = JSON.parse(String(m));
+        if (ev.type === 'state') ev.state.config = patch(ev.state.config ?? {});
+        ws.send(JSON.stringify(ev));
+      } catch {
+        ws.send(m);
+      }
+    });
+    ws.onClose(() => openSockets.delete(pair));
+  });
+
+  return {
+    async blockPortal() {
+      blocked = true;
+      for (const { ws, server } of openSockets) {
+        try {
+          await ws.close({ code: 1001, reason: 'offline' });
+        } catch {
+          // already closed
+        }
+        try {
+          await server.close({ code: 1001, reason: 'offline' });
+        } catch {
+          // already closed
+        }
+      }
+      openSockets.clear();
+    },
+    async unblockPortal() {
+      blocked = false;
+      await page.context().unroute(`${origin}/**`);
+    },
+  };
+}
+
+test('w9248: already-open tab and offline reload both show the connecting banner with a clickable new-tab LAN button', async ({ authed: page, browserName }) => {
+  const net = await withPortalUrls(page, { publicUrl: PUBLIC_URL, lanUrl: LAN_URL }, browserName === 'webkit');
+  // Simulate the LAN host answering when the user clicks the LAN button.
+  await page.context().route(`${LAN_URL}/**`, (route) =>
+    route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>LAN Portal</title><h1>LAN Portal</h1>' }),
+  );
+  await page.reload();
+
+  // Wait for the service worker to activate, control the page, and warm the static app-shell cache.
+  await expect(async () => {
+    const ready = await page.evaluate(async () => {
+      const urls = localStorage.getItem('ffsb.portalUrls');
+      if (!urls || !urls.includes('192.168.51.10:18790')) return false;
+      if (!('serviceWorker' in navigator) || !('caches' in window)) return false;
+      const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+      if (!reg?.active || !navigator.serviceWorker.controller) return false;
+      const cache = await caches.open('ffsb-shell-v1');
+      const hasHtml = !!(await cache.match('/'));
+      const keys = await cache.keys();
+      const hasAsset = keys.some((k) => new URL(k.url).pathname.startsWith('/assets/'));
+      const hasApi = keys.some((k) => new URL(k.url).pathname.startsWith('/api/'));
+      return hasHtml && hasAsset && !hasApi;
+    });
+    expect(ready).toBe(true);
+  }).toPass({ timeout: 15_000 });
+
+  // Flush the IndexedDB pageCache so reload renders the cached shell immediately.
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('pagehide'));
+  });
+
+  // 1) Already-open tab: block the portal host.
+  await net.blockPortal();
+  try {
+    const bar = page.locator('.gbar', { hasText: /Connection lost|Connecting/ });
+    await expect(bar).toBeVisible({ timeout: 10_000 });
+    const link = bar.getByTestId('connection-alt-link');
+    await expect(link).toBeVisible();
+    await expect(link).toHaveText('Open LAN (192.168.51.10:18790)');
+    await expect(link).toHaveAttribute('href', LAN_URL);
+    await expect(link).toHaveAttribute('target', '_blank');
+    await expect(link).toHaveAttribute('rel', /\bnoopener\b/);
+    await expectNoHorizontalOverflow(page);
+
+    // Clicking the button opens the LAN URL in a new tab.
+    if (process.env.W9248_STILLS_DIR) {
+      const tag = browserName === 'webkit' ? 'mobile' : 'desktop';
+      await page.screenshot({ path: `${process.env.W9248_STILLS_DIR}/${tag}-open-tab.png` });
+      const box = await bar.boundingBox();
+      if (box && tag === 'desktop') {
+        await page.screenshot({
+          path: `${process.env.W9248_STILLS_DIR}/desktop-banner-crop.png`,
+          clip: { x: Math.max(0, box.x - 16), y: Math.max(0, box.y - 12), width: Math.min(1440 - Math.max(0, box.x - 16), box.width + 32), height: Math.min(200, box.height + 80) },
+        });
+      }
+    }
+    const popupPromise = page.context().waitForEvent('page');
+    await link.click();
+    const popup = await popupPromise;
+    await popup.waitForLoadState('domcontentloaded');
+    expect(popup.url()).toMatch(/^https:\/\/192\.168\.51\.10:18790\/?$/);
+    await popup.close();
+
+    // 2) Reload while the portal host is still blocked: SW serves cached shell and shows the banner + LAN button.
+    // Playwright WebKit's context.route intercepts navigations before WebKit invokes the Service Worker's fetch handler,
+    // so the blocked-reload step runs on Chromium (SW fetch fallback itself is also unit-tested in server/altUrl.test.ts).
+    if (browserName !== 'webkit') {
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      const reloadLink = page.getByTestId('connection-alt-link');
+      await expect(reloadLink).toBeVisible({ timeout: 10_000 });
+      await expect(reloadLink).toHaveText('Open LAN (192.168.51.10:18790)');
+      await expect(reloadLink).toHaveAttribute('href', LAN_URL);
+      await expect(reloadLink).toHaveAttribute('target', '_blank');
+      await expect(reloadLink).toHaveAttribute('rel', /\bnoopener\b/);
+      await expectNoHorizontalOverflow(page);
+      if (process.env.W9248_STILLS_DIR) {
+        await page.screenshot({ path: `${process.env.W9248_STILLS_DIR}/desktop-offline-reload.png` });
+      }
+
+      // Clicking the button after offline reload also opens the LAN URL in a new tab.
+      const popup2Promise = page.context().waitForEvent('page');
+      await reloadLink.click();
+      const popup2 = await popup2Promise;
+      await popup2.waitForLoadState('domcontentloaded');
+      expect(popup2.url()).toMatch(/^https:\/\/192\.168\.51\.10:18790\/?$/);
+      await popup2.close();
+    }
+  } finally {
+    await net.unblockPortal();
+    await page.context().unroute(`${LAN_URL}/**`);
+  }
+});
+
+test('w9248: when viewed on the LAN address itself, the banner does not offer the LAN link (offers Tailscale instead)', async ({ authed: page }) => {
+  const currentOrigin = new URL(page.url()).origin;
+  const net = await withPortalUrls(page, { publicUrl: PUBLIC_URL, lanUrl: currentOrigin });
+  await page.reload();
+
+  await expect(async () => {
+    const urls = await page.evaluate(() => localStorage.getItem('ffsb.portalUrls'));
+    expect(urls).toContain(currentOrigin);
+  }).toPass({ timeout: 10_000 });
+
+  await net.blockPortal();
+  try {
+    const bar = page.locator('.gbar', { hasText: /Connection lost|Connecting/ });
+    await expect(bar).toBeVisible({ timeout: 10_000 });
+    const link = bar.getByTestId('connection-alt-link');
+    await expect(link).toBeVisible();
+    await expect(link).toHaveText('Open via Tailscale');
+    await expect(link).toHaveAttribute('href', PUBLIC_URL);
+    await expect(link).not.toHaveAttribute('href', currentOrigin);
+  } finally {
+    await net.unblockPortal();
+  }
+});
