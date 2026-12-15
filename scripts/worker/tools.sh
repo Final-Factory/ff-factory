@@ -126,19 +126,19 @@ ff_gh_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer wi
   esac
 }
 ff_gh_dir() { printf '%s/daemon/gh-%s' "${1%/}" "$FF_GH_VERSION"; }
-FF_AGY_VERSION=1.5.23
-# Google's Antigravity CLI 1.5.23 (w8014; github.com/google-antigravity/antigravity-cli/releases/download/1.5.23;
-# server/uvGhPin.ts PINNED_AGY), each digest GitHub's own for the asset, read and checked against downloads 2026-12-03. Each
+FF_AGY_VERSION=1.5.30
+# Google's Antigravity CLI 1.5.30 (w8014, w9251; github.com/google-antigravity/antigravity-cli/releases/download/1.5.30;
+# server/uvGhPin.ts PINNED_AGY), each digest GitHub's own for the asset, read 2026-12-15. Each
 # holds one program, antigravity, at its top; it is placed as bin/agy (the name Google's own install.sh gives it). Override:
 # FF_TOOLS_AGY_ASSET="<archive> <sha256>" (tests).
 ff_agy_asset() { # [os arch] -> "<archive> <sha256>", or nothing on a computer with no pinned build
   local os=${1:-$(uname -s)} arch=${2:-$(uname -m)}
   if [ -n "${FF_TOOLS_AGY_ASSET:-}" ]; then echo "$FF_TOOLS_AGY_ASSET"; return 0; fi
   case "$os/$arch" in
-    Darwin/arm64) echo "agy_cli_mac_arm64.tar.gz 98bd322ad95bb05f874082d401d6948ccc1cf653333b4c3e9e0235f4f51da407" ;;
-    Darwin/x86_64) echo "agy_cli_mac_x64.tar.gz c71caa59a73d76a3fe06062dfed8ed3772366f76716d70f3933aadc109a7650f" ;;
-    Linux/x86_64) echo "agy_cli_linux_x64.tar.gz c393f8dbcfc97c1b240b7475500ae18779e84036169b388fabd13f19e29f955c" ;;
-    Linux/aarch64 | Linux/arm64) echo "agy_cli_linux_arm64.tar.gz ddfafac9ff4370d5d47b62ce941c54489c2baa3d9dfce941807abe98102e9bd9" ;;
+    Darwin/arm64) echo "agy_cli_mac_arm64.tar.gz c211043dbfdc7883dd93be668cddb0677fb95ddfeaeb5a14a732016c8755bb5e" ;;
+    Darwin/x86_64) echo "agy_cli_mac_x64.tar.gz 3551bf334a3f408a5bf1a208b63968e2fa5e61843d4e55d3e8180c19cc02dcb5" ;;
+    Linux/x86_64) echo "agy_cli_linux_x64.tar.gz 716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060" ;;
+    Linux/aarch64 | Linux/arm64) echo "agy_cli_linux_arm64.tar.gz 7e03cd5ba796e4ee2c961e3085a1fe6561e7bb554e5f27f4c7535171c33ed192" ;;
   esac
 }
 ff_agy_dir() { printf '%s/daemon/agy-%s' "${1%/}" "$FF_AGY_VERSION"; }
