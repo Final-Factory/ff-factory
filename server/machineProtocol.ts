@@ -20,6 +20,7 @@ import type { DesktopSession } from '../shared/desktop.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import type { TimedRunOrder, TimedRunReport } from '../shared/timedRun.ts';
 import type { BenchHourRow } from '../shared/benchHours.ts';
+import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueueReport, NoTimedRuns, TimedAskMark, BenchState, BenchWarning, CompactionTrigger, CleanupSummary, HostHealth, HostStats, ImageFile, ImageInput, Machine, MachinePause, LiveStageStep, MachineSandbox, PermissionMode, PersonPlayReport, PlayerCacheReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, TranscriptEvent, UnitySlotsReport, WorkerFenceReport } from '../shared/types.ts';
 
 /**
@@ -719,6 +720,8 @@ export type FromDaemon =
   | { type: 'cleanup'; summary: CleanupSummary; notice?: string }
   /** A clean-up pass in full, as the daemon logged it (w459): kept on the portal too, where people can see it. */
   | { type: 'cleanup_log'; entry: Record<string, unknown> }
+  /** w9269: ci first lowered/raised or bench quiet suspended/resumed an agent session's processes (portal_logs process_throttle). */
+  | { type: 'process_throttle'; event: ProcessThrottleEvent }
   /** The answer to a `cleanup_now` with an id (w459). */
   | { type: 'cleanup_result'; id: string; ok: boolean; summary?: CleanupSummary; error?: string }
   /** w8518: the answer to a `remove_gone_now`: the run's whole output (both lists, every removed: and kept line). */

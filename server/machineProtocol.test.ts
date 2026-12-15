@@ -262,7 +262,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // only runs 'start' once its own update wrote it (the update's flag parser is the new code's).
 // w5616 enforcing slot fence (no bump): LaunchSpec.writeLockSlotClaude (optional), which the daemon sets on its own launches
 // (runSpec) and the portal never sends; an older daemon never sets it.
-const DECIDED = { protocol: 9, fingerprint: '19efa14dae8e3cdb' };
+// w9269 (no bump): `process_throttle` (daemon to portal, new): ci_first lower/raise and bench_quiet suspend/resume events for a
+// session; an older portal has no case for it and drops it, and an older daemon never sends it (portal_logs process_throttle stays empty).
+const DECIDED = { protocol: 9, fingerprint: 'ddcdee23c9257166' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

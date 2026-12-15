@@ -179,6 +179,7 @@ import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
 import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLowered } from './ciFirstWin.ts';
+import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { cpuSampler, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFile } from './loadRunners.ts';
 import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
@@ -1847,6 +1848,7 @@ export class Daemon {
       freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       log: (line) => log(line),
+      onEvent: (e) => this.recordThrottle(e),
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
       ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root), orphans: fileQuietOrphans(cfg.root, log) } : {}) } : {}),
     });
@@ -2325,6 +2327,7 @@ export class Daemon {
       record: cfg.root ? { read: () => readLowered(cfg.root!, log), write: (l) => writeLowered(cfg.root!, l) } : undefined,
       now: () => Date.now(),
       log: (line) => log(line),
+      onEvent: (e) => this.recordThrottle(e),
     });
     // w6163: the CI runners' scheduled tasks and listeners at Normal priority (machine/runnerPriority.ts): the machines in
     // RUNNER_PRIORITY_ENFORCE set them (LothDesktop, since step 2), every other Windows machine only logs them (BEAST
@@ -4967,6 +4970,12 @@ export class Daemon {
    * holderSandboxes). The ticket names the FF_SANDBOX_ID it was taken under; a worker placed again elsewhere (w2046), or a
    * ticket taken with no sandbox, still owns the editor of the sandbox it works in.
    */
+  /** w9269: surface a ci first / bench quiet event to the affected session's next tool result and to portal_logs. */
+  private recordThrottle(e: ProcessThrottleEvent) {
+    this.hostSessions.get(e.session)?.note(formatThrottleNote(e));
+    this.out({ type: 'process_throttle', event: e });
+  }
+
   private timedHolderHere(): Holder | undefined {
     const t = timedHolder(this.cfg.root);
     if (!t) return undefined;

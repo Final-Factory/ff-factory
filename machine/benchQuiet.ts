@@ -38,6 +38,7 @@ import { runnerCensus } from './benchRunners.ts';
 import type { ProcEnv } from './leftovers.ts';
 import type { QuietResult, QuietSignal } from './quietSignal.ts';
 import type { Proc } from './unity.ts';
+import { MAX_THROTTLE_PROCS, type ProcessThrottleEvent, type ProcessThrottleProc } from '../shared/processThrottle.ts';
 
 export type BenchQuietMode = 'off' | 'warn' | 'enforce';
 
@@ -398,6 +399,8 @@ export interface BenchQuietDeps {
   /** False when quiet.json could not be written: then nothing new is paused (w8112 finding C). */
   write?(s: QuietState): boolean;
   now?(): number;
+  /** w9269: called when a session's processes are suspended or resumed, so the session and portal_logs record it. */
+  onEvent?(e: ProcessThrottleEvent): void;
 }
 
 const keyOf = (p: { pid: number; cmd: string }) => `${p.pid} ${p.cmd}`;
@@ -561,8 +564,26 @@ export class BenchQuiet {
     }
     for (const k of this.resumeSaid.keys()) if (!this.paused.has(k)) this.resumeSaid.delete(k);
     this.save();
-    if (done.length) this.d.log(`bench quiet: ${this.pausedTicket}: resumed ${done.length} process(es) (${why}, w7737): ${listOf(done)}`);
+    if (done.length) {
+      this.d.log(`bench quiet: ${this.pausedTicket}: resumed ${done.length} process(es) (${why}, w7737): ${listOf(done)}`);
+      this.emitBySession(done, 'resumed', this.pausedTicket || undefined, why);
+    }
     if (gone.length) this.d.log(`bench quiet: ${this.pausedTicket}: ${gone.length} paused process(es) ended meanwhile: ${listOf(gone)}`);
+  }
+
+  private emitBySession(list: QuietPaused[], action: 'suspended' | 'resumed', ticket: string | undefined, why: string) {
+    if (!this.d.onEvent || !list.length) return;
+    const bySession = new Map<string, ProcessThrottleProc[]>();
+    for (const q of list) {
+      if (!q.session) continue;
+      const arr = bySession.get(q.session) ?? [];
+      if (arr.length < MAX_THROTTLE_PROCS) arr.push({ pid: q.pid, image: q.image });
+      bySession.set(q.session, arr);
+    }
+    const at = new Date(this.now()).toISOString();
+    for (const [session, procs] of bySession) {
+      this.d.onEvent({ at, source: 'bench_quiet', action, session, procs, ...(ticket ? { ticket } : {}), why });
+    }
   }
 
   /**
@@ -656,7 +677,10 @@ export class BenchQuiet {
         if (r.status === 'done') back.push(q);
       }
     }
-    if (back.length) this.d.log(`bench quiet: resumed ${back.length} process(es) suspended after a daemon lost quiet.lock (w8129): ${listOf(back)}`);
+    if (back.length) {
+      this.d.log(`bench quiet: resumed ${back.length} process(es) suspended after a daemon lost quiet.lock (w8129): ${listOf(back)}`);
+      this.emitBySession(back, 'resumed', undefined, 'daemon lost quiet.lock');
+    }
     if (this.orphans.size && (add.length || this.now() - this.orphanSaid >= 60_000)) {
       this.orphanSaid = this.now();
       const kept = this.d.orphans
@@ -811,10 +835,12 @@ export class BenchQuiet {
         else this.d.log(`bench quiet: ${h.ticket}: could not pause ${q.image} ${q.pid}: ${r?.err ?? 'no answer'} (kept, to be resumed with the rest)`);
       }
       this.save();
-      if (done.length)
+      if (done.length) {
         this.d.log(
           `bench quiet: ${h.ticket}: paused ${done.length} build tool process(es) of other sessions to the turn's end or ${PAUSE_CAP_MS / 60_000} min (w7737): ${listOf(done)}`,
         );
+        this.emitBySession(done, 'suspended', h.ticket, `timed run, up to ${PAUSE_CAP_MS / 60_000} min`);
+      }
     } catch (e) {
       this.d.log(`bench quiet: ${this.d.holder()?.ticket ?? '-'}: ${(e as Error).message}`);
     }
