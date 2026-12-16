@@ -593,10 +593,10 @@ test("w631: closes a person asks for in their own turn do not count toward the f
     const r = await call(ben.info, 'update_work', { id, close: 'cancelled', note: 'Lothsahn dropped it' });
     assert.equal(r.isError, false, `${id}: ${r.text}`);
   }
-  // Notes in the same turn still count: the cap holds for anything but a close.
+  // New requests in the same turn still count: the cap holds for anything but a close (and, w9350, a note or a priority).
   for (let i = 0; i < FILINGS_PER_MESSAGE; i++) assert.equal((await call(ben.info, 'request_work', { title: `New thing ${i}`, brief: 'x' })).isError, false);
   const later = [...store.work.values()].filter((w) => w.requestedBy.userId === 'ben' && w.status === 'new').map((w) => w.id);
-  assert.match((await call(ben.info, 'update_work', { id: later[0], note: 'one more detail' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));
+  assert.match((await call(ben.info, 'request_work', { title: 'One too many', brief: 'x' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));
   // A close in a harness turn (a check-in, a relayed report) counts as before.
   ben.lastFrom = 'system';
   assert.match((await call(ben.info, 'update_work', { id: later[0], close: 'done', note: 'x' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));

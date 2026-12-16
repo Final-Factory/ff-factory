@@ -3966,6 +3966,21 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   them ([Calls a gate refused](#calls-a-gate-refused-w830)), and recording a conditional decision is not counted. In a
   turn the person's own timer started the limit is theirs in `orchestrator.timerFilingsPerMessage` (Lothsahn's 100,
   w1867; [Timers](#timers)), counted with the rest.
+- **Notes and priorities are not filings** (w9350). An update_work that only adds a note (an answer included) or sets
+  a priority on the person's own request creates no work, so it counts toward no limit, in any turn (`notesOnly`,
+  `spendUpdate`); it is still tallied for the investigation bug. A close, reopen, hand-off, hold, report mark or grant
+  counts as before, and so does a note on another owner's request.
+- **Handed-up follow-ups have a budget of their own** (w9350). On 2026-12-16 nine FFU parity passes (w9307,
+  w9309-w9316) handed lothsahn about 140 bugs, and lothsahn's standing rule is to file them at once; the filings limit
+  filed 20 and held the rest until lothsahn wrote ("Why are you waiting for my message to file the bugs?"). Now
+  file_follow_ups and the hand-up card's File (`fileFollowUps`, `fileHandUps`: `file(..., { followUp: true })`) count
+  against `FOLLOW_UP_FILINGS_PER_MESSAGE` (200) since the person last wrote, in any kind of turn, and never against
+  `orchestrator.filingsPerMessage` (nor does that limit hold them). Every other guard of request_work still holds (a
+  repeat returns the open request, declines, gates). Each is a brief a worker wrote and nobody filed yet, so a loop of
+  the orchestrator alone cannot make more; the ceiling stops a runaway of hand-ups: the 201st is held and offered back
+  with the person's next message, and reaching 200 files an investigation bug ("Investigate: <person>'s orchestrator
+  filed 200 handed-up follow-ups ...", its own tally, so a real backlog does not also trip the 100-filings one).
+  A request_work with follow_up_of stays on the filings limit.
 - **At 100 filings FF Factory files an investigation bug itself** (w1867, lothsahn: "The bug filing should be allowed at
   the 100 limit. It should be part of the harness for any turn. Any orchestrator that hits 100 in a turn should file an
   investigation bug, the orchestrator should not have to do it."). Every filing a personal orchestrator makes is
