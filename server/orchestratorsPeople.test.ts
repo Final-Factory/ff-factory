@@ -870,11 +870,11 @@ test('list_work: open requests by default, one in full with its log', async (t) 
   const { dispatcher, chat, call } = setup(t);
   await call(chat(BEN).info, 'request_work', { title: 'Tidy the docs', brief: 'Fix the dead links in docs/.', priority: 'low' });
   const all = await call(dispatcher().info, 'list_work', {});
-  // Not decided yet: the dispatcher has it (w643: Working, not Queued, which is capacity only).
-  assert.match(all.text, /^- w1 \[new, low\] Working \(the dispatcher has it to decide, since 0 min ago\): "Tidy the docs" for Ben, /);
-  assert.match(all.text, /\nNow: 1 working\.$/,'the counts per live state close the list (w418)');
-  assert.match((await call(dispatcher().info, 'list_work', { state: 'working' })).text, /^- w1 /);
-  assert.equal((await call(dispatcher().info, 'list_work', { state: 'queued' })).text, 'No requests queued.');
+  // Not decided yet: no worker works on it, so Queued for the dispatcher, not Working (w9482).
+  assert.match(all.text, /^- w1 \[new, low\] Queued \(waiting for the dispatcher to decide it, since 0 min ago[^)]*\): "Tidy the docs" for Ben, /);
+  assert.match(all.text, /\nNow: 1 queued\.$/,'the counts per live state close the list (w418)');
+  assert.match((await call(dispatcher().info, 'list_work', { state: 'queued' })).text, /^- w1 /);
+  assert.equal((await call(dispatcher().info, 'list_work', { state: 'working' })).text, 'No requests working.');
   assert.match((await call(dispatcher().info, 'list_work', { state: ['working', 'queued'] })).text, /^- w1 /, 'several states at once');
   assert.equal((await call(dispatcher().info, 'list_work', { state: ['blocked', 'waiting'] })).text, 'No requests waiting on input or blocked.');
   const one = await call(chat(LOTH).info, 'list_work', { id: 'w1' });
