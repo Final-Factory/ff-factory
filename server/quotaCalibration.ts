@@ -62,24 +62,41 @@ interface StretchFit {
   mape?: number;
 }
 
-/** Fit usage units per 1% of quota across busy stretches (Δpct >= 1% in the same reset window with Δunits > 0). */
+/**
+ * Fit usage units per 1% of quota across busy stretches (Δpct >= 1% in the same reset window with Δunits > 0).
+ * Advances an anchor across flat polls (Δpct === 0) so spend accumulated while an integer percentage stays unchanged
+ * is included in the stretch rather than dropped.
+ */
 export function fitStretches(
   samples: readonly { atMs: number; pct: number; resetsAt?: string }[],
   unitsBetween: (fromMs: number, toMs: number) => number,
 ): StretchFit {
-  const stretches: { dPct: number; dUnits: number }[] = [];
+  if (samples.length < 2) return { stretches: 0 };
+  const all: { dPct: number; dUnits: number; onEdge: boolean }[] = [];
+  let anchor = samples[0];
+  let anchorOnEdge = false;
   for (let i = 1; i < samples.length; i++) {
-    const prev = samples[i - 1];
     const cur = samples[i];
-    if (cur.atMs <= prev.atMs) continue;
-    if (!sameResetWindow(prev.resetsAt, cur.resetsAt)) continue;
-    const dPct = cur.pct - prev.pct;
+    if (cur.atMs <= anchor.atMs) continue;
+    if (!sameResetWindow(anchor.resetsAt, cur.resetsAt) || cur.pct < anchor.pct) {
+      anchor = cur;
+      anchorOnEdge = false;
+      continue;
+    }
+    const dPct = cur.pct - anchor.pct;
     if (dPct < 1) continue;
-    const dUnits = unitsBetween(prev.atMs, cur.atMs);
-    if (!(dUnits > 0)) continue;
-    stretches.push({ dPct, dUnits });
+    const dUnits = unitsBetween(anchor.atMs, cur.atMs);
+    if (dUnits > 0) {
+      all.push({ dPct, dUnits, onEdge: anchorOnEdge });
+    }
+    anchor = cur;
+    anchorOnEdge = true;
   }
-  if (!stretches.length) return { stretches: 0 };
+  if (!all.length) return { stretches: 0 };
+  // Drop a 1%-tick startup stretch (where anchor was the first observed poll, not an integer boundary transition)
+  // once we have >= 3 clean edge-to-edge stretches.
+  const edgeOnly = all.filter((s) => s.onEdge);
+  const stretches = !all[0].onEdge && all[0].dPct === 1 && edgeOnly.length >= 3 ? edgeOnly : all;
   const sumUnits = stretches.reduce((a, x) => a + x.dUnits, 0);
   const sumPct = stretches.reduce((a, x) => a + x.dPct, 0);
   const unitsPerPct = sumPct > 0 ? sumUnits / sumPct : undefined;
@@ -165,15 +182,31 @@ export class QuotaCalibrationStore {
     this.file.changed();
   }
 
-  samplesFor(account: string): QuotaSample[] {
-    const direct = this.byAccount.get(account);
-    if (direct?.length) return direct;
+  /** Resolve an account key or persisted alias (e.g. a rotated `account agy:<fp>`) back to its canonical plan key. */
+  canonicalAccount(account: string): string | undefined {
+    if (this.byAccount.has(account)) return account;
     const low = account.toLowerCase();
+    const bare = low.replace(/^account /, '');
     for (const [k, list] of this.byAccount) {
-      if (k.toLowerCase() === low) return list;
-      if (list.some((s) => s.aliases?.some((a) => a.toLowerCase() === low))) return list;
+      const kl = k.toLowerCase();
+      if (kl === low || kl === bare) return k;
+      if (
+        list.some((s) =>
+          s.aliases?.some((a) => {
+            const al = a.toLowerCase();
+            return al === low || al === bare;
+          }),
+        )
+      ) {
+        return k;
+      }
     }
-    return [];
+    return undefined;
+  }
+
+  samplesFor(account: string): QuotaSample[] {
+    const k = this.canonicalAccount(account);
+    return k ? (this.byAccount.get(k) ?? []) : [];
   }
 
   latestFor(account: string): QuotaSample | undefined {
