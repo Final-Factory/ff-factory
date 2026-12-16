@@ -275,6 +275,19 @@ interface FilingWindow {
   bug?: string;
 }
 
+/** w9350: what a filing counts toward: the filings limit (request_work, update_work) or the handed-up follow-ups' ceiling. */
+type FilingKind = 'filings' | 'followUps';
+/**
+ * w9350: update_work fields that file no work: a note (an answer among them) or a priority, and what only qualifies them.
+ * Any other field (a close, a reopen, a hand-off, a hold, a report, a grant) makes the update a filing as before.
+ */
+const NOTE_ONLY_FIELDS: ReadonlySet<string> = new Set(['id', 'note', 'priority', 'answers_question', 'already_asked', 'words']);
+/** w9350: whether an update_work is only a note and/or a priority (NOTE_ONLY_FIELDS), so it uses up no filing. */
+export function notesOnly(input: object): boolean {
+  const set = Object.entries(input).filter(([, v]) => v !== undefined && v !== false && v !== null && v !== '');
+  return set.some(([k]) => k === 'note' || k === 'priority') && set.every(([k]) => NOTE_ONLY_FIELDS.has(k));
+}
+
 /** A call a gate refused, held for the person's next message (w830). */
 interface HeldCall {
   at: string;
@@ -295,6 +308,8 @@ const DONE_TEXT_CHARS = 4000;
 /** A worker is asked how a request stands at most this often (askStatus, w631). */
 const STATUS_ASK_EVERY_MS = 6 * 3_600_000;
 /** A still-open line saying the request was never begun (w3281: "w3236: still open: not started"). */
+/** w9350: the key suffix of a chat's tally of handed-up follow-ups filed (tally kind 'followUps'). */
+const FOLLOW_UP_TALLY = ':follow-ups';
 const NOT_STARTED = /\b(?:not(?: yet)? (?:started|begun)|(?:has|have)(?:n't| not)(?: yet)? (?:started|begun)|untouched)\b/i;
 
 /**
@@ -313,6 +328,16 @@ export const FILINGS_PER_MESSAGE = 20;
  * not have to do it."): every person's orchestrator, every kind of turn. Its own filing counts against no limit.
  */
 export const INVESTIGATE_AT = 100;
+/**
+ * w9350: handed-up follow-ups a personal orchestrator may file (file_follow_ups, or the hand-up card's File) between two
+ * messages of its person, on a budget of their own: they never use up the filings limit, and the filings limit never holds
+ * them. On 2026-12-16 nine FFU parity passes (w9307, w9309-w9316) handed up about 140 bugs to lothsahn, whose standing rule
+ * is to file them at once; the filings limit of 20 filed 20 and held the rest until lothsahn wrote ("Why are you waiting
+ * for my message to file the bugs?"). Each one is a brief a worker wrote that is not filed yet (a repeat returns the open
+ * request), so a loop of the orchestrator alone cannot make more of them; this ceiling still stops a runaway of workers
+ * handing up, and reaching it files the investigation bug (as INVESTIGATE_AT does for the rest).
+ */
+export const FOLLOW_UP_FILINGS_PER_MESSAGE = 200;
 /** The repository the investigation bug is filed for: FF Factory's own. */
 export const INVESTIGATE_REPO = 'Final-Factory/ff-factory';
 /**
@@ -899,6 +924,8 @@ export class Orchestrators {
   readonly permissionAnswers = new PermissionAnswers();
   /** Per personal orchestrator: its filings since its person last wrote. */
   private readonly filed = new Map<string, number>();
+  /** w9350: per personal orchestrator, its handed-up follow-ups filed since its person last wrote (FOLLOW_UP_FILINGS_PER_MESSAGE). */
+  private readonly followUpsFiled = new Map<string, number>();
   /** w1867: the last message each orchestrator got from its timers, so a turn it opened is known, and which timers sent it. */
   private readonly timerSends = new Map<string, { uuid: string; timers: { id: string; title: string }[] }>();
   /** w1867: per personal orchestrator, its filings since its person last wrote (all of them, counted or not), turn by turn. */
@@ -1152,7 +1179,9 @@ export class Orchestrators {
     const old = this.personalOf(r.userId, portal);
     if (old) this.sessions.remove(old.info.id);
     this.filed.delete(old?.info.id ?? '');
+    this.followUpsFiled.delete(old?.info.id ?? '');
     this.tallies.delete(old?.info.id ?? '');
+    this.tallies.delete(`${old?.info.id ?? ''}${FOLLOW_UP_TALLY}`);
     return this.personalFor(r, portal);
   }
 
@@ -1163,7 +1192,9 @@ export class Orchestrators {
    */
   personWrote(sessionId: string) {
     this.filed.delete(sessionId);
+    this.followUpsFiled.delete(sessionId);
     this.tallies.delete(sessionId);
+    this.tallies.delete(`${sessionId}${FOLLOW_UP_TALLY}`);
     for (const k of [...this.followUps.keys()]) if (k.startsWith(`${sessionId}:`)) this.followUps.delete(k);
     const owner = this.ownerOf(this.sessions.sessions.get(sessionId)?.info ?? { kind: 'worker' });
     const me = owner?.userId.toLowerCase();
@@ -2047,7 +2078,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         follow_up_of: w.id,
       };
       try {
-        text = this.file(chat, input);
+        text = this.file(chat, input, { followUp: true });
       } catch (e) {
         text = `refused: ${e instanceof Error ? e.message : String(e)}`;
       }
@@ -2114,7 +2145,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         continue;
       }
       try {
-        out.push(`${n}. "${clip(i.title, 80)}": ${this.file(chat, { title: i.title, brief: i.brief, related_ids: [w.id], follow_up_of: w.id, ...(priority ? { priority } : {}) })}`);
+        out.push(`${n}. "${clip(i.title, 80)}": ${this.file(chat, { title: i.title, brief: i.brief, related_ids: [w.id], follow_up_of: w.id, ...(priority ? { priority } : {}) }, { followUp: true })}`);
       } catch (e) {
         // a guard refused it (the filing budget, a limit, a gate): the rest would be refused the same way, so stop and say so
         out.push(`${n}. "${clip(i.title, 80)}": refused: ${e instanceof Error ? e.message : String(e)}`);
@@ -2921,16 +2952,16 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * A repeat of the person's open request with the same title returns that one. Otherwise the server finds what it
    * may repeat, stores it, and the dispatcher gets it (gathered for a moment with others from the same person).
    */
-  file(chat: SessionHandle, input: WorkInput): string {
+  file(chat: SessionHandle, input: WorkInput, opts: { followUp?: boolean } = {}): string {
     try {
       input = withPriority(input);
-      return this.withBugNote(chat, this.withOpenCards(chat, this.fileNow(chat, input)));
+      return this.withBugNote(chat, this.withOpenCards(chat, this.fileNow(chat, input, opts)));
     } catch (e) {
       throw this.refusedCall(chat, 'request_work', { title: input.title, brief: input.brief }, e);
     }
   }
 
-  private fileNow(chat: SessionHandle, input: WorkInput): string {
+  private fileNow(chat: SessionHandle, input: WorkInput, opts: { followUp?: boolean } = {}): string {
     const owner = this.ownerOf(chat.info);
     if (!owner) throw new Error('only a person’s own orchestrator files work requests');
     const title = input.title.replace(/\s+/g, ' ').trim();
@@ -2965,7 +2996,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const override = input.override_decline?.trim() ?? '';
     if (mineDeclined.length && override.length < 4) throw new Error(declineHold(owner.displayName, mineDeclined));
     const declinedLines = declineNotes(declineMatches(declines, title, relatedIn));
-    this.spend(chat, owner, `new request "${clip(title, 50)}"`);
+    if (opts.followUp) this.spendFollowUp(chat, owner, `follow-up "${clip(title, 50)}"`);
+    else this.spend(chat, owner, `new request "${clip(title, 50)}"`);
     const now = this.now();
     // A person filing through their own orchestrator is not capped; automated sources are (work.ts limitsFor).
     const limit = limitProblem(this.store.work.values(), owner, now.getTime(), limitsFor('person', this.d.cfg.workLimits));
@@ -3063,13 +3095,30 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * w9350: count a handed-up follow-up filed (file_follow_ups, the card's File) against its own budget,
+   * FOLLOW_UP_FILINGS_PER_MESSAGE since its person last wrote, in any kind of turn, never against the filings limit. Its
+   * own tally files the investigation bug when the ceiling is reached; past it the call is held for the person's message.
+   */
+  private spendFollowUp(chat: SessionHandle, owner: Requester, ref: string) {
+    const n = this.followUpsFiled.get(chat.info.id) ?? 0;
+    if (n >= FOLLOW_UP_FILINGS_PER_MESSAGE) {
+      const bug = this.tallies.get(`${chat.info.id}${FOLLOW_UP_TALLY}`)?.bug;
+      throw new GateRefused(`${FOLLOW_UP_FILINGS_PER_MESSAGE} handed-up follow-ups filed since ${owner.displayName} last wrote (a ceiling against runaway hand-ups, w9350)${bug ? `; FF Factory filed ${bug} to find out why so many` : ''}`);
+    }
+    this.followUpsFiled.set(chat.info.id, n + 1);
+    this.tally(chat, owner, ref, 'followUps');
+  }
+
+  /**
    * Count an update_work against the budget, except a close (done or cancelled) in a turn its person started with their
    * own message (w631: Lothsahn's one "close everything that's done" was refused after three closes). The cap stops
-   * loops, which run on harness turns; a person asking to close their finished work is no loop. The investigation tally
-   * counts it all the same (w1867).
+   * loops, which run on harness turns; a person asking to close their finished work is no loop. w9350: a note or a
+   * priority alone, on a request of the person's own (own), files no work, so it is never counted either (a plain note
+   * was held behind lothsahn's handed-up bugs). The investigation tally counts it all the same (w1867).
    */
-  private spendUpdate(chat: SessionHandle, owner: Requester, input: { close?: 'done' | 'cancelled' }, ref: string) {
+  private spendUpdate(chat: SessionHandle, owner: Requester, input: { close?: 'done' | 'cancelled' }, ref: string, own = false) {
     if (input.close && (chat.turnFrom ?? chat.lastFrom) === 'human') return this.tally(chat, owner, ref);
+    if (own && notesOnly(input)) return this.tally(chat, owner, ref);
     this.spend(chat, owner, ref);
   }
 
@@ -3088,8 +3137,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * Count a filing toward the investigation bug (w1867): at INVESTIGATE_AT in one turn, or since its person last wrote,
    * FF Factory files the bug itself, once for that turn and that stretch, in any kind of turn, for any person.
    */
-  private tally(chat: SessionHandle, owner: Requester, ref: string) {
-    const id = chat.info.id;
+  private tally(chat: SessionHandle, owner: Requester, ref: string, kind: FilingKind = 'filings') {
+    const id = kind === 'followUps' ? `${chat.info.id}${FOLLOW_UP_TALLY}` : chat.info.id;
+    const at_ = kind === 'followUps' ? FOLLOW_UP_FILINGS_PER_MESSAGE : INVESTIGATE_AT;
     const at = this.now().toISOString();
     const turnId = chat.turnId ?? '';
     const timers = this.timerTurn(chat);
@@ -3117,13 +3167,18 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (win.turns.length > 200) win.turns.shift();
     }
     count(inWin);
-    const hit = turn.count === INVESTIGATE_AT && !turn.bug ? 'turn' : win.count === INVESTIGATE_AT && !win.bug ? 'stretch' : undefined;
+    const hit = turn.count === at_ && !turn.bug ? 'turn' : win.count === at_ && !win.bug ? 'stretch' : undefined;
     if (!hit) return;
     try {
-      const w = this.fileInvestigation(chat, owner, hit, turn, win);
+      const w = this.fileInvestigation(chat, owner, hit, turn, win, kind);
       turn.bug = win.bug = w.id;
-      const limit = timers ? `filings in turns your timers start stop at ${timerFilings(this.d.cfg, owner.userId)}` : `the filings limit is ${loopGuards(this.d.cfg).filings}`;
-      this.bugNotes.set(id, `[FF Factory] That was filing ${INVESTIGATE_AT} ${hit === 'turn' ? 'in this turn' : `since ${owner.displayName} last wrote`}: FF Factory filed ${w.id} "${w.title}" by itself to find out why (w1867). Do not file it again; tell ${owner.displayName} in a line. Until ${owner.displayName} writes, ${limit}.`);
+      const limit =
+        kind === 'followUps'
+          ? `no more handed-up follow-ups are filed (the ceiling is ${FOLLOW_UP_FILINGS_PER_MESSAGE}, w9350)`
+          : timers
+            ? `filings in turns your timers start stop at ${timerFilings(this.d.cfg, owner.userId)}`
+            : `the filings limit is ${loopGuards(this.d.cfg).filings}`;
+      this.bugNotes.set(chat.info.id, `[FF Factory] That was ${kind === 'followUps' ? 'handed-up follow-up' : 'filing'} ${at_} ${hit === 'turn' ? 'in this turn' : `since ${owner.displayName} last wrote`}: FF Factory filed ${w.id} "${w.title}" by itself to find out why (w1867). Do not file it again; tell ${owner.displayName} in a line. Until ${owner.displayName} writes, ${limit}.`);
     } catch (e) {
       console.warn(`orchestrators: the investigation bug for ${owner.displayName}'s orchestrator was not filed: ${(e as Error).message}`);
     }
@@ -3145,22 +3200,26 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * FF Factory's own bug request (w1867), for the orchestrator's person, on FF Factory's repo: what reached INVESTIGATE_AT,
    * the turns with their starters, counts and requests, and the transcript's link. Counts against no limit.
    */
-  private fileInvestigation(chat: SessionHandle, owner: Requester, hit: 'turn' | 'stretch', turn: TurnFilings, win: FilingWindow): WorkItem {
+  private fileInvestigation(chat: SessionHandle, owner: Requester, hit: 'turn' | 'stretch', turn: TurnFilings, win: FilingWindow, kind: FilingKind = 'filings'): WorkItem {
     const now = this.now();
+    const at = kind === 'followUps' ? FOLLOW_UP_FILINGS_PER_MESSAGE : INVESTIGATE_AT;
+    const what = kind === 'followUps' ? 'handed-up follow-ups filed (file_follow_ups, w9350)' : 'filings (request_work, update_work notes, closes, reopens)';
     const link = `${(this.d.cfg.publicUrl ?? '').replace(/\/+$/, '')}/#/session/${chat.info.id}`;
     const turns = hit === 'turn' ? [turn] : win.turns;
     const shown = turns.slice(-40);
     const timers = [...new Set(turns.map((t) => t.by).filter((b) => b.startsWith('timer ')))];
-    const title = clip(`Investigate: ${owner.displayName}'s orchestrator made ${INVESTIGATE_AT} filings ${hit === 'turn' ? 'in one turn' : `since ${owner.displayName} last wrote`}`, 120);
+    const title = clip(`Investigate: ${owner.displayName}'s orchestrator ${kind === 'followUps' ? `filed ${at} handed-up follow-ups` : `made ${at} filings`} ${hit === 'turn' ? 'in one turn' : `since ${owner.displayName} last wrote`}`, 120);
     const brief = [
       `FF Factory filed this by itself (w1867; lothsahn: "Any orchestrator that hits 100 in a turn should file an investigation bug, the orchestrator should not have to do it.").`,
-      `${owner.displayName}'s orchestrator (session ${chat.info.id}: ${link}) reached ${INVESTIGATE_AT} filings (request_work, update_work notes, closes, reopens) ${hit === 'turn' ? `in one turn, from ${turn.at} to ${now.toISOString()}, started by ${turn.by}` : `between ${win.since} and ${now.toISOString()}, with no message from ${owner.displayName} in between`}.`,
+      `${owner.displayName}'s orchestrator (session ${chat.info.id}: ${link}) reached ${at} ${what} ${hit === 'turn' ? `in one turn, from ${turn.at} to ${now.toISOString()}, started by ${turn.by}` : `between ${win.since} and ${now.toISOString()}, with no message from ${owner.displayName} in between`}.`,
       timers.length ? `Timers that started these turns: ${timers.join('; ')}.` : 'No timer started these turns.',
       '',
       `The turns (the times are in that transcript)${shown.length < turns.length ? `, the last ${shown.length} of ${turns.length}` : ''}:`,
       ...shown.map((t) => `- ${t.at}: started by ${t.by}; ${t.count} filing${t.count === 1 ? '' : 's'}: ${t.refs.join(', ')}`),
       '',
-      'Find out why: read those turns (agent_transcript on the session, or the link), say what made it file so many (a timer job working through a backlog, a loop, a refusal it kept retrying), and fix the harness or the brief if it ran away. Say whether the limits (orchestrator.filingsPerMessage, orchestrator.timerFilingsPerMessage) fit what it was doing.',
+      kind === 'followUps'
+        ? `Find out why: read those turns and the requests whose workers handed the follow-ups up, say whether the workers ran away (handing up the same work again, a loop of hand-ups) or it was a real backlog, and fix the harness or the brief if it ran away. Say whether the ceiling (FOLLOW_UP_FILINGS_PER_MESSAGE, ${FOLLOW_UP_FILINGS_PER_MESSAGE}) fits; past it the rest wait for ${owner.displayName}'s next message.`
+        : 'Find out why: read those turns (agent_transcript on the session, or the link), say what made it file so many (a timer job working through a backlog, a loop, a refusal it kept retrying), and fix the harness or the brief if it ran away. Say whether the limits (orchestrator.filingsPerMessage, orchestrator.timerFilingsPerMessage) fit what it was doing.',
     ].join('\n');
     const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
@@ -3183,7 +3242,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       log: [],
     };
     w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(w.id));
-    this.stamp(w, `filed by FF Factory for ${owner.displayName} (w1867): their orchestrator reached ${INVESTIGATE_AT} filings ${hit === 'turn' ? 'in one turn' : 'since they last wrote'}; counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
+    this.stamp(w, `filed by FF Factory for ${owner.displayName} (w1867): their orchestrator reached ${at} ${kind === 'followUps' ? 'handed-up follow-ups filed' : 'filings'} ${hit === 'turn' ? 'in one turn' : 'since they last wrote'}; counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
     this.store.putWork(w);
     this.store.dropWork(pruneIds(this.store.work.values(), undefined, now.getTime()));
     this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
@@ -3492,7 +3551,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!note && !input.priority && !input.close && !input.reopen && !input.assign_to && !input.question_for && !input.hold) throw new Error('give a note, a priority, close, assign_to, question_for, hold or reopen');
     const problem = updateProblem(w, input, this.now().getTime());
     if (problem) throw new Error(problem);
-    this.spendUpdate(chat, owner, input, w.id);
+    this.spendUpdate(chat, owner, input, w.id, isFor(w, owner.userId));
     // A HAND-OFF (w1511, Lothsahn: "If I've solved my part of it, I should just assign it to Ben ... it's not assigned to me"):
     // the request stays open and has the same state for everyone; it moves to the other person and comes off this one.
     // A close never does this: it closes the request for every requester (below).

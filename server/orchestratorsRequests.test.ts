@@ -593,10 +593,10 @@ test("w631: closes a person asks for in their own turn do not count toward the f
     const r = await call(ben.info, 'update_work', { id, close: 'cancelled', note: 'Lothsahn dropped it' });
     assert.equal(r.isError, false, `${id}: ${r.text}`);
   }
-  // Notes in the same turn still count: the cap holds for anything but a close.
+  // New requests in the same turn still count: the cap holds for anything but a close (and, w9350, a note or a priority).
   for (let i = 0; i < FILINGS_PER_MESSAGE; i++) assert.equal((await call(ben.info, 'request_work', { title: `New thing ${i}`, brief: 'x' })).isError, false);
   const later = [...store.work.values()].filter((w) => w.requestedBy.userId === 'ben' && w.status === 'new').map((w) => w.id);
-  assert.match((await call(ben.info, 'update_work', { id: later[0], note: 'one more detail' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));
+  assert.match((await call(ben.info, 'request_work', { title: 'One too many', brief: 'x' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));
   // A close in a harness turn (a check-in, a relayed report) counts as before.
   ben.lastFrom = 'system';
   assert.match((await call(ben.info, 'update_work', { id: later[0], close: 'done', note: 'x' })).text, new RegExp(`${FILINGS_PER_MESSAGE} filings since Ben last wrote`));
@@ -673,7 +673,7 @@ test('w1867: turns a person starts, worker reports and dispatches keep the filin
   const told = (agents as unknown as { personalBrief(r: Requester): string }).personalBrief(LOTH);
   assert.match(told, /A timer's turn is not Lothsahn's: what needs their own words still does, and it may file up to 100 times since Lothsahn wrote \(w1867\)\./);
   assert.match((agents as unknown as { personalBrief(r: Requester): string }).personalBrief(BEN), new RegExp(`it may file up to ${FILINGS_PER_MESSAGE} times since Ben wrote`));
-  assert.match(agents.orchestratorBelt(loth.info).find((x) => x.name === 'request_work')!.description, new RegExp(`At most ${FILINGS_PER_MESSAGE} filings between two messages of your person, 100 when turns your own timers started made them \\(counted with the rest\\)\\. At 100 in one turn FF Factory files a bug`));
+  assert.match(agents.orchestratorBelt(loth.info).find((x) => x.name === 'request_work')!.description, new RegExp(`At most ${FILINGS_PER_MESSAGE} filings between two messages of your person, 100 when turns your own timers started made them \\(counted with the rest\\); a note or a priority on your person's own request \\(update_work\\) is no filing, and handed-up follow-ups filed with file_follow_ups have their own 200 \\(w9350\\)\\. At 100 in one turn FF Factory files a bug`));
 });
 
 test("w1867: FF Factory files the investigation bug for any person's orchestrator at 100 filings in one turn that no timer started (Ben's, in his own turn): once, against no limit", async (t) => {
