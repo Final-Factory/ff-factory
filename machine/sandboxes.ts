@@ -382,7 +382,8 @@ export function sandboxEditorEnv(env: NodeJS.ProcessEnv, sandbox: string, root: 
   // w6000: without its own TMPDIR the editor gets the system temp folder back, not the daemon's (<root>/tmp-daemon).
   const own = editorTmpdirEnv(root, sandbox, tmpdir, platform);
   // w5615: with the shared lock, the sandbox's own clones of the tool caches and its own determinism-audit folder.
-  return { ...sandboxGameDataEnv(env, sandbox), ...testHistoryEnv(root, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
+  // w9328: and silent: FF1's AudioController mutes every sound under FF_MUTE, as it does a worker's players (server/agents.ts).
+  return { FF_MUTE: '1', ...sandboxGameDataEnv(env, sandbox), ...testHistoryEnv(root, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
 }
 
 /**
