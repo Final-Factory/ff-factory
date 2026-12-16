@@ -5216,10 +5216,10 @@ agents.planQuota = (account, provider) => {
     return quotaCalibration.canonicalAccount(ta) === calKey;
   });
   const u = matchedEntry?.usage;
-  const isStale = !!u && (!u.available || u.reading?.kind === 'stale' || (!!u.error && !!u.reading));
+  const isStale = !!u && (!u.available || u.reading?.kind === 'stale');
   const fallbackLabel = latest?.aliases?.[0];
   return {
-    label: matchedEntry?.label ?? fallbackLabel ?? account,
+    label: matchedEntry?.label ?? tokenLabel(bare) ?? fallbackLabel ?? account,
     ...(isStale
       ? { quotaStale: true, quotaAsOf: u.reading?.asOf ?? u.asOf }
       : {
