@@ -21,7 +21,32 @@
  * class is skipped until it comes back, re-checked every pass.
  */
 import { atLeast, type WorkPriority } from '../shared/types.ts';
-import { avoidOf, busyReasons, classOf, classRank, classText, holdOf, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
+import { avoidOf, busyReasons, classOf, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
+
+/**
+ * Explicit machine exclusions in a timed leg's brief or constraints (w9287: e.g. "Do NOT run on BEAST or LothLaptop").
+ * Strips FF Factory's auto-appended timed-leg boilerplate and ignores clauses citing a stale "crash hold" (w6687).
+ */
+export function excludedMachinesFromText(text: string | undefined, known: readonly string[]): Record<string, string> {
+  if (!text?.trim() || !known.length) return {};
+  const body = text.replace(/\n\nFF Factory filed this for worker[\s\S]*/, '');
+  const out: Record<string, string> = {};
+  for (const raw of known) {
+    const id = placeId(raw);
+    if (!id || out[id]) continue;
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(String.raw`\b(?:not|never|no|avoid|except|without|off)\b[^.;\n]{0,40}\b${escaped}\b`, 'gi');
+    for (const m of body.matchAll(re)) {
+      const start = Math.max(0, body.lastIndexOf('\n', m.index ?? 0) + 1);
+      const end = body.indexOf('\n', (m.index ?? 0) + m[0].length);
+      const line = body.slice(start, end === -1 ? body.length : end);
+      if (/\bcrash\s+hold\b/i.test(line)) continue;
+      out[id] = `brief rules out ${id}: "${m[0].replace(/\s+/g, ' ').trim().slice(0, 80)}"`;
+      break;
+    }
+  }
+  return out;
+}
 
 /** A worker that holds a sandbox on a computer, and whether it can leave it for a timed leg (Agents.preemptFacts). */
 export interface Occupant {
@@ -50,6 +75,8 @@ export interface LegInput {
   now: number;
   /** How long an offline computer still counts as up (a daemon's blip). */
   blipMs: number;
+  /** w9287: explicit machine exclusions from the leg's brief/constraints (machine id -> reason). */
+  exclude?: Readonly<Record<string, string>>;
 }
 
 export type LegStep =
@@ -58,9 +85,14 @@ export type LegStep =
   | { widen: string[]; why: string }
   | { wait: string[]; why: string };
 
-/** Why `c` takes no timed leg at all, or undefined (w1861 never m5, held or avoided, no game sandbox, another platform). */
-export function timedEligible(c: Computer, prefs: PlacementPrefs = {}, platform?: string): string | undefined {
+/** Why `c` takes no timed leg at all, or undefined (w1861 never m5, w8509/w9287 noLoadTests/noBuildWork/noGpuWork, brief exclusion, held or avoided, no game sandbox, another platform). */
+export function timedEligible(c: Computer, prefs: PlacementPrefs = {}, platform?: string, exclude?: Readonly<Record<string, string>>): string | undefined {
   if (c.noTimedRuns) return `${c.id} takes no timed runs (${c.noTimedRuns})`;
+  if (c.noLoadTests) return `${c.id} takes no load tests (${c.noLoadTests})`;
+  if (c.noBuildWork) return `${c.id} takes no build or test work (${c.noBuildWork})`;
+  if (c.noGpuWork) return `${c.id} takes no GPU work (${c.noGpuWork})`;
+  const ex = exclude?.[c.id];
+  if (ex) return `${c.id} is excluded (${ex})`;
   if (platform && c.platform !== platform) return `${c.id} is not on ${platform}`;
   const hold = holdOf(prefs).get(c.id);
   if (hold) return `${c.id} is held (${hold})`;
@@ -100,8 +132,8 @@ export function upNow(c: Computer, now: number, blipMs: number): boolean {
 }
 
 /** The smallest class with a computer up that takes timed work, and its computers (smallest first). */
-export function baseClass(places: readonly Computer[], prefs: PlacementPrefs, platform: string | undefined, now: number, blipMs: number): { cls?: SizeClass; ids: string[]; skipped: string[] } {
-  const ok = places.filter((c) => !timedEligible(c, prefs, platform)).sort(bySize);
+export function baseClass(places: readonly Computer[], prefs: PlacementPrefs, platform: string | undefined, now: number, blipMs: number, exclude?: Readonly<Record<string, string>>): { cls?: SizeClass; ids: string[]; skipped: string[] } {
+  const ok = places.filter((c) => !timedEligible(c, prefs, platform, exclude)).sort(bySize);
   const skipped: string[] = [];
   for (const cls of SIZE_CLASSES) {
     const all = ok.filter((c) => classOf(c) === cls);
@@ -131,12 +163,12 @@ function preemptWhy(c: Computer, occ: readonly Occupant[]): string | undefined {
 export function timedLegStep(a: LegInput): LegStep {
   const prefs = a.prefs ?? {};
   const os = a.platform === 'win32' ? ' on Windows' : a.platform === 'darwin' ? ' on macOS' : '';
-  const ok = a.places.filter((c) => !timedEligible(c, prefs, a.platform)).sort(bySize);
+  const ok = a.places.filter((c) => !timedEligible(c, prefs, a.platform, a.exclude)).sort(bySize);
   // 1. An idle computer of any class, small first.
   const idle = ok.find((c) => !notIdle(c));
   const busy = ok.filter((c) => c.online && notIdle(c)).map((c) => notIdle(c)!);
   if (idle) return { start: idle.id, why: `${classText(idle)} is idle (no other work on it), the first idle computer${os} by size, small first (w2055)${busy.length ? `; not idle: ${busy.join('; ')}` : ''}` };
-  const base = baseClass(a.places, prefs, a.platform, a.now, a.blipMs);
+  const base = baseClass(a.places, prefs, a.platform, a.now, a.blipMs, a.exclude);
   const skipped = base.skipped.length ? `; ${base.skipped.join('; ')}, so the next class is used (w2055: "If all small machines are offline, don't wait for them")` : '';
   if (!base.cls) return { wait: [], why: `no computer${os} that takes timed runs is up (never m5)${skipped}: it waits Queued until one comes back` };
   // 2. Pre-empt movable work off a computer of the base class.
@@ -179,8 +211,8 @@ const osText = (platform?: string) => (platform === 'win32' ? ' on Windows' : pl
  * is idle (notIdle), the first idle one by size gets it; `target` passes only when it is that one, or idle itself and of
  * the same class or smaller. With no idle computer the start goes on (a leg then waits Queued and pre-empts, w2055).
  */
-export function timedStartProblem(id: string, target: string, places: readonly Computer[], prefs: PlacementPrefs = {}, platform?: string): string | undefined {
-  const ok = places.filter((c) => !timedEligible(c, prefs, platform)).sort(bySize);
+export function timedStartProblem(id: string, target: string, places: readonly Computer[], prefs: PlacementPrefs = {}, platform?: string, exclude?: Readonly<Record<string, string>>): string | undefined {
+  const ok = places.filter((c) => !timedEligible(c, prefs, platform, exclude)).sort(bySize);
   const idle = ok.find((c) => !notIdle(c));
   if (!idle || idle.id === target) return undefined;
   const here = ok.find((c) => c.id === target);
@@ -194,10 +226,10 @@ export function timedStartProblem(id: string, target: string, places: readonly C
  * (w2168): the first idle small or medium computer that takes timed runs, smallest first; undefined while none is idle. Its
  * worker is moved between turns only (Agents.timedLegRelocateFor checks that), never mid-turn, and the leg starts again there.
  */
-export function timedRelocateStep(from: string, places: readonly Computer[], prefs: PlacementPrefs = {}, platform?: string, waits = 'for an exclusive bench ticket'): { to: string; why: string } | undefined {
+export function timedRelocateStep(from: string, places: readonly Computer[], prefs: PlacementPrefs = {}, platform?: string, waits = 'for an exclusive bench ticket', exclude?: Readonly<Record<string, string>>): { to: string; why: string } | undefined {
   const here = places.find((c) => c.id === from);
   if (!here || classRank(here) < 2) return undefined;
-  const idle = places.filter((c) => !timedEligible(c, prefs, platform) && classRank(c) <= 1 && !notIdle(c)).sort(bySize)[0];
+  const idle = places.filter((c) => !timedEligible(c, prefs, platform, exclude) && classRank(c) <= 1 && !notIdle(c)).sort(bySize)[0];
   if (!idle) return undefined;
   return { to: idle.id, why: `${classText(idle)} became idle while it waited on ${classText(here)} ${waits}, which would idle every other slot there; a timed leg runs on the smallest idle computer${osText(platform)} (w2055, w2168)` };
 }
