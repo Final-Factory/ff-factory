@@ -340,3 +340,133 @@ test('w9226: buildReport memoizes planQuota per (provider, account) and readCali
     assert.equal(n, 1, `expected planQuota(${k}) called once per buildReport, got ${n}`);
   }
 });
+
+test('w9226: fitStretches accumulates spend across flat integer-percentage polls and drops partial 1% startup stub', () => {
+  const T0 = Date.parse('2026-12-15T00:00:00Z');
+  const m = (mins: number) => T0 + mins * 60_000;
+  const reset = new Date(T0 + 5 * 86_400_000).toISOString();
+  // Simulate 15-minute polls where weeklyPct ticks by 1% every 60 min (~$40/1%), except the initial poll at t=0
+  // started partway into 45% (only $5 before crossing to 46% at t=15).
+  const samples = [
+    { atMs: m(0), pct: 45, resetsAt: reset },
+    { atMs: m(15), pct: 46, resetsAt: reset }, // partial startup stub ($5)
+    { atMs: m(30), pct: 46, resetsAt: reset }, // flat ($10)
+    { atMs: m(45), pct: 46, resetsAt: reset }, // flat ($10)
+    { atMs: m(60), pct: 46, resetsAt: reset }, // flat ($10)
+    { atMs: m(75), pct: 47, resetsAt: reset }, // +1% ($10 -> $40 total since m(15))
+    { atMs: m(90), pct: 47, resetsAt: reset }, // flat ($10)
+    { atMs: m(105), pct: 47, resetsAt: reset }, // flat ($10)
+    { atMs: m(120), pct: 47, resetsAt: reset }, // flat ($10)
+    { atMs: m(135), pct: 48, resetsAt: reset }, // +1% ($10 -> $40 total since m(75))
+    { atMs: m(150), pct: 48, resetsAt: reset }, // flat ($10)
+    { atMs: m(165), pct: 48, resetsAt: reset }, // flat ($10)
+    { atMs: m(180), pct: 48, resetsAt: reset }, // flat ($10)
+    { atMs: m(195), pct: 49, resetsAt: reset }, // +1% ($10 -> $40 total since m(135))
+  ];
+  const turns = [
+    { atMs: m(10), units: 5 },
+    ...Array.from({ length: 12 }, (_, i) => ({ atMs: m(25 + i * 15), units: 10 })),
+  ];
+  const unitsBetween = (a: number, b: number) => turns.filter((t) => t.atMs > a && t.atMs <= b).reduce((s, t) => s + t.units, 0);
+  const fit = fitStretches(samples, unitsBetween);
+  assert.equal(fit.stretches, 3, 'uses the 3 clean edge-to-edge stretches (dropping the partial startup stub)');
+  assert.equal(fit.unitsPerPct, 40, 'accumulates all $40 across the 4 polls per 1%, not $10');
+  assert.equal(fit.maePct, 0);
+  assert.equal(fit.mape, 0);
+});
+
+test('w9226: canonicalAccount resolves rotated agy fingerprints across restarts and buildReport merges plans cleanly', () => {
+  const dir = tmpDir('quota-alias-');
+  const T0 = Date.parse('2026-12-15T00:00:00Z');
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const reset = iso(T0 + 5 * 86_400_000);
+  const store = new QuotaCalibrationStore(dir, () => T0 + 3_600_000);
+  store.recordSample({ at: iso(T0), account: 'agy-ben', aliases: ['agy:oldfp1', 'account agy:oldfp1'], provider: 'gemini', weeklyPct: 10, weeklyResetsAt: reset });
+  store.recordSample({ at: iso(T0 + 3_600_000), account: 'agy-ben', aliases: ['agy:newfp2', 'account agy:newfp2'], provider: 'gemini', weeklyPct: 20, weeklyResetsAt: reset });
+  store.flush();
+
+  // Reload from disk (simulates portal restart where AgyAccounts.prints was cleared)
+  const reloaded = new QuotaCalibrationStore(dir, () => T0 + 3_600_000);
+  assert.equal(reloaded.canonicalAccount('account agy:oldfp1'), 'agy-ben');
+  assert.equal(reloaded.canonicalAccount('agy:oldfp1'), 'agy-ben');
+  assert.equal(reloaded.canonicalAccount('account agy:newfp2'), 'agy-ben');
+  assert.equal(reloaded.canonicalAccount('account agy:unknownfp'), undefined);
+
+  // Calibrating under the canonical key matches turns from BOTH old and new fingerprints
+  const turns: CalibrationTurn[] = [
+    { atMs: T0 + 1_200_000, account: 'account agy:oldfp1', provider: 'gemini', units: 2_000_000 },
+    { atMs: T0 + 2_400_000, account: 'Antigravity sign-in agy-ben', provider: 'gemini', units: 18_000_000 },
+  ];
+  const cal = reloaded.calibrate('agy-ben', 'gemini', turns, (ta) => ta.includes('agy-ben') || reloaded.canonicalAccount(ta) === 'agy-ben');
+  assert.equal(cal.unitsPerWeeklyPct, 2_000_000, '20M total / 10% = 2M per 1%');
+
+  // buildReport merges rotated agy fingerprints into one agy-ben row and merges Claude ranAs variants into one plan row
+  const NEON = 'gemini-4-neon';
+  const OPUS = 'claude-opus-5-5';
+  const tok = (o: Partial<ModelTok[string]>) => ({ ...zeroTok(), ...o });
+  const w1 = { id: 'w1', title: 'req 1', brief: '', priority: 'normal', keys: [], status: 'active', createdAt: iso(T0), updatedAt: iso(T0), sessionIds: ['s1', 's2', 's3', 's4'], links: {}, overlaps: [], asks: 0, log: [] } as unknown as WorkItem;
+  const s1 = { id: 's1', kind: 'worker', title: 's1', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON, ranAs: 'account agy:oldfp1' } as unknown as SessionInfo;
+  const s2 = { id: 's2', kind: 'worker', title: 's2', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON, ranAs: 'Antigravity sign-in agy-ben' } as unknown as SessionInfo;
+  const s3 = { id: 's3', kind: 'worker', title: 's3', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: OPUS, ranAs: "vault token vault-loth-1 …EAAA (lothsahn's pool)" } as unknown as SessionInfo;
+  const s4 = { id: 's4', kind: 'orchestrator', orchestratorRole: 'dispatcher', title: 'Dispatcher', status: 'idle', permissionMode: 'default', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: OPUS, ranAs: "vault token vault-loth-1 …EAAA (the dispatcher's pin)" } as unknown as SessionInfo;
+  const spend = new SpendStore(tmpDir('spend-merge-'), { work: () => [w1], session: (id) => [s1, s2, s3, s4].find((s) => s.id === id), priorResults: () => 1, now: () => T0 + 3_600_000 });
+  const gTurn = (acct: string): TurnUsage => ({ cum: { [NEON]: tok({ in: 100_000, cr: 1_000_000, out: 10_000, usd: 0 }) }, main: { in: 100_000, cr: 1_000_000, out: 10_000, cw: 0 }, agySource: 'measured', agyCalls: 2, account: acct });
+  spend.observe('s1', { seq: 1, t: iso(T0 + 1000), kind: 'result', ok: true, text: 'ok', costUsd: 0, turns: 2, durationMs: 1000, usage: gTurn('account agy:oldfp1') });
+  spend.observe('s2', { seq: 2, t: iso(T0 + 2000), kind: 'result', ok: true, text: 'ok', costUsd: 0, turns: 2, durationMs: 1000, usage: gTurn('Antigravity sign-in agy-ben') });
+  spend.observe('s3', { seq: 3, t: iso(T0 + 3000), kind: 'result', ok: true, text: 'ok', costUsd: 100, turns: 1, durationMs: 1000, usage: { cum: { [OPUS]: tok({ usd: 100 }) }, account: s3.ranAs } });
+  spend.observe('s4', { seq: 4, t: iso(T0 + 4000), kind: 'result', ok: true, text: 'ok', costUsd: 20, turns: 1, durationMs: 1000, usage: { cum: { [OPUS]: tok({ usd: 20 }) }, account: s4.ranAs } });
+
+  const rep = buildReport(spend, T0 + 3_600_000, {
+    planQuota: (acct, provider) =>
+      provider === 'gemini'
+        ? { label: 'agy-ben', weeklyPct: 20, calibration: { unitsPerWeeklyPct: 2_000_000, weeklyStretches: 2, fiveHourStretches: 0, method: 'stretches' } }
+        : { label: 'vault-loth-1 …EAAA', weeklyPct: 30, calibration: { unitsPerWeeklyPct: 40, weeklyStretches: 2, fiveHourStretches: 0, method: 'stretches' } },
+  });
+  assert.equal(rep.gemini!.bySignIn.length, 1, 'merged rotated agy fingerprints into one agy-ben row');
+  assert.equal(rep.gemini!.bySignIn[0].turns, 2);
+  const claudePlans = rep.plans!.filter((p) => p.provider === 'claude');
+  assert.equal(claudePlans.length, 1, 'merged Claude ranAs variants into one plan row');
+  assert.equal(claudePlans[0].usd, 120);
+  assert.equal(claudePlans[0].windowWeeklyPct, 3);
+});
+
+test('w9226: backfillGemini v3 cleans up leftover v1 sign-in-not-recorded entries on long-lived sessions with live gemFrom', async () => {
+  const T0 = Date.parse('2026-12-14T10:00:00Z');
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const NEON = 'gemini-4-neon';
+  const tok = (o: Partial<ModelTok[string]>) => ({ ...zeroTok(), ...o });
+  const disp = { id: 'disp', kind: 'orchestrator', orchestratorRole: 'dispatcher', title: 'Dispatcher', status: 'idle', permissionMode: 'default', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON } as unknown as SessionInfo;
+  const spend = new SpendStore(tmpDir('spend-bf3-'), {
+    work: () => [],
+    session: (id) => (id === 'disp' ? disp : undefined),
+    priorResults: () => 1,
+    defaultAgySignIn: () => 'Antigravity sign-in agy-ben',
+    now: () => T0 + 3_600_000,
+  });
+
+  // Simulate a long-lived dispatcher that had a v1 backfilled turn ("agy (sign-in not recorded)") AND a live turn at seq=5
+  const events: TranscriptEvent[] = [
+    { seq: 1, t: iso(T0 + 1000), kind: 'user', text: 'dispatch check', from: 'system' },
+    { seq: 2, t: iso(T0 + 2000), kind: 'assistant', text: 'No work queued.' },
+    { seq: 3, t: iso(T0 + 3000), kind: 'result', ok: true, text: 'ok', costUsd: 0, turns: 1, durationMs: 2000, usage: { cum: { [NEON]: tok({}) }, main: { in: 0, out: 0, cr: 50_000, cw: 0 } } },
+    { seq: 4, t: iso(T0 + 10_000), kind: 'user', text: 'dispatch check 2', from: 'system' },
+    { seq: 5, t: iso(T0 + 12_000), kind: 'result', ok: true, text: 'ok', costUsd: 0, turns: 2, durationMs: 2000, usage: { cum: { [NEON]: tok({ in: 5000, cr: 60_000, out: 500, usd: 0 }) }, main: { in: 5000, cr: 60_000, out: 500, cw: 0 }, agySource: 'measured', agyCalls: 2, agyCtxEnd: 65_000, account: 'Antigravity sign-in agy-ben' } },
+  ];
+  // Seed live turn seq=5 (sets gemFrom=5) and inject leftover v1 entry under "agy (sign-in not recorded)"
+  spend.observe('disp', events[3]);
+  spend.observe('disp', events[4]);
+  const s = spend.session('disp')!;
+  s.gemV = 2;
+  s.gemFrom = 5;
+  s.gem!['2026-12-14']['agy (sign-in not recorded)'] = { turns: 1, ms: 2000, ctx: 50_000 };
+
+  async function* gen() {
+    for (const e of events) yield e;
+  }
+  const res = await spend.backfillGemini('disp', gen(), disp);
+  assert.equal(res.turns, 2, 'rebuilt both historical and live turns cleanly');
+  const g = gemIn(s.gem);
+  assert.equal(g.total.turns, 2, 'no double counting');
+  assert.equal(g.total.calls, 3, '1 historical call + 2 measured live calls');
+  assert.deepEqual(Object.keys(g.byAccount), ['Antigravity sign-in agy-ben'], 'sign-in-not-recorded entry removed');
+});

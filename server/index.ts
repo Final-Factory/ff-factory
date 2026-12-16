@@ -5151,7 +5151,10 @@ agents.agyReady = () => !!portalAgy;
 // w9100 / w9194: each sign-in's Gemini quota from its last check, for the model lists' availability and weighted quota score pick.
 // w9202: spend_report's Gemini lines name the sign-in an agy turn ran on, with its last quota reading.
 agents.agySignIn = (account) => {
-  const h = agyAccounts.signInOf(account);
+  const direct = agyAccounts.signInOf(account);
+  if (direct) return agySignInLine(direct);
+  const canonical = quotaCalibration.canonicalAccount(account);
+  const h = canonical ? agyAccounts.signInOf(canonical) : undefined;
   return h ? agySignInLine(h) : undefined;
 };
 // w9226: feed Claude UsageTracker polls into QuotaCalibrationStore and expose live quota + calibration to spend_report.
@@ -5169,18 +5172,21 @@ agents.planQuota = (account, provider) => {
   const sinceMs = Date.now() - 14 * 86_400_000;
   const turns = spend.readCalibrationTurns(sinceMs);
   if (provider === 'gemini') {
-    const h = agyAccounts.signInOf(account);
-    const key = h?.name ?? account;
+    const direct = agyAccounts.signInOf(account);
+    const canonical = direct?.name ?? quotaCalibration.canonicalAccount(account);
+    const h = direct ?? (canonical ? agyAccounts.signInOf(canonical) : undefined);
+    const key = h?.name ?? canonical ?? account;
     const gem = h?.quota?.find((g) => /gemini/i.test(g.group)) ?? h?.quota?.[0];
     const latest = quotaCalibration.latestFor(key);
     const cal = quotaCalibration.calibrate(key, 'gemini', turns, (ta) => {
       if (!ta) return false;
       if (ta === account || ta === key) return true;
       const th = agyAccounts.signInOf(ta);
-      return !!th && th.name === key;
+      if (th && th.name === key) return true;
+      return quotaCalibration.canonicalAccount(ta) === key;
     });
     return {
-      label: h ? h.name : account,
+      label: h ? h.name : canonical ?? account,
       weeklyPct: gem?.weekly?.percent ?? latest?.weeklyPct,
       fiveHourPct: gem?.fiveHour?.percent ?? latest?.fiveHourPct,
       weeklyResetsAt: gem?.weekly?.resetsAt ?? latest?.weeklyResetsAt,
@@ -5188,7 +5194,6 @@ agents.planQuota = (account, provider) => {
       calibration: cal,
     };
   }
-  const latest = quotaCalibration.latestFor(account);
   // Match vault token labels ("vault token <name> …xxxx") or "account token:<hash>" against recorded Claude turns
   const bare = account.replace(/^account /, '');
   let matchedKey: string | undefined;
@@ -5200,8 +5205,16 @@ agents.planQuota = (account, provider) => {
       break;
     }
   }
-  const calKey = matchedKey ?? bare;
-  const cal = quotaCalibration.calibrate(calKey, 'claude', turns, (ta) => ta === account || ta === calKey || ta === `account ${calKey}` || (!!matchedEntry?.label && ta.includes(matchedEntry.label)));
+  const calKey = matchedKey ?? quotaCalibration.canonicalAccount(account) ?? bare;
+  const latest = quotaCalibration.latestFor(calKey);
+  const labelPrefix = matchedEntry?.label?.split(/\s+/)[0];
+  const cal = quotaCalibration.calibrate(calKey, 'claude', turns, (ta) => {
+    if (!ta) return false;
+    if (ta === account || ta === calKey || ta === `account ${calKey}`) return true;
+    if (matchedEntry?.label && ta.includes(matchedEntry.label)) return true;
+    if (labelPrefix && labelPrefix.startsWith('vault-') && ta.includes(`vault token ${labelPrefix} `)) return true;
+    return quotaCalibration.canonicalAccount(ta) === calKey;
+  });
   return {
     label: matchedEntry?.label ?? account,
     weeklyPct: matchedEntry?.usage?.weekly?.percent ?? latest?.weeklyPct,
