@@ -13,7 +13,7 @@ import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
 import { blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
-import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
+import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, LOST_CONVERSATION, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
 import { isPortalWork, portalWorkProblem } from '../shared/portalWork.ts';
 import { classifyOrchestratorNotice } from '../shared/displayOnly.ts';
@@ -10946,6 +10946,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   workerStatus(s: SessionInfo) {
     if (s.kind !== 'worker') return;
     if (s.status !== 'error') return void this.failed.delete(s.id);
+    // w9304: a lost conversation the portal starts again by itself (Agents.healLostConversation) is no failure to decide.
+    if (s.conversationLost?.heal && LOST_CONVERSATION.test(s.statusDetail ?? '')) return;
     if (this.failed.has(s.id)) return;
     this.failed.add(s.id);
     for (const w of this.itemsOf(s.id)) {

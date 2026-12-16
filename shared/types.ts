@@ -235,6 +235,12 @@ export interface SessionInfo {
   runtime?: 'agy';
   otherRuntimeSession?: string;
   /**
+   * w9304: the conversation its last resume asked for that its runtime no longer has ("No conversation found with session
+   * ID"), set by its process as it cleared sdkSessionId. `heal`: the portal starts it again in a fresh conversation with a
+   * hand-off from its transcript (server/conversationHeal.ts); false when one was healed less than an hour before (a loop guard).
+   */
+  conversationLost?: { id: string; at: string; heal: boolean };
+  /**
    * The Claude account its current process started on, as an account source key (server/usage.ts
    * accountKeyOf: "token:<sha256 prefix>" or "host:login"). Set by this host's own sessions only; a Mac's
    * follow the config (sessionSource).
