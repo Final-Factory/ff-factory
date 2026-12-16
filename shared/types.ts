@@ -3235,6 +3235,11 @@ export interface WorkHandedUp {
   to: string[];
   /** The requests filed for it since (their ids). */
   filed: string[];
+  /**
+   * w9430: which item (1-based, as file_follow_ups numbers them) became which request, for the ones file_follow_ups filed or
+   * found filed already, so a later call never files that item again (w9474 re-filed w9311's item 12, filed as w9394).
+   */
+  filedItems?: { n: number; id: string }[];
   /** When the requester's orchestrator was sent them again (once, 2 h after the hand-up: Orchestrators.handUpStep, w4352). */
   remindedAt?: string;
   /**

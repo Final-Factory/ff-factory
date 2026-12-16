@@ -1269,6 +1269,27 @@ export function hidePersonMessages(sessionId: string, ids: string[], hidden: boo
   });
 }
 
+/**
+ * w9430: a clear still in its undo window, per chat, as the bubble's function that sends it now. The person's next message
+ * sends it first (flushPendingClear), so the server lists no [for you] message they just cleared beside that message, and
+ * the orchestrator is never told to close one that is already gone.
+ */
+const pendingClears = new Map<string, () => Promise<unknown>>();
+
+/** The bubble has a clear waiting in its undo window (or none any more: undefined). */
+export function setPendingClear(sessionId: string, flush: (() => Promise<unknown>) | undefined) {
+  if (flush) pendingClears.set(sessionId, flush);
+  else pendingClears.delete(sessionId);
+}
+
+/** Sends a clear waiting in its undo window now, before a message of the person's: resolves once the server has it. */
+export async function flushPendingClear(sessionId: string): Promise<void> {
+  const flush = pendingClears.get(sessionId);
+  if (!flush) return;
+  pendingClears.delete(sessionId);
+  await flush().catch(() => undefined);
+}
+
 export function clearReply(sessionId: string) {
   set((s) => {
     if (!s.replying[sessionId]) return {};

@@ -1297,6 +1297,40 @@ test('w3253: a [for you] message waits in its person’s bubble until they reply
   assert.deepEqual(waiting(ben), []);
 });
 
+test('w9430: a [for you] message the preamble lists closes with close_question; one already cleared is not listed and closing it is no error', async (t) => {
+  const { store, o, chat, call } = setup(t);
+  store.onEvent = (sid, e) => o.observeAsk(sid, e);
+  const loth = chat(LOTH);
+  const say = (text: string) => store.append(loth.info.id, { kind: 'assistant', text }).seq;
+  const waiting = () => (o.personalOf('lothsahn')!.info.forYou ?? []).map((m) => m.seq);
+  const a = say('[for you] The movement pass found 9 more bugs, so 97 are now waiting.');
+  const b = say('[for you] The power pass found 6 more bugs, so 117 are now waiting.');
+  const c = say('[for you] The building pass found 6 more bugs, so 140 are now waiting.');
+  // Lothsahn clears one from the bubble before writing (the web sends a pending clear before the message, w9430).
+  assert.equal(o.readPersonMessages(loth.info.id, [forYouId(c)]), 1);
+  // The preamble of their message lists the two still waiting, and not the cleared one.
+  const offer = o.heldOffer(loth.info.id, 'Why are you waiting for my message to file the bugs?');
+  assert.ok(offer.includes(`- [for you] ${a} (`), offer);
+  assert.ok(offer.includes(`- [for you] ${b} (`), offer);
+  assert.ok(!offer.includes(`[for you] ${c} (`), 'a cleared one is not listed');
+  // Each one listed closes.
+  for (const seq of [a, b]) {
+    const r = await call(loth.info, 'close_question', { seq, why: 'filing started' });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /left the list over your person's message box/);
+  }
+  assert.deepEqual(waiting(), []);
+  // A listed one they clear after the preamble was built (the 2026-12-16 22:36 race): close_question says so, no error.
+  const d = say('[for you] The combat pass found 3 more bugs.');
+  assert.ok(o.heldOffer(loth.info.id, 'ok, file them').includes(`[for you] ${d} (`));
+  assert.equal(o.readPersonMessages(loth.info.id), 1, 'Clear all');
+  for (const seq of [c, d]) {
+    const r = await call(loth.info, 'close_question', { seq, why: 'filing started' });
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, new RegExp(`#${seq} is off your person's list, already cleared by them from the bubble`));
+  }
+});
+
 test('w3253: splitForYou takes the mark only at the start of a message', () => {
   assert.deepEqual(splitForYou('[for you]\nSay go.'), { forYou: true, text: 'Say go.' });
   assert.deepEqual(splitForYou('  [FOR YOU]: Say go.'), { forYou: true, text: 'Say go.' });

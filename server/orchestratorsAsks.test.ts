@@ -1836,7 +1836,38 @@ test('w6925: the dispatcher\'s two questions are a card each: the first answer k
   assert.ok(done.needsYou?.answered);
 });
 
-test('w9197: close_question on a [for you] message already closed by the person’s direct reply says "already closed by their reply"', async (t) => {
+test('w9430: file_follow_ups never files a handed-up item twice: one with a title longer than a stored title, filed in an earlier call, is "Already filed"', async (t) => {
+  const { store, chat, call } = setup(t);
+  const loth = chat(LOTH).info;
+  const parent = /Filed (w\d+)/.exec((await call(loth, 'request_work', { title: 'FFU vs FF1 parity pass, logistics', brief: 'Compare FFU logistics with FF1.' })).text)![1];
+  // w9311's item 12: a title past the 120 characters a request's title is stored with.
+  const long = 'FFU: logistics power gates differ: unpowered requester still supplied, holds need >0 not 50%, towers >0 not 10% (w9311 finding, logistics pass)';
+  assert.ok(long.length > 120);
+  const items = [
+    { title: 'FFU: drone hop limit differs from FF1', brief: 'Drones in FFU hop further than FF1 allows.' },
+    { title: long, brief: 'Fix all three gates to FF1 thresholds.' },
+    { title: 'FFU: cargo hold filter ignored by bots', brief: 'Bots ignore a hold filter in FFU.' },
+  ];
+  const w = store.work.get(parent)!;
+  store.putWork({ ...w, handedUp: { worker: 'abc12345', at: new Date().toISOString(), count: items.length, items, to: ['lothsahn'], filed: [] } });
+  const first = await call(loth, 'file_follow_ups', { request: parent, items: [2] });
+  assert.equal(first.isError, false, first.text);
+  const filedAs = /2\. "[^"]*": .*?Filed (w\d+)/.exec(first.text)?.[1];
+  assert.ok(filedAs, first.text);
+  assert.deepEqual(store.work.get(parent)!.handedUp!.filedItems, [{ n: 2, id: filedAs }]);
+  const before = store.work.size;
+  // All of them, no items: item 2 is not filed again; the other two are.
+  const all = await call(loth, 'file_follow_ups', { request: parent });
+  assert.equal(all.isError, false, all.text);
+  assert.match(all.text, new RegExp(`2\. "[^"]*": Already filed as ${filedAs}`));
+  assert.equal(store.work.size, before + 2, all.text);
+  assert.equal([...store.work.values()].filter((x) => x.title.startsWith('FFU: logistics power gates differ')).length, 1, 'one request for item 2');
+  // request_work with that long title again finds the stored, clipped one too.
+  const again = await call(loth, 'request_work', { title: long, brief: 'Fix all three gates.' });
+  assert.match(again.text, new RegExp(`Already filed as ${filedAs}`));
+});
+
+test('w9197: close_question on a [for you] message already closed by the person’s direct reply says "already closed by their reply" (w9430: not an error)', async (t) => {
   const { store, o, chat, call } = setup(t);
   store.onEvent = (sid, e) => o.observeAsk(sid, e);
   const loth = chat(LOTH);
@@ -1846,7 +1877,8 @@ test('w9197: close_question on a [for you] message already closed by the person�
   store.append(loth.info.id, { kind: 'user', from: 'human', text: o.replyWords(loth.info.id, 'Yes, do it.', fy), requestedBy: LOTH });
   assert.equal(o.personalOf('lothsahn')!.info.forYou, undefined, 'the reply closed the [for you]');
   const r = await call(loth.info, 'close_question', { seq: fy, why: 'lothsahn replied' });
-  assert.equal(r.isError, true);
+  // w9430: nothing is left to close, so that is the answer, not an error.
+  assert.equal(r.isError, false, r.text);
   assert.match(r.text, /already closed by their reply/);
   // A seq that was never a [for you] message keeps the plain refusal.
   const plain = store.append(loth.info.id, { kind: 'assistant', text: 'w12 started.' }).seq;
