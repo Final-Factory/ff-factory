@@ -1021,6 +1021,9 @@ export interface SpendPlanRow {
   fiveHourPct?: number;
   weeklyResetsAt?: string;
   fiveHourResetsAt?: string;
+  /** True when the last quota poll failed / is stale, so live % is unavailable rather than 0%. */
+  quotaStale?: boolean;
+  quotaAsOf?: string;
   /** Calibrated % of weekly / 5-hour plan consumed in this report window. */
   windowWeeklyPct?: number;
   windowFiveHourPct?: number;
@@ -1075,6 +1078,8 @@ export interface ReportOptions {
     fiveHourPct?: number;
     weeklyResetsAt?: string;
     fiveHourResetsAt?: string;
+    quotaStale?: boolean;
+    quotaAsOf?: string;
     calibration?: PlanCalibration;
   } | undefined;
 }

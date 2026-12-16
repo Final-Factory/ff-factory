@@ -5215,12 +5215,19 @@ agents.planQuota = (account, provider) => {
     if (labelPrefix && labelPrefix.startsWith('vault-') && ta.includes(`vault token ${labelPrefix} `)) return true;
     return quotaCalibration.canonicalAccount(ta) === calKey;
   });
+  const u = matchedEntry?.usage;
+  const isStale = !!u && (!u.available || u.reading?.kind === 'stale' || (!!u.error && !!u.reading));
+  const fallbackLabel = latest?.aliases?.[0];
   return {
-    label: matchedEntry?.label ?? account,
-    weeklyPct: matchedEntry?.usage?.weekly?.percent ?? latest?.weeklyPct,
-    fiveHourPct: matchedEntry?.usage?.session?.percent ?? latest?.fiveHourPct,
-    weeklyResetsAt: matchedEntry?.usage?.weekly?.resetsAt ?? latest?.weeklyResetsAt,
-    fiveHourResetsAt: matchedEntry?.usage?.session?.resetsAt ?? latest?.fiveHourResetsAt,
+    label: matchedEntry?.label ?? fallbackLabel ?? account,
+    ...(isStale
+      ? { quotaStale: true, quotaAsOf: u.reading?.asOf ?? u.asOf }
+      : {
+          weeklyPct: u?.weekly?.percent ?? latest?.weeklyPct,
+          fiveHourPct: u?.session?.percent ?? latest?.fiveHourPct,
+          weeklyResetsAt: u?.weekly?.resetsAt ?? latest?.weeklyResetsAt,
+          fiveHourResetsAt: u?.session?.resetsAt ?? latest?.fiveHourResetsAt,
+        }),
     calibration: cal,
   };
 };
