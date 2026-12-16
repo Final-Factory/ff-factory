@@ -114,7 +114,7 @@ const CLEARABLE = ['turnOpenSince', 'backgroundTasks', 'backgroundJobs', 'status
 export const DAEMON_RUN_FIELDS = [
   'status', 'statusDetail', 'lastActivityAt', 'turns', 'costUsd', 'sdkCostUsd', 'agySdkCostUsd', 'lastTurnCostUsd', 'pendingPermissions',
   'lastResult', 'lastResultAt', 'sdkSessionId', 'model', 'activeModel', 'contextTokens', 'lastCompaction', 'turnOpenSince',
-  'backgroundTasks', 'backgroundJobs', 'editorRefused',
+  'backgroundTasks', 'backgroundJobs', 'editorRefused', 'conversationLost',
 ] as const satisfies readonly (keyof SessionInfo)[];
 const DAEMON_RUN_SET: ReadonlySet<string> = new Set(DAEMON_RUN_FIELDS);
 
@@ -3508,6 +3508,8 @@ export class MachineManager {
         if (run.status === 'stopped' && hostStartFailed(run.statusDetail)) s.info.hostFailure ??= { at: new Date().toISOString(), error: run.statusDetail! };
         // JSON drops a field the daemon cleared: take the absence as cleared, or a finished turn stays marked mid-turn.
         for (const k of CLEARABLE) if (!(k in run)) delete s.info[k];
+        // w9304: a conversation its process found lost is never asked for again (JSON dropped the sdkSessionId it cleared).
+        if (run.conversationLost && s.info.sdkSessionId === run.conversationLost.id) delete s.info.sdkSessionId;
         s.liveFlag = msg.live;
         if (msg.live) s.seenLive = true;
         if (msg.live) delete s.info.heldSince;

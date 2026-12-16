@@ -399,6 +399,26 @@ export const SEAL_REFUSED_NOTE = (why: string) =>
   `[FF Factory] This conversation's transcript was changed outside its own process since its last turn (${why}), so it was not resumed: this is a fresh conversation, and you remember nothing of the earlier one. Pick the work up from the request's ledger (read_work), your branch's commits and any notes you left; do not trust what the earlier transcript says now (w5563, docs/transcript-seal.md).`;
 
 /**
+ * w9304: what Claude Code says when the conversation a resume names is not in its store (`--resume <id>` with no
+ * <id>.jsonl in its project folder): "Claude Code returned an error result: No conversation found with session ID: <id>".
+ */
+export const LOST_CONVERSATION = /No conversation found with session ID:?\s*([0-9a-z-]+)/i;
+
+/** w9304: a lost conversation is started again at most once an hour per session (its loop guard). */
+export const LOST_HEAL_EVERY_MS = 60 * 60_000;
+
+/**
+ * w9304: the mark a process whose resume of `id` found no conversation leaves (SessionInfo.conversationLost). It heals
+ * (the portal starts it again in a fresh conversation, server/conversationHeal.ts) unless the session healed one less than
+ * LOST_HEAL_EVERY_MS before, or this same id already: a config that loses every conversation (a wrong store folder) stops
+ * there with the error, for a person, instead of starting fresh conversations forever.
+ */
+export function lostConversationMark(prev: SessionInfo['conversationLost'], id: string, now = Date.now()): NonNullable<SessionInfo['conversationLost']> {
+  const recent = !!prev && (prev.id === id || now - Date.parse(prev.at) < LOST_HEAL_EVERY_MS);
+  return { id, at: new Date(now).toISOString(), heal: !recent };
+}
+
+/**
  * How long (ms) a session whose process ended by itself keeps its restart marks (turnOpenSince, backgroundTasks).
  * Agent processes can end a moment before the server does (a console close or a process-tree stop reaches
  * them first); if the server is still up after this, the process ended on its own and there is nothing to resume.
@@ -752,6 +772,8 @@ export class AgentSession implements SessionHandle {
   /** w8996: what a failed agy process of this session does (AgyFailed); this process runs on agy (agyRun). */
   private readonly agyFailed?: AgyFailed;
   private agyRun = false;
+  /** w9304: the conversation this process was started to resume (undefined: a fresh one). */
+  private resumedFrom?: string;
 
   constructor(info: SessionInfo, store: SessionSink, makeOptions: OptionsFactory, events: EventEmitter, pickModel?: TurnModelPick, agyFailed?: AgyFailed) {
     this.info = info;
@@ -1031,6 +1053,7 @@ export class AgentSession implements SessionHandle {
     // from Claude Code's transcript when it was not (w1556). From here on the transcript's new lines say what the stream does not.
     const sid = this.info.sdkSessionId;
     const cwd = typeof options.cwd === 'string' ? options.cwd : process.cwd();
+    this.resumedFrom = sid;
     this.agyRun = isAgyEnv(options.env as Record<string, string | undefined>);
     if (this.agyRun) {
       // w8912: on agy (server/agyQuery.ts) there is no Claude Code transcript to tail or seal: agy keeps its own conversation,
@@ -1068,6 +1091,7 @@ export class AgentSession implements SessionHandle {
   private async consume(q: Query, abort: AbortController) {
     let crashed: string | undefined;
     let fellBack: string | undefined;
+    let lost: SessionInfo['conversationLost'];
     try {
       for await (const m of q) {
         // After stop() this query is no longer the session's: a buffered state event must not mark a stopped session idle.
@@ -1081,7 +1105,12 @@ export class AgentSession implements SessionHandle {
       // Its own controller (w638): the next process's, already started, would make this stop read as an error.
       const aborted = abort.signal.aborted;
       if (!aborted) this.store.append(this.info.id, { kind: 'error', text: msg });
-      if (this.q === q) this.update({ status: aborted ? 'stopped' : 'error', statusDetail: aborted ? undefined : clip(msg, 300) });
+      // w9304: the conversation it resumed is not in its runtime's store (moved to another runtime, a lost transcript). The id
+      // can never resume again: it goes, and the mark tells the portal to start it fresh with a hand-off (conversationHeal.ts).
+      const lostId = !aborted && this.q === q ? LOST_CONVERSATION.exec(msg)?.[1] : undefined;
+      lost = lostId && lostId === this.resumedFrom ? lostConversationMark(this.info.conversationLost, lostId) : undefined;
+      if (this.q === q) this.update({ status: aborted ? 'stopped' : 'error', statusDetail: aborted ? undefined : clip(msg, 300), ...(lost ? { sdkSessionId: undefined, conversationLost: lost } : {}) });
+      if (lost) this.store.append(this.info.id, { kind: 'system', text: lost.heal ? `Its conversation ${lost.id} could not be resumed (it is not in its runtime's store): FF Factory starts it again in a new conversation, with a hand-off from this transcript and the message it had not answered (w9304).` : `Its conversation ${lost.id} could not be resumed (it is not in its runtime's store), and one was lost less than an hour before: not started again by itself (w9304's loop guard). Its next message starts a new conversation.` });
       if (!aborted) crashed = msg;
       // w8996: a coordinator on agy that failed answers on Claude for now, the turn it failed in included, and the chat says so
       if (!aborted && this.agyRun) fellBack = this.agyFailed?.(this.info, msg);
@@ -1092,7 +1121,9 @@ export class AgentSession implements SessionHandle {
         // w5563: the transcript is sealed once the process has exited (final), or as it is when it has not after 30 s.
         void this.sealAtExit(this.sealGen);
         // w4067: the messages it took behind the turn it crashed in were never read; they go again in a new process.
-        const unread = crashed === undefined ? [] : this.unreadBehindCrash(!!fellBack);
+        // w9304: after a lost conversation nothing goes again from here (a new process would resume nothing): the portal
+        // sends its unanswered messages again behind a hand-off, or (the loop guard) the failure waits for a person.
+        const unread = crashed === undefined ? [] : lost ? (this.unreadBehindCrash(true), []) : this.unreadBehindCrash(!!fellBack);
         // what came after its last call (tool results it had read) is in the conversation the next process resumes
         this.saveMeter();
         this.q = undefined;

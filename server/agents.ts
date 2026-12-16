@@ -52,6 +52,7 @@ import { ciPushHold } from './savePushHold.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
+import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
 import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
@@ -1596,6 +1597,8 @@ export class Agents {
     });
     // A worker of an open request failing (a sandbox that never came up, a crash) is news for the dispatcher.
     bus.on('event', (e) => e.type === 'session' && this.orchestrators.workerStatus(e.session));
+    // w9304: a worker whose resume found its conversation gone starts again in a fresh one, with a hand-off.
+    bus.on('event', (e) => e.type === 'session' && this.healLostConversation(e.session));
     sessions.events.on('ended', (s: SessionHandle) => this.onAgentEnded(s));
     sessions.events.on('permission', (s: SessionHandle, p: { toolName: string; input: unknown }) => this.onWorkerPermission(s, p));
     // w3686: a worker's temp folder is over its threshold: one line in each open request it serves (the worker was told by its own hook).
@@ -4366,6 +4369,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const auto = i.modelAuto ?? (logs.some((x) => startedOnDefault(x.log, i.id)) ? autoWorkerModel(this.cfg) : undefined);
     const want = workerModelWant({ ...i, ...(auto ? { modelAuto: auto } : {}) }, this.workerForcedModel(person, i.modelList === 'small', i.model));
     if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
+    // w9304: never to the other engine while it has a conversation: its conversation lives in its runtime (an agy id given
+    // to Claude Code as --resume failed "No conversation found with session ID" for every worker moved gemini-4-neon -> opus).
+    if (i.sdkSessionId && engineOf(want.model) !== engineOf(i.model ?? autoWorkerModel(this.cfg))) return undefined;
     const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
     return { ...want, why, ...(want.auto ? {} : { person }), ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id) };
   }
@@ -4386,6 +4392,38 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!plan) return undefined;
     if (ask ? this.machines.longRunOf(i.machineId, i.id) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
     return `its process runs on ${i.model ?? 'another model'} and ${plan.why}, so it restarts on ${plan.model} before this turn (w8703)`;
+  }
+
+  /** w9304: the lost conversations already started again (one start per lost id, whatever reports come after it). */
+  private readonly healedLost = new Set<string>();
+
+  /**
+   * w9304: a worker whose resume found no conversation (its process cleared the id and marked conversationLost, server/sessions.ts)
+   * starts again now in a fresh conversation in the same session, so on the same requests and in the same sandbox: a hand-off
+   * from its transcript here (server/conversationHeal.ts) goes first, then the messages it had not answered, as they were
+   * sent. A mark without `heal` (the loop guard: one healed less than an hour before) is left to the dispatcher's failure notice.
+   */
+  private healLostConversation(info: SessionInfo): void {
+    const lost = info.conversationLost;
+    if (info.kind !== 'worker' || info.status !== 'error' || !lost?.heal || this.healedLost.has(lost.id)) return;
+    this.healedLost.add(lost.id);
+    // After this report's other listeners: the portal's copy has dropped the lost id (machines.ts) and the process has ended.
+    setImmediate(() => {
+      try {
+        if (!this.sessions.sessions.has(info.id)) return;
+        const s = this.sessions.get(info.id);
+        if (s.info.sdkSessionId === lost.id) delete s.info.sdkSessionId;
+        const events = this.store.readTranscript(info.id, 2000);
+        const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
+        const sends = healMessages(handOffText(s.info, lost.id, events, requests), unansweredMessages(events));
+        const line = `worker ${info.id} (${clip(info.title, 60)}): its conversation ${lost.id} was lost; started again in a new conversation with a hand-off and ${sends.length} message(s) (w9304)`;
+        console.log(line);
+        for (const id of requests) this.orchestrators.noteOnRequest(id, line);
+        for (const m of sends) this.sessions.send(info.id, m.text, m.from, undefined, { bypassGate: true, ...(m.requestedBy ? { requestedBy: m.requestedBy } : {}), ...(m.attachments ? { attachments: m.attachments } : {}) });
+      } catch (e) {
+        this.store.append(info.id, { kind: 'error', text: `Its lost conversation could not be started again (w9304): ${(e as Error).message}` });
+      }
+    });
   }
 
   /** A worker's process was started on another model (machines.hooks.modelMoved): logged like a token switch (w1745), when it had a conversation to keep. */
