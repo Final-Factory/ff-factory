@@ -8184,6 +8184,9 @@ A report is for a person who asked for one, and people want very few. File one w
         // it to 0 for that command. Before, each worker had to remember FFU_MUTE, and game music played on a person's own Mac.
         FFU_MUTE: '1',
         FF_MUTE: '1',
+        // And SDL's silent driver for what FFU_MUTE does not cover: `ffu --audio` opens the device whatever FFU_MUTE says (its
+        // JSON line then names the driver "dummy"); FFU's own audio tests set this driver themselves.
+        SDL_AUDIO_DRIVER: 'dummy',
         // w5552: no FF_MAX_EVENTS. A sandbox agent posts as Max through post_as_max (the portal records it with its session);
         // the events file is the daemon's and no fence lets a worker write it (machine/maxEventsFence.ts).
         ...connectorEnv(this.cfg, 'workers'),

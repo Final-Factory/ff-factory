@@ -229,6 +229,7 @@ test('machine unity mcp: the portal asks for it for sandbox agents on a machine;
   // w9328: every game a worker starts is silent (FFU's FFU_MUTE, FF1's FF_MUTE)
   assert.equal(inSb.env?.FFU_MUTE, '1');
   assert.equal(inSb.env?.FF_MUTE, '1');
+  assert.equal(inSb.env?.SDL_AUDIO_DRIVER, 'dummy');
   assert.equal(buildOptions(inSb, {}).env?.FFU_MUTE, '1');
 });
 

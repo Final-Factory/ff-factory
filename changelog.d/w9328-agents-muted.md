@@ -1,5 +1,5 @@
 - **Games that workers start are silent by default** (w9328, ben: "keep agent runs there muted"). Workers start with
-  `FFU_MUTE=1` and `FF_MUTE=1`. FFU's window opens no sound device under `FFU_MUTE` (`ffu-client` sound.rs) and the
+  `FFU_MUTE=1`, `FF_MUTE=1` and `SDL_AUDIO_DRIVER=dummy` (for `ffu --audio`, which ignores `FFU_MUTE`). FFU's window opens no sound device under `FFU_MUTE` (`ffu-client` sound.rs) and the
   `ffu` processes its tests start inherit it, so a worker's `ci_local` or FFU drive no longer plays the game's music and
   sounds on the computer's speakers; before, each worker had to remember `FFU_MUTE`. Sandbox editors the daemon starts
   get `FF_MUTE=1` too (fenced ones included), and so do the players the daemon's players broker starts; FF1's players
