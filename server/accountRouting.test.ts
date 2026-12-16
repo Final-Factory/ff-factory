@@ -440,7 +440,7 @@ test('spend_report attributes each turn to the account its process ran on, and a
   assert.deepEqual(Object.fromEntries(Object.entries(r.accounts!).map(([k, v]) => [k, Math.round(v.usd * 100) / 100])), { [info.ranAs]: 0.7, "vault token vault-ben-1 …bbbb (ben's pool, docs/vault.md)": 0.5 });
   assert.match(renderRequest(spend, 'w1', (id) => `#/session/${id}`, 7), /Per Claude account[^]*vault-lothsahn-1 …EAAA[^]*vault-ben-1 …bbbb/);
   const report = buildReport(spend, T0 + 600_000, { days: 1 });
-  assert.deepEqual(report.accounts.map((a) => a.account), ["vault token vault-lothsahn-1 …EAAA (lothsahn's pool, docs/vault.md)", "vault token vault-ben-1 …bbbb (ben's pool, docs/vault.md)"]);
+  assert.deepEqual(report.accounts.map((a) => a.account), ['vault-lothsahn-1 …EAAA', 'vault-ben-1 …bbbb']);
   assert.match(renderReport(report), /By Claude account the turns ran on[^\n]*vault-lothsahn-1 …EAAA[^\n]*\$0\.70/);
   assert.equal(spend.session('s1')!.accounts![info.ranAs]!.usd.toFixed(2), '0.70');
   // a session that left no account is not credited to one it never ran on

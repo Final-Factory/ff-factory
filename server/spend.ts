@@ -222,7 +222,8 @@ export function gemLine(g: GemUse): string {
   const calls = g.calls && g.calls > 0 ? ` (${Math.round(g.calls)} calls)` : '';
   const basis = gemBasis(g);
   if (hasTok) {
-    return `${Math.round(g.turns * 10) / 10} agy turn(s)${calls}, ${dur}, in ${fmtTokens(g.in ?? 0)}, cache read ${fmtTokens(g.cr ?? 0)}, out ${fmtTokens(g.out ?? 0)} [${basis}]`;
+    const inPart = (g.in ?? 0) === 0 && basis === 'estimated' ? '' : `in ${fmtTokens(g.in ?? 0)}, `;
+    return `${Math.round(g.turns * 10) / 10} agy turn(s)${calls}, ${dur}, ${inPart}cache read ${fmtTokens(g.cr ?? 0)}, out ${fmtTokens(g.out ?? 0)} [${basis}]`;
   }
   return `${Math.round(g.turns * 10) / 10} agy turn(s)${calls}, ${dur}, ${fmtTokens(g.ctx)} end-context [${basis}]`;
 }
@@ -246,6 +247,12 @@ export function projectOfWork(w: Pick<WorkItem, 'title' | 'brief' | 'repo' | 'pr
 }
 
 const isAgyAccountLabel = (a: string | undefined): boolean => !!a && (a.includes('agy:') || /^Antigravity sign-in /i.test(a));
+
+/** Strip pool/pin reason suffixes from a vault token ranAs string so variants of the same token merge cleanly. */
+export function canonicalClaudeAccountLabel(account: string): string {
+  const m = account.match(/^vault token\s+(.+?)(?:\s+\([^)]*\))?$/);
+  return m ? m[1].trim() : account;
+}
 
 /** Every count of a model's totals at or above the last ones: the totals continued. */
 const grewFrom = (c: Tok, p: Tok) => c.usd >= p.usd && c.in >= p.in && c.out >= p.out && c.cr >= p.cr && c.cw >= p.cw;
@@ -1836,7 +1843,8 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
   }
   const where = [...catUsd].map(([cat, usd]) => ({ cat, label: CATEGORY_LABEL[cat] ?? cat, usd, pct: measured > 0 ? usd / measured : 0 })).sort((a, b) => b.usd - a.usd);
   const buckets = rows.filter((x) => isBucket(x.r.id)).map((x) => ({ id: x.r.id, title: x.r.title, usd: x.window.usd })).sort((a, b) => b.usd - a.usd);
-  const accounts = Object.entries(byAccount).map(([account, tokens]) => ({ account, usd: tokens.usd, tokens })).sort((a, b) => b.usd - a.usd);
+  // w9226: filter out Gemini (agy) accounts from the Claude accounts list and merge variants of the same vault token.
+  const rawAccounts = Object.entries(byAccount).map(([account, tokens]) => ({ account, usd: tokens.usd, tokens }));
   // w2018: the workers' dollars by phase and their pushes, fleet-wide, by machine, and for the top requests
   const workerSessions = [...spend.sessions.values()].filter((x) => x.role === 'worker' && x.phaseDays);
   const fleet = phaseRow(workerSessions.map((x) => x.phaseDays), sinceDay, untilDay);
@@ -1919,26 +1927,32 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
   // Calibrated Claude weekly % per role (proportional to each account's calibration when available).
   // Merge Claude account rows that resolve to the same plan label (e.g. different ranAs pool/pin reasons on the same vault token).
   const plans: SpendPlanRow[] = [];
-  const claudeAccounts = accounts.filter((a) => !isAgyAccountLabel(a.account));
+  const claudeAccounts = rawAccounts.filter((a) => !isAgyAccountLabel(a.account));
   const claudeByPlan = new Map<string, { account: string; label: string; usd: number; tokens: Tok; q: ReturnType<NonNullable<ReportOptions['planQuota']>> }>();
   for (const a of claudeAccounts) {
     const q = planQuota?.(a.account, 'claude');
-    const label = q?.label ?? a.account;
+    const rawLabel = q?.label ?? a.account;
+    const label = canonicalClaudeAccountLabel(rawLabel);
     const prev = claudeByPlan.get(label);
     if (prev) {
       prev.usd += a.usd;
       prev.tokens = addTok(prev.tokens, a.tokens);
       if (!prev.q?.calibration?.unitsPerWeeklyPct && q?.calibration?.unitsPerWeeklyPct) prev.q = q;
+      if (prev.q?.weeklyPct === undefined && q?.weeklyPct !== undefined) prev.q = q;
     } else {
       claudeByPlan.set(label, { account: a.account, label, usd: a.usd, tokens: a.tokens, q });
     }
   }
+  const accounts = [...claudeByPlan.values()]
+    .map(({ label, usd, tokens }) => ({ account: label, usd, tokens }))
+    .sort((a, b) => b.usd - a.usd);
   let totalCalibratedClaudeUsd = 0;
   let totalCalibratedClaudePct = 0;
   for (const { account, label, usd, tokens, q } of [...claudeByPlan.values()].sort((a, b) => b.usd - a.usd)) {
     const cal = q?.calibration;
     const wPct = cal?.unitsPerWeeklyPct && cal.unitsPerWeeklyPct > 0 ? usd / cal.unitsPerWeeklyPct : undefined;
-    const fPct = cal?.unitsPerFiveHourPct && cal.unitsPerFiveHourPct > 0 ? usd / cal.unitsPerFiveHourPct : undefined;
+    // 5-hour window share is only meaningful when the report window is <= 1 day (not a 7-day roll-up).
+    const fPct = days <= 1 && cal?.unitsPerFiveHourPct && cal.unitsPerFiveHourPct > 0 ? usd / cal.unitsPerFiveHourPct : undefined;
     if (wPct !== undefined) {
       totalCalibratedClaudeUsd += usd;
       totalCalibratedClaudePct += wPct;
@@ -1953,6 +1967,7 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
       ...(q?.fiveHourPct !== undefined ? { fiveHourPct: q.fiveHourPct } : {}),
       ...(q?.weeklyResetsAt ? { weeklyResetsAt: q.weeklyResetsAt } : {}),
       ...(q?.fiveHourResetsAt ? { fiveHourResetsAt: q.fiveHourResetsAt } : {}),
+      ...(q?.quotaStale ? { quotaStale: true, ...(q.quotaAsOf ? { quotaAsOf: q.quotaAsOf } : {}) } : {}),
       ...(wPct !== undefined ? { windowWeeklyPct: Math.round(wPct * 10) / 10 } : {}),
       ...(fPct !== undefined ? { windowFiveHourPct: Math.round(fPct * 10) / 10 } : {}),
       ...(cal && cal.method !== 'none' ? { calibration: cal } : {}),
@@ -1964,7 +1979,7 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     const cal = q?.calibration;
     const eff = gemEffectiveTokens(a);
     const wPct = cal?.unitsPerWeeklyPct && cal.unitsPerWeeklyPct > 0 ? eff / cal.unitsPerWeeklyPct : undefined;
-    const fPct = cal?.unitsPerFiveHourPct && cal.unitsPerFiveHourPct > 0 ? eff / cal.unitsPerFiveHourPct : undefined;
+    const fPct = days <= 1 && cal?.unitsPerFiveHourPct && cal.unitsPerFiveHourPct > 0 ? eff / cal.unitsPerFiveHourPct : undefined;
     plans.push({
       account: a.account,
       label: q?.label ?? a.signIn ?? a.account,
@@ -1976,6 +1991,7 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
       ...(q?.fiveHourPct !== undefined ? { fiveHourPct: q.fiveHourPct } : {}),
       ...(q?.weeklyResetsAt ? { weeklyResetsAt: q.weeklyResetsAt } : {}),
       ...(q?.fiveHourResetsAt ? { fiveHourResetsAt: q.fiveHourResetsAt } : {}),
+      ...(q?.quotaStale ? { quotaStale: true, ...(q.quotaAsOf ? { quotaAsOf: q.quotaAsOf } : {}) } : {}),
       ...(wPct !== undefined ? { windowWeeklyPct: Math.round(wPct * 10) / 10 } : {}),
       ...(fPct !== undefined ? { windowFiveHourPct: Math.round(fPct * 10) / 10 } : {}),
       ...(cal && cal.method !== 'none' ? { calibration: cal } : {}),
@@ -2207,8 +2223,17 @@ export function renderReport(r: SpendReport): string {
   if (r.byRole?.length) {
     lines.push('', 'By role across all models (Claude + Gemini):');
     const totalGemEff = r.byRole.reduce((a, x) => a + gemEffectiveTokens(x.gemini ?? zeroGem()), 0);
+    const calClaudePlans = (r.plans ?? []).filter((p) => p.provider === 'claude' && p.calibration?.unitsPerWeeklyPct).length;
     for (const row of r.byRole) {
-      const claudePart = row.usd > 0.005 ? `Claude ${fmtUsd(row.usd)} (${pct(r.total.usd ? row.usd / r.total.usd : 0)}${row.claudeWeeklyPct !== undefined ? `, ~${row.claudeWeeklyPct}% weekly plan [calibrated]` : ''})` : '';
+      const claudePlanPart =
+        row.claudeWeeklyPct !== undefined
+          ? calClaudePlans > 1
+            ? row.claudeWeeklyPct >= 100
+              ? `, ~${(row.claudeWeeklyPct / 100).toFixed(2)} weekly plans (${row.claudeWeeklyPct}% of 1 plan, across ${calClaudePlans} calibrated plans) [calibrated]`
+              : `, ~${row.claudeWeeklyPct}% of 1 weekly plan [calibrated]`
+            : `, ~${row.claudeWeeklyPct}% weekly plan [calibrated]`
+          : '';
+      const claudePart = row.usd > 0.005 ? `Claude ${fmtUsd(row.usd)} (${pct(r.total.usd ? row.usd / r.total.usd : 0)}${claudePlanPart})` : '';
       const gemEff = gemEffectiveTokens(row.gemini ?? zeroGem());
       const gemPart = row.gemini?.turns ? `Gemini ${gemLine(row.gemini)} (${pct(totalGemEff > 0 ? gemEff / totalGemEff : 0)} share${row.geminiWeeklyPct !== undefined ? `, ~${row.geminiWeeklyPct}% weekly plan [calibrated]` : ''})` : '';
       lines.push(`- ${row.label}: ${[claudePart, gemPart].filter(Boolean).join(' | ')} [${row.basis}]`);
@@ -2216,9 +2241,18 @@ export function renderReport(r: SpendReport): string {
   }
   if (r.plans?.length) {
     lines.push('', 'By plan / account (live quota [measured], window share [calibrated] when fitted):');
+    const sinceMs = Date.parse(`${r.sinceDay}T00:00:00Z`);
     for (const p of r.plans) {
-      const live = [p.weeklyPct !== undefined ? `weekly ${Math.round(p.weeklyPct)}% used [measured]` : '', p.fiveHourPct !== undefined ? `5h ${Math.round(p.fiveHourPct)}% used [measured]` : ''].filter(Boolean).join(', ');
-      const win = [p.windowWeeklyPct !== undefined ? `window ~${p.windowWeeklyPct}% of weekly [calibrated]` : '', p.windowFiveHourPct !== undefined ? `~${p.windowFiveHourPct}% of 5h [calibrated]` : ''].filter(Boolean).join(', ');
+      const resetMs = p.weeklyResetsAt ? Date.parse(p.weeklyResetsAt) : NaN;
+      const spansReset = Number.isFinite(resetMs) && Number.isFinite(sinceMs) && resetMs - 7 * 86_400_000 > sinceMs;
+      const resetNote = p.weeklyResetsAt ? ` (resets ${p.weeklyResetsAt.slice(0, 16).replace('T', ' ')}Z)` : '';
+      const live = p.quotaStale
+        ? `stale${p.quotaAsOf ? ` (poll failing since ${p.quotaAsOf.slice(0, 10)})` : ' (poll failing)'}`
+        : [p.weeklyPct !== undefined ? `weekly ${Math.round(p.weeklyPct)}% used${resetNote} [measured]` : '', p.fiveHourPct !== undefined ? `5h ${Math.round(p.fiveHourPct)}% used [measured]` : ''].filter(Boolean).join(', ');
+      const win = [
+        p.windowWeeklyPct !== undefined ? `window ~${p.windowWeeklyPct}% of weekly${spansReset ? ' (spans weekly reset)' : ''} [calibrated]` : '',
+        p.windowFiveHourPct !== undefined ? `~${p.windowFiveHourPct}% of 5h [calibrated]` : '',
+      ].filter(Boolean).join(', ');
       const cal = p.calibration ? `; ${formatCalibration(p.calibration, p.provider)}` : '';
       const usage = p.provider === 'claude' ? `${fmtUsd(p.usd)} (${pct(r.total.usd ? p.usd / r.total.usd : 0)})` : gemLine(p.gemini ?? zeroGem());
       lines.push(`- ${p.label} (${p.provider}): ${usage}${win ? ` · ${win}` : ''}${live ? ` · live: ${live}` : ''}${cal}`);

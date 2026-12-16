@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { decodeGenMetadataRow, readAgyGenMaxIdx, readAgyGenMetadata } from './agyQuery.ts';
 import { AgyAccounts } from './agyAccounts.ts';
 import { QuotaCalibrationStore, fitStretches, formatCalibration, type CalibrationTurn } from './quotaCalibration.ts';
-import { SpendStore, buildReport, gemIn, projectOfWork, renderReport, type SpendContext } from './spend.ts';
+import { SpendStore, buildReport, canonicalClaudeAccountLabel, gemIn, gemLine, projectOfWork, renderReport, type SpendContext } from './spend.ts';
 import { gemEffectiveTokens, zeroTok, type ModelTok, type TurnUsage } from '../shared/spend.ts';
 import type { Requester, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
@@ -469,4 +469,83 @@ test('w9226: backfillGemini v3 cleans up leftover v1 sign-in-not-recorded entrie
   assert.equal(g.total.turns, 2, 'no double counting');
   assert.equal(g.total.calls, 3, '1 historical call + 2 measured live calls');
   assert.deepEqual(Object.keys(g.byAccount), ['Antigravity sign-in agy-ben'], 'sign-in-not-recorded entry removed');
+});
+
+test('w9226: fitStretches coalesces contiguous 1%-tick stretches so single-turn boundary jitter does not inflate MAPE', () => {
+  const T0 = Date.parse('2026-12-15T10:00:00Z');
+  const reset = '2026-12-20T00:00:00Z';
+  // True rate is $6/1%, but alternating long turns finish across 1% boundaries ($1 then $11, $2 then $10, ...)
+  const samples = Array.from({ length: 13 }, (_, i) => ({ atMs: T0 + i * 10 * 60_000, pct: 10 + i, resetsAt: reset }));
+  const turnSpends = [1, 11, 2, 10, 1.5, 10.5, 2, 10, 1, 11, 2, 10]; // average exactly $6/1%
+  const turns = turnSpends.map((u, i) => ({ atMs: T0 + (i + 0.5) * 10 * 60_000, u }));
+  const unitsBetween = (a: number, b: number) => turns.filter((t) => t.atMs > a && t.atMs <= b).reduce((s, t) => s + t.u, 0);
+
+  const fit = fitStretches(samples, unitsBetween);
+  assert.equal(fit.stretches, 11, '11 edge-to-edge stretches (startup 1% stub dropped)');
+  assert.ok(Math.abs(fit.unitsPerPct! - 6.45) < 0.6, `fitted rate stays accurate (${fit.unitsPerPct})`);
+  assert.ok((fit.mape ?? 1) < 0.35, `coalesced MAPE stays well below raw 1%-tick jitter (got ${fit.mape})`);
+});
+
+test('w9226: accounts filter agy and merge pool variants; 5h omitted on 7d; stale quota, reset note, multi-plan role, and estimated gemLine', () => {
+  const T0 = Date.parse('2026-12-16T10:00:00Z');
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const OPUS = 'claude-opus-5-5';
+  const NEON = 'gemini-4-neon';
+  const tok = (o: Partial<ModelTok[string]>) => ({ ...zeroTok(), ...o });
+
+  assert.equal(canonicalClaudeAccountLabel("vault token vault-ben-2 …1234 (ben's pool, for lothsahn's work by their pool setting, docs/vault.md)"), 'vault-ben-2 …1234');
+  assert.equal(canonicalClaudeAccountLabel("vault token vault-ben-2 …1234 (ben's pool, docs/vault.md)"), 'vault-ben-2 …1234');
+  assert.equal(gemLine({ turns: 10, ms: 600_000, ctx: 50_000, calls: 20, in: 0, cr: 1_000_000, out: 5000, estTurns: 10 }), '10 agy turn(s) (20 calls), 10 min, cache read 1.0M, out 5.0k [estimated]');
+
+  const s1 = { id: 's1', kind: 'worker', title: 'w1: a', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: OPUS, ranAs: "vault token vault-ben-2 …1234 (ben's pool, docs/vault.md)" } as unknown as SessionInfo;
+  const s2 = { id: 's2', kind: 'worker', title: 'w1: b', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: OPUS, ranAs: "vault token vault-ben-2 …1234 (ben's pool, for lothsahn's work by their pool setting, docs/vault.md)" } as unknown as SessionInfo;
+  const s3 = { id: 's3', kind: 'worker', title: 'w1: c', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: OPUS, ranAs: "vault token vault-lothsahn-1 …EAAA (lothsahn's pool, docs/vault.md)" } as unknown as SessionInfo;
+  const s4 = { id: 's4', kind: 'worker', title: 'w1: d', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: OPUS, ranAs: "vault token vault-ben-3 …CAAA (ben's pool, docs/vault.md)" } as unknown as SessionInfo;
+  const s5 = { id: 's5', kind: 'worker', title: 'w1: g', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON, ranAs: 'account agy:deadbeef1234' } as unknown as SessionInfo;
+
+  const spend = new SpendStore(tmpDir('spend-polish-'), {
+    work: () => [],
+    session: (id) => [s1, s2, s3, s4, s5].find((s) => s.id === id),
+    priorResults: () => 1,
+    now: () => T0 + 3_600_000,
+  });
+  spend.observe('s1', { seq: 1, t: iso(T0 + 1000), kind: 'result', ok: true, text: 'ok', costUsd: 600, turns: 1, durationMs: 1000, usage: { cum: { [OPUS]: tok({ usd: 600 }) }, account: s1.ranAs } });
+  spend.observe('s2', { seq: 1, t: iso(T0 + 2000), kind: 'result', ok: true, text: 'ok', costUsd: 400, turns: 1, durationMs: 1000, usage: { cum: { [OPUS]: tok({ usd: 400 }) }, account: s2.ranAs } });
+  spend.observe('s3', { seq: 1, t: iso(T0 + 3000), kind: 'result', ok: true, text: 'ok', costUsd: 1500, turns: 1, durationMs: 1000, usage: { cum: { [OPUS]: tok({ usd: 1500 }) }, account: s3.ranAs } });
+  spend.observe('s4', { seq: 1, t: iso(T0 + 4000), kind: 'result', ok: true, text: 'ok', costUsd: 500, turns: 1, durationMs: 1000, usage: { cum: { [OPUS]: tok({ usd: 500 }) }, account: s4.ranAs } });
+  spend.observe('s5', { seq: 1, t: iso(T0 + 5000), kind: 'result', ok: true, text: 'ok', costUsd: 0, turns: 1, durationMs: 1000, usage: { cum: { [NEON]: tok({ in: 1000, cr: 100_000, out: 500, usd: 0 }) }, main: { in: 1000, cr: 100_000, out: 500, cw: 0 }, agySource: 'measured', agyCalls: 2, agyCtxEnd: 50_000, account: s5.ranAs } });
+
+  const planQuota = (acct: string, provider: 'claude' | 'gemini') => {
+    if (provider === 'gemini') {
+      return { label: 'agy-ben', weeklyPct: 20, fiveHourPct: 5, weeklyResetsAt: '2026-12-20T00:00:00Z', calibration: { unitsPerWeeklyPct: 100_000, unitsPerFiveHourPct: 10_000, weeklyStretches: 4, fiveHourStretches: 4, method: 'stretches' as const } };
+    }
+    if (acct.includes('vault-lothsahn-1')) {
+      return { label: 'vault-lothsahn-1 …EAAA', weeklyPct: 47, weeklyResetsAt: '2026-12-19T00:00:00Z', calibration: { unitsPerWeeklyPct: 15, weeklyStretches: 5, fiveHourStretches: 0, method: 'stretches' as const } };
+    }
+    if (acct.includes('vault-ben-2')) {
+      // Simulate disabled token not in usage.effectiveEntries() -> returns raw account, canonicalClaudeAccountLabel merges variants
+      return { label: acct, calibration: { unitsPerWeeklyPct: 10, weeklyStretches: 5, fiveHourStretches: 0, method: 'stretches' as const } };
+    }
+    if (acct.includes('vault-ben-3')) {
+      return { label: 'vault-ben-3 …CAAA', quotaStale: true, quotaAsOf: '2026-12-12T21:11:09Z', calibration: { weeklyStretches: 0, fiveHourStretches: 0, method: 'none' as const } };
+    }
+    return undefined;
+  };
+
+  const rep7 = buildReport(spend, T0 + 3_600_000, { days: 7, planQuota });
+  assert.ok(!rep7.accounts.some((a) => a.account.includes('agy:')), 'agy fingerprint excluded from Claude accounts');
+  assert.equal(rep7.accounts.filter((a) => a.account.includes('vault-ben-2')).length, 1, 'vault-ben-2 pool variants merged in accounts');
+  assert.equal(rep7.accounts.find((a) => a.account === 'vault-ben-2 …1234')?.usd, 1000);
+  const agyPlan7 = rep7.plans!.find((p) => p.provider === 'gemini')!;
+  assert.equal(agyPlan7.windowFiveHourPct, undefined, '5h window % omitted on 7-day report');
+
+  const rep1 = buildReport(spend, T0 + 3_600_000, { days: 1, planQuota });
+  const agyPlan1 = rep1.plans!.find((p) => p.provider === 'gemini')!;
+  assert.ok(agyPlan1.windowFiveHourPct !== undefined, '5h window % included on 1-day report');
+
+  const txt7 = renderReport(rep7);
+  assert.match(txt7, /weekly plans \(.*of 1 plan, across 2 calibrated plans\)/, 'multi-plan Claude role clarifies plan-weeks');
+  assert.match(txt7, /spans weekly reset/, '7d window notes when weekly reset fell inside the window');
+  assert.match(txt7, /resets 2026-12-19 00:00Z/, 'live weekly quota shows reset timestamp');
+  assert.match(txt7, /vault-ben-3 …CAAA \(claude\): \$500.*live: stale \(poll failing since 2026-12-12\)/, 'stale quota shown as stale rather than 0% measured');
 });

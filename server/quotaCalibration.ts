@@ -72,22 +72,26 @@ export function fitStretches(
   unitsBetween: (fromMs: number, toMs: number) => number,
 ): StretchFit {
   if (samples.length < 2) return { stretches: 0 };
-  const all: { dPct: number; dUnits: number; onEdge: boolean }[] = [];
+  const all: { dPct: number; dUnits: number; onEdge: boolean; resetGroup: number; contiguous: boolean }[] = [];
   let anchor = samples[0];
   let anchorOnEdge = false;
+  let resetGroup = 0;
+  let prevPushedEndMs = -1;
   for (let i = 1; i < samples.length; i++) {
     const cur = samples[i];
     if (cur.atMs <= anchor.atMs) continue;
     if (!sameResetWindow(anchor.resetsAt, cur.resetsAt) || cur.pct < anchor.pct) {
       anchor = cur;
       anchorOnEdge = false;
+      resetGroup++;
       continue;
     }
     const dPct = cur.pct - anchor.pct;
     if (dPct < 1) continue;
     const dUnits = unitsBetween(anchor.atMs, cur.atMs);
     if (dUnits > 0) {
-      all.push({ dPct, dUnits, onEdge: anchorOnEdge });
+      all.push({ dPct, dUnits, onEdge: anchorOnEdge, resetGroup, contiguous: anchor.atMs === prevPushedEndMs });
+      prevPushedEndMs = cur.atMs;
     }
     anchor = cur;
     anchorOnEdge = true;
@@ -103,9 +107,35 @@ export function fitStretches(
   if (!unitsPerPct || stretches.length < 2) {
     return { unitsPerPct, stretches: stretches.length };
   }
+  // Coalesce contiguous same-reset-window 1%-tick stretches when total observed % is large enough so single-turn
+  // timestamp jitter across integer 1% boundaries averages out instead of inflating MAE/MAPE.
+  const minStepPct = sumPct >= 20 ? 5 : sumPct >= 9 ? 3 : 1;
+  const evalStretches: { dPct: number; dUnits: number; resetGroup: number; contiguousTail: boolean }[] = [];
+  if (minStepPct > 1) {
+    let cur: { dPct: number; dUnits: number; resetGroup: number; contiguousFromPrev: boolean } | undefined;
+    for (const s of stretches) {
+      if (cur && s.resetGroup === cur.resetGroup && s.contiguous && cur.dPct < minStepPct) {
+        cur.dPct += s.dPct;
+        cur.dUnits += s.dUnits;
+      } else {
+        if (cur) evalStretches.push({ dPct: cur.dPct, dUnits: cur.dUnits, resetGroup: cur.resetGroup, contiguousTail: cur.contiguousFromPrev });
+        cur = { dPct: s.dPct, dUnits: s.dUnits, resetGroup: s.resetGroup, contiguousFromPrev: s.contiguous };
+      }
+    }
+    if (cur) {
+      const prev = evalStretches.at(-1);
+      if (prev && cur.dPct < minStepPct && cur.resetGroup === prev.resetGroup && cur.contiguousFromPrev) {
+        prev.dPct += cur.dPct;
+        prev.dUnits += cur.dUnits;
+      } else {
+        evalStretches.push({ dPct: cur.dPct, dUnits: cur.dUnits, resetGroup: cur.resetGroup, contiguousTail: cur.contiguousFromPrev });
+      }
+    }
+  }
+  const scored = evalStretches.length >= 2 ? evalStretches : stretches;
   let absErrSum = 0;
   let relErrSum = 0;
-  for (const s of stretches) {
+  for (const s of scored) {
     const pred = s.dUnits / unitsPerPct;
     const err = Math.abs(pred - s.dPct);
     absErrSum += err;
@@ -114,8 +144,8 @@ export function fitStretches(
   return {
     unitsPerPct,
     stretches: stretches.length,
-    maePct: Math.round((absErrSum / stretches.length) * 100) / 100,
-    mape: Math.round((relErrSum / stretches.length) * 1000) / 1000,
+    maePct: Math.round((absErrSum / scored.length) * 100) / 100,
+    mape: Math.round((relErrSum / scored.length) * 1000) / 1000,
   };
 }
 
