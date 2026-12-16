@@ -273,6 +273,8 @@ async function preemptLeg(t: Parameters<typeof setup>[0], mode: 'on' | 'warn', f
   s.store.putMachine({ id: 'biscuit', host: 'biscuit', portalUrl: 'x', sessionIds: [], sandboxes: [{ id: 'slot1', sessionIds: ['5449aaaa'] } as never] } as never);
   s.request(['5449aaaa']);
   const leg = s.request([], 'w6100');
+  leg.status = 'queued';
+  s.store.putWork(leg);
   x.preemptVerdict = () => ({ move: 'beast' });
   (s.agents as unknown as { branchNow: () => string }).branchNow = () => 'w5869-fix';
   (s.agents as unknown as { saveSandboxWork: () => Promise<unknown> }).saveSandboxWork = async () => ({ files: 0, pushed: true, notes: [] });

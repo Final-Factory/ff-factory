@@ -4712,6 +4712,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (nbPin) throw new Error(`${workBarText(m, nbPin)}. ${w.id} is not pinned to ${m}: pin it to another computer, or not at all.`);
     w.machinePin = { ids: [m], why: `the dispatcher: ${clip(note.trim(), 280)}` };
     w.awayKept = undefined;
+    // w9287: align queuedFor.needs with the new pin immediately so nothing sees stale needs.
+    if (w.status === 'queued') w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [m] };
     this.roomFlags.delete(w.id);
     this.stamp(w, `pinned to ${m} by the dispatcher: ${clip(note.trim(), 200)}`);
     this.store.putWork(w);
@@ -6762,10 +6764,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w2610: timed_place told a timed leg's own worker it may not time where it is: no new leg is filed (that looped, w2607 ->
    * w2608 -> w2609); its log says so and the dispatcher is told to move it. Returns what the worker is told.
    */
-  misplacedTimedLeg(sessionId: string, id: string, from: string, needs: readonly string[], why: string): string {
+  misplacedTimedLeg(sessionId: string, id: string, from: string, needs: readonly string[], why: string, pinned?: { id: string; why: string }): string {
     const w = this.store.work.get(id);
     const to = needs.length ? needs.join(' > ') : 'a computer that takes timed runs';
     if (w) {
+      // w9287: persist the pin from timed_place on ownLeg so moving/re-queuing never loses it to the auto-starter or w6754.
+      if (pinned) {
+        const m = placeId(pinned.id);
+        w.machinePin = { ids: [m], why: pinned.why };
+        if (w.status === 'queued') w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [m] };
+      }
       this.stamp(w, `timed leg ask (w1969) from its own worker ${sessionId.slice(0, 8)} on ${from}: not here, it moves to ${to}; no new leg filed (w2610): ${why}`);
       this.store.putWork(w);
       this.toDispatcher(`[ledger] ${w.id} "${clip(w.title, 80)}" is a timed leg whose own worker ${sessionId.slice(0, 8)} runs on ${from}, where timed_place does not let it time (${why}). Move it: stop_agent with move_to ${needs[0] ?? 'a computer that takes timed runs'}, or decide_work queue it with needs ${to}. FF Factory filed no new leg (w2610).`, w.requestedBy);
@@ -11393,7 +11401,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const live = new Set<string>();
     for (const w of this.store.work.values()) {
       if (w.status === 'done' || w.status === 'rejected' || w.status === 'cancelled' || w.status === 'merged') continue;
-      const parent = w.pair?.for ? this.store.work.get(w.pair.for) : undefined;
+      const parentId = w.pair?.for ?? w.timedLeg?.for;
+      const parent = parentId ? this.store.work.get(parentId) : undefined;
       const lines: string[] = [];
       const drop = { avoid: [] as string[], needs: [] as string[] };
       let marks: string[] | undefined;

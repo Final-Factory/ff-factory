@@ -181,7 +181,7 @@ import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
 import { machinePinOf, pinFromText, pinRefusal, type MachinePin } from './machinePin.ts';
 import { awayLead, awayLine, awayOf, longAway, namesMachine, type Away, type AwayFacts } from './machineAway.ts';
-import { notIdle, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant } from './timedLegPlace.ts';
+import { excludedMachinesFromText, notIdle, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant } from './timedLegPlace.ts';
 import { machineAskProblem, placementForkProblem } from '../shared/machineAsk.ts';
 import { releaseBranchAskProblem } from '../shared/releaseBranchAsk.ts';
 import { StandingAgents } from './standing.ts';
@@ -2504,7 +2504,7 @@ export class Agents {
       text = `Elsewhere (w1969, w1996): ${d.why}. Build both players here (a build takes a shared ticket; ${PLAYERS_IN_SANDBOX}), then call timed_run with machine "${d.timedRun}": its daemon times both there, interleaved, under that computer's own exclusive ticket, and the table and logs come back to you; no worker starts there and nothing is rebuilt. Take no exclusive ticket here.${d.choose ? ` That is for a Windows player A/B (a save played by two builds, probe_ab_win.sh's legs). For anything else timed (a snippet timed in the editor, a Performance test, a profiler capture, a Mac player), call timed_place again with via "leg": a new worker on a small computer then builds and times it.` : ''}`;
     } else if (d.ownLeg) {
       this.setTimedVerdict(info, { verdict: 'elsewhere', why: d.why, until });
-      text = `Not here (w1969, w2610): ${d.why}. ${this.orchestrators.misplacedTimedLeg(info.id, d.ownLeg, machineId, d.needs ?? [], d.why)}`;
+      text = `Not here (w1969, w2610): ${d.why}. ${this.orchestrators.misplacedTimedLeg(info.id, d.ownLeg, machineId, d.needs ?? [], d.why, pinned && d.pinned ? pinned : undefined)}`;
     } else {
       const leg = this.orchestrators.fileTimedLeg(info.id, { what, brief: String(a.brief ?? ''), from: machineId, needs: d.needs ?? [], why: d.why, ...(request ? { request } : {}), ...(platform ? { platform } : {}), ...(pinned && d.pinned ? { pinned } : {}) });
       this.setTimedVerdict(info, { verdict: 'elsewhere', why: d.why, until, leg: leg.id });
@@ -6877,6 +6877,46 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return out;
   }
 
+  /** w9287: explicit machine exclusions from a timed leg's brief/constraints (and its parent's brief/constraints/notes). */
+  private timedLegExclusions(w: WorkItem): Record<string, string> {
+    const known = this.knownMachines();
+    const parent = w.timedLeg?.for ? this.store.work.get(w.timedLeg.for) : undefined;
+    const sources: (string | undefined)[] = [
+      w.brief,
+      w.constraints,
+      ...(w.notes ?? []).map((n) => n.text),
+      parent?.brief,
+      parent?.constraints,
+      ...(parent?.notes ?? []).map((n) => n.text),
+    ];
+    const out: Record<string, string> = {};
+    for (const src of sources) {
+      for (const [id, why] of Object.entries(excludedMachinesFromText(src, known))) {
+        if (!out[id]) out[id] = why;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * w9287: why an in-flight or about-to-start timed leg auto-start on `machine` must abort now, or undefined.
+   * Re-reads live store state so a pin set by the dispatcher or timed_place (or a new noLoadTests/exclusion) always wins.
+   */
+  private timedLegStartAbortReason(id: string, machine: string): string | undefined {
+    const cur = this.store.work.get(id);
+    if (!cur || cur.status !== 'queued' || !isOpen(cur)) return `${id} is no longer Queued`;
+    const m = placeId(machine);
+    const pin = this.pinOf(cur);
+    if (pin && !pin.ids.includes(m)) return `${id} is now pinned to ${pin.ids.join(' or ')} (${pin.why}), not ${m} (w9287)`;
+    const p = this.places().find((c) => c.id === m);
+    if (p) {
+      const exclude = this.timedLegExclusions(cur);
+      const ineligible = timedEligible(p, this.placement(), undefined, exclude);
+      if (ineligible) return `${m} is no longer eligible for timed leg ${id}: ${ineligible} (w9287)`;
+    }
+    return undefined;
+  }
+
   /**
    * timedLegStep's facts for a Queued timed leg, and its step (w2055, server/timedLegPlace.ts). The leg's platform is the
    * one timed_place was asked for; a leg from before w2055 has none, and goes by its small computers' platform when they
@@ -6889,8 +6929,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const os = [...new Set(leg.small.map((id) => places.find((p) => p.id === id)?.platform))];
     const platform = leg.platform ?? (os.length === 1 && os[0] ? os[0] : undefined);
     const occupants: Record<string, Occupant[]> = {};
-    for (const p of places) if (p.online && !p.noTimedRuns) occupants[p.id] = this.preemptOccupants(p.id);
-    const input = { id: w.id, priority: w.priority, ...(platform ? { platform } : {}), places, prefs: this.placement(), occupants, now: Date.now(), blipMs: this.timedBlip().ms };
+    for (const p of places) if (p.online && !p.noTimedRuns && !p.noLoadTests) occupants[p.id] = this.preemptOccupants(p.id);
+    const exclude = this.timedLegExclusions(w);
+    const input = { id: w.id, priority: w.priority, ...(platform ? { platform } : {}), places, prefs: this.placement(), occupants, now: Date.now(), blipMs: this.timedBlip().ms, ...(Object.keys(exclude).length ? { exclude } : {}) };
     // w2521: a leg pinned to its computer (a display, a GPU) starts or waits there alone, and never widens.
     const pin = this.pinOf(w);
     if (pin) return { step: pinnedLegStep(input, pin), big: false };
@@ -7014,26 +7055,41 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   startTimedLeg(w: WorkItem, machine: string, why: string, moves: readonly Occupant[] = []): boolean {
     if (this.legStarting.has(w.id) || [...this.legStarting.values()].includes(machine)) return false;
     // w2548: never beside a start_agent of it, nor once it has a worker (the pass may hold an older copy of the request).
-    if (this.agentStarting.has(w.id) || this.workersOn(this.store.work.get(w.id) ?? w).length) return false;
-    // w3530: an idle computer's last free sandbox that a Queued pair run holds is not the timed leg's (a pre-empt makes its own room).
-    const held = moves.length ? undefined : this.heldFor(machine, w);
-    if (held) {
-      console.log(`timed leg (w2055): ${w.id} not started on ${machine}: ${held.split(/\. Start /)[0]} (w3530)`);
+    const cur = this.store.work.get(w.id) ?? w;
+    if (this.agentStarting.has(cur.id) || this.workersOn(cur).length) return false;
+    // w9287: check live pin and eligibility right at entry (cur may have been pinned or excluded since timedLegStepFor ran).
+    const entryAbort = this.timedLegStartAbortReason(cur.id, machine);
+    if (entryAbort) {
+      console.log(`timed leg (w2055): ${cur.id} not started on ${machine}: ${entryAbort}`);
       return false;
     }
-    this.legStarting.set(w.id, machine);
-    void this.runTimedLegStart(w, machine, why, moves)
+    // w3530: an idle computer's last free sandbox that a Queued pair run holds is not the timed leg's (a pre-empt makes its own room).
+    const held = moves.length ? undefined : this.heldFor(machine, cur);
+    if (held) {
+      console.log(`timed leg (w2055): ${cur.id} not started on ${machine}: ${held.split(/\. Start /)[0]} (w3530)`);
+      return false;
+    }
+    this.legStarting.set(cur.id, machine);
+    let repinned = false;
+    void this.runTimedLegStart(cur, machine, why, moves)
       .catch((e) => {
-        console.warn(`timed leg (w2055): starting ${w.id} on ${machine} failed: ${(e as Error).message}; it stays Queued`);
-        this.orchestrators.noteTimedLegStart(w.id, `FF Factory could not start it on ${machine} itself (${(e as Error).message}); it stays Queued (w2055)`);
+        const msg = (e as Error).message;
+        if (msg.includes('is now pinned to')) repinned = true;
+        console.warn(`timed leg (w2055): starting ${cur.id} on ${machine} failed: ${msg}; it stays Queued`);
+        this.orchestrators.noteTimedLegStart(cur.id, `FF Factory could not start it on ${machine} itself (${msg}); it stays Queued (w2055)`);
       })
-      .finally(() => this.legStarting.delete(w.id));
+      .finally(() => {
+        this.legStarting.delete(cur.id);
+        if (repinned) this.blockerWatch?.kick();
+      });
     return true;
   }
 
   private async runTimedLegStart(w: WorkItem, machine: string, why: string, moves: readonly Occupant[]) {
     const hold = `timed leg ${w.id} (${w.priority} priority) needs ${machine}, and FF Factory freed it for the leg (w2055)`;
     for (const o of moves) {
+      const preAbort = this.timedLegStartAbortReason(w.id, machine);
+      if (preAbort) throw new Error(preAbort);
       const info = this.store.sessions.get(o.session);
       if (!info || info.machineId !== machine) continue;
       const sb = this.store.machines.get(machine)?.sandboxes?.find((x) => x.id === info.machineSandbox);
@@ -7072,13 +7128,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       if (!sb) await new Promise((r) => setTimeout(r, 500));
     }
     if (!sb) throw new Error(`no free sandbox on ${machine}`);
-    let cur = this.store.work.get(w.id);
-    if (!cur || cur.status !== 'queued' || !isOpen(cur)) throw new Error(`${w.id} is no longer Queued`);
+    const midAbort = this.timedLegStartAbortReason(w.id, machine);
+    if (midAbort) throw new Error(midAbort);
+    let cur = this.store.work.get(w.id)!;
     const key = `${machine}/${sb.id}`;
     const handed = await this.prepareForNewWork(sb.id, machine, cur.id, cur.source, false);
-    // w2548: checked again after the wait, in the same run as the start below, so nothing starts it in between.
-    cur = this.store.work.get(w.id);
-    if (!cur || cur.status !== 'queued' || !isOpen(cur)) throw new Error(`${w.id} is no longer Queued`);
+    // w2548, w9287: checked again after the wait, in the same synchronous turn as startWorker below, so a pin or another start in between always wins.
+    const lateAbort = this.timedLegStartAbortReason(w.id, machine);
+    if (lateAbort) throw new Error(lateAbort);
+    cur = this.store.work.get(w.id)!;
     const late = this.agentStarting.get(cur.id);
     if (late) throw new Error(`a start_agent for it is starting it in ${late} now (w2548)`);
     const has = this.workersOn(cur);
@@ -12654,8 +12712,13 @@ ${w.repo ?? ''}
       if (w) {
         const underWay = this.startUnderWay(w.id, 'agent');
         if (underWay) throw new Error(`${w.id} is being started already: ${underWay}. Do not start it again: its worker reports to its person's orchestrator once it runs.`);
-        const live = this.workersOn(this.store.work.get(w.id) ?? w);
+        const curW = this.store.work.get(w.id) ?? w;
+        const live = this.workersOn(curW);
         if (live.length && !override) throw new Error(`${w.id} already has ${live.map((id) => this.orchestrators.workerLine(id)).join(', ')}, started while this start_agent waited for its sandbox: send it there (message_agent with work_id).`);
+        // w9287: a pin set while start_agent waited for its sandbox always wins over the old machine.
+        const pinNow = newOn ? this.pinOf(curW) : undefined;
+        const pinErr = pinNow ? pinRefusal(curW.id, pinNow, newOn!) : undefined;
+        if (pinErr) throw new Error(pinErr);
       }
       if (role === 'dispatcher') this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
       // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
