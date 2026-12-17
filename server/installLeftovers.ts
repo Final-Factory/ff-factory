@@ -220,6 +220,14 @@ export interface InstallLeftoverSettings {
   strayTargetHours: number;
   /** Git-ignored `cicd/builds/*` entries inside a sandbox untouched this many days go (w9542/w9544). */
   cicdBuildDays: number;
+  /** w9594: per-CARGO_HOME cap in GB (shared cache/ffu-shared/cargo gets 2x); oldest registry/cache, registry/src & git/checkouts > cargoHomeKeepDays pruned down to 75% of cap. 0: off. */
+  cargoHomeCapGB: number;
+  /** w9594: minimum untouched age in days before a CARGO_HOME crate/checkout entry may be pruned under cargoHomeCapGB. */
+  cargoHomeKeepDays: number;
+  /** w9594: newest entries kept in <root>/player-cache/ (matching player_cache.py default 8); older untouched entries go. 0: off. */
+  playerCacheKeep: number;
+  /** w9594: hours an excess <root>/player-cache/ entry must be untouched before removal (low pass uses lowCacheSettleMinutes). */
+  playerCacheUntouchedHours: number;
 }
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
@@ -243,9 +251,9 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   ffuSlotIdleDays: 7,
   ffuSlotKeepHours: 48,
   ffuSlotReleasedKeepHours: 1,
-  runnerTargetMode: 'off',
+  runnerTargetMode: 'on',
   runnerFirstMode: 'on',
-  ffuFirstSweepMode: 'warn',
+  ffuFirstSweepMode: 'on',
   runnerTargetKeepHours: 48,
   runnerTargetCapGB: 24,
   runnerLowMode: 'prune',
@@ -255,6 +263,10 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   parrelSyncCloneDays: 7,
   strayTargetHours: 24,
   cicdBuildDays: 7,
+  cargoHomeCapGB: 4,
+  cargoHomeKeepDays: 14,
+  playerCacheKeep: 8,
+  playerCacheUntouchedHours: 24,
 };
 
 /**
@@ -350,6 +362,10 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     parrelSyncCloneDays: n('parrelSyncCloneDays', 1, 365),
     strayTargetHours: n('strayTargetHours', 1, 24 * 365),
     cicdBuildDays: n('cicdBuildDays', 1, 365),
+    cargoHomeCapGB: n('cargoHomeCapGB', 0, 1000),
+    cargoHomeKeepDays: n('cargoHomeKeepDays', 1, 365),
+    playerCacheKeep: n('playerCacheKeep', 0, 100),
+    playerCacheUntouchedHours: n('playerCacheUntouchedHours', 1, 24 * 30),
   };
 }
 
@@ -2286,6 +2302,88 @@ export async function planInstallLeftovers(o: {
   }
 
   await ffuSlotTargets();
+
+  // ---- w9594: <root>/player-cache/ retention (keeps newest playerCacheKeep entries, matching player_cache.py default 8;
+  // skips hidden/staging entries like .fetch-* and .building-*).
+  if (s.playerCacheKeep > 0) {
+    const playerCache = path.join(root, 'player-cache');
+    const entries = (await newestFirst(playerCache)).filter((e) => !e.name.startsWith('.'));
+    const pcAge = o.low ? settleMs : s.playerCacheUntouchedHours * HOUR;
+    for (const e of entries.slice(s.playerCacheKeep)) {
+      const p = path.join(playerCache, e.name);
+      await take(p, playerCache, 'player-cache-old', `a cached player build beyond the newest ${s.playerCacheKeep}, untouched for ${o.low ? `${pcAge / 60_000} min (the disk is low)` : `${s.playerCacheUntouchedHours} h`} (w9594)`, pcAge);
+    }
+  }
+
+  // ---- w9594: bound CARGO_HOME (registry/cache, registry/src, git/checkouts) across shared caches, ffu slots and runners.
+  // Never touches .package-cache, bin/, config.toml, registry/index or git/db; skips busy slots/runners and links.
+  if (s.cargoHomeCapGB > 0) {
+    const cargoHomes: { dir: string; capBytes: number; base: string; busy?: boolean }[] = [
+      { dir: path.join(root, 'cache', 'cargo'), capBytes: s.cargoHomeCapGB * GB, base: path.join(root, 'cache') },
+      { dir: path.join(root, 'cache', 'ffu-shared', 'cargo'), capBytes: s.cargoHomeCapGB * 2 * GB, base: path.join(root, 'cache') },
+      { dir: path.join(root, 'cache-medium', 'cargo'), capBytes: s.cargoHomeCapGB * GB, base: path.join(root, 'cache-medium') },
+    ];
+    const ffuRunnersDir = path.join(root, 'ffu-runners');
+    const runnerCargo = path.join(ffuRunnersDir, 'cargo');
+    if (fs.existsSync(runnerCargo)) {
+      let anyRunnerBusy = false;
+      for (const r of await children(ffuRunnersDir)) {
+        if (!r.isDirectory() || r.name === 'cargo') continue;
+        if (runnerJobWhy(path.join(ffuRunnersDir, r.name), o.procs, now, o.runnerLog)) {
+          anyRunnerBusy = true;
+          break;
+        }
+      }
+      cargoHomes.push({ dir: runnerCargo, capBytes: s.cargoHomeCapGB * 2 * GB, base: ffuRunnersDir, busy: anyRunnerBusy });
+    }
+    const ffuSandboxesDir = path.join(root, 'ffu-sandboxes');
+    for (const sb of await children(ffuSandboxesDir)) {
+      if (!sb.isDirectory() || !/^slot\d+$/i.test(sb.name)) continue;
+      const slotDir = path.join(ffuSandboxesDir, sb.name);
+      const slotCargo = path.join(slotDir, 'cargo');
+      if (!fs.existsSync(slotCargo)) continue;
+      const busy = !!(o.procs && runsFromDir(slotDir, slotDir, o.procs, await places())) || (await newestTopWrite(slotCargo)) > now - settleMs;
+      cargoHomes.push({ dir: slotCargo, capBytes: s.cargoHomeCapGB * GB, base: slotDir, busy });
+    }
+    const keepCutoff = now - s.cargoHomeKeepDays * DAY;
+    const gbs = (b: number) => `${(b / GB).toFixed(2)} GB`;
+    for (const home of cargoHomes) {
+      if (home.busy || !fs.existsSync(home.dir) || isLink(home.dir) || !within(home.dir, root)) continue;
+      if (neverDelete(home.dir, relaxed(home.base)) || (await linkOnPath(root, home.dir, true))) continue;
+      const candidates: { p: string; mtime: number; bytes: number }[] = [];
+      for (const sub of ['registry/cache', 'registry/src', 'git/checkouts']) {
+        const subDir = path.join(home.dir, ...sub.split('/'));
+        if (!fs.existsSync(subDir) || isLink(subDir)) continue;
+        for (const idx of await children(subDir)) {
+          if (!idx.isDirectory() || idx.isSymbolicLink()) continue;
+          const idxDir = path.join(subDir, idx.name);
+          for (const e of await children(idxDir)) {
+            if (e.isSymbolicLink()) continue;
+            const p = path.join(idxDir, e.name);
+            if (isLink(p) || neverDelete(p, relaxed(home.base))) continue;
+            const st = fs.statSync(p, { throwIfNoEntry: false });
+            if (!st) continue;
+            const bytes = e.isDirectory() ? await sizeOf(p, 50_000) : st.size;
+            candidates.push({ p, mtime: st.mtimeMs, bytes });
+          }
+        }
+      }
+      let total = candidates.reduce((a, c) => a + c.bytes, 0);
+      if (total <= home.capBytes) continue;
+      const targetBytes = home.capBytes * 0.75;
+      for (const c of candidates.sort((a, b) => a.mtime - b.mtime)) {
+        if (total <= targetBytes) break;
+        if (c.mtime > keepCutoff) continue;
+        items.set(c.p, {
+          path: c.p,
+          rule: 'cargo-home-cap',
+          why: `CARGO_HOME ${path.relative(root, home.dir)} over ${gbs(home.capBytes)} cap (${gbs(total)}): removing cached crate/checkout untouched > ${s.cargoHomeKeepDays} d (w9594)`,
+          base: home.base,
+        });
+        total -= c.bytes;
+      }
+    }
+  }
 
   // ---- stale scratch: named after an open request it stays; the rest goes by age
   const scratch = path.join(root, 'scratch');

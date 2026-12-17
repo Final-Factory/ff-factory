@@ -57,6 +57,8 @@ export interface StaleOutputSettings {
    * warn: log what it would free, free nothing; off: nothing.
    */
   ffuSlotSweep: 'off' | 'warn' | 'on';
+  /** w9594: unattributed entries in `<sandbox>/Builds/` or `.nightly-builds/` untouched this many days (and holding no git repo) go. */
+  unattributedBuildDays: number;
 }
 
 export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
@@ -71,6 +73,7 @@ export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
   ffuBusyRetry: 'on',
   ffuBusyRetryMinutes: 5,
   ffuSlotSweep: 'on',
+  unattributedBuildDays: 14,
 };
 
 /** The settings in force: the defaults under whatever config gave (unknown or ill-typed values ignored). */
@@ -89,6 +92,7 @@ export function staleOutputSettings(raw: unknown): StaleOutputSettings {
     ffuBusyRetry: r.ffuBusyRetry === 'off' || r.ffuBusyRetry === 'warn' || r.ffuBusyRetry === 'on' ? r.ffuBusyRetry : STALE_OUTPUT_DEFAULTS.ffuBusyRetry,
     ffuBusyRetryMinutes: n('ffuBusyRetryMinutes', 1, 60),
     ffuSlotSweep: r.ffuSlotSweep === 'off' || r.ffuSlotSweep === 'warn' || r.ffuSlotSweep === 'on' ? r.ffuSlotSweep : STALE_OUTPUT_DEFAULTS.ffuSlotSweep,
+    unattributedBuildDays: n('unattributedBuildDays', 1, 365),
     ...(Array.isArray(r.nightlyRoots) ? { nightlyRoots: r.nightlyRoots.filter((x): x is string => typeof x === 'string' && x.trim() !== '') } : {}),
   };
 }
@@ -244,6 +248,11 @@ export async function planStaleOutput(opts: {
           if (await byRequest(p, place.path, 'stale-build', 'build output')) continue;
           if (e.isDirectory() && SHA_BUILD.test(e.name)) {
             await take(p, place.path, 'commit-build', `a player build of commit ${e.name.slice(0, 12)} (rebuildable), untouched for ${s.shaBuildDays} day(s)`, Math.max(s.shaBuildDays * DAY, s.untouchedHours * HOUR));
+            continue;
+          }
+          const oldEnough = await blocked(p, place.path, Math.max(s.unattributedBuildDays * DAY, s.untouchedHours * HOUR));
+          if (!oldEnough) {
+            items.set(p, { path: p, rule: 'old-unattributed-build', why: `unattributed build output in ${place.id}/${d.name} untouched for ${s.unattributedBuildDays} days (w9594)`, base: place.path });
             continue;
           }
           const b = await blocked(p, place.path, s.untouchedHours * HOUR);

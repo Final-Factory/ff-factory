@@ -75,13 +75,13 @@ test('w8544: a build or a program running from the slot keeps it whole; an idle 
 });
 
 test('w8544: the mode and the start line; off does nothing; a slot with no target yet says so', async (t) => {
-  assert.equal(takeSweepMode({}), 'warn');
-  assert.equal(takeSweepMode({ FF_FFU_TAKE_SWEEP: 'ON' }), 'on');
+  assert.equal(takeSweepMode({}), 'on');
+  assert.equal(takeSweepMode({ FF_FFU_TAKE_SWEEP: 'WARN' }), 'warn');
   assert.equal(takeSweepMode({ FF_FFU_TAKE_SWEEP: 'off' }), 'off');
-  assert.equal(takeSweepModeOf({}), 'warn');
-  assert.equal(takeSweepModeOf({ ffuTakeSweepMode: 'on' }), 'on');
-  assert.equal(takeSweepModeOf({ ffuTakeSweepMode: 'yes' }), 'warn');
-  assert.match(takeSweepModeLine({}), /: warn \(the default\) \(w8544\)/);
+  assert.equal(takeSweepModeOf({}), 'on');
+  assert.equal(takeSweepModeOf({ ffuTakeSweepMode: 'warn' }), 'warn');
+  assert.equal(takeSweepModeOf({ ffuTakeSweepMode: 'yes' }), 'on');
+  assert.match(takeSweepModeLine({}), /: on \(the default\) \(w8544\)/);
   assert.match(takeSweepModeLine({ ffuTakeSweepMode: 'yes' }), /is not "on", "warn" or "off"/);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w8544e-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
