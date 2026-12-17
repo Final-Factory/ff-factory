@@ -174,11 +174,11 @@ test("a clone on a disk with no block clone hard-links uv, npm and Playwright en
   const line = (await p.caches.tick())!;
   const dir = slotCacheDir(p.root, "slot1");
   const m = readMarker(dir)!;
-  assert.deepEqual(m.linked, ["uv", "npm", "ms-playwright"]);
+  assert.deepEqual(m.linked, ["uv", "npm", "ms-playwright", "cargo"]);
   assert.equal(ino(path.join(dir, "ms-playwright", "chromium-1140", "chrome")), ino(seedDir(p.root, "ms-playwright", "chromium-1140", "chrome")));
   assert.notEqual(ino(path.join(dir, "ms-playwright", ".links", "abc")), ino(seedDir(p.root, "ms-playwright", ".links", "abc")));
-  assert.notEqual(ino(path.join(dir, "cargo", "registry", "cache", "idx", "serde-1.0.crate")), ino(seedDir(p.root, "cargo", "registry", "cache", "idx", "serde-1.0.crate")), "cargo trusts its home: never linked");
-  assert.match(line, /hard-linked the seed's content-addressed entries of uv, npm, ms-playwright \(no block clones on this disk, w9062\)/);
+  assert.equal(ino(path.join(dir, "cargo", "registry", "cache", "idx", "serde-1.0.crate")), ino(seedDir(p.root, "cargo", "registry", "cache", "idx", "serde-1.0.crate")), "cargo registry/cache is hard-linked on ext4 (w9544)");
+  assert.match(line, /hard-linked the seed's content-addressed entries of uv, npm, ms-playwright, cargo \(no block clones on this disk, w9062\)/);
   assert.deepEqual(missingSlotCaches(p.root, "slot1"), [], "a linked clone is a whole clone under warn");
 });
 
@@ -201,8 +201,8 @@ test("N clones on a disk with no block clone cost well under N x the seed (the d
   assert.ok(full >= ids.length * seed * 0.99, `full copies add ${full} bytes`);
 });
 
-test("a disk that makes block clones, hardLinks unset, or the shared lock on: every clone is a copy as before", async (t) => {
-  for (const o of [{ blockClone: () => true }, { hardLinks: false }, { setting: "on" as const }]) {
+test("a disk that makes block clones or hardLinks unset: every clone is a copy; sharedLock on with hardLinks still links on ext4 (w9544)", async (t) => {
+  for (const o of [{ blockClone: () => true }, { hardLinks: false }]) {
     const p = keeper(t, [{ id: "slot1", idle: true }], o);
     const line = (await p.caches.tick())!;
     const dir = slotCacheDir(p.root, "slot1");
@@ -210,27 +210,53 @@ test("a disk that makes block clones, hardLinks unset, or the shared lock on: ev
     assert.notEqual(ino(path.join(dir, "uv", "archive-v0", "a1", "pkg", "__init__.py")), ino(seedDir(p.root, "uv", "archive-v0", "a1", "pkg", "__init__.py")));
     assert.doesNotMatch(line, /hard-linked/);
   }
+  // w9544: under sharedLock "on" with hardLinks enabled on ext4, content-addressed entries are hard-linked
+  const onLinked = keeper(t, [{ id: "slot1", idle: true }], { setting: "on", hardLinks: true });
+  await onLinked.caches.tick();
+  const onDir = slotCacheDir(onLinked.root, "slot1");
+  assert.ok(readMarker(onDir)!.linked?.includes("uv"));
+  assert.equal(ino(path.join(onDir, "uv", "archive-v0", "a1", "pkg", "__init__.py")), ino(seedDir(onLinked.root, "uv", "archive-v0", "a1", "pkg", "__init__.py")));
+  assert.deepEqual(sharedLockBlockers(onLinked.root, ["slot1"], process.platform, true), []);
 });
 
-test("under on a hard-linked clone counts missing, holds on off, and an idle one is made again as a copy", async (t) => {
+test("under on with hardLinks off (slotCacheLinks off way back), a hard-linked clone counts missing, holds on off, and an idle one is made again as a copy", async (t) => {
   const p = keeper(t, [{ id: "slot1", idle: true }]);
   await p.caches.tick();
   const dir = slotCacheDir(p.root, "slot1");
-  assert.deepEqual(missingSlotCaches(p.root, "slot1", undefined, undefined, true), ["uv", "npm", "ms-playwright"]);
+  assert.deepEqual(missingSlotCaches(p.root, "slot1", undefined, undefined, true), ["uv", "npm", "ms-playwright", "cargo"]);
   assert.match(sharedLockBlockers(p.root, ["slot1"]).join("\n"), /sandbox slot1 lacks 3 of its \d+ cache clones \(uv, npm, ms-playwright;/);
 
-  // the daemon restarts under on: a busy sandbox keeps its linked clone (its agents may use it), an idle one is copied
+  // the daemon restarts under on with hardLinks: false: a busy sandbox keeps its linked clone (its agents may use it), an idle one is copied
   const sbs = [{ id: "slot1", idle: false }];
-  const on = keeper(t, sbs, { root: p.root, setting: "on" });
+  const on = keeper(t, sbs, { root: p.root, setting: "on", hardLinks: false });
   assert.equal(await on.caches.tick(), undefined);
-  assert.deepEqual(readMarker(dir)!.linked, ["uv", "npm", "ms-playwright"]);
+  assert.deepEqual(readMarker(dir)!.linked, ["uv", "npm", "ms-playwright", "cargo"]);
   sbs[0]!.idle = true;
   const line = (await on.caches.tick())!;
-  assert.match(line, /slot caches: slot1: completed from the shared seed .* made uv, npm, ms-playwright/);
+  assert.match(line, /slot caches: slot1: completed from the shared seed .* made uv, npm, ms-playwright, cargo/);
   const m = readMarker(dir)!;
   assert.equal(m.linked, undefined);
   assert.notEqual(ino(path.join(dir, "uv", "archive-v0", "a1", "pkg", "__init__.py")), ino(seedDir(p.root, "uv", "archive-v0", "a1", "pkg", "__init__.py")));
   assert.deepEqual(sharedLockBlockers(p.root, ["slot1"]), []);
+});
+
+test("w9544: while lowDisk is true on ext4, existing unlinked full-copy idle clones are dedupe-refreshed to hard links", async (t) => {
+  const sbs = [{ id: "slot1", idle: true }, { id: "slot2", idle: true }];
+  const full = keeper(t, sbs, { hardLinks: false });
+  await full.caches.tick();
+  await full.caches.tick();
+  assert.equal(readMarker(slotCacheDir(full.root, "slot1"))!.linked, undefined);
+  assert.equal(readMarker(slotCacheDir(full.root, "slot2"))!.linked, undefined);
+
+  const dedupe = keeper(t, sbs, { root: full.root, setting: "on", hardLinks: true, lowDisk: () => "the pool's disk is at critical" });
+  const out = await dedupe.caches.tick();
+  assert.ok(out);
+  assert.ok(readMarker(slotCacheDir(full.root, "slot1"))!.linked?.includes("uv"));
+  assert.ok(readMarker(slotCacheDir(full.root, "slot2"))!.linked?.includes("uv"));
+  assert.equal(ino(path.join(slotCacheDir(full.root, "slot1"), "uv", "archive-v0", "a1", "pkg", "__init__.py")), ino(seedDir(full.root, "uv", "archive-v0", "a1", "pkg", "__init__.py")));
+
+  // Next tick while still lowDisk: already-linked clones are NOT refreshed again
+  assert.equal(await dedupe.caches.tick(), undefined);
 });
 
 // ---------------------------------------------------------------- the uv seed pruned first
@@ -377,7 +403,7 @@ test("Linux: the real cp -al shares the seed's inodes, and a clone's own unlink 
   const linked = readMarker(dir)!.linked;
   if (hasBlockClone(dir)) assert.equal(linked, undefined, "a disk with reflinks clones instead");
   else {
-    assert.deepEqual(linked, ["uv", "npm", "ms-playwright"]);
+    assert.deepEqual(linked, ["uv", "npm", "ms-playwright", "cargo"]);
     const f = path.join(dir, "uv", "archive-v0", "a2", "pkg", "big.so");
     assert.equal(ino(f), ino(seedDir(root, "uv", "archive-v0", "a2", "pkg", "big.so")));
     // uv cache prune in a slot unlinks: the seed keeps its file
