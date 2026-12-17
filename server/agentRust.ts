@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes } from './agentGit.ts';
-import { labelsProblem, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult } from './agentUvGh.ts';
+import { labelsProblem, rmInside, stamped, tidyLeftovers, tree, type AgentUvGhDeps, type AgentUvGhResult } from './agentUvGh.ts';
 import { PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, type RustTarget } from './rustPin.ts';
 
 /**
@@ -75,7 +75,8 @@ export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<A
   const stage = path.join(tools, `${NAME}-${version}.part-${run}`);
   let old: string | undefined;
   try {
-    tidyLeftovers(tools, NAME, run);
+    const held = tidyLeftovers(tools, NAME, run);
+    if (held.length) d.say(`${LABEL}: ${held.join(', ')} in ${tools} ${held.length === 1 ? 'is' : 'are'} still held and stay${held.length === 1 ? 's' : ''} for a later run (w9567).`);
     let st = stamped({ exes: exesOf(target), pin: { version } }, dir, stampFile, want);
     // Its bytes are the pinned ones, but who could write them is in its labels, which only a fresh copy resets.
     if (st.ok) {
@@ -113,21 +114,35 @@ export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<A
       try {
         fs.renameSync(dir, old);
       } catch (e) {
+        old = undefined;
         d.say(`${LABEL}: the rust at ${dir} is in use (${(e as NodeJS.ErrnoException).code}); it stays until the next rollout.`);
-        fs.rmSync(stage, { recursive: true, force: true });
+        try {
+          rmInside(tools, stage);
+        } catch {
+          // left for the next run's tidy
+        }
         return undefined;
       }
     }
     fs.renameSync(stage, dir);
     fs.writeFileSync(stampFile, `${JSON.stringify({ version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
-    if (old) fs.rmSync(old, { recursive: true, force: true });
+    // w9567 (as w8273 in agentUvGh.ts): the new copy is in place and stamped. On Windows a running cargo.exe or rustc.exe
+    // from the copy put aside lets its folder be renamed but not its binary removed (EPERM), so a removal that fails here
+    // is no failure of the install: the copy stays aside, and tidyLeftovers removes it on a later run once nothing holds it.
+    if (old) {
+      try {
+        rmInside(tools, old);
+      } catch (e) {
+        d.say(`${LABEL}: the copy put aside at ${old} is still held (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); a later run removes it once nothing holds it.`);
+      }
+    }
     d.say(`${LABEL}: rustup ${PINNED_RUSTUP.version} with Rust ${version} placed at ${dir} (on no PATH; the baseline reports its rustc and cargo, w7004).`);
     return { dir, status: 'installed' };
   } catch (e) {
     // Nothing here may throw (as ensureAgentUv): what cannot be removed stays for tidyLeftovers.
     const remove = (p: string) => {
       try {
-        fs.rmSync(p, { recursive: true, force: true });
+        rmInside(tools, p);
       } catch {
         // left for the next run's tidy
       }
