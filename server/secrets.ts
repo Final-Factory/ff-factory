@@ -370,9 +370,10 @@ function poolAccount(c: { entry: { name: string; last4: string }; how: 'normal' 
  * system payer's pool, poolRunEnv). A pinned token the vault cannot give (no such entry, disabled, or the key does not open
  * it) stops the dispatcher's start with the reason (w1078: no fallback), which the log and system_status show.
  */
-export function pinnedDispatcherEnv(cfg: Pick<Config, 'claudeAccounts'>, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } | undefined {
+export function pinnedDispatcherEnv(cfg: Pick<Config, 'claudeAccounts'>, ctx: VaultContext | undefined = vaultContext(), claudeOnly = false): { env: Record<string, string | undefined>; account: string } | undefined {
   // w8912: a dispatcher on agy runs on the system payer's Antigravity sign-in (poolRunEnv), not a pinned Claude token
-  if (runsOnAgyNow('dispatcher', ctx?.payer?.(), ctx)) return undefined;
+  // w9516: when the caller (orchestratorEnv) already resolved the model list to Claude, do not hijack back onto agy.
+  if (!claudeOnly && runsOnAgyNow('dispatcher', ctx?.payer?.(), ctx)) return undefined;
   const name = pinnedDispatcherEntry(cfg);
   if (name === undefined) return undefined;
   const got = ctx?.vault.claudeByName(name);
@@ -531,11 +532,13 @@ export function machineRunEnv(
  * session start shows it. w1717: the pool is the one the person's pool setting names (their own unless they picked another's),
  * with the same rules there as on their own.
  */
-export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string | undefined; sessionId?: string; ownPool?: boolean; dispatcher?: boolean }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
+export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string | undefined; sessionId?: string; ownPool?: boolean; dispatcher?: boolean; claudeOnly?: boolean }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
-  // w8912: on agy the person's (or the system payer's, for the dispatcher) Google sign-in replaces the pool token
+  // w8912: on agy the person's (or the system payer's, for the dispatcher) Google sign-in replaces the pool token.
+  // w9516: when the caller (orchestratorEnv) already resolved the model list / fallback to Claude, stay on Claude so
+  // applyAccountConfig and orchestratorEnv never disagree (and never start a coordinator on agy without FF_AGY_HOME).
   const agyPool = run.ownPool || !run.personId ? run.personId : (ctx.poolOf?.(run.personId) ?? run.personId);
-  if (runsOnAgyNow(run.dispatcher || run.ownPool ? 'dispatcher' : run.role, agyPool, ctx)) {
+  if (!run.claudeOnly && runsOnAgyNow(run.dispatcher || run.ownPool ? 'dispatcher' : run.role, agyPool, ctx)) {
     const a = agySessionEnv(run.personId, run.dispatcher || run.ownPool ? 'the dispatcher' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator', ctx, true, undefined, agyPool);
     return { env: { ...hostBaseEnv(), ...a.env }, account: a.account };
   }
