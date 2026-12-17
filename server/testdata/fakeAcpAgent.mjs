@@ -146,6 +146,38 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
+  // w9509: reproduce cff1b819 (permission refusal aborts sibling Read calls with empty tool_call_update and ends turn ok with no text).
+  if (text === 'refuse-batch' || text === 'narrate-then-refuse') {
+    if (text === 'narrate-then-refuse') {
+      update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking slot2...' } });
+    }
+    const bash = { toolCallId: 'b1', title: 'cat env', kind: 'execute', status: 'pending', rawInput: { command: 'cat > "$TMPDIR/env.sh"' } };
+    update(sid, { sessionUpdate: 'tool_call', ...bash });
+    const r = await ask('session/request_permission', { sessionId: sid, toolCall: bash, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
+    const ok = r.outcome?.optionId === 'a';
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'b1', status: ok ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: ok ? 'ok' : 'permission check failed for unsandboxed "cat > $TMPDIR/env.sh": user denied permission' } }] });
+    if (!ok) {
+      const read = { toolCallId: 'r1', title: 'Read', kind: 'read', status: 'pending', rawInput: { Path: '/Users/benryding/ffw/ffu-sandboxes/slot2/ffu/CLAUDE.md' } };
+      update(sid, { sessionUpdate: 'tool_call', ...read });
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'r1', status: 'failed' });
+      return send({ id, result: { stopReason: 'end_turn' } });
+    }
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'all ok' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text === 'silent-empty') {
+    const read = { toolCallId: 'r2', title: 'Read', kind: 'read', status: 'pending', rawInput: { Path: '/Users/benryding/ffw/ffu-sandboxes/slot2/ffu/CLAUDE.md' } };
+    update(sid, { sessionUpdate: 'tool_call', ...read });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'r2', status: 'failed' });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text.startsWith('Your previous turn ended with no final reply')) {
+    if (process.env.FAKE_ACP_STAY_EMPTY === '1') {
+      return send({ id, result: { stopReason: 'end_turn' } });
+    }
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `recovered: ${text}` } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   send({ id, result: { stopReason: 'refusal' } });
 }
 
