@@ -107,7 +107,7 @@ import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
 import { displayName } from '../shared/labels.ts';
 import { permissionAccess, permissionWhat, type PermissionAccess } from '../shared/permissionAccess.ts';
 import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
-import { inheritedPayer, isSamePerson, personForWork, sessionPerson, tokenPersonForWork } from './vault.ts';
+import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOwner.ts';
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
@@ -2561,10 +2561,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const login = this.d.identity.get(by.userId);
     if (!login) return false;
     const was = tokenPersonForWork(this.d.cfg, w) ?? w.requestedBy.userId;
+    const wasGithub = githubPersonForWork(this.d.cfg, w) ?? w.requestedBy.userId;
+    const repo = workRepoSlug(this.d.cfg, w);
+    const canReach = vaultContext()?.githubCanReach;
+    // w9511: keep the existing GitHub token when the acting person's GitHub token cannot reach this request's repository
+    // (e.g. Ben answering an FFU request), while Claude/AI billing still switches to them (w1031, w3606).
+    const keepGithub = !!repo && !!canReach && !same(wasGithub, login.userId) && !canReach(login.userId, repo);
     const at = this.now().toISOString();
-    w.runsFor = { userId: login.userId, displayName: login.displayName, at, why: clip(why, 200) };
+    w.runsFor = { userId: login.userId, displayName: login.displayName, at, why: clip(why, 200), ...(keepGithub ? { githubUserId: wasGithub } : {}) };
     if (same(was, login.userId)) return false;
-    this.stamp(w, `now runs for ${login.displayName}: ${why} (was ${was}; their Claude pool and GitHub token, from the next worker process start)`);
+    const ghNote = keepGithub
+      ? `their Claude pool, keeping ${wasGithub}'s GitHub token because ${login.displayName}'s lacks ${repo}`
+      : 'their Claude pool and GitHub token';
+    this.stamp(w, `now runs for ${login.displayName}: ${why} (was ${was}; ${ghNote}, from the next worker process start)`);
     return true;
   }
 
@@ -2593,6 +2602,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   sessionPersonOf(sessionId: string): string | undefined {
     const { held, served } = this.inHand(sessionId);
     return sessionPerson(this.d.cfg, held, served, this.store.sessions.get(sessionId)?.ranFor);
+  }
+
+  /**
+   * Whose GitHub token worker `sessionId`'s next process starts on (w9511): mirrors `sessionPersonOf`, keeping a
+   * reachable GitHub token when another owner took over a request whose repo their GitHub token cannot reach.
+   */
+  sessionGithubPersonOf(sessionId: string): string | undefined {
+    const { held, served } = this.inHand(sessionId);
+    return sessionGithubPerson(this.d.cfg, held, served, this.store.sessions.get(sessionId)?.ranFor);
   }
 
   /**

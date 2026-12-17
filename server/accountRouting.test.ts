@@ -10,7 +10,8 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { IntakeManager, type DiscordReader } from './intake.ts';
 import { parseBugThread, type DiscordMessage, type DiscordThread } from './intakeRules.ts';
-import { PoolHeldError, Vault, fingerprintOf, newKeyText, tokenPersonForWork, type KeySource, type VaultContext } from './vault.ts';
+import { PoolHeldError, Vault, fingerprintOf, githubPersonForWork, newKeyText, setVaultContext, tokenPersonForWork, type KeySource, type VaultContext } from './vault.ts';
+import { GithubTokens } from './githubTokens.ts';
 import { machineRunEnv, poolRunEnv } from './secrets.ts';
 import { poolLimits } from './tokenPool.ts';
 import { describeItem } from './work.ts';
@@ -856,4 +857,89 @@ test("w8912: a person whose pool setting names another's pool runs on agy on tha
   // lothsahn's setting names his own pool: Ben's owner-only sign-in is not his
   assert.throws(() => machineRunEnv(cfgOf(), { id: 'm5' }, { role: 'workers', requestedBy: LOTH, sessionId: 's4' }, ctx), /no Antigravity sign-in of lothsahn's/);
   assert.throws(() => poolRunEnv({ role: 'orchestrator', personId: 'lothsahn', sessionId: 's5' }, ctx), /no Antigravity sign-in of lothsahn's/);
+});
+
+test("w9511: an owner answering another's FFU request switches Claude billing to them, but keeps the requester's GitHub token when theirs lacks Final-Factory/ffu", async (t) => {
+  const { cfg, store, agents, o, call, human, newest } = setup(t);
+  const { v } = vaultOf(t);
+  const BEN_GH = `github_pat_${'b'.repeat(40)}`;
+  const LOTH_GH = `github_pat_${'l'.repeat(40)}`;
+  v.add({ name: 'vault-ben-github', kind: 'github', value: BEN_GH, owner: 'ben', share: 'owner' });
+  v.add({ name: 'vault-lothsahn-github', kind: 'github', value: LOTH_GH, owner: 'lothsahn', share: 'owner' });
+
+  // Probe both tokens: Lothsahn reaches both FinalFactory and ffu; Ben reaches FinalFactory, not ffu (404).
+  const fakeFetch = async (url: string, init: { headers: Record<string, string> }) => {
+    const isBen = init.headers.Authorization === `Bearer ${BEN_GH}`;
+    const headers = { get: () => null };
+    if (url.endsWith('/user')) return { status: 200, headers, json: async () => ({ login: isBen ? 'bryding' : 'Lothsahn', id: isBen ? 1 : 2 }) };
+    if (isBen && /\/repos\/Final-Factory\/ffu(\b|\/|$)/i.test(url)) return { status: 404, headers, json: async () => ({ message: 'Not Found' }) };
+    return { status: 200, headers, json: async () => ({ data: { repository: { discussions: { totalCount: 0 } } } }) };
+  };
+  const ghCfg = { machines: { githubFromVault: true } };
+  const github = new GithubTokens({
+    vault: () => v,
+    cfg: ghCfg,
+    fetch: fakeFetch,
+    repos: () => ['Final-Factory/FinalFactory', 'Final-Factory/ffu'],
+    probePortalLogin: false,
+  });
+  await github.tick(true);
+  assert.equal(github.canReachRepo('lothsahn', 'Final-Factory/ffu'), true);
+  assert.equal(github.canReachRepo('ben', 'Final-Factory/ffu'), false);
+  assert.equal(github.canReachRepo('ben', 'Final-Factory/FinalFactory'), true);
+
+  const ctx: VaultContext = {
+    ...ctxOf(v),
+    githubUsable: github.usable,
+    githubCanReach: (person, repo) => github.canReachRepo(person, repo),
+  };
+  setVaultContext(ctx);
+  t.after(() => setVaultContext(undefined));
+
+  const tokenUserOf = (agents as unknown as { tokenUserOf(id: string): string | undefined }).tokenUserOf.bind(agents);
+  const githubUserOf = (agents as unknown as { githubUserOf(id: string): string | undefined }).githubUserOf.bind(agents);
+
+  // 1. Lothsahn files an FFU request; a question waits on Lothsahn; Ben answers as another owner (w3606).
+  await call(human(LOTH).info, 'request_work', { title: 'FFU hotbar icons', brief: 'Fix dark icons in ffu', repo: 'Final-Factory/ffu' });
+  const ffu = newest();
+  ffu.status = 'question';
+  ffu.question = { text: 'Use bright tint?', at: new Date().toISOString(), for: [LOTH] };
+  ffu.sessionIds = ['s-ffu'];
+  ffu.links = { 's-ffu': { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(ffu);
+
+  const ans = await call(human(BEN).info, 'update_work', { id: ffu.id, note: 'Yes, use the bright tint.' });
+  assert.equal(ans.isError, false, ans.text);
+  assert.equal(ffu.runsFor?.userId, 'ben', 'Claude/AI billing moves to the answering owner (w3606)');
+  assert.equal(ffu.runsFor?.githubUserId, 'lothsahn', "GitHub token stays Lothsahn's because Ben's lacks Final-Factory/ffu");
+  assert.match(ffu.log.join('\n'), /keeping lothsahn's GitHub token because Ben's lacks final-factory\/ffu/);
+  assert.match(describeItem(ffu, () => ''), /their Claude pool, lothsahn's GitHub token\./);
+  assert.equal(tokenUserOf('s-ffu'), 'ben');
+  assert.equal(githubUserOf('s-ffu'), 'lothsahn');
+
+  const envFfu = machineRunEnv(ghCfg, { id: 'm3' }, { role: 'workers', requestedBy: LOTH, sessionId: 's-ffu', tokenUser: tokenUserOf('s-ffu'), githubUser: githubUserOf('s-ffu') }, ctx);
+  assert.equal(envFfu.env.CLAUDE_CODE_OAUTH_TOKEN, B1, "worker bills Ben's Claude pool");
+  assert.equal(envFfu.env.GH_TOKEN, LOTH_GH, "worker gets Lothsahn's GitHub token which reaches Final-Factory/ffu");
+  assert.match(envFfu.github ?? '', /^vault-lothsahn-github /);
+
+  // 2. On a shared repo Ben CAN reach (Final-Factory/FinalFactory), answering switches both Claude and GitHub tokens to Ben.
+  await call(human(LOTH).info, 'request_work', { title: 'FF1 tooltip tweak', brief: 'Fix tooltip in FinalFactory', repo: 'Final-Factory/FinalFactory' });
+  const ff1 = newest();
+  ff1.status = 'question';
+  ff1.question = { text: 'Hide on hover?', at: new Date().toISOString(), for: [LOTH] };
+  ff1.sessionIds = ['s-ff1'];
+  ff1.links = { 's-ff1': { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(ff1);
+
+  const ans1 = await call(human(BEN).info, 'update_work', { id: ff1.id, note: 'Yes, hide it.' });
+  assert.equal(ans1.isError, false, ans1.text);
+  assert.equal(ff1.runsFor?.userId, 'ben');
+  assert.equal(ff1.runsFor?.githubUserId, undefined, 'Ben can reach Final-Factory/FinalFactory, so GitHub switches too');
+  const envFf1 = machineRunEnv(ghCfg, { id: 'm3' }, { role: 'workers', requestedBy: LOTH, sessionId: 's-ff1', tokenUser: tokenUserOf('s-ff1'), githubUser: githubUserOf('s-ff1') }, ctx);
+  assert.equal(envFf1.env.CLAUDE_CODE_OAUTH_TOKEN, B1);
+  assert.equal(envFf1.env.GH_TOKEN, BEN_GH);
+
+  // 3. Safety net: even if runsFor was recorded before the probe ran (no githubUserId), githubPersonForWork falls back to the reachable requester.
+  const preProbe = { ...ffu, runsFor: { userId: 'ben', displayName: 'Ben', at: new Date().toISOString(), why: 'Ben answered' } };
+  assert.equal(githubPersonForWork(cfg, preProbe), 'lothsahn');
 });

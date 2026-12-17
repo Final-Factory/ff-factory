@@ -1070,6 +1070,17 @@ now" (was ben; …)"), shown on its row in the dashboard and in `list_work`, and
 (w1076, below). `SessionInfo.ranAs` keeps the account each process started on, so `spend_report` attributes every turn to the
 account it ran on (`docs/spend.md`).
 
+**GitHub token stays reachable on take-over (w9511).** Before switching a request's GitHub token on take-over,
+`Orchestrators.takeOver` checks whether the acting person's usable vault GitHub token can reach the request's repository
+(`GithubTokens.canReachRepo` against the probed repository access in `server/githubTokens.ts`, and `workRepoSlug` in
+`server/vault.ts`). If their token lacks that repository (probed `not-selected` or `denied`, or they have no usable vault
+GitHub token while others do — e.g. Ben answering a question on an FFU request when his token cannot see
+`Final-Factory/ffu`), `WorkItem.runsFor` still moves Claude/AI billing to the acting person per w1031/w3606, but records
+the previous reachable GitHub owner in `runsFor.githubUserId`. `githubPersonForWork` and `sessionGithubPerson`
+(`server/vault.ts`) pass that owner as `githubOwner` to `Vault.forRun`, `githubTokenFor` and portal `ghRunner` calls
+(and also fall back to the request's base person if a probe discovers the gap after take-over). On repositories the acting
+person's token can reach, both Claude and GitHub tokens switch as before.
+
 **One person's tokens per turn (w1076).** lothsahn: "Why was that running on Ben's account? I messaged that on discord. It
 should have run on my account" (his w1072 was sent into Ben's worker a33e1437 and ran on Ben's pool until Ben's session limit).
 Every turn a worker spends on a request runs on that request's person's tokens (`personForWork`: `tokenPersonForWork`, else its

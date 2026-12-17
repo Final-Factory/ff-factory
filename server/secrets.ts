@@ -481,32 +481,38 @@ export interface MachineRunEnv {
 export function machineRunEnv(
   cfg: Pick<Config, 'machines'> & Partial<Pick<Config, 'claudeAccounts'>>,
   machine: MachineRef,
-  run: { role: VaultRole; requestedBy?: Requester; sessionId?: string; tokenUser?: string; geminiModel?: string },
+  run: { role: VaultRole; requestedBy?: Requester; sessionId?: string; tokenUser?: string; githubUser?: string; geminiModel?: string },
   ctx: VaultContext | undefined = vaultContext(),
 ): MachineRunEnv {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
   const person = run.tokenUser ?? run.requestedBy?.userId ?? ctx.payer?.();
   // w1717: the Claude token comes from the pool the person's setting names (their own unless they picked another's); the
-  // GitHub token and the other secrets stay theirs. That pool's own caps, reserve and stop line apply; held, the run waits.
+  // GitHub token and the other secrets stay theirs — except (w9511) when `run.githubUser` keeps a reachable GitHub token
+  // after another owner without repo access took over the request for Claude/AI billing.
   const pool = person ? (ctx.poolOf?.(person) ?? person) : undefined;
   const other = !!pool && !isSamePerson(pool, person);
+  const githubPerson = run.githubUser ?? person;
+  const otherGithub = !!githubPerson && !isSamePerson(githubPerson, person);
   const wantGithub = githubFromVault(cfg, refId(machine));
   // w8946: a run started on a Gemini model runs on agy whatever its role's provider is (docs/agy-runtime.md "One worker on agy").
   const agy = !!run.geminiModel || runsOnAgyNow(run.role, pool, ctx);
-  const s = ctx.vault.forRun({ machineId: refId(machine), role: run.role, userId: person, ...(other ? { claudeOwner: pool } : {}), sessionId: run.sessionId }, { claude: !agy, github: wantGithub, githubUsable: ctx.githubUsable, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now });
+  const s = ctx.vault.forRun(
+    { machineId: refId(machine), role: run.role, userId: person, ...(other ? { claudeOwner: pool } : {}), ...(otherGithub ? { githubOwner: githubPerson } : {}), sessionId: run.sessionId },
+    { claude: !agy, github: wantGithub, githubUsable: ctx.githubUsable, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now },
+  );
   for (const p of s.problems) ctx.onProblem?.(p);
-  // GitHub (w868): the person's own token, else the machine's own gh login as before; never another person's.
+  // GitHub (w868): the person's own token (or the request's reachable GitHub owner, w9511), else the machine's own gh login as before.
   const github = s.github ? { github: `${s.github.name} …${s.github.last4}` } : {};
-  if (s.github) ctx.onGithubUse?.(s.github, `given to a ${run.role} run on ${refId(machine)}${person ? ` for ${person}` : ''}`);
+  if (s.github) ctx.onGithubUse?.(s.github, `given to a ${run.role} run on ${refId(machine)}${githubPerson ? ` for ${githubPerson}` : ''}`);
   else if (wantGithub) {
-    ctx.onProblem?.(`no usable vault GitHub token for a ${run.role} run on ${refId(machine)}${person ? ` for ${person}` : ''}; it uses the machine's own gh login`);
-    ctx.onGithubMissing?.(person, refId(machine), `a ${run.role} run`);
+    ctx.onProblem?.(`no usable vault GitHub token for a ${run.role} run on ${refId(machine)}${githubPerson ? ` for ${githubPerson}` : ''}; it uses the machine's own gh login`);
+    ctx.onGithubMissing?.(githubPerson, refId(machine), `a ${run.role} run`);
   }
   // GitHub Apps (w1519, docs/github-apps.md): the apps this run may use, by name. Its daemon keeps their installation tokens,
   // and the run's git and gh take one for a repository an app is installed on. Only beside a vault GitHub token: the git
   // credential helper that routes by repository replaces the machine's own helpers, so a run on the machine's login gets none.
   const secretEnv = [...Object.keys(s.env), 'CLAUDE_CODE_OAUTH_TOKEN'];
-  const apps = s.github ? ctx.vault.githubAppsFor({ machineId: refId(machine), role: run.role, userId: person }).map((e) => e.name) : [];
+  const apps = s.github ? ctx.vault.githubAppsFor({ machineId: refId(machine), role: run.role, userId: githubPerson }).map((e) => e.name) : [];
   if (apps.length) s.env.FF_GH_APP_NAMES = apps.join(',');
   if (agy) {
     // w8912: an agy run: the Antigravity sign-in of the pool the person's setting names (their own unless they picked another's), else one shared, instead of a Claude token

@@ -9,7 +9,8 @@ const PUBLIC_URL = 'https://fff.tailedfcad.ts.net';
  * and return a `blockPortal()` handle that drops the active WebSocket and aborts all network requests to
  * the portal's origin (simulating Tailscale Funnel unreachable while the LAN host remains reachable).
  */
-async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: string }, isWebKit = false) {
+async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: string }) {
+  const isWebKit = page.context().browser()?.browserType().name() === 'webkit';
   let blocked = false;
   const origin = new URL(page.url()).origin;
   const openSockets = new Set<{ ws: WebSocketRoute; server: ReturnType<WebSocketRoute['connectToServer']> }>();
@@ -58,6 +59,24 @@ async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: s
   return {
     async blockPortal() {
       blocked = true;
+      if (isWebKit) {
+        // Playwright WebKit's context.route does not intercept page fetch() once a Service Worker controls the page,
+        // so background /api/state polls would hit the real e2e server (without injected lanUrl/publicUrl) and wipe
+        // localStorage['ffsb.portalUrls'] mid-test. Fail same-origin fetches in the page while blocked.
+        await page.evaluate((blockedOrigin) => {
+          const w = window as unknown as { __ffOrigFetch?: typeof fetch };
+          if (!w.__ffOrigFetch) {
+            w.__ffOrigFetch = window.fetch.bind(window);
+            window.fetch = (input, init) => {
+              const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+              if (new URL(raw, location.href).origin === blockedOrigin) {
+                return Promise.reject(new TypeError('Failed to fetch (portal blocked)'));
+              }
+              return w.__ffOrigFetch!(input, init);
+            };
+          }
+        }, origin);
+      }
       for (const { ws, server } of openSockets) {
         try {
           await ws.close({ code: 1001, reason: 'offline' });
@@ -74,13 +93,24 @@ async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: s
     },
     async unblockPortal() {
       blocked = false;
+      if (isWebKit) {
+        await page
+          .evaluate(() => {
+            const w = window as unknown as { __ffOrigFetch?: typeof fetch };
+            if (w.__ffOrigFetch) {
+              window.fetch = w.__ffOrigFetch;
+              delete w.__ffOrigFetch;
+            }
+          })
+          .catch(() => {});
+      }
       await page.context().unroute(`${origin}/**`);
     },
   };
 }
 
 test('w9248: already-open tab and offline reload both show the connecting banner with a clickable new-tab LAN button', async ({ authed: page, browserName }) => {
-  const net = await withPortalUrls(page, { publicUrl: PUBLIC_URL, lanUrl: LAN_URL }, browserName === 'webkit');
+  const net = await withPortalUrls(page, { publicUrl: PUBLIC_URL, lanUrl: LAN_URL });
   // Simulate the LAN host answering when the user clicks the LAN button.
   await page.context().route(`${LAN_URL}/**`, (route) =>
     route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>LAN Portal</title><h1>LAN Portal</h1>' }),

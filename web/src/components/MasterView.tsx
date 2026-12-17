@@ -54,22 +54,30 @@ export function MasterView() {
   const still = reading ? '' : stillReading(projects);
   const unread = useMemo(() => unreadNote(projects), [projects]);
   // w8979: a notice's "Answer" brings its card into view and marks it for a moment; on a phone the Waiting pane first.
-  const [marked, setMarked] = useState<{ card: string; n: number } | undefined>();
+  const [marked, setMarked] = useState<{ card: string; n: number; fromHidden: boolean } | undefined>();
   const toCard = useCallback((pid: string, key: string) => {
+    const waiting = document.querySelector<HTMLElement>('.master-waiting');
+    const fromHidden = !!waiting && getComputedStyle(waiting).display === 'none';
     setPane('waiting');
-    setMarked((m) => ({ card: `${pid}:${key}`, n: (m?.n ?? 0) + 1 }));
+    setMarked((m) => ({ card: `${pid}:${key}`, n: (m?.n ?? 0) + 1, fromHidden }));
   }, []);
   useEffect(() => {
     if (!marked) return;
-    const el = document.querySelector<HTMLElement>(`.master-waiting [data-card="${CSS.escape(marked.card)}"]`);
-    if (el) {
-      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-      el.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' });
-      // Keyboard and screen reader on the card too, without a second scroll.
+    // On a phone `.master-waiting` just switched from `display: none` to `display: flex`: wait a frame so WebKit has
+    // laid out the scroll container, focus before scrolling so `focus()` cannot cancel a smooth scroll, and jump
+    // directly (`auto`) when revealing a hidden pane instead of starting a smooth scroll that WebKit can drop.
+    const raf = requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>(`.master-waiting [data-card="${CSS.escape(marked.card)}"]`);
+      if (!el) return;
       el.focus({ preventScroll: true });
-    }
+      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      el.scrollIntoView({ block: 'center', behavior: still || marked.fromHidden ? 'auto' : 'smooth' });
+    });
     const t = setTimeout(() => setMarked(undefined), MARK_MS);
-    return () => clearTimeout(t);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t);
+    };
   }, [marked]);
   return (
     <div className="master" data-testid="master-view">

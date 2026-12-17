@@ -171,6 +171,30 @@ export class GithubTokens {
 
   usable = (fingerprint: string) => !this.unusable(fingerprint);
 
+  /**
+   * Whether `person`'s usable vault GitHub token can reach `repo` ("owner/name", case-insensitive) (w9511).
+   * False when `person` has no usable GitHub token (while the vault holds GitHub tokens) or the last probe saw
+   * `repo` as `not-selected` or `denied` (404/403 on GET /repos/{repo}). True when reachable, not yet probed, or
+   * the repo is outside the probed set (so an unprobed token or a transient network error never blocks a switch).
+   */
+  canReachRepo(person: string, repo: string): boolean {
+    const v = this.o.vault();
+    if (!v) return true;
+    const all = v.list().filter((e) => e.kind === 'github' && !e.disabled);
+    if (!all.length) return true;
+    const p = person.toLowerCase();
+    const order = (e: VaultEntryMeta) => `${e.owner?.toLowerCase() === p ? 0 : 1}${e.name}`;
+    const entry = all
+      .filter((e) => (e.share === 'anyone' || e.owner?.toLowerCase() === p) && this.usable(e.fingerprint))
+      .sort((a, b) => order(a).localeCompare(order(b)))[0];
+    if (!entry) return false;
+    const h = this.health.get(entry.fingerprint);
+    if (!h?.repos) return true;
+    const r = h.repos.find((x) => x.repo.toLowerCase() === repo.toLowerCase());
+    if (!r) return true;
+    return r.access.metadata !== 'not-selected' && r.access.metadata !== 'denied';
+  }
+
   /** A token was used for `what` (handed to a worker, a portal read). */
   noteUse(e: Pick<VaultEntryMeta, 'fingerprint' | 'name' | 'owner' | 'last4'>, what: string) {
     this.of(e).lastUse = { at: this.at(), what };

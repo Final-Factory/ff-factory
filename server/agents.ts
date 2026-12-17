@@ -55,7 +55,7 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorG
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
-import { isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
@@ -3687,7 +3687,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   private async ffuShared(w: WorkItem, prompt: string): Promise<FfuClash[]> {
     try {
-      const run = ghRunner(githubPersonOf(tokenPersonForWork(this.cfg, w), w, this.identity.systemPayer().userId), `the ffu overlap check of ${w.id}`);
+      const run = ghRunner(githubPersonOf(githubPersonForWork(this.cfg, w), w, this.identity.systemPayer().userId), `the ffu overlap check of ${w.id}`);
       const [prs, hubs] = await Promise.all([this.ffuReads.openPrs(run), this.ffuReads.hubs(run)]);
       return ffuStartClashes({ w, prompt, work: this.store.work.values(), prs, hubs, now: Date.now() }).clashes;
     } catch (e) {
@@ -4183,9 +4183,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * Whose vault tokens a worker gets when its request was filed for nobody by name (docs/vault.md, "Whose tokens"): from
    * the request it serves now (servedBy, as the ledger reads it), else undefined (its requester's).
    */
-  /** The GitHub token a daemon pushes with for a worker's session (w868): its person's, where machines.githubFromVault is on there. */
+  /** The GitHub token a daemon pushes with for a worker's session (w868, w9511): its reachable GitHub owner's, where machines.githubFromVault is on there. */
   private githubTokenFor(machineId: string, sessionId: string, what: string): string | undefined {
-    return githubTokens()?.forMachine(machineId, this.tokenUserOf(sessionId) ?? this.store.sessions.get(sessionId)?.requestedBy?.userId, what);
+    return githubTokens()?.forMachine(machineId, this.githubUserOf(sessionId) ?? this.store.sessions.get(sessionId)?.requestedBy?.userId, what);
   }
 
   /** Set by server/index.ts: the night's key for a worker of the nightly run (IntakeManager.nightlyRunEnv). */
@@ -4298,12 +4298,21 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /**
-   * Whose Claude pool and GitHub token a worker session's next process gets (w1031, w1076): the person of the requests it
+   * Whose Claude pool a worker session's next process gets (w1031, w1076): the person of the requests it
    * has in hand (Orchestrators.sessionPersonOf), else undefined (the session's own requester).
    */
   private tokenUserOf(sessionId: string): string | undefined {
     const starting = this.store.work.get(this.startingFor.get(sessionId) ?? '');
     return this.orchestrators.sessionPersonOf(sessionId) ?? (starting ? personForWork(this.cfg, starting) : undefined);
+  }
+
+  /**
+   * Whose GitHub token a worker session's next process gets (w9511): usually `tokenUserOf`, or the previous reachable
+   * GitHub owner when another owner took over a request whose repository their GitHub token cannot reach.
+   */
+  private githubUserOf(sessionId: string): string | undefined {
+    const starting = this.store.work.get(this.startingFor.get(sessionId) ?? '');
+    return this.orchestrators.sessionGithubPersonOf(sessionId) ?? (starting ? (githubPersonForWork(this.cfg, starting) ?? starting.requestedBy.userId) : undefined);
   }
 
   /** The request a worker was started for (startWorker's workId), for its first process, which starts before the link. */
@@ -8114,7 +8123,7 @@ A report is for a person who asked for one, and people want very few. File one w
   }
   private machineSandboxSpec(info: SessionInfo, m: Machine, sb: MachineSandbox): LaunchSpec {
     // w8946: a worker started on a Gemini model runs on the Antigravity CLI (docs/agy-runtime.md "One worker on agy").
-    const run = machineRunEnv(this.cfg, m, { role: 'workers', requestedBy: info.requestedBy, sessionId: info.id, tokenUser: this.tokenUserOf(info.id), ...(isGeminiModel(info.model) ? { geminiModel: info.model!.trim().toLowerCase() } : {}) });
+    const run = machineRunEnv(this.cfg, m, { role: 'workers', requestedBy: info.requestedBy, sessionId: info.id, tokenUser: this.tokenUserOf(info.id), githubUser: this.githubUserOf(info.id), ...(isGeminiModel(info.model) ? { geminiModel: info.model!.trim().toLowerCase() } : {}) });
     this.launchedAs.set(info.id, run.account);
     this.launchedFor.set(info.id, run.person);
     const authority = this.githubAuthority(info);

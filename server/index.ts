@@ -102,7 +102,7 @@ import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
-import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -1491,7 +1491,7 @@ agents.max = max;
 agents.prDiff = async (ref, w) => {
   const m = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(ref);
   if (!m) throw new Error(`"${ref}" is not owner/repo#123`);
-  const r = await ghRunner(githubPersonOf(tokenPersonForWork(cfg, w), w, identity.systemPayer().userId), `the diff of ${ref}`)('gh', ['pr', 'diff', m[2], '-R', m[1]], { timeoutMs: 30_000 });
+  const r = await ghRunner(githubPersonOf(githubPersonForWork(cfg, w), w, identity.systemPayer().userId), `the diff of ${ref}`)('gh', ['pr', 'diff', m[2], '-R', m[1]], { timeoutMs: 30_000 });
   if (r.code !== 0) throw new Error(`gh pr diff ${ref}: exit ${r.code}`);
   return r.stdout;
 };
@@ -1588,7 +1588,7 @@ const blockerWatch = new BlockerWatch({
   checkInPending: (id) => agents.waker.pending(id) !== undefined,
   benchResume: () => agents.resumeBenchWaits(),
   awayMove: () => agents.moveAwayWork(),
-  githubPerson: (w) => githubPersonOf(tokenPersonForWork(cfg, w), w, identity.systemPayer().userId),
+  githubPerson: (w) => githubPersonOf(githubPersonForWork(cfg, w), w, identity.systemPayer().userId),
   // w8934: a merge on green of FF Factory's own repository, only for a request every person of which is an owner of Final Factory.
   ownerOnlyMerge: (w, ref) => {
     const key = ownerOnlyRepoOf(ref);
@@ -4654,6 +4654,7 @@ setVaultContext({
   agyHeld: (name) => agyCap.held(name),
   dispatcherOn: () => dispatcherAccount(),
   githubUsable: github.usable,
+  githubCanReach: (person, repo) => github.canReachRepo(person, repo),
   onGithubUse: (e, what) => github.noteUse(e, what),
   onGithubMissing: (person, machineId, what) => {
     const key = `${person ?? '-'}@${machineId}@${new Date().toISOString().slice(0, 10)}`;

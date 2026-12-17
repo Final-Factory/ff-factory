@@ -4,6 +4,8 @@ import path from 'node:path';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { withFileLock, writeJsonOwned } from './machineTokens.ts';
 import type { PlanUsage, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultStatus, WorkItem } from '../shared/types.ts';
+import { isCargoRepo } from '../shared/capacity.ts';
+import { repoSlugOf } from '../shared/portalWork.ts';
 import { POOL_DEFAULTS, pickPool, rankPoolTokens, reserveOf, usable, type PoolLimits, type PoolToken, type PoolView } from './tokenPool.ts';
 
 /**
@@ -227,7 +229,40 @@ export function tokenPersonForWork(cfg: { vault?: { unattributed?: Partial<Recor
 
 type UnattributedCfg = { vault?: { unattributed?: Partial<Record<UnattributedKind, string>> } };
 
-/** The person whose Claude pool and GitHub token every turn on `w` runs on (w1076): tokenPersonForWork, else its requester. */
+/** The GitHub "owner/name" repository (lowercase) a request targets (w9511): `w.repo`, else the game repo URL. */
+export function workRepoSlug(cfg: { repo?: { url?: string } }, w: Pick<WorkItem, 'repo'> | undefined): string | undefined {
+  if (w?.repo?.trim()) return isCargoRepo(w.repo) ? 'final-factory/ffu' : repoSlugOf(w.repo);
+  return repoSlugOf(cfg.repo?.url);
+}
+
+const basePersonForWork = (cfg: UnattributedCfg, w: Pick<WorkItem, 'source' | 'delegation' | 'unattributed' | 'unattributedAs' | 'requestedBy'>): string => {
+  const kind = unattributedKind(w);
+  return (kind ? unattributedPerson(cfg, kind) : undefined) ?? w.requestedBy.userId;
+};
+
+/**
+ * Whose GitHub token a worker or portal gh call for `w` gets (w9511): `runsFor.githubUserId` when a take-over kept the
+ * previous reachable GitHub token because the new person's lacked the request's repo, else `tokenPersonForWork` — unless
+ * `canReach` now reports `runsFor.userId` cannot reach `w`'s repo and the request's base person can, in which case the
+ * base person's GitHub token is used.
+ */
+export function githubPersonForWork(
+  cfg: UnattributedCfg & { repo?: { url?: string } },
+  w: Pick<WorkItem, 'source' | 'delegation' | 'unattributed' | 'unattributedAs' | 'runsFor' | 'repo' | 'requestedBy'> | undefined,
+  canReach: ((person: string, repo: string) => boolean) | undefined = context?.githubCanReach,
+): string | undefined {
+  if (!w) return undefined;
+  if (w.runsFor?.githubUserId) return w.runsFor.githubUserId;
+  const person = tokenPersonForWork(cfg, w);
+  if (!w.runsFor || !canReach) return person;
+  const repo = workRepoSlug(cfg, w);
+  if (!repo || canReach(w.runsFor.userId, repo)) return person;
+  const base = basePersonForWork(cfg, w);
+  if (!isSamePerson(base, w.runsFor.userId) && canReach(base, repo)) return base;
+  return person;
+}
+
+/** The person whose Claude pool every turn on `w` runs on (w1076): tokenPersonForWork, else its requester. */
 export const personForWork = (cfg: UnattributedCfg, w: Pick<WorkItem, 'source' | 'delegation' | 'unattributed' | 'unattributedAs' | 'runsFor' | 'requestedBy'>): string =>
   tokenPersonForWork(cfg, w) ?? w.requestedBy.userId;
 
@@ -245,6 +280,26 @@ export function sessionPerson(cfg: UnattributedCfg, held: readonly WorkItem[], s
   if (ranFor && people.includes(ranFor.toLowerCase())) return ranFor;
   const acted = served.filter((w) => !!w.runsFor).sort((a, b) => b.runsFor!.at.localeCompare(a.runsFor!.at))[0];
   return acted?.runsFor!.userId ?? (served[0] ? personForWork(cfg, served[0]) : personForWork(cfg, held[0]));
+}
+
+/**
+ * Whose GitHub token a worker session's next process starts on (w9511): mirrors `sessionPerson`, using each request's
+ * `githubPersonForWork` so a worker never gets a GitHub token that cannot reach its request's repository.
+ */
+export function sessionGithubPerson(
+  cfg: UnattributedCfg & { repo?: { url?: string } },
+  held: readonly WorkItem[],
+  served: readonly WorkItem[],
+  ranFor?: string,
+  canReach?: (person: string, repo: string) => boolean,
+): string | undefined {
+  if (!held.length) return undefined;
+  const ghOf = (w: WorkItem) => githubPersonForWork(cfg, w, canReach) ?? w.requestedBy.userId;
+  const people = [...new Set(held.map((w) => ghOf(w).toLowerCase()))];
+  if (people.length <= 1) return ghOf(held[0]);
+  if (ranFor && people.includes(ranFor.toLowerCase())) return ranFor;
+  const acted = served.filter((w) => !!w.runsFor).sort((a, b) => b.runsFor!.at.localeCompare(a.runsFor!.at))[0];
+  return acted ? ghOf(acted) : (served[0] ? ghOf(served[0]) : ghOf(held[0]));
 }
 
 /**
@@ -445,6 +500,12 @@ export interface VaultRun {
    * another person's pool). Only the Claude token follows it; the GitHub token and the other secrets stay `userId`'s.
    */
   claudeOwner?: string;
+  /**
+   * Whose GitHub token the run gets, when it differs from `userId` (w9511: another owner took over the request for
+   * Claude/AI billing, but their GitHub token cannot reach the request's repository, so the previous reachable GitHub
+   * token stays). Only `kind === 'github'` follows it.
+   */
+  githubOwner?: string;
   sessionId?: string;
 }
 
@@ -465,6 +526,7 @@ export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
     if (run.role !== 'ops' && !e.machines.includes('*') && !e.machines.some((m) => same(m, run.machineId))) return false;
   }
   if (e.kind === 'claude') return same(e.owner, run.claudeOwner ?? run.userId);
+  if (e.kind === 'github') return e.share === 'anyone' || same(e.owner, run.githubOwner ?? run.userId);
   return e.share === 'anyone' || same(e.owner, run.userId);
 }
 
@@ -1210,7 +1272,7 @@ export class Vault {
       return out;
     }
     // One value per variable: the run's person's own entry first, then by name (two entries giving GH_TOKEN never race).
-    const order = (e: VaultEntryMeta) => `${same(e.owner, run.userId) ? 0 : 1}${e.name}`;
+    const order = (e: VaultEntryMeta) => `${same(e.owner, e.kind === 'github' ? (run.githubOwner ?? run.userId) : run.userId) ? 0 : 1}${e.name}`;
     for (const e of [...granted].sort((a, b) => order(a).localeCompare(order(b)))) {
       if (e.kind === 'claude') continue;
       const name = e.kind === 'github' ? 'GH_TOKEN' : e.env;
@@ -1298,6 +1360,8 @@ export interface VaultContext {
   onProblem?: (line: string) => void;
   /** Whether a GitHub token may be handed out (not refused by GitHub, not expired: server/githubTokens.ts, w868). */
   githubUsable?: (fingerprint: string) => boolean;
+  /** Whether `person`'s usable vault GitHub token can reach `repo` ("owner/name", w9511). */
+  githubCanReach?: (person: string, repo: string) => boolean;
   /** A GitHub entry was given to a run: its last use on the vault page. */
   onGithubUse?: (entry: VaultEntryMeta, what: string) => void;
   /**
