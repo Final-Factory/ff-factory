@@ -144,5 +144,5 @@ test('w8507: the low first step in runnerFirstMode warn lists the prune and plan
 test('w8507: a pass that is not low still leaves a job folder written hours ago alone (runnerTargetMode off)', async (t) => {
   const root = install(t);
   world(root);
-  assert.deepEqual(runnerRows(root, await plan(root, { low: false })), []);
+  assert.deepEqual(runnerRows(root, await plan(root, { low: false, settings: installLeftoverSettings({ runnerTargetMode: 'off' }) })), []);
 });
