@@ -428,7 +428,7 @@ test('w691: a worker that needs a person declares it (waiting_on_person) and its
   const spec = machines.hooks!.specFor(info, m);
   const tool = spec.mcp?.tools.find((x) => x.name === 'waiting_on_person');
   assert.ok(tool, 'a worker has waiting_on_person');
-  assert.match(tool!.description, /Do not poll with wake_me for a person/);
+  assert.match(tool!.description, /never poll for a person with wake_me/);
   assert.match(spec.append, /## Waiting on a person[\s\S]*mcp__machine__waiting_on_person[\s\S]*Never poll for a person with `wake_me`/);
   // w935: an editor open on a project the worker must change is the worker's to close and reopen, never a question for a person.
   assert.match(spec.append, /Machine steps are yours, not a person's[\s\S]*close cleanly[\s\S]*reopen it if a person was using it[\s\S]*never handed to a person/);
@@ -559,7 +559,7 @@ test('w2969: the w2194 dragon case: a worker that could not file the approved st
   const spec = machines.hooks!.specFor(info, m);
   assert.ok(spec.mcp?.tools.some((x) => x.name === 'hand_up_requests'), 'a worker has hand_up_requests');
   assert.ok(!spec.mcp?.tools.some((x) => (x.name as string) === 'request_work'), 'a worker has no request_work');
-  assert.match(spec.append, /You cannot file a request\. Briefs for new requests .* go to `mcp__machine__hand_up_requests`/);
+  assert.match(spec.append, /You cannot file a request\. Send follow-up briefs .* to `mcp__machine__hand_up_requests`/);
   // Ben approves on 2026-10-28, in his words; then the worker's 20:27 report: the briefs written, "couldn't file", and DONE.
   await call(ben, 'update_work', { id: 'w1', note: 'Build it in the five stages as designed, numbers tuned in stage 5' });
   sessions.events.emit('turnEnd', handle, "PR #2774 merged: the design and the five build briefs are in specs/w2194-ancient-dragon/build-requests.md. I couldn't file the five build requests myself, because none of my tools can create a request.\n\nDONE: w1\nLearned: nothing new");

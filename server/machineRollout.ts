@@ -7,6 +7,7 @@ import { SAFE_ROOT, SAFE_TARGET, workerToolsRemote, workerUpdateRemote } from '.
 import { AGENT_PLUGINS, EXIT, LINE, parseVersions, type Versions } from './agentTools.ts';
 import type { LinkUpdateReport } from './machineProtocol.ts';
 import { jobSection, settingsOfLog } from './updateLog.ts';
+import { DEV_DRIVE_REPORT, parseDevDriveReport, type ParsedDevDriveReport } from './devDriveReport.ts';
 import { UpdateNotReached } from './machineLink.ts';
 import { diskAboveLine, sameCommit } from '../shared/blockers.ts';
 
@@ -240,7 +241,9 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
 export function installerSummary(out: string): string[] {
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trimEnd()).filter((l) => l.trim());
   const keep = lines.filter((l) => /^(Before:|After:|Settings|Dev Drive:|The portal sees|FAILED|Not updating|The portal does not|Credential:|Its log:)/.test(l) || /^\s+[+~-] \S+: /.test(l) || /^- /.test(l));
-  return (keep.length ? keep : lines.slice(-6)).slice(-14).map((l) => clip(l.trim(), 240));
+  // w9543: the Dev Drive report block is kept whole, after the rest: LothLaptop's baseline items pushed its Dev Drive lines out of the last 14.
+  const dd = parseDevDriveReport(out)?.lines ?? [];
+  return [...(keep.length ? keep : lines.slice(-6)).slice(-14).map((l) => clip(l.trim(), 240)), ...dd.map((l) => clip(l, 400))];
 }
 
 /**
@@ -248,10 +251,13 @@ export function installerSummary(out: string): string[] {
  * when the daemon sends one; an older daemon's `log` holds about six jobs' sections, so only this job's (from its
  * `FF Factory update job <id>:` header) is read. Exported for tests.
  */
-export function linkReportSummary(r: Pick<LinkUpdateReport, 'id' | 'log' | 'settings'>): { summary: string[]; settings?: string[] } {
+export function linkReportSummary(r: Pick<LinkUpdateReport, 'id' | 'log' | 'settings'>): { summary: string[]; settings?: string[]; devDrive?: ParsedDevDriveReport } {
   const section = jobSection(r.log ?? '', r.id);
   const settings = r.settings ?? settingsOfLog(section);
-  if (!settings) return { summary: installerSummary(section) };
+  // w9543: the Dev Drive report block, apart, whole: the summary keeps it out, and the message puts it in (with the daemon's word).
+  const devDrive = parseDevDriveReport(section);
+  const noBlock = (s: string[]) => s.filter((l) => !l.startsWith(DEV_DRIVE_REPORT));
+  if (!settings) return { summary: noBlock(installerSummary(section)), ...(devDrive ? { devDrive } : {}) };
   // The settings lines come from the field, whole: the log's own (a "Settings" line and its indented diff lines) are dropped
   // so that neither a stale nor a clipped one shows, and the field's go where the installer prints them (before "Credential:").
   const rest = installerSummary(
@@ -260,10 +266,10 @@ export function linkReportSummary(r: Pick<LinkUpdateReport, 'id' | 'log' | 'sett
       .split('\n')
       .filter((l) => !/^Settings\b/.test(l) && !/^\s+[+~-] \S+: /.test(l))
       .join('\n'),
-  ).slice(-12);
+  ).filter((l) => !l.startsWith(DEV_DRIVE_REPORT)).slice(-12);
   const head = settings.length ? ['Settings changed (daemon.json; everything else carried):', ...settings] : ['Settings: none changed (every setting carried).'];
   const at = rest.findIndex((l) => /^(Credential:|The portal sees|The portal does not)/.test(l));
-  return { summary: at < 0 ? [...rest, ...head] : [...rest.slice(0, at), ...head, ...rest.slice(at)], settings };
+  return { summary: at < 0 ? [...rest, ...head] : [...rest.slice(0, at), ...head, ...rest.slice(at)], settings, ...(devDrive ? { devDrive } : {}) };
 }
 
 /** The `~ key: before -> after` lines of an installer run: settings it changed. A rollout names none, so any is a surprise. */

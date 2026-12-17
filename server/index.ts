@@ -1420,6 +1420,8 @@ const hostHealth = new HostHealthMonitor({
 machines.hostReport = (id, title, body) => {
   console.log(`host guard on ${id}: ${title}: ${body}`);
   notifier.host(`${id}: ${title}`, body);
+  // w9543: a Dev Drive grow a machine update asked for: into its report, or a follow-up to the person's orchestrator.
+  agents.ops.devDriveHostReport(id, title, body);
   const orch = store.orchestratorId;
   if (orch) {
     try {
