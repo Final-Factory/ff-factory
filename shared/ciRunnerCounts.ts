@@ -63,6 +63,18 @@ export const CI_RUNNER_COUNT_DEFAULTS: Record<string, CiRunnerDefault> = {
 /** The largest count the tool takes (a machine has a handful of runners; this only catches a typo). */
 export const MAX_CI_RUNNER_COUNT = 64;
 
+/**
+ * The tool's count as given: a number, or text an MCP client sent in its place ("1", " 0 ", "ALL"). A whole number as text
+ * becomes the number, all and default their word; anything else is passed on as it is, so the range check refuses it.
+ */
+export function ciRunnerCountArg(v: number | string | undefined): number | 'all' | 'default' | undefined {
+  if (v === undefined || typeof v === 'number') return v;
+  const t = v.trim().toLowerCase();
+  if (t === 'all' || t === 'default') return t;
+  if (/^\d{1,3}$/.test(t)) return Number(t);
+  return Number.NaN;
+}
+
 /** Kind `kind`'s count on machine `id`: its entry, else its default, else null (all); `set` when one of those named it. */
 export function ciRunnerCountOf(id: string, kind: CiRunnerKind, entries: CiRunnerCountsRecord | undefined): { count: number | null; set: boolean; source: 'entry' | 'default' | 'all'; why?: string } {
   const e = entries?.[kind];
