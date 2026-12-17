@@ -1637,13 +1637,25 @@ which needs no administrator: a session that is not elevated gets `Get-DiskImage
 VHDX) and `Get-Partition -DiskNumber` gives the letter. Until w1633 it piped the image into `Get-Disk`, which fails there, and
 every automatic update on lothdesktop read its mounted `V:` as "not attached" (2026-10-20; `scripts/devdrive.test.ts`, w1633).
 
-**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`) comes from one administrator step in an
+**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`, `-livedumps`) comes from one administrator step in an
 update (`ensureHelperTask`, worker.ts): a UAC prompt for "Node.js JavaScript Runtime" on the PC's desktop, waited for 5 minutes,
 even in an update the portal asks for over the daemon's link. It asks with the strict launch (w6665) and checks the task after
 it; a declined or failed ask is written into `devdrive-asks.json` beside `devdrive.json`, and later updates over the link skip
 that task and say so in update-job.log (w6906: LothLaptop was asked in eight updates in a row for `ffsb-helper-dedup`). An
 update run at the PC, an elevated one or the installer asks once more; a task found installed
 clears its note.
+
+**Live kernel dumps are kept (w9489).** On 2026-12-16 LothDesktop's V: froze for 80 minutes until a power-button reset; Windows'
+ResourceTimeout asked for a full live kernel dump three times and was refused each time (STATUS_ALLOTED_SPACE_EXCEEDED, WerKernel
+event 1001), because Windows keeps one full live dump by default and GPU watchdog dumps had already met that limit, so nothing was
+left to say what held the lock. `devdrive.ps1 ensure` therefore sets, through `Set-LiveDumpRetention` (devdrive-lib.ps1), the WER
+settings Microsoft documents (learn.microsoft.com/en-us/windows/win32/wer/wer-settings): `FullLiveReportsMax` 3,
+`SystemThrottleThreshold` 0 and `ComponentThrottleThreshold` 24 under `CrashControl\FullLiveKernelReports`, and
+`LiveKernelReportsPath` `\??\<host folder>\livedumps` under `CrashControl\LiveKernelReports` (beside the VHDX: never the Dev
+Drive, and left at Windows' own folder when the host folder is on the system drive). Windows makes that folder with the first dump.
+`ffsb-helper-livedumps` (SYSTEM, at boot and daily at 03:30) keeps the newest dump per component there and deletes the others and
+any older than 30 days, so a run of GPU watchdog dumps cannot use up the slots; it never cleans a folder on the system drive.
+Its result is `results\livedumps.json`. Open a dump with WinDbg: `!analyze -v`, `!locks`, `!stacks 2`.
 
 **The boot mount.** `scripts/install-privileged-helpers.ps1` (run by the installer, elevated) copies
 `ffsb-helper.ps1` and `devdrive-lib.ps1` to `%ProgramData%\ffsb-helpers` (writable by SYSTEM and Administrators only) and
