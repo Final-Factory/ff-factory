@@ -226,6 +226,11 @@ test('machine unity mcp: the portal asks for it for sandbox agents on a machine;
   // w2002: no <total_tokens> countdown after every tool result; the process gets the switch
   assert.equal(inSb.env?.CLAUDE_CODE_TOTAL_TOKENS_REMINDER, 'off');
   assert.equal(buildOptions(inSb, {}).env?.CLAUDE_CODE_TOTAL_TOKENS_REMINDER, 'off');
+  // w9328: every game a worker starts is silent (FFU's FFU_MUTE, FF1's FF_MUTE)
+  assert.equal(inSb.env?.FFU_MUTE, '1');
+  assert.equal(inSb.env?.FF_MUTE, '1');
+  assert.equal(inSb.env?.SDL_AUDIO_DRIVER, 'dummy');
+  assert.equal(buildOptions(inSb, {}).env?.FFU_MUTE, '1');
 });
 
 test('w7004 step 3b: withPinnedUvx swaps the command of a uvx server only, keeps its args and env, and asks for the pinned copy only then', () => {

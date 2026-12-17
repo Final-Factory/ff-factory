@@ -1215,14 +1215,16 @@ $k = (Get-FFKillSet $mine @('C:\\nothing\\daemon.ts') @() $false '${win.KEEPER_R
 test('windows (real PowerShell): Stop-FFDaemon itself ends an unlisted keeper under enforce, warns when the long-runs folder cannot be listed or is missing, and a moved folder keeps its night once the deploy carries the records (w7724, review w7769)', { skip: !powershell && 'no PowerShell here' }, () => {
   const now = Math.floor(Date.now() / 1000);
   const keeper = `C:\\low\\node.exe -e "/*${KEEPER_MARK}*//*${KEEPER_RUNS_TAG}{RUNS}*/x" bash.exe`;
+  // Odd pids: Windows hands out only multiples of 4, and Get-FFKillSet skips its own $PID, so a fake 748 was skipped
+  // whenever the real PowerShell got pid 748 (ff-factory run 49916284345: "ended=" empty).
   const procs = [
-    { ProcessId: 748, ParentProcessId: 600, Name: 'node.exe', CommandLine: '{DAEMON}', At: now - 7200 },
+    { ProcessId: 749, ParentProcessId: 600, Name: 'node.exe', CommandLine: '{DAEMON}', At: now - 7200 },
     // the night's keeper: lr-20261202T081341-96fa03 names it
-    { ProcessId: 780, ParentProcessId: 748, Name: 'node.exe', CommandLine: keeper, At: now - 3600 },
+    { ProcessId: 781, ParentProcessId: 749, Name: 'node.exe', CommandLine: keeper, At: now - 3600 },
     // a keeper no record names
-    { ProcessId: 784, ParentProcessId: 748, Name: 'node.exe', CommandLine: keeper, At: now - 3600 },
+    { ProcessId: 785, ParentProcessId: 749, Name: 'node.exe', CommandLine: keeper, At: now - 3600 },
   ];
-  const record = JSON.stringify({ id: 'lr-20261202T081341-96fa03', pid: 780, startedAt: new Date((now - 3599) * 1000).toISOString() });
+  const record = JSON.stringify({ id: 'lr-20261202T081341-96fa03', pid: 781, startedAt: new Date((now - 3599) * 1000).toISOString() });
   const withRecord = (d: string) => {
     fs.mkdirSync(path.join(d, 'long-runs'), { recursive: true });
     fs.writeFileSync(path.join(d, 'long-runs', 'lr-20261202T081341-96fa03.json'), record);
@@ -1256,23 +1258,23 @@ $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
   };
   const ended = (out: string) => /ended=(.*)$/.exec(out)?.[1];
 
-  // enforce (no rule set): the unlisted 784 ends with the daemon, the night's 780 is spared
+  // enforce (no rule set): the unlisted 785 ends with the daemon, the night's 781 is spared
   const live = withRecord(tmpDir('keeper-stop-'));
   let out = stop(live);
-  assert.equal(ended(out), '748,784', out);
-  assert.match(out, /long runs \(enforce, w7724\): keeper pid\(s\) 784 ended with the daemon/);
-  // the way back: FF_KEEPER_RULE=warn spares both and names 784
+  assert.equal(ended(out), '749,785', out);
+  assert.match(out, /long runs \(enforce, w7724\): keeper pid\(s\) 785 ended with the daemon/);
+  // the way back: FF_KEEPER_RULE=warn spares both and names 785
   out = stop(live, { env: { FF_KEEPER_RULE: 'warn' } });
-  assert.equal(ended(out), '748', out);
-  assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 784 spared/);
+  assert.equal(ended(out), '749', out);
+  assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 785 spared/);
   // -Agents ends every keeper, as before
-  assert.equal(ended(stop(live, { agents: true })), '748,780,784');
+  assert.equal(ended(stop(live, { agents: true })), '749,781,785');
 
   // the long-runs folder there but not listable: warn, nothing but the daemon ends, and it says why
   out = stop(live, { pre: "function Get-ChildItem { throw 'Access to the path is denied.' }" });
-  assert.equal(ended(out), '748', `an unreadable long-runs folder ends no keeper: ${out}`);
+  assert.equal(ended(out), '749', `an unreadable long-runs folder ends no keeper: ${out}`);
   assert.match(out, /long-runs folder could not be listed, so no keeper is ended/);
-  assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 780, 784 spared/);
+  assert.match(out, /long runs \(warn, w7687\): keeper pid\(s\) 781, 785 spared/);
 
   // review w7769: the deploy moved the daemon's folder during the night, and the records stayed in the old one. The keepers
   // name the old folder, so the new folder's stop spares them as not its own (review w7775) ...
@@ -1280,27 +1282,27 @@ $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
   const oldRuns = path.join(old, 'long-runs');
   const moved = tmpDir('keeper-new-');
   out = stop(moved, { runs: oldRuns });
-  assert.equal(ended(out), '748', `keepers of the old folder are not the new folder's to end: ${out}`);
-  assert.match(out, /long runs \(w7724\): keeper pid\(s\) 780, 784 spared: no live record of this daemon names them/);
+  assert.equal(ended(out), '749', `keepers of the old folder are not the new folder's to end: ${out}`);
+  assert.match(out, /long runs \(w7724\): keeper pid\(s\) 781, 785 spared: no live record of this daemon names them/);
   // ... and a keeper naming this folder, with no long-runs folder there at all, falls back to warn
   out = stop(moved);
-  assert.equal(ended(out), '748', `a daemon folder with no long-runs folder ends no keeper: ${out}`);
-  assert.match(out, /780, 784 spared, though no live long-runs record names them \(no long-runs folder in the daemon folders/);
+  assert.equal(ended(out), '749', `a daemon folder with no long-runs folder ends no keeper: ${out}`);
+  assert.match(out, /781, 785 spared, though no live long-runs record names them \(no long-runs folder in the daemon folders/);
   // The install's own stop has the old folder among $FFDirs (head()), so the old folder's keepers are its own: it spares
   // the night and ends the unlisted one; then its carry (Move-FFKeeperRuns $F $FFDirs) moves the record across ...
   out = stop(moved, { runs: oldRuns, pre: `$FFDirs = @($F, ${win.psq(old)})` });
-  assert.equal(ended(out), '748,784', out);
+  assert.equal(ended(out), '749,785', out);
   out = stop(moved, { runs: oldRuns, pre: `Move-FFKeeperRuns $F @($F, ${win.psq(old)})` });
   assert.match(out, /carried lr-20261202T081341-96fa03\.json from/);
   assert.ok(fs.existsSync(path.join(moved, 'long-runs', 'lr-20261202T081341-96fa03.json')), 'the record is in the new folder');
   assert.ok(!fs.existsSync(path.join(old, 'long-runs', 'lr-20261202T081341-96fa03.json')), 'and no longer in the old one');
-  // ... so the next stop, from the new folder alone, finds the night's record (780 listed, not named) and spares 784 as the
+  // ... so the next stop, from the new folder alone, finds the night's record (781 listed, not named) and spares 785 as the
   // old folder's, never ending a night for want of a record
-  assert.equal(ended(out), '748', out);
-  assert.match(out, /keeper pid\(s\) 784 spared: no live record of this daemon names them/);
+  assert.equal(ended(out), '749', out);
+  assert.match(out, /keeper pid\(s\) 785 spared: no live record of this daemon names them/);
   // a keeper started from the new folder after the move is its own: unlisted, it ends
   out = stop(moved);
-  assert.equal(ended(out), '748,784', out);
+  assert.equal(ended(out), '749,785', out);
   // a record of the same name already in the new folder is kept
   fs.writeFileSync(path.join(old, 'long-runs', 'lr-20261202T081341-96fa03.json'), '{ "other": true }');
   out = stop(moved, { pre: `Move-FFKeeperRuns $F @($F, ${win.psq(old)})` });
@@ -1308,27 +1310,27 @@ $null = Stop-FFDaemon${o.agents ? ' -Agents' : ''}
   assert.equal(fs.readFileSync(path.join(moved, 'long-runs', 'lr-20261202T081341-96fa03.json'), 'utf8'), record);
 
   // review w7775 finding 1: a second FF Factory install on this PC (docs/worker-install.md, w14). Install A runs the night
-  // (its record names 780) and an unlisted keeper 784, both naming A's long-runs folder. B, which has had long runs of its
+  // (its record names 781) and an unlisted keeper 785, both naming A's long-runs folder. B, which has had long runs of its
   // own (an empty long-runs folder), is stopped: it ends neither, under enforce, and says why.
   const a = withRecord(tmpDir('keeper-a-'));
   const b = tmpDir('keeper-b-');
   fs.mkdirSync(path.join(b, 'long-runs'));
   out = stop(b, { runs: path.join(a, 'long-runs') });
-  assert.equal(ended(out), '748', `B's stop ends none of A's keepers: ${out}`);
+  assert.equal(ended(out), '749', `B's stop ends none of A's keepers: ${out}`);
   assert.doesNotMatch(out, /enforce, w7724/);
-  assert.match(out, /keeper pid\(s\) 780, 784 spared: no live record of this daemon names them, and they name no long-runs folder of this daemon/);
+  assert.match(out, /keeper pid\(s\) 781, 785 spared: no live record of this daemon names them, and they name no long-runs folder of this daemon/);
   // A's own stop still enforces on A's unlisted keeper, the folder named in another case and with a trailing slash
-  assert.equal(ended(stop(a, { runs: path.join(a.toUpperCase(), 'long-runs') + '\\' })), '748,784');
+  assert.equal(ended(stop(a, { runs: path.join(a.toUpperCase(), 'long-runs') + '\\' })), '749,785');
   // a keeper started before w7724 names no folder: spared under enforce, and named
   const bare = procs.map((p) => ({ ...p, CommandLine: p.CommandLine.replace(`/*${KEEPER_RUNS_TAG}{RUNS}*/`, '') }));
   out = stop(a, { procs: bare });
-  assert.equal(ended(out), '748', out);
-  assert.match(out, /keeper pid\(s\) 784 spared: no live record of this daemon names them/);
+  assert.equal(ended(out), '749', out);
+  assert.match(out, /keeper pid\(s\) 785 spared: no live record of this daemon names them/);
   // w8185: with -Agents (a stop, an uninstall, a migrate) B still ends none of A's keepers, nor A one that names no folder;
   // A's own -Agents stop ends both of its own
-  assert.equal(ended(stop(b, { runs: path.join(a, 'long-runs'), agents: true })), '748');
-  assert.equal(ended(stop(a, { procs: bare, agents: true })), '748');
-  assert.equal(ended(stop(a, { agents: true })), '748,780,784');
+  assert.equal(ended(stop(b, { runs: path.join(a, 'long-runs'), agents: true })), '749');
+  assert.equal(ended(stop(a, { procs: bare, agents: true })), '749');
+  assert.equal(ended(stop(a, { agents: true })), '749,781,785');
 });
 
 test('windows: the install carries the long runs\' records into its folder after the stop; a migrate\'s stop ends every keeper (-Agents), so it has no night to carry (w7724, review w7769)', () => {

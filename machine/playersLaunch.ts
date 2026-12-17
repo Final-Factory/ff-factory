@@ -32,7 +32,7 @@ const BASICS = ['HOME', 'PATH', 'USER', 'USERPROFILE', 'SystemRoot', 'SYSTEMROOT
 export function brokerPlayerEnv(base: NodeJS.ProcessEnv, l: BrokerLaunch, reads: boolean | undefined, platform: NodeJS.Platform = process.platform, auditDir?: string): Record<string, string> {
   const pick = (names: string[]) => Object.fromEntries(names.filter((n) => typeof base[n] === 'string').map((n) => [n, base[n] as string]));
   const home = playerHomeEnv(base, reads, platform);
-  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), auditDir ? { FF_DETERMINISM_AUDIT_DIR: auditDir } : undefined, home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1' }).env;
+  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), auditDir ? { FF_DETERMINISM_AUDIT_DIR: auditDir } : undefined, home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1', FF_MUTE: '1' }).env;
 }
 
 export interface BrokerLauncherDeps {

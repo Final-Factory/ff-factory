@@ -1037,6 +1037,11 @@ test("brokerPlayerEnv: the sandbox's own audit folder replaces the daemon's mach
     "no sandbox folder (sharedLock off): the daemon's, as the sandbox's shell has too");
 });
 
+test("brokerPlayerEnv: a broker player starts silent, FF_MUTE=1 (w9328)", () => {
+  assert.equal(brokerPlayerEnv({ PATH: "/bin" }, launchOf("/w"), undefined, "linux").FF_MUTE, "1",
+    "the game's AudioController mutes under FF_MUTE, as a worker's own launches are");
+});
+
 test("playerWritable opens the player's audit folder inside the root (w8295)", () => {
   const root = path.resolve("/w");
   const audit = path.join(root, "cache", "slots", "slot3", "determinism-audit");

@@ -8179,6 +8179,14 @@ A report is for a person who asked for one, and people want very few. File one w
         // countdown's (it counts down from a fixed 15,000,000). Claude Code 2.1.284 reads this switch first (`off` is one of its
         // modes); measured on a probe session there: the first message's total_tokens_reminder attachment is gone.
         CLAUDE_CODE_TOTAL_TOKENS_REMINDER: 'off',
+        // w9328: every game a worker starts is silent. FFU's window opens no sound device under FFU_MUTE (ffu-client sound.rs),
+        // and its tests inherit it; FF1 players and editors read FF_MUTE (AudioController). A worker that must hear one sets
+        // it to 0 for that command. Before, each worker had to remember FFU_MUTE, and game music played on a person's own Mac.
+        FFU_MUTE: '1',
+        FF_MUTE: '1',
+        // And SDL's silent driver for what FFU_MUTE does not cover: `ffu --audio` opens the device whatever FFU_MUTE says (its
+        // JSON line then names the driver "dummy"); FFU's own audio tests set this driver themselves.
+        SDL_AUDIO_DRIVER: 'dummy',
         // w5552: no FF_MAX_EVENTS. A sandbox agent posts as Max through post_as_max (the portal records it with its session);
         // the events file is the daemon's and no fence lets a worker write it (machine/maxEventsFence.ts).
         ...connectorEnv(this.cfg, 'workers'),
