@@ -2080,17 +2080,19 @@ export class Daemon {
       new Promise<string>((resolve, reject) =>
         execFileOffThread(runnerEnvCmd, args, { timeout: 120_000, windowsHide: true, maxBuffer: 8 << 20 }, (err, stdout, stderr) => (err ? reject(new Error(`${runnerEnvCmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 400)}`)) : resolve(String(stdout)))),
       );
+    let healEnvOps: ReturnType<typeof runnerEnvOps> | undefined;
     if (machineReal && (process.platform === 'darwin' || process.platform === 'win32')) {
       const envPlatform = process.platform;
+      healEnvOps = runnerEnvOps({
+        platform: envPlatform,
+        workerRoot: cfg.root,
+        home: os.homedir(),
+        uid: process.getuid?.() ?? 0,
+        exec: runnerEnvExec,
+      });
       this.runnerEnv = new RunnerEnv({
         platform: envPlatform,
-        ...runnerEnvOps({
-          platform: envPlatform,
-          workerRoot: cfg.root,
-          home: os.homedir(),
-          uid: process.getuid?.() ?? 0,
-          exec: runnerEnvExec,
-        }),
+        ...healEnvOps,
         held: (r) => {
           // w8413: a machine that runs no CI runner never restarts or revives one
           if (noCiRunnersWhy(cfg.id)) return true;
@@ -2129,14 +2131,10 @@ export class Daemon {
     if (machineReal && cfg.root) {
       const root = cfg.root;
       const healPlatform = process.platform;
-      const healEnvOps =
-        healPlatform === 'darwin' || healPlatform === 'win32'
-          ? runnerEnvOps({ platform: healPlatform, workerRoot: root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
-          : undefined;
-      const sockExec = (cmd: string, args: string[]) =>
+      const sockExec = (listenerSockCmd: string, args: string[]) =>
         new Promise<string>((resolve, reject) =>
-          execFileOffThread(cmd, args, { timeout: 15_000, windowsHide: true, maxBuffer: 4 << 20 }, (err, stdout, stderr) =>
-            err ? reject(new Error(`${cmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 300)}`)) : resolve(String(stdout)),
+          execFileOffThread(listenerSockCmd, args, { timeout: 15_000, windowsHide: true, maxBuffer: 4 << 20 }, (err, stdout, stderr) =>
+            err ? reject(new Error(`${listenerSockCmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 300)}`)) : resolve(String(stdout)),
           ),
         );
       const sdctl = (args: string[]) =>

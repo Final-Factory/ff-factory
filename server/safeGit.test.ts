@@ -62,6 +62,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/compileCacheBreaker.ts|l.cmd': "the daemon's own sccache (<appDir>/tools/sccache-0.20.1), or the player fence's wrapper around it, asked only --show-stats --stats-format=json or --stop-server of a slot's own server (runDaemonSccache, w7864, w8105)",
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',
   'machine/daemon.ts|runnerEnvCmd': 'plutil, launchctl and powershell.exe for the macOS and Windows CI runners (machine/runnerEnv.ts, w5999)',
+  'machine/daemon.ts|listenerSockCmd': 'netstat.exe, ss and lsof checking established TCP :443 sockets of CI runner listeners (machine/runnerListenerHeal.ts, w9597)',
   'scripts/worker/unixTools.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedNode, w6919)",
   'server/agentNode.ts|exe': "the root's pinned node (<root>/daemon/node-<version>/bin/node), asked only its version (pinnedPosixNode, w7004)",
   'scripts/worker/elevatedRun.ts|cmd': 'System32 powershell.exe and icacls.exe by full path (systemExe), for the elevated steps\' protected route (w7036)',
