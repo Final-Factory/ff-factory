@@ -479,6 +479,33 @@ export function thoughtLevelFor(configOptions: unknown, effort: string): { confi
 }
 
 /**
+ * w9497: agy's own words when its session has no model to run a turn on. It sends them as the turn's text and ends the turn
+ * as if it went well (stopReason end_turn): worker 19e7a812 on beast/agent17, 2026-12-17 01:00Z, gemini-4-neon, agy said
+ * "⚠ failed to construct executor: plan model not specified; you must specify a valid model" and the ledger filed that as
+ * the worker's report.
+ */
+export const AGY_NO_MODEL = /failed to construct executor|plan model not specified/i;
+
+/**
+ * w9497: the session config option (category `model`, ACP session config options) and its value for a model id, for when
+ * `session/set_model` is refused: the value of that id, or the option whose name is that id. Undefined when agy offers none.
+ */
+export function modelOptionFor(configOptions: unknown, modelId: string): { configId: string; value: string } | undefined {
+  if (!Array.isArray(configOptions)) return undefined;
+  type Opt = { id?: unknown; category?: unknown; options?: unknown };
+  const opt = (configOptions as Opt[]).find((o) => o?.category === 'model' && typeof o.id === 'string');
+  if (!opt) return undefined;
+  const flat: { value: string; name: string }[] = [];
+  for (const v of Array.isArray(opt.options) ? (opt.options as { value?: unknown; name?: unknown; options?: unknown }[]) : []) {
+    if (Array.isArray(v?.options)) for (const w of v.options as { value?: unknown; name?: unknown }[]) { if (typeof w?.value === 'string') flat.push({ value: w.value, name: String(w.name ?? w.value) }); }
+    else if (typeof v?.value === 'string') flat.push({ value: v.value, name: String(v.name ?? v.value) });
+  }
+  const want = modelId.toLowerCase();
+  const hit = flat.find((v) => v.value.toLowerCase() === want) ?? flat.find((v) => v.name.toLowerCase().replace(/\s+/g, '-') === want);
+  return hit ? { configId: opt.id as string, value: hit.value } : undefined;
+}
+
+/**
  * w9226: one model call's real token usage decoded from agy's `conversations/<sessionId>.db` (`gen_metadata.data` protobuf).
  * Measured live on agy 1.5.23: outer field 1 -> field 4 holds usage varints: f2 = uncached input tokens, f5 = cache read
  * input tokens, f3 = total output tokens (f9 thinking + f10 response); outer field 1 -> f19 = model id, f21 = display label.
@@ -924,9 +951,35 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       await tune();
     }
 
+    // w9497: the model is always set, the default included (agy left alone has run a turn with no model: "plan model not
+    // specified"), and a refusal is said on stderr instead of dropped; when agy refuses session/set_model, its session config
+    // option of category model takes the same id. False when neither took it.
+    async function applyModel(): Promise<boolean> {
+      const r = rpc!;
+      try {
+        await r.request('session/set_model', { sessionId, modelId: model });
+        return true;
+      } catch (e) {
+        const opt = modelOptionFor(offered, model);
+        if (opt) {
+          try {
+            await r.request('session/set_config_option', { sessionId, configId: opt.configId, value: opt.value });
+            options?.stderr?.(`agy: session/set_model ${model} failed (${String(e)}); set through config option ${opt.configId} instead (w9497)
+`);
+            return true;
+          } catch (e2) {
+            e = e2;
+          }
+        }
+        options?.stderr?.(`agy: setting model ${model} failed: ${String(e)} (w9497)
+`);
+        return false;
+      }
+    }
+
     async function tune(): Promise<void> {
       const r = rpc!;
-      if (picked) await r.request('session/set_model', { sessionId, modelId: model }).catch(() => {});
+      await applyModel();
       // w8946: the run's reasoning effort (low…max) as agy's thought level, an ACP session config option.
       const effort = (options as { effort?: string } | undefined)?.effort;
       if (effort) {
@@ -966,10 +1019,13 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           lastSaid = '';
           resetTurnTracking();
           yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
-          rpc!.request('session/prompt', { sessionId, prompt: blocks }).then(
-            (r) => push({ end: r as Json }),
-            (e: Error) => push({ error: e }),
-          );
+          const sendPrompt = () =>
+            rpc!.request('session/prompt', { sessionId, prompt: blocks }).then(
+              (r) => push({ end: r as Json }),
+              (e: Error) => push({ error: e }),
+            );
+          sendPrompt();
+          let noModelRetried = false;
           for (;;) {
             const it = await take();
             if ('msg' in it) {
@@ -986,6 +1042,20 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
             const stop = String(it.end.stopReason ?? 'end_turn');
             if (stop === 'cancelled' || mine.cancelled) break; // the portal ended this turn itself (interrupt)
             const ok = stop === 'end_turn' || stop === 'max_turn_requests';
+            // w9497: agy ran no turn, for want of a model, but ended it as a success. Set the model again and send the message
+            // once more; a second time fails the run (the session goes to error, so the dispatcher hears a failed start and a
+            // coordinator answers on Claude, agents.ts agyFellBack) instead of filing agy's warning as a finished turn.
+            if (ok && AGY_NO_MODEL.test(said)) {
+              if (!noModelRetried) {
+                noModelRetried = true;
+                const set = await applyModel();
+                options?.stderr?.(`agy: the turn ran without a model ("${said.trim().slice(0, 200)}"); model ${model} ${set ? 'set again' : 'could not be set'}, sending the message once more (w9497)
+`);
+                sendPrompt();
+                continue;
+              }
+              throw new Error(`agy (the Antigravity CLI) could not start a turn on ${model}: ${said.trim().slice(0, 300)} (twice, the model set before each; w9497)`);
+            }
             const tu = collectTurnUsage();
             yield {
               type: 'result',
@@ -1100,8 +1170,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       },
       async setModel(m?: string) {
         if (m && /^gemini/.test(m) && rpc && sessionId) {
-          await rpc.request('session/set_model', { sessionId, modelId: m }).catch(() => {});
           model = m;
+          await applyModel();
         }
       },
       close() {

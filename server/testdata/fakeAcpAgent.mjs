@@ -5,6 +5,8 @@
 //   "mcp"        → starts the session's first stdio MCP server, lists its tools, and says their names
 //   compaction (w8996): the portal's summary ask → a summary (none when its focus is "nothing"); the seed of the new
 //                session → OK; "home" → writes a conversation file into its --gemini-dir and says so
+//   FAKE_ACP_NO_MODEL=<n> (w9497) → the first n prompts answer agy's "plan model not specified" warning with end_turn;
+//   FAKE_ACP_SET_MODEL=refuse → session/set_model is refused (Method not found)
 //   "env"        → says whether FF_AGY_BUNDLE or CLAUDE_CODE_OAUTH_TOKEN reached it, and its --gemini-dir's sign-in file
 // Every request it gets is appended as a JSON line to $FAKE_ACP_LOG.
 import fs from 'node:fs';
@@ -28,9 +30,16 @@ let cancel;
 let mcpServers = [];
 let sessions = 0;
 
+// w9497: FAKE_ACP_NO_MODEL=<n> → the first n prompts get agy's "no model" warning as their text and end_turn, as agy did on beast
+let noModelLeft = Number(process.env.FAKE_ACP_NO_MODEL ?? 0);
 async function prompt(id, p) {
   const sid = p.sessionId;
   const text = p.prompt.map((b) => b.text ?? '').join('');
+  if (noModelLeft > 0) {
+    noModelLeft--;
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ failed to construct executor: plan model not specified; you must specify a valid model' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (text === 'hello') {
     update(sid, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi ' } });
@@ -164,7 +173,8 @@ process.stdin.on('data', (s) => {
       mcpServers = m.params.mcpServers;
       if (m.params.sessionId === 'gone') send({ id: m.id, error: { code: -32002, message: 'no such session' } });
       else send({ id: m.id, result: {} });
-    } else if (m.method === 'session/set_model' || m.method === 'session/set_config_option') send({ id: m.id, result: {} });
+    } else if (m.method === 'session/set_model' && process.env.FAKE_ACP_SET_MODEL === 'refuse') send({ id: m.id, error: { code: -32601, message: 'Method not found' } });
+    else if (m.method === 'session/set_model' || m.method === 'session/set_config_option') send({ id: m.id, result: {} });
     else if (m.method === 'session/prompt') void prompt(m.id, m.params);
     else if (m.method === 'session/cancel') cancel?.();
     else if (m.id !== undefined) send({ id: m.id, error: { code: -32601, message: 'nope' } });
