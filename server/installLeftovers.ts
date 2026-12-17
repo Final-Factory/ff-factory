@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
-import { mentions, real } from './ownLeftovers.ts';
+import { expandShortNamesAsync, mentions, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
 import { isLink } from './fsLink.ts';
 import { gitIgnores, strayCargoOutput } from './cleanupFolders.ts';
@@ -689,17 +689,29 @@ const CARGO_PROC = /(^|[\\/\s"'])(cargo|rustc|rustdoc|clippy-driver|rust-lld|lld
  * or something in the target was written after `since` (a build adds files to deps/, .fingerprint/ and incremental/, which
  * moves those folders' times: the top three levels are read, not the tens of thousands of artifacts). No process list: kept.
  */
-export async function cargoTargetBusy(target: string, session: string, procs: ProcLite[] | undefined, since: number, now = Date.now(), runners: ProcLite[] = []): Promise<string | undefined> {
+export async function cargoTargetBusy(target: string, session: string, procs: (ProcLite & { expanded?: string })[] | undefined, since: number, now = Date.now(), runners: ProcLite[] = []): Promise<string | undefined> {
   if (!procs) return 'the process list could not be read, so a build in it cannot be ruled out';
   const ran = new Set(runners.map((r) => r.pid));
   // A runner's ancestors (the `cargo test` that started it, the shell that ran that) are past their build: cargo builds
   // every test binary before it runs the first.
   const above = new Set<number>();
   for (const r of runners) for (let p = procs.find((x) => x.pid === r.ppid); p && !above.has(p.pid); p = procs.find((x) => x.pid === p!.ppid)) above.add(p.pid);
-  const user = procs.find((p) => !ran.has(p.pid) && mentions(p.cmd, target));
+  const [realTarget, realSession] = await Promise.all([realAsync(target), realAsync(session)]);
+  const expanded = await Promise.all(procs.map((p) => (p.expanded !== undefined ? Promise.resolve(p.expanded) : expandShortNamesAsync(p.cmd))));
+  let user: ProcLite | undefined;
+  for (let i = 0; i < procs.length; i++) {
+    const p = procs[i]!;
+    if (!ran.has(p.pid) && mentionsKnown(expanded[i]!, target, realTarget)) {
+      user = p;
+      break;
+    }
+  }
   if (user) return `a running process uses it (pid ${user.pid}: ${user.cmd.slice(0, 160)})`;
   const tree = new Map<number, ProcLite>();
-  for (const p of procs) if (mentions(p.cmd, session)) for (const d of [p, ...descendants(procs, p.pid)]) tree.set(d.pid, d);
+  for (let i = 0; i < procs.length; i++) {
+    const p = procs[i]!;
+    if (mentionsKnown(expanded[i]!, session, realSession)) for (const d of [p, ...descendants(procs, p.pid)]) tree.set(d.pid, d);
+  }
   const builder = [...tree.values()].find((p) => !ran.has(p.pid) && !above.has(p.pid) && CARGO_PROC.test(p.cmd));
   if (builder) return `its worker runs a build (pid ${builder.pid}: ${builder.cmd.slice(0, 160)})`;
   const stack: { p: string; depth: number }[] = [{ p: target, depth: 0 }];
@@ -719,8 +731,10 @@ export async function cargoTargetBusy(target: string, session: string, procs: Pr
  * its deps/ or a profile folder. A long test run kept LothDesktop's ffu slot targets whole for hours (29.8 and 29.3 GB,
  * 2026-11-15) though cargo was done with them; the stale-unit sweep runs beside them, sparing the units they run.
  */
-export function cargoTargetRunners(target: string, procs: ProcLite[] | undefined): ProcLite[] {
-  return (procs ?? []).filter((p) => mentions(p.cmd, target) && !CARGO_PROC.test(p.cmd) && !/(^|[\\/\s"'])(cargo|rustc)[\w-]*(\.exe)?(["'\s]|$)/i.test(p.cmd));
+export function cargoTargetRunners(target: string, procs: (ProcLite & { expanded?: string })[] | undefined): ProcLite[] {
+  if (!procs?.length) return [];
+  const realTarget = real(target);
+  return procs.filter((p) => (p.expanded !== undefined ? mentionsKnown(p.expanded, target, realTarget) : mentions(p.cmd, target)) && !CARGO_PROC.test(p.cmd) && !/(^|[\\/\s"'])(cargo|rustc)[\w-]*(\.exe)?(["'\s]|$)/i.test(p.cmd));
 }
 
 /**
@@ -731,15 +745,20 @@ export function cargoTargetRunners(target: string, procs: ProcLite[] | undefined
  * 2026-11-27: the sweep took 62 of 257 test executables from slot4's target while `python3 tools/run_tests_parallel.py`, its
  * working folder the slot's checkout, ran them. A process list or places that cannot be read keep it.
  */
-export function runsFromDir(target: string, cwdRoot: string, procs: ProcLite[] | undefined, places: ProcPlace[] | undefined): string | undefined {
+export function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined): string | undefined {
   if (!procs) return 'the process list could not be read, so a program running from it cannot be ruled out';
-  const named = procs.find((p) => mentions(p.cmd, target) || mentions(p.cmd, cwdRoot));
+  const realTarget = real(target);
+  const realCwdRoot = real(cwdRoot);
+  const match = (p: ProcLite & { expanded?: string }, raw: string, resolved: string) => (p.expanded !== undefined ? mentionsKnown(p.expanded, raw, resolved) : mentions(p.cmd, raw));
+  const named = procs.find((p) => match(p, target, realTarget) || match(p, cwdRoot, realCwdRoot));
   if (named) return `a running process names it (pid ${named.pid}: ${named.cmd.slice(0, 120)})`;
   if (!places) return "the processes' executables and working folders could not be read, so a program running from it cannot be ruled out";
-  const inside = (p: string | undefined, root: string) => !!p && [...new Set([root, real(root)])].some((r) => within(p, r) || within(real(p), r));
-  const exe = places.find((x) => inside(x.exe, target));
+  const targetRoots = [...new Set([target, realTarget])];
+  const cwdRoots = [...new Set([cwdRoot, realCwdRoot])];
+  const inside = (p: string | undefined, roots: string[]) => !!p && roots.some((r) => within(p, r) || within(real(p), r));
+  const exe = places.find((x) => inside(x.exe, targetRoots));
   if (exe) return `a program runs from it (pid ${exe.pid}: ${exe.exe})`;
-  const cwd = places.find((x) => inside(x.cwd, cwdRoot));
+  const cwd = places.find((x) => inside(x.cwd, cwdRoots));
   if (cwd) return `a process works in it (pid ${cwd.pid}, working folder ${cwd.cwd}${procs.find((p) => p.pid === cwd.pid) ? `: ${procs.find((p) => p.pid === cwd.pid)!.cmd.slice(0, 120)}` : ''})`;
   return undefined;
 }
@@ -1397,6 +1416,50 @@ export async function planInstallLeftovers(o: {
   let placesRead: Promise<ProcPlace[] | undefined> | undefined;
   const places = () => (placesRead ??= Array.isArray(o.places) ? Promise.resolve(o.places) : (o.places ?? (() => procPlaces()))().catch(() => undefined));
 
+  // w9564: expand Windows short names in o.procs ONCE per pass off the event loop (ownLeftovers.ts expandShortNamesAsync)
+  // and memoize realAsync(path). Calling synchronous mentions() inside o.procs.some/find across ~176 ffa-* folders ran
+  // hundreds of thousands of fs.realpathSync.native calls, blocking BEAST's event loop 9-13 s per folder and stalling
+  // cap/stale passes for 30-144 min.
+  type ExpandedProc = ProcLite & { expanded: string };
+  let expandedProcsRead: Promise<ExpandedProc[] | undefined> | undefined;
+  const expandedProcs = (): Promise<ExpandedProc[] | undefined> =>
+    (expandedProcsRead ??= o.procs
+      ? Promise.all(o.procs.map(async (p) => ({ ...p, expanded: await expandShortNamesAsync(p.cmd) })))
+      : Promise.resolve(undefined));
+  const realCache = new Map<string, Promise<string>>();
+  const cachedReal = (p: string): Promise<string> => {
+    let hit = realCache.get(p);
+    if (!hit) {
+      hit = realAsync(p);
+      realCache.set(p, hit);
+    }
+    return hit;
+  };
+  const procMentioning = async (p: string): Promise<ProcLite | undefined> => {
+    const ps = await expandedProcs();
+    if (!ps?.length) return undefined;
+    const rp = await cachedReal(p);
+    return ps.find((x) => mentionsKnown(x.expanded, p, rp));
+  };
+  const procsMentioning = async (p: string, exclude?: Set<number>): Promise<ProcLite[]> => {
+    const ps = await expandedProcs();
+    if (!ps?.length) return [];
+    const rp = await cachedReal(p);
+    return ps.filter((x) => (!exclude || !exclude.has(x.pid)) && mentionsKnown(x.expanded, p, rp));
+  };
+  const makeProjectOpen = (ps: ExpandedProc[] | undefined) => {
+    if (!ps) return () => true;
+    const syncReal = new Map<string, string>();
+    return (d: string) => {
+      let rp = syncReal.get(d);
+      if (rp === undefined) {
+        rp = real(d);
+        syncReal.set(d, rp);
+      }
+      return ps.some((p) => mentionsKnown(p.expanded, d, rp));
+    };
+  };
+
   const relaxed = (base: string): CleanupGuard => ({ ...o.guard, keep: o.guard.keep.filter((k) => !(norm(base) === norm(k) || norm(base).startsWith(norm(k) + '/'))) });
   const live = (p: string) => o.guard.inUse.some((k) => k && (within(p, k) || within(k, p)));
 
@@ -1456,7 +1519,7 @@ export async function planInstallLeftovers(o: {
    */
   const closedSession = async (dir: string, t: string): Promise<boolean> => {
     if (!closed.has(norm(dir)) || live(dir)) return false;
-    if (!o.procs || o.procs.some((p) => mentions(p.cmd, dir))) return true;
+    if (!o.procs || (await procMentioning(dir))) return true;
     const mins = s.closedSessionMinutes || 15;
     await takeApart(dir, t, `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true);
     return true;
@@ -1486,7 +1549,7 @@ export async function planInstallLeftovers(o: {
     for (const { b } of dated.slice(s.keepBuilds)) {
       if (items.has(b) || !within(b, root)) continue;
       if (neverDelete(b, sessionRelaxed(session, relaxed(t)))) continue;
-      if ((o.procs ?? []).some((p) => mentions(p.cmd, b))) continue;
+      if (await procMentioning(b)) continue;
       if (await touchedSince(b, now - s.buildUntouchedHours * HOUR)) continue;
       items.set(b, { path: b, rule: 'session-old-build', why: `a player build beyond its session's newest ${s.keepBuilds}, untouched for ${s.buildUntouchedHours} h (rebuildable)`, base: t, inSession: session });
     }
@@ -1562,7 +1625,7 @@ export async function planInstallLeftovers(o: {
     const why = `with no cargo process and no write for ${settle} min (rebuildable)`;
     const idle: { path: string; what: string; bytes: number; inc: number }[] = [];
     for (const c of targets) {
-      const busy = await cargoTargetBusy(c.path, session, o.procs, now - settle * 60_000, now);
+      const busy = await cargoTargetBusy(c.path, session, await expandedProcs(), now - settle * 60_000, now);
       const no = busy ?? neverDelete(c.path, sessionRelaxed(session, relaxed(t))) ?? (await gitHolds(c.path, session));
       // On every pass, not only a low one (w3471): an hourly pass lists no kept item, so a target over the cap that stays
       // could not be told from a rule that never looked at it.
@@ -1616,7 +1679,7 @@ export async function planInstallLeftovers(o: {
     copies.sort((a, b) => a.newest - b.newest || a.library.localeCompare(b.library));
     for (const c of copies) {
       if (total <= capBytes) break;
-      const user = o.procs.find((p) => mentions(p.cmd, c.project));
+      const user = await procMentioning(c.project);
       const busy = user
         ? `a running process names the project (pid ${user.pid}: ${user.cmd.slice(0, 160)})`
         : c.newest > now - settle * 60_000
@@ -1640,9 +1703,9 @@ export async function planInstallLeftovers(o: {
     // A live session's caches are its worker's: only a low pass looks at them, to say so (w1813).
     const isLive = live(session);
     if (isLive && !o.low) return;
-    const named = (o.procs ?? []).find((p) => mentions(p.cmd, session));
+    const named = await procMentioning(session);
     if (named && !o.low) return;
-    const projectOpen = (d: string) => !o.procs || o.procs.some((p) => mentions(p.cmd, d));
+    const projectOpen = makeProjectOpen(await expandedProcs());
     const full = s.idleCacheHours ? await idleCachesIn(session, 1, [], { projectOpen }) : [];
     const quick = quickOn ? await idleCachesIn(session, 1, [], { projectOpen, quick: true }) : [];
     if (!full.length && !quick.length) return;
@@ -1656,7 +1719,7 @@ export async function planInstallLeftovers(o: {
           rest.push(c);
           continue;
         }
-        const why = await cargoTargetBusy(c.path, session, o.procs, now - s.lowCacheSettleMinutes * 60_000, now);
+        const why = await cargoTargetBusy(c.path, session, await expandedProcs(), now - s.lowCacheSettleMinutes * 60_000, now);
         if (why) {
           await hold(c.path, [c], why);
           continue;
@@ -1701,9 +1764,10 @@ export async function planInstallLeftovers(o: {
     if (!within(session, root) || !finished.has(norm(session)) || live(session)) return;
     const quickOn = !!o.low && s.lowCacheSettleMinutes > 0;
     if (!s.idleCacheHours && !quickOn) return;
-    if ((o.procs ?? []).some((p) => mentions(p.cmd, session))) return;
-    const projectOpen = (d: string) => !o.procs || o.procs.some((p) => mentions(p.cmd, d));
-    const bulk = await finishedBulkIn(session, { published: o.published, localWork: o.localWhy, ignoredEvidence: o.ignoredEvidence, projectOpen });
+    if (await procMentioning(session)) return;
+    const projectOpen = makeProjectOpen(await expandedProcs());
+    const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now) : undefined);
+    const bulk = await finishedBulkIn(session, { published: o.published, localWork: bulkLocalWork, ignoredEvidence: o.ignoredEvidence, projectOpen });
     for (const k of bulk.keep) if (k.path !== session) listed.set(k.path, `in a finished worker's folder: ${k.why}`);
     if (!bulk.take.length) return;
     const ageCut = now - s.idleCacheHours * HOUR;
@@ -1810,9 +1874,10 @@ export async function planInstallLeftovers(o: {
     const strayInTreeTarget = async (slot: string, id: string) => {
       const stray = path.join(slot, 'ffu', 'target');
       if (items.has(stray) || !fs.existsSync(stray) || !(isCargoTarget(stray) || strayCargoOutput(slot))) return;
-      const runners = cargoTargetRunners(stray, o.procs);
-      if (runners.length || (await cargoTargetBusy(stray, path.join(slot, 'ffu'), o.procs, Infinity, now, runners)) || neverDelete(stray, o.guard)) return;
-      if (runsFromDir(stray, stray, o.procs, await places())) return;
+      const eps = await expandedProcs();
+      const runners = cargoTargetRunners(stray, eps);
+      if (runners.length || (await cargoTargetBusy(stray, path.join(slot, 'ffu'), eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) return;
+      if (runsFromDir(stray, stray, eps, await places())) return;
       const newest = await newestTopWrite(stray);
       const held = holderUp(ffuState.slots.find((x) => x.id === id)?.holder);
       const keepMs = held ? s.ffuSlotKeepHours * HOUR : settleMs;
@@ -1838,9 +1903,10 @@ export async function planInstallLeftovers(o: {
             if (!ch.isDirectory() || ch.isSymbolicLink()) continue;
             const stray = path.join(slot, ch.name);
             if (items.has(stray) || !isStraySlotCargoTarget(stray)) continue;
-            const runners = cargoTargetRunners(stray, o.procs);
-            if (runners.length || (await cargoTargetBusy(stray, slot, o.procs, Infinity, now, runners)) || neverDelete(stray, o.guard)) continue;
-            if (runsFromDir(stray, stray, o.procs, await places())) continue;
+            const eps = await expandedProcs();
+            const runners = cargoTargetRunners(stray, eps);
+            if (runners.length || (await cargoTargetBusy(stray, slot, eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) continue;
+            if (runsFromDir(stray, stray, eps, await places())) continue;
             if (await linkOnPath(root, stray, true)) continue;
             const newest = await newestTopWrite(stray);
             const isHeld = holderUp(ffuState.slots.find((x) => x.id === e.name)?.holder);
@@ -1856,7 +1922,8 @@ export async function planInstallLeftovers(o: {
       const target = path.join(slot, 'target');
       if (items.has(target) || !isCargoTarget(target)) continue;
       const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
-      const runners = cargoTargetRunners(target, o.procs);
+      const eps = await expandedProcs();
+      const runners = cargoTargetRunners(target, eps);
       const cap = s.ffuSlotTargetCapGB * GB;
       // Kept whole: said on every pass once over the cap, not only on a low one (w4258: LothDesktop's 03:29 pass on 2026-11-15
       // kept all four slot targets, 71 GB, without a line saying why).
@@ -1869,7 +1936,7 @@ export async function planInstallLeftovers(o: {
       // Only a build in it stops the sweep (since: Infinity reads processes only). A recent write does not: a slot in steady use
       // is written every few minutes, which kept the sweep off every used slot (w4258); the sweep spares units written within
       // the settle time, and the trims and whole removals below still wait for it.
-      const busy = await cargoTargetBusy(target, path.join(slot, 'ffu'), o.procs, Infinity, now, runners);
+      const busy = await cargoTargetBusy(target, path.join(slot, 'ffu'), eps, Infinity, now, runners);
       const no = busy ?? neverDelete(target, o.guard);
       if (no) {
         if (!firstOnly || firstSweep) await keptSlot(no);
@@ -1877,7 +1944,7 @@ export async function planInstallLeftovers(o: {
       }
       // w6240: anything running from the slot keeps its whole target (no sweep, no trim): the test executables a run is about
       // to start are files no unit graph can see in use.
-      const runs = runsFromDir(target, slot, o.procs, await places());
+      const runs = runsFromDir(target, slot, eps, await places());
       if (runs) {
         if (!firstOnly || firstSweep) await keptSlot(runs);
         continue;
@@ -2169,6 +2236,7 @@ export async function planInstallLeftovers(o: {
     plan.items = [...items.values()];
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
+    o.repoCache?.save(now);
     return plan;
   }
 
@@ -2193,6 +2261,7 @@ export async function planInstallLeftovers(o: {
     if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
+    o.repoCache?.save(now);
     return plan;
   }
 
@@ -2216,7 +2285,7 @@ export async function planInstallLeftovers(o: {
         const p = path.join(cicdBuilds, e.name);
         if (items.has(p) || isLink(p) || neverDelete(p, relaxed(sb))) continue;
         if (!(cicdIgnored || (await gitIgnores(sb, p)))) continue;
-        if (!o.procs || runsFromDir(p, p, o.procs, await places())) continue;
+        if (!o.procs || runsFromDir(p, p, await expandedProcs(), await places())) continue;
         if (await linkOnPath(root, p, e.isDirectory())) continue;
         const newest = await newestTopWrite(p);
         if (!newest || newest > now - s.cicdBuildDays * DAY) continue;
@@ -2244,7 +2313,7 @@ export async function planInstallLeftovers(o: {
         if (!fs.existsSync(lib) || isLink(lib) || items.has(lib)) continue;
         if (neverDelete(lib, o.guard)) continue;
         if (!o.procs) continue;
-        if (runsFromDir(p, p, o.procs, await places())) continue;
+        if (runsFromDir(p, p, await expandedProcs(), await places())) continue;
         if (await linkOnPath(root, lib, true)) continue;
         const lockSt = fs.statSync(path.join(p, 'Temp', 'UnityLockfile'), { throwIfNoEntry: false });
         if (lockSt && lockSt.mtimeMs > now - s.parrelSyncCloneDays * DAY) continue;
@@ -2426,7 +2495,7 @@ export async function planInstallLeftovers(o: {
         const no = (await blocked(b.file, t, undefined))?.why;
         if (no) continue;
         items.set(b.file, { path: b.file, rule: 'oversize-output', why: `a task output of a stopped session past ${s.outputCapGB} GB (${(b.bytes / GB).toFixed(1)} GB)`, base: t });
-        const holders = (procs ?? []).filter((p) => !self.has(p.pid) && mentions(p.cmd, dir));
+        const holders = await procsMentioning(dir, self);
         const all = new Map<number, ProcLite>();
         for (const h of holders) for (const p of [h, ...descendants(procs ?? [], h.pid)]) if (!self.has(p.pid)) all.set(p.pid, p);
         for (const p of all.values()) if (!plan.strays.some((x) => x.pid === p.pid)) plan.strays.push({ pid: p.pid, cmd: p.cmd.slice(0, 300), dir, why: `holds ${b.file} (${(b.bytes / GB).toFixed(1)} GB)` });
