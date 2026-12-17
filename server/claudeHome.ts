@@ -1065,8 +1065,11 @@ function legacyEnv<E extends Env>(env: E): E {
   return out;
 }
 
-/** Whether the run carries its own Claude credential (a vault token); without one it runs on the machine's stored login. */
-export const hasOwnCredential = (env: Env) => !!(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN);
+/**
+ * Whether the run carries its own credential (a Claude vault token, or an Antigravity sign-in — agyQuery.ts AGY_BUNDLE_ENV,
+ * w9576); without one it runs on the machine's stored claude.ai login in the legacy ~/.claude folder.
+ */
+export const hasOwnCredential = (env: Env) => !!(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.FF_AGY_BUNDLE);
 
 /**
  * The folder one agent launch uses (part 2): the worker folder once its plugins are in, else the legacy one; the legacy one
