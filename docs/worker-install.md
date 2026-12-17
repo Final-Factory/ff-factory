@@ -46,6 +46,11 @@ updater (the update over the daemon's link, `ops_worker machine_update`), CI scr
   next update and a new machine gets it at install. It is never left as a hand fix on that machine (a command over ssh, a
   file edited in place, a registry key or service setting set by hand) or a setting only that machine has. When a hand fix
   was needed to get a machine working now, the same PR or a handed-up follow-up builds it in.
+- **A machine's operating-system settings change only on its owner's explicit OK** (lothsahn, 2026-12-17, w9529: "Please
+  don't change system settings without asking."), even when a brief calls the change safe or allowed: registry values,
+  scheduled tasks and services, system config, dump/WER and power settings, and an installer or update step that would set
+  one (#2292 did, under w9489). The worker asks with what it is, why, its recommendation and how to undo it. FF Factory's own
+  files in its install folder are not system settings.
 
 A PR for any of these carries a `## Platforms` section: one line per OS (built and tested; built, tested by CI only; or left
 out, with the missing capability and its evidence), the rollout's stages ending "on for every worker", and, for a fix found
