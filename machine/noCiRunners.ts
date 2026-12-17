@@ -37,11 +37,11 @@ export const NO_CI_RUNNERS: Readonly<Record<string, string>> = {
  * look keeps on them. lothsahn, 2026-12-17: "Actually turn on all 4" (LothLaptop's ffu-lothlaptop-1..4). GitHub labels:
  * 3 and 4 `self-hosted, Windows, X64, ffu-windows, ffu`; 1 and 2 also `ffu-gpu` (their .env pins wgpu to the NVIDIA card,
  * WGPU_ADAPTER_NAME, never the Radeon iGPU; an organization admin removes the label in GitHub, an agent's token cannot).
- * The caps are the ones the w7643 runners ran with (ffu docs/ci-runners.md): one ffu build at a time on the whole laptop
- * (FFU_BUILD_SLOTS, a machine-wide claim all four share), 4 compile jobs, 4 test threads, a 12 GB target each. On
- * 2026-12-05 all four ran gate builds at once and the laptop shut off (w8413): the shared build slot is what keeps that off.
+ * No cap: lothsahn, 2026-12-17: "Just turn them on" and "If the laptop shuts off, it shuts off". The .env lifts the w7643
+ * caps (FFU_BUILD_SLOTS 4, so all four build at once; 16 compile jobs; 32 test threads). On 2026-12-05 four builds at once
+ * shut the laptop off (w8413); lothsahn took that risk.
  * Every other route (adopt, place, start entries, revive, start after a hold or a grow) stays off on the machine: the look
- * itself puts the registration back, keeps the caps in the .env, and starts the runner through its own scheduled task when
+ * itself puts the registration back, sets those lines in the .env, and starts the runner through its own scheduled task when
  * no listener of it runs. It also logs the machine's thermal zones, CPU and free memory at each look (the laptop overheats).
  */
 export interface CiRunnersAllowed {
@@ -53,13 +53,12 @@ export const CI_RUNNERS_ALLOWED: Readonly<Record<string, CiRunnersAllowed>> = {
   lothlaptop: {
     runners: ['ffu-lothlaptop-1', 'ffu-lothlaptop-2', 'ffu-lothlaptop-3', 'ffu-lothlaptop-4'],
     env: [
-      ['FFU_BUILD_SLOTS', '1'],
-      ['FFU_BUILD_JOBS', '4'],
-      ['CARGO_BUILD_JOBS', '4'],
-      ['RUST_TEST_THREADS', '4'],
-      ['FFU_CI_TARGET_LIMIT_GB', '12'],
+      ['FFU_BUILD_SLOTS', '4'],
+      ['FFU_BUILD_JOBS', '16'],
+      ['CARGO_BUILD_JOBS', '16'],
+      ['RUST_TEST_THREADS', '32'],
     ],
-    why: 'lothsahn, 2026-12-17: "Actually turn on all 4" (w9541), one ffu build at a time on the laptop',
+    why: 'lothsahn, 2026-12-17: "Actually turn on all 4" (w9541), then "Just turn them on" and "If the laptop shuts off, it shuts off": all 4 build at once, uncapped',
   },
 };
 

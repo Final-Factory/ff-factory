@@ -1131,9 +1131,9 @@ cannot steer. On a machine named there:
 - **Allowed runners (w9541).** `CI_RUNNERS_ALLOWED` names runners a machine in the table runs all the same. lothsahn,
   2026-12-17: "Actually turn on all 4": LothLaptop runs `ffu-lothlaptop-1..4` again. Every other route stays off there
   (no adopt, place, logon entry, revive, or start after a hold or a grow); the look itself, every 2 minutes there instead
-  of 10, puts an allowed runner's set-aside registration back (only where the file itself is missing), keeps its `.env`
-  caps (`FFU_BUILD_SLOTS=1`, a claim all four share, so one ffu build at a time on the laptop; `FFU_BUILD_JOBS` and
-  `CARGO_BUILD_JOBS` 4; `RUST_TEST_THREADS` 4; `FFU_CI_TARGET_LIMIT_GB` 12), never ends its listener, and starts it
+  of 10, puts an allowed runner's set-aside registration back (only where the file itself is missing), sets its `.env`
+  build lines (lothsahn, the same day: "Just turn them on", "If the laptop shuts off, it shuts off": `FFU_BUILD_SLOTS=4`,
+  so all four build at once; `FFU_BUILD_JOBS` and `CARGO_BUILD_JOBS` 16; `RUST_TEST_THREADS` 32), never ends its listener, and starts it
   through its own scheduled task (`Start-ScheduledTask`, the task unchanged) when no listener of it runs. Each look logs
   `no ci runners: health:` with every thermal zone in °C, its passive limit and throttle reasons, CPU % and free memory.
   Labels on GitHub: 3 and 4 `self-hosted, Windows, X64, ffu-windows, ffu`; 1 and 2 also `ffu-gpu` (pinned to the NVIDIA

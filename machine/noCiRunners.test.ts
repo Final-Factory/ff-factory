@@ -233,7 +233,7 @@ test('w9541: the allowed runners on lothlaptop, their caps, and no other machine
   const a = ciRunnersAllowed('LothLaptop');
   assert.deepEqual(a?.runners, ['ffu-lothlaptop-1', 'ffu-lothlaptop-2', 'ffu-lothlaptop-3', 'ffu-lothlaptop-4']);
   assert.match(a?.why ?? '', /lothsahn.*turn on all 4.*w9541/);
-  assert.deepEqual(Object.fromEntries(a!.env), { FFU_BUILD_SLOTS: '1', FFU_BUILD_JOBS: '4', CARGO_BUILD_JOBS: '4', RUST_TEST_THREADS: '4', FFU_CI_TARGET_LIMIT_GB: '12' });
+  assert.deepEqual(Object.fromEntries(a!.env), { FFU_BUILD_SLOTS: '4', FFU_BUILD_JOBS: '16', CARGO_BUILD_JOBS: '16', RUST_TEST_THREADS: '32' });
   for (const m of ['lothdesktop', 'beast', 'biscuit', 'constructor', '', undefined]) assert.equal(ciRunnersAllowed(m), undefined, String(m));
   assert.equal(lookEveryMs('lothlaptop'), LOOK_ALLOWED_EVERY_MS);
   assert.equal(lookEveryMs('beast'), LOOK_EVERY_MS);
