@@ -431,6 +431,22 @@ daemon.json `"env"`.
   mid-turn only, and a message that finds them full waits in the portal's queue instead of being refused; the daemon's
   own start check counts the same way, and idle finished workers are stopped by the portal's reaper
   ([orchestrators.md](orchestrators.md#agent-limits-and-idle-workers), w384).
+- **Light-agent headroom and queue-wait exclusion** (w9530, `shared/agentBudget.ts`). Lightweight agent-only workers in
+  light agent folders (w5924, measured peak ~0.7 GB RAM on `m5` vs. 8–12 GB for a Unity editor) previously shared the
+  same flat `max_sandbox_agents` cap as heavy game-sandbox workers, and workers waiting idle in local resource queues
+  (`ffu-slot`, `bench`, Unity slots) still held mid-turn slots. On multi-slot machines (`agentCap >= 2`) whose daemon
+  advertises `lightCap` in its hello:
+  - Total mid-turn capacity across game sandboxes, light folders and standing agents is `totalAgentCap(baseCap, true)` =
+    `2 × agentCap` (`beast` 6→12, `m5` 6→12, `lothdesktop` 10→20, `biscuit` 4→8; 1-slot machines such as `lothlaptop`
+    stay at 1 to preserve w1832/w2055).
+  - Heavy game-sandbox workers remain capped at `agentCap` (plus free sandboxes, `max_unity`, and 85% RAM), so light
+    agents no longer block game work when game sandboxes and editors are free.
+  - Extra light-agent headroom above `agentCap` pauses at `RAM_BUSY_PCT` (85%), and all new agent-only starts stop at
+    `AGENT_RAM_CRITICAL_PCT` (95%).
+  - Active local queue waiters (`queueWaitingSessions`: `ffu-slot` waiters seen within 3 minutes and not holding a slot,
+    `bench` waiters not running, and `unity` slot waiters) are excluded from the mid-turn count on both portal and daemon.
+  - `loadOf` (w2054) divides active `midTurn` by the effective total cap so light agents no longer report a false 100%
+    load when CPU and RAM have headroom.
 - **Count census** (w5972, warn only). The two counts can disagree. On 2026-11-26 placement counted beast at "2 of 6"
   while its daemon counted six agent hosts it had adopted at start, some of them stale copies of moved requests. The
   daemon's agent-cap refusals now name the agents they counted (`; counted: 11a84ee9 (slot1, running), d732483b (slot3,
