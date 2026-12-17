@@ -2769,8 +2769,10 @@ export interface WorkItem {
    * (answered its question, approved, declined, added a note, reopened, changed its priority, or joined it from Discord or
    * FFBox). Wins over `unattributed` and `requestedBy` (server/vault.ts tokenPersonForWork). Absent: nobody has acted since
    * it was filed, so the filer's (or the intake's default) apply. `why` is the log line's words; `at` the action's time.
+   * `githubUserId` (w9511): set when `userId`'s GitHub token cannot reach this request's repository, so the previous
+   * reachable GitHub token is kept while Claude/AI billing still switches to `userId`.
    */
-  runsFor?: { userId: string; displayName: string; at: string; why: string };
+  runsFor?: { userId: string; displayName: string; at: string; why: string; githubUserId?: string };
   /** Everyone it is for, the filer first, then the people whose requests were merged into it. They hear its news. */
   requesters: Requester[];
   /** Filed in a turn the person started (their own message), which the destructive tools require. */

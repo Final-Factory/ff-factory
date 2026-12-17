@@ -593,7 +593,8 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   worker), and the asked owner's cards about it leave their tab; `question_for` moves the question between the owners
   (`handQuestion`: the new owner gets it as `[needs you]`, the old owner's cards close, and `questionFor` takes it off
   their Waiting tab); a priority changes it (the request stays on its people's pool, `runsFor` untouched; an answer
-  moves it, as a note in their turn does). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
+  moves it, as a note in their turn does, while keeping the previous reachable GitHub token if the answering owner's
+  token cannot reach the request's repository: w9511, `docs/vault.md` section 10). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
   request, in their own words: "…")`), and the request's people get `[from another owner] Lothsahn answered the question
   on it: <note>, on your w1 "…"` with those words. A non-owner's request, and a question that waits on a non-owner,
   stay theirs. Tests: `w3606:` in `server/orchestrators*.test.ts`.

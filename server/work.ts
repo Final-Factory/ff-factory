@@ -383,7 +383,9 @@ export function describeItem(w: WorkItem, workerLine: (id: string) => string, no
   const stalled = w.stalled ? ` Stalled (${w.stalled.kind}): ${clip(oneLine(w.stalled.reason), text)}.` : '';
   const prs = w.prs?.length ? ` PRs: ${w.prs.map((p) => `#${p.number} ${p.state}`).join(', ')}.` : '';
   const state = now ? ` ${liveLine(now, text)}:` : '';
-  const runs = w.runsFor ? ` Runs for ${w.runsFor.displayName} (${clip(oneLine(w.runsFor.why), 120)}): their Claude pool and GitHub token.` : '';
+  const runs = w.runsFor
+    ? ` Runs for ${w.runsFor.displayName} (${clip(oneLine(w.runsFor.why), 120)}): ${w.runsFor.githubUserId && w.runsFor.githubUserId.toLowerCase() !== w.runsFor.userId.toLowerCase() ? `their Claude pool, ${w.runsFor.githubUserId}'s GitHub token.` : 'their Claude pool and GitHub token.'}`
+    : '';
   // w1600: placed by the Capacity block's "Next Live view work" line (BEAST first), not the general one.
   const live = short ? '' : needsLive(w) ? ` Needs a Live view${w.liveView ? ` (its worker started one on ${w.liveView.machine})` : ''}: place it by "Next Live view work".` : needsBuild(w) ? ` An urgent release${w.build ? ` (its worker declared its build on ${w.build.machine})` : ''}: place it by "Next urgent release work" (w1639: BEAST, else LothDesktop when BEAST is offline).` : needsTimed(w) ? ` Timed work${needsTimed(w) === 'any' ? '' : ` on ${needsTimed(w)}`}: place it by "Next timed work" (w1872: the default unless a machine is named; a computer that takes no timed runs refuses it).` : '';
   return `- ${w.id} [${w.status}${merged}${w.priority !== 'normal' ? `, ${w.priority}` : ''}${tag ? `; ${tag}` : ''}]${state} "${w.title}" for ${who}, ${w.createdAt.slice(0, 16).replace('T', ' ')}.${runs}${live}${workers}${prs}${stalled}${cost}${w.outcome ? ` Latest: ${clip(oneLine(latestLine(w)!), text)}` : ''}${waits ? `\n${waits}` : ''}`;
