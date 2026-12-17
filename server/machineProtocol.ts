@@ -1,6 +1,7 @@
 // The WebSocket protocol between the portal (server/machines.ts) and a machine daemon
 // (machine/daemon.ts). JSON messages, one per frame. Types only, plus the version constant.
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
+import type { CiRunnerPlan, CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import type { DiskUsageAnswer as DiskUsageAnswerWire } from '../shared/diskUsage.ts';
 import type { MachineConfigReport } from '../shared/machineConfig.ts';
 import type { AgentCensus } from './agentCensus.ts';
@@ -386,6 +387,8 @@ export type ToDaemon =
    * connect, when it changes and every few minutes (the daemon lets a hold the portal stopped repeating lapse after 12 h).
    */
   | { type: 'runner_hold'; why: string | null }
+  /** w9551: the ci_runners setting's plan for this machine's CI runners (shared/ciRunnerCounts.ts planRunners). */
+  | { type: 'ci_runner_plan'; plan: CiRunnerPlan }
   /**
    * w7722, warn only: the portal's ssh key as this machine should authorize it, for the daemon's hourly audit
    * (machine/portalSshAudit.ts): the key's base64 (public), the portal's tailnet addresses, the mode (only warn: nothing
@@ -653,6 +656,8 @@ export type FromDaemon =
   | { type: 'host_health'; health: Pick<HostHealth, 'checkedAt' | 'sandboxRoot' | 'level' | 'detail' | 'blocked'> }
   /** w5916: what a person's hold does to its CI runners (draining, stopped), at welcome and when it changes; null: no hold. */
   | { type: 'runner_hold'; report: RunnerHoldReport | null }
+  /** w9551: each CI runner installed on the machine and its live state (machine/ciRunnerScale.ts). */
+  | { type: 'ci_runners'; report: CiRunnersReport }
   /** Its worker write fence's state, at welcome and when it changes (w5555): a failed one holds its sandbox workers. */
   | { type: 'worker_fence'; fence: WorkerFenceReport }
   /**

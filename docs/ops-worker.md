@@ -202,6 +202,13 @@ exists already (adopted before, or installed by hand) answers `already`, refused
 install. Windows PCs with a profile in `machine/runnerAdopt.ts` only. What it does and refuses:
 [machines.md](machines.md), "Adopting a registered ffu runner".
 
+### How many CI runners run on a machine (w9551)
+
+Not an operation: the `ci_runners` tool (dispatcher and person agents) sets how many of a machine's installed, registered
+runners of each kind (`game`, `ffu`, `ffu-gpu`, `ffu-world`, `other`) run, live, with no PR or deploy; a scale-down drains
+(a job ends first), a scale-up resumes or starts, and nothing is registered or deleted on GitHub. [machines.md](machines.md),
+"Scaling CI runners".
+
 ## Git and GitHub jobs (w1869)
 
 lothsahn, 2026-10-23: "Analyze your recent tool failures and make it so they don't happen in the future." The job that
