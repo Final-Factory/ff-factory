@@ -571,9 +571,9 @@ export interface MachineHooks {
    * w8703: the model a worker's NEW process starts on when it is not the one its record names (its person's default
    * model, Agents.modelPlan), with the words for the log; undefined: it starts on its own. Never asked for a live process.
    */
-  modelFor?: (info: SessionInfo) => { model: string; auto: boolean; why: string; fresh?: true } | undefined;
-  /** w9491: the hand-off that opens a NEW conversation when modelFor moves a worker to the other engine (`fresh`). */
-  freshHandOff?: (info: SessionInfo) => string;
+  modelFor?: (info: SessionInfo) => { model: string; auto: boolean; why: string; fresh?: true; handOffOpening?: string } | undefined;
+  /** w9491, w9590: the hand-off that opens a NEW conversation when modelFor moves a worker to the other engine (`fresh`). */
+  freshHandOff?: (info: SessionInfo, opening?: string) => string;
   /** w8703: a worker's new process was sent its start on another model than its last one ran on (`from`): logged by Agents. */
   modelMoved?: (info: SessionInfo, from: string | undefined, why: string) => void;
 }
@@ -2935,9 +2935,9 @@ export class MachineManager {
     // never happened and its daemon's next report would put the old model back for good.
     const remodel = s.live || s.info.kind !== 'worker' || isMidTurn(s.info) || this.starting.has(s.info.id) ? undefined : this.hooks.modelFor?.(s.info);
     const hadModel = s.info.model;
-    // w9491: a move to the other engine (the weekly Gemini cap) cannot resume the conversation: a new one, with a hand-off.
+    // w9491, w9590: a move to the other engine (weekly Gemini cap, agy quota, or held Claude pool) cannot resume the conversation: a new one, with a hand-off.
     const hadConversation = s.info.sdkSessionId;
-    const handOff = remodel?.fresh && hadConversation ? this.hooks.freshHandOff?.(s.info) : undefined;
+    const handOff = remodel?.fresh && hadConversation ? this.hooks.freshHandOff?.(s.info, remodel.handOffOpening) : undefined;
     if (remodel) s.info.model = remodel.model;
     if (handOff) delete s.info.sdkSessionId;
     let spec: LaunchSpec;

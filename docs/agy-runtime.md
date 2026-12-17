@@ -124,6 +124,12 @@ since, free; else free. Every agy start asks it afresh: no agent judges it.
 - Workers: `agySessionEnv` refuses with a wait until the reset. A worker already running on Gemini moves to Claude before
   its next turn (agents.ts `agyCapPlan`), in a new conversation with a hand-off (Claude cannot resume a Gemini
   conversation), even when its model was pinned. So the most a running session overshoots is the one turn it was in.
+  The same cross-provider hand-off also works in reverse (`w9590`, `agents.ts` `claudePoolPlan` and `startWorker`): when a
+  person's Claude pool cannot serve workers (held, retired, exhausted, refused, or no token) and their pool's Antigravity
+  sign-in has room under the cap, new workers and stopped Claude worker resumes move to their model-list Gemini entry (else
+  `gemini-4-neon`) in a new conversation opened with a hand-off, logged in `modelSwitches` and the request's ledger log, and
+  stay on Gemini when Claude frees up. Stopped Gemini workers whose sign-in hits agy's own 100% quota likewise fall back to
+  Claude when Claude has room.
 - The All projects chat of the sign-in's owner gets one line when the hold engages and one when it lifts.
 - system_status and the Usage view carry a `Gemini weekly cap` line per sign-in: the cap, the percent and held or free.
 

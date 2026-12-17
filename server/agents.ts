@@ -51,11 +51,11 @@ import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
-import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiChoiceOf, withModelPref } from './modelPrefs.ts';
+import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiChoiceOf, geminiModelIdOf, withModelPref } from './modelPrefs.ts';
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
-import { githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
@@ -1482,7 +1482,7 @@ export class Agents {
       accountOf: (id) => this.launchedAs.get(id),
       personOf: (id) => this.launchedFor.get(id),
       modelFor: (info) => this.modelPlan(info),
-      freshHandOff: (info) => this.agyCapHandOff(info),
+      freshHandOff: (info, opening) => this.agyCapHandOff(info, opening),
       modelMoved: (info, from, why) => this.modelMoved(info, from, why),
       specFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.spec(this.standing.require(info.standingId ?? ''));
@@ -3729,11 +3729,26 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w8703: a start on its person's default model remembers the model Auto gives, so a return to Auto moves it back; a
     // model a person named, and the dispatcher's own start for nobody, are pinned (SessionInfo.modelPinned).
     // w9100: the person's Workers list, or their small-task list for a "small:" start.
-    const forced = req.modelPinned === 'auto' ? undefined : this.workerForcedModel(this.modelPersonFor(req.workId, req.requestedBy?.userId), !!req.small);
-    const model = req.model || forced || autoWorkerModel(this.cfg);
+    const modelPerson = this.modelPersonFor(req.workId, req.requestedBy?.userId);
+    const forced = req.modelPinned === 'auto' ? undefined : this.workerForcedModel(modelPerson, !!req.small);
+    let model = req.model || forced || autoWorkerModel(this.cfg);
+    // w9590: if a new worker would start on Claude while its person's Claude pool is held/refused/used up,
+    // move it to an Antigravity/Gemini model with room instead of parking it on the Claude pool limit.
+    let providerFallbackNote: string | undefined;
+    if (engineOf(model) === 'claude') {
+      const claude = this.claudePool(modelPerson, false, { worker: true });
+      if (claude.out) {
+        const fb = this.claudeFallbackGemini(modelPerson, !!req.small);
+        if (fb) {
+          providerFallbackNote = `provider fallback (w9590): new worker for ${req.workId ?? title} moved from ${model} to ${fb}: ${claude.out}`;
+          console.log(providerFallbackNote);
+          model = fb;
+        }
+      }
+    }
     // A person's own start from the dashboard naming another model than the form's preselected one (their default): asked.
     const pinned = req.modelPinned ?? (req.from === 'human' && req.model && !sameModel(req.model, forced ?? autoWorkerModel(this.cfg)) ? ('asked' as const) : undefined);
-    const modelAuto = req.modelAuto ?? (!pinned && forced && sameModel(model, forced) && !sameModel(forced, autoWorkerModel(this.cfg)) ? autoWorkerModel(this.cfg) : undefined);
+    const modelAuto = req.modelAuto ?? (!pinned && !providerFallbackNote && forced && sameModel(model, forced) && !sameModel(forced, autoWorkerModel(this.cfg)) ? autoWorkerModel(this.cfg) : undefined);
     const s = this.machines.createSession(m.id, {
       kind: 'worker',
       title,
@@ -3747,7 +3762,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       sandbox: t.machineSandbox,
     });
     // Its first process starts before the ledger links it to the request (w1076): it starts on that request's person's tokens.
-    if (req.workId) this.startingFor.set(s.info.id, req.workId.toLowerCase());
+    if (req.workId) {
+      this.startingFor.set(s.info.id, req.workId.toLowerCase());
+      if (providerFallbackNote) this.orchestrators.noteMove(req.workId.toLowerCase(), providerFallbackNote);
+    }
     // w2043: which arm of the fresh-session pilot its request is in, for the comparison (the hash says the same later).
     const arm = req.workId ? freshAfterMergeArm(req.workId, this.cfg) : undefined;
     if (arm) console.log(`fresh-after-merge pilot (w2043): worker ${s.info.id} for ${req.workId!.toLowerCase()}, ${arm} arm`);
@@ -4360,10 +4378,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * follows nobody. MachineManager.dispatchSend asks this at every start of a worker's process (a resume after a stop, a
    * pause, a limit, CI, a blocker or a check-in), so a stopped worker comes back on the model with no restart of its own.
    */
-  private modelPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true } | undefined {
+  private modelPlan(i: SessionInfo, inHand?: WorkItem[], opts?: { live?: boolean }): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true; handOffOpening?: string } | undefined {
     if (i.kind !== 'worker' || !i.machineId) return undefined;
-    const cap = this.agyCapPlan(i, inHand);
+    const cap = this.agyCapPlan(i, inHand, opts);
     if (cap) return cap;
+    const claudeFb = this.claudePoolPlan(i, inHand, opts);
+    if (claudeFb) return claudeFb;
     if (i.modelPinned) return undefined;
     // Nobody has a default model and nothing was forced on it: no reason to read the ledger (every send asks this). A worker
     // off the default model may have been put there by a default before modelAuto was kept (w8742): its start line says.
@@ -4400,35 +4420,86 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   agyCapHeldFor?: (person: string | undefined) => string | undefined;
 
   /**
-   * w9491: a worker on Gemini whose sign-in the weekly cap holds starts its next process on Claude (its person's Claude pick,
-   * else the Claude model Auto starts workers on), pinned to a model by a person or not. Its agy conversation cannot be
-   * resumed by Claude Code (w9304), so the new process starts a NEW conversation with a hand-off (`fresh`, machines.ts).
-   * Asked at every start of its process (MachineManager.dispatchSend) and before a message to it (modelMove): so the turn
+   * w9491, w9590: a worker on Gemini whose sign-in the weekly cap holds (or, for a stopped worker resuming, whose Gemini
+   * quota is exhausted / sign-in unavailable) starts its next process on Claude (its person's Claude pick, else the Claude
+   * model Auto starts workers on), pinned to a model by a person or not. Its agy conversation cannot be resumed by Claude
+   * Code (w9304), so the new process starts a NEW conversation with a hand-off (`fresh`, machines.ts). Asked at every start
+   * of its process (MachineManager.dispatchSend) and before a message to it (modelMove): for the weekly cap the turn
    * running when the cap engages ends on Gemini, and the next one is on Claude.
    */
-  private agyCapPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true } | undefined {
-    if (!this.agyCapHeldFor || !i.model || engineOf(i.model) !== 'agy') return undefined;
+  private agyCapPlan(i: SessionInfo, inHand?: WorkItem[], opts?: { live?: boolean }): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true; handOffOpening?: string } | undefined {
+    if (!i.model || engineOf(i.model) !== 'agy') return undefined;
     const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
     const w = hand[0] ?? this.store.work.get(this.startingFor.get(i.id) ?? '');
     const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
     let held: string | undefined;
-    try {
-      held = this.agyCapHeldFor(person);
-    } catch {
-      held = undefined;
+    if (this.agyCapHeldFor) {
+      try {
+        held = this.agyCapHeldFor(person);
+      } catch {
+        held = undefined;
+      }
     }
-    if (!held) return undefined;
-    const pick = this.workerForcedModel(person, i.modelList === 'small');
-    const auto = autoWorkerModel(this.cfg);
-    const model = pick && engineOf(pick) === 'claude' ? pick : engineOf(auto) === 'claude' ? auto : this.cfg.orchestrator.model || 'opus';
-    return { model, auto: false, why: `${AGY_CAP_MOVE_WHY} (${clip(held, 160)})`, ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id), ...(i.sdkSessionId ? { fresh: true as const } : {}) };
+    if (held) {
+      const model = this.claudeFallbackModel(person, i.modelList === 'small');
+      return { model, auto: false, why: `${AGY_CAP_MOVE_WHY} (${clip(held, 160)})`, ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id), ...(i.sdkSessionId ? { fresh: true as const } : {}) };
+    }
+    // w9590: for a stopped worker resuming on agy when Gemini is otherwise out (e.g. 100% quota) and Claude has room, fall back to Claude.
+    if (!opts?.live) {
+      const gem = this.gemini({ person });
+      if (gem.out && !this.claudePool(person, false, { worker: true }).out) {
+        const model = this.claudeFallbackModel(person, i.modelList === 'small');
+        return {
+          model,
+          auto: false,
+          why: `Gemini is unavailable (${clip(gem.out, 160)}) (w9590)`,
+          ...(person ? { owner: person } : {}),
+          requests: hand.map((x) => x.id),
+          ...(i.sdkSessionId ? { fresh: true as const } : {}),
+          handOffOpening: `[FF Factory] Handover (w9590): Gemini is unavailable (${clip(gem.out, 160)}), so your process now runs on Claude (${model}), which cannot resume a Gemini conversation`,
+        };
+      }
+    }
+    return undefined;
   }
 
-  /** w9491: the hand-off that opens a worker's new conversation on Claude after the weekly cap moved it off Gemini. */
-  agyCapHandOff(info: SessionInfo): string {
+  /**
+   * w9590: a stopped (or newly starting) worker on Claude whose person's Claude pool cannot serve workers (held, retired,
+   * exhausted, refused, or no token) moves to an Antigravity/Gemini model with room instead of parking on the pool's usage
+   * limit. Live idle Claude workers are left alone until `accountMove`/`tokenStop` stops them (a 5-hour hold does not kill
+   * a running conversation's prompt cache). Once on Gemini, the worker stays there until done (or agyCap moves it back).
+   */
+  private claudePoolPlan(i: SessionInfo, inHand?: WorkItem[], opts?: { live?: boolean }): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true; handOffOpening?: string } | undefined {
+    if (opts?.live) return undefined;
+    const cur = i.model ?? autoWorkerModel(this.cfg);
+    if (engineOf(cur) !== 'claude') return undefined;
+    const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
+    const first = hand.length ? undefined : this.store.work.get(this.startingFor.get(i.id) ?? '');
+    const starting = first && isOpen(first) && !first.movedOff?.[i.id] ? first : undefined;
+    const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
+    const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
+    if (!person) return undefined;
+    const claude = this.claudePool(person, false, { worker: true });
+    if (!claude.out) return undefined;
+    const model = this.claudeFallbackGemini(person, i.modelList === 'small');
+    if (!model) return undefined;
+    const why = `${clip(claude.out, 160)} (w9590)`;
+    return {
+      model,
+      auto: false,
+      why,
+      owner: person,
+      requests: hand.map((x) => x.id),
+      ...(i.sdkSessionId ? { fresh: true as const } : {}),
+      handOffOpening: `[FF Factory] Handover (w9590): ${clip(claude.out, 160)}, so your process now runs on ${model} (the Antigravity CLI), which cannot resume a Claude conversation`,
+    };
+  }
+
+  /** w9491, w9590: the hand-off that opens a worker's new conversation after a cross-provider move. */
+  agyCapHandOff(info: SessionInfo, opening?: string): string {
     const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
     const events = this.store.readTranscript(info.id, 2000);
-    return handOffText(info, info.sdkSessionId ?? 'its agy conversation', events, requests, `[FF Factory] Handover (w9491): the Google account your Gemini runs on reached the portal's weekly Gemini cap, so your process now runs on Claude, which cannot resume a Gemini conversation`);
+    return handOffText(info, info.sdkSessionId ?? 'its previous conversation', events, requests, opening ?? `[FF Factory] Handover (w9491): the Google account your Gemini runs on reached the portal's weekly Gemini cap, so your process now runs on Claude, which cannot resume a Gemini conversation`);
   }
 
   /**
@@ -4443,7 +4514,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private modelMove(s: SessionHandle, ask = false): string | undefined {
     const i = s.info;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
-    const plan = this.modelPlan(i);
+    const plan = this.modelPlan(i, undefined, { live: true });
     if (!plan) return undefined;
     if (ask ? this.machines.longRunOf(i.machineId, i.id) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
     return `its process runs on ${i.model ?? 'another model'} and ${plan.why}, so it restarts on ${plan.model} before this turn (w8703)`;
@@ -4514,10 +4585,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const h = holdsOf(i.id, mine ?? [], byId);
       // The order requestsInHand gives the move itself: held and paused first, then served.
       const hand = [...new Set([...[...new Set([...h.held, ...h.paused.keys()])].sort(), ...[...new Set(h.served)].sort()])].flatMap((id) => byId.get(id) ?? []);
-      const plan = this.modelPlan(i, hand);
+      const plan = this.modelPlan(i, hand, { live: this.sessions.sessions.get(i.id)?.live ?? false });
       if (!plan) continue;
       const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : undefined;
-      out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), ...(plan.owner ? { owner: plan.owner } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
+      out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), ...(plan.owner ? { owner: plan.owner } : {}), ...(!plan.person && !plan.auto ? { reason: plan.why } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
     }
     this.dueMemo = { at: Date.now(), list: out };
     return out;
@@ -4758,21 +4829,26 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   planQuota?: import('../shared/spend.ts').ReportOptions['planQuota'];
 
   /**
-   * w9100 / w9194: a new Claude session on `person`'s pool: `out` when it would be refused (no token, or every one used up or
-   * at its cap), else the winning token from `vault.pools` (already ranked by hybrid `rankPoolTokens`: soonest weekly reset
-   * for weekly-only tokens, weighted score for 5-hour tokens, or winner between them when mixed) with its `score`, `resetsAt`,
-   * and `hasSessionLimit` so Primary model lists compare it against 5-hour plans like Gemini Neon on the same scale.
+   * w9100 / w9194 / w9590: a new Claude session on `person`'s pool: `out` when it would be refused (no token, every one
+   * used up/refused/capped, or for a worker (`opts.worker`) every one held/retired/reserved/slot-taken so `machineRunEnv`
+   * would throw PoolHeldError), else the winning token from `vault.pools` with its `score`, `resetsAt`, and `hasSessionLimit`.
    */
-  claudePool(person: string | undefined, ownPool = false): ModelState {
+  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean } = {}): ModelState {
     const ctx = vaultContext();
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
     const pool = (ownPool ? person : (ctx.poolOf?.(person) ?? person)).toLowerCase();
-    const list = ctx.vault.pools({ usageOf: ctx.usageOf, limits: ctx.limits, now: ctx.now }).get(pool) ?? [];
+    const list = ctx.vault.pools({ usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, now: ctx.now, reservedFor: ctx.reservedFor }).get(pool) ?? [];
     if (!list.length) return { out: `${pool}'s pool has no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
-    if (!avail.length) return { out: `${pool}'s Claude pool is used up` };
+    if (!avail.length) {
+      const allRefused = list.every((t) => t.view.refused);
+      return { out: allRefused ? `${pool}'s Claude pool is refused` : `${pool}'s Claude pool is used up` };
+    }
     const runnable = avail.filter((t) => poolViewUsable(t.view));
+    if (opts.worker && !runnable.length) {
+      return { out: `${pool}'s Claude pool is held (${avail[0].view.why})` };
+    }
     const best = (runnable.length ? runnable : avail)[0];
     const nowMs = ctx.now?.() ?? Date.now();
     const offsetHours = ctx.limits?.()?.resetOffsetHours ?? DEFAULT_RESET_OFFSET_HOURS;
@@ -4786,12 +4862,42 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     };
   }
 
+  /** w9590: availability of a pinned dispatcher Claude token (`claudeAccounts.dispatcher: "vault:<name>"`). */
+  private pinnedDispatcherClaudeState(name: string): ModelState {
+    const ctx = vaultContext();
+    if (!ctx || typeof ctx.vault.pools !== 'function') return {};
+    const got = ctx.vault.claudeByName?.(name);
+    if (!got) return { out: `pinned dispatcher token ${name} is not usable in the vault` };
+    const all = [...ctx.vault.pools({ usageOf: ctx.usageOf, limits: ctx.limits, now: ctx.now }).values()].flat();
+    const entry = all.find((t) => t.entry.name.toLowerCase() === name.toLowerCase());
+    if (entry && (entry.view.state === 'exhausted' || entry.view.capped)) {
+      return { out: `pinned dispatcher token ${name} is ${entry.view.refused ? 'refused' : entry.view.capped ? 'capped' : 'used up'}` };
+    }
+    return {};
+  }
+
+  /** w9590: pick a Gemini fallback model for a Claude worker when its Claude pool is unavailable: person's model list first, then default Gemini if their pool has a usable Antigravity sign-in. */
+  private claudeFallbackGemini(person: string | undefined, small: boolean): string | undefined {
+    if (!person) return undefined;
+    const r = this.resolveModels(small ? 'small' : 'worker', person);
+    if (!r.none && r.engine === 'agy') return r.model;
+    if (this.gemini({ person }).out) return undefined;
+    return geminiModelIdOf(this.store.settings.geminiModel, person) ?? 'gemini-4-neon';
+  }
+
+  /** w9491, w9590: pick a Claude fallback model for a Gemini worker: person's model list first, else Auto's Claude worker model. */
+  private claudeFallbackModel(person: string | undefined, small: boolean): string {
+    const pick = this.workerForcedModel(person, small);
+    const auto = autoWorkerModel(this.cfg);
+    return pick && engineOf(pick) === 'claude' ? pick : engineOf(auto) === 'claude' ? auto : this.cfg.orchestrator.model || 'opus';
+  }
+
   /**
    * w9100: why Gemini cannot run now for a session of `person` (or the dispatcher): no Antigravity sign-in in the pool their
    * pool setting names (vault.agyFor, the sign-in agySessionEnv gives a run), or its Gemini quota used up at its last check;
    * for a coordinator also the portal's agy not in place yet, or a failed agy run of that chat (agyFellBack).
    */
-  gemini(o: { person?: string; coordinator?: boolean; dispatcher?: boolean; sessionId?: string }): ModelState {
+  gemini(o: { person?: string; ownPool?: boolean; coordinator?: boolean; dispatcher?: boolean; sessionId?: string }): ModelState {
     if (o.sessionId) {
       const fb = this.agyFallback.get(o.sessionId);
       if (fb && fb.until > Date.now()) return { out: `its agy failed (${clip(fb.why.replace(/\s+/g, ' '), 120)}); tried again after ${new Date(fb.until).toISOString().slice(11, 16)} UTC` };
@@ -4811,7 +4917,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       got = ctx.vault.agyFor?.(this.identity.systemPayer().userId);
       whose = "the system payer's pool";
     } else {
-      const pool = o.person ? (ctx.poolOf?.(o.person) ?? o.person) : undefined;
+      const pool = o.person ? (o.ownPool ? o.person : (ctx.poolOf?.(o.person) ?? o.person)) : undefined;
       got = ctx.vault.agyFor?.(pool);
       whose = `${pool ?? 'nobody'}'s pool`;
     }
@@ -4844,9 +4950,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   resolveModels(kind: AnyModelList, person: string | undefined, sessionId?: string): ModelResolution {
     const { tiers, auto } = this.modelList(kind, person);
     const dispatcher = kind === 'dispatcher';
-    const pinned = dispatcher && pinnedDispatcherEntry(this.cfg) !== undefined;
+    const pinnedName = dispatcher ? pinnedDispatcherEntry(this.cfg) : undefined;
     const ownPool = dispatcher ? dispatcherPoolPerson(this.cfg) : undefined;
     const claudeWho = dispatcher ? (ownPool ?? this.identity.systemPayer().userId) : person;
+    const worker = kind === 'worker' || kind === 'small';
     // A check that throws (a vault without that call, a sign-in half read) judges nothing: never a start refused by it.
     const ask = (f: () => ModelState): ModelState => {
       try {
@@ -4859,7 +4966,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return resolveModelTiers(
       tiers,
       (_m, engine) =>
-        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : pinned ? {} : this.claudePool(claudeWho, !!ownPool))),
+        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : pinnedName !== undefined ? this.pinnedDispatcherClaudeState(pinnedName) : this.claudePool(claudeWho, !!ownPool, { worker }))),
       auto,
       vaultContext()?.now?.() ?? Date.now(),
     );
@@ -12571,11 +12678,34 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     // poolRunEnv / pinnedDispatcherEnv hijack the coordinator back onto agy via config agentProvider (which also lacked
     // FF_AGY_HOME and caused applyAccountConfig to stop it between every turn).
     const claudeOnly = Boolean(sessionId);
-    if (owner) return poolRunEnv({ role: 'orchestrator', personId: owner.userId, sessionId, claudeOnly }).env;
-    // w5891: "pool:<login>": any token of that person's own pool with room, never another pool (their pool setting included).
-    const pool = dispatcherPoolPerson(this.cfg);
-    if (pool !== undefined) return poolRunEnv({ role: 'orchestrator', personId: pool, sessionId, ownPool: true, claudeOnly }).env;
-    return (pinnedDispatcherEnv(this.cfg, undefined, claudeOnly) ?? poolRunEnv({ role: 'orchestrator', personId: this.identity.systemPayer().userId, sessionId, dispatcher: true, claudeOnly })).env;
+    try {
+      if (owner) return poolRunEnv({ role: 'orchestrator', personId: owner.userId, sessionId, claudeOnly }).env;
+      // w5891: "pool:<login>": any token of that person's own pool with room, never another pool (their pool setting included).
+      const pool = dispatcherPoolPerson(this.cfg);
+      if (pool !== undefined) return poolRunEnv({ role: 'orchestrator', personId: pool, sessionId, ownPool: true, claudeOnly }).env;
+      return (pinnedDispatcherEnv(this.cfg, undefined, claudeOnly) ?? poolRunEnv({ role: 'orchestrator', personId: this.identity.systemPayer().userId, sessionId, dispatcher: true, claudeOnly })).env;
+    } catch (e) {
+      // w9590: if Claude is exhausted/refused even on a Claude-only Chat/Dispatcher list, fall back to agy when it has room.
+      if (sessionId && e instanceof PoolHeldError && (this.cfg.orchestrator.gemini ?? '').trim() !== 'off') {
+        const gem = this.gemini({ person: owner?.userId, dispatcher: !owner, coordinator: true, sessionId });
+        if (!gem.out) {
+          const model = coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon';
+          const ctx = vaultContext();
+          const pin = this.cfg.orchestrator.agySignIn;
+          const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: ctx?.poolOf?.(owner.userId) ?? owner.userId };
+          try {
+            const fb = coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
+            const line = `Claude pool unavailable (${clip(e.message.replace(/\s+/g, ' '), 180)}): answering on ${model} (the Antigravity CLI) until Claude has room (w9590).`;
+            console.warn(`claude fallback (w9590): ${sessionId}: ${line}`);
+            this.store.append(sessionId, { kind: 'system', text: line });
+            return fb;
+          } catch {
+            // agy could not start either: rethrow the original Claude PoolHeldError
+          }
+        }
+      }
+      throw e;
+    }
   }
 
   /**

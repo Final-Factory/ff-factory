@@ -4719,7 +4719,11 @@ function limitsClearFor(s: SessionInfo): boolean | undefined {
  * token has that label.
  */
 function ownerPoolServes(label: string): boolean | undefined {
-  return poolForRef(label, gatePools())?.serves;
+  const p = poolForRef(label, gatePools());
+  if (!p) return undefined;
+  if (p.serves) return true;
+  // w9590: a request blocked on a Claude pool's usage limit can resume on another provider when that pool's Antigravity sign-in has room.
+  return !agents.gemini({ person: p.person, ownPool: true }).out;
 }
 /** Every person's pool as a usage gate reads it (server/usageGate.ts). */
 function gatePoolsRaw() {
