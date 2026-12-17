@@ -4878,11 +4878,25 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
               }
             }
             if (held) return { why: `${AGY_CAP_MOVE_WHY} (${clip(held, 160)})`, cap: true };
+            if (opts.info) {
+              // Existing worker on agy: move off only when its sign-in's quota is used up or its last turn errored on
+              // quota/limit (never merely because no vault/sign-in is mounted in this context, preserving w9304/w9491).
+              const ctx = vaultContext();
+              if (ctx) {
+                const pool = person ? (opts.ownPool ? person : (ctx.poolOf?.(person) ?? person)) : undefined;
+                const got = ctx.vault.agyFor?.(pool);
+                if (got) {
+                  const q = this.agyQuota?.(got.entry.name, ctx.limits?.()?.resetOffsetHours);
+                  if (q?.out) return { why: `Gemini is unavailable (${clip(`${got.entry.name}: ${q.out}`, 160)})` };
+                }
+              }
+              if (!opts.live && opts.info.status === 'error' && /resource_exhausted|quota|rate.?limit|usage.?limit|\b429\b|exhausted/i.test(opts.info.statusDetail ?? '')) {
+                return { why: `Gemini is unavailable (Gemini turn failed on quota/limit: ${clip((opts.info.statusDetail ?? '').replace(/\s+/g, ' '), 120)})` };
+              }
+              return undefined;
+            }
             const gem = this.gemini({ person, ownPool: opts.ownPool });
             if (gem.out) return { why: `Gemini is unavailable (${clip(gem.out, 160)})` };
-            if (!opts.live && opts.info?.status === 'error' && /resource_exhausted|quota|rate.?limit|usage.?limit|\b429\b|exhausted/i.test(opts.info.statusDetail ?? '')) {
-              return { why: `Gemini is unavailable (Gemini turn failed on quota/limit: ${clip((opts.info.statusDetail ?? '').replace(/\s+/g, ' '), 120)})` };
-            }
             return undefined;
           },
           defaultModel: (person) => geminiModelIdOf(this.store.settings.geminiModel, person) ?? 'gemini-4-neon',
