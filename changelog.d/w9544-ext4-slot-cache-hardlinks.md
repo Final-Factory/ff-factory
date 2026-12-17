@@ -1,0 +1,1 @@
+- **Linux ext4 per-slot package caches (`w9544`)**: hard-link `uv`, `npm`, `ms-playwright`, and `cargo` (`registry/cache`, `registry/src`) under `sharedLock: "on"` when `slotCacheLinks` is not `"off"`, and dedupe idle unlinked full-copy slots during low-disk passes.

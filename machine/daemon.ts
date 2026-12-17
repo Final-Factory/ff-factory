@@ -5957,7 +5957,8 @@ export class Daemon {
   private get sharedLock(): SharedLockSetting {
     if (!this.sharedLockMemo) {
       const asked = sharedLockSetting(this.cfg.sharedLock);
-      const blockers = asked === 'off' ? [] : sharedLockBlockers(this.cfg.root, this.pool.list().map((s) => s.id));
+      const allowLinked = process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off';
+      const blockers = asked === 'off' ? [] : sharedLockBlockers(this.cfg.root, this.pool.list().map((s) => s.id), process.platform, allowLinked);
       this.sharedLockMemo = asked === 'on' && blockers.length ? 'warn' : asked;
       const line = sharedLockLine(asked, blockers);
       if (line) log(line);

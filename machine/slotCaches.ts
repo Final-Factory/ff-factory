@@ -163,7 +163,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
     // a browser revision is installed into its own folder once and only run after
     link: [[/^[^.]/]],
   },
-  { dir: "cargo", env: "CARGO_HOME", lateClone: true },
+  { dir: "cargo", env: "CARGO_HOME", lateClone: true, link: [[/^registry$/, /^cache$/], [/^registry$/, /^src$/]] },
 ];
 
 /** The determinism audit's own folder per slot (FF_DETERMINISM_AUDIT_DIR): made empty, never cloned or merged. */
@@ -1107,7 +1107,7 @@ export class SlotCaches {
     try {
       const dir = slotCacheDir(this.d.root, sandbox);
       const due =
-        missingSlotCaches(this.d.root, sandbox, undefined, undefined, this.d.setting === "on").length > 0 ||
+        missingSlotCaches(this.d.root, sandbox, undefined, undefined, this.d.setting === "on" && !this.d.hardLinks).length > 0 ||
         this.now() - (readMarker(dir)?.made ?? 0) > (this.d.refreshMs ?? REFRESH_MS);
       // review w8154 (c): never while its uv clone is being pruned (pass picks it up at a later tick)
       if (!due || this.pruningUv(sandbox)) return undefined;
@@ -1459,16 +1459,34 @@ export class SlotCaches {
       const waitsForEnsure = (s: { id: string; idle: boolean }) =>
         (this.d.setting === "warn" || (this.d.deadMode === "on" && !this.d.keepIdleListed)) &&
         s.idle && LIGHT_SANDBOX.test(s.id) && !fs.existsSync(slotCacheDir(this.d.root, s.id));
-      // w9062: no clone or refresh while the disk is short of space
-      if (this.lowNow()) return undefined;
-      const on = this.d.setting === "on";
-      // w9062: under "on" a clone hard-linked to the seed is made again as a copy, but only while its sandbox is idle (the
-      // copy replaces a folder its agents may be using)
+      // w9062/w9544: while the disk is short of space, never create new full copies or refresh already-linked clones.
+      // Exception (w9544): on Linux ext4 with hardLinks enabled, deduping existing UNLINKED full-copy slot caches
+      // into hard-linked clones actively FREES ~4-6 GB per slot while keeping warm caches warm (biscuit: 103 GB across 21 slots).
+      if (this.lowNow()) {
+        const canDedupe = !!this.d.hardLinks && !(this.d.blockClone ?? hasBlockClone)(slotCachesRoot(this.d.root));
+        if (!canDedupe) return undefined;
+        const unlinked = all.filter((s) => {
+          if (!s.idle || !due(s.id) || this.pruningUv(s.id)) return false;
+          const m = readMarker(slotCacheDir(this.d.root, s.id));
+          return !!m && !(m.linked?.length);
+        });
+        if (!unlinked.length) return undefined;
+        const lines: string[] = [];
+        const budgetUntil = this.now() + 10 * 60_000;
+        for (const s of unlinked) {
+          if (this.now() >= budgetUntil) break;
+          this.step = `deduping ${s.id}`;
+          lines.push(await this.attempt(s.id, true, budgetUntil));
+        }
+        return lines.join("\n");
+      }
+      const linkedMissing = this.d.setting === "on" && !this.d.hardLinks;
+      // w9062: under "on" with hardLinks off, a clone hard-linked to the seed is made again as a copy while idle
       const lacking = all.filter((s) => {
         if (!due(s.id) || waitsForEnsure(s)) return false;
-        const miss = missingSlotCaches(this.d.root, s.id, undefined, undefined, on);
+        const miss = missingSlotCaches(this.d.root, s.id, undefined, undefined, linkedMissing);
         if (!miss.length) return false;
-        const linked = on ? (readMarker(slotCacheDir(this.d.root, s.id))?.linked ?? []) : [];
+        const linked = linkedMissing ? (readMarker(slotCacheDir(this.d.root, s.id))?.linked ?? []) : [];
         return s.idle || miss.some((t) => !linked.includes(t) || !fs.existsSync(path.join(slotCacheDir(this.d.root, s.id), t)));
       });
       const none =
@@ -1561,7 +1579,7 @@ export class SlotCaches {
     const linkedNow: string[] = [];
     const fellBack: string[] = [];
     let linking: boolean | undefined;
-    const mayLink = () => (linking ??= !!this.d.hardLinks && this.d.setting !== "on" && !(this.d.blockClone ?? hasBlockClone)(dir));
+    const mayLink = () => (linking ??= !!this.d.hardLinks && !(this.d.blockClone ?? hasBlockClone)(dir));
     /** The process list, read once per refresh (and again after a refused rename). */
     let places: Promise<readonly ProcPlace[] | undefined> | undefined;
     const readPlaces = (again = false) => {
@@ -1605,8 +1623,8 @@ export class SlotCaches {
     for (const t of this.seeds()) {
       const own = path.join(dir, t.dir);
       const seed = path.join(seedRoot, t.dir);
-      // w9062: under "on" a clone hard-linked to the seed is replaced by a copy, as a refresh replaces it
-      const replace = refresh || (this.d.setting === "on" && !!before?.linked?.includes(t.dir));
+      // w9062/w9544: under "on" with hardLinks off (slotCacheLinks: "off"), a hard-linked clone is replaced by a copy
+      const replace = refresh || (this.d.setting === "on" && !this.d.hardLinks && !!before?.linked?.includes(t.dir));
       if (replace && t.merge && fs.existsSync(own)) {
         // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
         this.step = `${sandbox}: merging its ${t.dir} back into the seed`;
@@ -1885,6 +1903,8 @@ export function sharedLockBlockers(
   root: string | undefined,
   sandboxes: string[],
   platform: NodeJS.Platform = process.platform,
+  /** w9544: when Linux ext4 hard-linking is enabled (slotCacheLinks !== 'off'), linked clones are valid under "on". */
+  allowLinked = false,
 ): string[] {
   if (!root) return ["this install has no worker root"];
   // Review w6374: a locked folder or one on the way that is a link (a worker could plant one under off or warn) is never
@@ -1898,8 +1918,8 @@ export function sharedLockBlockers(
   const none = ids.filter((s) => !readMarker(slotCacheDir(root, s)));
   const part = ids
     .filter((s) => !none.includes(s))
-    // w9062: a clone hard-linked to the seed holds "on" off as a missing one does, until it is made again as a copy
-    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform, undefined, true).filter((dir) => !SLOT_CACHE_TOOLS.find((t) => t.dir === dir)?.lateClone) }))
+    // w9062/w9544: a clone hard-linked to the seed holds "on" off only when hard-linking is disabled (allowLinked=false)
+    .map((s) => ({ s, miss: missingSlotCaches(root, s, platform, undefined, !allowLinked).filter((dir) => !SLOT_CACHE_TOOLS.find((t) => t.dir === dir)?.lateClone) }))
     .filter((x) => x.miss.length > 0);
   return [
     ...linked.map(
