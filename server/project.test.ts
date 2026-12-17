@@ -75,7 +75,7 @@ test('unset, the project is Final Factory and every brief keeps its game parts',
   const { briefs, append } = world(t);
   const worker = briefs.machineSandboxBrief(MACHINE, SB);
   assert.match(worker, /isolated sandbox of the Final Factory repo on the machine/);
-  for (const part of ['\n## Unity\n', '\n## Waiting on CI\n', DISCORD_RULES, MERGE_RULES, "The user wants work landing on the game repo's `master`"]) assert.ok(worker.includes(part), part.slice(0, 40));
+  for (const part of ['\n## Unity\n', '\n## Waiting on CI\n', DISCORD_RULES, MERGE_RULES, "land on `master` via `ff-pr push"]) assert.ok(worker.includes(part), part.slice(0, 40));
   assert.ok(!worker.includes('## This deployment'));
   for (const brief of [briefs.dispatcherBrief(), briefs.personalBrief(BEN)]) {
     assert.match(brief, /parallel work on \*\*Final Factory\*\* \(a Unity 6 DOTS space automation game with deterministic lockstep multiplayer\)/);
@@ -103,8 +103,8 @@ test("another job's portal: its name, its own world and deployment briefs, and n
   });
   const worker = briefs.machineSandboxBrief(MACHINE, SB);
   assert.match(worker, /isolated sandbox of the Ken Martin Audiology repo on the machine/);
-  for (const gone of ['\n## Unity\n', '\n## Waiting on CI\n', DISCORD_RULES, MERGE_RULES, "landing on the game repo's"]) assert.ok(!worker.includes(gone), `dropped: ${gone.slice(0, 40)}`);
-  assert.match(worker, /Commit on `front-desk` as you reach good checkpoints\. This project takes no pull requests and runs no CI/);
+  for (const gone of ['\n## Unity\n', '\n## Waiting on CI\n', DISCORD_RULES, MERGE_RULES, "land on `master` via `ff-pr push"]) assert.ok(!worker.includes(gone), `dropped: ${gone.slice(0, 40)}`);
+  assert.match(worker, /Commit on `front-desk` at good checkpoints\. This project takes no pull requests and runs no CI/);
   assert.match(worker, /## Evidence before you act\n/, 'the evidence rule stays');
   assert.ok(worker.includes('## This deployment\nPropose; a person approves on a card, then you merge to main.\n\n## Reporting\n'), 'deployment brief before Reporting');
   for (const brief of [briefs.dispatcherBrief(), briefs.personalBrief(BEN)]) {

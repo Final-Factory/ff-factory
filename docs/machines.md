@@ -1127,7 +1127,66 @@ cannot steer. On a machine named there:
   `gh api -X DELETE orgs/Final-Factory/actions/runners/<id>`): the vault's GitHub tokens read runners only (docs/vault.md,
   "Self-hosted runners (organization)"; a delete answered 403 on 2026-12-05). Meanwhile they stay offline, and GitHub hands
   a job only to an online runner.
-- **Lifting it** is a PR that removes the machine's line, then renaming the files back there.
+- **Lifting it** no longer needs a PR for the runners: the `ci_runners` setting (w9551, "Scaling CI runners" below) says how many of each kind run there, and its code default for LothLaptop is the w9541 allowance (all four). Its other routes (adopt, place, logon entry, revive, start after a hold or a grow) stay off until its line leaves the table.
+- **Allowed runners (w9541).** `CI_RUNNERS_ALLOWED` names runners a machine in the table runs all the same. lothsahn,
+  2026-12-17: "Actually turn on all 4": LothLaptop runs `ffu-lothlaptop-1..4` again. Every other route stays off there
+  (no adopt, place, logon entry, revive, or start after a hold or a grow); the look itself, every 2 minutes there instead
+  of 10, puts an allowed runner's set-aside registration back (only where the file itself is missing), sets its `.env`
+  build lines (lothsahn, the same day: "Just turn them on", "If the laptop shuts off, it shuts off": `FFU_BUILD_SLOTS=4`,
+  so all four build at once; `FFU_BUILD_JOBS` and `CARGO_BUILD_JOBS` 16; `RUST_TEST_THREADS` 32), never ends its listener, and starts it
+  through its own scheduled task (`Start-ScheduledTask`, the task unchanged) when no listener of it runs. Each look logs
+  `no ci runners: health:` with every thermal zone in °C, its passive limit and throttle reasons, CPU % and free memory.
+  Labels on GitHub: 3 and 4 `self-hosted, Windows, X64, ffu-windows, ffu`; 1 and 2 also `ffu-gpu` (pinned to the NVIDIA
+  card by their `.env`, never the Radeon iGPU); only an organization admin changes a label. To stop them again, drop the
+  machine's entry from `CI_RUNNERS_ALLOWED`: the next look sets their registrations aside and ends them.
+
+### Scaling CI runners (w9551)
+
+lothsahn, 2026-12-17: "make the number of workers that are enabled on a machine (for each type, category, whatever)
+configurable via a setting you can just adjust. That way it's not hardcoded in code and doesn't require a PR. You should be
+able to upscale and downscale CI runners, as long as those runners are already created in github (or I make them in github)".
+So each machine's CI runner count, by kind, is a live setting like noGpuWork: the `ci_runners` tool (dispatcher and person
+agents, group machines) sets and reads it, the portal keeps it in the machine's record (`ciRunnerCounts`, kept across
+restarts, each entry with who set it, when and why), and the daemon applies it on its next pass. No PR, deploy or update.
+
+- **Kinds**, by the runner's GitHub labels (`shared/ciRunnerCounts.ts` `runnerKindOf`): `ffu-gpu` (label `ffu-gpu`), then
+  `ffu-world` (label `ffu-world`), then `game` (label `ffgithubrunners`, the game repo's CI), then `ffu` (label `ffu` or any
+  `ffu-*`), else `other`.
+- **Setting a count:** `ci_runners machine=<id> kind=<kind> count=<n> why="..."`; `count=all` runs every installed one
+  (no limit), `count=default` drops the entry so the code default holds. Without a kind or count it only reads back. The
+  call logs `[machines] <id> ci_runners <kind> <n> by <who>: <why> (was ..., now ...; w9551)` and answers the read-back:
+  each kind's count and where it came from (set by whom, a default, or all), then each runner on the machine with its kind,
+  its state there (busy, running, suspended: scaled down, hold, timed run or CPU gate, stopped, set aside), the plan's word
+  (on or off) and GitHub's status (online or offline, busy). `list_machines` shows the same line for each machine.
+- **Defaults** (`CI_RUNNER_COUNT_DEFAULTS`): only LothLaptop has one, `ffu-gpu 2, ffu 2, every other kind 0`: its four ffu
+  runners on (w9541: `ffu-lothlaptop-1..2` carry `ffu-gpu`, 3 and 4 `ffu`), nothing else. Every other machine has none:
+  every installed runner runs, as before.
+- **The plan.** Every minute, and at once after a change, the portal works out each machine's plan from its daemon's report
+  (the runners installed there and their live state), GitHub's runner lists (read every 3 minutes with etags: the
+  organization's and the ffu and game repositories'; a list the token may not read is skipped for an hour) and the counts:
+  for each kind with a count, that many runners are on, busy ones first, then running ones, then by name; the rest are off.
+  It sends `ci_runner_plan` when the plan changes and every 10 minutes; the daemon keeps it in
+  `<root>/tmp-daemon/ci-runner-plan.json`, so a restarted daemon applies it before the portal speaks again. A runner GitHub
+  does not list is never planned: it is not registered, so it is left as it is.
+- **Scaling down** never ends a job and deletes nothing: the load gate (`machine/loadRunners.ts`) treats an off runner like
+  a hold, so an idle listener is suspended at once and a busy one when its job ends (`ci runners: runner X (listener pid N)
+  suspended: the ci_runners setting scaled its kind down ...`). GitHub then shows it offline after a minute or so and hands
+  it no job. Its registration, folder and scheduled task stay as they are.
+- **Scaling up** resumes a suspended listener on the daemon's next pass (15 s), and, on Windows, starts an off runner that is
+  stopped, registered and installed (its `.runner` in place) through its own scheduled task or `run.cmd`
+  (`hostGuard.ts runnerRestartScript`), at most once every 10 minutes per runner, never during a portal hold or a timed run,
+  and never on a machine in `NO_CI_RUNNERS` (w8413's look starts its allowed runners there). On Linux and macOS a stopped
+  runner's systemd unit or launchd job restarts it by itself; the setting resumes the suspended ones.
+- **On LothLaptop** (w8413's table) the look also reads the plan: a runner the plan turns on is allowed as w9541 did (its
+  registration put back, its listener never ended, its task started), and one it turns off is left to the load gate (spared:
+  not set aside, not ended), so a scale-down there is a clean drain too. Until the portal's first plan the code default
+  (w9541's `CI_RUNNERS_ALLOWED`) holds.
+- **Never:** this creates, registers, unregisters or deletes no GitHub runner, and changes no label (lothsahn, w9551: "only
+  already-registered ones are scaled. lothsahn creates new ones in GitHub himself"). To add a runner, register and install
+  it on the machine first (an organization admin), then raise the count.
+- The daemon reports its runners (`ci_runners`, every 15 s when they change); its lines start `ci runners:` in the daemon
+  log, the portal's `[machines] <id> ci_runners plan:`. Tests: `server/w9551CiRunners.test.ts`.
+
 
 ### Setting up a Windows PC (for its owner)
 
@@ -2332,8 +2391,7 @@ timed run queue (noBuildWork, noGpuWork), a pinned start, a pair leg, a `message
 move offer's targets (`server/ffuMove.ts` `barOf`, w8539: lothlaptop was offered for w8527, a frame-time A/B), `machinePinOf`
 and the exclusion audit. A worker that starts on a computer with noGpuWork or noLoadTests is
 told so in its first words. Only noBuildWork takes a computer out of `pickComputer` and `roomNow` for agent work; the ffu kind
-and ffu slots are barred by noBuildWork only, and FFU work that renders by noGpuWork as above. CI runners are not a setting: `machine/noCiRunners.ts` (w8413) still keeps
-LothLaptop's off. Tests: `server/w8509WorkSettings.test.ts`.
+and ffu slots are barred by noBuildWork only, and FFU work that renders by noGpuWork as above. CI runners are their own setting, `ci_runners` (w9551, "Scaling CI runners" below). Tests: `server/w8509WorkSettings.test.ts`.
 
 **A computer that takes no build or test work** (w8420; since w8509 its noBuildWork setting, set with `machine_settings`;
 no computer has it by default. Until w8509 it was `server/machines.ts` `NO_BUILD_WORK` in code, with lothlaptop and

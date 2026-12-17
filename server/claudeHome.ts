@@ -513,14 +513,18 @@ export function stageLabels(
     console.error(line);
   };
   let batch: import('./transcriptLabels.ts').LabelBatch | undefined;
+  let walk: import('./transcriptLabels.ts').LabelWalk | undefined;
   let looked = false;
   const opts = () => {
     if (!looked && helperDir) {
       looked = true;
       const exe = t.labelHelper(helperDir, log);
-      if (exe) batch = t.helperBatch(exe, log);
+      if (exe) {
+        batch = t.helperBatch(exe, log);
+        walk = t.helperWalk(exe, log);
+      }
     }
-    return batch ? { oneCall: true, batch } : { oneCall: true };
+    return batch ? { oneCall: true, batch, ...(walk ? { walk } : {}) } : { oneCall: true };
   };
   const at = t.labelLaunches.icacls + t.labelLaunches.helper;
   return {

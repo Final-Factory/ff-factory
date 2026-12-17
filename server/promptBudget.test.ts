@@ -33,18 +33,18 @@ setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
 const HEADROOM = 1024;
 const SLACK = 0.05;
 const SIZE: Record<string, number> = {
-  'worker brief, game sandbox, Windows': 36_472,
-  'worker brief, game sandbox, macOS': 34_880,
-  'worker brief, light folder, Windows': 34_092,
-  'worker tool descriptions, game sandbox, Windows (sum)': 47_209,
-  'ops brief': 19_079,
-  'read_rules cleanup': 5_783,
-  'read_rules saves': 2_832,
-  'read_rules unity': 3_823,
+  'worker brief, game sandbox, Windows': 32_254,
+  'worker brief, game sandbox, macOS': 30_669,
+  'worker brief, light folder, Windows': 29_543,
+  'worker tool descriptions, game sandbox, Windows (sum)': 35_029,
+  'ops brief': 8_336,
+  'read_rules cleanup': 4_168,
+  'read_rules saves': 1_697,
+  'read_rules unity': 2_010,
 };
 /** Request ids (w1234) in the tool descriptions and read_rules topics, which every worker carries. A rule may keep its
  * incident; the count may not rise (beyond ID_HEADROOM, w8913's room) and a cut lowers it. */
-const IDS = 80;
+const IDS = 14;
 const ID_HEADROOM = 3;
 
 const PEOPLE: UserInfo[] = [{ userId: 'ben', displayName: 'Ben', role: 'owner' }];

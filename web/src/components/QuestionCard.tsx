@@ -178,6 +178,14 @@ export function QuestionCard(p: QuestionCardProps) {
     const el = freeBox.current;
     if (!el) return;
     const fit = () => {
+      // w9493: in a hidden pane (the All projects Waiting pane on a phone is `display: none` until shown) every size
+      // reads 0, and fitting then pinned the box at 0 px: shown, all the boxes grew back a frame later and WebKit
+      // dropped the scroll to the card a notice's Answer had just started. Unlaid out, the box keeps its own height
+      // (its rows) and is fitted once it has a width (the observer below).
+      if (!el.clientWidth) {
+        el.style.height = '';
+        return;
+      }
       el.style.height = 'auto';
       el.style.height = `${Math.min(el.scrollHeight + el.offsetHeight - el.clientHeight, 160)}px`;
     };

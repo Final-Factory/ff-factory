@@ -52,6 +52,7 @@ import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, p
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
+import { apfsPrivateBytes } from '../server/apfsPrivate.ts';
 import { runnerWorkRoute } from '../server/installLeftovers.ts';
 import { publishedFile, readPublished } from '../server/published.ts';
 import { parsePsJson } from '../server/watchdog.ts';
@@ -1454,6 +1455,20 @@ export function readCleanupFacts(file: string | undefined): CleanupFacts | undef
 /** One path for `check`: by the ledger, and inside a finished worker's kept folder by its rebuildable bulk (w2223). */
 async function checkPath(p: string, facts: CleanupFacts, now: number, published: ReturnType<typeof readPublished>, slots?: SlotContext): Promise<Pick<FolderRow, 'verdict' | 'why'>> {
   const r = await judgeWithGit(p, facts, now, slots);
+  if (r.kind === 'slot-cache' && process.platform === 'darwin' && fs.existsSync(p)) {
+    try {
+      const [priv, sz] = await Promise.all([apfsPrivateBytes([p]), freeableBytes([p])]);
+      const pBytes = priv?.[0];
+      const logical = sz.together.bytes;
+      if (typeof pBytes === 'number' && logical > 0) {
+        const shared = Math.max(0, logical - pBytes);
+        const fmt = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
+        return { verdict: r.verdict, why: `${r.why} [measured APFS: ${fmt(pBytes)} private, ${fmt(shared)} shared with clones, ${fmt(logical)} logical]` };
+      }
+    } catch {
+      // best-effort annotation only
+    }
+  }
   if (r.verdict === 'delete' || r.kind !== 'session-temp' || !facts.tempRoot) return r;
   const name = norm(p).slice(norm(facts.tempRoot).length + 1).split('/')[0]!;
   const dir = path.join(facts.tempRoot, name);
@@ -1834,7 +1849,8 @@ export async function foldersMain(cmd: 'folders' | 'check' | 'remove-slot' | 're
     }
     return kept ? 1 : 0;
   }
-  const rows = factsProblem(facts, now) ? [] : await planFolders(facts!, { now, published, slots: await slots() });
+  // w9542: --cache-cost also measures the per-agent slot caches' apparent and real (APFS-private) size: minutes on a big machine.
+  const rows = factsProblem(facts, now) ? [] : await planFolders(facts!, { now, published, slots: await slots(), cacheCost: args.includes('--cache-cost') });
   out(renderFolders(rows, facts, now));
   return factsProblem(facts, now) ? 1 : 0;
 }
@@ -1848,7 +1864,7 @@ export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = proce
   const platform: UnityPlatform = t.platform ?? (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin');
   if (session && cmd === 'launch' && argv.length > 1) return (await launchForPerson(argv.slice(1), session, e, platform)).code;
   if (!session || !['list', 'end'].includes(cmd)) {
-    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
+    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders [--cache-cost]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
     return session ? 2 : 1;
   }
   const { realDeps } = await import('./unity.ts');

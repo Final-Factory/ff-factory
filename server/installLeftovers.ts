@@ -4,6 +4,7 @@ import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, n
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { mentions, real } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
+import { isLink } from './fsLink.ts';
 import { gitIgnores, strayCargoOutput } from './cleanupFolders.ts';
 import { isPublished, type PublishedRecord } from './published.ts';
 import { gitExecFile } from './safeGit.ts';
@@ -204,6 +205,21 @@ export interface InstallLeftoverSettings {
    * `ffuSlotLowMode` ("whole") switches back with no code change at the next daemon start.
    */
   ffuSlotLowMode: 'trim' | 'whole';
+  /**
+   * w9544 (building on w9542): dead-leftover rules for strictly unreusable leftovers that never touch warm caches:
+   * stale ParrelSync clones (`<slot>_clone_<N>`), stray sibling cargo targets inside an ffu slot (`target-*` with
+   * CACHEDIR.TAG), and old git-ignored `cicd/builds` in a sandbox.
+   * 'off': disabled (instant way back via daemon.json `deadLeftoversMode: "off"`).
+   * 'warn': logs what 'on' would remove in `listed`, deletes nothing.
+   * 'on': deletes verified dead leftovers.
+   */
+  deadLeftoversMode: 'off' | 'warn' | 'on';
+  /** Stale ParrelSync clones (`<slot>_clone_<N>`) untouched this many days with no running editor go (w9542/w9544). */
+  parrelSyncCloneDays: number;
+  /** Stray sibling cargo targets inside an ffu slot (`slot<N>/<name>` with CACHEDIR.TAG, not `target/`) untouched this many hours go (w9542/w9544). */
+  strayTargetHours: number;
+  /** Git-ignored `cicd/builds/*` entries inside a sandbox untouched this many days go (w9542/w9544). */
+  cicdBuildDays: number;
 }
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
@@ -235,20 +251,33 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   runnerLowMode: 'prune',
   runnerLowKeepHours: 1,
   ffuSlotLowMode: 'trim',
+  deadLeftoversMode: 'on',
+  parrelSyncCloneDays: 7,
+  strayTargetHours: 24,
+  cicdBuildDays: 7,
 };
 
 /**
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown }): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; deadLeftoversMode?: unknown }): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
     ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
+    ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
   });
+}
+
+/** The daemon's start line for deadLeftoversMode (w9544), so a person sees a daemon.json switch took. */
+export function deadLeftoversModeLine(cfg: { deadLeftoversMode?: unknown }): string {
+  const v = cfg.deadLeftoversMode;
+  const mode = runnerFirstSettings(cfg).deadLeftoversMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json deadLeftoversMode)' : ` (daemon.json deadLeftoversMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `dead leftovers (ParrelSync clones, stray slot cargo targets, old cicd/builds): ${mode}${said} (w9544)`;
 }
 
 /** The daemon's start line for ffuFirstSweepMode (w8522), so a person sees a daemon.json switch took. */
@@ -287,7 +316,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -317,7 +346,39 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     runnerLowMode: r.runnerLowMode === 'prune' || r.runnerLowMode === 'whole' ? r.runnerLowMode : d.runnerLowMode,
     runnerLowKeepHours: n('runnerLowKeepHours', 0, 24 * 365),
     ffuSlotLowMode: r.ffuSlotLowMode === 'trim' || r.ffuSlotLowMode === 'whole' ? r.ffuSlotLowMode : d.ffuSlotLowMode,
+    deadLeftoversMode: r.deadLeftoversMode === 'off' || r.deadLeftoversMode === 'warn' || r.deadLeftoversMode === 'on' ? r.deadLeftoversMode : d.deadLeftoversMode,
+    parrelSyncCloneDays: n('parrelSyncCloneDays', 1, 365),
+    strayTargetHours: n('strayTargetHours', 1, 24 * 365),
+    cicdBuildDays: n('cicdBuildDays', 1, 365),
   };
+}
+
+/** w9542/w9544: ParrelSync clone folder name (`<slot>_clone_<N>`) and marker check (`.clone` or `.parrelsyncarg`). */
+export const PARRELSYNC_CLONE_NAME = /^.+_clone_\d+$/i;
+
+export function isParrelSyncClone(dir: string): boolean {
+  if (!PARRELSYNC_CLONE_NAME.test(path.basename(dir))) return false;
+  try {
+    if (isLink(dir)) return false;
+    return fs.existsSync(path.join(dir, '.clone')) || fs.existsSync(path.join(dir, '.parrelsyncarg'));
+  } catch {
+    return false;
+  }
+}
+
+/** Reserved direct children of an ffu slot (`ffu-sandboxes/slot<N>/*`) that are never treated as a stray sibling cargo target. */
+export const FFU_SLOT_RESERVED_CHILDREN = new Set(['target', 'ffu', 'cargo', 'sccache-tmp', 'holder']);
+
+/** w9542/w9544: a sibling cargo target inside an ffu slot (`slot<N>/<name>`, e.g. `target-mine`), verified by CACHEDIR.TAG. */
+export function isStraySlotCargoTarget(dir: string): boolean {
+  const name = path.basename(dir).toLowerCase();
+  if (FFU_SLOT_RESERVED_CHILDREN.has(name)) return false;
+  try {
+    if (isLink(dir)) return false;
+  } catch {
+    return false;
+  }
+  return isCargoTarget(dir);
 }
 
 /**
@@ -448,16 +509,33 @@ export function ffuSlotBusyNow(
   return async (it) => {
     // w6240: every ffu slot target item (a sweep, a trim, a whole target, a stray ffu/target) is checked again right before its
     // removal for a program running from the slot, which may have started since the plan.
-    if (it.rule === 'ffu-slot-target' && root) {
+    if ((it.rule === 'ffu-slot-target' || it.rule === 'ffu-slot-stray-target') && root) {
       const base = path.join(root, FFU_SLOTS_DIR);
       const id = within(it.path, base) ? path.relative(base, it.path).split(/[\\/]/)[0] : '';
       if (/^slot\d+$/.test(id)) {
         const slot = path.join(base, id);
         const stray = path.join(slot, 'ffu', 'target');
-        const [t, cwdRoot] = within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
-        const why = runsFromDir(t, cwdRoot, await procs().catch(() => undefined), await places().catch(() => undefined));
+        const [t, cwdRoot] = it.rule === 'ffu-slot-stray-target' ? [it.path, it.path] : within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
+        const pList = await procs().catch(() => undefined);
+        const why = runsFromDir(t, cwdRoot, pList, await places().catch(() => undefined));
         if (why) return `since the plan: ${why}`;
+        if (it.rule === 'ffu-slot-stray-target') {
+          const runners = cargoTargetRunners(it.path, pList);
+          if (runners.length || (await cargoTargetBusy(it.path, slot, pList, Infinity, now(), runners))) return 'since the plan: a cargo build is running in the stray target';
+        }
       }
+    }
+    if (it.rule === 'parrelsync-clone') {
+      const cloneRoot = path.basename(it.path).toLowerCase() === 'library' ? path.dirname(it.path) : it.path;
+      const lock = path.join(cloneRoot, 'Temp', 'UnityLockfile');
+      const lockSt = fs.statSync(lock, { throwIfNoEntry: false });
+      if (lockSt && lockSt.mtimeMs > now() - 24 * HOUR) return 'since the plan: UnityLockfile is present and recent';
+      const why = runsFromDir(cloneRoot, cloneRoot, await procs().catch(() => undefined), await places().catch(() => undefined));
+      if (why) return `since the plan: ${why}`;
+    }
+    if (it.rule === 'sandbox-cicd-builds') {
+      const why = runsFromDir(it.path, it.path, await procs().catch(() => undefined), await places().catch(() => undefined));
+      if (why) return `since the plan: ${why}`;
     }
     if (!it.ffuSlot) return undefined;
     if (!root) return 'no install root to read the slot state again';
@@ -1174,7 +1252,7 @@ export function runnerTargetLinksNow(root: string | undefined): (it: { rule: str
     // w8623 (review of the ffuFirstSweepMode enforce): an ffu slot's target too. Node's lstat calls a junction a folder on
     // Windows and ReFS (diskUsageWalk.ts), so a recursive removal could follow one out of the install folder (LothDesktop's V:
     // to C:); the slot sweeps run on every pass once ffuFirstSweepMode is on.
-    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-slot-target') return undefined;
+    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-slot-target' && it.rule !== 'ffu-slot-stray-target' && it.rule !== 'parrelsync-clone' && it.rule !== 'sandbox-cicd-builds') return undefined;
     if (!root) return 'no install folder to check the target against';
     let rr: string;
     try {
@@ -1281,6 +1359,10 @@ export async function planInstallLeftovers(o: {
   const ctx = o.ctx && now - Date.parse(o.ctx.at) < CONTEXT_MAX_AGE_HOURS * HOUR ? o.ctx : undefined;
   const open = new Set(ctx?.open ?? []);
   const finished = new Set((o.finished ?? []).map(norm));
+  // w6240/w9544: read process working folders once per pass and share across ffuSlotTargets and dead-leftover rules.
+  let placesRead: Promise<ProcPlace[] | undefined> | undefined;
+  const places = () => (placesRead ??= Array.isArray(o.places) ? Promise.resolve(o.places) : (o.places ?? (() => procPlaces()))().catch(() => undefined));
+
   const relaxed = (base: string): CleanupGuard => ({ ...o.guard, keep: o.guard.keep.filter((k) => !(norm(base) === norm(k) || norm(base).startsWith(norm(k) + '/'))) });
   const live = (p: string) => o.guard.inUse.some((k) => k && (within(p, k) || within(k, p)));
 
@@ -1685,9 +1767,6 @@ export async function planInstallLeftovers(o: {
         }
         return best;
       })());
-    // w6240: read once, on the first target judged.
-    let placesRead: Promise<ProcPlace[] | undefined> | undefined;
-    const places = () => (placesRead ??= Array.isArray(o.places) ? Promise.resolve(o.places) : (o.places ?? (() => procPlaces()))().catch(() => undefined));
     // w5796: a cargo target inside a slot's checkout (ffu/target) is a build that missed the slot's own target: a build run with
     // its working folder outside the slot (cargo reads .cargo/config.toml from the working folder up, not from the manifest's),
     // or a script that named $repo/target/<dir> itself (ffu's check_snapshot_compat.sh, rolling_deploy.sh and sim_switch.sh
@@ -1717,8 +1796,30 @@ export async function planInstallLeftovers(o: {
       if (!e.isDirectory() || !/^slot\d+$/.test(e.name)) continue;
       if (o.scope === 'ffu-busy-retry' && !(o.slots ?? []).includes(e.name)) continue;
       const slot = path.join(ffuBase, e.name);
-      // The first step takes the slots' own targets only: a stray ffu/target may be in a held slot (review of #1358).
-      if (!firstOnly) await strayInTreeTarget(slot, e.name);
+      // The first step takes the slots' own targets only: a stray ffu/target or sibling target-* may be in a held slot (review of #1358).
+      if (!firstOnly) {
+        await strayInTreeTarget(slot, e.name);
+        // w9542/w9544: stray sibling cargo targets inside an ffu slot (e.g. slot4/target-mine with CACHEDIR.TAG).
+        if (s.deadLeftoversMode !== 'off') {
+          for (const ch of await children(slot)) {
+            if (!ch.isDirectory() || ch.isSymbolicLink()) continue;
+            const stray = path.join(slot, ch.name);
+            if (items.has(stray) || !isStraySlotCargoTarget(stray)) continue;
+            const runners = cargoTargetRunners(stray, o.procs);
+            if (runners.length || (await cargoTargetBusy(stray, slot, o.procs, Infinity, now, runners)) || neverDelete(stray, o.guard)) continue;
+            if (runsFromDir(stray, stray, o.procs, await places())) continue;
+            if (await linkOnPath(root, stray, true)) continue;
+            const newest = await newestTopWrite(stray);
+            const isHeld = holderUp(ffuState.slots.find((x) => x.id === e.name)?.holder);
+            const keepMs = isHeld ? s.strayTargetHours * HOUR : settleMs;
+            if (!newest || newest > now - keepMs) continue;
+            const bytes = await sizeOf(stray);
+            const why = `a stray cargo target inside ffu ${e.name} (${ch.name}, ${(bytes / GB).toFixed(1)} GB, CACHEDIR.TAG, not target/); no build runs in it and nothing written for ${agoText(now - newest)} (w9542/w9544)`;
+            if (s.deadLeftoversMode === 'warn') listed.set(stray, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
+            else items.set(stray, { path: stray, rule: 'ffu-slot-stray-target', why, base: slot });
+          }
+        }
+      }
       const target = path.join(slot, 'target');
       if (items.has(target) || !isCargoTarget(target)) continue;
       const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
@@ -2058,6 +2159,55 @@ export async function planInstallLeftovers(o: {
     }
     for (const e of await children(path.join(sb, '.nightly-builds'))) {
       if (e.isDirectory() && /^(clips|shots)$/i.test(e.name)) await take(path.join(sb, '.nightly-builds', e.name), sb, 'capture-output', `capture output (${e.name}) untouched for ${s.captureDays} days`, s.captureDays * DAY);
+    }
+    // w9542/w9544: old git-ignored cicd/builds entries inside a sandbox (local release lane output).
+    // Skipped in releaseSweep (scope 'sandboxes') so daemon.json deadLeftoversMode is always honored.
+    if (s.deadLeftoversMode !== 'off' && o.scope !== 'sandboxes') {
+      const cicdBuilds = path.join(sb, 'cicd', 'builds');
+      const cicdIgnored = fs.existsSync(cicdBuilds) && !isLink(cicdBuilds) ? await gitIgnores(sb, cicdBuilds) : false;
+      for (const e of await children(cicdBuilds)) {
+        if (e.isSymbolicLink()) continue;
+        const p = path.join(cicdBuilds, e.name);
+        if (items.has(p) || isLink(p) || neverDelete(p, relaxed(sb))) continue;
+        if (!(cicdIgnored || (await gitIgnores(sb, p)))) continue;
+        if (!o.procs || runsFromDir(p, p, o.procs, await places())) continue;
+        if (await linkOnPath(root, p, e.isDirectory())) continue;
+        const newest = await newestTopWrite(p);
+        if (!newest || newest > now - s.cicdBuildDays * DAY) continue;
+        if (await touchedSince(p, now - s.cicdBuildDays * DAY)) continue;
+        const why = `an old git-ignored cicd/builds entry (${e.name}) untouched for ${s.cicdBuildDays} days (w9542/w9544)`;
+        if (s.deadLeftoversMode === 'warn') listed.set(p, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
+        else items.set(p, { path: p, rule: 'sandbox-cicd-builds', why, base: sb });
+      }
+    }
+  }
+
+  // w9542/w9544: stale ParrelSync clones (<slot>_clone_<N>/Library) beside managed sandboxes.
+  // Targets Library/ specifically (99.5% of disk space; zero junctions to parent sandbox) and verifies linkOnPath.
+  if (s.deadLeftoversMode !== 'off' && o.scope !== 'sandboxes') {
+    const managed = new Set(o.sandboxes.map((sb) => norm(sb)));
+    const parents = [...new Set(o.sandboxes.map((sb) => path.dirname(sb)))];
+    for (const parent of parents) {
+      if (!within(parent, root)) continue;
+      for (const e of await children(parent)) {
+        if (!e.isDirectory() || e.isSymbolicLink()) continue;
+        const p = path.join(parent, e.name);
+        if (managed.has(norm(p)) || !within(p, root) || !isParrelSyncClone(p)) continue;
+        if (fs.existsSync(path.join(p, '.git'))) continue;
+        const lib = path.join(p, 'Library');
+        if (!fs.existsSync(lib) || isLink(lib) || items.has(lib)) continue;
+        if (neverDelete(lib, o.guard)) continue;
+        if (!o.procs) continue;
+        if (runsFromDir(p, p, o.procs, await places())) continue;
+        if (await linkOnPath(root, lib, true)) continue;
+        const lockSt = fs.statSync(path.join(p, 'Temp', 'UnityLockfile'), { throwIfNoEntry: false });
+        if (lockSt && lockSt.mtimeMs > now - s.parrelSyncCloneDays * DAY) continue;
+        const newest = Math.max(await newestTopWrite(p), await newestTopWrite(lib));
+        if (!newest || newest > now - s.parrelSyncCloneDays * DAY) continue;
+        const why = `a stale ParrelSync clone's Library (${e.name}/Library) untouched for ${agoText(now - newest)} with no running editor (w9542/w9544)`;
+        if (s.deadLeftoversMode === 'warn') listed.set(lib, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
+        else items.set(lib, { path: lib, rule: 'parrelsync-clone', why, base: parent });
+      }
     }
   }
 

@@ -536,12 +536,14 @@ function idleGrowWorld(sessions: Partial<SessionInfo>[], o: { holds?: Record<str
 test('w5906: an idle agent between turns with no check-in does not hold a pending grow: its host is stopped and the grow runs in that one look', async () => {
   // lothdesktop, 2026-11-26 04:58:37Z: 2c75765f (w5475) ended its turn in slot2 with no check-in; its host (pid 4744) idled
   // and the grow waited until the ops worker stopped it by hand at 05:00:14Z. Before that, w5814's own worker 74e5a46e.
-  const { w, g, stopped, grows, logged } = idleGrowWorld([{ id: '2c75765f-aaaa', kind: 'worker', status: 'idle', sandboxId: 'slot2' }]);
+  const { w, g, stopped, grows, logged, said } = idleGrowWorld([{ id: '2c75765f-aaaa', kind: 'worker', status: 'idle', sandboxId: 'slot2' }]);
   await g.tick();
   assert.deepEqual(stopped, ['2c75765f-aaaa'], 'stopped through the daemon\'s stop op');
   assert.equal(grows(), 1, 'and grown within the same guard tick');
   assert.ok(logged.some((l) => /stopping 1 idle agent\(s\) \(2c75765f in slot2\) for the Dev Drive grow/.test(l)), logged.join('\n'));
   assert.ok(w.reports.includes('Dev Drive: grown'));
+  // w9543: the grown report carries the size read on the machine after the grow, and the VHDX, for the update's report.
+  assert.ok(said.some((l) => /^grew V: from 320 to 360 GB; measured now: F: 900\.0 GB total, 600\.0 GB free; VHDX D:\/ffw\/devdrive\.vhdx$/.test(l)), said.join('\n'));
 });
 
 test('w5906: an agent mid-turn, waiting on a permission, mid-tool or with a timed run holds the grow, and no idle agent is stopped meanwhile', async () => {

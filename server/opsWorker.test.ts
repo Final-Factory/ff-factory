@@ -1757,3 +1757,66 @@ test("sdkVersion finds the SDK from the portal's own folder, whatever the proces
     process.chdir(was);
   }
 });
+
+test('w9543: a Dev Drive grow left to the daemon by a link update: the report carries its outcome, and a later grow goes to the requester as a follow-up, across a portal restart', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-devdrive-');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const told: string[] = [];
+  const log = [
+    'Before: daemon 1111111',
+    String.raw`Dev Drive report: VHDX C:\ffw\devdrive.vhdx (V:), 280 GB asked`,
+    'Dev Drive report: before: maximum 200 GB; V: 200.0 GB total, 31.2 GB free',
+    'Dev Drive report: after: maximum 200 GB; V: 200.0 GB total, 31.2 GB free',
+    'Dev Drive report: outcome: asked of the daemon: devdrive.json asks for 280 GB',
+    'After: daemon c5a93e0 (was 1111111).',
+    'Settings changed (daemon.json; everything else carried):',
+    '  ~ devDriveMaxGB: 200 -> 280 (devdrive.json: the daemon grows the drive to it)',
+    ...Array.from({ length: 16 }, (_, i) => `- task FFFactoryItem${i}`),
+  ].join('\n');
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const make = () =>
+    new OpsWorker({
+      sessions,
+      store,
+      options: () => ({}),
+      tellOrchestrator: (_p, text) => void told.push(text),
+      personTurn: () => false,
+      file: path.join(dir, 'ops-worker.json'),
+      workProblem: () => undefined,
+      machine: (id) => (id === 'coosego' ? { id, root: 'D:\\ffw', platform: 'win32', target: 'not an ssh target' } : undefined),
+      ownRequestProblem: () => undefined,
+      linkUpdate: async () => (await gate, { id: 'j', form: 'update', commit: 'c'.repeat(40), ok: true, exit: 0, before: '1111111', after: 'c5a93e0', log, at: '' }),
+      setRecordLimits: () => undefined,
+    });
+  let ops = make();
+  const ben = orch('be', BEN);
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', devDriveMaxGB: 280 });
+  // The daemon says the grow waits on an agent before the update's report is in: the report shows it.
+  ops.devDriveHostReport('CooSeGo', 'Dev Drive: grow pending', 'the Dev Drive grows from 200 to 280 GB once no agent that would lose work and no editor is in a sandbox; 1 agent(s) (agent1: running) there now');
+  assert.equal(told.length, 0, 'a deferral before the report is kept for it, not sent alone');
+  release();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(told.length, 1);
+  assert.match(told[0], /~ devDriveMaxGB: 200 -> 280/);
+  assert.match(told[0], /Dev Drive report: VHDX C:\\ffw\\devdrive\.vhdx \(V:\), 280 GB asked/);
+  assert.match(told[0], /Dev Drive report: outcome: deferred: .*agent1: running.*follow-up with the measured new size/);
+  // A portal restart (a deploy) in between: the watch is saved and read back.
+  ops.close();
+  ops = make();
+  ops.devDriveHostReport('coosego', 'Dev Drive: CI runners started again', 'x');
+  ops.devDriveHostReport('coosego', 'Dev Drive: grow pending', 'still waiting on agent1');
+  assert.equal(told.length, 1, 'another deferral or an unrelated report sends nothing');
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'grew V: from 200 to 280 GB; measured now: V: 280.0 GB total, 111.2 GB free; VHDX C:\\ffw\\devdrive.vhdx');
+  assert.equal(told.length, 2);
+  assert.match(told[1], /^\[machine update for w847\] coosego's Dev Drive: grown, after its update \(read on the machine\): grew V: from 200 to 280 GB; measured now: V: 280\.0 GB total, 111\.2 GB free/);
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'again');
+  assert.equal(told.length, 2, 'the watch ends with the grow');
+  ops.close();
+  ops = make();
+  ops.devDriveHostReport('coosego', 'Dev Drive: grown', 'again');
+  assert.equal(told.length, 2, 'and stays ended after a restart');
+  ops.close();
+});

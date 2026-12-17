@@ -1463,6 +1463,13 @@ export interface Machine {
    */
   workSettings?: import('./workSettings.ts').WorkSettingsRecord;
   /**
+   * w9551: how many CI runners of each kind it runs, as ci_runners set them, with who, why and when. A kind with no entry
+   * takes its default (shared/ciRunnerCounts.ts CI_RUNNER_COUNT_DEFAULTS), else all its runners.
+   */
+  ciRunnerCounts?: import('./ciRunnerCounts.ts').CiRunnerCountsRecord;
+  /** w9551: its CI runners and their live state, as its daemon last said (machine/ciRunnerScale.ts). */
+  ciRunners?: import('./ciRunnerCounts.ts').CiRunnersReport;
+  /**
    * Why it is play-only (w1946, add_machine play_only; docs/machines.md "A play-only timing machine"): it takes no workers,
    * no standing agents and no sandbox, and runs the timed A/B legs other computers build (timed_run, server/timedRuns.ts)
    * under its own exclusive bench ticket. Unset or "": an ordinary computer.

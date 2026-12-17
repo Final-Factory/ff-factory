@@ -1020,3 +1020,59 @@ test('w9199: a link job deferred because the Mac slept on battery is pending, no
   assert.equal(w.linkCalls.length, 2);
   assert.equal(r.state.machines.m5.status, 'ok');
 });
+
+test('w9562: an update refused because a prior tools job is still running waits boundedly and succeeds once it ends without blocking other machines', async () => {
+  let beastTries = 0;
+  const beast = mac('beast', {
+    platform: 'win32',
+    root: 'F:\\ffw',
+    linkRun: (form) => {
+      if (form === 'tools') return { report: { log: toolsOut() } };
+      beastTries++;
+      if (beastTries <= 2) return { throws: 'beast refused it: an update job of this machine is still running (job fc863d0a, tools, 19 min since it was made)' };
+      return { report: { ok: true }, after: { online: true, daemon: NEW.slice(0, 7) } };
+    },
+  });
+  const m5 = mac('m5', { linkRun: (form) => (form === 'tools' ? { report: { log: toolsOut() } } : { report: { ok: true }, after: { online: true, daemon: NEW.slice(0, 7) } }) });
+  const w = world([beast, m5]);
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.m5.status, 'ok', 'other machines update immediately');
+  assert.equal(r.state.machines.beast.status, 'pending', 'beast stays pending, not permanently failed');
+  assert.match(r.state.machines.beast.note ?? '', /waiting for its running update job to finish/);
+  // Before inFlightRetryMs elapses, beast is not spammed again.
+  w.advance(ROLLOUT_LIMITS.inFlightRetryMs - 1_000);
+  await r.tick();
+  assert.equal(beastTries, 1);
+  // After inFlightRetryMs, retries again (still running -> still pending).
+  w.advance(1_000);
+  await r.tick();
+  assert.equal(beastTries, 2);
+  assert.equal(r.state.machines.beast.status, 'pending');
+  // Next retry succeeds, updates beast, and runs its tools.
+  w.advance(ROLLOUT_LIMITS.inFlightRetryMs);
+  await r.tick();
+  assert.equal(beastTries, 3);
+  assert.equal(r.state.machines.beast.status, 'ok');
+  assert.equal(r.state.machines.beast.inFlight, undefined);
+  assert.equal(r.state.machines.beast.tools?.status, 'ok');
+});
+
+test('w9562: an update refused for an in-flight job fails cleanly once inFlightWaitMs elapses', async () => {
+  const beast = mac('beast', {
+    platform: 'win32',
+    root: 'F:\\ffw',
+    linkRun: () => ({ throws: 'beast refused it: an update job of this machine is still running (job fc863d0a, tools, 19 min since it was made)' }),
+  });
+  const w = world([beast], { tools: false });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'pending');
+  w.advance(ROLLOUT_LIMITS.inFlightWaitMs);
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'failed');
+  assert.equal(r.state.machines.beast.inFlight, undefined);
+  assert.match(r.state.machines.beast.note ?? '', /still running after waiting 20 min/);
+});
