@@ -333,7 +333,7 @@ export type ToDaemon =
    * Start the session's process if needed (from `spec`) and send it a message. `attachments` (protocol 7): files the
    * daemon fetches into `<spec.cwd>/Inbox/` first; the message then names where each is, or why it is not.
    */
-  | { type: 'send'; info: SessionInfo; lastSeq: number; spec: LaunchSpec; text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images?: ImageInput[]; requestedBy?: Requester; attachments?: AttachmentRef[] }
+  | { type: 'send'; info: SessionInfo; lastSeq: number; spec: LaunchSpec; text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images?: ImageInput[]; requestedBy?: Requester; attachments?: AttachmentRef[]; /** w9491: start a NEW conversation (the daemon drops the resume id it kept): a move to the other engine. */ fresh?: true }
   /** Read an image file (under the daemon's roots) or list the recent ones: the Screenshots gallery and inline images. */
   /** sessionId: whose image, so its own temp folder counts too (older daemons ignore it). */
   | { type: 'fs'; id: string; op: 'read'; path: string; sessionId?: string }

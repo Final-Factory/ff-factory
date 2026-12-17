@@ -86,7 +86,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
       isError: !!r.isError,
     };
   };
-  return { store, agents, call, sessions, dispatcher: () => sessions.get(agents.dispatcherId).info };
+  return { store, agents, call, sessions, pc, dispatcher: () => sessions.get(agents.dispatcherId).info };
 }
 
 const item = (id: string, by: Requester = LOTH): WorkItem => {
@@ -299,4 +299,41 @@ test("w8742: back on Auto, a worker whose model came from a default follows it (
   await until('second turns done', () => all.every((s) => s.info.status === 'idle' && replies(store, s.info.id) === 2));
   assert.deepEqual(all.map((s) => s.info.model), ['opus', 'fable']);
   assert.deepEqual(agents.modelMovesDue(), [], 'moved once; the start line does not move it again');
+});
+
+test("w9491: a worker on Gemini whose sign-in the weekly cap holds moves to Claude before its next turn, pinned or not, in a new conversation that opens with a hand-off", async (t) => {
+  const { store, agents, call, sessions, pc, dispatcher } = await setup(t);
+  store.putWork(item('w1'));
+  store.workSeq = Math.max(store.workSeq, 1);
+  const id = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Look at it.', title: 'A look', work_id: 'w1', model: 'sonnet', model_reason: 'asked: "Sonnet"' })).text);
+  const s = sessions.get(id);
+  await until('its first turn done', () => s.info.status === 'idle' && s.live && replies(store, id) === 1);
+  const sdk = s.info.sdkSessionId;
+  assert.ok(sdk);
+  // As if it ran on Gemini (the fake SDK answers either way): a person asked for that model; the daemon's record says so too.
+  s.info.model = 'gemini-4-neon';
+  (pc.daemon as unknown as { entries: Map<string, { s: { info: SessionInfo } }> }).entries.get(id)!.s.info.model = 'gemini-4-neon';
+  assert.equal(s.info.modelPinned, 'asked');
+  const move = () => (agents as unknown as { modelMove(s: unknown): string | undefined }).modelMove({ info: s.info, live: true });
+  assert.equal(move(), undefined, 'no cap hold: a pinned model stays');
+  let held: string | undefined;
+  agents.agyCapHeldFor = () => held;
+  assert.equal(move(), undefined, 'the cap free: stays');
+  held = "agy-ben: Gemini held for its owner's own use until 2026-12-20 00:00 UTC: Gemini weekly 81% used, at or over the portal's 80% cap (w9491)";
+  assert.match(move() ?? '', /Gemini is held by the portal's weekly cap/);
+  assert.equal((agents as unknown as { modelMove(s: unknown): string | undefined }).modelMove({ info: { ...s.info, status: 'running' }, live: true }), undefined, 'mid-turn: its turn ends on Gemini');
+
+  sessions.send(id, 'Carry on.', 'orchestrator');
+  await until('answered on Claude', () => s.info.model === 'opus' && s.info.status === 'idle' && replies(store, id) === 2);
+  assert.notEqual(s.info.sdkSessionId, sdk, 'a new conversation: Claude cannot resume a Gemini one');
+  const said = store.readTranscript(id).filter((e) => e.kind === 'system').map((e) => e.text).join('\n');
+  assert.match(said, /stops and starts again on another model, in a new conversation opened with a hand-off/);
+  assert.match(said, /Its process starts on opus \(was gemini-4-neon\), in a new conversation opened with a hand-off/);
+  // What the new process was handed: the scripted SDK echoes its prompt.
+  const opened = store.readTranscript(id).filter((e) => e.kind === 'result').map((e) => e.text).join('\n');
+  assert.match(opened, /Handover \(w9491\): the Google account your Gemini runs on reached the portal's weekly Gemini cap/);
+  assert.match(opened, /Carry on\./);
+  assert.ok(store.work.get('w1')!.log.some((l) => /model switch \(w8703\): worker \S+ moved from gemini-4-neon to opus: Gemini is held by the portal's weekly cap/.test(l)), store.work.get('w1')!.log.join('\n'));
+  // On Claude now: the cap has nothing more to move.
+  assert.equal(move(), undefined);
 });

@@ -27,6 +27,7 @@ import { capNotesHook } from './workerCapNotes.ts';
 import { ffuSlotBuildHook } from './ffuSlotBuildHook.ts';
 import { tmpWriteHook } from './tmpWriteFence.ts';
 import { agyQuery, isAgyEnv } from './agyQuery.ts';
+import { AGY_CAP_MOVE_WHY } from './agyCap.ts';
 
 /** A session is mid-turn: working, starting or waiting for a permission answer. Only these count toward the agent limits (w384). */
 export const MID_TURN: ReadonlySet<SessionInfo['status']> = new Set(['running', 'starting', 'waiting_permission']);
@@ -2162,7 +2163,7 @@ export class SessionManager {
     // w8934: never while background tasks run (a restart would end them); the message waits until they end.
     if (!isMidTurn(s.info) && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
-      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? 'on another model, its conversation kept' : "on its machine's FF Factory code"}: ${why}.` });
+      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? `on another model, ${model.includes(AGY_CAP_MOVE_WHY) ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}` : "on its machine's FF Factory code"}: ${why}.` });
       s.stop(false);
     }
     return why;

@@ -53,6 +53,9 @@ export const SETTABLE_KEYS = [
   'machines.cleanup.staleOutput',
   // How often every Claude account's plan usage is polled, here and by the machines' daemons (the endpoint rate-limits).
   'usagePollMinutes',
+  // w9491: the portal's cap on each Antigravity sign-in's weekly Gemini quota (server/agyCap.ts).
+  'agyCap.weeklyPercent',
+  'agyCap.staleMinutes',
   // The address machines and the outside watchdog reach this portal at (the Tailscale Funnel URL).
   'publicUrl',
   // Optional LAN-only HTTPS address offered in the offline/reconnecting banner when publicUrl is unreachable (w9248).
@@ -253,7 +256,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'placementAgentCount', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -756,6 +759,16 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === true || value === 'true') return true;
       if (value === false || value === 'false') return false;
       throw new Error("privacyGuards is true (workers get the privacy guard: no whole-desktop capture, no person's own files, no remote access; docs/privacy.md), false, or null for the default (on for every factory but Final Factory)");
+    }
+    case 'agyCap.weeklyPercent': {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0 || n > 100) throw new Error('agyCap.weeklyPercent is the share (0 to 100) of each Antigravity sign-in’s weekly Gemini quota the portal may use; 100 turns the cap off (w9491)');
+      return n;
+    }
+    case 'agyCap.staleMinutes': {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 10 || n > 720) throw new Error('agyCap.staleMinutes is a whole number of minutes from 10 to 720: a Gemini meter older than that counts as over the cap (w9491)');
+      return n;
     }
     case 'usagePollMinutes': {
       const n = Number(value);
@@ -1409,6 +1422,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'orchestrator.gemini') cfg.orchestrator = { ...cfg.orchestrator, gemini: v as string | undefined };
   else if (key === 'orchestrator.agySignIn') cfg.orchestrator = { ...cfg.orchestrator, agySignIn: v as string | undefined };
   else if (key === 'orchestrator.autoDispatch') cfg.orchestrator = { ...cfg.orchestrator, autoDispatch: v as 'off' | 'shadow' | 'live' | undefined };
+  // Live: every agy start and model pick reads it (server/agyCap.ts), and the cap's minute timer tells people of a change.
+  else if (key === 'agyCap.weeklyPercent') cfg.agyCap = { ...cfg.agyCap, weeklyPercent: v as number | undefined };
+  else if (key === 'agyCap.staleMinutes') cfg.agyCap = { ...cfg.agyCap, staleMinutes: v as number | undefined };
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
   else if (key === 'hostGuard.cleanup.everyMinutes') cfg.hostGuard.cleanup.everyMinutes = (v as number | undefined) ?? DEFAULT_CLEANUP.everyMinutes;
   else if (key === 'hostGuard.cleanup.softFreeGB') cfg.hostGuard.cleanup.softFreeGB = (v as number | undefined) ?? DEFAULT_CLEANUP.softFreeGB;

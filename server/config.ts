@@ -460,6 +460,13 @@ export interface Config {
    */
   usagePollMinutes: number;
   /**
+   * w9491 (ben: "make sure that this portal cannot use more than 80% of my weekly google usage so i have 20% for my personal
+   * use"): the share of each Antigravity sign-in's weekly Gemini quota the portal may use (weeklyPercent, default 80; 100 or
+   * more: off), the age after which an unread meter counts as over it (staleMinutes, default 60), and the sign-ins it applies
+   * to (signIns, vault entry names; absent: every one). server/agyCap.ts; docs/agy-runtime.md "The weekly cap".
+   */
+  agyCap?: import('./agyCap.ts').AgyCapConfig;
+  /**
    * Filing caps of the work ledger's automated sources (docs/orchestrators.md): requests an hour and a day per
    * requester, default 10 and 40 each. People filing through their own orchestrator are never capped.
    */
