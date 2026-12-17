@@ -142,7 +142,15 @@ export interface LabelTreeOptions {
    * only): a `fresh` walk to Low in one, a walk to Medium in one per level of the tree.
    */
   batch?: LabelBatch;
+  /**
+   * w9562: with `oneCall`, a walk to Medium done top-down inside the helper in ONE process instead of one per tree level
+   * (machine/winLabel.cs `W` command). Falls back to `batch` / `icacls` when it returns `{ ok: false }`.
+   */
+  walk?: LabelWalk;
 }
+
+/** w9562: top-down safe tree walk in one helper process; `{ ok: false }` falls back to the caller's walk. */
+export type LabelWalk = (root: string, level: 'medium' | 'low' | 'untrusted', found?: string[], odd?: string[]) => { ok: true; links: number } | { ok: false };
 
 /** One label to set: what `icacls <target> /setintegritylevel <label>` would be given. */
 export interface LabelCall {
@@ -195,6 +203,39 @@ export const helperBatch =
     } catch (e) {
       log(`slot plugins: the label helper did not run (${(e as Error).message}); icacls does the labels`);
       return false;
+    }
+  };
+
+/**
+ * w9562: a LabelWalk that hands a top-down safe tree walk (`W\t<level>\t<root>`) to the label helper `exe` in ONE process
+ * instead of spawning one process per tree level (14+ processes per slot on lothdesktop). Never throws.
+ */
+export const helperWalk =
+  (exe: string, log: (s: string) => void = () => undefined): LabelWalk =>
+  (root, level, found, odd) => {
+    if (/[\t\r\n]/.test(root)) return { ok: false };
+    try {
+      labelLaunches.helper++;
+      const r = spawnSync(exe, [], { cwd: path.dirname(exe), input: `W\t${level}\t${root}\n`, encoding: 'utf8', windowsHide: true, timeout: HELPER_MS, maxBuffer: 64 * 1024 * 1024 });
+      const lines = (r.stdout ?? '').split(/\r?\n/).filter(Boolean);
+      const last = lines[lines.length - 1] ?? '';
+      if (r.status === 0 && last.startsWith('0\t')) {
+        const links: string[] = [];
+        const odds: string[] = [];
+        for (const l of lines) {
+          if (l.startsWith('L\t')) links.push(l.slice(2));
+          else if (l.startsWith('O\t')) odds.push(l.slice(2));
+        }
+        found?.push(...links);
+        odd?.push(...odds);
+        return { ok: true, links: links.length };
+      }
+      const bad = lines.find((l) => !l.startsWith('0\t') && !l.startsWith('L\t') && !l.startsWith('O\t'));
+      log(`slot plugins: the label helper walk to ${level} failed (${bad ?? r.error?.message ?? `exit ${r.status}`}); falling back`);
+      return { ok: false };
+    } catch (e) {
+      log(`slot plugins: the label helper walk did not run (${(e as Error).message}); falling back`);
+      return { ok: false };
     }
   };
 
@@ -362,6 +403,12 @@ function labelMediumBatched(root: string, account: string | undefined, found: st
  * not fresh reads a label before each folder, and stays as it was).
  */
 export function labelTreeSync(root: string, level: 'low' | 'medium', icacls: IcaclsSync = realIcacls, account = currentAccount(), found?: string[], odd?: string[], opts: LabelTreeOptions = {}): number {
+  if (level === 'medium' && opts.oneCall && opts.walk) {
+    if (isLink(root)) throw new Error(`${root} is a junction or link; not labelled (w5703)`);
+    if (hasTrickName(root)) throw new Error(`${JSON.stringify(root)} has a name ending in a dot or a space, or a device name such as NUL; not labelled (w6380, w6452)`);
+    const w = opts.walk(root, 'medium', found, odd);
+    if (w.ok) return w.links;
+  }
   if (opts.batch && opts.oneCall) {
     if (level === 'medium') return labelMediumBatched(root, account, found, odd, opts.batch, icacls);
     if (opts.fresh) return labelLowBatched(root, account, found, odd, opts, opts.batch, icacls);
