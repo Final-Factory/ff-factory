@@ -274,8 +274,14 @@ export async function planStaleOutput(opts: {
         await take(dir, place.path, 'unity-temp', `Unity's Temp of a stopped editor (${place.id}), untouched for ${s.tempHours} h`, s.tempHours * HOUR);
       } else if (lower === 'logs' && place.kind === 'sandbox' && place.editorRunning === false) {
         for (const e of await children(dir)) {
-          if (!e.isFile()) continue;
-          await take(path.join(dir, e.name), place.path, 'old-log', `a log of a stopped editor (${place.id}), untouched for ${s.logRetentionDays} days`, s.logRetentionDays * DAY);
+          const p = path.join(dir, e.name);
+          if (e.isFile()) {
+            await take(p, place.path, 'old-log', `a log of a stopped editor (${place.id}), untouched for ${s.logRetentionDays} days`, s.logRetentionDays * DAY);
+          } else if (e.isDirectory() && !/^scene-backups-/i.test(e.name)) {
+            // w9563: old run/benchmark folders inside <sandbox>/Logs/ (e.g. BEAST slot2/Logs/w622runs, 9.55 GiB untouched for 2+ months).
+            if (await byRequest(p, place.path, 'stale-log-dir', 'log output')) continue;
+            await take(p, place.path, 'old-log-dir', `a log folder of a stopped editor (${place.id}), untouched for ${s.runRetentionDays} days`, s.runRetentionDays * DAY);
+          }
         }
       }
     }
