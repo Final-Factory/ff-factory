@@ -28,6 +28,11 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
    first (w4218): this user must be able to disable and enable its task(s), so the pass disables and enables each again at
    once. One it cannot control (a task registered from an elevated shell: Administrators own it) is not drained, said once
    in the log, and rolled once the task is registered again from a normal shell.
+   - **Install beside it first (w9520):** while the portal still runs, the target is checked out in a staging worktree
+     beside its app folder (`<app>-staging`) and gets `npm ci`, the web's `npm ci` and build there, under the time limits
+     below; the folder is removed again. An install that fails there marks the commit failed and stops the batch as a
+     failed build does, but the portal is never stopped; one that times out there is a timeout (below). It also fills
+     npm's cache, so the install after the stop (`--prefer-offline`) is quick.
    - **Drain:** `data/restart.request` with drain `auto`, as fff-update writes it on the VM: busy workers are asked to wrap up
      and the portal's own coordinators are waited for, for at most `drainMinutes` (30); after that it goes ahead and the
      sessions still busy are resumed after the restart (`resume.json`). Then a plain `restart.request`: stop now.
@@ -42,6 +47,17 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
      commit is recorded as failed on this computer and the batch stops, so the instances after it keep code that works. A
      failed commit is not tried again; the next one the lead verifies is. The tasks are enabled and started whatever the
      rollback finds; a rollback that does not answer either raises an ALERT (below).
+   - **Time limits (w9520):** every npm step (in the staging install, after the stop and in a rollback) runs at most
+     `installMinutes` (20) and is ended as hung once it has gone `stallMinutes` (8) with no output (npm runs with
+     `--loglevel=http`, a line per download) and no change in its `node_modules`, `node_modules/.bin` or `dist`. It is
+     ended with its whole process tree (taskkill /T on Windows, its process group elsewhere), and `update-all.log` says
+     `TIMEOUT` with the step, the folder, which limit and the last output lines. A timeout after the stop is rolled back
+     like a failed build, with the tasks enabled again. Either way the commit is **not** marked failed (a starved
+     computer says nothing about the commit): the instance waits `retryMinutes` (60, `deferred` in `update-all.json`)
+     before it tries the same commit again, and the batch **goes on** with the next instance. Each step's time is
+     logged, to tune the limits by. git commands are ended after 10 minutes.
+     On 2026-12-17 on BEAST, Lens Scout's web `npm ci` sat 34 minutes with its portal stopped (memory and disk starved,
+     no timeout), and Wingman behind it waited too, until an ops worker ended npm by hand.
 4. **Settings:** each instance's `config.json` is compared with its `expect` (settings a shared feature needs switched on per
    portal: `deviceApproval`, `trustProxy`, `machines.keepAgentsOnRestart`) and the differences are logged each time they
    change. The updater never edits a config.
