@@ -347,14 +347,24 @@ test('w9590: when both Claude and agyCap are held, no fallback is picked until a
   const workerInfo = { id: 'w-stopped', kind: 'worker', machineId: 'pc', model: 'opus', sdkSessionId: 'sdk-1', ranFor: 'lothsahn' } as SessionInfo;
 
   assert.equal(planOf(workerInfo), undefined, 'both providers held: no fallback');
+  assert.equal(agents.otherProviderHasRoom('claude', 'lothsahn'), false);
+  assert.equal(agents.otherProviderHasRoom('agy', 'lothsahn'), false);
 
   // agyCap lifts (40% < 80%): now fallback picks gemini-4-neon!
   env.setAgy({ weeklyPct: 40, capPct: 80 });
+  assert.equal(agents.otherProviderHasRoom('claude', 'lothsahn'), true);
+  assert.equal(agents.otherProviderHasRoom('agy', 'lothsahn'), false);
   const plan = planOf(workerInfo);
   assert.ok(plan);
   assert.equal(plan.model, 'gemini-4-neon');
   assert.equal(plan.fresh, true);
   assert.match(plan.why, /ben's Claude pool is held/);
+
+  // Flip: Claude has room, agyCap holds: otherProviderHasRoom('agy') is true!
+  env.setClaude(meter(10, 20), meter(10, 20));
+  env.setAgy({ weeklyPct: 85, capPct: 80 });
+  assert.equal(agents.otherProviderHasRoom('agy', 'lothsahn'), true);
+  assert.equal(agents.otherProviderHasRoom('claude', 'lothsahn'), false);
 });
 
 test('w9590: orchestrators and pinned dispatcher fall back to agy when Claude pool is exhausted/refused, and back to Claude on agyCap', async (t) => {

@@ -280,16 +280,17 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
 - **Where it applies.** Every worker start reads the list then (`workerForcedModel`); an Auto list that picks its first entry
   keeps the w8628 and w8703 rules (Auto, routine turns, a small start's own Sonnet). A running worker follows a list change at
   its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`) for a normal preference change,
-  **except on provider exhaustion (`w9590`, `w9491`)**: when a worker's Claude pool cannot serve workers (held, retired,
-  exhausted, refused, or no token) and its pool's Antigravity sign-in has room, both new starts (`startWorker`) and stopped
-  worker resumes (`claudePoolPlan`) move to the person's model-list Gemini entry (or default `gemini-4-neon`) in a new
-  conversation opened with a transcript hand-off (`Handover (w9590)`), logged via `modelSwitches` and the request's ledger log.
-  Live idle Claude workers are left alone under a 5-hour hold so their warm prompt cache is not discarded; once a worker moves
-  to the fallback provider, it stays there when Claude frees up (no context-losing bounce). Requests already Blocked on a held
-  Claude pool's usage gate also wake up once that pool's Antigravity sign-in has room (`ownerPoolServes`). The reverse
-  direction is symmetric: new Gemini starts (`startWorker`), live idle and stopped Gemini workers (`agyCapPlan`) move to
-  Claude when `agyCap` holds (`w9491`), when Neon's 5-hour or weekly quota hits 100% (`w9590`), or when an errored Gemini
-  worker resumes after a runtime quota error (`RESOURCE_EXHAUSTED` / rate limit) before the next poll refresh. A coordinator takes its Chat or
+  **except on provider exhaustion (`w9590`, `w9491`)**: cross-provider fallback is general across all configured providers
+  (`MODEL_ENGINES` via `Agents.providerOf` / `pickFallbackModel` / `providerFallbackPlan`, with no fixed pairing). Whenever a
+  worker's current provider cannot serve it (e.g. Claude pool held/retired/exhausted/refused/empty, `agyCap` 80% weekly cap,
+  Neon 5-hour or weekly 100% quota, or an errored Gemini worker resuming after a runtime `RESOURCE_EXHAUSTED`/rate-limit error
+  before the next poll refresh), both new starts (`startWorker`) and resumes/idle moves (`providerFallbackPlan`) move to the
+  next configured provider with capacity (the person's model list first, else the first other configured provider with room)
+  in a new conversation opened with a transcript hand-off (`Handover (w9590)` or `Handover (w9491)`), logged via
+  `modelSwitches` and the request's ledger log. Live idle Claude workers are left alone under a 5-hour hold so their warm
+  prompt cache is not discarded; once a worker moves to a fallback provider, it stays there when the original provider frees
+  up (no context-losing bounce). Requests already Blocked on a held Claude pool's usage gate also wake up once any other
+  configured provider has room (`ownerPoolServes` -> `otherProviderHasRoom`). A coordinator takes its Chat or
   Dispatcher pick at its next turn (`chatForcedModel`), moves between Claude and agy between turns (`coordinatorGemini`,
   `applyAccountConfig`), and falls back to agy in `orchestratorEnv` if its Claude pool is completely exhausted/refused even on
   a Claude-only list (`w9590`). An ops job takes the Workers list's Claude pick (`opsModelFor`).

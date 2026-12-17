@@ -53,7 +53,7 @@ import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiChoiceOf, geminiModelIdOf, withModelPref } from './modelPrefs.ts';
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
-import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
+import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_ENGINES, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelEngine, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
 import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
@@ -3732,32 +3732,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const modelPerson = this.modelPersonFor(req.workId, req.requestedBy?.userId);
     const forced = req.modelPinned === 'auto' ? undefined : this.workerForcedModel(modelPerson, !!req.small);
     let model = req.model || forced || autoWorkerModel(this.cfg);
-    // w9590: symmetric cross-provider fallback for new workers: if the chosen provider is unavailable (Claude pool
-    // held/refused/used up, or Gemini/Neon held by agyCap or 5h/weekly quota) and the other provider has room, start there.
+    // w9590: general any-provider -> any-provider fallback for new workers: if the chosen provider cannot serve a worker
+    // right now (pool held/refused/used up, weekly cap, 5h/weekly quota) and any other configured provider has room, start there.
     let providerFallbackNote: string | undefined;
-    if (engineOf(model) === 'claude') {
-      const claude = this.claudePool(modelPerson, false, { worker: true });
-      if (claude.out) {
-        const fb = this.claudeFallbackGemini(modelPerson, !!req.small);
-        if (fb) {
-          providerFallbackNote = `provider fallback (w9590): new worker for ${req.workId ?? title} moved from ${model} to ${fb}: ${claude.out}`;
-          console.log(providerFallbackNote);
-          model = fb;
-        }
-      }
-    } else if (engineOf(model) === 'agy') {
-      let agyOut: string | undefined;
-      try {
-        agyOut = this.agyCapHeldFor?.(modelPerson);
-      } catch {
-        agyOut = undefined;
-      }
-      agyOut ??= this.gemini({ person: modelPerson }).out;
-      if (agyOut && !this.claudePool(modelPerson, false, { worker: true }).out) {
-        const fb = this.claudeFallbackModel(modelPerson, !!req.small);
-        providerFallbackNote = `provider fallback (w9590): new worker for ${req.workId ?? title} moved from ${model} to ${fb}: ${agyOut}`;
+    const fromEngine = engineOf(model);
+    const out = this.providerOf(fromEngine)?.workerOut(modelPerson, { live: false });
+    if (out) {
+      const fb = this.pickFallbackModel(fromEngine, modelPerson, !!req.small, { allowHeldTarget: out.cap });
+      if (fb) {
+        providerFallbackNote = `provider fallback (w9590): new worker for ${req.workId ?? title} moved from ${model} to ${fb.model}: ${out.why}`;
         console.log(providerFallbackNote);
-        model = fb;
+        model = fb.model;
       }
     }
     // A person's own start from the dashboard naming another model than the form's preselected one (their default): asked.
@@ -4394,10 +4379,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   private modelPlan(i: SessionInfo, inHand?: WorkItem[], opts?: { live?: boolean }): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true; handOffOpening?: string } | undefined {
     if (i.kind !== 'worker' || !i.machineId) return undefined;
-    const cap = this.agyCapPlan(i, inHand, opts);
-    if (cap) return cap;
-    const claudeFb = this.claudePoolPlan(i, inHand, opts);
-    if (claudeFb) return claudeFb;
+    const fb = this.providerFallbackPlan(i, inHand, opts);
+    if (fb) return fb;
     if (i.modelPinned) return undefined;
     // Nobody has a default model and nothing was forced on it: no reason to read the ledger (every send asks this). A worker
     // off the default model may have been put there by a default before modelAuto was kept (w8742): its start line says.
@@ -4434,82 +4417,40 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   agyCapHeldFor?: (person: string | undefined) => string | undefined;
 
   /**
-   * w9491, w9590: a worker on Gemini whose sign-in the weekly cap holds (or, for a stopped worker resuming, whose Gemini
-   * quota is exhausted / sign-in unavailable) starts its next process on Claude (its person's Claude pick, else the Claude
-   * model Auto starts workers on), pinned to a model by a person or not. Its agy conversation cannot be resumed by Claude
-   * Code (w9304), so the new process starts a NEW conversation with a hand-off (`fresh`, machines.ts). Asked at every start
-   * of its process (MachineManager.dispatchSend) and before a message to it (modelMove): for the weekly cap the turn
-   * running when the cap engages ends on Gemini, and the next one is on Claude.
+   * w9491, w9590: general any-provider -> any-provider fallback for workers (stopped resumes and, when a provider's
+   * limit is hard like agyCap or 100% quota, live idle workers too). Checks the worker's current provider via the
+   * configured provider registry (`providers()`), and if it cannot serve a worker, moves to the next configured provider
+   * with room (person's model list first, then any other configured provider with capacity) in a new conversation opened
+   * with a structured hand-off (`fresh`, machines.ts). Once on the fallback provider, the worker stays there when the
+   * original provider frees up (no context-losing bounce).
    */
-  private agyCapPlan(i: SessionInfo, inHand?: WorkItem[], opts?: { live?: boolean }): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true; handOffOpening?: string } | undefined {
-    if (!i.model || engineOf(i.model) !== 'agy') return undefined;
-    const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
-    const w = hand[0] ?? this.store.work.get(this.startingFor.get(i.id) ?? '');
-    const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
-    let held: string | undefined;
-    if (this.agyCapHeldFor) {
-      try {
-        held = this.agyCapHeldFor(person);
-      } catch {
-        held = undefined;
-      }
-    }
-    if (held) {
-      const model = this.claudeFallbackModel(person, i.modelList === 'small');
-      return { model, auto: false, why: `${AGY_CAP_MOVE_WHY} (${clip(held, 160)})`, ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id), ...(i.sdkSessionId ? { fresh: true as const } : {}) };
-    }
-    // w9590: symmetric Neon/agy -> Claude fallback when Gemini is unavailable (5-hour or weekly quota at 100%, or sign-in
-    // unavailable) for both live idle and stopped workers, or when a stopped/errored agy worker just hit a runtime quota
-    // error (e.g. RESOURCE_EXHAUSTED before the next agy usage poll), provided Claude has room.
-    const gem = this.gemini({ person });
-    const runtimeQuotaOut = !opts?.live && i.status === 'error' && /resource_exhausted|quota|rate.?limit|usage.?limit|\b429\b|exhausted/i.test(i.statusDetail ?? '')
-      ? `Gemini turn failed on quota/limit (${clip((i.statusDetail ?? '').replace(/\s+/g, ' '), 120)})`
-      : undefined;
-    const agyWhy = gem.out ?? runtimeQuotaOut;
-    if (agyWhy && !this.claudePool(person, false, { worker: true }).out) {
-      const model = this.claudeFallbackModel(person, i.modelList === 'small');
-      return {
-        model,
-        auto: false,
-        why: `Gemini is unavailable (${clip(agyWhy, 160)}) (w9590)`,
-        ...(person ? { owner: person } : {}),
-        requests: hand.map((x) => x.id),
-        ...(i.sdkSessionId ? { fresh: true as const } : {}),
-        handOffOpening: `[FF Factory] Handover (w9590): Gemini is unavailable (${clip(agyWhy, 160)}), so your process now runs on Claude (${model}), which cannot resume a Gemini conversation`,
-      };
-    }
-    return undefined;
-  }
-
-  /**
-   * w9590: a stopped (or newly starting) worker on Claude whose person's Claude pool cannot serve workers (held, retired,
-   * exhausted, refused, or no token) moves to an Antigravity/Gemini model with room instead of parking on the pool's usage
-   * limit. Live idle Claude workers are left alone until `accountMove`/`tokenStop` stops them (a 5-hour hold does not kill
-   * a running conversation's prompt cache). Once on Gemini, the worker stays there until done (or agyCap moves it back).
-   */
-  private claudePoolPlan(i: SessionInfo, inHand?: WorkItem[], opts?: { live?: boolean }): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true; handOffOpening?: string } | undefined {
-    if (opts?.live) return undefined;
+  private providerFallbackPlan(i: SessionInfo, inHand?: WorkItem[], opts?: { live?: boolean }): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true; handOffOpening?: string } | undefined {
     const cur = i.model ?? autoWorkerModel(this.cfg);
-    if (engineOf(cur) !== 'claude') return undefined;
+    const fromEngine = engineOf(cur);
+    const fromProvider = this.providerOf(fromEngine);
+    if (!fromProvider) return undefined;
     const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
     const first = hand.length ? undefined : this.store.work.get(this.startingFor.get(i.id) ?? '');
     const starting = first && isOpen(first) && !first.movedOff?.[i.id] ? first : undefined;
     const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
     const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
-    if (!person) return undefined;
-    const claude = this.claudePool(person, false, { worker: true });
-    if (!claude.out) return undefined;
-    const model = this.claudeFallbackGemini(person, i.modelList === 'small');
-    if (!model) return undefined;
-    const why = `${clip(claude.out, 160)} (w9590)`;
+    const out = fromProvider.workerOut(person, { live: opts?.live, info: i });
+    if (!out) return undefined;
+    const picked = this.pickFallbackModel(fromEngine, person, i.modelList === 'small', { allowHeldTarget: out.cap });
+    if (!picked) return undefined;
+    const toProvider = this.providerOf(picked.engine);
+    const why = out.cap ? out.why : `${clip(out.why, 160)} (w9590)`;
+    const handOffOpening = out.cap
+      ? undefined
+      : `[FF Factory] Handover (w9590): ${clip(out.why, 160)}, so your process now runs on ${picked.model} (${toProvider?.label ?? picked.engine}), which cannot resume a ${fromProvider.label} conversation`;
     return {
-      model,
+      model: picked.model,
       auto: false,
       why,
-      owner: person,
+      ...(person ? { owner: person } : {}),
       requests: hand.map((x) => x.id),
       ...(i.sdkSessionId ? { fresh: true as const } : {}),
-      handOffOpening: `[FF Factory] Handover (w9590): ${clip(claude.out, 160)}, so your process now runs on ${model} (the Antigravity CLI), which cannot resume a Claude conversation`,
+      ...(handOffOpening ? { handOffOpening } : {}),
     };
   }
 
@@ -4894,20 +4835,104 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return {};
   }
 
-  /** w9590: pick a Gemini fallback model for a Claude worker when its Claude pool is unavailable: person's model list first, then default Gemini if their pool has a usable Antigravity sign-in. */
-  private claudeFallbackGemini(person: string | undefined, small: boolean): string | undefined {
-    if (!person) return undefined;
-    const r = this.resolveModels(small ? 'small' : 'worker', person);
-    if (!r.none && r.engine === 'agy') return r.model;
-    if (this.gemini({ person }).out) return undefined;
-    return geminiModelIdOf(this.store.settings.geminiModel, person) ?? 'gemini-4-neon';
+  /**
+   * w9590: configured provider adapters for general any-provider -> any-provider fallback (iterated over MODEL_ENGINES
+   * with no hardcoded direction or fixed pairing). Each provider reports whether it can serve a worker right now and its
+   * default model when a person's model list names none for that provider.
+   */
+  private providerOf(engine: ModelEngine): {
+    engine: ModelEngine;
+    label: string;
+    workerOut: (person: string | undefined, opts: { live?: boolean; ownPool?: boolean; info?: SessionInfo }) => { why: string; cap?: boolean } | undefined;
+    defaultModel: (person: string | undefined, small: boolean) => string;
+  } | undefined {
+    switch (engine) {
+      case 'claude':
+        return {
+          engine: 'claude',
+          label: 'Claude',
+          workerOut: (person, opts) => {
+            // Live idle Claude workers keep their warm prompt cache under a 5-hour hold; accountMove/tokenStop stops
+            // them if their token is retired/exhausted/refused, after which they resume as !live.
+            if (opts.live || !person) return undefined;
+            const st = this.claudePool(person, !!opts.ownPool, { worker: true });
+            return st.out ? { why: st.out } : undefined;
+          },
+          defaultModel: (_person, small) => {
+            if (small) return 'sonnet';
+            const auto = autoWorkerModel(this.cfg);
+            return engineOf(auto) === 'claude' ? auto : this.cfg.orchestrator.model || 'opus';
+          },
+        };
+      case 'agy':
+        return {
+          engine: 'agy',
+          label: 'Antigravity CLI',
+          workerOut: (person, opts) => {
+            let held: string | undefined;
+            if (this.agyCapHeldFor) {
+              try {
+                held = this.agyCapHeldFor(person);
+              } catch {
+                held = undefined;
+              }
+            }
+            if (held) return { why: `${AGY_CAP_MOVE_WHY} (${clip(held, 160)})`, cap: true };
+            const gem = this.gemini({ person, ownPool: opts.ownPool });
+            if (gem.out) return { why: `Gemini is unavailable (${clip(gem.out, 160)})` };
+            if (!opts.live && opts.info?.status === 'error' && /resource_exhausted|quota|rate.?limit|usage.?limit|\b429\b|exhausted/i.test(opts.info.statusDetail ?? '')) {
+              return { why: `Gemini is unavailable (Gemini turn failed on quota/limit: ${clip((opts.info.statusDetail ?? '').replace(/\s+/g, ' '), 120)})` };
+            }
+            return undefined;
+          },
+          defaultModel: (person) => geminiModelIdOf(this.store.settings.geminiModel, person) ?? 'gemini-4-neon',
+        };
+    }
   }
 
-  /** w9491, w9590: pick a Claude fallback model for a Gemini worker: person's model list first, else Auto's Claude worker model. */
-  private claudeFallbackModel(person: string | undefined, small: boolean): string {
-    const pick = this.workerForcedModel(person, small);
-    const auto = autoWorkerModel(this.cfg);
-    return pick && engineOf(pick) === 'claude' ? pick : engineOf(auto) === 'claude' ? auto : this.cfg.orchestrator.model || 'opus';
+  /**
+   * w9590: pick a fallback model on any configured provider other than `fromEngine` that has capacity for a worker:
+   * 1. Person's own model list first (`resolveModels`), which ranks across all available providers by quota score / tier order.
+   * 2. Otherwise, iterate every other configured provider in `MODEL_ENGINES`, taking the first with worker capacity
+   *    (using a model of that engine from the person's list if present, else that provider's default model).
+   * 3. When `allowHeldTarget` is true (e.g. a hard personal-use cap like agyCap), still move off the capped provider to
+   *    the first other configured provider so the cap is never exceeded.
+   */
+  private pickFallbackModel(fromEngine: ModelEngine, person: string | undefined, small: boolean, opts: { allowHeldTarget?: boolean } = {}): { model: string; engine: ModelEngine } | undefined {
+    const kind = small ? 'small' : 'worker';
+    if (person) {
+      const r = this.resolveModels(kind, person);
+      if (!r.none && r.engine !== fromEngine) return { model: r.model, engine: r.engine };
+    }
+    const listed = person ? tierModels(this.modelList(kind, person).tiers) : [];
+    const others = MODEL_ENGINES.filter((e) => e !== fromEngine);
+    for (const eng of others) {
+      const p = this.providerOf(eng);
+      if (!p) continue;
+      if (!p.workerOut(person, { live: false })) {
+        const model = listed.find((m) => engineOf(m) === eng) ?? p.defaultModel(person, small);
+        return { model, engine: eng };
+      }
+    }
+    if (opts.allowHeldTarget) {
+      for (const eng of others) {
+        const p = this.providerOf(eng);
+        if (!p) continue;
+        const model = listed.find((m) => engineOf(m) === eng) ?? p.defaultModel(person, small);
+        return { model, engine: eng };
+      }
+    }
+    return undefined;
+  }
+
+  /** w9590: whether any configured provider other than `fromEngine` currently has worker capacity for `person`. */
+  otherProviderHasRoom(fromEngine: ModelEngine, person: string | undefined, opts: { ownPool?: boolean } = {}): boolean {
+    for (const eng of MODEL_ENGINES) {
+      if (eng === fromEngine) continue;
+      const p = this.providerOf(eng);
+      if (p && !p.workerOut(person, { live: false, ownPool: opts.ownPool })) return true;
+    }
+    return false;
   }
 
   /**
