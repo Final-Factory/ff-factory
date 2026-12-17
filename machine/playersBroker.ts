@@ -7,7 +7,7 @@
  * - `players/install` {player, sha?, peer?}: the daemon copies the build into the caller's own slot, a block clone where the
  *   disk has one and never a hard link (a hard link would share the file, and on Windows its label, with the worker's
  *   build), and writes slot.json as player_slots.py does. A slot already holding the same build is kept.
- * - `players/launch` {peer?, args, config?, share?}: the daemon starts the slot's player, fenced as its timed runs are
+ * - `players/launch` {peer?, args, config?, share?, mute?}: the daemon starts the slot's player, fenced as its timed runs are
  *   (machine/playerFence.ts; on Windows through the Low node copy, so the player runs Low and the worker can end it), with
  *   no credential in its environment, and writes the lease with the caller's session. Answers the pid.
  * - `players/release` {lease}: the caller's own lease goes. `players/status`: the caller's slots.
@@ -73,6 +73,11 @@ export interface BrokerLaunch {
   session: string;
   /** The folder of its -logFile, when that lies in the caller's own temp folder: the player writes its log there. */
   logDir?: string;
+  /**
+   * w9351: the caller's FF_MUTE, as true or false (body `mute`). Absent: muted (w9328). false lets a worker that runs with
+   * FF_MUTE=0 hear the player it starts, as its own direct launches do.
+   */
+  mute?: boolean;
 }
 
 export interface PlayersBrokerDeps {
@@ -591,6 +596,8 @@ export function playersRpcHandlers(
           );
         if (b.share !== undefined && typeof b.share !== "boolean")
           throw refuse(400, "players/launch: share is true or false");
+        if (b.mute !== undefined && typeof b.mute !== "boolean")
+          throw refuse(400, "players/launch: mute is true or false");
         // L1: one running player per slot (it shares the slot's automation config and status file).
         const running = await liveLeases(slot.dir);
         const pids = () => running.map((l) => l.pid).join(", ");
@@ -646,6 +653,7 @@ export function playersRpcHandlers(
           sandbox: slot.sandbox,
           session: c.session,
           ...logDirOf(args as string[], ownTemp(c)),
+          ...(b.mute === false ? { mute: false } : {}),
         });
         if ("refused" in r) throw refuse(503, `players/launch: ${r.refused}`);
         const t = now();

@@ -125,7 +125,7 @@ import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { CleanupRunner, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, ffuFirstSweepModeLine, ffuSlotBusyNow, ffuSlotLowModeLine, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuSlotBusyNow, ffuSlotLowModeLine, mergePlans, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
@@ -208,6 +208,7 @@ import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type Gh
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
+import { CiRunnerScale, readPlanFile, runnerAgentName, runnerFolders, writePlanFile } from './ciRunnerScale.ts';
 import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEveryMs, noCiRunnersWhy } from './noCiRunners.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
@@ -531,6 +532,8 @@ export interface DaemonConfig {
    * runner_target_cap`; read once at the daemon's start and said in its start line.
    */
   runnerTargetMode?: 'off' | 'warn' | 'on';
+  /** w9544: dead-leftover rules (ParrelSync clones, stray slot cargo targets, old cicd/builds): 'off', 'warn', or 'on'. */
+  deadLeftoversMode?: 'off' | 'warn' | 'on';
   /**
    * w5863, w5899: the path fence (machine/pathFence.ts, docs/worker-fence.md "The agents' PATH folders"): "on" (the default
    * when unset) puts the unity-slot shims on every agent's PATH in <root>/tools-medium/shims, which fenced workers cannot
@@ -1087,6 +1090,8 @@ export class Daemon {
   /** w8814: the seeding of the one shared cargo home (ffuCacheShare), a take at a time. */
   private sharedCargoSeed: Promise<string> = Promise.resolve('');
   readonly loadGate: LoadGate;
+  /** w9551: the ci_runners setting's plan on this machine's CI runners (machine/ciRunnerScale.ts); only on the parent daemon of a real machine. */
+  private ciRunnerScale?: CiRunnerScale;
   readonly runnerUnits: RunnerUnits;
   /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
   private compileEnv: () => [string, string][] = () => [];
@@ -1594,6 +1599,8 @@ export class Daemon {
             execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 120_000, windowsHide: true }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
           ),
         log: (line) => log(line),
+        // w9551: the ci_runners setting's plan, once the portal sent one, in place of the allow list in the code
+        plan: () => this.ciRunnerScale?.plan(),
       });
     }
     const unityHands = realUnityDeps(platform);
@@ -1773,6 +1780,7 @@ export class Daemon {
     log(ffuFirstSweepModeLine(cfg));
     log(ffuSlotLowModeLine(cfg));
     log(runnerTargetModeLine(cfg));
+    log(deadLeftoversModeLine(cfg));
     // w8544: the daemon's own brokered takes inherit it from here; agents get it in their environment (agentEnv).
     process.env[TAKE_SWEEP_VAR] = takeSweepModeOf(cfg);
     log(takeSweepModeLine(cfg));
@@ -1855,6 +1863,41 @@ export class Daemon {
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
+    // w9551: the ci_runners setting (machine/ciRunnerScale.ts): before the load gate, which drains the runners it scales down
+    const winStart =
+      real && process.platform === 'win32'
+        ? async (root: string) => {
+            const r = await new Promise<{ code: number; out: string; err: string }>((resolve) =>
+              execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(root)], { timeout: 60_000 }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
+            );
+            if (r.code !== 0) throw new Error((r.err || r.out || `exit ${r.code}`).trim());
+            return r.out.trim() || 'started';
+          }
+        : undefined;
+    if (machineReal && cfg.root) {
+      const root = cfg.root;
+      this.ciRunnerScale = new CiRunnerScale({
+        root,
+        census: async () => runnerCensus(await pd.procs()),
+        gate: () => this.loadGate.state(),
+        timedPaused: () => new Set(this.benchRunners.paused().map((p) => p.pid)),
+        folders: () => runnerFolders(root),
+        agentName: (dir) => runnerAgentName(dir),
+        exists: (file) => fs.existsSync(file),
+        ...(winStart ? { start: winStart } : {}),
+        noStart: () => {
+          const noCi = noCiRunnersWhy(cfg.id);
+          if (noCi) return `this machine's own look starts its runners (${noCi})`;
+          if (this.loadGate.state().hold) return 'a hold is on';
+          if (this.benchRunners.paused().length) return 'a timed run has the runners paused';
+          return undefined;
+        },
+        read: () => readPlanFile(root, log),
+        write: (text) => writePlanFile(root, text),
+        log: (line) => log(line),
+        now: () => Date.now(),
+      });
+    }
     this.loadGate = new LoadGate({
       settings: machineReal ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
       procs: machineReal ? () => pd.procs() : async () => [],
@@ -1868,18 +1911,19 @@ export class Daemon {
       // w5916: a person's hold drains every runner but an operations runner, and leaves a turn's paused ones to the turn
       opsRunner: (root) => real && isOpsRunner(root),
       othersPaused: () => new Set(this.benchRunners.paused().map((p) => p.pid)),
-      ...(real && process.platform === 'win32'
+      // w9551: the runners the ci_runners setting scaled down drain like a hold's
+      scaledOff: (root) => !!this.ciRunnerScale?.scaledOff(root),
+      scaledAny: () => !!this.ciRunnerScale?.scaledAny(),
+      ...(winStart
         ? {
             start: async (root: string) => {
               // w8413: a machine that runs no CI runner starts none after a hold either (an answer, not a throw: a throw keeps
               // the root and tries it again at every look)
               const noCi = noCiRunnersWhy(cfg.id);
               if (noCi) return `not started: this machine runs no CI runner (${noCi})`;
-              const r = await new Promise<{ code: number; out: string; err: string }>((resolve) =>
-                execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(root)], { timeout: 60_000 }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
-              );
-              if (r.code !== 0) throw new Error((r.err || r.out || `exit ${r.code}`).trim());
-              return r.out.trim() || 'started';
+              // w9551: nor one the ci_runners setting scaled down
+              if (this.ciRunnerScale?.scaledOff(root)) return 'not started: the ci_runners setting scaled it down (w9551)';
+              return winStart(root);
             },
           }
         : {}),
@@ -2554,6 +2598,7 @@ export class Daemon {
                 closed: this.closedSessionDirs(),
                 ffuSized: this.ffuSized,
                 repoCache,
+                settings: runnerFirstSettings(this.cfg),
               }),
             ),
           // w6044: the released ffu slots' targets taken first, before the slow steps a restart cuts off.
@@ -2630,7 +2675,7 @@ export class Daemon {
         return { mode: so.ffuBusyRetry, staleMode: so.mode, everyMinutes: this.cleanupSettings.everyMinutes || 60, retryMinutes: so.ffuBusyRetryMinutes };
       },
       plan: async (slots) => {
-        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-busy-retry', slots, ffuSized: this.ffuSized });
+        const p = await planInstallLeftovers({ root: this.cfg.root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await this.procs().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-busy-retry', slots, ffuSized: this.ffuSized, settings: runnerFirstSettings(this.cfg) });
         return { ...p, items: fenceToRoot(p.items, roots).inside };
       },
       remove: (items) => runCleanup(items, this.cleanupGuard(), this.cleanupBusyNow()),
@@ -3637,6 +3682,8 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer loadGate.tick', () => void this.loadGate.tick().then(() => this.sendRunnerHold())), 5_000));
     this.timers.push(setInterval(loopLabel('timer runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     this.timers.push(setInterval(loopLabel('timer machineConfig', () => this.sendMachineConfig()), 60_000));
+    // w9551: the ci_runners setting's look: what it scales down, what it starts, and each runner's state to the portal
+    if (this.ciRunnerScale) this.timers.push(setInterval(loopLabel('timer ciRunnerScale.tick', () => void this.sendCiRunners()), 15_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
     // w8413: a machine that runs no CI runner sets aside and ends what it finds, 5 s after the start, then every 10 minutes
     // (every 2 where some runners are allowed all the same, w9541)
@@ -4249,6 +4296,22 @@ export class Daemon {
     if (key === this.runnerHoldKey || this.ws?.readyState !== WebSocket.OPEN) return;
     this.runnerHoldKey = key;
     this.send({ type: 'runner_hold', report });
+  }
+
+  /** The last ci_runners report sent on this link (w9551), without its time, so it goes only when it changes. */
+  private ciRunnersKey?: string;
+
+  /** w9551: look at the CI runners (machine/ciRunnerScale.ts) and tell the portal their state when it changed. */
+  async sendCiRunners() {
+    const report = await this.ciRunnerScale?.tick().catch((e: unknown) => {
+      log(`ci runners: the look failed: ${(e as Error).message}`);
+      return undefined;
+    });
+    if (!report || this.ws?.readyState !== WebSocket.OPEN) return;
+    const key = JSON.stringify({ ...report, at: '' });
+    if (key === this.ciRunnersKey) return;
+    this.ciRunnersKey = key;
+    this.send({ type: 'ci_runners', report });
   }
 
   /** w6792: the heartbeat the supervisor reads (Windows), and the supervisor's self-reboot file to the portal when it changed. */
@@ -8125,6 +8188,11 @@ export class Daemon {
         this.pause.setActivity(msg.config);
         return;
       }
+      case 'ci_runner_plan':
+        // w9551: the ci_runners setting's plan: which runners run and which drain; the look applies it and reports at once
+        this.ciRunnerScale?.setPlan(msg.plan);
+        void this.sendCiRunners();
+        return;
       case 'runner_hold':
         // w5916: a person's hold on this machine (placement.hold or a drain): its CI runners drain, and start again on the lift
         void this.loadGate.setHold(typeof msg.why === 'string' && msg.why.trim() ? msg.why.trim() : undefined).then(() => this.sendRunnerHold());
@@ -8322,6 +8390,9 @@ export class Daemon {
         // w5916: what a hold does to the runners, again for this link (the portal sends its hold after the welcome)
         this.runnerHoldKey = undefined;
         this.sendRunnerHold();
+        // w9551: the CI runners' state, again for this link
+        this.ciRunnersKey = undefined;
+        void this.sendCiRunners();
         // A portal from before protocol 5 sends no pool settings: keep daemon.json's. So does a worker root install
         // (w513) whose record has no pool yet (an enrollment, never deployed from the portal): its hello tells it.
         if (msg.sandboxes !== undefined && !(msg.sandboxes === null && this.cfg.root)) {

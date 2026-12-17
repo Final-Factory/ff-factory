@@ -12,8 +12,8 @@ import { tmpDir } from './testTmp.ts';
 
 const MAT = (color: string) => `%YAML 1.1\nMaterial:\n  m_Name: Tier1Body\n  m_SavedProperties:\n    m_Colors:\n    - _ColorBR: {r: ${color}, g: 0.2, b: 0.2, a: 1}\n`;
 
-function worktree() {
-  const dir = tmpDir('w2255-');
+function worktree(t?: { after: (fn: () => void) => void }) {
+  const dir = tmpDir('w2255-', t);
   const git = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
   git('init', '-q');
   git('config', 'user.email', 'test@example.com');
@@ -34,8 +34,8 @@ function worktree() {
   return { dir, git, write, read };
 }
 
-test('w2255: the .mat files an idle close wrote go back; what it wrote is kept in Logs, other files stay', async () => {
-  const w = worktree();
+test('w2255: the .mat files an idle close wrote go back; what it wrote is kept in Logs, other files stay', async (t) => {
+  const w = worktree(t);
   // Before the close: a Keep the person pressed (uncommitted), and the worker's own uncommitted script.
   w.write('Assets/Materials/Kept.mat', MAT('0.42'));
   w.write('Assets/Scripts/Thing.cs', 'class Thing { int x; }\n');
@@ -63,8 +63,8 @@ test('w2255: the .mat files an idle close wrote go back; what it wrote is kept i
   assert.deepEqual(w.git('status', '--porcelain').split('\n').filter(Boolean), [' M Assets/Materials/Kept.mat', ' M Assets/Scripts/Thing.cs']);
 });
 
-test('w2255: a close that wrote no .mat changes nothing and says nothing', async () => {
-  const w = worktree();
+test('w2255: a close that wrote no .mat changes nothing and says nothing', async (t) => {
+  const w = worktree(t);
   w.write('Assets/Materials/Kept.mat', MAT('0.42'));
   const before = await snapshotMats(w.dir);
   assert.equal(await putBackMats(w.dir, before, new Date()), undefined);
@@ -72,8 +72,8 @@ test('w2255: a close that wrote no .mat changes nothing and says nothing', async
   assert.equal(fs.existsSync(path.join(w.dir, 'Logs')), false);
 });
 
-test('w2255: no git there: says so, never throws', async () => {
-  const dir = tmpDir('w2255-nogit-');
+test('w2255: no git there: says so, never throws', async (t) => {
+  const dir = tmpDir('w2255-nogit-', t);
   const text = await putBackMats(path.join(dir, 'missing'), new Map(), new Date());
   assert.match(text ?? '', /^could not read git status to put back the \.mat files the close wrote/);
 });

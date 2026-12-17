@@ -28,11 +28,13 @@ const BASICS = ['HOME', 'PATH', 'USER', 'USERPROFILE', 'SystemRoot', 'SYSTEMROOT
  * slotCacheEnv), replaces the daemon's machine-wide one. Without it the player wrote its determinism reports to
  * `<root>/cache/determinism-audit` while the sandbox's audit scripts read `<root>/cache/slots/<sandbox>/determinism-audit`,
  * and every run_*_audit.sh exited 3 with "missing report(s)" (w8288, LothDesktop slot3).
+ *
+ * FF_MUTE is '1' (w9328: agent runs play no sound) unless the caller asked `mute: false` (w9351: its own FF_MUTE=0), then '0'.
  */
 export function brokerPlayerEnv(base: NodeJS.ProcessEnv, l: BrokerLaunch, reads: boolean | undefined, platform: NodeJS.Platform = process.platform, auditDir?: string): Record<string, string> {
   const pick = (names: string[]) => Object.fromEntries(names.filter((n) => typeof base[n] === 'string').map((n) => [n, base[n] as string]));
   const home = playerHomeEnv(base, reads, platform);
-  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), auditDir ? { FF_DETERMINISM_AUDIT_DIR: auditDir } : undefined, home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1', FF_MUTE: '1' }).env;
+  return fencedEditorEnv(base, pick(BASICS), pick(PLAYER_DISPLAY_ENV), systemTempEnv(base), sandboxGameDataEnv(base, l.sandbox), auditDir ? { FF_DETERMINISM_AUDIT_DIR: auditDir } : undefined, home, playerTempEnv(base, platform), { FF_SESSION_ID: l.session, FF_SANDBOX_ID: l.sandbox, FF_PLAYER_BROKER: '1', FF_MUTE: l.mute === false ? '0' : '1' }).env;
 }
 
 export interface BrokerLauncherDeps {

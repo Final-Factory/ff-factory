@@ -236,7 +236,10 @@ export async function planStaleOutput(opts: {
       const lower = d.name.toLowerCase();
       if (lower === 'builds') {
         // Builds/ (any case: on Windows and macOS builds/ is the same folder): a worker's builds and scratch.
+        // w9544: Builds/cache and Builds/bench* are owned by installLeftovers (keepNewest / bench-build); skipping them here
+        // avoids listing them as "not attributable to a request or a commit" and timing out a 60 s size walk on every pass.
         for (const e of await children(dir)) {
+          if (e.isDirectory() && (e.name.toLowerCase() === 'cache' || /^bench/i.test(e.name))) continue;
           const p = path.join(dir, e.name);
           if (await byRequest(p, place.path, 'stale-build', 'build output')) continue;
           if (e.isDirectory() && SHA_BUILD.test(e.name)) {
@@ -248,6 +251,7 @@ export async function planStaleOutput(opts: {
         }
       } else if (lower === '.nightly-builds') {
         for (const e of await children(dir)) {
+          if (e.isDirectory() && /^(cache|clips|shots)$/i.test(e.name)) continue;
           const p = path.join(dir, e.name);
           if (e.isDirectory() && SHA_BUILD.test(e.name)) {
             await take(p, place.path, 'commit-build', `a player build of commit ${e.name.slice(0, 12)} (rebuildable), untouched for ${s.shaBuildDays} day(s)`, Math.max(s.shaBuildDays * DAY, s.untouchedHours * HOUR));
