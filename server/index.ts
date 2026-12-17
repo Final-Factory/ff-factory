@@ -132,11 +132,11 @@ import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
 import { portalAddresses, portalPublicKey, portalSshMessage, portalSshMode, portalSshUnused, tailnetAddress, tailnetAddresses } from './machineSsh.ts';
 import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
-import { JOIN_PATHS, JOIN_PUBLIC_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
+import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
 import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
 import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
-import { directTailnetOnly, originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
+import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
 import { syntheticRequest } from './portalAct.ts';
 import { clientAddress, configureClientAddress, directAddress, useSignedPeer } from './clientAddress.ts';
@@ -585,8 +585,6 @@ const joinHttp = machineJoinHttp({
     return issueMachineToken(cfg.dataDir, machineId);
   },
   portalUrl: (req) => (cellIdentity ? (cfg.publicUrl ?? '').replace(/\/+$/, '') : '') || originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, ''),
-  // w9516: a cell's public GET /join/* routes may be fetched directly over the tailnet (unsigned) or via the hub (signed).
-  tailnetOnly: (req, what) => (cellIdentity && !cellIdentity.reach(req) ? directTailnetOnly(req, what) : tailnetOnly(req, what)),
   // w2004: the clone of a new computer with no GitHub login of its own, where machines.githubFromVault is on for it.
   githubToken: (machineId, person) => githubTokens()?.forMachine(machineId, person, `${machineId}'s worker install (the game repo's clone)`),
   script: (kind) => joinHttpScript(kind),
@@ -930,7 +928,9 @@ function cellPath(req: http.IncomingMessage, res: http.ServerResponse, url: URL,
 // Every client address the portal takes comes from server/clientAddress.ts, with trustProxy read live (w5535).
 configureClientAddress({ trustProxy: () => cfg.trustProxy });
 // w5721: a hand-edited config.json can still hold this pair (set_app_config refuses it); say so at boot.
-if (cfg.trustProxy === false && machineLinkMode(cfg.machineLinkTailnet) === 'enforce') {
+// In cell mode (docs/multi-project.md §4.6), trustProxy is intentionally false and daemons connect through the hub
+// (signed x-ff-reach / x-ff-peer), never through Tailscale Serve directly on the cell.
+if (!cellIdentity && cfg.trustProxy === false && machineLinkMode(cfg.machineLinkTailnet) === 'enforce') {
   console.warn('[machines] trustProxy is false and machineLinkTailnet is enforce: every daemon behind Tailscale Serve will be refused. Set machineLinkTailnet to "warn" (docs/machines.md, "The daemon link is tailnet-only").');
 }
 // Who is who (docs/identity.md): the logins in data/users.json, and who automatic work is billed to.
@@ -3694,12 +3694,6 @@ const CELL_HUB_ONLY = /^\/(?:api\/login|set-password|api\/set-password|api\/logo
 async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean> {
   if (!cellIdentity) return false;
   if (url.pathname === '/api/health' && req.method === 'GET') return false;
-  // w9516: public read-only join bootstrap scripts (/join, /join/unix.sh, /join/windows.ps1, /join/windows.cmd) are
-  // allowed both via the hub (signed) and directly over the tailnet (joinHttp enforces directTailnetOnly when unsigned).
-  if (req.method === 'GET' && JOIN_PUBLIC_PATHS.has(url.pathname)) {
-    cellIdentity.verify(req, url.pathname);
-    return false;
-  }
   const v = cellIdentity.verify(req, url.pathname);
   if (!v.ok) {
     send(res, v.status, { error: `refused: ${v.why}` });

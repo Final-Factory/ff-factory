@@ -564,7 +564,8 @@ const TRUST_PROXY_ENFORCE =
 export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config, users?: readonly string[]): unknown {
   if (value === null || value === undefined) {
     // w5721: a reset to the default is a reset to enforce, so it takes the same lockout-pair check as "enforce".
-    if (key === 'machineLinkTailnet' && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
+    // In cell mode (docs/multi-project.md §4.6), trustProxy is intentionally false and daemons connect through the hub.
+    if (key === 'machineLinkTailnet' && !cfg?.cellMode && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
     return undefined;
   }
   switch (key) {
@@ -673,7 +674,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === false || value === 'false') {
         // w5575: every daemon comes in through Tailscale Serve, a hop on this machine; with trustProxy off its X-Forwarded-For
         // is not believed, so under enforce each one is judged by that hop and refused.
-        if (cfg && (cfg.machineLinkTailnet === undefined || cfg.machineLinkTailnet === 'enforce')) throw new Error(TRUST_PROXY_ENFORCE);
+        if (cfg && !cfg.cellMode && (cfg.machineLinkTailnet === undefined || cfg.machineLinkTailnet === 'enforce')) throw new Error(TRUST_PROXY_ENFORCE);
         return false;
       }
       throw new Error("trustProxy is true (believe X-Forwarded-For/-Proto from a proxy on this machine, such as Tailscale Funnel) or false");
@@ -691,7 +692,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'machineLinkTailnet': {
       if (value === undefined || value === null) return undefined;
       if (value === 'off' || value === 'warn' || value === 'enforce') {
-        if (value === 'enforce' && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
+        if (value === 'enforce' && !cfg?.cellMode && cfg?.trustProxy === false) throw new Error(TRUST_PROXY_ENFORCE);
         return value;
       }
       throw new Error('machineLinkTailnet is "warn" (log a daemon link from outside the tailnet, let it in), "enforce" (refuse it) or "off" (no check: the recovery switch); null puts back the default, "enforce"');

@@ -65,15 +65,6 @@ export function useSignedReach(fn: typeof signedReach) {
   signedReach = fn;
 }
 
-export function directTailnetOnly(req: Pick<http.IncomingMessage, 'headers' | 'socket'>, what = 'the orchestrator chat'): string | undefined {
-  if (req.headers['tailscale-funnel-request'] !== undefined) return `this request came in through Tailscale Funnel (the public internet); ${what} is tailnet-only`;
-  // A proxy on this machine forwarded it, but trustProxy is off, so its client is unknown: not "this machine" (w5535).
-  if (untrustedProxied(req)) return `this request came through a proxy the portal does not trust (trustProxy is off); ${what} is tailnet-only`;
-  const addr = clientAddress(req);
-  if (loopback(addr) || tailnetAddress(addr)) return undefined;
-  return `this request did not come from the tailnet (a Tailscale address); ${what} is tailnet-only`;
-}
-
 export function tailnetOnly(req: Pick<http.IncomingMessage, 'headers' | 'socket'>, what = 'the orchestrator chat'): string | undefined {
   if (signedReach) {
     const reach = signedReach(req);
@@ -81,7 +72,12 @@ export function tailnetOnly(req: Pick<http.IncomingMessage, 'headers' | 'socket'
     if (reach === 'funnel') return `this request came in through Tailscale Funnel (the public internet); ${what} is tailnet-only`;
     return `this request did not come from the tailnet (a Tailscale address); ${what} is tailnet-only`;
   }
-  return directTailnetOnly(req, what);
+  if (req.headers['tailscale-funnel-request'] !== undefined) return `this request came in through Tailscale Funnel (the public internet); ${what} is tailnet-only`;
+  // A proxy on this machine forwarded it, but trustProxy is off, so its client is unknown: not "this machine" (w5535).
+  if (untrustedProxied(req)) return `this request came through a proxy the portal does not trust (trustProxy is off); ${what} is tailnet-only`;
+  const addr = clientAddress(req);
+  if (loopback(addr) || tailnetAddress(addr)) return undefined;
+  return `this request did not come from the tailnet (a Tailscale address); ${what} is tailnet-only`;
 }
 
 /** The address to look up the tailnet device of, or undefined for a request that did not come over the tailnet (Funnel included). tailnetOnly returns a refusal for those, so it is truthy off the tailnet (w5532). */

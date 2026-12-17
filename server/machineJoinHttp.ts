@@ -48,8 +48,6 @@ export interface MachineJoinDeps {
   refused?(): string | undefined;
   /** A line for the owners' [machines] report. */
   report?(text: string): void;
-  /** Override the tailnet-only check (e.g. direct tailnet GET /join/* on a cell when not hub-signed, w9516). */
-  tailnetOnly?(req: http.IncomingMessage, what: string): string | undefined;
   now?(): number;
 }
 
@@ -88,10 +86,8 @@ export type JoinScript = 'windows' | 'unix' | 'cmd';
 export const WINDOWS_INSTALLER_NAME = 'ff-factory-join.cmd';
 
 const SCRIPTS: Record<string, JoinScript> = { '/join/windows.ps1': 'windows', '/join/unix.sh': 'unix', '/join/windows.cmd': 'cmd' };
-/** The read-only public join bootstrap routes (w9516: tailnet-only GETs that a cell may also serve directly). */
-export const JOIN_PUBLIC_PATHS = new Set(['/join', ...Object.keys(SCRIPTS)]);
 /** The paths this handler answers (index.ts routes them here). */
-export const JOIN_PATHS = new Set(['/machine/join', ...JOIN_PUBLIC_PATHS]);
+export const JOIN_PATHS = new Set(['/machine/join', '/join', ...Object.keys(SCRIPTS)]);
 
 /**
  * join.cmd for `portalUrl`, with `code` written in (or none: the bootstrap then asks for it), in CRLF line endings, which
@@ -151,7 +147,7 @@ export function machineJoinHttp(d: MachineJoinDeps) {
   const failed = (addr: string) => fails.set(addr, [...recent(addr), now()]);
 
   return async function handle(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
-    const off = (d.tailnetOnly ?? tailnetOnly)(req, 'joining a machine');
+    const off = tailnetOnly(req, 'joining a machine');
     if (off) return send(res, 403, { error: off });
 
     if (pathname === '/join') {
