@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { agyQuery, agyArgs, bridgeMcp, isAgyEnv, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
+import { AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { CATALOG } from './launch.ts';
 import { toolsOf } from './toolManifest.ts';
@@ -472,4 +472,62 @@ test('w9251: bridgeMcp relays every worker machine tool intact and call_mcp_tool
   } finally {
     mcp.close();
   }
+});
+
+// w9497: worker 19e7a812 on beast (2026-12-17 01:00Z, gemini-4-neon) got agy's "⚠ failed to construct executor: plan model not
+// specified" as its whole first turn, ended as a success, and the ledger filed the warning as the worker's report.
+const ENV = { FF_AGY_BUNDLE: BUNDLE, PATH: process.env.PATH ?? '' };
+
+test('w9497: the model is set even when the run and the person name none (agy is never left to find its own)', async () => {
+  const r = run({ env: ENV });
+  await r.until((m) => m.type === 'system');
+  assert.ok(r.sent().some((m) => m.method === 'session/set_model' && m.params.modelId === 'gemini-4-neon'));
+  r.q.close();
+});
+
+test('w9497: when agy refuses session/set_model, its model config option takes the id, and stderr says so', async () => {
+  const notes: string[] = [];
+  const r = run({ model: 'gemini-4-neon', stderr: (d: string) => notes.push(d), env: { ...ENV, FAKE_ACP_SET_MODEL: 'refuse' } } as Partial<Options>);
+  await r.until((m) => m.type === 'system');
+  assert.ok(r.sent().some((m) => m.method === 'session/set_config_option' && m.params.configId === 'model' && m.params.value === 'gemini-4-neon'));
+  assert.ok(notes.some((n) => /set_model gemini-4-neon failed .*config option model/.test(n)), notes.join(''));
+  r.q.close();
+});
+
+test('w9497: a turn agy runs without a model is sent once more with the model set again, and answers', async () => {
+  const notes: string[] = [];
+  const r = run({ model: 'gemini-4-neon', stderr: (d: string) => notes.push(d), env: { ...ENV, FAKE_ACP_NO_MODEL: '1' } } as Partial<Options>);
+  await r.until((m) => m.type === 'system');
+  r.input.push('hello');
+  const res = await r.until(isResult);
+  assert.equal(textOf(res), 'Hi there');
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  assert.equal(r.seen.filter(isResult).length, 1, 'the warning is not filed as a finished turn');
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  assert.equal(r.sent().filter((m) => m.method === 'session/set_model').length, 2, 'set at the start and again before the second send');
+  assert.ok(notes.some((n) => /ran without a model .*sending the message once more/.test(n)), notes.join(''));
+  r.q.close();
+});
+
+test('w9497: a second turn without a model fails the run (an error, not a finished turn)', async () => {
+  const r = run({ model: 'gemini-4-neon', env: { ...ENV, FAKE_ACP_NO_MODEL: '5' } } as Partial<Options>);
+  await r.until((m) => m.type === 'system');
+  r.input.push('hello');
+  await assert.rejects(r.until(isResult), /could not start a turn on gemini-4-neon: ⚠ failed to construct executor: plan model not specified/);
+  assert.equal(r.seen.filter(isResult).length, 0);
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  r.q.close();
+});
+
+test('w9497: modelOptionFor finds the model option by value or name; AGY_NO_MODEL matches agy 1.5.30 words only', () => {
+  const offered = [
+    { id: 'model', category: 'model', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }, { group: 'more', options: [{ value: 'm-argon', name: 'Gemini 4 Argon' }] }] },
+    { id: 'thinking', category: 'thought_level', options: [{ value: 'LOW', name: 'Low' }] },
+  ];
+  assert.deepEqual(modelOptionFor(offered, 'gemini-4-neon'), { configId: 'model', value: 'gemini-4-neon' });
+  assert.deepEqual(modelOptionFor(offered, 'gemini-4-argon'), { configId: 'model', value: 'm-argon' });
+  assert.equal(modelOptionFor(offered, 'gemini-9'), undefined);
+  assert.equal(modelOptionFor(undefined, 'gemini-4-neon'), undefined);
+  assert.ok(AGY_NO_MODEL.test('⚠ failed to construct executor: plan model not specified; you must specify a valid model'));
+  assert.ok(!AGY_NO_MODEL.test('I picked a model for the plan and ran the tests.'));
 });
