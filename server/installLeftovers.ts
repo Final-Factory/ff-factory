@@ -759,6 +759,20 @@ async function libraryCopiesIn(dir: string, depth = 1, out: { project: string; l
   return out;
 }
 
+/**
+ * w9569: lean finder for cargo targets (CACHEDIR.TAG) under `dir` up to CACHE_DEPTH, used by `capCargo` so the hourly
+ * `cargo-cap` pass never opens `.tar`/`.raw` files, scans `frames/`, or runs `mentions()` on every process per folder.
+ */
+async function cargoTargetsIn(dir: string, depth = 1, out: string[] = []): Promise<string[]> {
+  for (const e of await children(dir)) {
+    if (!e.isDirectory() || /^\.git$/i.test(e.name) || e.name === 'node_modules' || (depth === 1 && /^claude/i.test(e.name)) || NEVER_SEGMENT.test(e.name)) continue;
+    const p = path.join(dir, e.name);
+    if (isCargoTarget(p)) out.push(p);
+    else if (depth < CACHE_DEPTH) await cargoTargetsIn(p, depth + 1, out);
+  }
+  return out;
+}
+
 /** A Unity Profiler capture whose digest is done: a `.csv` or `.txt` beside it written after it (bench/cpu_budget_run.sh's budget.txt, the per-frame CSVs). */
 async function digestedCapture(file: string, siblings: fs.Dirent[]): Promise<boolean> {
   const st = await fs.promises.lstat(file).catch(() => undefined);
@@ -1312,6 +1326,8 @@ export async function planInstallLeftovers(o: {
   scope?: 'all' | 'sandboxes' | 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry';
   /** With scope 'ffu-busy-retry': the slots (slot1, slot2, ...) to judge; the rest are not read. */
   slots?: string[];
+  /** w9569: with scope 'cargo-cap', skip ffuSlotTargets when firstSweep already ran in 'on' mode in the same pass. */
+  skipFfuSlots?: boolean;
   /** Free space is below the soft threshold (or a person asked for a pass): stopped sessions' caches go after lowCacheSettleMinutes (w1813). */
   low?: boolean;
   /**
@@ -1512,12 +1528,11 @@ export async function planInstallLeftovers(o: {
     if (!s.cargoTargetCapGB && !holdsSlot) return;
     const capBytes = holdsSlot ? 0 : s.cargoTargetCapGB * 1024 ** 3;
     const gb = (b: number) => `${(b / 1024 ** 3).toFixed(1)} GB`;
-    const projectOpen = (d: string) => o.procs!.some((p) => mentions(p.cmd, d));
     const settle = s.lowCacheSettleMinutes || 15;
     const targets: { path: string; what: string; bytes: number; newest: number }[] = [];
-    for (const c of await idleCachesIn(session, 1, [], { projectOpen, quick: true })) {
-      if (!/cargo target/.test(c.what) || items.has(c.path) || !within(c.path, root)) continue;
-      targets.push({ path: c.path, what: c.what, bytes: await sizeOf(c.path), newest: await newestTopWrite(c.path) });
+    for (const targetPath of await cargoTargetsIn(session)) {
+      if (items.has(targetPath) || !within(targetPath, root)) continue;
+      targets.push({ path: targetPath, what: 'a Rust build folder (cargo target)', bytes: await sizeOf(targetPath, 300_000), newest: await newestTopWrite(targetPath) });
     }
     let total = targets.reduce((a, c) => a + c.bytes, 0);
     if (total <= capBytes) return;
@@ -1577,7 +1592,7 @@ export async function planInstallLeftovers(o: {
     for (const c of await libraryCopiesIn(session)) {
       const st = await fs.promises.lstat(c.library).catch(() => undefined);
       if (!st?.isDirectory() || items.has(c.library) || !within(c.library, root) || o.sandboxes.some((sb) => within(c.library, sb) || within(sb, c.library))) continue;
-      copies.push({ ...c, bytes: await sizeOf(c.library), newest: await newestTopWrite(c.library) });
+      copies.push({ ...c, bytes: await sizeOf(c.library, 300_000), newest: await newestTopWrite(c.library) });
     }
     let total = copies.reduce((a, c) => a + c.bytes, 0);
     if (total <= capBytes) return;
@@ -2135,14 +2150,17 @@ export async function planInstallLeftovers(o: {
     for (const t of [...new Set(o.tempRoots)]) {
       if (!within(t, root)) continue;
       for (const e of await children(t)) {
-        if (!e.isDirectory() || !/^ffa-/i.test(e.name) || !within(path.join(t, e.name), root)) continue;
-        await capLibraries(path.join(t, e.name), t);
-        await capCargo(path.join(t, e.name), t);
-        // A closed worker's folder goes on the hourly pass too, not only on a low or daily one (w3656).
-        await closedSession(path.join(t, e.name), t);
+        if (!e.isDirectory() || !/^ffa-/i.test(e.name)) continue;
+        const sessionDir = path.join(t, e.name);
+        if (!within(sessionDir, root)) continue;
+        // w9569: run closedSession first so a closed/orphan session planned whole skips capLibraries & capCargo walks.
+        await closedSession(sessionDir, t);
+        if (items.has(sessionDir)) continue;
+        await capLibraries(sessionDir, t);
+        await capCargo(sessionDir, t);
       }
     }
-    await ffuSlotTargets();
+    if (!o.skipFfuSlots) await ffuSlotTargets();
     dropNested(items);
     plan.items = [...items.values()];
     for (const l of [...listed.keys()]) if (plan.items.some((i) => within(l, i.path))) listed.delete(l);

@@ -397,7 +397,12 @@ export async function cleanupPass(o: {
     return f.inside;
   };
   // w5795: each step timed, for the summary (LothDesktop's low passes took over an hour to plan, longer than its daemon ran).
-  const phasesMs: Record<string, number> = {};
+  // w9569: a resumed pass carries forward the completed steps and removal totals from before the restart.
+  const resumed = o.opts.dryRun ? undefined : o.opts.resume;
+  const resumedDone = resumed?.done ?? {};
+  const prevRemoved = resumed?.soFar?.removed ?? 0;
+  const prevBytes = resumed?.soFar?.bytes ?? 0;
+  const phasesMs: Record<string, number> = { ...resumedDone };
   // What this pass has removed so far: each step's plan goes as soon as the step is planned (w5795), so the marker says it too.
   const r: CleanupRun = { removed: [], failed: [], bytes: 0 };
   const add = (x: CleanupRun) => {
@@ -407,12 +412,18 @@ export async function cleanupPass(o: {
   };
   const timed = async <T>(name: string, f: () => Promise<T>): Promise<T> => {
     const t = Date.now();
-    o.opts.step?.(name, { ...phasesMs }, { removed: r.removed.length, bytes: r.bytes });
+    o.opts.step?.(name, { ...phasesMs }, { removed: prevRemoved + r.removed.length, bytes: prevBytes + r.bytes });
     try {
       return await f();
     } finally {
       phasesMs[name] = Date.now() - t;
     }
+  };
+  /** w9569: true when a plan(+remove) step already finished before a restart cut off this pass. */
+  const stepDone = (name: string, removeName?: string, laterSteps: string[] = []): boolean => {
+    if (!resumed || !(name in resumedDone)) return false;
+    if (!removeName) return true;
+    return removeName in resumedDone || laterSteps.some((s) => s in resumedDone);
   };
   const none: OwnLeftoverPlan = { items: [], listed: [] };
   const remove = (items: CleanupItem[]) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, o.busyNow, o.failedLeftovers)) : runCleanup(items, o.guard, o.busyNow, o.failedLeftovers));
@@ -421,9 +432,15 @@ export async function cleanupPass(o: {
   // The first step's items: removed before own was planned, so an own item inside one is dropped outright (withoutOverlap
   // would keep own's and drop the first item, which is gone already).
   const firstTaken: CleanupItem[] = [];
+  const afterFirst = ['ffu firstSweep', 'own', 'ownRemove', 'deadSlotCaches', 'regular', 'remove', 'stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed'];
+  const afterFirstSweep = ['own', 'ownRemove', 'deadSlotCaches', 'regular', 'remove', 'stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed'];
   // w6044: the released ffu slots' targets first, removed at once with the mode on, before any slower step can cut the pass off.
-  for (const [first, label] of [[o.first, 'ffu first'], [o.firstSweep, 'ffu firstSweep']] as const) {
+  for (const [first, label, later] of [
+    [o.first, 'ffu first', afterFirst],
+    [o.firstSweep, 'ffu firstSweep', afterFirstSweep],
+  ] as const) {
     if (!first || o.mode === 'off' || o.opts.dryRun) continue;
+    if (stepDone(label, `${label}Remove`, [...later])) continue;
     const t0 = Date.now();
     const fp = await timed(label, () => first.plan().catch(() => ({ items: [], listed: [] }) as StalePlan));
     const items = o.root ? fenceToRoot(fp.items, o.root).inside : fp.items;
@@ -443,16 +460,19 @@ export async function cleanupPass(o: {
   }
   // A failure there must not cost the regular pass: nothing of it is removed then.
   const ownPlan = o.own;
-  // Planned first (w5795): the removals of each step below keep clear of what it keeps or removes itself (withoutOverlap).
-  const own0 = ownPlan ? await timed('own', () => ownPlan.plan().catch(() => none)) : none;
-  const own = { ...own0, items: fence(own0.items) };
   const dry = !!o.opts.dryRun;
+  const ownDone = stepDone('own', 'ownRemove', ['deadSlotCaches', 'regular', 'remove', 'stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed']);
+  // Planned first (w5795): the removals of each step below keep clear of what it keeps or removes itself (withoutOverlap).
+  const own0 = ownPlan && !ownDone ? await timed('own', () => ownPlan.plan().catch(() => none)) : none;
+  const own = { ...own0, items: fence(own0.items) };
   // w9564: fast, high-value removals (idle player slots in ownRemove, dead slot caches) run before the long regular/stale walks
   // so a pass cut off by a daemon restart still frees space.
   if (!dry) {
-    own.items = withoutOverlap(firstTaken, own).own.filter((i) => !firstTaken.some((t) => within(i.path, t.path)));
-    if (ownPlan && own.items.length) add(await timed('ownRemove', () => ownPlan.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun)));
-    if (o.deadSlotCaches) await timed('deadSlotCaches', () => o.deadSlotCaches!().catch(() => undefined));
+    if (!ownDone) {
+      own.items = withoutOverlap(firstTaken, own).own.filter((i) => !firstTaken.some((t) => within(i.path, t.path)));
+      if (ownPlan && own.items.length) add(await timed('ownRemove', () => ownPlan.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun)));
+    }
+    if (o.deadSlotCaches && !stepDone('deadSlotCaches')) await timed('deadSlotCaches', () => o.deadSlotCaches!().catch(() => undefined));
   }
   // Each step's plan removed at once, not after every step is planned (w5795): LothDesktop's low passes planned for about
   // 55 min, its daemon restarted about hourly, and four passes in a row were cut off having removed nothing.
@@ -462,11 +482,20 @@ export async function cleanupPass(o: {
     attempted.push(...first);
     if (first.length) add(await timed(name, () => remove(first)));
   };
-  const regular = fence(await timed('regular', o.regular));
-  await removeNow('remove', regular);
-  const planned: StalePlan = o.opts.stale && o.mode !== 'off' ? await timed('stale', o.stale) : o.mode === 'on' && o.cap ? await timed('cap', o.cap) : { items: [], listed: [] };
+  const regularDone = stepDone('regular', 'remove', ['stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed']);
+  const regular = regularDone ? [] : fence(await timed('regular', o.regular));
+  if (!regularDone) await removeNow('remove', regular);
+  const staleStep = o.opts.stale && o.mode !== 'off' ? 'stale' : o.mode === 'on' && o.cap ? 'cap' : undefined;
+  const staleDone = staleStep ? stepDone(staleStep, 'removeStale', ['listed']) : false;
+  const planned: StalePlan = staleDone
+    ? { items: [], listed: [] }
+    : staleStep === 'stale'
+      ? await timed('stale', o.stale)
+      : staleStep === 'cap'
+        ? await timed('cap', o.cap!)
+        : { items: [], listed: [] };
   const plan = { ...planned, items: fence(planned.items) };
-  if (!dry && o.mode === 'on') {
+  if (!dry && !staleDone && o.mode === 'on') {
     // Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends).
     if (plan.strays?.length && o.endStrays) await o.endStrays(plan.strays).catch(() => undefined);
     await removeNow('removeStale', plan.items);
