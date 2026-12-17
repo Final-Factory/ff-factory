@@ -74,6 +74,33 @@ test('w8544: a build or a program running from the slot keeps it whole; an idle 
   assert.ok(!fs.existsSync(path.dirname(inc)), 'the idle incremental cache goes');
 });
 
+test('w9593: idle examples and hot-reload directories go with takeSweep; fresh ones stay', async (t) => {
+  const w = slotWorld(t);
+  const exDir = path.join(w.target, 'debug', 'examples');
+  const hrDir = path.join(w.target, 'debug', 'hot-reload');
+  fs.mkdirSync(exDir, { recursive: true });
+  fs.mkdirSync(hrDir, { recursive: true });
+  const hudExe = path.join(exDir, 'hud.exe');
+  const hudPdb = path.join(exDir, 'hud.pdb');
+  const hrBin = path.join(hrDir, 'ffu.exe');
+  fs.writeFileSync(hudExe, Buffer.alloc(4096));
+  fs.writeFileSync(hudPdb, Buffer.alloc(4096));
+  fs.writeFileSync(hrBin, Buffer.alloc(2048));
+  const old = (NOW - 2 * HOUR) / 1000;
+  for (const p of [hudExe, hudPdb, exDir]) fs.utimesSync(p, old, old);
+  // hot-reload is fresh (written now): must stay
+  const on = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle });
+  assert.equal(on.deleted, true, on.line);
+  assert.match(on.line, /examples\/hot-reload/);
+  assert.ok(!fs.existsSync(exDir), 'idle debug/examples goes');
+  assert.ok(fs.existsSync(hrDir), 'fresh debug/hot-reload stays');
+  // Once hot-reload ages past settle time, it goes too
+  for (const p of [hrBin, hrDir]) fs.utimesSync(p, old, old);
+  const on2 = await takeSweep({ root: w.root, slot: 'slot1', mode: 'on', now: NOW, ...idle });
+  assert.equal(on2.deleted, true, on2.line);
+  assert.ok(!fs.existsSync(hrDir), 'idle debug/hot-reload goes');
+});
+
 test('w8544: the mode and the start line; off does nothing; a slot with no target yet says so', async (t) => {
   assert.equal(takeSweepMode({}), 'warn');
   assert.equal(takeSweepMode({ FF_FFU_TAKE_SWEEP: 'ON' }), 'on');

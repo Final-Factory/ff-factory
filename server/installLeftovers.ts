@@ -13,7 +13,7 @@ import { benchLockDir, pidAlive } from '../machine/benchLock.ts';
 import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
-import { cargoUnitHashes, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
+import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -1923,6 +1923,7 @@ export async function planInstallLeftovers(o: {
       // w5503: an incremental cache no build wrote for the settle time goes on this pass anyway (the w5499 trim below), so
       // the cap is weighed without it: a slot whose 14 GB of incremental took it over no longer loses warm units to a 1 h window.
       const incIdle = inc > 0 && (await newestTopWrite(incremental)) <= now - settleMs ? inc : 0;
+      const leaf = await idleLeafDirs(target, settleMs, now);
       const released = !holding && !running;
       if (s.ffuSlotKeepHours > 0) {
         const first = released && s.ffuSlotReleasedKeepHours > 0 ? Math.min(s.ffuSlotKeepHours, s.ffuSlotReleasedKeepHours) : s.ffuSlotKeepHours;
@@ -1932,19 +1933,24 @@ export async function planInstallLeftovers(o: {
         for (const h of windows) {
           plan = await planCargoSweep(target, { keepHours: h, pinned: runners.map((r) => r.cmd), settleMs, now });
           hours = h;
-          const after = bytes - plan.bytes - Math.max(0, incIdle - plan.incrementalBytes);
+          const after = bytes - plan.bytes - Math.max(0, incIdle - plan.incrementalBytes) - leaf.bytes;
           // w8942: a released target on a low pass above the critical line narrows only until it fits the cap.
           if ((!o.low || (trimMode && released)) && !(cap && after > cap)) break;
         }
-        if (plan && plan.paths.length) {
-          swept = plan;
-          const units = plan.paths.length - plan.objects;
+        const rawMembers = plan?.paths ?? [];
+        const deduped = leaf.paths.length ? [...rawMembers.filter((p) => !leaf.paths.some((d) => within(p, d))), ...leaf.paths] : rawMembers;
+        const leafExtraBytes = leaf.paths.length ? leaf.bytes : 0;
+        const totalPlanBytes = (plan?.bytes ?? 0) + leafExtraBytes;
+        if (deduped.length) {
+          swept = { bytes: totalPlanBytes, incrementalBytes: plan?.incrementalBytes ?? 0 };
+          const units = rawMembers.length - (plan?.objects ?? 0);
+          const leafNote = leaf.paths.length ? `, ${leaf.paths.length} idle examples/hot-reload dir(s) (${gbs(leaf.bytes)})` : '';
           items.set(target, {
             path: target,
             rule: 'ffu-slot-target',
-            why: `stale build output in ffu ${e.name}'s cargo target (${gbs(plan.bytes)} of ${gbs(bytes)}): ${units} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`}${released && hours === first && first < s.ffuSlotKeepHours ? ' before its last worker released it' : ''} uses${plan.objects ? `, ${plan.objects} superseded object files` : ''}; ${plan.live} of ${plan.units} units stay${kept ? ` (${kept})` : ''}`,
+            why: `stale build output in ffu ${e.name}'s cargo target (${gbs(totalPlanBytes)} of ${gbs(bytes)}): ${units} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`}${released && hours === first && first < s.ffuSlotKeepHours ? ' before its last worker released it' : ''} uses${plan?.objects ? `, ${plan.objects} superseded object files` : ''}${leafNote}; ${plan?.live ?? 0} of ${plan?.units ?? 0} units stay${kept ? ` (${kept})` : ''}`,
             base: slot,
-            members: plan.paths,
+            members: deduped,
           });
           if (firstOnly) sweptFirst.add(target);
         }
@@ -2020,13 +2026,14 @@ export async function planInstallLeftovers(o: {
         continue;
       }
       const bytes = await sizeOf(target);
+      const leaf = await idleLeafDirs(target, settleMs, now);
       let sweep: CargoSweep | undefined;
       let hours = 0;
       if (keep > 0) {
         for (const h of [...new Set([keep, 24, 6, 1, 0.25].filter((x) => x <= keep))]) {
           sweep = await planCargoSweep(target, { keepHours: h, settleMs, now });
           hours = h;
-          if (!(cap && bytes - sweep.bytes > cap)) break;
+          if (!(cap && bytes - sweep.bytes - leaf.bytes > cap)) break;
         }
       }
       // The warn period's count: a unit the last warn plan would have swept that is still on disk and no longer stale at that
@@ -2048,17 +2055,20 @@ export async function planInstallLeftovers(o: {
         warnDirty = true;
         tail = `; misses so far: ${misses} in ${checks} checks`;
       }
-      const stale = sweep?.paths.length ? sweep : undefined;
-      const left = bytes - (stale?.bytes ?? 0);
+      const rawStale = sweep?.paths ?? [];
+      const dedupedRunner = leaf.paths.length ? [...rawStale.filter((p) => !leaf.paths.some((d) => within(p, d))), ...leaf.paths] : rawStale;
+      const staleBytes = (sweep?.bytes ?? 0) + leaf.bytes;
+      const left = bytes - staleBytes;
       let why: string | undefined;
       let members: string[] | undefined;
-      if (stale) {
-        members = stale.paths;
-        why = `stale build output in FFU runner ${name}'s cargo target (${gbs(stale.bytes)} of ${gbs(bytes)}): ${stale.paths.length - stale.objects} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`} uses${stale.objects ? `, ${stale.objects} superseded object files` : ''}; ${stale.live} of ${stale.units} units stay; the next job rebuilds only those (w6291)`;
+      if (dedupedRunner.length) {
+        members = dedupedRunner;
+        const leafNote = leaf.paths.length ? `, ${leaf.paths.length} idle examples/hot-reload dir(s) (${gbs(leaf.bytes)})` : '';
+        why = `stale build output in FFU runner ${name}'s cargo target (${gbs(staleBytes)} of ${gbs(bytes)}): ${rawStale.length - (sweep?.objects ?? 0)} entries of units no workspace build of the last ${hours < 1 ? `${hours * 60} min` : `${hours} h`} uses${sweep?.objects ? `, ${sweep.objects} superseded object files` : ''}${leafNote}; ${sweep?.live ?? 0} of ${sweep?.units ?? 0} units stay; the next job rebuilds only those (w6291)`;
       }
       if (cap && left > cap && (await newestTopWrite(target)) <= now - settleMs) {
         members = undefined;
-        why = `FFU runner ${name}'s cargo target (${gbs(bytes)}) is over the ${s.runnerTargetCapGB} GB runner cap${stale ? ` even without its ${gbs(stale.bytes)} of stale units` : ''}, no job runs and nothing in it was written for ${settleMs / 60_000} min; the next job rebuilds it cold (w6291)`;
+        why = `FFU runner ${name}'s cargo target (${gbs(bytes)}) is over the ${s.runnerTargetCapGB} GB runner cap${dedupedRunner.length ? ` even without its ${gbs(staleBytes)} of stale units` : ''}, no job runs and nothing in it was written for ${settleMs / 60_000} min; the next job rebuilds it cold (w6291)`;
       }
       if (!why) continue;
       if (untaggedWarn) listed.set(target, `warn-only (runnerTargetMode warn, w8825): the low prune would take ${why}`);
