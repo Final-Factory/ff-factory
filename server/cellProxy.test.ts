@@ -344,6 +344,13 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   const toCell = (method: string, p: string, user: string, body?: unknown, over: Record<string, string> = {}) =>
     fetch(`${c}${p}`, { method, headers: { ...signHeaders(cellKey, 'gizmo', user, 'tailnet', method, p), ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...over }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   assert.equal((await fetch(`${c}/api/health`)).status, 200, 'the local health check needs no signature');
+  // w9516: public GET /join/* bootstrap routes are tailnet-only (allowed directly over loopback/tailnet, refused over Funnel),
+  // while POST /machine/join remains hub-signed only.
+  const directJoin = await fetch(`${c}/join/unix.sh`);
+  assert.equal(directJoin.status, 200, 'direct tailnet GET /join/unix.sh on a cell returns 200 (not 403 not from the hub)');
+  assert.match(await directJoin.text(), /PORTAL_URL=/);
+  assert.equal((await fetch(`${c}/join/unix.sh`, { headers: { 'tailscale-funnel-request': '?1' } })).status, 403, 'direct Funnel GET /join/unix.sh is still refused');
+  assert.equal((await fetch(`${c}/machine/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 401, 'unsigned POST /machine/join is still refused');
   assert.equal((await fetch(`${c}/api/me`)).status, 401, 'unsigned');
   assert.equal((await fetch(`${c}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'scott', password: PW }) })).status, 401, 'no one signs in at a cell');
   // /internal: the hub only, signed as "hub"; its people come from there.
@@ -397,6 +404,13 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   }));
   assert.deepEqual(noGrant, Array(4).fill('404 {"error":"no such project"}'));
   assert.equal(proxied().length, 0, 'nothing refused reached the cell');
+
+  // w9516: hub proxies /p/<id>/join/* over the tailnet to the cell (refused over Funnel, 502 for unknown project).
+  const proxiedJoin = await get(undefined, '/p/gizmo/join/unix.sh');
+  assert.equal(proxiedJoin.status, 200, 'hub proxies tailnet GET /p/<id>/join/unix.sh to the cell');
+  assert.match(await proxiedJoin.text(), /PORTAL_URL=/);
+  assert.equal((await get(undefined, '/p/gizmo/join/unix.sh', { 'tailscale-funnel-request': '?1' })).status, 403, 'hub refuses Funnel GET /p/<id>/join/unix.sh');
+  assert.equal((await get(undefined, '/p/nope/join/unix.sh')).status, 502, 'unknown project join does not leak project existence');
 
   // A good request: signed for Scott, the client's identity headers gone, the rest kept.
   const forged = { 'x-forwarded-for': '1.2.3.4', forwarded: 'for=1.2.3.4', 'x-real-ip': '1.2.3.4', 'x-ff-user': 'ben', 'x-ff-sig': 'f'.repeat(64), 'tailscale-user-login': 'ben@example', authorization: 'Bearer nope', 'x-custom': 'kept' };

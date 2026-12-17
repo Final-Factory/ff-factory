@@ -48,6 +48,8 @@ export interface MachineJoinDeps {
   refused?(): string | undefined;
   /** A line for the owners' [machines] report. */
   report?(text: string): void;
+  /** Override the tailnet-only check (e.g. direct tailnet GET /join/* on a cell when not hub-signed, w9516). */
+  tailnetOnly?(req: http.IncomingMessage, what: string): string | undefined;
   now?(): number;
 }
 
@@ -86,15 +88,17 @@ export type JoinScript = 'windows' | 'unix' | 'cmd';
 export const WINDOWS_INSTALLER_NAME = 'ff-factory-join.cmd';
 
 const SCRIPTS: Record<string, JoinScript> = { '/join/windows.ps1': 'windows', '/join/unix.sh': 'unix', '/join/windows.cmd': 'cmd' };
+/** The read-only public join bootstrap routes (w9516: tailnet-only GETs that a cell may also serve directly). */
+export const JOIN_PUBLIC_PATHS = new Set(['/join', ...Object.keys(SCRIPTS)]);
 /** The paths this handler answers (index.ts routes them here). */
-export const JOIN_PATHS = new Set(['/machine/join', '/join', ...Object.keys(SCRIPTS)]);
+export const JOIN_PATHS = new Set(['/machine/join', ...JOIN_PUBLIC_PATHS]);
 
 /**
  * join.cmd for `portalUrl`, with `code` written in (or none: the bootstrap then asks for it), in CRLF line endings, which
  * cmd.exe needs. The URL is checked here too, since it goes into a command line: an origin with no quote or space.
  */
 export function windowsInstaller(template: string, portalUrl: string, code = ''): string {
-  if (!/^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/.test(portalUrl)) throw new Error(`not a portal URL: ${portalUrl}`);
+  if (!/^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?(\/p\/[a-z0-9-]+)?$/.test(portalUrl)) throw new Error(`not a portal URL: ${portalUrl}`);
   if (!/^[0-9A-Z-]*$/.test(code)) throw new Error('a join code is digits, capital letters and dashes');
   return template.split(PORTAL_URL_MARK).join(portalUrl).split(JOIN_CODE_MARK).join(code).replace(/\r?\n/g, '\r\n');
 }
@@ -147,7 +151,7 @@ export function machineJoinHttp(d: MachineJoinDeps) {
   const failed = (addr: string) => fails.set(addr, [...recent(addr), now()]);
 
   return async function handle(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
-    const off = tailnetOnly(req, 'joining a machine');
+    const off = (d.tailnetOnly ?? tailnetOnly)(req, 'joining a machine');
     if (off) return send(res, 403, { error: off });
 
     if (pathname === '/join') {

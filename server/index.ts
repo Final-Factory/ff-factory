@@ -132,11 +132,11 @@ import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
 import { portalAddresses, portalPublicKey, portalSshMessage, portalSshMode, portalSshUnused, tailnetAddress, tailnetAddresses } from './machineSsh.ts';
 import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
-import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
+import { JOIN_PATHS, JOIN_PUBLIC_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
 import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
 import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
-import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
+import { directTailnetOnly, originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
 import { syntheticRequest } from './portalAct.ts';
 import { clientAddress, configureClientAddress, directAddress, useSignedPeer } from './clientAddress.ts';
@@ -584,7 +584,9 @@ const joinHttp = machineJoinHttp({
     if (platform) machines.update(machineId, { platform });
     return issueMachineToken(cfg.dataDir, machineId);
   },
-  portalUrl: (req) => originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, ''),
+  portalUrl: (req) => (cellIdentity ? (cfg.publicUrl ?? '').replace(/\/+$/, '') : '') || originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, ''),
+  // w9516: a cell's public GET /join/* routes may be fetched directly over the tailnet (unsigned) or via the hub (signed).
+  tailnetOnly: (req, what) => (cellIdentity && !cellIdentity.reach(req) ? directTailnetOnly(req, what) : tailnetOnly(req, what)),
   // w2004: the clone of a new computer with no GitHub login of its own, where machines.githubFromVault is on for it.
   githubToken: (machineId, person) => githubTokens()?.forMachine(machineId, person, `${machineId}'s worker install (the game repo's clone)`),
   script: (kind) => joinHttpScript(kind),
@@ -3508,7 +3510,7 @@ route('GET', '/api/machines/join/device', async (req) => {
 route('POST', '/api/machines/join', async (req) => {
   requireJoinOwner(req);
   const b = await readJson<{ id?: string; tailnetName?: string; maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; playOnly?: boolean }>(req);
-  const portalUrl = originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, '');
+  const portalUrl = (cellIdentity ? (cfg.publicUrl ?? '').replace(/\/+$/, '') : '') || originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, '');
   let made: ReturnType<typeof machines.createJoin>;
   try {
     made = machines.createJoin({
@@ -3692,6 +3694,12 @@ const CELL_HUB_ONLY = /^\/(?:api\/login|set-password|api\/set-password|api\/logo
 async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean> {
   if (!cellIdentity) return false;
   if (url.pathname === '/api/health' && req.method === 'GET') return false;
+  // w9516: public read-only join bootstrap scripts (/join, /join/unix.sh, /join/windows.ps1, /join/windows.cmd) are
+  // allowed both via the hub (signed) and directly over the tailnet (joinHttp enforces directTailnetOnly when unsigned).
+  if (req.method === 'GET' && JOIN_PUBLIC_PATHS.has(url.pathname)) {
+    cellIdentity.verify(req, url.pathname);
+    return false;
+  }
   const v = cellIdentity.verify(req, url.pathname);
   if (!v.ok) {
     send(res, v.status, { error: `refused: ${v.why}` });
