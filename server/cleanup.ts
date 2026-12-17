@@ -1735,6 +1735,9 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
           ...(typeof m.step === 'string' && Number.isFinite(stepAt) ? { step: m.step, stepAt } : {}),
           ...(done && Object.keys(done).length ? { done } : {}),
           ...(soFar ? { soFar } : {}),
+          ...(m.stale === true ? { stale: true } : {}),
+          ...(m.low === true ? { low: true } : {}),
+          ...(m.critical === true ? { critical: true } : {}),
         };
       } catch {
         return undefined;
@@ -1752,6 +1755,9 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
             ...(m.step && m.stepAt !== undefined ? { step: m.step, stepAt: new Date(m.stepAt).toISOString() } : {}),
             ...(m.done ? { done: m.done } : {}),
             ...(m.soFar ? { soFar: m.soFar } : {}),
+            ...(m.stale ? { stale: true } : {}),
+            ...(m.low ? { low: true } : {}),
+            ...(m.critical ? { critical: true } : {}),
           }),
         );
       } catch {
@@ -1778,6 +1784,19 @@ export interface PassMarker {
   /** The steps done so far, in ms. */
   done?: Record<string, number>;
   /** What the pass had removed by then (w5795: each step's plan goes as soon as it is planned). */
+  soFar?: PassSoFar;
+  /** w9569: pass flags preserved so a resumed pass after a restart finishes the same low/stale/critical scope. */
+  stale?: boolean;
+  low?: boolean;
+  critical?: boolean;
+}
+
+/** w9569: a cut-off pass marker newer than this is resumed on the next pass after a daemon restart. */
+export const RESUME_MAX_AGE_MS = 2 * 60 * 60_000;
+
+/** What a resumed pass carries forward from a cut-off marker (w9569). */
+export interface PassResume {
+  done: Record<string, number>;
   soFar?: PassSoFar;
 }
 
@@ -1879,6 +1898,8 @@ export interface PassOptions {
    * so a pass a restart cuts off says which step held it.
    */
   step?(name: string, done: Record<string, number>, soFar?: PassSoFar): void;
+  /** w9569: steps already completed before a restart cut off the previous pass, so the resumed pass skips them. */
+  resume?: PassResume;
 }
 
 /**
@@ -2016,6 +2037,8 @@ export class CleanupRunner {
   private heldBy?: string;
   /** w9544: recent free-space samples (last 60 min) to trigger a low-space pass early when a disk fills fast. */
   private freeSamples: { at: number; freeBytes: number }[] = [];
+  /** w9569: progress from a recent pass cut off by a daemon restart, consumed on the next non-dry pass. */
+  private resumeFrom?: PassMarker;
   last?: CleanupSummary;
 
   private readonly d: CleanupRunnerDeps;
@@ -2030,6 +2053,10 @@ export class CleanupRunner {
     if (cut) {
       deps.cutOff?.(describeCutOff(cut, this.now()), cut);
       deps.marker?.clear();
+      const age = this.now() - cut.startedAt;
+      if (age >= 0 && age <= RESUME_MAX_AGE_MS && (cut.stale || (cut.done && Object.keys(cut.done).length > 0))) {
+        this.resumeFrom = cut;
+      }
     }
   }
 
@@ -2146,13 +2173,15 @@ export class CleanupRunner {
       const dryRun = !!opts.dryRun;
       const first = await this.volumes();
       const before = first.free;
-      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
+      const resume = !dryRun ? this.resumeFrom : undefined;
+      if (!dryRun) this.resumeFrom = undefined;
+      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || !!resume?.low || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
       if (!dryRun) this.runningLow = low;
       // w8603: a low pass's own first step counts as the last first step: the first alone beside it comes LOW_PASS_MINUTES on.
       if (!dryRun && low) this.aloneAt = this.now();
       this.lowDecided = true;
       const st = s.staleOutput;
-      const withStale = !!st && st.mode !== 'off' && (dryRun || low || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
+      const withStale = !!st && st.mode !== 'off' && (dryRun || low || !!resume?.stale || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
       if (!dryRun) {
         this.lastPassAt = this.now();
         if (withStale) {
@@ -2160,7 +2189,7 @@ export class CleanupRunner {
           this.d.staleAt?.save(this.lastStaleAt);
         }
       }
-      const critical = trigger === 'critical' || (before !== undefined && s.criticalFreeGB !== undefined && before < s.criticalFreeGB * GB);
+      const critical = trigger === 'critical' || !!resume?.critical || (before !== undefined && s.criticalFreeGB !== undefined && before < s.criticalFreeGB * GB);
       const t0 = this.now();
       const startedAt = this.now();
       if (!dryRun) {
@@ -2169,16 +2198,28 @@ export class CleanupRunner {
       }
       // Each step said in the marker, with the steps done (w5795): a pass cut off mid-plan then names the step that held it.
       // w8603: and whether the pass is past its first step, for the first step alone (firstAlone), marker or not.
+      // w9569: also persist stale/low/critical flags so a restart mid-pass resumes with the same scope.
       const step =
         dryRun || (!this.d.marker && !this.d.firstAlone)
         ? undefined
         : (name: string, done: Record<string, number>, soFar?: PassSoFar) => {
             if (!beforeOrInFirstStep(name)) this.pastFirst = true;
-            this.d.marker?.save({ startedAt, trigger, step: name, stepAt: this.now(), done, ...(soFar?.removed ? { soFar } : {}) });
+            this.d.marker?.save({
+              startedAt,
+              trigger,
+              step: name,
+              stepAt: this.now(),
+              done,
+              ...(soFar?.removed ? { soFar } : {}),
+              ...(withStale ? { stale: true } : {}),
+              ...(low ? { low: true } : {}),
+              ...(critical ? { critical: true } : {}),
+            });
           };
+      const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}) } : undefined;
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
-      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}) });
+      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}), ...(passResume ? { resume: passResume } : {}) });
       const passMs = this.now() - t0;
       const vols = await this.volumes();
       let after = vols.free;

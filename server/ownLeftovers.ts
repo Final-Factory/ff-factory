@@ -29,6 +29,8 @@ import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, t
 export const OWN_LEFTOVER_DEFAULTS = {
   /** A slot goes once nothing in it changed for this long (a fill or a running player's lease refresh touches it). */
   slotUntouchedHours: 24,
+  /** w9569: on a low/asked pass (when running processes are checked), an unleased idle slot goes after this settle time. */
+  slotLowUntouchedMinutes: 15,
   /** player_slots.py's DEFAULT_MAX_AGE_H: an older lease no longer holds its slot. */
   leaseMaxAgeHours: 12,
   /** A worktree goes once unused (its git state, top-level entries, Library, Temp, Logs) for this long. */
@@ -182,10 +184,25 @@ export function playerSlotRoots(o: { platform: string; home: string; workerRoot?
   });
 }
 
-/** The slots in `roots` that nobody holds and nothing touched for a day, and leftovers of a removal that failed. */
-export async function planPlayerSlots(o: { roots: string[]; guard: CleanupGuard; host: string; alive: (pid: number) => boolean; now?: number; untouchedHours?: number; leaseMaxAgeHours?: number }): Promise<OwnLeftoverPlan> {
+/** The slots in `roots` that nobody holds and nothing touched for the untouched window, and leftovers of a removal that failed. */
+export async function planPlayerSlots(o: {
+  roots: string[];
+  guard: CleanupGuard;
+  host: string;
+  alive: (pid: number) => boolean;
+  now?: number;
+  untouchedHours?: number;
+  lowUntouchedMinutes?: number;
+  leaseMaxAgeHours?: number;
+  /** w9569: when true (low/asked pass) and `procs` is provided, use `lowUntouchedMinutes` (15 min) instead of 24 h. */
+  low?: boolean;
+  procs?: string[];
+}): Promise<OwnLeftoverPlan> {
   const now = o.now ?? Date.now();
   const untouched = o.untouchedHours ?? OWN_LEFTOVER_DEFAULTS.slotUntouchedHours;
+  const lowMinutes = o.lowUntouchedMinutes ?? OWN_LEFTOVER_DEFAULTS.slotLowUntouchedMinutes;
+  const useLow = !!o.low && !!o.procs;
+  const cut = useLow ? now - lowMinutes * 60_000 : now - untouched * HOUR;
   const maxAgeHours = o.leaseMaxAgeHours ?? OWN_LEFTOVER_DEFAULTS.leaseMaxAgeHours;
   const plan: OwnLeftoverPlan = { items: [], listed: [] };
   for (const root of o.roots) {
@@ -209,13 +226,22 @@ export async function planPlayerSlots(o: { roots: string[]; guard: CleanupGuard;
         }
       }
       if (leases.some((l) => leaseLive(l, { host: o.host, now, maxAgeHours, alive: o.alive }))) continue;
+      // w9569: respect an active slot fill (slot.json "filling", matching judgePlayerSlot) and any process naming the slot.
+      try {
+        const marker = JSON.parse(await fs.promises.readFile(path.join(p, 'slot.json'), 'utf8')) as { state?: string; filled?: number };
+        if (marker?.state === 'filling' && now - Number(marker.filled) * 1000 < maxAgeHours * HOUR) continue;
+      } catch {
+        // no slot.json or unreadable
+      }
+      if (o.procs?.some((c) => mentions(c, p))) continue;
       const no = neverDelete(p, o.guard);
       if (no) {
         plan.listed.push({ path: p, why: `a player slot nobody holds, kept: ${no}` });
         continue;
       }
-      if (await touchedSince(p, now - untouched * HOUR)) continue;
-      plan.items.push({ path: p, rule: 'player-slot', why: `a player slot nobody holds (no live lease), untouched for ${untouched} h; the next launch fills it again` });
+      if (await touchedSince(p, cut)) continue;
+      const ageWhy = useLow ? `${lowMinutes} min (the disk is low)` : `${untouched} h`;
+      plan.items.push({ path: p, rule: 'player-slot', why: `a player slot nobody holds (no live lease), untouched for ${ageWhy}; the next launch fills it again` });
     }
   }
   return plan;
@@ -490,12 +516,16 @@ export interface OwnLeftoverInputs {
   now?: number;
   git?: GitRunner;
   localWork?: (dir: string) => Promise<boolean>;
+  /** w9569: low/asked pass: empty idle player slots after slotLowUntouchedMinutes (15 min) once no process uses them. */
+  low?: boolean;
+  /** w9569: hourly non-low pass: only check idle player slots (skipping worktree/editor walks). */
+  slotsOnly?: boolean;
 }
 
 /** Everything this module would remove now, and what it saw and kept. Reads only. */
 export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftoverPlan & { prune: string[] }> {
-  const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now });
-  if (!i.procs) return { ...slots, prune: [] };
+  const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now, low: i.low, procs: i.procs });
+  if (i.slotsOnly || !i.procs) return { ...slots, prune: [] };
   const trees = await planWorktrees({ clones: i.clones, sandboxes: i.sandboxes, busy: i.busy, relax: i.relax, guard: i.guard, procs: i.procs, now: i.now, git: i.git, localWork: i.localWork });
   const walk = { late: false };
   const keep = i.homeOffLimits ? new Set<string>() : await unityVersionsInUse({ projects: i.sandboxes, clones: i.clones, recentRoots: [i.home], now: i.now, git: i.git, walk });
@@ -531,12 +561,13 @@ export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[]
 }
 
 /** The recheck the daemon uses: an item's own rule again, right before it goes. */
-export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive'> & { procs: () => Promise<string[]>; clock?: () => number }) {
+export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive' | 'low'> & { procs: () => Promise<string[]>; clock?: () => number }) {
   return async (it: OwnLeftoverItem): Promise<string | undefined> => {
     const now = i.clock?.() ?? Date.now();
     if (it.rule === 'leftover') return undefined;
     if (it.rule === 'player-slot') {
-      const again = await planPlayerSlots({ roots: [path.dirname(it.path)], guard: i.guard, host: i.host, alive: i.alive, now });
+      const procs = await i.procs().catch(() => undefined);
+      const again = await planPlayerSlots({ roots: [path.dirname(it.path)], guard: i.guard, host: i.host, alive: i.alive, now, low: i.low, procs });
       return again.items.some((x) => norm(x.path) === norm(it.path)) ? undefined : 'held or used since it was planned';
     }
     const procs = await i.procs().catch(() => undefined);

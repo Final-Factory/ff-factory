@@ -2524,11 +2524,15 @@ export class Daemon {
         let lastDone: Record<string, number> = {};
         let lastSoFar: Parameters<NonNullable<typeof opts.step>>[2];
         const passOpts: typeof opts = opts.step ? { ...opts, step: (n, d, s) => ((lastDone = d), (lastSoFar = s), opts.step!(n, d, s)) } : opts;
-        passOpts.step?.('stray temp', {});
-        await this.sweepStrayTemp(opts.dryRun);
-        passOpts.step?.('library seed', {});
-        await this.trimSeedLibrary(opts.dryRun);
-        if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
+        const resumedDone = opts.resume?.done;
+        const skipPrelude = !!resumedDone && Object.keys(resumedDone).length > 0;
+        if (!skipPrelude) {
+          passOpts.step?.('stray temp', {});
+          await this.sweepStrayTemp(opts.dryRun);
+          passOpts.step?.('library seed', {});
+          await this.trimSeedLibrary(opts.dryRun);
+          if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
+        }
         const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
         const settings = staleOutputSettings(this.cleanupSettings.staleOutput);
@@ -2595,6 +2599,7 @@ export class Daemon {
                 procs: await this.procs().catch(() => undefined),
                 self: [process.pid, process.ppid],
                 scope: 'cargo-cap',
+                skipFfuSlots: runnerFirstSettings(this.cfg).ffuFirstSweepMode === 'on',
                 closed: this.closedSessionDirs(),
                 ffuSized: this.ffuSized,
                 repoCache,
@@ -2619,8 +2624,8 @@ export class Daemon {
           },
           // w896: with a worker root, only what is inside it is removed; the rest is measured and listed. The Dev Drive's folders (w900) are inside it.
           root: roots,
-          // FF Factory's own leftovers (w626): only while free space is below the soft threshold, or asked for.
-          ...(low || opts.dryRun ? { own: this.ownLeftovers(guard) } : {}),
+          // FF Factory's own leftovers (w626): full plan while free space is low or dry-run; on hourly passes check idle player slots (w9569).
+          own: this.ownLeftovers(guard, low, !low && !opts.dryRun),
         });
       },
       // w1755: on Windows only the install drive is measured (biggestConsumers' root).
@@ -2822,7 +2827,7 @@ export class Daemon {
    * FF Factory's own leftovers here (server/ownLeftovers.ts, w626): stale player slots, pushed agent worktrees of the
    * clone, Unity editors nothing needs. Planned with the pool's sandboxes, the agents running now and the processes.
    */
-  private ownLeftovers(guard: CleanupGuard) {
+  private ownLeftovers(guard: CleanupGuard, low = false, slotsOnly = false) {
     const inputs = async (): Promise<OwnLeftoverInputs> => {
       const platform = process.platform;
       const read = (p: string) => fs.readFileSync(p, 'utf8');
@@ -2849,13 +2854,15 @@ export class Daemon {
         relax: [this.cfg.repoPath, this.sandboxRoot()].filter((x): x is string => !!x),
         editorDirs: [...(this.cfg.unityEditorRoot ? [this.cfg.unityEditorRoot] : []), ...(homeOk ? hubEditorDirs(up, process.env, HOME, read) : []), ...listed].filter(onDrive),
         procs: procs?.map((p) => p.cmd),
+        low,
+        slotsOnly,
       };
     };
     return {
       plan: async () => planOwnLeftovers(await inputs()),
       run: async (plan: Awaited<ReturnType<typeof planOwnLeftovers>>) => {
         const i = await inputs();
-        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, procs: async () => (await this.procs()).map((p) => p.cmd) }));
+        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, procs: async () => (await this.procs()).map((p) => p.cmd) }));
       },
     };
   }
