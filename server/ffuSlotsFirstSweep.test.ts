@@ -48,15 +48,15 @@ test('w8522: with ffuFirstSweepMode on, a held slot a cargo build runs in is kep
   }
 });
 
-test('w8522: ffuFirstSweepMode parses on, warn and off, falls back to warn, and the daemon says it at start', async () => {
+test('w8522: ffuFirstSweepMode parses on, warn and off, falls back to on (w9594), and the daemon says it at start', async () => {
   const { runnerFirstSettings, ffuFirstSweepModeLine } = await import('./installLeftovers.ts');
-  assert.equal(installLeftoverSettings({}).ffuFirstSweepMode, 'warn');
+  assert.equal(installLeftoverSettings({}).ffuFirstSweepMode, 'on');
   for (const m of ['on', 'warn', 'off'] as const) assert.equal(runnerFirstSettings({ ffuFirstSweepMode: m }).ffuFirstSweepMode, m);
-  assert.equal(runnerFirstSettings({ ffuFirstSweepMode: 'yes' }).ffuFirstSweepMode, 'warn');
+  assert.equal(runnerFirstSettings({ ffuFirstSweepMode: 'yes' }).ffuFirstSweepMode, 'on');
   assert.equal(runnerFirstSettings({ runnerFirstMode: 'off' }).runnerFirstMode, 'off', 'the runner switch still reads beside it');
-  assert.match(ffuFirstSweepModeLine({}), /first step's second part: warn \(the default\) \(w8522\)$/);
-  assert.match(ffuFirstSweepModeLine({ ffuFirstSweepMode: 'on' }), /: on \(daemon.json ffuFirstSweepMode\)/);
-  assert.match(ffuFirstSweepModeLine({ ffuFirstSweepMode: 1 }), /: warn \(daemon.json ffuFirstSweepMode 1 is not/);
+  assert.match(ffuFirstSweepModeLine({}), /first step's second part: on \(the default\) \(w8522\)$/);
+  assert.match(ffuFirstSweepModeLine({ ffuFirstSweepMode: 'warn' }), /: warn \(daemon.json ffuFirstSweepMode\)/);
+  assert.match(ffuFirstSweepModeLine({ ffuFirstSweepMode: 1 }), /: on \(daemon.json ffuFirstSweepMode 1 is not/);
 });
 
 test('w8544: take sweeps a slot that changed hands, once, and never one this session already held', (t) => {

@@ -2883,10 +2883,10 @@ export function appendTakeSweepLog(root: string, line: string): void {
 }
 
 export type TakeSweepModeName = 'off' | 'warn' | 'on';
-/** A mode as written (daemon.json, the env var, the file): on or off without regard to case, anything else warn. */
+/** A mode as written (daemon.json, the env var, the file): warn or off without regard to case, anything else on (w9594). */
 export const takeSweepModeText = (v: unknown): TakeSweepModeName => {
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
-  return s === 'on' || s === 'off' ? s : 'warn';
+  return s === 'warn' || s === 'off' ? s : 'on';
 };
 /**
  * w8544: the file the daemon writes at start with the mode daemon.json gives (machine/ffuSlotTakeSweep.ts writeTakeSweepFile).

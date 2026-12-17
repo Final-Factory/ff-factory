@@ -424,7 +424,7 @@ export interface SlotCachesDeps {
 export type DeadSlotCacheMode = "off" | "warn" | "on";
 export function deadSlotCacheMode(v: unknown): DeadSlotCacheMode {
   const s = typeof v === "string" ? v.trim().toLowerCase() : "";
-  return s === "on" || s === "off" ? s : "warn";
+  return s === "warn" || s === "off" ? s : "on";
 }
 /** w8594: the daemon's start line for the mode, naming where it came from. */
 export function deadSlotCacheModeLine(v: unknown): string {

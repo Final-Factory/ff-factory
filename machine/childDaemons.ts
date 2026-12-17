@@ -119,6 +119,7 @@ const MACHINE_WIDE_OFF = {
   runnerEnvHeal: 'off',
   benchQuiet: 'off',
   runnerFirstMode: 'off',
+  runnerTargetMode: 'off',
   ffuFirstSweepMode: 'off',
   helperHeal: 'off',
   liveRunGuard: 'off',

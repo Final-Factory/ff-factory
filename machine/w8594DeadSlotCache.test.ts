@@ -66,14 +66,15 @@ function keeper(t: TestContext, mode: DeadSlotCacheMode | undefined, list: Sb[],
   return { root, log, removed, caches };
 }
 
-test("w8594: the mode parser and its start line: warn by default, on and off as said, anything else warn", () => {
-  assert.equal(deadSlotCacheMode(undefined), "warn");
+test("w8594: the mode parser and its start line: on by default (w9594), warn and off as said, anything else on", () => {
+  assert.equal(deadSlotCacheMode(undefined), "on");
   assert.equal(deadSlotCacheMode(" ON "), "on");
+  assert.equal(deadSlotCacheMode("warn"), "warn");
   assert.equal(deadSlotCacheMode("off"), "off");
-  assert.equal(deadSlotCacheMode("yes"), "warn");
-  assert.match(deadSlotCacheModeLine(undefined), /warn/);
-  assert.match(deadSlotCacheModeLine("on"), /rule on/);
-  assert.match(deadSlotCacheModeLine("yes"), /warn/);
+  assert.equal(deadSlotCacheMode("yes"), "on");
+  assert.match(deadSlotCacheModeLine(undefined), /rule on/);
+  assert.match(deadSlotCacheModeLine("warn"), /rule warn/);
+  assert.match(deadSlotCacheModeLine("yes"), /rule on/);
 });
 
 test("w8594 warn: an idle light folder's cache untouched 2 h is logged once with its size and listed, never removed", async (t) => {
