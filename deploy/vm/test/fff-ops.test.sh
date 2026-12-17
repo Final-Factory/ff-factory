@@ -260,6 +260,17 @@ EOF
     if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
   done
   echo "ok: fff-ops-priv disk-usage reaches fffctl with no option; any other word is refused"
+  # agy-cap (w9491): read only; --json and --percent N (a number) only.
+  [ "$(upriv agy-cap)" = "FFFCTL [agy-cap]" ] || fail "priv: agy-cap: $(upriv agy-cap)"
+  [ "$(upriv agy-cap --percent 50 --json)" = "FFFCTL [agy-cap] [--percent] [50] [--json]" ] || fail "priv: agy-cap --percent 50 --json: $(upriv agy-cap --percent 50 --json)"
+  for bad in 'agy-cap --percent' 'agy-cap --percent x' 'agy-cap --percent 5;id' 'agy-cap --sign-in a' 'agy-cap set 70' 'agy-cap extra'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv agy-cap reaches fffctl with --json and --percent N only"
   # fence-check (w5506): read only, no option at all.
   [ "$(upriv fence-check)" = "FFFCTL [fence-check]" ] || fail "priv: fence-check: $(upriv fence-check)"
   for bad in 'fence-check /etc/fff/vault.key' 'fence-check --pid 1' 'fence-check extra' 'fence-check;id' 'fencecheck'; do

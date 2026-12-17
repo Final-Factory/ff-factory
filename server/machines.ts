@@ -568,7 +568,9 @@ export interface MachineHooks {
    * w8703: the model a worker's NEW process starts on when it is not the one its record names (its person's default
    * model, Agents.modelPlan), with the words for the log; undefined: it starts on its own. Never asked for a live process.
    */
-  modelFor?: (info: SessionInfo) => { model: string; auto: boolean; why: string } | undefined;
+  modelFor?: (info: SessionInfo) => { model: string; auto: boolean; why: string; fresh?: true } | undefined;
+  /** w9491: the hand-off that opens a NEW conversation when modelFor moves a worker to the other engine (`fresh`). */
+  freshHandOff?: (info: SessionInfo) => string;
   /** w8703: a worker's new process was sent its start on another model than its last one ran on (`from`): logged by Agents. */
   modelMoved?: (info: SessionInfo, from: string | undefined, why: string) => void;
 }
@@ -2866,12 +2868,17 @@ export class MachineManager {
     // never happened and its daemon's next report would put the old model back for good.
     const remodel = s.live || s.info.kind !== 'worker' || isMidTurn(s.info) || this.starting.has(s.info.id) ? undefined : this.hooks.modelFor?.(s.info);
     const hadModel = s.info.model;
+    // w9491: a move to the other engine (the weekly Gemini cap) cannot resume the conversation: a new one, with a hand-off.
+    const hadConversation = s.info.sdkSessionId;
+    const handOff = remodel?.fresh && hadConversation ? this.hooks.freshHandOff?.(s.info) : undefined;
     if (remodel) s.info.model = remodel.model;
+    if (handOff) delete s.info.sdkSessionId;
     let spec: LaunchSpec;
     try {
       spec = this.hooks.specFor(s.info, m);
     } catch (e) {
       if (remodel) s.info.model = hadModel;
+      if (handOff) s.info.sdkSessionId = hadConversation;
       throw e;
     }
     if (remodel) {
@@ -2915,13 +2922,14 @@ export class MachineManager {
     const saved = !s.live && s.info.savedWork ? savedNote(s.info.savedWork) : undefined;
     // Its Live view ended with its sandbox's release (w1582): it stages the view again before it answers.
     const lost = !s.live && s.info.liveLost ? liveLostNote(s.info.liveLost) : undefined;
-    const said = [updated, moved ? movedNote(m, s.info.movedFrom!, moved) : undefined, saved, lost, text].filter(Boolean).join('\n\n');
+    const said = [handOff, updated, moved ? movedNote(m, s.info.movedFrom!, moved) : undefined, saved, lost, text].filter(Boolean).join('\n\n');
     // w5515: the account this send hands it; its daemon's report of the account its process started on is taken only if it is one of these.
     const handed = this.handedAccounts.get(s.info.id) ?? new Set<string>();
     handed.add(sessionAccount(spec.env, m.id, !!m.local));
     this.handedAccounts.set(s.info.id, handed);
-    this.post(m.id, { type: 'send', info: s.info, lastSeq: this.store.lastSeq(s.info.id), spec, text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), ...(files.length ? { attachments: files } : {}) });
-    if (remodel) this.hooks.modelMoved?.(s.info, hadModel, remodel.why);
+    this.post(m.id, { type: 'send', info: s.info, lastSeq: this.store.lastSeq(s.info.id), spec, text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), ...(files.length ? { attachments: files } : {}), ...(handOff ? { fresh: true as const } : {}) });
+    // A fresh start (w9491) still moved a conversation along: logged as a switch, as one that kept it is.
+    if (remodel) this.hooks.modelMoved?.(handOff ? { ...s.info, sdkSessionId: hadConversation } : s.info, hadModel, remodel.why);
     // w3597: it takes a slot from now, and its message is kept in case the daemon refuses it at an agent cap.
     if (!isMidTurn(s.info)) {
       this.starting.set(s.info.id, { at: Date.now(), text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), attachments });

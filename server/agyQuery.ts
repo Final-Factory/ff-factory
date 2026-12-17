@@ -374,12 +374,63 @@ export function toolInputOf(call: Json): Record<string, unknown> {
 function blocksText(content: unknown): string {
   const list = Array.isArray(content) ? content : content ? [content] : [];
   const out: string[] = [];
-  for (const b of list as Json[]) {
-    if (b.type === 'text' && typeof b.text === 'string') out.push(b.text);
+  for (const b of list as (Json | string)[]) {
+    if (typeof b === 'string') out.push(b);
+    else if (b.type === 'text' && typeof b.text === 'string') out.push(b.text);
     else if (b.type === 'content') out.push(blocksText(b.content));
     else if (b.type === 'diff') out.push(`edited ${String(b.path ?? '')}`);
   }
   return out.join('\n');
+}
+
+/**
+ * w9509: text for a tool_call_update's tool_result. When agy aborts sibling calls in a parallel batch after a
+ * permission refusal (cff1b819: three Read calls under ffu-sandboxes/slot2/ right after a refused Bash call),
+ * their tool_call_update carries status "failed" with no content or rawOutput. Never emit an empty tool error:
+ * extract any error/message/reason field, else name the earlier refusal in this turn, else note agy gave no text.
+ */
+export function toolResultText(u: Json, lastRefusal?: string): string {
+  const fromBlocks = blocksText(u.content);
+  if (fromBlocks.trim()) return fromBlocks;
+  if (u.rawOutput !== undefined && u.rawOutput !== null) {
+    const raw = typeof u.rawOutput === 'string' ? u.rawOutput : JSON.stringify(u.rawOutput);
+    if (raw.trim() && (u.status !== 'failed' || raw.trim() !== '{}')) return raw;
+  }
+  if (u.status === 'failed') {
+    const err = u.error;
+    const fromErr =
+      typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && typeof (err as Json).message === 'string'
+          ? String((err as Json).message)
+          : typeof u.message === 'string'
+            ? u.message
+            : typeof u.reason === 'string'
+              ? u.reason
+              : '';
+    if (fromErr.trim()) return fromErr;
+    if (lastRefusal?.trim()) {
+      return `tool cancelled by agy after an earlier permission refusal in this turn (${lastRefusal.replace(/\s+/g, ' ').trim().slice(0, 200)})`;
+    }
+    return 'tool failed (agy returned no error text)';
+  }
+  return fromBlocks;
+}
+
+/**
+ * w9509: one-time nudge sent when agy ends a turn ok with no final reply (typically after a PreToolUse guard
+ * returned reject_once over ACP, which carries no reason field and causes agy to abort the turn immediately).
+ * Passing the guard's refusal reason(s) lets the model see why the tool was refused and continue cleanly.
+ */
+export function emptyTurnNudge(refusals: readonly string[]): string {
+  if (refusals.length) {
+    const why = [...new Set(refusals.map((r) => r.replace(/\s+/g, ' ').trim()).filter(Boolean))]
+      .slice(-2)
+      .map((r) => r.slice(0, 300))
+      .join('; ');
+    return `Your previous turn ended with no final reply because a tool call was refused by FF Factory's guard (${why}). Continue your work without that refused call (use another approach that respects the guard), and finish with your report.`;
+  }
+  return 'Your previous turn ended with no final reply. Continue your work if anything remains, or write your final report now.';
 }
 
 /** The PreToolUse hooks the session's options carry (the portal's guards), run as Claude Code would before a tool. */
@@ -788,6 +839,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       return said;
     };
     let lastSaid = '';
+    let turnRefusals: string[] = [];
+    let refusedSinceText = false;
     const toolsSeen = new Set<string>();
     const done = new Set<string>();
 
@@ -796,6 +849,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         case 'agent_message_chunk': {
           const t = blocksText(u.content);
           if (!t) return;
+          if (t.trim()) refusedSinceText = false;
           turnOutChars += t.length;
           stepSeenSinceUpdate = true;
           if (thought) {
@@ -831,7 +885,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           }
           if ((u.status === 'completed' || u.status === 'failed') && !done.has(id)) {
             done.add(id);
-            const out = blocksText(u.content) || (u.rawOutput === undefined ? '' : typeof u.rawOutput === 'string' ? u.rawOutput : JSON.stringify(u.rawOutput));
+            const out = toolResultText(u, turnRefusals[turnRefusals.length - 1]);
             push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: out.slice(0, 200_000), is_error: u.status === 'failed' }] } } as never });
           }
           return;
@@ -877,7 +931,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };
       }
       // ACP carries no reason with a refusal: the agent learns it was refused, and the portal's words reach it as a tool result
-      push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseID, content: decision.message, is_error: true }] } } as never });
+      const refusalReason = decision.message || 'refused';
+      turnRefusals.push(refusalReason);
+      refusedSinceText = true;
+      push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseID, content: refusalReason, is_error: true }] } } as never });
       const id = pick(['reject_once', 'reject_always']);
       return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };
     };
@@ -1017,15 +1074,18 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           const mine = { cancelled: false };
           turn = mine;
           lastSaid = '';
+          turnRefusals = [];
+          refusedSinceText = false;
           resetTurnTracking();
           yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
-          const sendPrompt = () =>
-            rpc!.request('session/prompt', { sessionId, prompt: blocks }).then(
+          const sendPrompt = (promptBlocks: Json[] = blocks) =>
+            rpc!.request('session/prompt', { sessionId, prompt: promptBlocks }).then(
               (r) => push({ end: r as Json }),
               (e: Error) => push({ error: e }),
             );
           sendPrompt();
           let noModelRetried = false;
+          let emptyRetried = false;
           for (;;) {
             const it = await take();
             if ('msg' in it) {
@@ -1041,7 +1101,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
             while (items.length && 'msg' in items[0]) yield (items.shift() as { msg: SDKMessage }).msg;
             const stop = String(it.end.stopReason ?? 'end_turn');
             if (stop === 'cancelled' || mine.cancelled) break; // the portal ended this turn itself (interrupt)
-            const ok = stop === 'end_turn' || stop === 'max_turn_requests';
+            let ok = stop === 'end_turn' || stop === 'max_turn_requests';
             // w9497: agy ran no turn, for want of a model, but ended it as a success. Set the model again and send the message
             // once more; a second time fails the run (the session goes to error, so the dispatcher hears a failed start and a
             // coordinator answers on Claude, agents.ts agyFellBack) instead of filing agy's warning as a finished turn.
@@ -1049,19 +1109,39 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
               if (!noModelRetried) {
                 noModelRetried = true;
                 const set = await applyModel();
-                options?.stderr?.(`agy: the turn ran without a model ("${said.trim().slice(0, 200)}"); model ${model} ${set ? 'set again' : 'could not be set'}, sending the message once more (w9497)
-`);
+                options?.stderr?.(`agy: the turn ran without a model ("${said.trim().slice(0, 200)}"); model ${model} ${set ? 'set again' : 'could not be set'}, sending the message once more (w9497)\n`);
                 sendPrompt();
                 continue;
               }
               throw new Error(`agy (the Antigravity CLI) could not start a turn on ${model}: ${said.trim().slice(0, 300)} (twice, the model set before each; w9497)`);
+            }
+            // w9509: agy aborts a turn with stopReason end_turn and no final text after a permission refusal (cc3fe005,
+            // cff1b819). Nudge it once with the guard's refusal reason(s); if it still ends with no final text, report
+            // the turn as failed (error_during_execution) instead of silently ok.
+            let emptyFailure = '';
+            const silentEmpty = ok && (!lastSaid.trim() || (refusedSinceText && !said.trim()));
+            if (silentEmpty) {
+              if (!emptyRetried) {
+                emptyRetried = true;
+                const nudge = emptyTurnNudge(turnRefusals);
+                options?.stderr?.(`agy: turn ended ok with no final text${turnRefusals.length ? ' after a tool refusal' : ''}; nudging once (w9509)\n`);
+                refusedSinceText = false;
+                sendPrompt([{ type: 'text', text: nudge }]);
+                continue;
+              }
+              ok = false;
+              const lastRefusal = turnRefusals[turnRefusals.length - 1]?.replace(/\s+/g, ' ').trim().slice(0, 200);
+              emptyFailure = lastRefusal
+                ? `(agy ended the turn with no final text after a nudge; last guard refusal: ${lastRefusal})`
+                : '(agy ended the turn with no final text after a nudge)';
+              options?.stderr?.(`agy: ${emptyFailure} (w9509)\n`);
             }
             const tu = collectTurnUsage();
             yield {
               type: 'result',
               subtype: ok ? 'success' : 'error_during_execution',
               is_error: !ok,
-              result: ok ? lastSaid : `${lastSaid}${lastSaid ? '\n\n' : ''}(agy stopped: ${stop})`,
+              result: ok ? lastSaid : emptyFailure || `${lastSaid}${lastSaid ? '\n\n' : ''}(agy stopped: ${stop})`,
               total_cost_usd: costUSD,
               modelUsage: tu.modelUsage,
               usage: tu.usage,

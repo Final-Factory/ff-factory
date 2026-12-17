@@ -23,9 +23,9 @@ import type { UserRole } from '../shared/types.ts';
 /** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
 export const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
 
-/** The paths the hub passes on (§4.2, w8946); anything else under /p/<id>/ is the hub's own (the page, S2b). */
-const CELL_PATH = /^\/p\/([^/]+)\/(api|ws|live|mcp|machine|provider)(\/.*)?$/;
-export type CellKind = 'api' | 'ws' | 'live' | 'mcp' | 'machine' | 'provider';
+/** The paths the hub passes on (§4.2, w8946, w9516); anything else under /p/<id>/ is the hub's own (the page, S2b). */
+const CELL_PATH = /^\/p\/([^/]+)\/(api|ws|live|mcp|machine|join|provider)(\/.*)?$/;
+export type CellKind = 'api' | 'ws' | 'live' | 'mcp' | 'machine' | 'join' | 'provider';
 
 /** Bearer token pass-through modes: machine tokens (`ffm_`), scoped intake keys (`ffsb_`), or FFBox provider token. */
 export type PassBearer = 'machine' | 'intake' | 'provider' | false;
@@ -345,6 +345,12 @@ export class CellProxy {
       if (!this.d.auth.account(who.user)) return answer(401, { error: 'API key refused: its login no longer exists' });
       if (!this.granted(who.user, m.id)) return say(this.refusal(who.user, m.id));
       user = who.user;
+    } else if (m.kind === 'join') {
+      // w9516: tailnet-only bootstrap scripts (/p/<id>/join, /p/<id>/join/unix.sh, ...); no login required, never leaks unknown projects.
+      const off = tailnetOnly(req, 'joining a machine');
+      if (off) return answer(403, { error: off });
+      if (!this.d.projects.cellOf(m.id)) return answer(502, NOT_REACHABLE);
+      user = '';
     } else {
       const v = checkMachineLink(req, this.d.machineLinkMode(), `HTTP /p/${m.id.slice(0, 40)}/machine`);
       if (v.refuse) return answer(403, { error: 'the daemon link is tailnet-only' });
@@ -386,7 +392,7 @@ export class CellProxy {
       this.log(`cell ${cell.id}: no hub secret: ${(e as Error).message}`);
       return answer(502, NOT_REACHABLE);
     }
-    const noNotReady = kind === 'machine' || passBearer === 'intake';
+    const noNotReady = kind === 'machine' || kind === 'join' || passBearer === 'intake';
     await new Promise<void>((resolve0) => {
       const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
       // An MCP call can run for minutes: the sweep ends it when its login or its grant goes (S2a review L4).

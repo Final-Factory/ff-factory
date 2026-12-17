@@ -30,6 +30,13 @@ On 2026-12-17 at 01:00Z worker 19e7a812 (w9367, on beast/agent17, gemini-4-neon)
 - **The model is always set**, the default included, and a refused `session/set_model` is said on the session's stderr. When agy refuses it, the session config option of category `model` (ACP session config options) takes the same id (agyQuery.ts `applyModel`, `modelOptionFor`).
 - **A turn agy runs without a model** (its text matches `AGY_NO_MODEL`: "failed to construct executor" or "plan model not specified") is not a result: the model is set again and the message sent once more. A second time, the run fails with the error `agy (the Antigravity CLI) could not start a turn on <model>: …`. The session goes to error, so the dispatcher hears a failed worker (not a finished turn with agy's warning as its report), and a coordinator answers on Claude for a while (agyFellBack, below).
 
+## Silent empty turns after tool refusals (w9509)
+
+When a PreToolUse guard denies a tool call over ACP, `agyQuery.ts` answers `session/request_permission` with `reject_once` (ACP has no field for a refusal reason). `agy acp` treats `reject_once` as a user denial: it immediately aborts the turn with `stopReason: 'end_turn'` and no assistant text, and marks any sibling tool calls in the same parallel batch as `status: 'failed'` with empty `content`/`rawOutput` (seen on m5 in sessions `cc3fe005` and `cff1b819`, where three sibling `Read` calls under `ffu-sandboxes/slot2/` got empty tool errors right after a refused Bash call, then succeeded on the next turn).
+
+- **No empty tool errors (`toolResultText`).** A failed `tool_call_update` with no `content`, `rawOutput`, or error field names the earlier permission refusal in that turn (or notes that agy returned no error text), never an empty `[tool error]`.
+- **Nudge once, then fail (`emptyTurnNudge`).** When a turn ends `end_turn` or `max_turn_requests` with no final text (or with no text after a permission refusal), `agyQuery.ts` sends one follow-up prompt carrying the guard's refusal reason(s) so the model learns why the tool was refused and can continue in the same turn. If it still ends with no final text, the turn is reported as `error_during_execution` (`is_error: true`), never silently `ok`.
+
 ## Where the sign-in comes from
 
 - **Which entry.** A run on agy takes the Antigravity sign-in of the pool that would have paid on Claude (docs/vault.md section 16, kind `antigravity`): the entry owned by the person whose pool the run's person's pool setting names (their own unless they picked another's, w1717), else an entry shared with anyone. The run's person is the requester, the token user, or the system payer for the dispatcher; a dispatcher on `pool:<login>` takes that person's own. So Scott, whose pool setting names Ben's pool, runs on Ben's sign-in (ben, 2026-12-10: "scott can make requests through his orchestrator into my machines, thats the whole point"), and a person whose setting names their own pool gets no one else's. On a project cell the setting is the cell's own: the hub does not send it. With no such entry, the start fails and gives the reason. It never falls back to Claude or to another person's sign-in.
@@ -90,3 +97,41 @@ Both are set live with `set_app_config` (owners only): `orchestrator.gemini` is 
 ## Skills from the Claude plugin marketplaces
 
 A session on agy gets its own global `config/plugins.json` in its `--gemini-dir` (server/agyQuery.ts `writePluginBridge`). It inherits the `.agents/plugins.json` of every Claude Code plugin marketplace the run has (`<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/marketplaces/<name>/`). So a marketplace that is also an Antigravity plugin source (each plugin folder holds a `plugin.json` and `skills/<name>/SKILL.md`, and the repo root lists the plugins folder in `.agents/plugins.json`) gives its skills to the person's agy sessions with no install step. A marketplace without that file is skipped.
+
+## The weekly cap (w9491)
+
+Ben, 2026-12-16: "make sure that this portal cannot use more than 80% of my weekly google usage so i have 20% for my personal
+use". The portal stops using an Antigravity sign-in once its weekly Gemini meter (the `Gemini Models` weekly window of
+`agy usage`) reaches the cap, until that window resets. The rest of the week's quota is the owner's own.
+
+**Where the threshold lives:** config.json `agyCap.weeklyPercent` (default 80). Ben (an owner) changes it with
+`set_app_config agyCap.weeklyPercent <0..100>`; it applies at once, no restart. 100 turns the cap off. Two more keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `agyCap.weeklyPercent` | 80 | Percent used at or above which the portal holds the sign-in. |
+| `agyCap.staleMinutes` | 60 | A reading older than this counts as unknown, and unknown is held (fail safe), 10 to 720. |
+| `agyCap.signIns` | every sign-in | Vault entry names the cap applies to (edit config.json). |
+
+**The rule** is one pure function, `agyCapState` in server/agyCap.ts, of the newest reading, the config and the clock:
+over the cap, held until the weekly reset; no reading or a stale one, held as unknown; a reading whose window has reset
+since, free; else free. Every agy start asks it afresh: no agent judges it.
+
+**What a hold does:**
+- Model lists show the sign-in's Gemini as out (as at agy's own 100%): Auto workers and coordinators pick Claude.
+- Coordinators (orchestrators, the dispatcher, standing agents on agentProvider agy): `coordinatorAgyEnv` refuses, and they
+  answer on Claude; one running a turn on Gemini finishes that turn and moves to Claude when idle (within 30 s).
+- Workers: `agySessionEnv` refuses with a wait until the reset. A worker already running on Gemini moves to Claude before
+  its next turn (agents.ts `agyCapPlan`), in a new conversation with a hand-off (Claude cannot resume a Gemini
+  conversation), even when its model was pinned. So the most a running session overshoots is the one turn it was in.
+- The All projects chat of the sign-in's owner gets one line when the hold engages and one when it lifts.
+- system_status and the Usage view carry a `Gemini weekly cap` line per sign-in: the cap, the percent and held or free.
+
+**The meter:** AgyAccounts reads `agy usage` every 15 minutes (`usagePollMinutes`); the cap asks for a fresh reading every 5
+minutes within 15 points of the cap or while unknown, every 30 elsewhere. 60 minutes of staleness is two missed checks at
+the slow pace: one failed `agy usage` does not flip the portal to Claude, and an unread meter spends at most about an hour
+of the portal's use.
+
+**Checking it from a shell:** `fffctl agy-cap` on the VM (`node server/agyCapCli.ts` in the portal's folder elsewhere)
+prints each sign-in free or HELD from the readings the portal kept (`<dataDir>/quota-history.json`); `--percent N` asks
+"what if the cap were N" and changes nothing; `--json`; exit 2 when held.

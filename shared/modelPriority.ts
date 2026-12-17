@@ -194,13 +194,14 @@ const tiers = (primary: string[], fallback: string[] = []): ModelTiers => {
  * - small: Primary gemini-4-neon and sonnet, no Fallback.
  * - dispatcher: unchanged (config orchestrator.gemini if set, then orchestratorModel).
  */
-export function autoModelTiers(kind: AnyModelList, o: { gemini?: string; geminiOff?: boolean; orchestratorModel?: string; workerModel?: string } = {}): ModelTiers {
+export function autoModelTiers(kind: AnyModelList, o: { gemini?: string; geminiOff?: boolean; agyDefault?: boolean; orchestratorModel?: string; workerModel?: string } = {}): ModelTiers {
   const own = o.orchestratorModel?.trim() || 'opus';
   switch (kind) {
     case 'chat':
-      return o.geminiOff ? tiers([own]) : tiers([own], [o.gemini || 'gemini-4-neon']);
+      if (o.geminiOff) return tiers([own]);
+      return o.agyDefault ? tiers([o.gemini || 'gemini-4-neon'], [own]) : tiers([own], [o.gemini || 'gemini-4-neon']);
     case 'dispatcher':
-      return o.gemini ? tiers([o.gemini], [own]) : tiers([own]);
+      return o.gemini || (o.agyDefault && !o.geminiOff) ? tiers([o.gemini || 'gemini-4-neon'], [own]) : tiers([own]);
     case 'worker':
       return tiers(['gemini-4-neon', o.workerModel?.trim() || 'opus']);
     case 'small':

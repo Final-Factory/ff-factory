@@ -8331,6 +8331,9 @@ export class Daemon {
               throw new Error(why);
             }
             const e = this.entry(msg.info, msg.lastSeq);
+            // w9491: the portal moved it to the other engine (the weekly Gemini cap), whose runtime cannot resume this
+            // conversation: the new process starts a new one (the portal's message opens with a hand-off).
+            if (msg.fresh && !e.s.live) delete e.s.info.sdkSessionId;
             e.spec = msg.spec;
             // w7160 (the w7163 review, P2): when this worker was first placed in its sandbox, the move rescue's anchor.
             notePlacement(appDirOfConfig(this.cfg), id, msg.spec.sandbox);

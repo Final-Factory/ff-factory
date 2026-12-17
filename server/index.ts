@@ -105,6 +105,7 @@ import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPe
 import { VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, setVaultContext, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
+import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } from './modelPrefs.ts';
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
@@ -131,11 +132,11 @@ import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
 import { portalAddresses, portalPublicKey, portalSshMessage, portalSshMode, portalSshUnused, tailnetAddress, tailnetAddresses } from './machineSsh.ts';
 import { machineSshHttp } from './machineSshHttp.ts';
 import { tailscaleWhois } from './machineJoin.ts';
-import { JOIN_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
+import { JOIN_PATHS, JOIN_PUBLIC_PATHS, WINDOWS_INSTALLER_NAME, machineJoinHttp, windowsInstaller } from './machineJoinHttp.ts';
 import { bundleServedLine, updateBundleFor } from './machineLink.ts';
 import { issueMachineToken, MACHINE_ID } from './machineTokens.ts';
 import { machineCredential, type CellMachineDeps } from './cellMachines.ts';
-import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
+import { directTailnetOnly, originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
 import { syntheticRequest } from './portalAct.ts';
 import { clientAddress, configureClientAddress, directAddress, useSignedPeer } from './clientAddress.ts';
@@ -406,6 +407,34 @@ defaultAgySignIn = (role, person) => {
   return list.length === 1 ? `Antigravity sign-in ${list[0].name}` : undefined;
 };
 if (!isDryRun) agyAccounts.start();
+/**
+ * w9491: the portal's cap on each Antigravity sign-in's weekly Gemini quota (server/agyCap.ts, config agyCap): its reading is
+ * the last good `agy usage` check of this process, else the last quota sample kept on disk (quota-history.json), so a restart
+ * starts from what was read before it.
+ */
+const agyCapReading = (name: string): AgyCapReading | undefined => {
+  const h = agyAccounts.list().find((x) => x.name === name);
+  const w = h?.quota?.find((g) => /gemini/i.test(g.group) && g.weekly)?.weekly;
+  if (h?.checkedAt && w) return { weeklyPct: w.percent, ...(w.resetsAt ? { resetsAt: w.resetsAt } : {}), atMs: h.checkedAt };
+  const s = quotaCalibration.latestFor(name);
+  const at = s ? Date.parse(s.at) : NaN;
+  return s && s.weeklyPct !== undefined && Number.isFinite(at) ? { weeklyPct: s.weeklyPct, ...(s.weeklyResetsAt ? { resetsAt: s.weeklyResetsAt } : {}), atMs: at } : undefined;
+};
+const agyCap = new AgyCapWatch({
+  cfg: () => cfg.agyCap,
+  signIns: () => agyAccounts.list().map((h) => h.name),
+  reading: agyCapReading,
+  recheck: () => void agyAccounts.tick(true),
+  log: (line) => console.log(line),
+  // One line in the All projects chat of the sign-in's owner (else the system payer), shown without waking its orchestrator.
+  notify: (name, text) => {
+    const owner = agyAccounts.list().find((x) => x.name === name)?.owner ?? identity.systemPayer().userId;
+    const u = identity.get(owner);
+    const to = agents.orchestrators.personalFor(u ? asRequester(u) : identity.systemPayer(), true);
+    if (!sessions.deliverDisplayOnly(to.info.id, text, text.slice(0, 200))) sessions.send(to.info.id, text, 'system');
+  },
+});
+if (!isDryRun) agyCap.start();
 const agySignIn = new AgySignIn(agyAccounts, agyDeps);
 // w8912: a portal whose config runs a role on agy (agentProvider) puts its pinned agy in place at the start, for the portal-side
 // sessions (orchestrators, the dispatcher, the orchestration worker); machines run their own (machine/sharedCaches.ts pinnedAgy).
@@ -555,7 +584,9 @@ const joinHttp = machineJoinHttp({
     if (platform) machines.update(machineId, { platform });
     return issueMachineToken(cfg.dataDir, machineId);
   },
-  portalUrl: (req) => originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, ''),
+  portalUrl: (req) => (cellIdentity ? (cfg.publicUrl ?? '').replace(/\/+$/, '') : '') || originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, ''),
+  // w9516: a cell's public GET /join/* routes may be fetched directly over the tailnet (unsigned) or via the hub (signed).
+  tailnetOnly: (req, what) => (cellIdentity && !cellIdentity.reach(req) ? directTailnetOnly(req, what) : tailnetOnly(req, what)),
   // w2004: the clone of a new computer with no GitHub login of its own, where machines.githubFromVault is on for it.
   githubToken: (machineId, person) => githubTokens()?.forMachine(machineId, person, `${machineId}'s worker install (the game repo's clone)`),
   script: (kind) => joinHttpScript(kind),
@@ -3479,7 +3510,7 @@ route('GET', '/api/machines/join/device', async (req) => {
 route('POST', '/api/machines/join', async (req) => {
   requireJoinOwner(req);
   const b = await readJson<{ id?: string; tailnetName?: string; maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; playOnly?: boolean }>(req);
-  const portalUrl = originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, '');
+  const portalUrl = (cellIdentity ? (cfg.publicUrl ?? '').replace(/\/+$/, '') : '') || originOf(req) || (cfg.publicUrl ?? '').replace(/\/+$/, '');
   let made: ReturnType<typeof machines.createJoin>;
   try {
     made = machines.createJoin({
@@ -3663,6 +3694,12 @@ const CELL_HUB_ONLY = /^\/(?:api\/login|set-password|api\/set-password|api\/logo
 async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean> {
   if (!cellIdentity) return false;
   if (url.pathname === '/api/health' && req.method === 'GET') return false;
+  // w9516: public read-only join bootstrap scripts (/join, /join/unix.sh, /join/windows.ps1, /join/windows.cmd) are
+  // allowed both via the hub (signed) and directly over the tailnet (joinHttp enforces directTailnetOnly when unsigned).
+  if (req.method === 'GET' && JOIN_PUBLIC_PATHS.has(url.pathname)) {
+    cellIdentity.verify(req, url.pathname);
+    return false;
+  }
   const v = cellIdentity.verify(req, url.pathname);
   if (!v.ok) {
     send(res, v.status, { error: `refused: ${v.why}` });
@@ -4619,6 +4656,8 @@ setVaultContext({
   agyPath: () => portalAgy,
   // w9100: an agy run that names no model takes the first Gemini model of its person's Workers list (else agy's default).
   agyModelFor: (person) => firstOfEngine(storedModelTiers(agents.modelLists(), person, 'worker'), 'agy'),
+  // w9491: the weekly Gemini cap, asked at every agy start (secrets.ts agySessionEnv, coordinatorAgyEnv)
+  agyHeld: (name) => agyCap.held(name),
   dispatcherOn: () => dispatcherAccount(),
   githubUsable: github.usable,
   githubCanReach: (person, repo) => github.canReachRepo(person, repo),
@@ -4777,6 +4816,7 @@ agents.usageLines = () => {
     ...accountSetupLines(cfg, identity.systemPayer().userId),
     ...accountLines(accountsNow(), store.sessions, new Date()),
     ...agyPlanLines(agyAccounts.plans(sessionSources()), store.sessions, new Date()),
+    ...agyCap.statusLines(),
   ];
 };
 // w8928: portal_action, a person's own orchestrator running one of the page's routes as that person (server/portalAct.ts):
@@ -5232,7 +5272,15 @@ agents.planQuota = (account, provider) => {
     calibration: cal,
   };
 };
-agents.agyQuota = (name, offsetHours) => agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota, Date.now(), offsetHours);
+agents.agyQuota = (name, offsetHours) => {
+  // w9491: a sign-in the weekly cap holds is out to every model list, as a used-up one is: Auto falls back to Claude.
+  const held = agyCap.held(name);
+  return held ? { out: held.why, ...(held.until ? { resetsAt: held.until } : {}) } : agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota, Date.now(), offsetHours);
+};
+agents.agyCapHeldFor = (person) => {
+  const got = vault.agyFor?.(person ? agents.poolOf(person) : undefined);
+  return got ? agyCap.held(got.entry.name)?.why : undefined;
+};
 if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
   // A machine's session reports its last result beside the turn's end: read it a moment later, from the store.
