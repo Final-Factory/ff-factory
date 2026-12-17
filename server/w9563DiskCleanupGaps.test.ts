@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { idleJitEntries, JIT_IDLE_DAYS } from './cacheTrim.ts';
-import { planInstallLeftovers } from './installLeftovers.ts';
+import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers } from './installLeftovers.ts';
 import { planStaleOutput, STALE_OUTPUT_DEFAULTS } from './staleOutput.ts';
 
 const DAY = 86_400_000;
@@ -55,7 +55,7 @@ test('w9563: planInstallLeftovers prunes old steam-lobby-gate/builds beyond keep
     tempRoots: [],
     guard: { home: root, keep: [], inUse: [] },
     now,
-    settings: { keepBuilds: 2, buildUntouchedHours: 24, nightlyRunDays: 14 },
+    settings: { ...INSTALL_LEFTOVER_DEFAULTS, keepBuilds: 2, buildUntouchedHours: 24, nightlyRunDays: 14 },
   });
   const taken = new Map(plan.items.map((i) => [path.relative(root, i.path).replace(/\\/g, '/'), i.rule]));
   assert.equal(taken.get(`steam-lobby-gate/builds/${'a'.repeat(40)}-win`), 'steam-lobby-gate-build');
