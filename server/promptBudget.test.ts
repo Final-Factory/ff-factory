@@ -24,7 +24,8 @@ setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
  * rendered brief and the tool descriptions, and every call re-reads them; they grew by a line at a time (the
  * audit measured 34 to 37 KB of brief and 47 KB of tool descriptions in December 2026). Each text below has a cap
  * two-sided, like the skills' budgets in final-factory-agents (scripts/check_sizes.py):
- * - more than HEADROOM over its SIZE fails: cut something, or raise the SIZE here and say why in the pull request;
+ * - more than HEADROOM over its SIZE fails: cut as many bytes as the change adds, from the same text. Raise a SIZE only
+ *   with an owner's own words raising it, quoted in the comment and the pull request (Ben, 2026-12-17, w8978: "Added always-loaded text costs as many bytes cut, unless an owner raises the cap.");
  * - more than SLACK under it fails too: a cut lowers its SIZE in the same pull request, so the room does not fill again.
  * SIZE is what was measured on 2026-12-08 (UTF-8 bytes of the rendered text). HEADROOM (1 KB) is room for the work then
  * under way on w8913 (one portal for many projects), which touches these briefs; a later pull request may take it away.
@@ -117,7 +118,7 @@ test('prompt budgets: each brief, topic and the tool descriptions stay within tw
   const problems: string[] = [];
   for (const [name, now] of Object.entries(sizes)) {
     const size = SIZE[name];
-    if (now > size + HEADROOM) problems.push(`${name}: ${now} bytes, over its budget of ${size} + ${HEADROOM}. Cut something, or raise its SIZE in server/promptBudget.test.ts and say why in the pull request`);
+    if (now > size + HEADROOM) problems.push(`${name}: ${now} bytes, over its budget of ${size} + ${HEADROOM}. Cut as many bytes as the change adds from the same text; raise its SIZE in server/promptBudget.test.ts only with an owner's words raising it, quoted in the comment and the pull request (Ben, w8978)`);
     else if (now < size * (1 - SLACK)) problems.push(`${name}: ${now} bytes, more than ${SLACK * 100}% under its SIZE of ${size}. Lower its SIZE to ${now} in server/promptBudget.test.ts`);
   }
   if (ids > IDS + ID_HEADROOM) problems.push(`request ids in tool descriptions and read_rules topics: ${ids}, more than ${IDS} + ${ID_HEADROOM}. Keep the incident in the docs or the test that guards the rule, not in the text every worker carries`);

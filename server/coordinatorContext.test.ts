@@ -188,6 +188,8 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
   // sentence on display-only notices showing straight in chat and arriving as a digest on the next turn (trimmed from
   // 416 characters to 119; the rest is in docs/orchestrators.md and the digest header): the owner's measured 30,422, so
   // the cap moved to 30,425.
+  // From here on (Ben, 2026-12-17, w8978: "Added always-loaded text costs as many bytes cut, unless an owner raises the cap."): a line added to a brief cuts as
+  // many characters from the same brief; the cap moves up only with an owner's own words raising it, quoted here.
   const PROMPT_MAX = 30_425;
   // w1163: the always-loaded sets now follow measured use (docs/tool-manifest.md); the dispatcher's is 23,436 characters
   // since w1159 gave list_work, list_sandboxes, list_machines and agent_transcript their output options. w1597 gave decide_work
@@ -227,6 +229,7 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
   // w7316 (lothsahn: "I thought we decided not to do w7302.  Doesn't that add a lot of complexity?") gave request_work
   // override_decline, a person's words that file what they declined before (trimmed from 150 characters of text to 55; the
   // rule is in the hold's own reply and docs/orchestrators.md): the owner's measured 26,770, so the cap moved to 26,775.
+  // The same rule as PROMPT_MAX's (Ben, 2026-12-17, w8978): text added cuts as much; only an owner's words raise the cap.
   const ALWAYS_LOADED_MAX = 26_775;
   await withCoordinators((agents, kinds) => {
     for (const [kind, info] of kinds) {
@@ -235,8 +238,8 @@ test('w1158: what a coordinator carries in every call stays within its budget', 
         .orchestratorToolDefs(info)
         .filter((t) => t._meta?.['anthropic/alwaysLoad'])
         .reduce((n, t) => n + t.name.length + t.description.length + JSON.stringify(z.toJSONSchema(z.object(t.inputSchema))).length, 0);
-      assert.ok(prompt <= PROMPT_MAX, `${kind}: its brief is ${prompt} characters, over ${PROMPT_MAX}: move a rarely needed rule to a read_rules topic, or cut duplication`);
-      assert.ok(tools <= ALWAYS_LOADED_MAX, `${kind}: its always-loaded tools are ${tools} characters, over ${ALWAYS_LOADED_MAX}: defer one (server/toolManifest.ts) or shorten it`);
+      assert.ok(prompt <= PROMPT_MAX, `${kind}: its brief is ${prompt} characters, over ${PROMPT_MAX}: cut as many characters as you added (move a rarely needed rule to a read_rules topic, or cut duplication); only an owner's words raise the cap (Ben, w8978)`);
+      assert.ok(tools <= ALWAYS_LOADED_MAX, `${kind}: its always-loaded tools are ${tools} characters, over ${ALWAYS_LOADED_MAX}: cut as many characters as you added (defer one in server/toolManifest.ts, or shorten it); only an owner's words raise the cap (Ben, w8978)`);
     }
   });
 });
