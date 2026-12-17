@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ensureSlotHome, slotClaudeDir, slotHomeReady, TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
+import { ensureSlotHomeAsync, slotClaudeDir, slotHomeReady, TOOLS_MEDIUM_CHILD } from './claudeHome.ts';
+import { labelHelper } from './transcriptLabels.ts';
 import { FIXED_GIT_CONFIG, HOOKS, SCANNED_KEYS, parseScan, scannedOverrides, withConfigFirst } from './safeGit.ts';
 
 /**
@@ -381,25 +382,42 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
     // fence, and have it write plugins and settings where the link leads. The slot is filled from the Medium agents' folder
     // this run just brought to master instead (claudeHome.ts seedSlotPlugins): built in tools-medium, which no worker can
     // write, and put in by one rename in a child process held in the home (ensureSlotHome, inSlotHome).
-    for (const slot of o.slots ?? []) {
+    // w9562: pre-build the Windows label helper once before seeding slots in parallel so child processes reuse it without
+    // racing csc.exe; seed slots with bounded concurrency (each slot has its own stage, lock and backup) so 35-55 slots
+    // finish in minutes rather than serially holding the update lock.
+    const slotList = (o.slots ?? []).filter((slot) => {
       const dir = slotClaudeDir(claudeDir, slot);
-      if (!dir || !fs.existsSync(dir)) continue;
+      return !!dir && fs.existsSync(dir);
+    });
+    if (d.platform === 'win32' && slotList.length && medium) labelHelper(base, (line) => d.say(line));
+    const seedOne = async (slot: string) => {
+      const dir = slotClaudeDir(claudeDir, slot);
+      if (!dir || !fs.existsSync(dir)) return;
       const label = ` (slot ${slot}, ${dir})`;
       if (!medium) {
         d.say(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins: there is no Medium agents' folder to fill it from (w7408); its agents start in the shared home (${claudeDir}).`);
-        continue;
+        return;
       }
-      d.say(`${LINE.before.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
+      const lines: string[] = [`${LINE.before.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`];
       try {
-        const r = ensureSlotHome(claudeDir, slot, undefined, Date.now(), medium, d.owner);
-        for (const did of r?.did ?? []) d.say(`slot ${slot}: ${did}`);
+        const r = await ensureSlotHomeAsync(claudeDir, slot, undefined, { now: Date.now(), medium, owner: d.owner });
+        for (const did of r?.did ?? []) lines.push(`slot ${slot}: ${did}`);
       } catch (e) {
-        d.say(`WARNING: slot ${slot}'s Claude Code home: ${(e as Error).message} (w7408).`);
-        continue;
+        lines.push(`WARNING: slot ${slot}'s Claude Code home: ${(e as Error).message} (w7408).`);
+        for (const l of lines) d.say(l);
+        return;
       }
-      d.say(`${LINE.after.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
-      if (!slotHomeReady(dir, claudeDir)) d.say(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins; its agents start in the shared home (${claudeDir}) until the next publish brings it level (w5616).`);
-    }
+      lines.push(`${LINE.after.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
+      if (!slotHomeReady(dir, claudeDir)) lines.push(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins; its agents start in the shared home (${claudeDir}) until the next publish brings it level (w5616).`);
+      for (const l of lines) d.say(l);
+    };
+    const concurrency = Math.min(4, Math.max(1, slotList.length));
+    let nextSlot = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextSlot < slotList.length) await seedOne(slotList[nextSlot++]!);
+      }),
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

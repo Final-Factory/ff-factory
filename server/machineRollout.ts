@@ -78,7 +78,14 @@ export const ROLLOUT_LIMITS = {
   cutRetryMs: 5 * 60_000,
   /** w9199: a machine whose update job deferred because it slept (a laptop on battery) is sent the update again this much later. */
   asleepRetryMs: 15 * 60_000,
+  /** w9562: a machine that refused an update/tools job because another update job is still running (e.g. a previous deploy's
+   * agent-tools publish) is retried every inFlightRetryMs up to inFlightWaitMs instead of failing immediately. */
+  inFlightRetryMs: 60_000,
+  inFlightWaitMs: 20 * 60_000,
 };
+
+/** w9562: the daemon refused because another update job (commonly a previous deploy's tools job) is still running. */
+export const IN_FLIGHT = /an update job of this machine is still running/i;
 
 /** w4421: an update that failed because the machine's disk was full (ENOSPC on Linux and macOS, Windows' own words). */
 export const DISK_FULL = /ENOSPC|no space left on (the )?device|not enough space on the disk|disk (is )?full/i;
@@ -185,6 +192,10 @@ export interface MachineOutcome {
   cutDownload?: { at: string; retries: number };
   /** w9199: its update job deferred because the machine slept (a laptop on battery): pending, and sent again from this time. */
   asleepUntil?: string;
+  /** w9562: refused because another update job is still running; retried boundedly until inFlightWaitMs. */
+  inFlight?: { since: string; retryAt: string; attempts: number };
+  /** w9562: tools publish refused because another update job is still running; retried boundedly until inFlightWaitMs. */
+  toolsInFlight?: { since: string; retryAt: string; attempts: number };
 }
 
 export interface RolloutState {
@@ -389,6 +400,7 @@ export class MachineRollout {
         const o = (this.state.machines[m.id] ??= { status: 'pending' });
         this.retryDiskFull(m.id, o);
         this.retryCutDownload(m.id, o);
+        this.retryInFlightTools(m.id, o);
         if (o.status !== 'pending') {
           if (this.toolsDue(m, o)) publishing.push(this.publishTools(m, o));
           this.save();
@@ -414,7 +426,11 @@ export class MachineRollout {
         } else if (o.asleepUntil && this.needsUpdate(m.id, sha) && Date.parse(o.asleepUntil) > this.now()) {
           // w9199: the machine slept through its last try (a laptop on battery): looked at again from asleepUntil.
           continue;
+        } else if (o.inFlight && this.needsUpdate(m.id, sha) && Date.parse(o.inFlight.retryAt) > this.now()) {
+          // w9562: another update job was still running on this machine; wait until retryAt without blocking other machines.
+          continue;
         } else if (!this.needsUpdate(m.id, sha)) {
+          delete o.inFlight;
           Object.assign(o, { status: 'current', before: this.d.host.daemon(m.id), after: this.d.host.daemon(m.id), at: new Date(this.now()).toISOString() });
         } else {
           const held = this.heldBack(m.id);
@@ -486,6 +502,22 @@ export class MachineRollout {
     console.log(`machine rollout: ${id}: the download of its ${what} was cut: sent again (try ${c.retries} of ${this.lim.cutRetries})`);
   }
 
+  /**
+   * w9562: a tools publish refused because another update job was still running is retried once its retryAt passes,
+   * bounded by inFlightWaitMs.
+   */
+  private retryInFlightTools(id: string, o: MachineOutcome): void {
+    const f = o.toolsInFlight;
+    if (!f || !this.d.host.online(id) || this.now() < Date.parse(f.retryAt)) return;
+    if (o.tools?.status === 'failed' && IN_FLIGHT.test(o.tools.note ?? '') && o.status !== 'failed') {
+      delete o.tools;
+      delete o.told;
+      console.log(`machine rollout: ${id}: retrying agent tools after prior update job (attempt ${f.attempts + 1})`);
+    } else {
+      delete o.toolsInFlight;
+    }
+  }
+
   /** w5593/w5628: what a cut download's note says next: when it is sent again, or that its resends ran out (the review's M2). */
   private cutNext(retries: number): string {
     return retries < this.lim.cutRetries
@@ -541,10 +573,30 @@ export class MachineRollout {
         Object.assign(o, { status: 'pending', note: `offline before the update reached it (${why})` });
         return;
       }
-      if (/refused it:/.test(why)) Object.assign(o, { status: 'failed', note: `${why}; nothing was changed, and the daemon keeps working` });
-      else await this.afterFailure(m, o, sha, before, why);
+      if (/refused it:/.test(why)) {
+        // w9562: if the machine refused because a prior update/tools job is still running, keep it pending and retry
+        // boundedly (every inFlightRetryMs up to inFlightWaitMs) instead of permanently failing the daemon rollout.
+        if (IN_FLIGHT.test(why)) {
+          const since = o.inFlight ? Date.parse(o.inFlight.since) : this.now();
+          if (this.now() - since < this.lim.inFlightWaitMs) {
+            const until = new Date(since + this.lim.inFlightWaitMs).toISOString().slice(11, 16);
+            o.inFlight = { since: new Date(since).toISOString(), retryAt: new Date(this.now() + this.lim.inFlightRetryMs).toISOString(), attempts: (o.inFlight?.attempts ?? 0) + 1 };
+            Object.assign(o, { status: 'pending', note: `waiting for its running update job to finish (${why}); retried automatically until ${until}Z` });
+            return;
+          }
+          delete o.inFlight;
+          Object.assign(o, { status: 'failed', note: `${why}; still running after waiting ${Math.round(this.lim.inFlightWaitMs / 60_000)} min; nothing was changed, and the daemon keeps working` });
+          return;
+        }
+        delete o.inFlight;
+        Object.assign(o, { status: 'failed', note: `${why}; nothing was changed, and the daemon keeps working` });
+      } else {
+        delete o.inFlight;
+        await this.afterFailure(m, o, sha, before, why);
+      }
       return;
     }
+    delete o.inFlight;
     // Only this job's settings (w5394): an older daemon's log holds earlier jobs' too.
     const own = linkReportSummary(r);
     o.summary = own.summary;
@@ -716,6 +768,18 @@ export class MachineRollout {
     if (t.status === 'failed' && CUT_DOWNLOAD.test(t.note ?? '')) {
       o.cutDownload = { at: t.at, retries: o.cutDownload?.retries ?? 0 };
       t.note = `${t.note}; ${this.cutNext(o.cutDownload.retries)}`;
+    }
+    if (t.status === 'failed' && IN_FLIGHT.test(t.note ?? '')) {
+      const since = o.toolsInFlight ? Date.parse(o.toolsInFlight.since) : this.now();
+      if (this.now() - since < this.lim.inFlightWaitMs) {
+        o.toolsInFlight = { since: new Date(since).toISOString(), retryAt: new Date(this.now() + this.lim.inFlightRetryMs).toISOString(), attempts: (o.toolsInFlight?.attempts ?? 0) + 1 };
+        t.note = `${t.note}; retried automatically once the running job finishes (until ${new Date(since + this.lim.inFlightWaitMs).toISOString().slice(11, 16)}Z)`;
+      } else {
+        delete o.toolsInFlight;
+        t.note = `${t.note}; still running after waiting ${Math.round(this.lim.inFlightWaitMs / 60_000)} min`;
+      }
+    } else {
+      delete o.toolsInFlight;
     }
     console.log(`machine rollout: ${m.id}: agent tools ${t.status}${t.note ? ` (${t.note})` : ''}`);
     this.save();
