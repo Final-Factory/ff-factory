@@ -92,6 +92,7 @@ export const TOOL_MANIFEST = {
   list_sandboxes: { group: 'sandboxes', kinds: [D, P, R, O], always: [D, O] },
   create_sandbox: { group: 'sandboxes', kinds: [D, R] },
   delete_sandbox: { group: 'sandboxes', kinds: [D, R] },
+  rename_sandbox: { group: 'sandboxes', kinds: [D, R] },
   list_branches: { group: 'sandboxes', kinds: [D, P, R] },
   switch_branch: { group: 'sandboxes', kinds: [D, R, W], always: [D] },
   unity: { group: 'sandboxes', kinds: [D, R, W], always: [D] },

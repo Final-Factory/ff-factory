@@ -1772,7 +1772,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; lightCap?: boolean; childDaemons?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightCap?: boolean; childDaemons?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -3453,7 +3453,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.lightCap ? { lightCap: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightCap ? { lightCap: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
@@ -4275,6 +4275,77 @@ export class MachineManager {
     m.sandboxes = (m.sandboxes ?? []).filter((s) => s.id !== sb.id);
     this.store.putMachine(m);
     return text;
+  }
+
+  /**
+   * w9596: rename a game sandbox in place (`fromSandbox` -> `toSandbox`) without disturbing its stopped/parked workers.
+   * Refuses if any agent in the sandbox is live/mid-turn, if its Unity editor is running, or if `toSandbox` already exists.
+   * Moves the folder, git metadata, and per-sandbox sidecars on the same volume (zero copy), then rebinds every portal
+   * session record referencing `fromSandbox` to `toSandbox` and pushes updated resumable ownership to the daemon.
+   */
+  async renameSandbox(machineId: string, fromSandbox: string, toSandbox: string): Promise<string> {
+    const m = this.requireSandboxDaemon(machineId);
+    if (!this.hellos.get(m.id)?.renameSandbox) {
+      throw new Error(`${m.id}'s daemon does not support sandbox rename yet: update its daemon first`);
+    }
+    const sb = this.requireSandbox(m.id, fromSandbox);
+    if (sb.kind === 'light') throw new Error(`${m.id}/${sb.id} is a light agent folder: only game sandboxes can be renamed`);
+    const fromId = sb.id;
+    const to = slugify(toSandbox);
+    if (!to || !SANDBOX_ID.test(to)) throw new Error(`"${toSandbox}" is not a usable sandbox name`);
+    if (isLightId(to)) throw new Error(`"${to}" is a light agent folder name; pick a game sandbox name`);
+    if (fromId === to) throw new Error(`${m.id}/${fromId} already has that name`);
+    if ((m.sandboxes ?? []).some((x) => x.id === to)) throw new Error(`sandbox ${m.id}/${to} already exists`);
+    if (sb.unity.state !== 'stopped') throw new Error(`${m.id}/${fromId}'s Unity editor is ${sb.unity.state}; stop it first`);
+
+    // Refuse while any worker tied to this sandbox is live or mid-turn.
+    const liveThere = [...this.store.sessions.values()].filter((s) => {
+      if (s.machineId !== m.id || s.machineSandbox !== fromId) return false;
+      const handle = this.sessions.sessions.get(s.id);
+      return !!handle?.live || isMidTurn(s);
+    });
+    if (liveThere.length) {
+      throw new Error(`${liveThere.length} worker(s) are live or mid-turn in ${m.id}/${fromId} (${liveThere.map((s) => s.id).join(', ')}); wait for them to stop first`);
+    }
+
+    // Snapshot every session referencing `fromId` before the RPC, because the daemon's snapshot arrives
+    // before `sandbox_result` and `mergeSandboxes` initializes the new sandbox's `sessionIds` to [].
+    const tied = [...this.store.sessions.values()].filter(
+      (s) =>
+        s.machineId === m.id &&
+        (s.machineSandbox === fromId ||
+          s.placeReleased?.sandbox === fromId ||
+          (s.editorRefused?.machine === m.id && s.editorRefused.sandbox === fromId) ||
+          s.preempted?.sandbox === fromId ||
+          (s.releaseSwitch?.machine === m.id && s.releaseSwitch.sandbox === fromId) ||
+          (s.rescuePending?.machine === m.id && s.rescuePending.sandbox === fromId)),
+    );
+    const prevSessionIds = new Set<string>([...sb.sessionIds, ...tied.filter((s) => s.machineSandbox === fromId).map((s) => s.id)]);
+
+    const text = await this.sandboxCall(m.id, { op: 'rename', sandbox: fromId, to }, 10 * 60_000);
+
+    // Ensure the portal's sandbox list carries `to` with the migrated sessionIds and no stale `fromId`.
+    m.sandboxes = (m.sandboxes ?? []).filter((x) => x.id !== fromId);
+    let targetSb = m.sandboxes.find((x) => x.id === to);
+    if (!targetSb) {
+      targetSb = { ...sb, id: to, purpose: to, path: path.join(path.dirname(sb.path), to), sessionIds: [] };
+      m.sandboxes.push(targetSb);
+    }
+    targetSb.sessionIds = [...new Set([...targetSb.sessionIds, ...prevSessionIds])];
+
+    for (const s of tied) {
+      if (s.machineSandbox === fromId) s.machineSandbox = to;
+      if (s.placeReleased?.sandbox === fromId) s.placeReleased = { ...s.placeReleased, sandbox: to };
+      if (s.editorRefused?.machine === m.id && s.editorRefused.sandbox === fromId) s.editorRefused = { ...s.editorRefused, sandbox: to };
+      if (s.preempted?.sandbox === fromId) s.preempted = { ...s.preempted, sandbox: to };
+      if (s.releaseSwitch?.machine === m.id && s.releaseSwitch.sandbox === fromId) s.releaseSwitch = { ...s.releaseSwitch, sandbox: to };
+      if (s.rescuePending?.machine === m.id && s.rescuePending.sandbox === fromId) s.rescuePending = { ...s.rescuePending, sandbox: to };
+      this.store.putSession(s);
+      this.store.append(s.id, { kind: 'system', text: `Sandbox ${m.id}/${fromId} was renamed in place to ${m.id}/${to} (same branch, commits, and Library).` });
+    }
+    this.store.putMachine(m);
+    this.pushResumable();
+    return tied.length ? `${text} Rebound ${tied.length} session(s) to ${m.id}/${to}: ${tied.map((s) => s.id).join(', ')}.` : text;
   }
 
   sandboxLog(machineId: string, sandbox: string, lines: number): Promise<string> {
