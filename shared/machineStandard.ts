@@ -84,6 +84,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   deadSlotCacheMode: '"warn"',
   ffuTakeAdmissionMode: '"warn"',
   runnerTargetMode: '"off"',
+  deadLeftoversMode: '"on"',
   machineStandard: '"heal"',
 };
 

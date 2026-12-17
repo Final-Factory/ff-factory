@@ -52,6 +52,7 @@ import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, p
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { isAlive } from '../server/proc.ts';
 import { freeableBytes, norm, within, type Freeable } from '../server/cleanup.ts';
+import { apfsPrivateBytes } from '../server/apfsPrivate.ts';
 import { runnerWorkRoute } from '../server/installLeftovers.ts';
 import { publishedFile, readPublished } from '../server/published.ts';
 import { parsePsJson } from '../server/watchdog.ts';
@@ -1454,6 +1455,20 @@ export function readCleanupFacts(file: string | undefined): CleanupFacts | undef
 /** One path for `check`: by the ledger, and inside a finished worker's kept folder by its rebuildable bulk (w2223). */
 async function checkPath(p: string, facts: CleanupFacts, now: number, published: ReturnType<typeof readPublished>, slots?: SlotContext): Promise<Pick<FolderRow, 'verdict' | 'why'>> {
   const r = await judgeWithGit(p, facts, now, slots);
+  if (r.kind === 'slot-cache' && process.platform === 'darwin' && fs.existsSync(p)) {
+    try {
+      const [priv, sz] = await Promise.all([apfsPrivateBytes([p]), freeableBytes([p])]);
+      const pBytes = priv?.[0];
+      const logical = sz.together.bytes;
+      if (typeof pBytes === 'number' && logical > 0) {
+        const shared = Math.max(0, logical - pBytes);
+        const fmt = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
+        return { verdict: r.verdict, why: `${r.why} [measured APFS: ${fmt(pBytes)} private, ${fmt(shared)} shared with clones, ${fmt(logical)} logical]` };
+      }
+    } catch {
+      // best-effort annotation only
+    }
+  }
   if (r.verdict === 'delete' || r.kind !== 'session-temp' || !facts.tempRoot) return r;
   const name = norm(p).slice(norm(facts.tempRoot).length + 1).split('/')[0]!;
   const dir = path.join(facts.tempRoot, name);

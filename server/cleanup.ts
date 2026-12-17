@@ -451,7 +451,61 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): 
  * that cannot read the clone counts as no work either (a dozen red/green checkout copies on LothDesktop were kept forever
  * as "its git state could not be read"); only a count git gives keeps it.
  */
+/**
+ * w9544: synthetic unit-test git fixture repos left inside a closed worker's `ffa-<session>` temp folder (e.g. `w2255-XXXXXX`,
+ * `w6998-XXXXXX/clone`, `ff-w3764-XXXXXX/src`, `ff-finished-XXXXXX`, `ffsb-link-XXXXXX`). When a test run is killed before
+ * `process.on('exit')`, these 0-MB fixture repos sit in `tmp/ffa-*` forever because `unpushedWorkWhy` sees their 1 local commit
+ * on no remote — and on Windows running `git.exe` on hundreds of them stretches every clean-up pass past deploy restarts.
+ * Returns true ONLY when:
+ * 1) `dir` is strictly inside an `ffa-<session>` temp folder;
+ * 2) `.git/config` exists as a regular file and every `[remote "..."]` URL (if any) stays inside that same `ffa-<session>` folder
+ *    (so any real clone of GitHub or a repo outside `ffa-*` is NEVER matched); AND
+ * 3) `.git/config` explicitly sets `email = test@example.com` (test fixture marker), OR a path segment between `ffa-<session>`
+ *    and `dir` matches a known unit-test `mkdtempSync` prefix (`w2255-`, `w6998-`, `ff-w3764-`, `ff-finished-`, `ffsb-link-`,
+ *    `ffsb-gpu-hang-`, `fff-repo-heal-`, `ffw-seed-`, `ff-w8726-`, `ff-w6038-`, `ff-w5616-`, `prepush-sc-`) with its 6-char suffix.
+ */
+const TEST_FIXTURE_DIR = /^(?:w2255|w6998|ff-w3764|ff-finished|ffsb-link|ffsb-gpu-hang|fff-repo-heal|ffw-seed|ff-w8726|ff-w6038|ff-w5616|prepush-sc)-[A-Za-z0-9]{6}$/;
+
+export function isTestFixtureRepo(dir: string): boolean {
+  const n = norm(dir);
+  const m = /(.*\/ffa-[\w-]{1,40})\/(.+)$/.exec(n);
+  if (!m) return false;
+  const sessionRoot = m[1]!;
+  const relSegments = m[2]!.split('/');
+  const cfgPath = path.join(dir, '.git', 'config');
+  let cfg: string;
+  try {
+    if (!fs.statSync(cfgPath).isFile()) return false;
+    cfg = fs.readFileSync(cfgPath, 'utf8');
+  } catch {
+    return false;
+  }
+  // Check every remote URL: if ANY remote points outside this ffa-<session> folder (e.g. github.com or another repo), NOT a fixture.
+  let inRemote = false;
+  for (const raw of cfg.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('[')) {
+      inRemote = /^\[remote\s+"[^"]+"\]/i.test(line);
+      continue;
+    }
+    if (inRemote) {
+      const um = /^url\s*=\s*(.+)$/i.exec(line);
+      if (um) {
+        const rawUrl = um[1]!.trim();
+        // Any network scheme (https://, http://, ssh://, git://, etc.) or SCP syntax (git@host:...) is NEVER a local fixture.
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl) && !/^file:\/\//i.test(rawUrl)) return false;
+        if (/^[^\\/]+@[^\\/]+:/i.test(rawUrl)) return false;
+        const localPath = /^file:\/\//i.test(rawUrl) ? rawUrl.replace(/^file:\/\//i, '') : path.resolve(dir, rawUrl);
+        if (!norm(localPath).startsWith(sessionRoot + '/')) return false;
+      }
+    }
+  }
+  if (/^\s*email\s*=\s*test@example\.com\s*$/im.test(cfg)) return true;
+  return relSegments.some((seg) => TEST_FIXTURE_DIR.test(seg));
+}
+
 export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
+  if (depth === 0 && isTestFixtureRepo(dir)) return undefined;
   const git = (...a: string[]) =>
     new Promise<string>((resolve, reject) =>
       gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
@@ -1749,6 +1803,8 @@ export class CleanupRunner {
   private pastFirst = false;
   /** What deferred the last due pass, while it still does (said once). */
   private heldBy?: string;
+  /** w9544: recent free-space samples (last 60 min) to trigger a low-space pass early when a disk fills fast. */
+  private freeSamples: { at: number; freeBytes: number }[] = [];
   last?: CleanupSummary;
 
   private readonly d: CleanupRunnerDeps;
@@ -1794,10 +1850,38 @@ export class CleanupRunner {
   }
 
 
-  /** Whether a pass is due now: `everyMinutes` since the last one, or LOW_PASS_MINUTES while below the soft threshold. */
+  /** Record a free-space sample and trim samples older than 60 min (w9544). */
+  private recordFree(freeBytes: number | undefined) {
+    if (freeBytes === undefined) return;
+    const now = this.now();
+    this.freeSamples.push({ at: now, freeBytes });
+    const cut = now - 60 * 60_000;
+    while (this.freeSamples.length > 1 && this.freeSamples[0]!.at < cut) this.freeSamples.shift();
+  }
+
+  /**
+   * w9544: true when recent free-space samples (at least 5 min apart, >= 2 GB drop) project that the disk will breach
+   * `softBytes` within the next 60 minutes at the current fill rate.
+   */
+  projectedLow(freeBytes: number | undefined, softBytes: number): boolean {
+    if (freeBytes === undefined || freeBytes < softBytes || this.freeSamples.length < 2) return false;
+    const prev = this.freeSamples[this.freeSamples.length - 2]!;
+    if (freeBytes >= prev.freeBytes) return false; // flat or rising: burst ended
+    const now = this.now();
+    const oldest = this.freeSamples[0]!;
+    const dtMin = (now - oldest.at) / 60_000;
+    if (dtMin < 5) return false;
+    const drop = oldest.freeBytes - freeBytes;
+    if (drop < 2 * GB) return false;
+    const ratePerMin = drop / dtMin;
+    return freeBytes - ratePerMin * 60 < softBytes;
+  }
+
+  /** Whether a pass is due now: `everyMinutes` since the last one, or LOW_PASS_MINUTES while below the soft threshold or filling fast toward it (w9544). */
   due(freeBytes: number | undefined, s = this.d.settings(), totalBytes?: number): 'hourly' | 'low-space' | undefined {
     const since = (this.now() - this.lastPassAt) / 60_000;
-    if (freeBytes !== undefined && freeBytes < softFreeBytes(s.softFreeGB, totalBytes) && since >= LOW_PASS_MINUTES) return 'low-space';
+    const soft = softFreeBytes(s.softFreeGB, totalBytes);
+    if (freeBytes !== undefined && (freeBytes < soft || this.projectedLow(freeBytes, soft)) && since >= LOW_PASS_MINUTES) return 'low-space';
     if (s.everyMinutes > 0 && since >= s.everyMinutes) return 'hourly';
     return undefined;
   }
@@ -1814,6 +1898,7 @@ export class CleanupRunner {
       return undefined;
     }
     const v = await this.volumes();
+    this.recordFree(v.free);
     const trigger = this.due(v.free, undefined, this.d.fitSoftToVolume ? v.total : undefined);
     if (!trigger) return undefined;
     const hold = this.d.hold?.();
@@ -1850,7 +1935,7 @@ export class CleanupRunner {
       const dryRun = !!opts.dryRun;
       const first = await this.volumes();
       const before = first.free;
-      const low = trigger === 'critical' || trigger === 'asked' || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
+      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
       if (!dryRun) this.runningLow = low;
       // w8603: a low pass's own first step counts as the last first step: the first alone beside it comes LOW_PASS_MINUTES on.
       if (!dryRun && low) this.aloneAt = this.now();
@@ -1954,6 +2039,7 @@ export class CleanupRunner {
       }
       this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
       this.last = summary;
+      this.freeSamples = summary.freeBytes !== undefined ? [{ at: this.now(), freeBytes: summary.freeBytes }] : [];
       this.d.done(summary, notice);
       return summary;
     } finally {
@@ -2053,7 +2139,13 @@ export function describeShortfall(s: CleanupSummary): string {
     : installDrive(root)
       ? ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896), and on Windows it reads, measures and deletes only on the install drive ${root.slice(0, 2).toUpperCase()}, never on C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"): nothing on C: is measured or named here, and a worker never looks there; it reports what it freed in the folder and what is still short.`
       : ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896). What is outside it (the home folder, AppData, system temp, caches, the game's data folder) a worker only measures and reports, with sizes, and it lists any setting or script that makes FF Factory write there so it can be moved inside the folder; it deletes nothing outside, whatever the sizes below suggest.`;
-  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${readAt}, below the soft threshold of ${s.softFreeGB} GB. What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).${overran}${rule}${biggest}${staleLine(s)}`;
+  const heldBytes = (s.held ?? []).reduce((n, h) => n + h.bytes, 0);
+  const listedBytes = (s.listed ?? []).reduce((n, l) => n + l.bytes, 0);
+  const warmOnly = heldBytes >= 20 * GB && listedBytes < 10 * GB && (s.freedBytes ?? 0) < GB && !(s.planned?.length);
+  const action = warmOnly
+    ? ` What is left is dominated by ${gb(heldBytes)} of warm in-use caches (${s.held!.length} place(s)) that must NOT be trimmed (cold rebuilds cost CPU; lothsahn, w9544). A hand clean-up worker working under the same rules cannot free warm caches: do NOT file a routine hand clean-up worker unless disk_usage shows dead leftovers outside the daemon's rules; instead report the warm-vs-dead breakdown and ask the machine's owner about adding disk space or lowering concurrent slots.`
+    : ` What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).`;
+  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${readAt}, below the soft threshold of ${s.softFreeGB} GB.${action}${overran}${rule}${biggest}${staleLine(s)}`;
 }
 
 /** The stale Unity Libraries, as a sentence (empty without any). */
