@@ -195,7 +195,7 @@ export function decideDevDrive(i: { platform: NodeJS.Platform; update: boolean; 
 }
 
 /** The line devdrive.ps1 ends with (`FFW-DEVDRIVE {json}`), parsed; undefined when there is none or it is not JSON. */
-export function parseDevDriveOutput(text: string): (Partial<DevDriveState> & { removed?: boolean; exists?: boolean; attached?: boolean; letter?: string }) | undefined {
+export function parseDevDriveOutput(text: string): (Partial<DevDriveState> & { removed?: boolean; exists?: boolean; attached?: boolean; letter?: string; volume?: unknown; hostVolume?: unknown }) | undefined {
   const m = /^FFW-DEVDRIVE (\{.*\})\s*$/m.exec(text);
   if (!m) return undefined;
   try {

@@ -15,6 +15,7 @@ import { redactSecrets } from './secrets.ts';
 import type { TimerAuthority } from './timers.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
 import { linkReportSummary } from './machineRollout.ts';
+import { daemonGrows, growEventOf, growFollowUp, withDaemonOutcome, type GrowEvent } from './devDriveReport.ts';
 import { FULL_COMMIT, portalCommit } from './version.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
 import { SYSTEM_SETTINGS_HOLDS } from '../shared/machineConfig.ts';
@@ -797,8 +798,10 @@ export const SAFE_TARGET = /^[\w@.\-]+$/;
 export const SAFE_ROOT = /^[\w:\\/. \-]+$/;
 
 /** The [machine update] message an update over the daemon's link ends with (w1596): what its job did, the installer's lines. Exported for tests. */
-export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdateReport): string {
-  const lines = linkReportSummary(r).summary.map((l) => `    ${l}`);
+export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdateReport, growEvent?: GrowEvent): string {
+  const own = linkReportSummary(r);
+  // w9543: what happened to the Dev Drive, whole, with the daemon's own word on a grow the installer left to it.
+  const lines = [...own.summary, ...(own.devDrive ? withDaemonOutcome(own.devDrive, growEvent) : [])].map((l) => `    ${l}`);
   const commits = r.before || r.after ? ` ${r.before?.slice(0, 9) ?? '?'} → ${r.after?.slice(0, 9) ?? '?'}.` : '';
   const head = r.ok
     ? `${machine} updated over its daemon's link.${commits}`
@@ -1003,6 +1006,20 @@ interface OpsDeploy {
  * The single orchestration worker: its session (made once, id OPS_ID), who may message it, its job, its lifetime.
  * Every send to it goes through here (SessionManager.send refuses kind 'ops' without opsPass).
  */
+/** w9543: how long a machine update's Dev Drive grow is followed after it was asked for. */
+export const DEV_DRIVE_WATCH_MS = 7 * 24 * 3_600_000;
+
+interface DevDriveWatch {
+  machine: string;
+  workId: string;
+  by: Requester;
+  since: number;
+  /** The daemon's latest grow event. */
+  last?: GrowEvent;
+  /** The update's own report went out: a grow (or failure) after it is a follow-up message. */
+  reported?: boolean;
+}
+
 export class OpsWorker {
   private readonly d: OpsDeps;
   private readonly now: () => number;
@@ -1023,6 +1040,7 @@ export class OpsWorker {
       this.deploying = saved.deploy;
       this.restarting = saved.restart;
       this.lastDeploy = saved.lastDeploy;
+      for (const w of Array.isArray(saved.devDriveWatches) ? (saved.devDriveWatches as DevDriveWatch[]) : []) if (w?.machine && w.workId && w.by) this.devDriveWatches.set(w.machine.toLowerCase(), w);
     } catch {
       this.job = undefined;
     }
@@ -1092,9 +1110,46 @@ export class OpsWorker {
     return age >= 0 && age <= OPS_LIMITS.deployAskedMs ? d.by : undefined;
   }
 
+  /**
+   * w9543: a machine update that asked something of the Dev Drive, per machine: the daemon's grow events (host_report) since it
+   * was sent go into its report, and a grow the daemon does after the report goes to the requester's orchestrator as a
+   * follow-up with the measured size. Saved with the job, so a portal restart (a deploy) in between loses none.
+   */
+  private readonly devDriveWatches = new Map<string, DevDriveWatch>();
+
+  private watchDevDrive(machine: string, workId: string, by: Requester) {
+    this.devDriveWatches.set(machine.toLowerCase(), { machine, workId, by, since: this.now() });
+    this.save();
+  }
+
+  /** The update's report went out: a grow left to the daemon is still watched; anything else is done with. */
+  private devDriveReported(machine: string, r: LinkUpdateReport) {
+    const w = this.devDriveWatches.get(machine.toLowerCase());
+    if (!w) return;
+    const dd = linkReportSummary(r).devDrive;
+    if (!r.ok || !daemonGrows(dd?.outcome) || w.last?.kind === 'grown') this.devDriveWatches.delete(machine.toLowerCase());
+    else w.reported = true;
+    this.save();
+  }
+
+  /** A machine's host guard report (server/index.ts machines.hostReport): a grow event for a watched update (w9543). */
+  devDriveHostReport(machine: string, title: string, body: string) {
+    const key = machine.toLowerCase();
+    const w = this.devDriveWatches.get(key);
+    const ev = w && growEventOf(title, body, this.now());
+    if (!w || !ev) return;
+    if (this.now() - w.since > DEV_DRIVE_WATCH_MS) return void (this.devDriveWatches.delete(key), this.save());
+    w.last = ev;
+    if (w.reported && ev.kind !== 'deferred') {
+      this.d.tellOrchestrator(w.by, growFollowUp(w.machine, w.workId, ev));
+      if (ev.kind === 'grown') this.devDriveWatches.delete(key);
+    }
+    this.save();
+  }
+
   private save() {
     try {
-      fs.writeFileSync(this.d.file, JSON.stringify({ job: this.job, deploy: this.deploying, restart: this.restarting, lastDeploy: this.lastDeploy }, null, 1), { mode: 0o600 });
+      fs.writeFileSync(this.d.file, JSON.stringify({ job: this.job, deploy: this.deploying, restart: this.restarting, lastDeploy: this.lastDeploy, devDriveWatches: [...this.devDriveWatches.values()] }, null, 1), { mode: 0o600 });
     } catch (e) {
       console.warn('ops-worker: could not save its job:', (e as Error).message);
     }
@@ -1365,9 +1420,12 @@ export class OpsWorker {
       console.log(`ops-worker: ${person.userId} asked for a machine update of ${m.id} for ${id}; over its daemon's link${named ? ` (${named})` : ''}`);
       // w5616: the tools run after an update that turns slotClaudeHome to warn or on, once the new daemon made the homes.
       const tools = slotHomeTools(o) && this.d.linkTools;
+      // w9543: the daemon's grow events for this machine from now on go into the report, and a later grow to this person.
+      if (dev.devDriveMaxGB !== undefined || dev.devDrive || dev.moveToDevDrive) this.watchDevDrive(m.id, id, person);
       void viaLink.then(
         (r) => {
-          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r));
+          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r, this.devDriveWatches.get(m.id.toLowerCase())?.last));
+          this.devDriveReported(m.id, r);
           if (!r.ok || !tools) return;
           const run = tools(m.id);
           if (!run) return void this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, new Error('its daemon does not take a tools run over its link now')));

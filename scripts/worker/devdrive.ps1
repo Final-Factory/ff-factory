@@ -158,7 +158,12 @@ try {
       # 300 GB), so an update over the link records the drive's real size, not a number in devdrive.json.
       $real = 0
       if (Test-Path -LiteralPath $Vhdx) { try { $real = [int][math]::Round((Get-DiskImage -ImagePath $Vhdx -ErrorAction Stop).Size / 1GB) } catch { } }
-      Finish @{ exists = (Test-Path -LiteralPath $Vhdx); attached = [bool]$own; letter = $own; maxGB = $real; state = $st }
+      # w9543: the volume's total and free space, and the host volume's that holds the VHDX, for the update's Dev Drive report.
+      # DriveInfo reads them without administrator rights (an update over the daemon's link is not elevated).
+      $vol = $null; $hostVol = $null
+      if ($own) { try { $d = [IO.DriveInfo]::new("$($own):\"); $vol = @{ totalGB = [math]::Round($d.TotalSize / 1GB, 1); freeGB = [math]::Round($d.AvailableFreeSpace / 1GB, 1) } } catch { } }
+      try { $h = [IO.DriveInfo]::new((Split-Path -Qualifier $Vhdx) + '\'); $hostVol = @{ totalGB = [math]::Round($h.TotalSize / 1GB, 1); freeGB = [math]::Round($h.AvailableFreeSpace / 1GB, 1) } } catch { }
+      Finish @{ exists = (Test-Path -LiteralPath $Vhdx); attached = [bool]$own; letter = $own; maxGB = $real; state = $st; vhdx = $Vhdx; volume = $vol; hostVolume = $hostVol }
     }
     'ensure' {
       if (-not (Test-Admin)) { throw 'the Dev Drive needs administrator rights (an elevated session, or the installer asks for them once)' }
