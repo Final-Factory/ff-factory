@@ -620,6 +620,8 @@ export type FromDaemon =
       labFixtures?: boolean;
       /** It makes, reports and deletes light agent folders (w5924, machine/lightFolders.ts; ids agent1, agent2, ...). An older portal ignores it, and the portal places agent-only work in a light folder only where it is set. */
       lightFolders?: boolean;
+      /** w9530: it enforces the higher total agent cap for light agent folders (totalAgentCap) and excludes active local queue waiters (ffu-slot, bench, Unity slot) from its mid-turn count. */
+      lightCap?: boolean;
       /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
       childDaemons?: boolean;
       /** w8946: it supports a full-profile child daemon taking over game sandboxes & Unity in place (`profile: 'full'`). */

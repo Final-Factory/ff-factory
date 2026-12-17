@@ -82,6 +82,7 @@ import { catalogue, clipAnswer, matchAction } from './portalAct.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
+import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, settingSays, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
@@ -9138,11 +9139,17 @@ A report is for a person who asked for one, and people want very few. File one w
       const lights = lightFolders(m.sandboxes);
       const offersLight = this.machines.offersLight(m.id);
       const mine = placed.get(m.id) ?? [];
+      const waiting = this.machines.queueWaiting(m.id);
+      const activeMine = mine.filter((s) => isMidTurn(s.info) && !waiting.has(s.info.id));
+      const waitingCount = mine.filter((s) => isMidTurn(s.info) && waiting.has(s.info.id)).length;
+      const baseCap = agentCap(m);
+      const totalCap = this.machines.totalAgentCapOf(m);
+      const others = this.machines.othersCounted(m.id);
       // w5985, config placementAgentCount "on": counted as its agent cap counts (turns sent, not yet reported, and standing
       // agents too), and the larger of that and its daemon's fresh census, which refuses a start past it.
       const counted = this.machines.placementCount(m.id, sbs.map((x) => x.id));
       const midTurnIn = new Map<string, number>(counted?.inSandbox);
-      if (!counted) for (const x of mine) if (isMidTurn(x.info)) midTurnIn.set(x.info.machineSandbox!, (midTurnIn.get(x.info.machineSandbox!) ?? 0) + 1);
+      if (!counted) for (const x of activeMine) midTurnIn.set(x.info.machineSandbox!, (midTurnIn.get(x.info.machineSandbox!) ?? 0) + 1);
       // Its daemon reports its load; this host's own daemon's is this host's.
       const st = this.machines.statsOf(m.id);
       const used = st ? (st.memUsedBytes ?? st.memTotalBytes - st.memFreeBytes) : m.local ? mem.total - mem.free : undefined;
@@ -9166,8 +9173,16 @@ A report is for a person who asked for one, and people want very few. File one w
         ...(m.fence?.agentIntegrityWhy ? { agentIntegrityWhy: m.fence.agentIntegrityWhy } : {}),
         live: mine.filter((s) => s.live).length,
         // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
-        midTurn: (counted?.midTurn ?? mine.filter((s) => isMidTurn(s.info)).length) + this.machines.othersCounted(m.id),
-        maxAgents: agentCap(m),
+        // w9530: active local queue waiters (ffu-slot, bench, Unity slot) are excluded when its daemon supports lightCap.
+        midTurn: (counted?.midTurn ?? activeMine.length) + others,
+        maxAgents: baseCap,
+        ...(totalCap > baseCap
+          ? {
+              maxTotalAgents: totalCap,
+              gameMidTurn: activeMine.filter((s) => !isLightId(s.info.machineSandbox!)).length + others,
+            }
+          : {}),
+        ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
         sandboxes: sbs.length,
         maxSandboxes: pool.maxSandboxes,
         freeSandboxes: sbs.filter((s) => this.free(s, m.id)).length,

@@ -31,7 +31,8 @@ import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
 import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
-import { lightName } from '../machine/lightFolders.ts';
+import { isLightId, lightName } from '../machine/lightFolders.ts';
+import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
 import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
@@ -1738,7 +1739,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; childDaemons?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; lightCap?: boolean; childDaemons?: boolean; fullProfileChild?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2102,12 +2103,14 @@ export class MachineManager {
   /**
    * Mid-turn agents in one place of a machine (sandbox undefined: its standing agents), or in all its sandboxes
    * (sandbox '*'): what max_agents_per_sandbox and the machine's agent cap count (w384, w536). Idle agents, their
-   * process up or not, take no slot.
+   * process up or not, take no slot. When the daemon supports w9530 (`offersLightCap`), active local queue waiters
+   * (ffu-slot, bench, Unity slot) are excluded too.
    */
   runningIn(id: string, sandbox: string | undefined | '*') {
     const c = this.liveCountsOf(id);
     if (c) return sandbox === '*' ? c.inSandboxes : (c.bySandbox.get(sandbox) ?? 0);
-    return [...this.sessions.sessions.values()].filter((s) => s.info.machineId === id && (sandbox === '*' ? !!s.info.machineSandbox : s.info.machineSandbox === sandbox) && (isMidTurn(s.info) || this.isStarting(s))).length;
+    const waiting = this.queueWaiting(id);
+    return [...this.sessions.sessions.values()].filter((s) => s.info.machineId === id && (sandbox === '*' ? !!s.info.machineSandbox : s.info.machineSandbox === sandbox) && (isMidTurn(s.info) || this.isStarting(s)) && !waiting.has(s.info.id)).length;
   }
 
   /**
@@ -2162,7 +2165,7 @@ export class MachineManager {
       const here = this.runningIn(m.id, sbId);
       if (here >= max) return `${here} agents mid-turn in sandbox ${m.id}/${sbId} (max_agents_per_sandbox ${max})`;
     } else if (this.mainCloneRefusal(m, s.info.kind)) return undefined; // refused outright by dispatchSend: no queue for it
-    return this.capFull(m);
+    return this.capFull(m, { light: !!sbId && isLightId(sbId) });
   }
 
   /** w5972: each machine's daemon's census against the portal's own count, warn only. */
@@ -2176,8 +2179,9 @@ export class MachineManager {
   private noteCensus(id: string, raw: unknown) {
     const census = censusOf(raw);
     if (!census) return;
+    const waiting = this.queueWaiting(id);
     const portal: PortalCounted[] = [...this.sessions.sessions.values()]
-      .filter((s) => s.info.machineId === id && (isMidTurn(s.info) || this.isStarting(s)))
+      .filter((s) => s.info.machineId === id && (isMidTurn(s.info) || this.isStarting(s)) && !waiting.has(s.info.id))
       .map((s) => ({ id: s.info.id, ...(s.info.machineSandbox ? { sandbox: s.info.machineSandbox } : {}), status: s.info.status, live: s.live, starting: !isMidTurn(s.info) }));
     const seen = (sid: string): PortalSeen => {
       const h = this.sessions.sessions.get(sid);
@@ -2200,23 +2204,38 @@ export class MachineManager {
   placementCount(id: string, sandboxes: readonly string[], now = Date.now()): (PlacementCount & { daemon?: number }) | undefined {
     if (placementCountMode(this.cfg.placementAgentCount) !== 'on') return undefined;
     // w6381: one pass over the sessions for every sandbox, not one per sandbox (the same counts as runningIn).
+    const waiting = this.queueWaiting(id, now);
     const inSandbox = new Map(sandboxes.map((sb) => [sb, 0]));
     for (const s of this.sessions.sessions.values()) {
       const sb = s.info.machineSandbox;
-      if (s.info.machineId !== id || sb === undefined || !inSandbox.has(sb) || !(isMidTurn(s.info) || this.isStarting(s))) continue;
+      if (s.info.machineId !== id || sb === undefined || !inSandbox.has(sb) || !(isMidTurn(s.info) || this.isStarting(s)) || waiting.has(s.info.id)) continue;
       inSandbox.set(sb, inSandbox.get(sb)! + 1);
     }
     const portal: PlacementCount = { midTurn: this.midTurnTotal(id), inSandbox };
     return placementCountOf(portal, this.census.lastOf(id), now);
   }
 
-  /** Agents mid-turn on a machine, in its sandboxes and standing agents together: what its agent cap counts (w536). */
+  /** Agents mid-turn on a machine, in its sandboxes and standing agents together: what its agent cap counts (w536, w9530 excludes active queue waiters when offersLightCap). */
   midTurnTotal(id: string) {
     const c = this.liveCountsOf(id);
     if (c) return c.total;
+    const waiting = this.queueWaiting(id);
     // w6381: its sandboxes ('*') and its standing agents (no sandbox) are every agent mid-turn there: one pass, not two.
     let n = 0;
-    for (const s of this.sessions.sessions.values()) if (s.info.machineId === id && s.info.machineSandbox !== '' && (isMidTurn(s.info) || this.isStarting(s))) n++;
+    for (const s of this.sessions.sessions.values()) if (s.info.machineId === id && s.info.machineSandbox !== '' && (isMidTurn(s.info) || this.isStarting(s)) && !waiting.has(s.info.id)) n++;
+    return n;
+  }
+
+  /** Active mid-turn agents in game sandboxes and standing agents on `id` (excludes light agent folders, w9530). */
+  gameMidTurnTotal(id: string) {
+    const c = this.liveCountsOf(id);
+    if (c) return c.gameTotal;
+    const waiting = this.queueWaiting(id);
+    let n = 0;
+    for (const s of this.sessions.sessions.values()) {
+      const sb = s.info.machineSandbox;
+      if (s.info.machineId === id && sb !== '' && (!sb || !isLightId(sb)) && (isMidTurn(s.info) || this.isStarting(s)) && !waiting.has(s.info.id)) n++;
+    }
     return n;
   }
 
@@ -2261,26 +2280,41 @@ export class MachineManager {
     if (!pass) return undefined;
     if (!pass.of) {
       pass.of = new Map();
+      const waitingByMachine = new Map<string, Set<string>>();
+      const waitingFor = (mid: string) => {
+        let w = waitingByMachine.get(mid);
+        if (!w) waitingByMachine.set(mid, (w = this.queueWaiting(mid)));
+        return w;
+      };
       for (const s of this.sessions.sessions.values()) {
         const mid = s.info.machineId;
-        if (!mid || !(isMidTurn(s.info) || this.isStarting(s))) continue;
+        if (!mid || !(isMidTurn(s.info) || this.isStarting(s)) || waitingFor(mid).has(s.info.id)) continue;
         let c = pass.of.get(mid);
-        if (!c) pass.of.set(mid, (c = { total: 0, inSandboxes: 0, bySandbox: new Map() }));
+        if (!c) pass.of.set(mid, (c = { total: 0, gameTotal: 0, inSandboxes: 0, bySandbox: new Map() }));
         const sb = s.info.machineSandbox;
         c.bySandbox.set(sb, (c.bySandbox.get(sb) ?? 0) + 1);
         if (sb) c.inSandboxes++;
-        if (sb !== '') c.total++;
+        if (sb !== '') {
+          c.total++;
+          if (!sb || !isLightId(sb)) c.gameTotal++;
+        }
       }
     }
     return pass.of.get(id) ?? NO_LIVE;
   }
 
-  /** Why `m` is at its agent cap (agentCap), or undefined. */
-  capFull(m: Machine): string | undefined {
+  /** Why `m` is at its agent cap (agentCap / totalAgentCapOf), or undefined. */
+  capFull(m: Machine, opts?: { light?: boolean }): string | undefined {
     const others = this.othersCounted(m.id);
     const all = this.midTurnTotal(m.id) + others;
-    const cap = agentCap(m);
-    return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${cap})` : undefined;
+    const baseCap = agentCap(m);
+    const totalCap = this.totalAgentCapOf(m);
+    if (all >= totalCap) return `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${totalCap})`;
+    if (!opts?.light && totalCap > baseCap) {
+      const game = this.gameMidTurnTotal(m.id) + others;
+      if (game >= baseCap) return `${game} agents mid-turn on ${m.id}, in sandboxes and standing agents together${others ? ` (${others} of them other projects', w8913)` : ''} (its agent cap ${baseCap})`;
+    }
+    return undefined;
   }
 
   /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */
@@ -3386,7 +3420,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.lightCap ? { lightCap: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
@@ -4136,6 +4170,25 @@ export class MachineManager {
   }
 
   /**
+   * w9530: whether `machineId`'s daemon supports the higher light-agent total cap (`totalAgentCap`) and excludes active
+   * local queue waiters from its mid-turn count (`hello.lightCap`). Stays false on older daemons so starts are never refused.
+   */
+  offersLightCap(machineId: string): boolean {
+    return this.offersLight(machineId) && this.hellos.get(machineId)?.lightCap === true;
+  }
+
+  /** w9530: total mid-turn agent cap on `m`, including light-agent headroom when its daemon advertises `lightCap`. */
+  totalAgentCapOf(m: Machine): number {
+    return totalAgentCap(agentCap(m), this.offersLightCap(m.id));
+  }
+
+  /** w9530: sessions actively waiting in a local resource queue on `machineId` (excluded from mid-turn count when `offersLightCap`). */
+  queueWaiting(machineId: string, now = Date.now()): Set<string> {
+    if (!this.offersLightCap(machineId)) return new Set();
+    return queueWaitingSessions(this.statsOf(machineId), now);
+  }
+
+  /**
    * Make a new light agent folder on a machine (w5924): `<sandbox_root>/agent-work/agentN`, the first free N. Returns its
    * record once the daemon reported it (its sandboxes message comes before the op's answer on the one link).
    */
@@ -4882,7 +4935,8 @@ export function fenceReportOf(raw: unknown): WorkerFenceReport | undefined {
 /** w6513: one machine's mid-turn agents (MachineManager.liveCountsOf): per sandbox (undefined: standing agents), in any sandbox, and all. */
 interface LiveCounts {
   total: number;
+  gameTotal: number;
   inSandboxes: number;
   bySandbox: Map<string | undefined, number>;
 }
-const NO_LIVE: LiveCounts = { total: 0, inSandboxes: 0, bySandbox: new Map() };
+const NO_LIVE: LiveCounts = { total: 0, gameTotal: 0, inSandboxes: 0, bySandbox: new Map() };

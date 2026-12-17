@@ -74,6 +74,7 @@ import { TRIM_DEFAULTS, staleCacheEntries, trimLibraryCaches, type TrimPolicy } 
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
+import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
 import { SandboxPool, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
 import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
@@ -4588,6 +4589,8 @@ export class Daemon {
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
       lightFolders: true,
+      // w9530: it enforces the higher total agent cap for light folders and excludes active local queue waiters from its mid-turn count.
+      lightCap: true,
       // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
       ...(this.children ? { childDaemons: true, fullProfileChild: true } : {}),
       // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
@@ -4691,6 +4694,8 @@ export class Daemon {
       // Its ffu build slots (w5912): the machine view and list_sandboxes show who holds each, and which holds are stale.
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
+      // w9530: keep the latest local queue state so countedIn() and census() exclude active queue waiters.
+      this.lastQueueStats = { ffuSlots, unity, bench };
       // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
       this.send({ type: 'stats', stats, ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
     } catch (e) {
@@ -7918,10 +7923,19 @@ export class Daemon {
     return this.countedIn(sandbox).length;
   }
 
-  /** The agents runningIn counts, by id, place and state (w5972): a refusal names them, and the stats carry them (the census). */
+  /** Latest local queue state (w9530) used by countedIn() to exclude active queue waiters from the mid-turn cap. */
+  private lastQueueStats?: { ffuSlots?: FfuSlotsReport; unity?: ReturnType<UnitySlots['report']>; bench?: ReturnType<typeof readBenchState> };
+
+  /** Effective total agent cap on this machine, including w9530 light-folder headroom when a sandbox pool is configured. */
+  private effectiveTotalCap(base = this.maxSessions): number {
+    return totalAgentCap(base, !!this.currentPool());
+  }
+
+  /** The agents runningIn counts, by id, place and state (w5972, w9530): a refusal names them, and the stats carry them (the census). */
   private countedIn(sandbox: string | undefined | '*'): CensusAgent[] {
+    const waiting = queueWaitingSessions({ ...this.lastQueueStats, ...(this.ffuReport ? { ffuSlots: this.ffuReport } : {}) }, Date.now());
     return [...this.entries]
-      .filter(([, e]) => isMidTurn(e.s.info) && (sandbox === '*' ? !!e.spec?.sandbox : e.spec?.sandbox === sandbox))
+      .filter(([id, e]) => isMidTurn(e.s.info) && !waiting.has(id) && (sandbox === '*' ? !!e.spec?.sandbox : e.spec?.sandbox === sandbox))
       .map(([id, e]) => ({ id, ...(e.spec?.sandbox ? { sandbox: e.spec.sandbox } : {}), status: e.s.info.status, live: e.s.live }));
   }
 
@@ -7946,7 +7960,7 @@ export class Daemon {
       }
     }
     const p = this.pause.current();
-    return { ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.maxSessions, parentUsed: this.census().midTurn.length };
+    return { ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
   }
 
   /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
@@ -7984,7 +7998,7 @@ export class Daemon {
     const why = this.localStartRefusal(spec, sessionId);
     if (why || !this.children?.active()) return why;
     // w8913 S3 (review F13): while this machine runs children, its own starts count theirs against the machine's total too.
-    return this.children.admission.parentRefusal(this.census().midTurn.length, this.maxSessions, Date.now());
+    return this.children.admission.parentRefusal(this.census().midTurn.length, this.effectiveTotalCap(), Date.now());
   }
 
   private localStartRefusal(spec: LaunchSpec, sessionId: string): string | undefined {
@@ -8007,7 +8021,8 @@ export class Daemon {
       if (path.resolve(spec.cwd).toLowerCase() === path.resolve(this.cfg.repoPath).toLowerCase()) return "this machine runs workers in sandboxes only: start it in one of this machine's sandboxes";
       const counted = this.census().midTurn;
       const all = counted.length;
-      return all >= this.maxSessions ? `already ${all} agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap ${this.maxSessions}); counted: ${describeCounted(counted)}` : undefined;
+      const cap = this.effectiveTotalCap();
+      return all >= cap ? `already ${all} agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap ${cap}); counted: ${describeCounted(counted)}` : undefined;
     }
     const sb = this.pool.list().find((s) => s.id === spec.sandbox) ?? (isLightId(spec.sandbox) ? this.light.list().find((s) => s.id === spec.sandbox) : undefined);
     if (!sb) return `no sandbox "${spec.sandbox}" on this machine`;
@@ -8017,7 +8032,16 @@ export class Daemon {
     const inThis = this.countedIn(sb.id);
     if (inThis.length >= max) return `already ${max} agents mid-turn in sandbox ${sb.id} (max_agents_per_sandbox); counted: ${describeCounted(inThis)}`;
     const inSandboxes = this.countedIn('*');
-    return totalAgentsRefusal(inSandboxes.length, this.currentPool(), inSandboxes);
+    const pool = this.currentPool();
+    const baseMax = pool?.maxAgents;
+    const totalMax = baseMax !== undefined ? totalAgentCap(baseMax, true) : undefined;
+    const totalWhy = totalAgentsRefusal(inSandboxes.length, totalMax !== undefined ? { maxAgents: totalMax } : pool, inSandboxes);
+    if (totalWhy) return totalWhy;
+    if (!isLightId(sb.id) && baseMax !== undefined && totalMax !== undefined && totalMax > baseMax) {
+      const inGame = inSandboxes.filter((a) => !a.sandbox || !isLightId(a.sandbox));
+      return totalAgentsRefusal(inGame.length, { maxAgents: baseMax }, inGame);
+    }
+    return undefined;
   }
 
   /** The pool settings the portal last sent (welcome). */
