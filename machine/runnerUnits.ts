@@ -35,10 +35,11 @@ import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addM
 /** The drop-in every runner unit gets (c). */
 export const DROPIN_NAME = 'ff-runner-recovery.conf';
 export const DROPIN = [
-  '# Written by FF Factory (w5263, w5264): a runner unit restarts for ever, 30 s apart, and outlives one job\'s OOM kill.',
+  '# Written by FF Factory (w5263, w5264, w9597): a runner unit restarts on exit for ever, 30 s apart, and outlives one job\'s OOM kill.',
   '[Unit]',
   'StartLimitIntervalSec=0',
   '[Service]',
+  'Restart=always',
   'RestartSec=30s',
   'OOMPolicy=continue',
   '',

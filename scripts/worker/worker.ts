@@ -2931,6 +2931,8 @@ export interface UpdateFlags {
   longRuns?: 'off' | 'warn' | 'on';
   /** w7013: daemon.json runnerEnvHeal (machine/runnerHeal.ts): restart an idle runner whose live temp environment differs from what the daemon wrote, once per value; warn (default) only logs it, off looks at nothing; every OS. Unset carries daemon.json's. */
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
+  /** w9597: daemon.json runnerListenerHeal (machine/runnerListenerHeal.ts): restart an idle dead or stalled CI runner listener, rate-limited 3/day; warn (default) only logs and reports health, off does neither; every OS. Unset carries daemon.json's. */
+  runnerListenerHeal?: 'off' | 'warn' | 'enforce';
   /** w7344: daemon.json workerSsh (server/workerSsh.ts): refuse has this machine's worker sessions refused ssh, scp, sftp and ssh git remotes, and their git's ssh program refuses; off (default) is the way back; every OS. Unset carries daemon.json's. */
   workerSsh?: 'off' | 'refuse';
   /** w6378: daemon.json liveRunGuard: warn (the default) logs a WARNING when a sandbox trim, release or delete would hit a sandbox where a run of its worker still lives; off looks at nothing (the way back). Unset carries daemon.json's. */
@@ -3196,6 +3198,18 @@ export function runnerEnvHealFlag(v: string | undefined): 'off' | 'warn' | 'enfo
 /** daemon.json with runnerEnvHeal set (w7013); every platform. Exported for tests. */
 export function applyRunnerEnvHeal(config: Record<string, unknown>, setting: 'off' | 'warn' | 'enforce' | undefined): Record<string, unknown> {
   return setting ? { ...config, runnerEnvHeal: setting } : config;
+}
+
+/** `--runner-listener-heal off|warn|enforce` (w9597): anything else is refused, never guessed at. Exported for tests. */
+export function runnerListenerHealFlag(v: string | undefined): 'off' | 'warn' | 'enforce' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'enforce') throw new Error(`--runner-listener-heal is off, warn or enforce, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with runnerListenerHeal set (w9597); every platform. Exported for tests. */
+export function applyRunnerListenerHeal(config: Record<string, unknown>, setting: 'off' | 'warn' | 'enforce' | undefined): Record<string, unknown> {
+  return setting ? { ...config, runnerListenerHeal: setting } : config;
 }
 
 /** `--worker-ssh off|refuse` (w7344): anything else is refused, never guessed at. Exported for tests. */
@@ -3519,7 +3533,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerListenerHeal(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.runnerListenerHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3975,6 +3989,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.hostRestage) say(`host restage: ${f.hostRestage}`);
   if (f.longRuns) say(`long runs: ${f.longRuns}`);
   if (f.runnerEnvHeal) say(`runner env heal: ${f.runnerEnvHeal}`);
+  if (f.runnerListenerHeal) say(`runner listener heal: ${f.runnerListenerHeal}`);
   if (f.workerSsh) say(`worker ssh: ${f.workerSsh}`);
   if (f.runnerPlace) say(`runner place: ${f.runnerPlace}`);
   if (f.workerIntegrityLockGameData !== undefined) say(`worker integrity lock game data: ${f.workerIntegrityLockGameData ? 'on' : 'off'} (Windows only)`);
@@ -5743,6 +5758,7 @@ export async function main(argv = process.argv.slice(2)) {
     const hostRestage = flags.has('host-restage') ? hostRestageFlag('') : hostRestageFlag(opts['host-restage']);
     const longRuns = flags.has('long-runs') ? longRunsFlag('') : longRunsFlag(opts['long-runs']);
     const runnerEnvHeal = flags.has('runner-env-heal') ? runnerEnvHealFlag('') : runnerEnvHealFlag(opts['runner-env-heal']);
+    const runnerListenerHeal = flags.has('runner-listener-heal') ? runnerListenerHealFlag('') : runnerListenerHealFlag(opts['runner-listener-heal']);
     const workerSsh = flags.has('worker-ssh') ? workerSshFlag('') : workerSshFlag(opts['worker-ssh']);
     const runnerPlace = flags.has('runner-place') ? runnerPlaceFlag('') : runnerPlaceFlag(opts['runner-place']);
     const workerIntegrityLockGameData = flags.has('integrity-lock-game-data') ? integrityLockGameDataFlag('') : integrityLockGameDataFlag(opts['integrity-lock-game-data']);
@@ -5794,6 +5810,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(hostRestage ? { hostRestage } : {}),
       ...(longRuns ? { longRuns } : {}),
       ...(runnerEnvHeal ? { runnerEnvHeal } : {}),
+      ...(runnerListenerHeal ? { runnerListenerHeal } : {}),
       ...(workerSsh ? { workerSsh } : {}),
       ...(runnerPlace ? { runnerPlace } : {}),
       ...(workerIntegrityLockGameData !== undefined ? { workerIntegrityLockGameData } : {}),

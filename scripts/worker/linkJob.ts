@@ -332,6 +332,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.hostRestage === 'warn' || f.hostRestage === 'on' ? { hostRestage: f.hostRestage } : {}),
     ...(f.longRuns === 'off' || f.longRuns === 'warn' || f.longRuns === 'on' ? { longRuns: f.longRuns } : {}),
     ...(f.runnerEnvHeal === 'off' || f.runnerEnvHeal === 'warn' || f.runnerEnvHeal === 'enforce' ? { runnerEnvHeal: f.runnerEnvHeal } : {}),
+    ...(f.runnerListenerHeal === 'off' || f.runnerListenerHeal === 'warn' || f.runnerListenerHeal === 'enforce' ? { runnerListenerHeal: f.runnerListenerHeal } : {}),
     ...(f.workerSsh === 'off' || f.workerSsh === 'refuse' ? { workerSsh: f.workerSsh } : {}),
     ...(f.runnerPlace === 'warn' || f.runnerPlace === 'move' || f.runnerPlace === 'off' ? { runnerPlace: f.runnerPlace } : {}),
     // on and off only, off being the setting false (daemon.json's key is a boolean): anything else from the wire is dropped.

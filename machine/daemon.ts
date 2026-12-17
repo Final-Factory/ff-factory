@@ -171,7 +171,15 @@ import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
-import { type HealMark, runnerEnvHealLine, runnerHealMode } from './runnerHeal.ts';
+import { type HealMark, runnerEnvHealLine, runnerHealMode, runnerListenerHealLine } from './runnerHeal.ts';
+import {
+  RunnerListenerHeal,
+  establishedHttpsPids,
+  readListenerHealState,
+  winTaskRestartScript,
+  writeListenerHealState,
+  type TaskRestartRow,
+} from './runnerListenerHeal.ts';
 import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistration, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
@@ -460,6 +468,13 @@ export interface DaemonConfig {
    * look, so the ops worker's edit over ssh takes effect with no restart.
    */
   runnerEnvHeal?: 'off' | 'warn' | 'enforce';
+  /**
+   * w9597: daemon self-healing for dead or stalled FFU CI runner listeners (machine/runnerListenerHeal.ts): "enforce"
+   * restarts an idle dead or stalled listener (no log past 75 min and no established :443 socket while a sibling has one),
+   * rate-limited to 3/day and never touching a runner with an active Runner.Worker; "warn" (unset, unknown or unreadable)
+   * only logs and reports health on machine status; "off" does neither. Read at every look.
+   */
+  runnerListenerHeal?: 'off' | 'warn' | 'enforce';
   /**
    * w7344: only the ops worker uses ssh (server/workerSsh.ts). "refuse" has every worker session this daemon starts refused
    * ssh, scp, sftp and git over ssh in the guard, with git's ssh program one that refuses and GitHub's ssh URLs rewritten to
@@ -1108,6 +1123,8 @@ export class Daemon {
   private compilePorts: PortRegistry = { port: () => undefined };
   /** w5999: the macOS and Windows runners' temp folders inside the worker root (machine/runnerEnv.ts). */
   readonly runnerEnv?: RunnerEnv;
+  /** w9597: daemon self-healing for dead or stalled FFU CI runner listeners (machine/runnerListenerHeal.ts). */
+  readonly runnerListenerHeal?: RunnerListenerHeal;
   /** w7019: the ffu runners installed outside <root>/ffu-runners, said (stage 1: warn only). */
   readonly runnerPlace: RunnerPlace;
   /** w7115: the standard runner start file in the host folder, and what each runner's logon start runs (warn only). */
@@ -1807,6 +1824,7 @@ export class Daemon {
     const ownerMode: unknown = cfg.runnerOwnership;
     // w7013: the runner environment heal's mode, said at start on every OS (it reads daemon.json again at every look)
     log(runnerEnvHealLine(cfg.runnerEnvHeal));
+    log(runnerListenerHealLine(cfg.runnerListenerHeal));
     // w7344: daemon.json workerSsh's mode, said at start (each run's spec carries it: runSpec, server/workerSsh.ts)
     log(workerSshLine(cfg.workerSsh));
     // w7375's review: on macOS and Linux a fenced worker can chmod what it cannot write (Landlock has no right for a mode),
@@ -1893,6 +1911,7 @@ export class Daemon {
           if (this.benchRunners.paused().length) return 'a timed run has the runners paused';
           return undefined;
         },
+        healthOf: (r) => this.runnerListenerHeal?.healthOf(r),
         read: () => readPlanFile(root, log),
         write: (text) => writePlanFile(root, text),
         log: (line) => log(line),
@@ -2102,6 +2121,92 @@ export class Daemon {
         census: async () => runnerCensus(await pd.procs()),
         diag: (root) => readListenerLog(root),
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
+        log: (line) => log(line),
+        now: () => Date.now(),
+      });
+    }
+    // w9597: daemon self-healing for dead or stalled FFU CI runner listeners (every OS: Windows, macOS, Linux)
+    if (machineReal && cfg.root) {
+      const root = cfg.root;
+      const healPlatform = process.platform;
+      const healEnvOps =
+        healPlatform === 'darwin' || healPlatform === 'win32'
+          ? runnerEnvOps({ platform: healPlatform, workerRoot: root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
+          : undefined;
+      const sockExec = (cmd: string, args: string[]) =>
+        new Promise<string>((resolve, reject) =>
+          execFileOffThread(cmd, args, { timeout: 15_000, windowsHide: true, maxBuffer: 4 << 20 }, (err, stdout, stderr) =>
+            err ? reject(new Error(`${cmd} ${args[0] ?? ''}: ${(String(stderr) || err.message).trim().slice(0, 300)}`)) : resolve(String(stdout)),
+          ),
+        );
+      const sdctl = (args: string[]) =>
+        new Promise<string>((resolve, reject) =>
+          execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) =>
+            err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(String(stderr) || err.message).trim()}`)) : resolve(String(stdout)),
+          ),
+        );
+      this.runnerListenerHeal = new RunnerListenerHeal({
+        platform: healPlatform,
+        mode: () => runnerListenerHealMode(cfg),
+        runners: async (census) => {
+          if (healEnvOps) {
+            return (await healEnvOps.runners(census))
+              .filter((r) => owners.mine(r.root, 'runner listener heal'))
+              .map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unit: r.plist } : {}) }));
+          }
+          if (healPlatform === 'linux') {
+            return ownedUnits(findRunnerUnits(userUnits), owners).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unit: u.unit }));
+          }
+          return [];
+        },
+        census: async () => runnerCensus(await pd.procs()),
+        diag: (r) => readListenerLog(r),
+        httpsPids: (pids) => establishedHttpsPids(healPlatform, pids, sockExec),
+        paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
+        held: (r) => {
+          if (noCiRunnersWhy(cfg.id)) return true;
+          const st = this.loadGate.state();
+          return !!st.hold || (st.startOnLift ?? []).some((x) => (healPlatform === 'win32' ? sameRoot(x, r.root, 'win32') : x === r.root));
+        },
+        scaledOff: (r) => !!this.ciRunnerScale?.scaledOff(r),
+        moving: (r) => {
+          const st = readJsonFile<PlaceState>(placeStateFileOf(root));
+          return (Array.isArray(st?.moves) ? st.moves : []).some(
+            (m) => m.phase !== 'done' && m.phase !== 'failed' && (sameRoot(m.from, r, healPlatform === 'win32' ? 'win32' : 'darwin') || sameRoot(m.to, r, healPlatform === 'win32' ? 'win32' : 'darwin')),
+          );
+        },
+        restarting: (r) => !!this.runnerEnv?.restarting(r),
+        opsRunner: (r) => isOpsRunner(r),
+        agentName: (r) => readRegistration(r)?.agentName,
+        ...(healEnvOps?.unrestartable ? { unrestartable: (r, pid) => healEnvOps.unrestartable!({ name: r.name, root: r.root, ...(r.unit ? { plist: r.unit } : {}) }, pid) } : {}),
+        start: async (r) => {
+          if (healEnvOps) return healEnvOps.start({ name: r.name, root: r.root, ...(r.unit ? { plist: r.unit } : {}) });
+          if (healPlatform === 'linux' && r.unit) {
+            await sdctl(['reset-failed', r.unit]).catch(() => {});
+            await sdctl(['start', r.unit]);
+            return `systemctl --user start ${r.unit}`;
+          }
+          throw new Error(`no runner start method on ${healPlatform}`);
+        },
+        restart: async (r, pid) => {
+          if (healEnvOps) return healEnvOps.restart({ name: r.name, root: r.root, ...(r.unit ? { plist: r.unit } : {}) }, pid);
+          if (healPlatform === 'linux' && r.unit) {
+            await sdctl(['restart', r.unit]);
+            return;
+          }
+          throw new Error(`no runner restart method on ${healPlatform}`);
+        },
+        ...(healPlatform === 'win32'
+          ? {
+              checkTaskRestart: async (roots, fix) => {
+                const out = await runnerEnvExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winTaskRestartScript(roots, fix)]);
+                const parsed = JSON.parse(out.trim() || '[]') as TaskRestartRow | TaskRestartRow[];
+                return Array.isArray(parsed) ? parsed : [parsed];
+              },
+            }
+          : {}),
+        readState: () => readListenerHealState(root, log),
+        writeState: (s) => writeListenerHealState(root, s),
         log: (line) => log(line),
         now: () => Date.now(),
       });
@@ -3693,6 +3798,11 @@ export class Daemon {
     // w9551: the ci_runners setting's look: what it scales down, what it starts, and each runner's state to the portal
     if (this.ciRunnerScale) this.timers.push(setInterval(loopLabel('timer ciRunnerScale.tick', () => void this.sendCiRunners()), 15_000));
     if (this.runnerEnv) this.timers.push(setInterval(loopLabel('timer runnerEnv.tick', () => void this.runnerEnv?.tick()), 60_000));
+    if (this.runnerListenerHeal) {
+      const runHealTick = () => void this.runnerListenerHeal?.tick().then(() => this.sendCiRunners());
+      this.timers.push(setTimeout(loopLabel('timer runnerListenerHeal.first', runHealTick), 30_000).unref());
+      this.timers.push(setInterval(loopLabel('timer runnerListenerHeal.tick', runHealTick), 60_000));
+    }
     // w8413: a machine that runs no CI runner sets aside and ends what it finds, 5 s after the start, then every 10 minutes
     // (every 2 where some runners are allowed all the same, w9541)
     if (this.noCiRunners) {
@@ -9010,6 +9120,12 @@ function ciHookRestartMode(cfg: DaemonConfig, real: boolean): ReturnType<typeof 
 function runnerEnvHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode> {
   const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
   return runnerHealMode(file ? file.runnerEnvHeal : cfg.configFile ? 'warn' : cfg.runnerEnvHeal);
+}
+
+/** w9597: daemon.json runnerListenerHeal read now; daemon.json unreadable or broken: warn, never an enforce it may since have dropped. */
+function runnerListenerHealMode(cfg: DaemonConfig): ReturnType<typeof runnerHealMode> {
+  const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+  return runnerHealMode(file ? file.runnerListenerHeal : cfg.configFile ? 'warn' : cfg.runnerListenerHeal);
 }
 
 /**

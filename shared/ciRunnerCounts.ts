@@ -87,6 +87,17 @@ export function ciRunnerCountOf(id: string, kind: CiRunnerKind, entries: CiRunne
   return { count: null, set: false, source: 'all' };
 }
 
+/** w9597: listener health/stall/restart status reported by machine/runnerListenerHeal.ts. */
+export interface CiRunnerHealth {
+  status: 'healthy' | 'dead' | 'stalled';
+  mode?: 'off' | 'warn' | 'enforce';
+  logAgeMin?: number;
+  githubSocket?: boolean;
+  detail?: string;
+  restarts24h?: number;
+  lastRestartAt?: string;
+}
+
 /** One runner installed on a machine, as its daemon reports it (CiRunnersReport). */
 export interface CiRunnerLocal {
   /** Its GitHub name (its .runner's agentName, else its folder's name). */
@@ -103,6 +114,8 @@ export interface CiRunnerLocal {
   by?: 'scaled' | 'hold' | 'timed' | 'gate';
   /** The plan's word on it: on, off, or absent when the plan does not name it. */
   plan?: 'on' | 'off';
+  /** w9597: listener health/stall/restart status from machine/runnerListenerHeal.ts. */
+  health?: CiRunnerHealth;
 }
 
 /** What a daemon reports of its CI runners (w9551): each one installed, and when its plan came. */
@@ -176,6 +189,23 @@ export function ciRunnerPlanOf(v: unknown): CiRunnerPlan | undefined {
 
 const STATES = new Set(['busy', 'running', 'suspended', 'stopped', 'set-aside']);
 const BYS = new Set(['scaled', 'hold', 'timed', 'gate']);
+const HEALTH_STATES = new Set(['healthy', 'dead', 'stalled']);
+const HEAL_MODES = new Set(['off', 'warn', 'enforce']);
+
+function ciRunnerHealthOf(v: unknown): CiRunnerHealth | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const h = v as Record<string, unknown>;
+  if (!HEALTH_STATES.has(h.status as string)) return undefined;
+  return {
+    status: h.status as CiRunnerHealth['status'],
+    ...(HEAL_MODES.has(h.mode as string) ? { mode: h.mode as CiRunnerHealth['mode'] } : {}),
+    ...(typeof h.logAgeMin === 'number' && Number.isFinite(h.logAgeMin) ? { logAgeMin: Math.max(0, Math.round(h.logAgeMin)) } : {}),
+    ...(typeof h.githubSocket === 'boolean' ? { githubSocket: h.githubSocket } : {}),
+    ...(typeof h.detail === 'string' && h.detail ? { detail: h.detail.slice(0, 240) } : {}),
+    ...(typeof h.restarts24h === 'number' && Number.isFinite(h.restarts24h) && h.restarts24h > 0 ? { restarts24h: Math.round(h.restarts24h) } : {}),
+    ...(typeof h.lastRestartAt === 'string' && h.lastRestartAt ? { lastRestartAt: h.lastRestartAt.slice(0, 40) } : {}),
+  };
+}
 
 /** A daemon's report as the portal keeps it, or undefined for a malformed one. */
 export function ciRunnersReportOf(v: unknown): CiRunnersReport | undefined {
@@ -185,12 +215,14 @@ export function ciRunnersReportOf(v: unknown): CiRunnersReport | undefined {
   const runners: CiRunnerLocal[] = [];
   for (const r of o.runners.slice(0, 64) as Record<string, unknown>[]) {
     if (!r || typeof r.name !== 'string' || typeof r.root !== 'string' || !STATES.has(r.state as string)) continue;
+    const health = ciRunnerHealthOf(r.health);
     runners.push({
       name: r.name.slice(0, 120),
       root: r.root.slice(0, 300),
       state: r.state as CiRunnerLocal['state'],
       ...(BYS.has(r.by as string) ? { by: r.by as CiRunnerLocal['by'] } : {}),
       ...(r.plan === 'on' || r.plan === 'off' ? { plan: r.plan } : {}),
+      ...(health ? { health } : {}),
     });
   }
   return { runners, at: o.at.slice(0, 40), ...(typeof o.planAt === 'string' ? { planAt: o.planAt.slice(0, 40) } : {}) };
@@ -208,5 +240,14 @@ export function ciRunnerStateText(r: CiRunnerLocal, gh: CiRunnerGithub | undefin
   const local = r.state === 'suspended' ? `suspended${r.by ? ` (${r.by === 'scaled' ? 'scaled down' : r.by === 'hold' ? 'hold' : r.by === 'timed' ? 'timed run' : 'CPU gate'})` : ''}` : r.state;
   const kind = gh ? runnerKindOf(gh.labels) : undefined;
   const github = gh ? `GitHub ${gh.status}${gh.busy ? ' busy' : ''}` : 'GitHub not read';
-  return `${r.name}${kind ? ` (${kind})` : ''}: ${local}${r.plan ? `, plan ${r.plan}` : ''}, ${github}`;
+  const heal = r.health
+    ? (() => {
+        const h = r.health;
+        const modeTag = h.mode ? ` [${h.mode}]` : '';
+        const restarts = h.restarts24h ? `, ${h.restarts24h} heal restart${h.restarts24h === 1 ? '' : 's'} in 24h` : '';
+        if (h.status === 'healthy') return `, listener healthy${modeTag}${restarts}`;
+        return `, listener ${h.status.toUpperCase()}${modeTag}${h.detail ? ` (${h.detail})` : ''}${restarts}`;
+      })()
+    : '';
+  return `${r.name}${kind ? ` (${kind})` : ''}: ${local}${r.plan ? `, plan ${r.plan}` : ''}, ${github}${heal}`;
 }

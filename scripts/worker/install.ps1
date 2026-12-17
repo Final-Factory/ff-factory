@@ -281,6 +281,7 @@ param(
     [ValidateSet('warn', 'on')][string]$HostRestage,
     [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
     [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
+    [ValidateSet('off', 'warn', 'enforce')][string]$RunnerListenerHeal,
     [ValidateSet('off', 'refuse')][string]$WorkerSsh,
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
     [ValidateSet('off', 'configs', 'home', 'path', 'configs+path', 'home+path')][string]$WorkerIsolation,
@@ -587,6 +588,7 @@ if ($Update) {
     if ($HostRestage) { $argv += @('--host-restage', $HostRestage) }
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
+    if ($RunnerListenerHeal) { $argv += @('--runner-listener-heal', $RunnerListenerHeal) }
     if ($WorkerSsh) { $argv += @('--worker-ssh', $WorkerSsh) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($WorkerIsolation) { $argv += @('--worker-isolation', $WorkerIsolation) }

@@ -971,9 +971,13 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       configure: async (r, want) => {
         const plist = r.plist!;
         keepOriginal(workerRoot!, r.name, plist, '.plist');
-        const j = (await readPlist(plist)) as { EnvironmentVariables?: unknown };
+        const j = (await readPlist(plist)) as { EnvironmentVariables?: unknown; KeepAlive?: unknown };
         if (!j.EnvironmentVariables || typeof j.EnvironmentVariables !== 'object') await o.exec('plutil', ['-insert', 'EnvironmentVariables', '-xml', '<dict/>', plist]);
         for (const [k, v] of want) await o.exec('plutil', ['-replace', `EnvironmentVariables.${k}`, '-string', v, plist]);
+        // w9597: ensure launchd restarts the runner listener on exit (keep any existing KeepAlive dictionary as-is)
+        if (j.KeepAlive !== true && !(j.KeepAlive && typeof j.KeepAlive === 'object')) {
+          await o.exec('plutil', ['-replace', 'KeepAlive', '-bool', 'true', plist]);
+        }
       },
       current: async (r, _pid, want) => {
         const env = launchctlEnv(await o.exec('launchctl', ['print', job(r)]).catch(() => undefined));
