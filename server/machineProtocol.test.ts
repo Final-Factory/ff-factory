@@ -274,7 +274,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // plan and each runner's live state. Neither switch has a case for an unknown type, so an older daemon drops the plan (its
 // runners keep running as before, w8413's code defaults included) and an older portal drops the report; an older daemon never
 // sends a report, so the portal never plans for it.
-const DECIDED = { protocol: 9, fingerprint: '987172009dc5ecea' };
+// w9596 (no bump): `renameSandbox?: boolean` on `hello` (daemon to portal, optional) and `sandbox` op `rename` (portal to
+// daemon, sent only to a daemon offering `renameSandbox`, answered by `sandbox_result`). An older portal ignores `renameSandbox`
+// and never sends `rename`; an older daemon omits `renameSandbox` and the portal refuses `rename_sandbox` until it updates.
+const DECIDED = { protocol: 9, fingerprint: 'e4df29bff800a9c9' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

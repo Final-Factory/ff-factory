@@ -9670,6 +9670,20 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           }),
         ),
         tool(
+          'rename_sandbox',
+          'Rename a game sandbox in place ("<machine>/<name>" -> new name, e.g. "beast/slot5" -> "slot2"): moves the folder, git worktree/slot-repo metadata, and per-sandbox sidecars on the same volume (zero copy, preserving ReFS/APFS block clones), and rebinds all stopped/parked worker sessions to the new name. Refuses while any worker is live/mid-turn or the Unity editor is running.',
+          {
+            sandbox: z.string().describe('The existing sandbox ("<machine>/<name>", or a bare name of this host\'s own daemon\'s).'),
+            to: z.string().describe('The new sandbox name (e.g. "slot2").'),
+            user_asked: z.literal(true).describe('Must be true: the user explicitly asked for this rename.'),
+          },
+          wrap(async ({ sandbox, to }) => {
+            const t = this.target(sandbox);
+            if (!t.machineSandbox) throw new Error(`${sandbox} names a machine, not a sandbox`);
+            return this.machines.renameSandbox(t.machine, t.machineSandbox, to);
+          }),
+        ),
+        tool(
           'unity',
           "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart whenever an editor is hung, crashed or misbehaving, without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. Each machine's own watch answers an editor's safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
           {

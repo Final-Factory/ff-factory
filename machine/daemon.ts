@@ -59,6 +59,7 @@ import { PauseSccache, endPid, samePathOn, sccacheProcs, type SccacheServer } fr
 import { daemonSccacheLayout, sccacheLayout } from '../server/agentSccache.ts';
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
+import { moveSandboxSidecars } from './sandboxRename.ts';
 import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
 import { capsModeOf, jobHelper, keepCapsLines } from './workerCaps.ts';
 import { rustBuildJobsEnv } from './rustBuildJobs.ts';
@@ -4668,6 +4669,8 @@ export class Daemon {
       ...(labFixtures ? { labFixtures: true } : {}),
       // w5924: it makes, reports and deletes light agent folders (machine/lightFolders.ts).
       lightFolders: true,
+      // w9596: it renames a game sandbox in place (same-volume move + sidecar folders).
+      renameSandbox: true,
       // w9530: it enforces the higher total agent cap for light folders and excludes active local queue waiters from its mid-turn count.
       lightCap: true,
       // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
@@ -8633,6 +8636,32 @@ export class Daemon {
         else if (msg.op === 'release') {
           const live = this.liveIn(msg.sandbox);
           reply(live ? Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)) : Promise.resolve().then(() => this.pool.release(msg.sandbox)));
+        } else if (msg.op === 'rename') {
+          if (isLightId(msg.sandbox) || isLightId(msg.to)) {
+            reply(Promise.reject(new Error(`only game sandboxes can be renamed (${msg.sandbox} -> ${msg.to})`)));
+            return;
+          }
+          const live = this.liveIn(msg.sandbox);
+          if (live) {
+            reply(Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)));
+            return;
+          }
+          reply(
+            this.pool.rename(msg.sandbox, msg.to).then((r) => {
+              const side = moveSandboxSidecars({
+                fromId: r.from,
+                toId: r.to,
+                oldPath: r.oldPath,
+                newPath: r.newPath,
+                workerRoot: this.cfg.root,
+                appDir: appDirOfConfig(this.cfg),
+                homeDir: HOME,
+              });
+              const movedNote = side.moved.length ? ` Sidecars moved: ${side.moved.join(', ')}.` : '';
+              const warnNote = side.warnings.length ? ` Warnings: ${side.warnings.join('; ')}.` : '';
+              return `Renamed sandbox ${r.from} -> ${r.to} (${r.oldPath} -> ${r.newPath}, ${r.kind}, same-volume move).${movedNote}${warnNote}`;
+            }),
+          );
         }
         return;
       }

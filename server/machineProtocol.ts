@@ -371,6 +371,8 @@ export type ToDaemon =
   | { type: 'sandbox'; id: string; op: 'adopt'; sandbox: string; path: string; branch: string; base: string; createdAt: string; logPath?: string }
   /** Protocol 6: forget a sandbox without touching its folder, branch or editor (the migration back). */
   | { type: 'sandbox'; id: string; op: 'release'; sandbox: string }
+  /** w9596: rename a game sandbox in place (same-volume move, updates worktree/sandboxes.json/sidecars); sent only to daemons offering `renameSandbox`. */
+  | { type: 'sandbox'; id: string; op: 'rename'; sandbox: string; to: string }
   /** Report git status now (after an agent turn), not at the next minute. */
   | { type: 'status_now' }
   | { type: 'mode'; sessionId: string; mode: PermissionMode }
@@ -623,6 +625,8 @@ export type FromDaemon =
       labFixtures?: boolean;
       /** It makes, reports and deletes light agent folders (w5924, machine/lightFolders.ts; ids agent1, agent2, ...). An older portal ignores it, and the portal places agent-only work in a light folder only where it is set. */
       lightFolders?: boolean;
+      /** w9596: it supports renaming a game sandbox in place (`sandbox` op `rename`). An older portal ignores it. */
+      renameSandbox?: boolean;
       /** w9530: it enforces the higher total agent cap for light agent folders (totalAgentCap) and excludes active local queue waiters (ffu-slot, bench, Unity slot) from its mid-turn count. */
       lightCap?: boolean;
       /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
