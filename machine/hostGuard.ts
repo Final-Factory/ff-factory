@@ -302,8 +302,10 @@ export class MachineGuard {
         this.growRetryAt = 0;
         // daemon.json still says the old maximum until the next update writes it: judge the host's room by the new one now.
         this.cfg.hostGuard.devDriveMaxGB = p.wantGB;
-        this.ports.log(`host guard: ${r.detail}`);
-        this.ports.report('Dev Drive: grown', r.detail);
+        // w9543: the grown volume as this daemon reads it, and the VHDX, so the requester gets a measured size, not only the helper's word.
+        const detail = `${r.detail}; measured now: ${await this.volumeText()}; VHDX ${this.settings.devDriveVhdx}`;
+        this.ports.log(`host guard: ${detail}`);
+        this.ports.report('Dev Drive: grown', detail);
       } else {
         this.growRetryAt = now + GROW_RETRY_MS;
         say('Dev Drive: grow failed', `growing the Dev Drive from ${p.maxGB} to ${p.wantGB} GB failed (${r.detail}); tried again in ${GROW_RETRY_MS / 60_000} min`);
@@ -313,6 +315,13 @@ export class MachineGuard {
       if (onDrive.length) await this.restartRunners(onDrive.map((r) => r.root));
     }
     await this.monitor.tick();
+  }
+
+  /** "V: 280.0 GB total, 169.3 GB free": the sandbox drive's volume as statfs reads it (w9543). */
+  private async volumeText(): Promise<string> {
+    const s = await this.fx.statfs(this.cfg.sandboxRoot).catch(() => undefined);
+    const where = /^[a-z]:/i.test(this.cfg.sandboxRoot) ? this.cfg.sandboxRoot.slice(0, 2).toUpperCase() : 'the sandbox volume';
+    return s ? `${where} ${(s.total / 1024 ** 3).toFixed(1)} GB total, ${(s.free / 1024 ** 3).toFixed(1)} GB free` : `${where}: its size could not be read`;
   }
 
   /** Start again each runner listener of these folders that the grow ended (w3721), and say what came back. */

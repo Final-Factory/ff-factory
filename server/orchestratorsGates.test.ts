@@ -316,8 +316,8 @@ test('w754: a worker whose request waits only on a PR and another request calls 
   const h = machines.hooks!.handlersFor(info, m);
   const spec = machines.hooks!.specFor(info, m);
   for (const name of ['blocked_on', 'cancel_wake']) assert.ok(spec.mcp?.tools.find((x) => x.name === name), `a worker has ${name}`);
-  assert.match(spec.mcp!.tools.find((x) => x.name === 'blocked_on')!.description, /Never poll for them with wake_me and gh pr view/);
-  assert.match(spec.append, /## Waiting on other requests or pull requests[\s\S]*mcp__machine__blocked_on[\s\S]*Do NOT poll for it with `wake_me`/);
+  assert.match(spec.mcp!.tools.find((x) => x.name === 'blocked_on')!.description, /Never poll with wake_me/);
+  assert.match(spec.append, /## Waiting on other requests or pull requests[\s\S]*mcp__machine__blocked_on[\s\S]*do NOT poll with `wake_me`/);
   const live = async () => (await call(dispatcher().info, 'list_work', { id: 'w2' })).text;
 
   // The bug: a worker polling every 20 minutes shows Working.

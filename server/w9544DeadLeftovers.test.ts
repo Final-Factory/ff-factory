@@ -125,15 +125,15 @@ test('w9544: ParrelSync clone rule respects warn, off (way back), on, lockfile, 
   });
   assert.equal(pOn.items.filter((i) => i.rule === 'parrelsync-clone' && i.path === cloneLib).length, 1);
 
-  // ff-leftovers folders & check: clone/Library is DELETE, clone root is KEEP (use Library/)
+  // ff-leftovers folders & check (w9542): idle sandbox's clone is DELETE (kind parrel-clone); Library is DELETE too
   const facts = baseFacts(root, now, [{ id: 'slot2', path: sb }]);
   const rows = await planFolders(facts, { now, sizes: 'none', slots: slotCtx() });
-  const row = rows.find((r) => r.path === cloneLib);
+  const row = rows.find((r) => r.path === clone);
   assert.ok(row);
   assert.equal(row.verdict, 'delete');
-  assert.equal(row.kind, 'parrelsync-clone');
-  const rootRow = await judgeWithGit(clone, facts, now, slotCtx());
-  assert.equal(rootRow.verdict, 'keep');
+  assert.equal(row.kind, 'parrel-clone');
+  const libRow = await judgeWithGit(cloneLib, facts, now, slotCtx());
+  assert.equal(libRow.verdict, 'delete');
 
   // Recent lockfile guard -> KEEP
   touch(path.join(clone, 'Temp', 'UnityLockfile'), now - 1 * DAY, '');
@@ -152,7 +152,7 @@ test('w9544: ParrelSync clone rule respects warn, off (way back), on, lockfile, 
   // Running process guard -> KEEP
   const busy = await judgeWithGit(cloneLib, facts, now, slotCtx([`Unity -projectPath ${clone}`]));
   assert.equal(busy.verdict, 'keep');
-  assert.match(busy.why, /running process/);
+  assert.match(busy.why, /held open|running process/);
 
   // Recent write (< 7 days) -> KEEP
   touch(path.join(cloneLib, 'recent'), now - 2 * DAY, 'new');
