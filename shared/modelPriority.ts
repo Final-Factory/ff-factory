@@ -15,6 +15,9 @@ import type { ModelTiers } from './types.ts';
 
 export type ModelEngine = 'claude' | 'agy';
 
+/** All configured model engines in catalog order (w9590: general cross-provider fallback iterates these with no fixed pairing). */
+export const MODEL_ENGINES: readonly ModelEngine[] = ['claude', 'agy'] as const;
+
 /** A person's lists. "dispatcher" is the portal's own list (AppSettings.dispatcherModels), owners only. */
 export const MODEL_LIST_KINDS = ['chat', 'worker', 'small'] as const;
 export type ModelListKind = (typeof MODEL_LIST_KINDS)[number];

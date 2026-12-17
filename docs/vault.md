@@ -266,8 +266,11 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
     reset is imminent. Ties break by soonest future reset then list order; scored beats unscored.
   One Primary model pins it. Fallback: the first that can run, in order, only when no Primary one can. None can: the first
   Primary entry, which waits for its pool as before. A Claude model can run when its pool (the person's, `poolOf`; the system
-  payer's for the dispatcher) has a token not used up or capped; its candidate is the pool's winning token (`Vault.pools`),
-  carrying its `score`, `resetsAt`, and `hasSessionLimit` (`!noSessionLimit`). A Gemini model can run when the Antigravity
+  payer's for the dispatcher) has a token not used up or capped — and for worker/small lists (`w9590`), at least one token
+  that `machineRunEnv` can actually start a worker on (not held at 5-hour >= 80%, retired at weekly >= 99%, reserved, or
+  slot-taken on `one-at-a-time`); its candidate is the pool's winning token (`Vault.pools`),
+  carrying its `score`, `resetsAt`, and `hasSessionLimit` (`!noSessionLimit`). A pinned dispatcher token (`claudeAccounts.dispatcher: "vault:<name>"`)
+  is also checked so a refused or exhausted pin is skipped in favour of its fallback (`w9590`). A Gemini model can run when the Antigravity
   sign-in it would use is in the vault (config `orchestrator.agySignIn` for every coordinator when set, w8996; else the
   person's pool's, the system payer's for the dispatcher), the portal's agy is in place, its coordinator is not in an agy
   fall-back window, and that sign-in's last `agy usage` check (AgyAccounts, `agyGeminiQuota`) shows no Gemini window at 100%;
@@ -276,9 +279,21 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   in the chat and shown in Settings ("X skipped: why").
 - **Where it applies.** Every worker start reads the list then (`workerForcedModel`); an Auto list that picks its first entry
   keeps the w8628 and w8703 rules (Auto, routine turns, a small start's own Sonnet). A running worker follows a list change at
-  its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`). A coordinator takes its Chat or
-  Dispatcher pick at its next turn (`chatForcedModel`), and moves between Claude and agy between turns (`coordinatorGemini`,
-  `applyAccountConfig`). An ops job takes the Workers list's Claude pick (`opsModelFor`).
+  its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`) for a normal preference change,
+  **except on provider exhaustion (`w9590`, `w9491`)**: cross-provider fallback is general across all configured providers
+  (`MODEL_ENGINES` via `Agents.providerOf` / `pickFallbackModel` / `providerFallbackPlan`, with no fixed pairing). Whenever a
+  worker's current provider cannot serve it (e.g. Claude pool held/retired/exhausted/refused/empty, `agyCap` 80% weekly cap,
+  Neon 5-hour or weekly 100% quota, or an errored Gemini worker resuming after a runtime `RESOURCE_EXHAUSTED`/rate-limit error
+  before the next poll refresh), both new starts (`startWorker`) and resumes/idle moves (`providerFallbackPlan`) move to the
+  next configured provider with capacity (the person's model list first, else the first other configured provider with room)
+  in a new conversation opened with a transcript hand-off (`Handover (w9590)` or `Handover (w9491)`), logged via
+  `modelSwitches` and the request's ledger log. Live idle Claude workers are left alone under a 5-hour hold so their warm
+  prompt cache is not discarded; once a worker moves to a fallback provider, it stays there when the original provider frees
+  up (no context-losing bounce). Requests already Blocked on a held Claude pool's usage gate also wake up once any other
+  configured provider has room (`ownerPoolServes` -> `otherProviderHasRoom`). A coordinator takes its Chat or
+  Dispatcher pick at its next turn (`chatForcedModel`), moves between Claude and agy between turns (`coordinatorGemini`,
+  `applyAccountConfig`), and falls back to agy in `orchestratorEnv` if its Claude pool is completely exhausted/refused even on
+  a Claude-only list (`w9590`). An ops job takes the Workers list's Claude pick (`opsModelFor`).
 - **Setting them.** Settings, **Models**: one card per list with Primary and Fallback rows (up, down, to the other tier,
   remove, "Add a model…", "Use Auto") and a "Now:" line with the pick, its tier, its reset and the models passed over;
   every change and every other tab's comes back live through the `/ws` settings event, which refetches `GET /api/models`
