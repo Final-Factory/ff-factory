@@ -721,6 +721,20 @@ test("launch refuses bad args and a bad config (400) without starting anything",
   assert.equal(b.launches.length, 1);
 });
 
+test("launch passes the caller's mute: false on, refuses a mute that is not true or false (w9351)", async (t) => {
+  const b = broker(t);
+  await b.h["players/install"](ME, {
+    player: macBuild(path.join(b.sandbox, "Build")),
+  });
+  for (const mute of ["0", 0, null])
+    await refused(() => b.h["players/launch"](ME, { mute }), 400, /mute is true or false/);
+  assert.equal(b.launches.length, 0);
+  await b.h["players/launch"](ME, { mute: false });
+  assert.equal(b.launches[0].mute, false, "the caller's FF_MUTE=0 reaches brokerPlayerEnv");
+  await b.h["players/launch"](ME, { mute: true, share: true });
+  assert.equal(b.launches[1].mute, undefined, "muted, the default (w9328)");
+});
+
 test("launch of a Mac build starts the bundle's executable and writes the automation config beside the .app; none removes it", async (t) => {
   const b = broker(t);
   await b.h["players/install"](ME, {
@@ -1040,6 +1054,14 @@ test("brokerPlayerEnv: the sandbox's own audit folder replaces the daemon's mach
 test("brokerPlayerEnv: a broker player starts silent, FF_MUTE=1 (w9328)", () => {
   assert.equal(brokerPlayerEnv({ PATH: "/bin" }, launchOf("/w"), undefined, "linux").FF_MUTE, "1",
     "the game's AudioController mutes under FF_MUTE, as a worker's own launches are");
+  assert.equal(brokerPlayerEnv({ PATH: "/bin" }, { ...launchOf("/w"), mute: true }, undefined, "linux").FF_MUTE, "1");
+  assert.equal(brokerPlayerEnv({ PATH: "/bin", FF_MUTE: "0" }, launchOf("/w"), undefined, "linux").FF_MUTE, "1",
+    "the daemon's own FF_MUTE never decides it; only the caller's mute does");
+});
+
+test("brokerPlayerEnv: mute: false (the caller's FF_MUTE=0) starts the player with FF_MUTE=0, so it plays (w9351)", () => {
+  assert.equal(brokerPlayerEnv({ PATH: "/bin" }, { ...launchOf("/w"), mute: false }, undefined, "linux").FF_MUTE, "0",
+    "AudioController.MutedByEnvironment reads \"0\" as not muted");
 });
 
 test("playerWritable opens the player's audit folder inside the root (w8295)", () => {
