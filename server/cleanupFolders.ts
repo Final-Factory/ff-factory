@@ -4,13 +4,14 @@ import { gitExecFile } from './safeGit.ts';
 import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, volumeStat, OUTSIDE_ROOT_WHY, within } from './cleanup.ts';
 import { requestIdsIn, CONTEXT_MAX_AGE_HOURS } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
-import { finishedBulkIn, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, newestTopWrite, newestWrite, runnerJobWhy, runnerWorkRoute, RUNNER_KEPT, type ProcLite } from './installLeftovers.ts';
+import { finishedBulkIn, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, isParrelSyncClone, isStraySlotCargoTarget, newestTopWrite, newestWrite, runnerJobWhy, runnerWorkRoute, RUNNER_KEPT, type ProcLite } from './installLeftovers.ts';
 import { idleJitEntries, LIBRARY_CACHES, projectOpen, staleCacheEntries, type StaleEntry } from './cacheTrim.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
 import type { PublishedRecord } from './published.ts';
 import { leaseLive, mentions, OWN_LEFTOVER_DEFAULTS, real, type SlotLease } from './ownLeftovers.ts';
 import { apfsPrivateBytes } from './apfsPrivate.ts';
+import { isLink } from './fsLink.ts';
 import type { ProcPlace } from './procPlaces.ts';
 
 /**
@@ -96,7 +97,7 @@ export interface CleanupFacts {
 
 export interface FolderRow {
   path: string;
-  kind: 'session-temp' | 'session-bulk' | 'scratch' | 'sandbox-output' | 'player-slot' | 'ffu-slot-target' | 'ffu-runner-work' | 'player-cache' | 'sandbox-library' | 'seed-library' | 'slot-cache' | 'named' | 'other';
+  kind: 'session-temp' | 'session-bulk' | 'scratch' | 'sandbox-output' | 'parrelsync-clone' | 'player-slot' | 'ffu-slot-target' | 'ffu-runner-work' | 'player-cache' | 'sandbox-library' | 'seed-library' | 'slot-cache' | 'named' | 'other';
   verdict: 'keep' | 'delete';
   why: string;
   /** What deleting it alone frees (w5168): files hard-linked to a place it does not hold (a build still kept) do not count. */
@@ -337,13 +338,30 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   const id = rel[0]!;
   const slot = path.join(base, id);
   const stray = rel[1] === 'ffu' && rel[2] === 'target';
-  if (rel[1] !== 'target' && !stray) return row('keep', `ffu ${id}'s checkout or own files: never deleted (it may hold a worker's work); only its target/ and a stray ffu/target/ cargo made are candidates`);
-  const target = stray ? path.join(slot, 'ffu', 'target') : path.join(slot, 'target');
-  const what = stray ? `the cargo target left inside ffu ${id}'s checkout (ffu/target, where builds landed before the w4258 .cargo/config.toml routing)` : `ffu ${id}'s cargo target`;
+  const siblingTarget = !stray && rel[1] && rel[1] !== 'target' && rel[1] !== 'ffu' && isStraySlotCargoTarget(path.join(slot, rel[1]));
+  if (rel[1] !== 'target' && !stray && !siblingTarget) return row('keep', `ffu ${id}'s checkout or own files: never deleted (it may hold a worker's work); only its target/, a stray ffu/target/, and a stray sibling cargo target (with CACHEDIR.TAG) are candidates`);
+  const target = stray ? path.join(slot, 'ffu', 'target') : siblingTarget ? path.join(slot, rel[1]!) : path.join(slot, 'target');
+  const what = stray
+    ? `the cargo target left inside ffu ${id}'s checkout (ffu/target, where builds landed before the w4258 .cargo/config.toml routing)`
+    : siblingTarget
+      ? `stray sibling cargo target inside ffu ${id} (${rel[1]!}, CACHEDIR.TAG, not target/; w9542/w9544)`
+      : `ffu ${id}'s cargo target`;
   if (!isCargoTarget(target) && !(stray && strayCargoOutput(slot))) return row('keep', `${what} has no CACHEDIR.TAG written by cargo: not provably build output`);
   const holder = readSlotState(f.root).slots.find((x) => x.id === id)?.holder;
   const is = (list: string[]) => !!holder && list.some((s) => s.toLowerCase() === holder.toLowerCase());
   const up = is([...f.live, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(ctx?.hosts ?? []), ...(ctx?.self ? [ctx.self] : [])]);
+  // w9542/w9544: a stray sibling cargo target (e.g. slot4/target-mine) is never the slot's warm cache: it goes once idle
+  // (no running process names it) and untouched for strayTargetHours (24 h) in a held slot, or settle time in an unheld slot.
+  if (siblingTarget) {
+    if (!ctx?.procs) return row('keep', `${what}: the running processes could not be read to see that nothing builds in or runs from it`);
+    const user = ctx.procs.find((c) => mentions(c, target));
+    if (user) return row('keep', `${what}: a running process names it (${user.slice(0, 160)})`);
+    const keepMs = up ? INSTALL_LEFTOVER_DEFAULTS.strayTargetHours * 3_600_000 : INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes * 60_000;
+    const last = await newestTopWrite(target);
+    if (!last) return row('keep', `${what}: last write time could not be read`);
+    if (last > now - keepMs) return row('keep', `${what}: written ${agoMin(now - last)} ago, within the ${up ? `${INSTALL_LEFTOVER_DEFAULTS.strayTargetHours} h` : `${INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes} min`} settle time`);
+    return row('delete', `${what}: no running process names it and nothing written for ${agoMin(now - last)}; the slot's own target/ stays warm (rule ffu-slot-stray-target, w9542/w9544)`);
+  }
   // w5240: a holder that is stopped but has a request not closed keeps its warm target, but not the debug/incremental cache of it:
   // the daemon's sweep trims that over the slot cap (installLeftovers.ts; a rebuild is 22 s longer, w3426), and without this row
   // biscuit's finished workers' targets (slot1 5.9 GB of 18.5 GB) stayed KEEP between jobs and filled the disk.
@@ -765,6 +783,10 @@ export function judgePath(p: string, f: CleanupFacts, now = Date.now(), slots?: 
   if (rel[0] === 'cache' && rel[1] === 'slots' && rel.length === 3) {
     const dead = deadSlotCacheWhy(path.basename(p), f, p, now);
     if (dead) return row('slot-cache', dead);
+    return row('slot-cache', { verdict: 'keep', why: "per-agent tool cache clone (cache/slots/<name>): warm cache kept while active; on macOS APFS clones share blocks with the seeds so `du` overcounts real disk cost (w9542)" });
+  }
+  if (rel[0] === 'cache' && rel[1] === 'slots' && rel.length === 2) {
+    return row('slot-cache', { verdict: 'keep', why: "per-agent tool cache clones (cache/slots): on macOS APFS clones share blocks with the seeds so `du` overcounts real disk cost (w9542)" });
   }
   // w5281: the machine's shared caches (the uv cache, the determinism audits): the daemon prunes them itself.
   if (rel[0] === 'cache') return row('other', { verdict: 'keep', why: "the machine's shared caches (uv, determinism audits): the daemon prunes uv's daily (uv cache prune), the game keeps its audits to 40 runs and 10 GB" });
@@ -850,8 +872,67 @@ export async function withGitCheck(r: FolderRow, root: string | undefined, local
  * w3707 `check` used localWorkWhy for both, so a closed worker's folder holding a .git with no HEAD or refs read
  * "its git state could not be read" and KEEP while the pass judged it DELETE (ffa-f1beecb0 on LothDesktop, 2026-11-08).
  */
+/**
+ * w9542/w9544: a stale ParrelSync clone's Library (`<sandboxRoot>/<slot>_clone_<N>/Library`), verified by `.clone` or
+ * `.parrelsyncarg`, not a managed sandbox in `f.sandboxes`, no `.git`, no running editor (`Temp/UnityLockfile` or proc
+ * naming it), untouched for `parrelSyncCloneDays` days (7 d). Targeting Library/ avoids ParrelSync's internal junctions
+ * (`Assets`, `Packages`, `ProjectSettings`) to the parent sandbox on Windows/ReFS while reclaiming ~99.5% of disk space.
+ */
+export async function judgeParrelSyncClonePath(p: string, f: CleanupFacts, now: number, ctx?: SlotContext): Promise<FolderRow | undefined> {
+  if (factsProblem(f, now) || !f.root || !within(p, f.root)) return undefined;
+  const managed = new Set(f.sandboxes.map((sb) => norm(sb.path)));
+  const parents = [...new Set(f.sandboxes.map((sb) => norm(path.dirname(sb.path))))];
+  const isLibChild = path.basename(p).toLowerCase() === 'library';
+  const clone = isLibChild ? path.dirname(p) : p;
+  const parent = norm(path.dirname(clone));
+  if (!parents.includes(parent) || managed.has(norm(clone)) || !isParrelSyncClone(clone)) return undefined;
+  const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'parrelsync-clone', verdict, why });
+  if (!isLibChild) return row('keep', `ParrelSync clone ${path.basename(clone)}: delete its Library/ subfolder instead so internal Assets/Packages junctions to the parent sandbox are never traversed (w9542/w9544)`);
+  if (isLink(p)) return row('keep', `ParrelSync clone ${path.basename(clone)}/Library: is a link or junction`);
+  if (fs.existsSync(path.join(clone, '.git'))) return row('keep', `ParrelSync clone ${path.basename(clone)}: holds a .git directory`);
+  if (!ctx?.procs) return row('keep', `ParrelSync clone ${path.basename(clone)}: the running processes could not be read to verify no editor uses it`);
+  const user = ctx.procs.find((c) => mentions(c, clone));
+  if (user) return row('keep', `ParrelSync clone ${path.basename(clone)}: a running process names it (${user.slice(0, 160)})`);
+  const days = INSTALL_LEFTOVER_DEFAULTS.parrelSyncCloneDays;
+  const lockSt = fs.statSync(path.join(clone, 'Temp', 'UnityLockfile'), { throwIfNoEntry: false });
+  if (lockSt && lockSt.mtimeMs > now - days * 86_400_000) return row('keep', `ParrelSync clone ${path.basename(clone)}: recent Temp/UnityLockfile is present (an editor may have it open)`);
+  const last = Math.max(await newestTopWrite(clone), await newestTopWrite(p));
+  if (!last) return row('keep', `ParrelSync clone ${path.basename(clone)}: last write time could not be read`);
+  if (last > now - days * 86_400_000) return row('keep', `ParrelSync clone ${path.basename(clone)}: written ${agoMin(now - last)} ago, within ${days} days`);
+  return row('delete', `stale ParrelSync clone Library (${path.basename(clone)}/Library): no running editor and untouched for ${agoMin(now - last)} (over ${days} days; w9542/w9544)`);
+}
+
+/**
+ * w9542/w9544: old git-ignored `cicd/builds/*` entries inside a sandbox (local release lane builds and `build-*.log`).
+ * Judged by git-ignore + age (`cicdBuildDays`, 7 d) + no running process naming it, so 2-month-old release builds in an
+ * active sandbox are still reclaimed without touching active work.
+ */
+export async function judgeCicdBuildPath(p: string, f: CleanupFacts, now: number, ctx?: SlotContext): Promise<FolderRow | undefined> {
+  if (factsProblem(f, now) || !f.root || !within(p, f.root)) return undefined;
+  for (const sb of f.sandboxes) {
+    if (!within(p, sb.path)) continue;
+    const rel = norm(p).slice(norm(sb.path).length + 1).split('/');
+    if (rel[0] !== 'cicd' || rel[1] !== 'builds' || rel.length < 3) continue;
+    const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'sandbox-output', verdict, why });
+    if (isLink(p)) return row('keep', `cicd/builds entry in ${sb.id}: is a link or junction`);
+    const cicdBuilds = path.join(sb.path, 'cicd', 'builds');
+    if (!(await gitIgnores(sb.path, cicdBuilds)) && !(await gitIgnores(sb.path, p))) {
+      return row('keep', `cicd/builds entry in ${sb.id}: not git-ignored`);
+    }
+    if (!ctx?.procs) return row('keep', `cicd/builds entry in ${sb.id}: the running processes could not be read`);
+    const user = ctx.procs.find((c) => mentions(c, p));
+    if (user) return row('keep', `cicd/builds entry in ${sb.id}: a running process names it (${user.slice(0, 160)})`);
+    const last = await newestTopWrite(p);
+    if (!last) return row('keep', `cicd/builds entry in ${sb.id}: last write time could not be read`);
+    const days = INSTALL_LEFTOVER_DEFAULTS.cicdBuildDays;
+    if (last > now - days * 86_400_000) return row('keep', `cicd/builds entry in ${sb.id}: written ${agoMin(now - last)} ago, within ${days} days`);
+    return row('delete', `old git-ignored cicd/builds entry in ${sb.id} (${rel.slice(2).join('/')}): no running process names it and untouched for ${agoMin(now - last)} (over ${days} days; w9542/w9544)`);
+  }
+  return undefined;
+}
+
 export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slots?: SlotContext, o: { localWork?: (dir: string) => Promise<string | undefined>; unpushedWork?: (dir: string) => Promise<string | undefined> } = {}): Promise<FolderRow> {
-  const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? judgePath(p, f, now, slots);
+  const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelSyncClonePath(p, f, now, slots)) ?? (await judgeCicdBuildPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? judgePath(p, f, now, slots);
   // A runner's checkout is CI's own scratch (w5235): actions/checkout (clean: true, its default) runs git clean -ffdx and
   // git reset --hard before every job, so its uncommitted files are a build's leftovers that the next job wipes anyway.
   if (judged.kind === 'ffu-runner-work') return judged;
@@ -899,7 +980,14 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   const ffu = path.join(f.root!, FFU_SLOTS_DIR);
   for (const e of entries(ffu)) {
     if (!e.isDirectory() || !/^slot\d+$/.test(e.name)) continue;
-    for (const t of [path.join(ffu, e.name, 'target'), path.join(ffu, e.name, 'ffu', 'target')]) if (fs.existsSync(t)) paths.push(t);
+    const slotDir = path.join(ffu, e.name);
+    for (const t of [path.join(slotDir, 'target'), path.join(slotDir, 'ffu', 'target')]) if (fs.existsSync(t)) paths.push(t);
+    // w9542/w9544: stray sibling cargo targets inside an ffu slot (e.g. slot4/target-mine with CACHEDIR.TAG).
+    for (const ch of entries(slotDir)) {
+      if (!ch.isDirectory() || ch.isSymbolicLink()) continue;
+      const cand = path.join(slotDir, ch.name);
+      if (isStraySlotCargoTarget(cand)) paths.push(cand);
+    }
   }
   // w5235: the FFU runners' job folders and the cached players, judged by judgeRunnerWorkPath and judgePlayerCachePath.
   const runners = path.join(f.root!, 'ffu-runners');
@@ -914,6 +1002,19 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
     // w5240: a sandbox's stale Library cache entries, only while it is idle and closed.
     if (judgeSandbox(sb.id, f).verdict === 'delete' && !projectOpen(sb.path)) for (const e of await memoStale('sandbox', sb.path, now, () => sandboxLibraryStale(sb.path))) paths.push(e.path);
     for (const top of ['Builds', '.nightly-builds']) for (const e of entries(path.join(sb.path, top))) paths.push(path.join(sb.path, top, e.name));
+    // w9542/w9544: old git-ignored cicd/builds entries inside a sandbox.
+    for (const e of entries(path.join(sb.path, 'cicd', 'builds'))) paths.push(path.join(sb.path, 'cicd', 'builds', e.name));
+  }
+  // w9542/w9544: stale ParrelSync clones' Library/ (<slot>_clone_<N>/Library) beside managed sandboxes.
+  const managedSb = new Set(f.sandboxes.map((sb) => norm(sb.path)));
+  for (const parent of [...new Set(f.sandboxes.map((sb) => path.dirname(sb.path)))]) {
+    if (!within(parent, f.root!)) continue;
+    for (const e of entries(parent)) {
+      if (!e.isDirectory() || e.isSymbolicLink()) continue;
+      const cand = path.join(parent, e.name);
+      const lib = path.join(cand, 'Library');
+      if (!managedSb.has(norm(cand)) && isParrelSyncClone(cand) && fs.existsSync(lib)) paths.push(lib);
+    }
   }
   // w5280: the Library seed's stale entries, while no process names it (judgeSeedLibraryPath judges each again).
   const seed = seedLibrary(f);
