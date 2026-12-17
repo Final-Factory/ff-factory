@@ -32,6 +32,50 @@ export const NO_CI_RUNNERS: Readonly<Record<string, string>> = {
   lothlaptop: 'lothsahn\'s standing rule: "LothLaptop takes no build or test work. It shuts off (overheats) when our work runs on it" (w8413)',
 };
 
+/**
+ * w9541: the runners a machine in NO_CI_RUNNERS runs all the same, by folder name (the runner's name), and the .env caps the
+ * look keeps on them. lothsahn, 2026-12-17: "Actually turn on all 4" (LothLaptop's ffu-lothlaptop-1..4). GitHub labels:
+ * 3 and 4 `self-hosted, Windows, X64, ffu-windows, ffu`; 1 and 2 also `ffu-gpu` (their .env pins wgpu to the NVIDIA card,
+ * WGPU_ADAPTER_NAME, never the Radeon iGPU; an organization admin removes the label in GitHub, an agent's token cannot).
+ * The caps are the ones the w7643 runners ran with (ffu docs/ci-runners.md): one ffu build at a time on the whole laptop
+ * (FFU_BUILD_SLOTS, a machine-wide claim all four share), 4 compile jobs, 4 test threads, a 12 GB target each. On
+ * 2026-12-05 all four ran gate builds at once and the laptop shut off (w8413): the shared build slot is what keeps that off.
+ * Every other route (adopt, place, start entries, revive, start after a hold or a grow) stays off on the machine: the look
+ * itself puts the registration back, keeps the caps in the .env, and starts the runner through its own scheduled task when
+ * no listener of it runs. It also logs the machine's thermal zones, CPU and free memory at each look (the laptop overheats).
+ */
+export interface CiRunnersAllowed {
+  runners: readonly string[];
+  env: readonly (readonly [string, string])[];
+  why: string;
+}
+export const CI_RUNNERS_ALLOWED: Readonly<Record<string, CiRunnersAllowed>> = {
+  lothlaptop: {
+    runners: ['ffu-lothlaptop-1', 'ffu-lothlaptop-2', 'ffu-lothlaptop-3', 'ffu-lothlaptop-4'],
+    env: [
+      ['FFU_BUILD_SLOTS', '1'],
+      ['FFU_BUILD_JOBS', '4'],
+      ['CARGO_BUILD_JOBS', '4'],
+      ['RUST_TEST_THREADS', '4'],
+      ['FFU_CI_TARGET_LIMIT_GB', '12'],
+    ],
+    why: 'lothsahn, 2026-12-17: "Actually turn on all 4" (w9541), one ffu build at a time on the laptop',
+  },
+};
+
+/** The runners this machine runs despite NO_CI_RUNNERS (w9541), or undefined. */
+export function ciRunnersAllowed(machine: string | undefined): CiRunnersAllowed | undefined {
+  const id = machine?.toLowerCase();
+  if (!id || !Object.hasOwn(NO_CI_RUNNERS, id) || !Object.hasOwn(CI_RUNNERS_ALLOWED, id)) return undefined;
+  return CI_RUNNERS_ALLOWED[id];
+}
+
+/** w9541: the look comes every 2 minutes on a machine with allowed runners (a dead one starts again soon; a denser heat log). */
+export const LOOK_ALLOWED_EVERY_MS = 2 * 60_000;
+export function lookEveryMs(machine: string | undefined): number {
+  return ciRunnersAllowed(machine) ? LOOK_ALLOWED_EVERY_MS : LOOK_EVERY_MS;
+}
+
 /** Why this machine runs no CI runner, or undefined when it may run them. */
 export function noCiRunnersWhy(machine: string | undefined): string | undefined {
   const id = machine?.toLowerCase();
@@ -64,9 +108,14 @@ export function plainWinRoot(root: string): string | undefined {
  * set-aside-failed, outside, unseen; and a last `runners` line with how many runner folders it found. Prints nothing else,
  * exits 0 unless PowerShell itself fails.
  */
-export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): string {
+export function noCiScript(root: string, o: { filesOnly?: boolean; allow?: CiRunnersAllowed } = {}): string {
   const win = plainWinRoot(root);
   if (!win) throw new Error(`${root} is not a plain worker root on a drive letter`);
+  // w9541: the allowed runners' names and .env caps go into the script as literals, so each is checked first
+  const allow = o.allow?.runners ?? [];
+  const env = o.allow?.env ?? [];
+  for (const n of allow) if (!/^[A-Za-z0-9._-]+$/.test(n)) throw new Error(`${n} is not a plain runner name`);
+  for (const [k, v] of env) if (!/^[A-Z][A-Z0-9_]*$/.test(k) || !/^[A-Za-z0-9._-]*$/.test(v)) throw new Error(`${k}=${v} is not a plain .env line`);
   // filesOnly: the runner folders under the root and their registrations, no process and no task (the Windows test's: on
   // GitHub's runner the tasks and the listener are CI's own)
   const all = !o.filesOnly;
@@ -76,6 +125,10 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `$mark = '${OPS_RUNNER_MARK}'`,
     `function IsOps($d) { $d -and (Test-Path -LiteralPath (Join-Path $d $mark)) }`,
     `function Under($d) { $d.StartsWith($root + '\\', [StringComparison]::OrdinalIgnoreCase) }`,
+    // w9541: a runner the machine runs all the same, by its folder's name, under the root only
+    `$allow = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
+    ...allow.map((n) => `[void]$allow.Add('${n}')`),
+    `function Allowed($d) { (Under $d) -and $allow.Contains((Split-Path $d -Leaf)) }`,
     `$dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
     `$ops = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
     // the runner homes: <root>\ffu-runners and any ffu-runners up to ${WALK_DEPTH} folders below <root>\sandboxes (w7643's
@@ -110,6 +163,24 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     // 1. set each registration under the root aside, never deleted (a folder outside the root is only reported)
     `foreach ($d in $dirs) {`,
     `  if (-not (Under $d)) { "outside\`t$d"; continue }`,
+    // w9541: an allowed runner's set-aside registration is put back (only where the file itself is missing), and its .env
+    // gets the caps: each key's lines dropped and the wanted line added, written only when that changes the file
+    `  if (Allowed $d) {`,
+    `    foreach ($n in ${REGISTRATION_FILES.map((f) => `'${f}'`).join(',')}) {`,
+    `      $f = Join-Path $d $n; $from = $f + '${SET_ASIDE}'`,
+    `      if ((Test-Path -LiteralPath $f) -or -not (Test-Path -LiteralPath $from -PathType Leaf)) { continue }`,
+    `      try { Move-Item -LiteralPath $from -Destination $f -ErrorAction Stop; "restored\`t$from\`t$f" } catch { "restore-failed\`t$from\`t$($_.Exception.Message)" }`,
+    `    }`,
+    `    $e = Join-Path $d '.env'`,
+    `    $old = @(); if (Test-Path -LiteralPath $e -PathType Leaf) { $old = @(Get-Content -LiteralPath $e) }`,
+    `    $want = @(${env.map(([k, v]) => `'${k}=${v}'`).join(',')})`,
+    `    $keys = @($want | ForEach-Object { ($_ -split '=', 2)[0] + '=' })`,
+    `    $new = @($old | Where-Object { $l = $_; -not ($keys | Where-Object { $l.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }) }) + $want`,
+    `    if ($want.Count -and (($old -join "\`n") -ne ($new -join "\`n"))) {`,
+    `      try { [IO.File]::WriteAllLines($e, [string[]]$new, (New-Object Text.UTF8Encoding $false)); "env\`t$d\`t$($want -join ' ')" } catch { "env-failed\`t$d\`t$($_.Exception.Message)" }`,
+    `    }`,
+    `    continue`,
+    `  }`,
     `  foreach ($n in ${REGISTRATION_FILES.map((f) => `'${f}'`).join(',')}) {`,
     `    $f = Join-Path $d $n`,
     `    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }`,
@@ -125,7 +196,7 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     // reported (the set-aside's "outside" line): nothing outside the install folder is touched.
     `foreach ($q in @($procs | Sort-Object { if ($_.p.Name -eq 'Runner.Worker') { 0 } else { 1 } })) {`,
     `  $p = $q.p`,
-    `  if (-not (Under $q.d)) { continue }`,
+    `  if (-not (Under $q.d) -or (Allowed $q.d)) { continue }`,
     `  if ($p.HasExited) { "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)"; continue }`,
     `  $out = & taskkill.exe /PID $p.Id /T /F 2>&1`,
     `  if ($LASTEXITCODE -eq 0) { "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)"; continue }`,
@@ -137,6 +208,7 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     // registration is set aside a task that starts one connects nothing (and the next look ends what it started). Last, so
     // a Task Scheduler that hangs never keeps the set-aside or the kill from running.
     `$tasks = @()`,
+    `$started = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
     all
       ? `$tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue -ErrorVariable te); if ($te) { "tasks-failed\`t$(@($te)[0].Exception.Message)" }`
       : `# no tasks in the files-only form`,
@@ -147,13 +219,54 @@ export function noCiScript(root: string, o: { filesOnly?: boolean } = {}): strin
     `  foreach ($d in $ops) { if ($a -match (& $esc $d)) { $isOps = $true; break } }`,
     `  if ($isOps) { continue }`,
     `  $hit = $false`,
-    `  foreach ($d in $dirs) { if ((Under $d) -and ($a -match (& $esc $d))) { $hit = $true; break } }`,
+    // w9541: an allowed runner's task is its start route: run (never changed) when no listener of it runs
+    ...(allow.length
+      ? [
+          `  $mine = $null`,
+          `  foreach ($d in $dirs) { if ((Allowed $d) -and ($a -match (& $esc $d))) { $mine = $d; break } }`,
+          `  if ($mine) {`,
+          `    $live = @($procs | Where-Object { $_.d -eq $mine -and -not $_.p.HasExited })`,
+          `    if ($t.State -eq 'Disabled') { "start-failed\`t$mine\`ttask $($t.TaskPath)$($t.TaskName) is disabled" }`,
+          `    elseif (-not $live.Count -and $t.State -ne 'Running' -and (Test-Path -LiteralPath (Join-Path $mine '.runner'))) { try { Start-ScheduledTask -TaskPath $t.TaskPath -TaskName $t.TaskName -ErrorAction Stop; "started\`t$mine\`t$($t.TaskPath)$($t.TaskName)" } catch { "start-failed\`t$mine\`t$($_.Exception.Message)" } }`,
+          `    [void]$started.Add($mine); continue`,
+          `  }`,
+        ]
+      : []),
+    `  foreach ($d in $dirs) { if ((Under $d) -and -not (Allowed $d) -and ($a -match (& $esc $d))) { $hit = $true; break } }`,
     `  if (-not $hit) { $hit = ($a -match [regex]::Escape($root + '\\')) -and ($a -match '(?i)Runner\\.Listener\\.exe|\\\\ffu-runners\\\\') }`,
     `  if ($hit -and $t.State -ne 'Disabled') { "task-left\`t$($t.TaskPath)$($t.TaskName)" }`,
     `}`,
+    // w9541: an allowed runner with no task that names it has no start route
+    all && allow.length
+      ? `foreach ($d in $dirs) { if ((Allowed $d) -and -not $started.Contains($d) -and -not ($procs | Where-Object { $_.d -eq $d })) { "no-task\`t$d" } }`
+      : `# no allowed runners`,
+    // w9541: the heat and the headroom, where runners run (the laptop overheats): thermal zones (kelvin), their passive
+    // limit and throttle reasons, CPU busy and free memory
+    all && allow.length
+      ? `try { foreach ($c in @((Get-Counter -Counter '\\Thermal Zone Information(*)\\Temperature','\\Thermal Zone Information(*)\\% Passive Limit','\\Thermal Zone Information(*)\\Throttle Reasons','\\Processor(_Total)\\% Processor Time','\\Memory\\Available MBytes' -ErrorAction Stop).CounterSamples)) { "health\`t$($c.Path)\`t$([math]::Round($c.CookedValue, 1))" } } catch { "health-failed\`t$($_.Exception.Message)" }`
+      : `# no health counters`,
     `if ($unseen) { "unseen\`t$unseen" }`,
     `"runners\`t$($dirs.Count)"`,
   ].join('\n');
+}
+
+/** w9541: the health counters in one line: each thermal zone in °C with its passive limit and throttle reasons, CPU %, free memory. */
+export function healthLine(h: [string, number][]): string {
+  const zones = new Map<string, { t?: number; p?: number; r?: number }>();
+  const parts: string[] = [];
+  for (const [p, v] of h) {
+    const m = /thermal zone information\(([^)]*)\)\\(temperature|% passive limit|throttle reasons)$/i.exec(p);
+    if (m) {
+      const z = zones.get(m[1]) ?? {};
+      if (/^temp/i.test(m[2])) z.t = v;
+      else if (m[2].startsWith('%')) z.p = v;
+      else z.r = v;
+      zones.set(m[1], z);
+    } else if (/% processor time$/i.test(p)) parts.push(`CPU ${Math.round(v)}%`);
+    else if (/available mbytes$/i.test(p)) parts.push(`${(v / 1024).toFixed(1)} GB memory free`);
+  }
+  const z = [...zones].map(([n, x]) => `${n.replace(/^.*\\/, '')} ${x.t === undefined ? '?' : (x.t - 273.15).toFixed(1)} °C passive ${x.p ?? '?'}% throttle ${x.r ?? '?'}`);
+  return [...z, ...parts].join(', ') || 'no counters';
 }
 
 /** What one look did, read from the script's lines. */
@@ -163,10 +276,12 @@ export interface NoCiLook {
   failed: string[];
   /** What it could not look at or act on (listeners without a path, tasks it could not list, folders outside the root). */
   blind: string[];
+  /** w9541: the heat and headroom counters (path, value), where allowed runners run. */
+  health: [string, number][];
 }
 
 export function parseNoCiOut(out: string): NoCiLook {
-  const look: NoCiLook = { runners: 0, did: [], failed: [], blind: [] };
+  const look: NoCiLook = { runners: 0, did: [], failed: [], blind: [], health: [] };
   for (const raw of out.split(/\r?\n/)) {
     const f = raw.trim().split('\t');
     const what = f[0];
@@ -177,7 +292,13 @@ export function parseNoCiOut(out: string): NoCiLook {
     else if (what === 'task-left') look.blind.push(`scheduled task ${f[1]} starts a runner: left enabled (Task Scheduler keeps it on C:, which this never changes); with its registration set aside it connects nothing, and the next look ends what it starts`);
     else if (what === 'tasks-failed') look.blind.push(`could not list the scheduled tasks: ${f.slice(1).join(' ')}`);
     else if (what === 'outside') look.blind.push(`runner folder ${f[1]} is outside the worker root: its listener left running and its registration left as it is (nothing outside the install folder is touched)`);
-    else if (what === 'stop-failed' || what === 'set-aside-failed') look.failed.push(f.slice(1).join(' '));
+    else if (what === 'restored') look.did.push(`put ${f[1]} back as ${f[2]} (an allowed runner)`);
+    else if (what === 'env') look.did.push(`set ${f[2]} in ${f[1]}\\.env`);
+    else if (what === 'started') look.did.push(`started ${f[1]} through its task ${f[2]}`);
+    else if (what === 'no-task') look.blind.push(`allowed runner ${f[1]} has no scheduled task that names it, so nothing starts it (a person runs its run.cmd, or re-adds its task)`);
+    else if (what === 'health' && f[1]) look.health.push([f[1], Number(f[2])]);
+    else if (what === 'health-failed') look.blind.push(`could not read the thermal and load counters: ${f.slice(1).join(' ')}`);
+    else if (['stop-failed', 'set-aside-failed', 'restore-failed', 'start-failed', 'env-failed'].includes(what)) look.failed.push(f.slice(1).join(' '));
   }
   return look;
 }
@@ -220,7 +341,8 @@ export class NoCiRunners {
     }
     this.running = true;
     try {
-      const r = await this.d.powershell(noCiScript(win));
+      const allow = ciRunnersAllowed(this.d.machine);
+      const r = await this.d.powershell(noCiScript(win, { allow }));
       if (r.code !== 0) {
         const text = (r.err || r.out || `exit ${r.code}`).trim().slice(0, 300);
         if (text !== this.lastFail) say(`the look failed: ${text}; tried again in ${LOOK_EVERY_MS / 60_000} min`);
@@ -236,8 +358,10 @@ export class NoCiRunners {
       for (const x of look.blind) now.add(x.slice(0, 300));
       for (const x of now) if (!this.said.has(x)) say(x);
       this.said = now;
+      if (look.health.length) say(`health: ${healthLine(look.health)}`);
       const quiet = !look.did.length && !look.failed.length;
-      if (quiet && !this.saidIdle) say(`${this.d.machine} runs no CI runner (${why}): ${look.runners} runner folder(s) here, ${look.blind.length ? 'those under the worker root can neither start nor connect (see the lines above for what it could not see or reach)' : 'none can start or connect'}`);
+      const allowed = allow ? `; it runs ${allow.runners.join(' and ')} all the same (${allow.why})` : '';
+      if (quiet && !this.saidIdle) say(`${this.d.machine} runs no CI runner (${why})${allowed}: ${look.runners} runner folder(s) here, ${look.blind.length ? 'those under the worker root can neither start nor connect (see the lines above for what it could not see or reach)' : allow ? 'the others can neither start nor connect' : 'none can start or connect'}`);
       this.saidIdle = quiet;
       return look;
     } catch (e) {
