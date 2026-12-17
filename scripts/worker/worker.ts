@@ -41,7 +41,7 @@ import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
-import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
+import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, ourLiveDumpPath, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
@@ -1715,6 +1715,39 @@ async function ensureHelperTask(task: string, what: string, host: string, ensure
   say(`Dev Drive: ${what} was not installed (${why}). Updates over the daemon's link will not ask for it again (w6906); an update run at the PC or the installer asks once more.`);
 }
 
+/**
+ * w9528 (lothsahn: "Please put it back to the default folder", "Remove the daily cleanup task"): a machine w9489 set up still has
+ * the ffsb-helper-livedumps task and LiveKernelReportsPath pointing at <host>\livedumps. Both need an administrator; an elevated
+ * ensure (devdrive.ps1: Set-LiveDumpRetention, Remove-LiveDumpLeftovers) takes them away, asked for the way a missing helper is.
+ */
+async function retireLiveDumpFolder(host: string, ensureArgs: string[], personRan: boolean) {
+  const task = 'ffsb-helper-livedumps';
+  const left = async () => {
+    const t = (await exec('schtasks', ['/query', '/tn', task], { timeoutMs: 30_000 })).code === 0;
+    const q = await exec('reg', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl\\LiveKernelReports', '/v', 'LiveKernelReportsPath'], { timeoutMs: 30_000 });
+    const p = q.code === 0 ? ourLiveDumpPath(q.stdout, host) : '';
+    return [t ? `the task ${task}` : '', p ? `LiveKernelReportsPath ${p}` : ''].filter(Boolean);
+  };
+  let have = await left();
+  if (!have.length) return void clearHelperAsk(host, `${task} (removal)`);
+  const what = have.join(' and ');
+  if (!elevated() && !(await hasDesktop())) return void say(`Dev Drive: ${what} (w9489) should be gone (w9528), and this session has no desktop for the administrator prompt that removes it: it waits until an update from the PC, an administrator's ssh session or the installer.`);
+  const d = helperAskDecision(readHelperAsks(host), `${task} (removal)`, personRan || elevated());
+  if (!d.ask) return void say(`Dev Drive: ${what} (w9489) is still there: its removal's administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An update run at the PC or the installer asks once more.`);
+  say(`Dev Drive: removing ${what} (w9528, back to Windows' own live dump folder): one administrator prompt on this PC (waited for 5 minutes)...`);
+  let why = '';
+  try {
+    await devDriveEnsure(host, ensureArgs, 'ensure', 'devdrive', 5 * 60_000, true);
+  } catch (e) {
+    why = (e as Error).message;
+  }
+  have = await left();
+  if (!have.length) return void (clearHelperAsk(host, `${task} (removal)`), say('Dev Drive: live kernel dumps are back in Windows\' own folder and the prune task is gone (w9528).'));
+  why ||= `the administrator step ended and ${have.join(' and ')} is still there`;
+  noteHelperDeclined(host, `${task} (removal)`, why);
+  say(`Dev Drive: ${have.join(' and ')} was not removed (${why}). Updates over the daemon's link will not ask again (w6906); an update run at the PC or the installer asks once more.`);
+}
+
 async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, ensureArgs: string[], personRan: boolean) {
   await ensureHelperTask('ffsb-helper-grow', 'the grow task', host, ensureArgs, personRan);
   const file = devDriveFile(host);
@@ -1810,8 +1843,8 @@ async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: {
   if (had) await ensureHelperTask('ffsb-helper-dedup', 'the weekly full dedup task', host, ensureArgs(state.maxGB), personRan);
   // The nightly dedup repair (w6597): ends a dedup service left not watching the drive after a remount, before the night's job.
   if (had) await ensureHelperTask('ffsb-helper-deduprepair', 'the nightly dedup repair task', host, ensureArgs(state.maxGB), personRan);
-  // Live kernel dumps kept (w9489): the ensure that registers the prune task also sets Windows to keep the next hang's dump.
-  if (had) await ensureHelperTask('ffsb-helper-livedumps', 'the live kernel dump retention task', host, ensureArgs(state.maxGB), personRan);
+  // w9528: w9489's live-dump folder and prune task are taken back out (lothsahn: "Please put it back to the default folder").
+  if (had) await retireLiveDumpFolder(host, ensureArgs(state.maxGB), personRan);
   say(`Dev Drive: ${state.created ? 'created' : 'reused'} ${state.vhdx} as ${state.letter}: (${state.fileSystem || 'ReFS'}${state.devDrive ? ', Dev Drive' : ', not a Dev Drive format'}, block clone ${state.blockClone ? 'yes' : 'not reported'}, up to ${state.maxGB} GB).`);
   if (state.letterChangedFrom) say(`Dev Drive: its letter was ${state.letterChangedFrom}: and is taken, so it is ${state.letter}: now.`);
   const room = { vhdx: state.vhdx || path.join(host, 'devdrive.vhdx'), maxGB: state.maxGB || had?.maxGB || 0 };

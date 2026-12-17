@@ -577,3 +577,11 @@ export function realMoveDeps(run: (cmd: string, args: string[], o?: { timeoutMs?
 
 /** GB of a size in bytes, one decimal (the report's numbers). */
 export const gbOf = (bytes: number) => Math.round((bytes / GB) * 10) / 10;
+
+/** w9528: the LiveKernelReportsPath w9489 set (`\??\<host>\livedumps`), read from `reg query` output; '' where it is not ours. */
+export function ourLiveDumpPath(regOut: string, host: string): string {
+  const m = /LiveKernelReportsPath\s+REG_\w+\s+(.+)/i.exec(regOut);
+  const v = m ? m[1].trim() : '';
+  const want = `\\??\\${host.replace(/\\+$/, '')}\\livedumps`;
+  return v && v.replace(/\\+$/, '').toLowerCase() === want.toLowerCase() ? v : '';
+}
