@@ -156,6 +156,14 @@ throws, naming the link update and a local worker in that machine's sandboxes, a
 (`opsGuard`, `noSshTargetProblem`) refuses an ssh, scp or sftp to it, in a command or a scratch script it runs, with the
 same reason, and the rollout's elevated firewall rerun (w1742) skips it.
 
+**A Dev Drive grow is confirmed from the machine (w9543).** An update that names `dev_drive_max_gb`, `dev_drive` or
+`move_to_dev_drive` carries a `Dev Drive report:` block in that message: the VHDX, the maximum and the volume's total and free
+GB before and after, and the outcome (made, already that size, asked of the daemon, refused, waiting on the administrator
+prompt for the grow task, failed), with `~ devDriveMaxGB: <before> -> <after>` under Settings. A grow left to the daemon shows
+the daemon's word (grown with the measured size, deferred with what holds it, failed), and once it grows the orchestrator gets
+a follow-up `[machine update for wNNN] <machine>'s Dev Drive: grown, after its update (read on the machine): ...`. A tray-paused
+machine takes the update and grows; the pause gates neither ([worker-install.md](worker-install.md#growing-the-drive-w1918)).
+
 **The gate** (`OpsWorker.machineInstall`, `server/opsWorker.ts`; tested in `server/opsWorker.test.ts`):
 
 - Only Lothsahn's or Ben's own orchestrator (as for every action here).

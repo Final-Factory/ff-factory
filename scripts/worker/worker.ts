@@ -42,6 +42,7 @@ import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
 import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
+import { devDriveReportLines, devDriveSettingLine, type DevDriveOutcome, type DevDriveReading } from '../../server/devDriveReport.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
 import { publishAgentTools } from '../../server/agentTools.ts';
@@ -1623,11 +1624,32 @@ export const devDrivePsArgs = (a: string[]) => ['-NoProfile', '-NonInteractive',
 export const devDriveFile = (root: string) => path.join(root, 'devdrive.json');
 
 /** What devdrive.ps1 says about the drive without changing it (no administrator needed): attached? which letter? `host`: the folder that holds the VHDX. */
-async function devDriveStatus(host: string): Promise<{ exists: boolean; attached: boolean; letter: string; maxGB: number }> {
+type DevDriveStatus = { exists: boolean; attached: boolean; letter: string; maxGB: number; vhdx: string; volume?: { totalGB: number; freeGB: number }; hostVolume?: { totalGB: number; freeGB: number } };
+
+const volOf = (v: unknown) => {
+  const o = v as { totalGB?: unknown; freeGB?: unknown } | null | undefined;
+  return o && Number.isFinite(Number(o.totalGB)) && Number.isFinite(Number(o.freeGB)) ? { totalGB: Number(o.totalGB), freeGB: Number(o.freeGB) } : undefined;
+};
+
+async function devDriveStatus(host: string): Promise<DevDriveStatus> {
   const r = await exec('powershell.exe', devDrivePsArgs(['-Action', 'status', '-Root', host]), { timeoutMs: 2 * 60_000 });
   const out = parseDevDriveOutput(r.stdout);
-  return { exists: !!out?.exists, attached: !!out?.attached, letter: String(out?.letter ?? ''), maxGB: Number(out?.maxGB) || 0 };
+  return { exists: !!out?.exists, attached: !!out?.attached, letter: String(out?.letter ?? ''), maxGB: Number(out?.maxGB) || 0, vhdx: String(out?.vhdx ?? path.join(host, 'devdrive.vhdx')), volume: volOf(out?.volume), hostVolume: volOf(out?.hostVolume) };
 }
+
+/** The drive as the update's Dev Drive report reads it (w9543); undefined when it cannot be read (no report then fails the update). */
+async function devDriveReading(host: string): Promise<DevDriveStatus | undefined> {
+  try {
+    return await devDriveStatus(host);
+  } catch {
+    return undefined;
+  }
+}
+
+const readingOf = (s: DevDriveStatus | undefined): DevDriveReading | undefined => (s?.exists ? { maxGB: s.maxGB, volumeGB: s.volume?.totalGB, freeGB: s.volume?.freeGB } : undefined);
+
+/** w9543: a larger maximum written for the daemon, said in the update's "Settings changed" lines (devdrive.json is not daemon.json). */
+let devDriveSetting: string | undefined;
 
 /** Run devdrive.ps1 (-Action ensure by default): in this process when it is elevated, else in an elevated copy (one UAC prompt). `host`: the folder that holds the VHDX. */
 async function devDriveEnsure(host: string, args: string[], action = 'ensure', stateName = 'devdrive', promptTimeoutMs?: number, strict = false): Promise<DevDriveState> {
@@ -1692,14 +1714,14 @@ async function hasDesktop(): Promise<boolean> {
  * the PC's desktop, waited for 5 minutes; a session without a desktop (ssh) says so instead. An elevated update ran that step
  * already, so the task is there and this does nothing.
  */
-async function ensureHelperTask(task: string, what: string, host: string, ensureArgs: string[], personRan: boolean) {
+async function ensureHelperTask(task: string, what: string, host: string, ensureArgs: string[], personRan: boolean): Promise<boolean> {
   const installed = async () => (await exec('schtasks', ['/query', '/tn', task], { timeoutMs: 30_000 })).code === 0;
-  if (await installed()) return void clearHelperAsk(host, task);
-  if (!elevated() && !(await hasDesktop())) return void say(`Dev Drive: ${what} (${task}) is not installed, and this session has no desktop for the administrator prompt that installs it: it waits until an update from the PC, an administrator's ssh session or the installer installs it.`);
+  if (await installed()) return (clearHelperAsk(host, task), true);
+  if (!elevated() && !(await hasDesktop())) return (say(`Dev Drive: ${what} (${task}) is not installed, and this session has no desktop for the administrator prompt that installs it: it waits until an update from the PC, an administrator's ssh session or the installer installs it.`), false);
   // w6906: an update over the daemon's link asked on every update while the task was missing (LothLaptop: eight prompts in eight
   // updates); a declined or failed ask is written down, and only an update a person runs asks again.
   const d = helperAskDecision(readHelperAsks(host), task, personRan || elevated());
-  if (!d.ask) return void say(`Dev Drive: ${what} (${task}) is not installed: its administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An update run at the PC or the installer asks once more.`);
+  if (!d.ask) return (say(`Dev Drive: ${what} (${task}) is not installed: its administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An update run at the PC or the installer asks once more.`), false);
   say(`Dev Drive: installing ${what} (${task}): one administrator prompt on this PC (waited for 5 minutes)...`);
   let why = '';
   try {
@@ -1709,20 +1731,35 @@ async function ensureHelperTask(task: string, what: string, host: string, ensure
   } catch (e) {
     why = (e as Error).message;
   }
-  if (await installed()) return void clearHelperAsk(host, task);
+  if (await installed()) return (clearHelperAsk(host, task), true);
   why ||= 'the administrator step ended and the task is still not registered';
   noteHelperDeclined(host, task, why);
   say(`Dev Drive: ${what} was not installed (${why}). Updates over the daemon's link will not ask for it again (w6906); an update run at the PC or the installer asks once more.`);
+  return false;
 }
 
-async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, ensureArgs: string[], personRan: boolean) {
-  await ensureHelperTask('ffsb-helper-grow', 'the grow task', host, ensureArgs, personRan);
+/**
+ * w9543: the grow's outcome for the update's report. pending: the daemon grows it (its own event says when); admin: the grow
+ * task is not installed, so it waits on the administrator prompt; refused: more than the host volume that holds the VHDX
+ * (ffsb-helper.ps1 grow refuses it too, and would only fail every few minutes), and nothing is written.
+ */
+async function wantDevDriveGrow(host: string, wantGB: number, haveGB: number, ensureArgs: string[], personRan: boolean, hostVolume?: { totalGB: number; freeGB: number }): Promise<{ outcome: DevDriveOutcome; detail: string }> {
+  if (hostVolume && wantGB > Math.floor(hostVolume.totalGB)) {
+    const detail = `${wantGB} GB is more than the ${hostVolume.totalGB.toFixed(1)} GB volume that holds the VHDX (${hostVolume.freeGB.toFixed(1)} GB free there); the maximum stays ${haveGB} GB`;
+    say(`Dev Drive: the grow is refused: ${detail}.`);
+    return { outcome: 'refused', detail };
+  }
+  const task = await ensureHelperTask('ffsb-helper-grow', 'the grow task', host, ensureArgs, personRan);
   const file = devDriveFile(host);
   const st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
   // maxGB too: the update's own reading of the VHDX (haveGB), where the file could say more (LothLaptop's said 1024 for an 80 GB
   // drive, w1918) and the daemon's guard, which grows only to a want above the file's maxGB, would then never grow it (w1947).
   fs.writeFileSync(file, JSON.stringify({ ...st, maxGB: haveGB, wantGB }, null, 2));
   say(`Dev Drive: ${haveGB} GB now, ${wantGB} GB asked: the daemon grows it in place (ffsb-helper-grow) once no agent or editor is in a sandbox, holding new ones for the minute or two it takes.`);
+  devDriveSetting = devDriveSettingLine(haveGB, wantGB);
+  return task
+    ? { outcome: 'pending', detail: `devdrive.json asks for ${wantGB} GB; the daemon grows the drive from ${haveGB} GB once no agent or editor is in a sandbox and no CI job runs on it` }
+    : { outcome: 'admin', detail: `the grow task (ffsb-helper-grow) is not installed; devdrive.json asks for ${wantGB} GB` };
 }
 
 /** An ask at or below the drive's maximum takes back a grow an earlier update asked for and the daemon has not done (w2748). */
@@ -1731,9 +1768,10 @@ function cancelDevDriveGrow(host: string, askedGB: number, haveGB: number) {
   const st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')) as Record<string, unknown>;
   // maxGB: the update's own reading of the VHDX, as wantDevDriveGrow writes it (w1947).
   const next = cancelledGrow({ ...st, maxGB: haveGB }, askedGB);
-  if (!next) return;
+  if (!next) return '';
   fs.writeFileSync(file, JSON.stringify(next, null, 2));
   say(`Dev Drive: the grow to ${st.wantGB} GB is taken back: ${askedGB} GB asked, and the drive is already ${haveGB} GB.`);
+  return `; the grow to ${st.wantGB} GB an earlier update asked for is taken back`;
 }
 
 /**
@@ -1763,8 +1801,31 @@ const realAndUsed = (dir: string) => {
  * --move-to-dev-drive; without it the drive is made and kept ready, and everything stays where it was.
  */
 async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: { sid?: string; user?: string } }, m: Manifest): Promise<void> {
+  // w9543: an update that asks something of the drive reports what happened to it, read on the machine before and after.
+  const asked = process.platform === 'win32' && (o.devDriveMaxGB !== undefined || o.devDrive === 'on' || !!o.moveToDevDrive);
+  if (!asked) return setupDevDriveSteps(o, l, f, m);
+  const host = hostDirOf(m.devDrive, l.root);
+  const before = await devDriveReading(host);
+  const r: { outcome?: DevDriveOutcome; detail?: string } = {};
+  try {
+    await setupDevDriveSteps(o, l, f, m, r);
+  } catch (e) {
+    Object.assign(r, { outcome: 'failed', detail: (e as Error).message });
+    throw e;
+  } finally {
+    const after = await devDriveReading(host);
+    const outcome = r.outcome ?? (!before?.exists && after?.exists ? 'made' : 'already');
+    const detail = r.detail ?? (outcome === 'made' ? `a new drive of ${after?.maxGB} GB` : `its maximum is ${after?.maxGB ?? before?.maxGB ?? '?'} GB`);
+    for (const line of devDriveReportLines({ vhdx: after?.vhdx || before?.vhdx || path.join(host, 'devdrive.vhdx'), letter: after?.letter || before?.letter || m.devDrive?.letter, askedGB: o.devDriveMaxGB, before: readingOf(before), after: readingOf(after), outcome, detail })) say(line);
+  }
+}
+
+async function setupDevDriveSteps(o: InstallOptions, l: Layout, f: Facts & { probe: { sid?: string; user?: string } }, m: Manifest, report: { outcome?: DevDriveOutcome; detail?: string } = {}): Promise<void> {
   const dec = decideDevDrive({ platform: process.platform, update: !!o.update, flag: o.devDrive, hasOne: !!m.devDrive, rootFileSystem: f.rootFileSystem });
-  if (dec.action === 'none') return void say(`Dev Drive: none (${dec.why}).${m.devDrive ? ` The existing one (${m.devDrive.letter}:) is left as it is.` : ''}`);
+  if (dec.action === 'none') {
+    Object.assign(report, { outcome: 'refused', detail: `no Dev Drive step: ${dec.why}` });
+    return void say(`Dev Drive: none (${dec.why}).${m.devDrive ? ` The existing one (${m.devDrive.letter}:) is left as it is.` : ''}`);
+  }
   say(`Dev Drive: ${dec.why}.`);
   const had = m.devDrive;
   const host = hostDirOf(had, l.root);
@@ -1782,7 +1843,10 @@ async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: {
   if (!elevated() && !process.stdin.isTTY && o.update) {
     // Nobody can answer an administrator prompt here (an ssh session that is not elevated): only an existing, attached drive can be used.
     const st = await devDriveStatus(host);
-    if (!st.exists) return void say('Dev Drive: not made: this session is not elevated and nobody can answer a prompt. Run the update from an administrator\'s ssh session, or the installer at the PC.');
+    if (!st.exists) {
+      Object.assign(report, { outcome: 'admin', detail: 'no drive was made: this session is not elevated and nobody can answer the administrator prompt; run the update from an administrator\'s ssh session, or the installer at the PC' });
+      return void say('Dev Drive: not made: this session is not elevated and nobody can answer a prompt. Run the update from an administrator\'s ssh session, or the installer at the PC.');
+    }
     if (!st.attached) {
       say('Dev Drive: not attached; starting its boot-mount task (ffsb-helper-mount)...');
       await exec('schtasks', ['/run', '/tn', 'ffsb-helper-mount'], { timeoutMs: 30_000 });
@@ -1801,11 +1865,20 @@ async function setupDevDrive(o: InstallOptions, l: Layout, f: Facts & { probe: {
     // An existing drive keeps its maximum here: a larger one is grown by the daemon (below), a smaller one cannot be (ReFS does
     // not shrink), and only a root move makes the drive again at a new one (w1070).
     const maxGB = had?.maxGB || newDriveMaxGB(o, f);
-    if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB < had.maxGB) say(`Dev Drive: its maximum stays ${had.maxGB} GB: ReFS cannot shrink, so a smaller maximum (${o.devDriveMaxGB} GB) means making the drive again, which --move-to-dev-drive does while the root moves onto it (w1070).`);
+    if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB < had.maxGB) {
+      say(`Dev Drive: its maximum stays ${had.maxGB} GB: ReFS cannot shrink, so a smaller maximum (${o.devDriveMaxGB} GB) means making the drive again, which --move-to-dev-drive does while the root moves onto it (w1070).`);
+      Object.assign(report, { outcome: 'refused', detail: `${o.devDriveMaxGB} GB is smaller than its ${had.maxGB} GB maximum, and ReFS cannot shrink` });
+    }
     state = await devDriveEnsure(host, ensureArgs(maxGB));
   }
-  if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB > state.maxGB) await wantDevDriveGrow(host, o.devDriveMaxGB, state.maxGB, ensureArgs(state.maxGB), personRan);
-  else if (had && o.devDriveMaxGB !== undefined) cancelDevDriveGrow(host, o.devDriveMaxGB, state.maxGB);
+  if (had && o.devDriveMaxGB !== undefined && o.devDriveMaxGB > state.maxGB) Object.assign(report, await wantDevDriveGrow(host, o.devDriveMaxGB, state.maxGB, ensureArgs(state.maxGB), personRan, (await devDriveReading(host))?.hostVolume));
+  else if (had && o.devDriveMaxGB !== undefined) {
+    const back = cancelDevDriveGrow(host, o.devDriveMaxGB, state.maxGB);
+    if (o.devDriveMaxGB < state.maxGB) report.outcome ??= 'refused';
+    if (report.outcome === 'refused') report.detail ??= `${o.devDriveMaxGB} GB is smaller than its ${state.maxGB} GB maximum, and ReFS cannot shrink`;
+    else Object.assign(report, { outcome: 'already', detail: `its maximum is already ${state.maxGB} GB${back}` });
+    if (report.outcome === 'refused' && back) report.detail += back;
+  }
   // The weekly full ReFS dedup pass (w4517): a drive made before it gets it here; on a volume without ReFS dedup it runs nothing.
   if (had) await ensureHelperTask('ffsb-helper-dedup', 'the weekly full dedup task', host, ensureArgs(state.maxGB), personRan);
   // The nightly dedup repair (w6597): ends a dedup service left not watching the drive after a remount, before the night's job.
@@ -4002,6 +4075,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   const want = onDisk;
   const after = JSON.parse(fs.readFileSync(configFile, 'utf8')) as Record<string, unknown>;
   const diff = settingsDiff(config, after);
+  if (devDriveSetting) diff.push(devDriveSetting);
   say(`\nAfter: daemon ${want ?? 'unknown'} (was ${before.version ?? 'unknown'}).`);
   say(diff.length ? `Settings changed (daemon.json; everything else carried):\n${diff.map((d) => `  ${d}`).join('\n')}` : 'Settings: none changed (every setting carried).');
   say(`Credential: the machine's own (${path.basename(l.token)}), reused; nothing issued or printed.`);

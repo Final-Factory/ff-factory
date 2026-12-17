@@ -1955,7 +1955,43 @@ ensure` again, elevated, which registers the helpers with `grow` among them. Tha
 desktop, waited for 5 minutes (the daemon runs in the user's session, so its update can show one; an ssh session, in session 0,
 cannot, and says so). Declined or unanswered, the want is still written, and the grow waits for the task.
 
-Tested: `scripts/devdrive.test.ts` (the helper against faked disks: grown, never smaller, never past the host volume, never under
+**What the update's report says about the drive (w9543,** lothsahn: "Please update the grow job so you can get positive
+confirmation in the future"). LothLaptop's update of 2026-12-17 (200 to 280 GB) ended with baseline items and "Settings: none
+changed": the installer's `Dev Drive:` lines fell out of the report's last lines, and the daemon's "grown" went only to the
+dispatcher. Now every update that names `dev_drive_max_gb`, `dev_drive` or `move_to_dev_drive` on Windows prints one block,
+read on the machine (`scripts/worker/worker.ts` `setupDevDrive`, `server/devDriveReport.ts`):
+
+```
+Dev Drive report: VHDX C:\ffw\devdrive.vhdx (V:), 280 GB asked
+Dev Drive report: before: maximum 200 GB; V: 200.0 GB total, 31.2 GB free
+Dev Drive report: after: maximum 200 GB; V: 200.0 GB total, 31.2 GB free
+Dev Drive report: outcome: asked of the daemon: devdrive.json asks for 280 GB; ...
+```
+
+The total and free GB come from `devdrive.ps1 -Action status` (`[IO.DriveInfo]`, no administrator rights), with the host
+volume's, so a size larger than that volume is refused before anything is written. The outcome is one of: **made** (a new
+drive), **already that size** (the maximum is what was asked; a pending grow is taken back), **asked of the daemon** (the larger maximum is in `devdrive.json`), **refused** (smaller than the maximum, or more than
+the host volume), **waiting on the administrator prompt for the grow task** (`ffsb-helper-grow` is not installed), or
+**failed** with the error. A larger maximum shows in the report's Settings as `~ devDriveMaxGB: 200 -> 280`.
+
+The portal keeps the block whole in the `[machine update for wNNN]` message (`server/machineRollout.ts` `linkReportSummary`,
+`server/opsWorker.ts` `linkUpdateMessage`). For a grow left to the daemon, it adds the daemon's own word if it came first
+(`Dev Drive: grown` with the size measured after it, `grow pending` with what holds it, `grow failed` with the error) or says
+it has not grown yet; then it watches that machine's host guard reports (`OpsWorker.devDriveHostReport`, saved in
+`ops-worker.json` across a portal restart, for 7 days) and sends the requester's orchestrator one follow-up once it grows or
+fails: "[machine update for wNNN] <machine>'s Dev Drive: grown, after its update (read on the machine): grew V: from 200 to
+280 GB ...; measured now: V: 280.0 GB total, 111.2 GB free; VHDX ...". The host guard's grown report carries that measured
+size and the VHDX (`machine/hostGuard.ts` `growIfIdle`).
+
+**A paused machine takes the update and grows (w9543, read in the code).** A tray pause ends the machine's runs, editors and
+agent hosts (`machine/pauseStop.ts`) and refuses new ones; nothing in the link update (`server/machines.ts` `linkUpdate`,
+`scripts/worker/linkJob.ts`), the daemon's rollout or the host guard's grow (`machine/hostGuard.ts` `growIfIdle`) checks the
+pause. So `machine_update` runs on a paused machine, and its grow runs sooner there: what holds a grow (an editor, an agent
+mid-turn, a CI job on the drive) is what the pause stops. A person's hold on a request is not a gate on either. Only an
+offline daemon (no link) stops the update.
+
+Tested: `server/devDriveReport.test.ts` (the report's block for each outcome, the daemon's outcome in it, the Settings line
+behind many baseline items), `server/opsWorker.test.ts` (w9543: the follow-up, across a portal restart), `scripts/devdrive.test.ts` (the helper against faked disks: grown, never smaller, never past the host volume, never under
 an editor, reattached after a failed expand), `server/machineGuard.test.ts` (waits while anything is in a sandbox, holds new work
 while it grows, retries a failure after 30 minutes), and the real VHDX in `scripts/worker/test/devdrive-e2e.ts` (64 to 72 GB,
 data kept, CI's `dev-drive.yml`).
