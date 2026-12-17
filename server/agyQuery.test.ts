@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf } from './agyQuery.ts';
+import { AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, emptyTurnNudge, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf, toolResultText } from './agyQuery.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { CATALOG } from './launch.ts';
 import { toolsOf } from './toolManifest.ts';
@@ -530,4 +530,80 @@ test('w9497: modelOptionFor finds the model option by value or name; AGY_NO_MODE
   assert.equal(modelOptionFor(undefined, 'gemini-4-neon'), undefined);
   assert.ok(AGY_NO_MODEL.test('⚠ failed to construct executor: plan model not specified; you must specify a valid model'));
   assert.ok(!AGY_NO_MODEL.test('I picked a model for the plan and ran the tests.'));
+});
+
+// w9509: Gemini workers on m5 (cc3fe005, cff1b819) ended turns silently ("ok", empty text) after a PreToolUse guard
+// refused a Bash call; sibling Read calls in the same batch got empty tool_call_update errors.
+test('w9509: toolResultText never returns an empty error for a failed tool_call_update', () => {
+  assert.equal(toolResultText({ status: 'failed' }, 'Refused in daemon folder'), 'tool cancelled by agy after an earlier permission refusal in this turn (Refused in daemon folder)');
+  assert.equal(toolResultText({ status: 'failed', content: [], rawOutput: {} }), 'tool failed (agy returned no error text)');
+  assert.equal(toolResultText({ status: 'failed', error: { message: 'permission denied' } }), 'permission denied');
+  assert.equal(toolResultText({ status: 'completed' }), '', 'completed tools may still have empty output');
+  assert.match(emptyTurnNudge(['Refused in daemon folder']), /Refused in daemon folder/);
+  assert.match(emptyTurnNudge([]), /no final reply/);
+});
+
+test('w9509: sibling failed Read gets a clear error and a turn aborted after refusal is nudged once with the guard reason', async () => {
+  const notes: string[] = [];
+  const r = run({
+    stderr: (d: string) => notes.push(d),
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Refused in the FF Factory daemon folder' } })] }] },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('refuse-batch');
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, false);
+  assert.match(textOf(res) ?? '', /recovered:.*Refused in the FF Factory daemon folder/);
+  const readResult = r.seen
+    .filter((m) => m.type === 'user')
+    .flatMap((m) => (m as { message: { content: { tool_use_id: string; content: string; is_error?: boolean }[] } }).message.content)
+    .find((b) => b.tool_use_id === 'r1');
+  assert.ok(readResult, 'sibling Read emitted a tool_result');
+  assert.equal(readResult.is_error, true);
+  assert.match(readResult.content, /cancelled by agy after an earlier permission refusal.*Refused in the FF Factory daemon folder/);
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2, 'original prompt plus one nudge');
+  assert.ok(notes.some((n) => /nudging once \(w9509\)/.test(n)), notes.join(''));
+  r.q.close();
+});
+
+test('w9509: a turn that stays empty even after the nudge is reported as failed (error_during_execution), never ok', async () => {
+  const r = run({
+    env: { ...ENV, FAKE_ACP_STAY_EMPTY: '1' },
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'w3703 full clone refused' } })] }] },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push('refuse-batch');
+  const res = await r.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, true);
+  assert.equal((res as { subtype: string }).subtype, 'error_during_execution');
+  assert.match(textOf(res) ?? '', /no final text after a nudge.*w3703 full clone refused/);
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  r.q.close();
+});
+
+test('w9509: an empty turn without a permission refusal is also nudged once and fails if still empty; narration before a refusal still triggers the nudge', async () => {
+  const silent = run({ env: { ...ENV, FAKE_ACP_STAY_EMPTY: '1' } });
+  await silent.until((m) => m.type === 'system');
+  silent.input.push('silent-empty');
+  const res = await silent.until(isResult);
+  assert.equal((res as { is_error: boolean }).is_error, true);
+  assert.equal((res as { subtype: string }).subtype, 'error_during_execution');
+  assert.match(textOf(res) ?? '', /no final text after a nudge/);
+  const failedRead = silent.seen
+    .filter((m) => m.type === 'user')
+    .flatMap((m) => (m as { message: { content: { tool_use_id: string; content: string; is_error?: boolean }[] } }).message.content)
+    .find((b) => b.tool_use_id === 'r2');
+  assert.equal(failedRead?.content, 'tool failed (agy returned no error text)');
+  silent.q.close();
+
+  const narrated = run({
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'daemon guard' } })] }] },
+  });
+  await narrated.until((m) => m.type === 'system');
+  narrated.input.push('narrate-then-refuse');
+  const res2 = await narrated.until(isResult);
+  assert.equal((res2 as { is_error: boolean }).is_error, false);
+  assert.match(textOf(res2) ?? '', /recovered:.*daemon guard/);
+  assert.equal(narrated.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  narrated.q.close();
 });
