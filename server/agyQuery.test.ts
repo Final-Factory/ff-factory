@@ -606,4 +606,22 @@ test('w9509: an empty turn without a permission refusal is also nudged once and 
   assert.match(textOf(res2) ?? '', /recovered:.*daemon guard/);
   assert.equal(narrated.sent().filter((m) => m.method === 'session/prompt').length, 2);
   narrated.q.close();
+
+  // w9509 follow-up: if agy narrated before a refusal (like cff1b819 turn 3) and then stays empty after the nudge,
+  // stale pre-refusal narration in lastSaid must NOT mask the empty post-nudge turn as ok.
+  const narratedEmpty = run({
+    env: { ...ENV, FAKE_ACP_STAY_EMPTY: '1' },
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'daemon guard' } })] }] },
+  });
+  try {
+    await narratedEmpty.until((m) => m.type === 'system');
+    narratedEmpty.input.push('narrate-then-refuse');
+    const res3 = await narratedEmpty.until(isResult);
+    assert.equal((res3 as { is_error: boolean }).is_error, true);
+    assert.equal((res3 as { subtype: string }).subtype, 'error_during_execution');
+    assert.match(textOf(res3) ?? '', /no final text after a nudge.*daemon guard/);
+    assert.equal(narratedEmpty.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  } finally {
+    narratedEmpty.q.close();
+  }
 });

@@ -1126,6 +1126,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
                 const nudge = emptyTurnNudge(turnRefusals);
                 options?.stderr?.(`agy: turn ended ok with no final text${turnRefusals.length ? ' after a tool refusal' : ''}; nudging once (w9509)\n`);
                 refusedSinceText = false;
+                lastSaid = '';
                 sendPrompt([{ type: 'text', text: nudge }]);
                 continue;
               }
