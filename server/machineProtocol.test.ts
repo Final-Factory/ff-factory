@@ -267,7 +267,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w9491 (no bump): `fresh` on `send` (portal to daemon, optional): the weekly Gemini cap moved a worker to Claude, so its
 // daemon drops the stored conversation id and starts a new one. An older daemon ignores it and tries the Gemini id, which the
 // w9304 lost-conversation heal answers with a hand-off; an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '440183547bdd601b' };
+// w9530 (no bump): `lightCap?: boolean` on `hello` (daemon to portal, optional): advertises that the daemon enforces the 2x
+// total agent cap for light-agent headroom while keeping game sandboxes at the base cap. An older portal ignores it; an older
+// daemon omits it and the portal stays at the base cap for that machine.
+const DECIDED = { protocol: 9, fingerprint: 'c8fc4773183ce233' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
