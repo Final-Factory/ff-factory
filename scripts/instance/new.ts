@@ -556,7 +556,7 @@ async function main() {
   if (dry) say(`would build ${app} (npm ci, the web's npm ci and build: update-all's build)`);
   else {
     say('npm ci and the web build...');
-    realDeps({ version: 1, leader: { url: '' }, instances: [], nodeDir }, path.join(o.dir, 'instance-new.log')).build(app);
+    await realDeps({ version: 1, leader: { url: '' }, instances: [], nodeDir }, path.join(o.dir, 'instance-new.log')).build(app);
   }
   // The orchestrators read the project from here; a clone that fails (no GitHub login here) is a next step, not a stop.
   let baseNote = '';
