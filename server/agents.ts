@@ -84,7 +84,7 @@ import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
-import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
+import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
 import { ciRunnersText } from './ciRunners.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, settingSays, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
@@ -5102,7 +5102,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * none; one scaled up is resumed, or started when it was stopped. Nothing is created, registered or deleted. Throws on a
    * refusal; answers the live read-back.
    */
-  ciRunners(a: { machine: string; kind?: CiRunnerKind; count?: number | 'all' | 'default'; why?: string }, by: string): string {
+  ciRunners(arg: { machine: string; kind?: CiRunnerKind; count?: number | string; why?: string }, by: string): string {
+    // w9551: an MCP client may send the number as text ("1"): the orchestrator's did, and the number|enum schema refused it.
+    const a = { ...arg, count: ciRunnerCountArg(arg.count) };
     const mm = this.machines;
     const m = mm.require(placeId(a.machine));
     if (a.kind === undefined && a.count === undefined) return this.ciRunnersLine(m.id);
@@ -10956,7 +10958,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         {
           machine: z.string(),
           kind: z.enum(CI_RUNNER_KINDS).optional().describe('Which kind of runner; absent: read them back.'),
-          count: z.union([z.number().int().min(0).max(MAX_CI_RUNNER_COUNT), z.enum(['all', 'default'])]).optional().describe('How many of that kind run: a number, all, or default (removes the entry so the default holds again).'),
+          count: z.union([z.number().int().min(0).max(MAX_CI_RUNNER_COUNT), z.string().regex(/^\s*(\d{1,3}|all|default)\s*$/i)]).optional().describe('How many of that kind run: a number (0 stops them all; "1" as text is taken too), all, or default (removes the entry so the default holds again).'),
           why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
         },
         wrap(async ({ machine, kind, count, why }) => this.ciRunners({ machine, kind, count, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),

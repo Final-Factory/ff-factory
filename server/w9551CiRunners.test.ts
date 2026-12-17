@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CI_RUNNER_COUNT_DEFAULTS, ciRunnerCountOf, ciRunnerPlanOf, ciRunnersReportOf, planRunners, runnerKindOf, type CiRunnersReport } from '../shared/ciRunnerCounts.ts';
+import { CI_RUNNER_COUNT_DEFAULTS, ciRunnerCountArg, ciRunnerCountOf, ciRunnerPlanOf, ciRunnersReportOf, planRunners, runnerKindOf, type CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import { LoadGate, type LoadGateDeps, type LoadGateState } from '../machine/loadRunners.ts';
 import { CiRunnerScale, runnerAgentName, type CiRunnerScaleDeps } from '../machine/ciRunnerScale.ts';
 import { CI_RUNNERS_ALLOWED, lookAllow, noCiScript } from '../machine/noCiRunners.ts';
@@ -265,6 +265,26 @@ test('w9551: ci_runners sets, reads back, persists on the record, logs who and w
   assert.ok(!back.isError, back.text);
   assert.equal(env.store.machines.get('pc')!.ciRunnerCounts, undefined);
   assert.deepEqual(env.machines.ciRunnerPlanOf('pc')?.off, []);
+  // a number sent as text (the orchestrator's MCP client did: "count: expected number, received string") is taken
+  const text1 = await env.call(disp, 'ci_runners', { machine: 'pc', kind: 'ffu-gpu', count: '1', why: 'test: one as text' });
+  assert.ok(!text1.isError, text1.text);
+  assert.equal(env.store.machines.get('pc')!.ciRunnerCounts!['ffu-gpu']!.count, 1);
+  assert.deepEqual(env.machines.ciRunnerPlanOf('pc')?.off, ['ffu-lothdesktop-2']);
+  const text0 = await env.call(disp, 'ci_runners', { machine: 'pc', kind: 'ffu-gpu', count: ' 0 ', why: 'test: none as text' });
+  assert.ok(!text0.isError, text0.text);
+  assert.equal(env.store.machines.get('pc')!.ciRunnerCounts!['ffu-gpu']!.count, 0);
+  const textAll = await env.call(disp, 'ci_runners', { machine: 'pc', kind: 'ffu-gpu', count: 'ALL', why: 'test: all as text' });
+  assert.ok(!textAll.isError, textAll.text);
+  assert.equal(env.store.machines.get('pc')!.ciRunnerCounts!['ffu-gpu']!.count, null);
+  for (const count of ['1.5', '-1', 'two', '65', '']) {
+    const bad = await env.call(disp, 'ci_runners', { machine: 'pc', kind: 'ffu-gpu', count, why: 'test: bad text' });
+    assert.equal(bad.isError, true, `count ${JSON.stringify(count)}: ${bad.text}`);
+  }
+  assert.deepEqual(ciRunnerCountArg('7'), 7);
+  assert.equal(ciRunnerCountArg('Default'), 'default');
+  assert.ok(Number.isNaN(ciRunnerCountArg('x') as number));
+  await env.call(disp, 'ci_runners', { machine: 'pc', kind: 'ffu-gpu', count: 'default', why: 'test: done' });
+  assert.equal(env.store.machines.get('pc')!.ciRunnerCounts, undefined);
   // LothLaptop's default reads back
   assert.match(ciRunnersText('lothlaptop', undefined, undefined, gh(LABELS)), /game 0 \(default: .*\); ffu 2 \(default: .*Actually turn on all 4/);
 });
