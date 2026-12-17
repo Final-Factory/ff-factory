@@ -2249,6 +2249,13 @@ export async function planInstallLeftovers(o: {
     }
   }
 
+  // ---- the Steam lobby gate (w3087, <root>/steam-lobby-gate): per-commit player builds in builds/ and old runs in runs/.
+  // w9563: BEAST accumulated 28 builds (44.6 GiB) with no automatic pruning; project/, state/, queue/ and gate.log stay.
+  const lobbyGate = path.join(root, 'steam-lobby-gate');
+  await keepNewest(path.join(lobbyGate, 'builds'), lobbyGate, 'steam-lobby-gate-build', 'a Steam lobby gate player build');
+  const lobbyRuns = await newestFirst(path.join(lobbyGate, 'runs'));
+  for (const e of lobbyRuns.slice(1)) await take(path.join(lobbyGate, 'runs', e.name), lobbyGate, 'steam-lobby-gate-run', `a Steam lobby gate run (not the newest) untouched for ${s.nightlyRunDays} days`, s.nightlyRunDays * DAY);
+
   // ---- the timed runner's own folders (w3502, machine/timedRunner.ts): its build pieces in timing/cache (it trims them to 8 GB
   // itself after a run) and the builds it lays out of them in timing/builds/b<i>. Nothing else trimmed them: on LothDesktop
   // 2026-11-07 they held 8.9 + 3.6 GB of a V: at 14.2 GB free, freed by hand (w3482). Both are fetched or laid out again by the
