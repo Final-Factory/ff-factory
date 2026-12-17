@@ -52,6 +52,8 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'timeout 30 ssh m3 hostname',
     'fffctl status',
     'fffctl logs 300',
+    'fffctl logs migrate-h4',
+    'fffctl logs migrate-h4 100',
     // w743: the critical units, read only (fff-ops-priv takes only these two forms)
     'fffctl units',
     'fffctl units --check',

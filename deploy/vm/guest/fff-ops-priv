@@ -35,7 +35,7 @@
 #                                      portal's recent "agent account" lines (read only)
 #   fffctl agents off | warn           start every agent as the portal's account again (off also stops fff-agent.socket;
 #                                      warn keeps checking it): the recovery route that needs no orchestrator. on is a person's
-#   fffctl logs [N]                    the portal's last N journal lines (default 200, at most 2000), secrets redacted
+#   fffctl logs [migrate-h4] [N]       the portal's (or fff-migrate-h4's, w9538) last N journal lines (default 200, at most 2000), secrets redacted
 #   fffctl machine-ssh --check         the portal's ssh to each machine, then its authorized_keys line (fff-machine-ssh
 #                                      --check, read only; machine-ssh-check is the same). Its PATH's fff-machine-ssh
 #                                      (ops-bin/fff-machine-ssh) comes here too, so `fff-machine-ssh --check` works (w676)
@@ -437,9 +437,17 @@ case "${1:-help}" in
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;
   logs)
-    n=${2:-200}
-    if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs [N]: N from 1 to 2000"; fi
-    journalctl -u fff-portal.service -n "$n" --no-pager -o short-iso | redact
+    if [ "${2:-}" = migrate-h4 ]; then
+      [ $# -le 3 ] || refuse "logs migrate-h4 [N]: N from 1 to 2000"
+      n=${3:-200}
+      if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs migrate-h4 [N]: N from 1 to 2000"; fi
+      journalctl -u fff-migrate-h4.service -n "$n" --no-pager -o short-iso | redact
+    else
+      [ $# -le 2 ] || refuse "logs [N] | logs migrate-h4 [N]: N from 1 to 2000"
+      n=${2:-200}
+      if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs [N] | logs migrate-h4 [N]: N from 1 to 2000"; fi
+      journalctl -u fff-portal.service -n "$n" --no-pager -o short-iso | redact
+    fi
     ;;
   machine-ssh-check) [ $# -eq 1 ] || refuse "machine-ssh-check takes nothing more"; machine_ssh --check ;;
   machine-ssh)

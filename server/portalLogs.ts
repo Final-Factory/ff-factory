@@ -72,6 +72,8 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   health: { kind: 'journal', units: [JOURNAL_UNITS.health], what: 'the health check, update verification and the unit watchdog (fff-health.service)' },
   // w1420: the Funnel outages of 2026-10-13..17 could not be traced because only a person could read this journal.
   tailscaled: { kind: 'journal', units: ['tailscaled.service'], what: "the portal VM's Tailscale daemon (tailscaled.service): its control connection (PollNetMap, dial plan), link changes, DERP, Funnel hand-offs (peerapi, ingress) and the packet filter's Drop lines" },
+  // w9538: H4 cut-over migration service journal, so any worker or ops-worker can diagnose backup or split failures.
+  migrate_h4: { kind: 'journal', units: ['fff-migrate-h4.service'], what: 'the H4 migration service (fff-migrate-h4.service): off-VM backup, split, verification and rollback' },
   cleanup: { kind: 'cleanup', what: "a computer's clean-up passes as the portal keeps them (data/cleanup/<machine>/cleanup-log.jsonl; no machine: this host's own), one line per pass, per item removed, kept or planned" },
   update_result: { kind: 'doc', file: 'update.result.json', what: "data/update.result.json: how the last portal update ended (ok or the error, the commit before and after)" },
   update_verified: { kind: 'doc', file: 'update.verified.json', what: 'data/update.verified.json: the last update the VM verified healthy (its commit); the machines are updated after it' },

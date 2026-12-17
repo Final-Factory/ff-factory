@@ -741,6 +741,8 @@ declare -A CONF_REFUSED=(
   [BASE_REPO_URL]="the repo the orchestrators read as the game's"
   [FFF_ROOT]="the VM's layout: the folders root writes and hands to the portal's account"
   [FFF_USER]="the VM's layout: the portal's account"
+  [FFF_BUILD_USER]="the VM's layout: the release build account (w5523)"
+  [FFF_BUILD_HOME]="the VM's layout: the release build account's home (w5523)"
   [FFF_PORT]="the VM's layout: must match config.json's port"
   [BASE_PATH]="the VM's layout: must match config.json's repo.basePath"
   [OPS_USER]="the orchestration worker's own fence: its account"
@@ -793,7 +795,10 @@ conf_has() { grep -qE "^[[:space:]]*(export[[:space:]]+)?$1=" "$FFF_CONF" 2>/dev
 conf_get_one() {
   local k=$1 why src=default
   why=$(conf_refused "$k")
-  if [ -n "$why" ]; then echo "$k=<redacted> (a person's: $why)"; return; fi
+  if [ -n "$why" ]; then
+    if [ -z "${!k:-}" ]; then echo "$k=(empty) (a person's: $why)"; else echo "$k=<redacted> (a person's: $why)"; fi
+    return
+  fi
   if conf_has "$k"; then src="set in $FFF_CONF"; fi
   echo "$k=$(conf_show "${!k:-}") ($src)"
 }
@@ -1340,7 +1345,14 @@ case "${1:-status}" in
   status) cmd_status ;;
   units) shift; cmd_units "$@" ;;
   watchdog) shift; cmd_watchdog "$@" ;;
-  logs) shift; exec journalctl -u fff-portal.service -u fff-update.service -u fff-health.service --no-pager -n 200 "$@" ;;
+  logs)
+    shift
+    if [ "${1:-}" = migrate-h4 ]; then
+      shift
+      exec journalctl -u fff-migrate-h4.service --no-pager -n 200 "$@"
+    fi
+    exec journalctl -u fff-portal.service -u fff-update.service -u fff-health.service --no-pager -n 200 "$@"
+    ;;
   restart) shift; cmd_restart "$@" ;;
   update) shift; cmd_update "$@" ;;
   rollback) cmd_rollback ;;
