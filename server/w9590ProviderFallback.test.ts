@@ -163,6 +163,7 @@ async function setup(
     agents,
     sessions,
     machines,
+    vault,
     call,
     pc,
     dispatcher: () => sessions.get(agents.dispatcherId).info,
@@ -394,4 +395,44 @@ test('w9590: orchestrators and pinned dispatcher fall back to agy when Claude po
   const dispBack = agents.orchestratorEnv(undefined, 'dispatcher');
   assert.equal(dispBack.CLAUDE_CODE_OAUTH_TOKEN, B3);
   assert.equal(dispBack.FF_AGY_BUNDLE, undefined);
+});
+
+test('w9590: modelMovesDue snapshots vault.pools and vault.agyFor once per pass across many workers', async (t) => {
+  const env = await setup(t, { withMachine: false });
+  const { agents, store, vault } = env;
+
+  env.setClaude(meter(50, 99), meter(0, 0, 'organization_disabled'));
+  env.setAgy({ weeklyPct: 48, capPct: 80 });
+
+  for (let n = 0; n < 20; n++) {
+    const id = `w9590-batch-${n}`;
+    const wid = `w99${String(n).padStart(2, '0')}`;
+    const info: SessionInfo = {
+      id, kind: 'worker', status: 'stopped', machineId: 'm1', sandboxId: `slot${n}`,
+      title: `${wid}: held worker ${n}`, createdAt: '2026-12-17T10:00:00Z',
+      lastActivityAt: '2026-12-17T10:00:00Z', permissionMode: 'bypassPermissions',
+      turns: 1, costUsd: 0, pendingPermissions: [],
+      model: 'opus', sdkSessionId: `sdk-${n}`, ranFor: 'lothsahn',
+    };
+    store.sessions.set(id, info);
+    store.work.set(wid, { ...item(wid), status: 'active', sessionIds: [id] });
+  }
+
+  let poolsCalls = 0;
+  let agyForCalls = 0;
+  const origPools = vault.pools.bind(vault);
+  const origAgyFor = vault.agyFor.bind(vault);
+  vault.pools = ((...args: Parameters<typeof vault.pools>) => {
+    poolsCalls++;
+    return origPools(...args);
+  }) as typeof vault.pools;
+  vault.agyFor = ((...args: Parameters<typeof vault.agyFor>) => {
+    agyForCalls++;
+    return origAgyFor(...args);
+  }) as typeof vault.agyFor;
+
+  const due = agents.modelMovesDue();
+  assert.equal(due.length, 20, 'all 20 held workers plan fallback to gemini-4-neon');
+  assert.equal(poolsCalls, 1, 'vault.pools must be evaluated once per modelMovesDue pass, not once per worker');
+  assert.equal(agyForCalls, 1, 'vault.agyFor must be evaluated once per pool per modelMovesDue pass');
 });
