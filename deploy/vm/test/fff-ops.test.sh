@@ -180,7 +180,7 @@ EOF
   priv() { FFF_LIB=$plib bash $G/fff-ops-priv "$@" 2>&1; }
   # logs: the journal goes through the release's redactor, with the vault key and config, from the release's folder; with
   # no redactor in the release nothing is printed (fails closed).
-  printf '#!/bin/sh\necho "2026-11-25T10:00:00+0000 fff node[1]: started"\necho "2026-11-25T10:00:01+0000 fff node[1]: token PLANTED-abc123 in a line"\n' >"$plib/journalctl"
+  printf '#!/bin/sh\necho "ARGS=$*"\necho "2026-11-25T10:00:00+0000 fff node[1]: started"\necho "2026-11-25T10:00:01+0000 fff node[1]: token PLANTED-abc123 in a line"\n' >"$plib/journalctl"
   chmod +x "$plib/journalctl"
   # fff-ops-priv sets its own PATH, so the fake journalctl comes in as a function of a lib.sh of its own
   llib=$tmp/llib
@@ -188,16 +188,27 @@ EOF
   cp "$plib/lib.sh" "$llib/lib.sh"
   printf 'journalctl() { "%s/journalctl" "$@"; }\n' "$plib" >>"$llib/lib.sh"
   out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs 5 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-portal.service -n 5 --no-pager -o short-iso' || fail "priv: logs did not read fff-portal.service: $out"
   printf '%s' "$out" | matches -F 'token [redacted by the release] in a line' || fail "priv: logs did not go through the release's redactor: $out"
   if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs printed a planted secret: $out"; fi
   printf '%s' "$out" | matches -F 'fff node[1]: started' || fail "priv: logs lost an ordinary line: $out"
   matches -Fx "config=$tmp/fffroot/config/config.json key=/etc/fff/vault.key cwd=$tmp/fffroot/current" "$tmp/redact-env" || fail "priv: the redactor did not get the vault key, the config and the release folder: $(cat "$tmp/redact-env")"
+  # w9538: logs migrate-h4 [N] reads fff-migrate-h4.service through the same redactor, and refuses bad counts/extra args.
+  out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs migrate-h4 25 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-migrate-h4.service -n 25 --no-pager -o short-iso' || fail "priv: logs migrate-h4 did not read fff-migrate-h4.service: $out"
+  if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs migrate-h4 printed a planted secret: $out"; fi
+  out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs migrate-h4 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-migrate-h4.service -n 200 --no-pager -o short-iso' || fail "priv: logs migrate-h4 default count: $out"
+  for bad in 'logs migrate-h4 0' 'logs migrate-h4 2001' 'logs migrate-h4 -f' 'logs migrate-h4 10 extra' 'logs 10 extra'; do
+    # shellcheck disable=SC2086
+    if FFF_LIB=$llib bash $G/fff-ops-priv $bad >/dev/null 2>&1; then fail "priv: '$bad' was allowed"; fi
+  done
   mv "$tmp/fffroot/current/server/redactLogsCli.ts" "$tmp/redactLogsCli.ts.away"
   rc=0; out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs 5 2>&1) || rc=$?
   [ "$rc" -eq 2 ] || fail "priv: logs with no redactor in the release exited $rc: $out"
   if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs with no redactor printed the journal: $out"; fi
   mv "$tmp/redactLogsCli.ts.away" "$tmp/fffroot/current/server/redactLogsCli.ts"
-  echo "ok: fff-ops-priv logs pipes the journal through the release's redactor (vault key, config, release folder) and prints nothing without it"
+  echo "ok: fff-ops-priv logs (portal and migrate-h4) pipes the journal through the release's redactor and prints nothing without it"
   [ "$(priv machine-ssh --check)" = "MSSH HOME=$tmp/fffroot/home: [--check]" ] || fail "priv: machine-ssh --check: $(priv machine-ssh --check)"
   [ "$(priv machine-ssh-check)" = "MSSH HOME=$tmp/fffroot/home: [--check]" ] || fail "priv: machine-ssh-check is not --check"
   [ "$(priv machine-ssh --key)" = "MSSH HOME=$tmp/fffroot/home: [--key]" ] || fail "priv: machine-ssh --key"

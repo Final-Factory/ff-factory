@@ -13,9 +13,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 root=$tmp/srv/fff
-mkdir -p "$root/config" "$root/data" "$root/secrets" "$root/home/.claude/projects" "$root/app/current" "$tmp/bin"
+mkdir -p "$root/config" "$root/data/attachments" "$root/data/agy-home/s1" "$root/data/backups" "$root/secrets" "$root/home/.claude/projects" "$root/app/current" "$tmp/bin"
 printf '{"port":7410}\n' >"$root/config/config.json"
 printf '{"entries":{}}\n' >"$root/data/vault.json"
+printf 'big-upload\n' >"$root/data/attachments/big.bin"
+printf 'ephemeral-token\n' >"$root/data/agy-home/s1/antigravity-oauth-token"
+printf 'old-backup\n' >"$root/data/backups/old.json"
+printf '{"schema":1}\n' >"$root/data/unit-watchdog.json"
 printf 'secret-value\n' >"$root/secrets/token"
 printf 'session-data\n' >"$root/home/.claude/projects/s1.jsonl"
 printf 'dummy-vault-key\n' >"$tmp/vault.key"
@@ -42,6 +46,10 @@ if [ "\${1:-}" = "server/h4FinalFactoryCell.ts" ] && [ "\${2:-}" != "--join" ]; 
   [ -f "\$hub/data/vault.json" ] || { echo "missing data snapshot" >&2; exit 4; }
   [ -f "\$hub/secrets/token" ] || { echo "missing secrets snapshot" >&2; exit 5; }
   [ -f "\$hub/home/.claude/projects/s1.jsonl" ] || { echo "missing claude projects snapshot" >&2; exit 6; }
+  [ ! -e "\$hub/data/attachments" ] || { echo "dry-run copied untouched data/attachments" >&2; exit 7; }
+  [ ! -e "\$hub/data/agy-home" ] || { echo "dry-run copied ephemeral data/agy-home" >&2; exit 8; }
+  [ ! -e "\$hub/data/backups" ] || { echo "dry-run copied untouched data/backups" >&2; exit 9; }
+  [ ! -e "\$hub/data/unit-watchdog.json" ] || { echo "dry-run copied ephemeral unit-watchdog.json" >&2; exit 10; }
   mkdir -p "\$cell/config" "\$cell/data"
   cp "\$hub/config/config.json" "\$cell/config/config.json"
   cp "\$hub/data/vault.json" "\$cell/data/vault.json"
@@ -241,3 +249,57 @@ matches -F "server/h4FinalFactoryCell.ts --join $h4root $h4root/projects/final-f
 [ "$(jq -r '.ok' "$h4root/data/migrate-h4.result.json")" = true ] || fail "rollback result not ok: $(cat "$h4root/data/migrate-h4.result.json")"
 [ "$(jq -r '.action' "$h4root/data/migrate-h4.result.json")" = rollback ] || fail "rollback action mismatch"
 echo "ok: rollback --no-wait and run-request run --join, archive cell, restart portal, and resume watchdog"
+
+# 3g. w9538: off_vm_backup excludes ephemeral unit-watchdog.json, tolerates GNU tar exit 1 (file changed while read),
+# and records the specific error in migrate-h4.result.json when backup verification fails.
+printf '{"schema":1}\n' >"$h4root/data/unit-watchdog.json"
+mkdir -p "$tmp/tar1-bin"
+cat >"$tmp/tar1-bin/tar" <<'EOF'
+#!/usr/bin/env bash
+/usr/bin/tar "$@"
+rc=$?
+# Simulate GNU tar exit 1 ("file changed as we read it") when archiving to stdout (-czf -)
+for a in "$@"; do
+  if [ "$a" = "-czf" ]; then exit 1; fi
+done
+exit "$rc"
+EOF
+chmod +x "$tmp/tar1-bin/tar"
+cp "$tmp/bin/node" "$tmp/tar1-bin/node"
+cp "$tmp/bin/fake-systemctl" "$tmp/tar1-bin/fake-systemctl"
+cp "$tmp/bin/fake-curl" "$tmp/tar1-bin/fake-curl"
+cp "$tmp/bin/fake-ops-ssh" "$tmp/tar1-bin/fake-ops-ssh"
+run_h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null
+out=$(FFF_TEST_NOROOT=1 FFF_LIB=$h4lib FFF_CONF=$tmp/h4.conf FFF_VAULT_KEY=$tmp/vault.key \
+  FFF_CELLS_ETC=$h4etc FFF_RUN_DIR=$h4run FFF_SYSTEMCTL=$tmp/bin/fake-systemctl \
+  FFF_CURL=$tmp/bin/fake-curl FFF_OPS_SSH_WRAPPER=$tmp/bin/fake-ops-ssh \
+  FFF_PATH_PREFIX=$tmp/tar1-bin FFF_H4_HEALTH_TIMEOUT_SEC=5 \
+  bash "$G/fff-migrate-h4" run-request 2>&1) || fail "run-request failed on tar exit 1: $out"
+[ "$(jq -r '.ok' "$h4root/data/migrate-h4.result.json")" = true ] || fail "expected ok=true on tar exit 1: $(cat "$h4root/data/migrate-h4.result.json")"
+latest_tar=$(find "$h4remote/fff-h4-backups" -name 'fff-h4-*.tar.gz' -print | sort | tail -n 1)
+if tar -tzf "$latest_tar" | matches -F "data/unit-watchdog.json"; then
+  fail "off-VM backup tarball unexpectedly included data/unit-watchdog.json"
+fi
+echo "ok: off_vm_backup excludes unit-watchdog.json and succeeds on GNU tar exit 1"
+
+# Backup sha256 mismatch records the concrete error in migrate-h4.result.json (never generic exit 1) and restarts portal.
+cat >"$tmp/bin/fake-ops-ssh-badsha" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+target=\$1; shift
+if [ "\$*" = "uname -s" ]; then echo Linux; exit 0; fi
+HOME="$h4remote" bash -c "\$*" | sed '2s/^[0-9a-f]*/0000000000000000000000000000000000000000000000000000000000000000/'
+EOF
+chmod +x "$tmp/bin/fake-ops-ssh-badsha"
+run_h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null
+if FFF_TEST_NOROOT=1 FFF_LIB=$h4lib FFF_CONF=$tmp/h4.conf FFF_VAULT_KEY=$tmp/vault.key \
+  FFF_CELLS_ETC=$h4etc FFF_RUN_DIR=$h4run FFF_SYSTEMCTL=$tmp/bin/fake-systemctl \
+  FFF_CURL=$tmp/bin/fake-curl FFF_OPS_SSH_WRAPPER=$tmp/bin/fake-ops-ssh-badsha \
+  FFF_PATH_PREFIX=$tmp/bin FFF_H4_HEALTH_TIMEOUT_SEC=5 \
+  bash "$G/fff-migrate-h4" run-request >/dev/null 2>&1; then
+  fail "expected run-request to fail on sha256 mismatch"
+fi
+[ "$(jq -r '.ok' "$h4root/data/migrate-h4.result.json")" = false ] || fail "expected ok=false on sha256 mismatch"
+jq -r '.error' "$h4root/data/migrate-h4.result.json" | matches -F "sha256 mismatch" || fail "result error hid concrete cause: $(cat "$h4root/data/migrate-h4.result.json")"
+[ -f "$tmp/h4/units/fff-portal.service" ] || fail "portal was not restarted after backup verification failure"
+echo "ok: off_vm_backup failure records concrete error in migrate-h4.result.json and restarts portal"

@@ -217,6 +217,25 @@ test('w1420: the journal of tailscaled is a source of its own (Funnel, control r
   assert.ok(LOG_SOURCES.tailscaled, 'tailscaled is listed');
 });
 
+test('w9538: migrate_h4 reads fff-migrate-h4.service journal with secrets redacted', async (t) => {
+  const secret = 'ghp_' + 'a'.repeat(36);
+  const lines = [
+    '2026-12-17T07:36:23+0000 fff fff-migrate-h4[101]: off-VM backup failed (tar=1 tee=0 ssh=0)',
+    `2026-12-17T07:21:35+0000 fff fff-migrate-h4[101]: leaked ${secret}`,
+  ];
+  let asked: Parameters<JournalReader>[0] | undefined;
+  const d = deps(tmpData(t), async (q) => {
+    asked = q;
+    return { lines };
+  });
+  const out = await readPortalLogs(d, { source: 'migrate_h4' });
+  assert.deepEqual(asked?.units, ['fff-migrate-h4.service']);
+  assert.match(out, /migrate_h4 \(fff-migrate-h4\.service\)/);
+  assert.match(out, /off-VM backup failed/);
+  assert.ok(!out.includes(secret), 'secret leaked into migrate_h4 journal output');
+  assert.ok(LOG_SOURCES.migrate_h4, 'migrate_h4 is listed');
+});
+
 test('w920: a page stops at its size cap, a window that holds more says so, and a journal that cannot be read says why', async (t) => {
   const fat = Array.from({ length: 200 }, (_, i) => `${i} ${'x'.repeat(990)}`);
   const d = deps(tmpData(t), journalOf(fat));
