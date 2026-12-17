@@ -1,6 +1,8 @@
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays } from '../shared/workSettings.ts';
+import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
+import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
@@ -634,6 +636,8 @@ export class MachineManager {
     setInterval(() => this.heartbeat(), PING_MS).unref();
     // w5916: each linked daemon hears its machine's hold when it changes, and again every few minutes
     setInterval(() => this.syncRunnerHolds(), RUNNER_HOLD_CHECK_MS).unref();
+    // w9551: and its ci_runners plan, when it changes and every few minutes
+    setInterval(() => this.syncCiRunnerPlans(), RUNNER_HOLD_CHECK_MS).unref();
   }
 
   /** Whose ~/.ssh holds the pinned host keys: the portal account's home (tests point it at a folder of their own). */
@@ -1363,6 +1367,35 @@ export class MachineManager {
       this.runnerHoldSent.set(id, { why, at: now });
       if (last?.why !== why) console.log(`machine ${id}: ${why ? `held: its CI runners drain (${why.slice(0, 120)})` : 'no hold: its CI runners take jobs'} (w5916)`);
       this.post(id, { type: 'runner_hold', why }, false);
+    }
+  }
+
+  /** w9551: GitHub's runner lists, read by index.ts every few minutes (server/ciRunners.ts); absent: no plan is sent. */
+  ciGithub?: CiRunnersGithub;
+  /** What each linked daemon was last sent of its ci_runners plan, and when. */
+  private ciPlanSent = new Map<string, { key: string; at: number }>();
+
+  /** w9551: machine `id`'s ci_runners plan now, or undefined until its daemon reported its runners and GitHub was read. */
+  ciRunnerPlanOf(id: string): CiRunnerPlan | undefined {
+    const m = this.store.machines.get(id);
+    return this.ciGithub && m ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
+  }
+
+  /**
+   * w9551: send each linked daemon (or only `only`) its ci_runners plan when it changed, and again every
+   * RUNNER_HOLD_REPEAT_MS; `force` sends it now (a change by the tool).
+   */
+  syncCiRunnerPlans(only?: string, now = Date.now(), force = false) {
+    for (const id of this.links.keys()) {
+      if (only && id !== only) continue;
+      const plan = this.ciRunnerPlanOf(id);
+      if (!plan) continue;
+      const key = JSON.stringify({ ...plan, why: '' });
+      const last = this.ciPlanSent.get(id);
+      if (!force && last && last.key === key && now - last.at < RUNNER_HOLD_REPEAT_MS) continue;
+      this.ciPlanSent.set(id, { key, at: now });
+      if (last?.key !== key) console.log(`[machines] ${id} ci_runners plan: on ${plan.on.join(', ') || 'none'}; off ${plan.off.join(', ') || 'none'} (${plan.why}) (w9551)`);
+      this.post(id, { type: 'ci_runner_plan', plan }, false);
     }
   }
 
@@ -2341,7 +2374,7 @@ export class MachineManager {
   register(m: Omit<Machine, 'online' | 'sessionIds' | 'createdAt'> & Partial<Pick<Machine, 'sessionIds' | 'createdAt'>>): { machine: Machine; token: string } {
     if (!MACHINE_ID.test(m.id)) throw new Error(`machine id "${m.id}" must be lower-case letters, digits and dashes`);
     const prev = this.store.machines.get(m.id);
-    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...m };
+    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...m };
     const token = stageMachineToken(this.cfg.dataDir, m.id);
     this.store.putMachine(machine);
     return { machine, token };
@@ -3715,6 +3748,15 @@ export class MachineManager {
       case 'pause':
         this.takePause(id, msg.pause);
         return;
+      case 'ci_runners': {
+        // w9551: its CI runners' live state; a runner new to the plan is planned at once
+        const r = ciRunnersReportOf(msg.report);
+        if (r) {
+          this.update(id, { ciRunners: r });
+          this.syncCiRunnerPlans(id);
+        }
+        return;
+      }
       case 'runner_hold': {
         const r = runnerHoldReportOf(msg.report);
         if (r === null) {

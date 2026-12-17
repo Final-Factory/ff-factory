@@ -84,6 +84,8 @@ import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
+import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
+import { ciRunnersText } from './ciRunners.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, settingSays, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { MAIN_CLONE_NO_AGENTS, agentCap, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
@@ -5084,6 +5086,41 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       return d ? `${k} ON (default: ${d})` : `${k} off`;
     });
     return `work settings (w8509, machine_settings): ${parts.join('; ')}`;
+  }
+
+  /** w9551: machine `id`'s CI runner counts and its runners' live state, read back live (server/ciRunners.ts). */
+  ciRunnersLine(id: string): string {
+    const m = this.store.machines.get(placeId(id));
+    const gh = this.machines.ciGithub ?? { get: () => undefined, readAt: () => undefined };
+    return ciRunnersText(placeId(id), m?.ciRunners, m?.ciRunnerCounts, gh);
+  }
+
+  /**
+   * w9551: set, clear or read how many CI runners of a kind machine `a.machine` runs (ci_runners). A number or all sets an
+   * entry with who, why and when on the machine record (it persists across portal restarts); default removes it. The
+   * daemon applies it at its next look (machine/ciRunnerScale.ts): a runner scaled down finishes its job and then takes
+   * none; one scaled up is resumed, or started when it was stopped. Nothing is created, registered or deleted. Throws on a
+   * refusal; answers the live read-back.
+   */
+  ciRunners(a: { machine: string; kind?: CiRunnerKind; count?: number | 'all' | 'default'; why?: string }, by: string): string {
+    const mm = this.machines;
+    const m = mm.require(placeId(a.machine));
+    if (a.kind === undefined && a.count === undefined) return this.ciRunnersLine(m.id);
+    if (!a.kind || a.count === undefined) throw new Error('ci_runners: a change takes kind and count (a number, all or default); with neither it reads them back');
+    if (!a.why?.trim()) throw new Error("ci_runners: a change needs why: the reason, and whose words asked for it if a person did");
+    if (typeof a.count === 'number' && (!Number.isInteger(a.count) || a.count < 0 || a.count > MAX_CI_RUNNER_COUNT)) throw new Error(`ci_runners: count must be a whole number from 0 to ${MAX_CI_RUNNER_COUNT}, all or default`);
+    const was = ciRunnerCountOf(m.id, a.kind, m.ciRunnerCounts);
+    const rest = { ...(m.ciRunnerCounts ?? {}) };
+    delete rest[a.kind];
+    const at = (this.orchestrators?.now() ?? new Date()).toISOString();
+    const next = a.count === 'default' ? rest : { ...rest, [a.kind]: { count: a.count === 'all' ? null : a.count, why: a.why.trim(), by, at } };
+    mm.update(m.id, { ciRunnerCounts: Object.keys(next).length ? next : undefined });
+    const now = ciRunnerCountOf(m.id, a.kind, next);
+    const n = (c: { count: number | null }) => (c.count === null ? 'all' : String(c.count));
+    console.log(`[machines] ${m.id} ci_runners ${a.kind} ${a.count === 'default' ? 'back to its default' : String(a.count)} by ${by}: ${a.why.trim()} (was ${n(was)}, now ${n(now)}; w9551)`);
+    mm.syncCiRunnerPlans(m.id, Date.now(), true);
+    const linked = mm.isOnline(m.id);
+    return `${m.id}: ${a.kind} runners ${n(now)} now (was ${n(was)}). ${linked ? 'Its daemon applies it at its next look (within a minute): a runner scaled down finishes its job, then takes no new one; one scaled up is resumed or started.' : 'Its daemon is offline: it is applied when it links again.'}\n${this.ciRunnersLine(m.id)}`;
   }
 
   /**
@@ -10610,6 +10647,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ...(this.reservedLine(m.id) ? [this.reservedLine(m.id)!] : []),
       // w8509: its work settings (noBuildWork, noLoadTests, noGpuWork), on or off, set or default.
       `  ${this.workSettingsLine(m.id)}`,
+      // w9551: its CI runner counts by kind, and each runner's live state.
+      `  ${this.ciRunnersLine(m.id).replace(/\n/g, '\n  ')}`,
       // w5895: its hold, read back live, and a hold its person asked for that nobody set yet.
       ...(Object.keys(this.placement().hold ?? {}).some((k) => placeId(k) === m.id) ? [`  hold: ${this.holdReadbackOf(m.id).replace(/\n/g, '\n  ')}`] : []),
       ...this.unsetHoldAsks(m.id).map((l) => `  ${l}`),
@@ -10910,6 +10949,17 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           work_id: z.string().optional().describe('The request (w12) whose person asked for it; its hold ask (update_work hold) is then marked set.'),
         },
         wrap(async ({ machine, action, words, who, hours, except, resumes, work_id }) => this.holdMachine({ machine, action, words, who, hours, except, resumes }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`, work_id)),
+      ),
+      tool(
+        'ci_runners',
+        "Read or change how many CI runners of each kind a computer runs (w9551; lothsahn: \"make the number of workers that are enabled on a machine (for each type, category, whatever) configurable via a setting you can just adjust\"). Kinds by GitHub label: game (ffgithubrunners), ffu, ffu-gpu, ffu-world, other. count is a number, all, or default (the code's default: LothLaptop ffu 2 and ffu-gpu 2 (w9541's four runners), every other kind 0 there; every other computer all). Its daemon applies a change within a minute: a runner scaled down finishes its job and then takes none (its listener is suspended; nothing is unregistered or deleted), one scaled up is resumed, or started when it was stopped. Only runners already registered on GitHub and installed on the computer are scaled: this never creates, registers or deletes a runner (lothsahn makes new ones on GitHub himself). A change is kept on the machine record (it survives portal restarts) and logged with who and why. With only machine it reads back each kind's count and each runner's live state (running, busy, suspended, stopped; GitHub online or offline).",
+        {
+          machine: z.string(),
+          kind: z.enum(CI_RUNNER_KINDS).optional().describe('Which kind of runner; absent: read them back.'),
+          count: z.union([z.number().int().min(0).max(MAX_CI_RUNNER_COUNT), z.enum(['all', 'default'])]).optional().describe('How many of that kind run: a number, all, or default (removes the entry so the default holds again).'),
+          why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
+        },
+        wrap(async ({ machine, kind, count, why }) => this.ciRunners({ machine, kind, count, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),
       ),
       tool(
         'machine_settings',

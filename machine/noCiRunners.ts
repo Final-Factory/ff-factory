@@ -107,13 +107,16 @@ export function plainWinRoot(root: string): string | undefined {
  * set-aside-failed, outside, unseen; and a last `runners` line with how many runner folders it found. Prints nothing else,
  * exits 0 unless PowerShell itself fails.
  */
-export function noCiScript(root: string, o: { filesOnly?: boolean; allow?: CiRunnersAllowed } = {}): string {
+export function noCiScript(root: string, o: { filesOnly?: boolean; allow?: CiRunnersAllowed; spare?: readonly string[] } = {}): string {
   const win = plainWinRoot(root);
   if (!win) throw new Error(`${root} is not a plain worker root on a drive letter`);
   // w9541: the allowed runners' names and .env caps go into the script as literals, so each is checked first
   const allow = o.allow?.runners ?? [];
   const env = o.allow?.env ?? [];
-  for (const n of allow) if (!/^[A-Za-z0-9._-]+$/.test(n)) throw new Error(`${n} is not a plain runner name`);
+  // w9551: the runners the ci_runners setting scaled down: left as they are (no set-aside, no kill, no start); the daemon's
+  // load gate drains them (machine/loadRunners.ts), so a job running on one finishes
+  const spare = (o.spare ?? []).filter((n) => !allow.includes(n));
+  for (const n of [...allow, ...spare]) if (!/^[A-Za-z0-9._-]+$/.test(n)) throw new Error(`${n} is not a plain runner name`);
   for (const [k, v] of env) if (!/^[A-Z][A-Z0-9_]*$/.test(k) || !/^[A-Za-z0-9._-]*$/.test(v)) throw new Error(`${k}=${v} is not a plain .env line`);
   // filesOnly: the runner folders under the root and their registrations, no process and no task (the Windows test's: on
   // GitHub's runner the tasks and the listener are CI's own)
@@ -128,6 +131,9 @@ export function noCiScript(root: string, o: { filesOnly?: boolean; allow?: CiRun
     `$allow = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
     ...allow.map((n) => `[void]$allow.Add('${n}')`),
     `function Allowed($d) { (Under $d) -and $allow.Contains((Split-Path $d -Leaf)) }`,
+    `$spare = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
+    ...spare.map((n) => `[void]$spare.Add('${n}')`),
+    `function Spared($d) { (Under $d) -and $spare.Contains((Split-Path $d -Leaf)) }`,
     `$dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
     `$ops = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)`,
     // the runner homes: <root>\ffu-runners and any ffu-runners up to ${WALK_DEPTH} folders below <root>\sandboxes (w7643's
@@ -164,6 +170,7 @@ export function noCiScript(root: string, o: { filesOnly?: boolean; allow?: CiRun
     `  if (-not (Under $d)) { "outside\`t$d"; continue }`,
     // w9541: an allowed runner's set-aside registration is put back (only where the file itself is missing), and its .env
     // gets the caps: each key's lines dropped and the wanted line added, written only when that changes the file
+    `  if (Spared $d) { continue }`,
     `  if (Allowed $d) {`,
     `    foreach ($n in ${REGISTRATION_FILES.map((f) => `'${f}'`).join(',')}) {`,
     `      $f = Join-Path $d $n; $from = $f + '${SET_ASIDE}'`,
@@ -195,7 +202,7 @@ export function noCiScript(root: string, o: { filesOnly?: boolean; allow?: CiRun
     // reported (the set-aside's "outside" line): nothing outside the install folder is touched.
     `foreach ($q in @($procs | Sort-Object { if ($_.p.Name -eq 'Runner.Worker') { 0 } else { 1 } })) {`,
     `  $p = $q.p`,
-    `  if (-not (Under $q.d) -or (Allowed $q.d)) { continue }`,
+    `  if (-not (Under $q.d) -or (Allowed $q.d) -or (Spared $q.d)) { continue }`,
     `  if ($p.HasExited) { "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)"; continue }`,
     `  $out = & taskkill.exe /PID $p.Id /T /F 2>&1`,
     `  if ($LASTEXITCODE -eq 0) { "stopped\`t$($p.Name)\`t$($p.Id)\`t$($q.d)"; continue }`,
@@ -218,6 +225,8 @@ export function noCiScript(root: string, o: { filesOnly?: boolean; allow?: CiRun
     `  foreach ($d in $ops) { if ($a -match (& $esc $d)) { $isOps = $true; break } }`,
     `  if ($isOps) { continue }`,
     `  $hit = $false`,
+    `  $sp = $false; foreach ($d in $dirs) { if ((Spared $d) -and ($a -match (& $esc $d))) { $sp = $true; break } }`,
+    `  if ($sp) { continue }`,
     // w9541: an allowed runner's task is its start route: run (never changed) when no listener of it runs
     ...(allow.length
       ? [
@@ -309,6 +318,22 @@ export interface NoCiRunnersDeps {
   /** Runs a PowerShell script; resolves with its exit code and output. */
   powershell(script: string): Promise<{ code: number; out: string; err: string }>;
   log(line: string): void;
+  /**
+   * w9551: the ci_runners setting's plan for this machine's runners, by folder name: `on` run (as CI_RUNNERS_ALLOWED's did),
+   * `off` are left to the load gate's drain. Undefined until the portal's first plan: CI_RUNNERS_ALLOWED holds then.
+   */
+  plan?(): { on: string[]; off: string[] } | undefined;
+}
+
+/**
+ * w9551: the runners the look runs and spares: the setting's plan when there is one (its on runners with the machine's .env
+ * caps, CI_RUNNERS_ALLOWED's env), else CI_RUNNERS_ALLOWED as before. The rest are set aside and ended, as w8413 says.
+ */
+export function lookAllow(machine: string | undefined, plan: { on: string[]; off: string[] } | undefined): { allow?: CiRunnersAllowed; spare: string[] } {
+  const base = ciRunnersAllowed(machine);
+  if (!plan) return { allow: base, spare: [] };
+  const allow = plan.on.length ? { runners: plan.on, env: base?.env ?? [], why: 'the ci_runners setting (w9551)' } : undefined;
+  return { allow, spare: plan.off };
 }
 
 /** The daemon's look at a machine that runs no CI runner (w8413): sets aside and ends what it finds under the worker root, says what it did and saw. */
@@ -340,8 +365,8 @@ export class NoCiRunners {
     }
     this.running = true;
     try {
-      const allow = ciRunnersAllowed(this.d.machine);
-      const r = await this.d.powershell(noCiScript(win, { allow }));
+      const { allow, spare } = lookAllow(this.d.machine, this.d.plan?.());
+      const r = await this.d.powershell(noCiScript(win, { allow, spare }));
       if (r.code !== 0) {
         const text = (r.err || r.out || `exit ${r.code}`).trim().slice(0, 300);
         if (text !== this.lastFail) say(`the look failed: ${text}; tried again in ${LOOK_EVERY_MS / 60_000} min`);
@@ -359,7 +384,7 @@ export class NoCiRunners {
       this.said = now;
       if (look.health.length) say(`health: ${healthLine(look.health)}`);
       const quiet = !look.did.length && !look.failed.length;
-      const allowed = allow ? `; it runs ${allow.runners.join(' and ')} all the same (${allow.why})` : '';
+      const allowed = `${allow ? `; it runs ${allow.runners.join(' and ')} all the same (${allow.why})` : ''}${spare.length ? `; ${spare.join(' and ')} scaled down by ci_runners (drained, not ended)` : ''}`;
       if (quiet && !this.saidIdle) say(`${this.d.machine} runs no CI runner (${why})${allowed}: ${look.runners} runner folder(s) here, ${look.blind.length ? 'those under the worker root can neither start nor connect (see the lines above for what it could not see or reach)' : allow ? 'the others can neither start nor connect' : 'none can start or connect'}`);
       this.saidIdle = quiet;
       return look;

@@ -32,6 +32,7 @@ import { LedgerSweep, slugOf } from './ledgerSweep.ts';
 import { AutoDeploy, ghAutoDeploy, heldLine, sameCommit, type BatchPr } from './autoDeploy.ts';
 import { DEPLOY_NOTICE_LIMITS, DeployNotice, prsInRelease } from './deployNotice.ts';
 import { run as runProc } from './proc.ts';
+import { CiRunnersGithub, READ_EVERY_MS as CI_RUNNERS_READ_EVERY_MS } from './ciRunners.ts';
 import { portalPrEvidence } from '../machine/evidenceGate.ts';
 import { GithubStatus } from './githubStatus.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
@@ -621,6 +622,18 @@ machines.linkRefusedAlert = (_machineId, title, text) => {
   machines.report?.(text);
 };
 // w5916: a person's hold on a machine (a drain, or config placement.hold) drains its CI runners (machine/loadRunners.ts)
+// w9551: the ci_runners setting: GitHub's runner lists, read every few minutes, give each runner its kind and its online
+// state; each daemon is sent its plan when it changes (server/ciRunners.ts, machine/ciRunnerScale.ts)
+machines.ciGithub = new CiRunnersGithub({ run: () => ghRunner(undefined, 'ci_runners: GitHub runner lists'), now: () => Date.now(), log: (line) => console.log(line) });
+{
+  const readRunners = () =>
+    void machines.ciGithub
+      ?.read()
+      .then(() => machines.syncCiRunnerPlans())
+      .catch((e: Error) => console.warn(`[machines] ci_runners: reading GitHub's runner lists failed: ${e.message} (w9551)`));
+  setTimeout(readRunners, 20_000).unref();
+  setInterval(readRunners, CI_RUNNERS_READ_EVERY_MS).unref();
+}
 machines.runnerHoldFor = (id) => {
   const d = drainOf(store.machines.get(id));
   return d ? drainHold(d) : cfg.placement?.hold?.[id] || undefined;

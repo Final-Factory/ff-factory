@@ -270,7 +270,11 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w9530 (no bump): `lightCap?: boolean` on `hello` (daemon to portal, optional): advertises that the daemon enforces the 2x
 // total agent cap for light-agent headroom while keeping game sandboxes at the base cap. An older portal ignores it; an older
 // daemon omits it and the portal stays at the base cap for that machine.
-const DECIDED = { protocol: 9, fingerprint: 'c8fc4773183ce233' };
+// w9551 (no bump): `ci_runner_plan` (portal to daemon, new) and `ci_runners` (daemon to portal, new), the ci_runners setting's
+// plan and each runner's live state. Neither switch has a case for an unknown type, so an older daemon drops the plan (its
+// runners keep running as before, w8413's code defaults included) and an older portal drops the report; an older daemon never
+// sends a report, so the portal never plans for it.
+const DECIDED = { protocol: 9, fingerprint: '987172009dc5ecea' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

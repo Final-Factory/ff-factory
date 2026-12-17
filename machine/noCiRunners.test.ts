@@ -48,7 +48,7 @@ test('the script ends listeners and sets registrations aside, reports tasks with
   // touched (a process or a task outside the install folder is only reported)
   assert.match(s, /& taskkill\.exe \/PID \$p\.Id \/T \/F/);
   assert.match(s, /Sort-Object \{ if \(\$_\.p\.Name -eq 'Runner\.Worker'\) \{ 0 \} else \{ 1 \} \}/);
-  assert.match(s, /if \(-not \(Under \$q\.d\) -or \(Allowed \$q\.d\)\) \{ continue \}/);
+  assert.match(s, /if \(-not \(Under \$q\.d\) -or \(Allowed \$q\.d\) -or \(Spared \$q\.d\)\) \{ continue \}/);
   assert.match(s, /\$hit = \(\$a -match \[regex\]::Escape\(\$root \+ '\\'\)\) -and/);
   assert.ok(s.indexOf('taskkill.exe') < s.indexOf('Stop-Process'), 'Stop-Process only where taskkill fails');
   // a listener counts only from <folder>\bin with run.cmd beside bin; registrations renamed only under the root
@@ -248,7 +248,7 @@ test('w9541: the script spares, restores, caps and starts only the allowed runne
   assert.match(s, /\[void\]\$allow\.Add\('ffu-lothlaptop-3'\)/);
   assert.match(s, /Move-Item -LiteralPath \$from -Destination \$f/);
   assert.match(s, /\$want = @\('FFU_BUILD_SLOTS=1'\)/);
-  assert.match(s, /if \(-not \(Under \$q\.d\) -or \(Allowed \$q\.d\)\) \{ continue \}/, 'an allowed listener is never ended');
+  assert.match(s, /if \(-not \(Under \$q\.d\) -or \(Allowed \$q\.d\) -or \(Spared \$q\.d\)\) \{ continue \}/, 'an allowed listener is never ended');
   assert.match(s, /Start-ScheduledTask -TaskPath \$t\.TaskPath -TaskName \$t\.TaskName/);
   assert.ok(s.indexOf('foreach ($d in $ops)') < s.indexOf('foreach ($d in $dirs) { if ((Allowed $d) -and ($a -match'), 'ops skip before the allowed match');
   assert.doesNotMatch(s, /(Disable|Set|Register|Unregister)-ScheduledTask|schtasks|Remove-Item/i);
