@@ -898,6 +898,12 @@ export class SlotCaches {
     return l;
   }
 
+  /** w9564: run the gone/dead-cache lane now (called from cleanupPass before the long walks when deadMode is "on"). */
+  async runGoneNow(): Promise<string | undefined> {
+    if (this.d.deadMode !== "on") return undefined;
+    return this.goneLane();
+  }
+
   /** w8088: the folders of sandboxes neither listed nor on disk, from a list read now (none when that read fails). */
   private async goneLane(): Promise<string | undefined> {
     if (this.pruning) return undefined;

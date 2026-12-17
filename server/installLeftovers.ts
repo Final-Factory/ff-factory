@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem } from './cleanup.ts';
+import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { mentions, real } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
@@ -1266,14 +1266,16 @@ export async function planInstallLeftovers(o: {
    * again (a miss: still on disk, no longer stale at the recorded window). Absent: nothing is counted or written.
    */
   runnerWarnFile?: string;
+  /** w9564: remember kept repo verdicts across passes while HEAD and mtime are unchanged. */
+  repoCache?: RepoVerdictCache;
 }): Promise<InstallPlan> {
   const plan: InstallPlan = { items: [], listed: [], strays: [] };
   if (!o.root) return plan; // not a worker-root install: nothing here is the install folder
   const root = o.root;
   const s = o.settings ?? INSTALL_LEFTOVER_DEFAULTS;
   const now = o.now ?? Date.now();
-  const localWork = o.localWork ?? ((d: string) => hasLocalWork(d, 60_000));
-  const unpushedWork = o.unpushedWork ?? (async (d: string) => (await unpushedWorkWhy(d, 60_000)) !== undefined);
+  const localWork = o.localWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now)) !== undefined : (d: string) => hasLocalWork(d, 60_000));
+  const unpushedWork = o.unpushedWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000), now)) !== undefined : async (d: string) => (await unpushedWorkWhy(d, 60_000)) !== undefined);
   const closed = new Set((o.closed ?? []).map(norm));
   const items = new Map<string, CleanupItem>();
   const listed = new Map<string, string>();
@@ -2160,6 +2162,7 @@ export async function planInstallLeftovers(o: {
   // A folder that goes whole (its session stopped long enough) is not also said to be kept.
   const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
   if (kept.length) plan.held = kept;
+  o.repoCache?.save(now);
   return plan;
 }
 

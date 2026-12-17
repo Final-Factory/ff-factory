@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { gitExecFile, gitSpawn } from './safeGit.ts';
+import { gitExecFile } from './safeGit.ts';
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
@@ -646,20 +646,215 @@ async function realChanges(dir: string, lines: string[], timeoutMs: number): Pro
   }
 }
 
-/** Runs git in `dir` with `input` on stdin (rev lists too long for a command line). */
+/** Runs git in `dir` with `input` on stdin (rev lists too long for a command line), off the event loop (w9564). */
 function gitWithInput(dir: string, args: string[], input: string, timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const p = gitSpawn(['--no-optional-locks', '-C', dir, ...args], { windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-    const timer = setTimeout(() => p.kill(), timeoutMs);
-    let out = '';
-    let err = '';
-    p.stdout.on('data', (d) => (out += d));
-    p.stderr.on('data', (d) => (err += d));
-    p.on('error', (e) => (clearTimeout(timer), reject(e)));
-    p.on('close', (code) => (clearTimeout(timer), code === 0 ? resolve(out.trim()) : reject(new Error(err.trim() || `git ${args[0]} exited ${code}`))));
-    p.stdin.on('error', () => {});
-    p.stdin.end(input);
-  });
+  return new Promise((resolve, reject) =>
+    gitExecFile(
+      ['--no-optional-locks', '-C', dir, ...args],
+      { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, input },
+      (e, out, err) => (e ? reject(new Error(err.trim() || e.message || `git ${args[0]} failed`)) : resolve(String(out).trim())),
+    ),
+  );
+}
+
+/** w9564: how long a cached "has work" verdict for an unchanged repo stands before re-checking remotes. */
+export const REPO_VERDICT_TTL_MS = 6 * 3_600_000;
+/** w9564: how long a `.ffclean-*` leftover that failed with ENOTEMPTY is skipped while unchanged. */
+export const FAILED_LEFTOVER_TTL_MS = 24 * 3_600_000;
+
+/**
+ * w9564: a fast filesystem stamp for a git repo (HEAD + ref target + key .git and dir mtimes), with zero git spawns.
+ * Returns undefined if `dir` does not look like a git repo/worktree.
+ */
+export async function repoStamp(dir: string): Promise<string | undefined> {
+  const dotGit = path.join(dir, '.git');
+  const dotSt = await fs.promises.lstat(dotGit).catch(() => undefined);
+  if (!dotSt) return undefined;
+  let gitDir = dotGit;
+  if (dotSt.isFile()) {
+    const raw = await fs.promises.readFile(dotGit, 'utf8').catch(() => '');
+    const m = /^gitdir:\s*(.+?)\s*$/m.exec(raw);
+    if (!m) return undefined;
+    gitDir = path.resolve(dir, m[1]!);
+  } else if (!dotSt.isDirectory()) return undefined;
+  const headPath = path.join(gitDir, 'HEAD');
+  const head = (await fs.promises.readFile(headPath, 'utf8').catch(() => '')).trim();
+  if (!head) return undefined;
+  let refPath = '';
+  let refVal = '';
+  if (head.startsWith('ref:')) {
+    const rel = head.slice(4).trim();
+    refPath = path.join(gitDir, rel);
+    refVal = (await fs.promises.readFile(refPath, 'utf8').catch(() => '')).trim();
+  }
+  const mtime = async (p: string) => {
+    if (!p) return '0';
+    const st = await fs.promises.lstat(p).catch(() => undefined);
+    return st ? String(Math.trunc(st.mtimeMs)) : '0';
+  };
+  const mtimes = await Promise.all([
+    mtime(dir),
+    mtime(gitDir),
+    mtime(headPath),
+    mtime(refPath),
+    mtime(path.join(gitDir, 'packed-refs')),
+    mtime(path.join(gitDir, 'index')),
+    mtime(path.join(gitDir, 'refs', 'stash')),
+    mtime(path.join(gitDir, 'logs', 'refs', 'stash')),
+    mtime(path.join(gitDir, 'modules')),
+  ]);
+  return `${head}|${refVal}|${mtimes.join(',')}`;
+}
+
+/**
+ * w9564: remembers "has work" verdicts for unchanged repos across clean-up passes so ~150 static tmp repos are not
+ * re-checked with git on every pass. Only non-undefined (kept) verdicts are cached, so a repo that gains work is never
+ * deleted by a stale entry, and a TTL ensures commits pushed remotely are still noticed.
+ */
+export class RepoVerdictCache {
+  private entries = new Map<string, { stamp: string; why: string; at: number }>();
+  private loaded = false;
+  private dirty = false;
+  private readonly file?: string;
+  private readonly ttlMs: number;
+
+  constructor(file?: string, ttlMs = REPO_VERDICT_TTL_MS) {
+    this.file = file;
+    this.ttlMs = ttlMs;
+  }
+
+  private load(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.file) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { stamp?: unknown; why?: unknown; at?: unknown }>;
+      if (!raw || typeof raw !== 'object') return;
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && typeof v.stamp === 'string' && typeof v.why === 'string' && typeof v.at === 'number') {
+          this.entries.set(k, { stamp: v.stamp, why: v.why, at: v.at });
+        }
+      }
+    } catch {
+      // missing or unreadable: start fresh
+    }
+  }
+
+  async check(kind: 'local' | 'unpushed', dir: string, compute: () => Promise<string | undefined>, now = Date.now()): Promise<string | undefined> {
+    this.load();
+    const stamp = await repoStamp(dir);
+    const key = `${kind}:${norm(dir)}`;
+    if (stamp) {
+      const hit = this.entries.get(key);
+      if (hit && hit.stamp === stamp && now >= hit.at && now - hit.at < this.ttlMs) return hit.why;
+    }
+    const why = await compute();
+    if (why !== undefined && stamp) {
+      this.entries.set(key, { stamp, why, at: now });
+      this.dirty = true;
+    } else if (this.entries.delete(key)) {
+      this.dirty = true;
+    }
+    return why;
+  }
+
+  save(now = Date.now()): void {
+    if (!this.file || !this.dirty) return;
+    for (const [k, v] of this.entries) if (now - v.at >= this.ttlMs) this.entries.delete(k);
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
+      fs.renameSync(tmp, this.file);
+      this.dirty = false;
+    } catch {
+      // never fail a pass on cache write
+    }
+  }
+
+  get size(): number {
+    this.load();
+    return this.entries.size;
+  }
+}
+
+/**
+ * w9564: skips `.ffclean-*` leftover folders that failed removal with ENOTEMPTY while their mtime is unchanged (up to
+ * FAILED_LEFTOVER_TTL_MS), so a pass does not burn minutes retrying hundreds of stuck leftovers every hour.
+ */
+export class FailedLeftoverCache {
+  private entries = new Map<string, { mtimeMs: number; at: number }>();
+  private loaded = false;
+  private dirty = false;
+  private readonly file?: string;
+  private readonly ttlMs: number;
+
+  constructor(file?: string, ttlMs = FAILED_LEFTOVER_TTL_MS) {
+    this.file = file;
+    this.ttlMs = ttlMs;
+  }
+
+  private load(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.file) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown }>;
+      if (!raw || typeof raw !== 'object') return;
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at });
+      }
+    } catch {
+      // missing or unreadable: start fresh
+    }
+  }
+
+  async shouldSkip(p: string, now = Date.now()): Promise<boolean> {
+    this.load();
+    const key = norm(p);
+    const hit = this.entries.get(key);
+    if (!hit) return false;
+    if (now < hit.at || now - hit.at >= this.ttlMs) {
+      this.entries.delete(key);
+      this.dirty = true;
+      return false;
+    }
+    const st = await fs.promises.lstat(p).catch(() => undefined);
+    if (!st) {
+      this.entries.delete(key);
+      this.dirty = true;
+      return false;
+    }
+    return Math.trunc(st.mtimeMs) === hit.mtimeMs;
+  }
+
+  async noteFailure(p: string, code: string | undefined, now = Date.now()): Promise<void> {
+    if (code !== 'ENOTEMPTY') return;
+    this.load();
+    const st = await fs.promises.lstat(p).catch(() => undefined);
+    if (!st) return;
+    this.entries.set(norm(p), { mtimeMs: Math.trunc(st.mtimeMs), at: now });
+    this.dirty = true;
+  }
+
+  save(now = Date.now()): void {
+    if (!this.file || !this.dirty) return;
+    for (const [k, v] of this.entries) if (now - v.at >= this.ttlMs) this.entries.delete(k);
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
+      fs.renameSync(tmp, this.file);
+      this.dirty = false;
+    } catch {
+      // never fail a pass on cache write
+    }
+  }
+
+  get size(): number {
+    this.load();
+    return this.entries.size;
+  }
 }
 
 /** A remote URL as a local folder, or undefined for a network URL (https, ssh, git@host:path). */
@@ -1097,6 +1292,10 @@ export async function planCleanup(opts: {
   now?: number;
   /** Unity projects under `roots` whose Library goes once the project was not opened for `deleteDays`. */
   libraries?: { roots: string[]; deleteDays: number };
+  /** w9564: remember kept repo verdicts across passes while HEAD and mtime are unchanged. */
+  repoCache?: RepoVerdictCache;
+  /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
+  failedLeftovers?: FailedLeftoverCache;
 }): Promise<CleanupItem[]> {
   const now = opts.now ?? Date.now();
   const items = new Map<string, CleanupItem>();
@@ -1150,7 +1349,9 @@ export async function planCleanup(opts: {
       const p = path.join(rule.dir, n);
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
-        if (!neverDelete(p, guard)) items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
+        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now))) {
+          items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
+        }
         continue;
       }
       if (match && !match.some((r) => r.test(n))) continue;
@@ -1164,7 +1365,10 @@ export async function planCleanup(opts: {
       if (repos.length && rule.repos !== 'any') {
         if (rule.repos !== 'pushed') continue;
         let dirty = false;
-        for (const r of repos) if ((dirty = await hasLocalWork(r))) break;
+        for (const r of repos) {
+          const why = opts.repoCache ? await opts.repoCache.check('local', r, () => localWorkWhy(r), now) : await localWorkWhy(r);
+          if ((dirty = why !== undefined)) break;
+        }
         if (dirty) continue;
       }
       const hours = rule.olderThanHours;
@@ -1175,6 +1379,8 @@ export async function planCleanup(opts: {
   for (const lib of opts.libraries ? await staleUnityLibraries(opts.libraries.roots, opts.libraries.deleteDays, now) : []) {
     if (!neverDelete(lib.path, opts.guard)) items.set(lib.path, { path: lib.path, rule: 'stale-library', why: `Unity Library of a project not opened for ${lib.days} days (Unity rebuilds it on open)` });
   }
+  opts.repoCache?.save(now);
+  opts.failedLeftovers?.save(now);
   return [...items.values()];
 }
 
@@ -1184,7 +1390,7 @@ export async function planCleanup(opts: {
  * skipped whole instead of half deleted. A removal that fails after the rename leaves `<name>.ffclean-<n>`,
  * which the next pass removes.
  */
-export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busyNow?: (it: CleanupItem) => Promise<string | undefined>): Promise<CleanupRun> {
+export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busyNow?: (it: CleanupItem) => Promise<string | undefined>, failedLeftovers?: FailedLeftoverCache): Promise<CleanupRun> {
   const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
   for (const it of items) {
     const g = it.base ? relaxFor(it.base, guard) : guard;
@@ -1199,8 +1405,9 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       out.failed.push({ path: it.path, why: `kept: ${busy}` });
       continue;
     }
-    await removeRenamed(it, out);
+    await removeRenamed(it, out, failedLeftovers);
   }
+  failedLeftovers?.save();
   return out;
 }
 
@@ -1219,7 +1426,7 @@ const atOrInside = (p: string, dir: string) => p === dir || p.startsWith(dir.end
  * flight waits for that one and counts nothing (neither removed nor failed); a removal of a folder that holds one in flight waits
  * for it first. The check and the claim are one synchronous step, so a third removal at the same moment sees the first.
  */
-export async function removeRenamed(it: CleanupItem, out: CleanupRun): Promise<boolean> {
+export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache): Promise<boolean> {
   const key = removalKey(it.path);
   for (const [k, p] of removing) {
     if (!atOrInside(key, k)) continue;
@@ -1229,7 +1436,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun): Promise<b
   const below = [...removing].filter(([k]) => atOrInside(k, key)).map(([, p]) => p);
   const run = (async () => {
     await Promise.allSettled(below);
-    return removeRenamedNow(it, out);
+    return removeRenamedNow(it, out, failedLeftovers);
   })();
   removing.set(key, run);
   try {
@@ -1239,7 +1446,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun): Promise<b
   }
 }
 
-async function removeRenamedNow(it: CleanupItem, out: CleanupRun): Promise<boolean> {
+async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache): Promise<boolean> {
   if (it.members) return removeMembers(it, out);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
   const mounts = await clearDeadMounts(it.path);
@@ -1264,7 +1471,11 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun): Promise<boole
     out.bytes += bytes;
     return true;
   } catch (e) {
-    out.failed.push({ path: it.path, why: `partly removed (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); the rest next pass` });
+    const code = (e as NodeJS.ErrnoException).code;
+    if (failedLeftovers && (it.rule === 'leftover' || LEFTOVER.test(path.basename(doomed)))) {
+      await failedLeftovers.noteFailure(doomed, code);
+    }
+    out.failed.push({ path: it.path, why: `partly removed (${code ?? (e as Error).message}); the rest next pass` });
     return false;
   }
 }
