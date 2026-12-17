@@ -15,7 +15,7 @@ import type { RunnerCensus } from './benchRunners.ts';
 import { readDaemonState, writeDaemonState } from './daemonState.ts';
 import type { LoadGateState } from './loadRunners.ts';
 import { readRegistration } from './runnerPlace.ts';
-import { ciRunnerPlanOf, type CiRunnerLocal, type CiRunnerPlan, type CiRunnersReport } from '../shared/ciRunnerCounts.ts';
+import { ciRunnerPlanOf, type CiRunnerHealth, type CiRunnerLocal, type CiRunnerPlan, type CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 
 export const CI_RUNNER_PLAN_STATE = 'ci-runner-plan.json';
 /** A stopped runner the plan turns on is started at most this often (a start that fails is tried again after it). */
@@ -43,6 +43,8 @@ export interface CiRunnerScaleDeps {
   start?(root: string): Promise<string>;
   /** Why no runner is started now (a hold, a timed run, a machine that runs none and starts its own: w8413), or undefined. */
   noStart(): string | undefined;
+  /** w9597: latest listener health/stall/restart status for this runner root (machine/runnerListenerHeal.ts). */
+  healthOf?(root: string): CiRunnerHealth | undefined;
   read(): string | undefined;
   write(text: string): void;
   log(line: string): void;
@@ -148,7 +150,8 @@ export class CiRunnerScale {
         const by: CiRunnerLocal['by'] = state !== 'suspended' ? undefined : s ? (s.scaled ? 'scaled' : gate.hold ? 'hold' : 'gate') : 'timed';
         const lower = r.name.toLowerCase();
         const word = on.has(lower) ? 'on' : this.offRoots.has(key(r.root)) ? 'off' : undefined;
-        runners.push({ name: r.name, root: r.root, state, ...(by ? { by } : {}), ...(word ? { plan: word } : {}) });
+        const health = this.d.healthOf?.(r.root);
+        runners.push({ name: r.name, root: r.root, state, ...(by ? { by } : {}), ...(word ? { plan: word } : {}), ...(health ? { health } : {}) });
         if (state === 'stopped' && start.has(lower) && this.d.start) await this.startOne(r);
       }
       return { runners, at: new Date(this.d.now()).toISOString(), ...(this.kept ? { planAt: this.kept.at } : {}) };

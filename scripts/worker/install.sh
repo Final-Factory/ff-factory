@@ -104,6 +104,7 @@ while [ $# -gt 0 ]; do
     --host-restage) case "${2:-}" in warn|on) HRESTAGE=$2 ;; *) echo "--host-restage is warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --long-runs) case "${2:-}" in off|warn|on) LRUNS=$2 ;; *) echo "--long-runs is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --runner-env-heal) case "${2:-}" in off|warn|enforce) RENVHEAL=$2 ;; *) echo "--runner-env-heal is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --runner-listener-heal) case "${2:-}" in off|warn|enforce) RLISTHEAL=$2 ;; *) echo "--runner-listener-heal is off, warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --worker-isolation) case "${2:-}" in off|configs|home|path|configs+path|home+path) WISO=$2 ;; *) echo "--worker-isolation is off, configs, home, path, configs+path or home+path, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --worker-ssh) case "${2:-}" in off|refuse) WSSH=$2 ;; *) echo "--worker-ssh is off or refuse, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --live-run-guard) case "${2:-}" in off|warn) LRGUARD=$2 ;; *) echo "--live-run-guard is off or warn, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -341,6 +342,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${HRESTAGE:-}" ] || UARGS+=(--host-restage "$HRESTAGE")
   [ -z "${LRUNS:-}" ] || UARGS+=(--long-runs "$LRUNS")
   [ -z "${RENVHEAL:-}" ] || UARGS+=(--runner-env-heal "$RENVHEAL")
+  [ -z "${RLISTHEAL:-}" ] || UARGS+=(--runner-listener-heal "$RLISTHEAL")
   [ -z "${WSSH:-}" ] || UARGS+=(--worker-ssh "$WSSH")
   [ -z "${LRGUARD:-}" ] || UARGS+=(--live-run-guard "$LRGUARD")
   [ -z "${WISO:-}" ] || UARGS+=(--worker-isolation "$WISO")

@@ -218,7 +218,7 @@ test('(c) each runner unit gets the drop-in once, with one daemon-reload', async
   assert.equal(w.dropins.get('ffu-runner.service'), DROPIN);
   assert.equal(w.dropins.get('ffu-biscuit-2.service'), DROPIN);
   assert.deepEqual(acts(w), ['daemon-reload']);
-  assert.match(DROPIN, /^\[Unit\]\nStartLimitIntervalSec=0\n\[Service\]\nRestartSec=30s\nOOMPolicy=continue\n/m);
+  assert.match(DROPIN, /^\[Unit\]\nStartLimitIntervalSec=0\n\[Service\]\nRestart=always\nRestartSec=30s\nOOMPolicy=continue\n/m);
   w.calls = [];
   await units.tick();
   assert.deepEqual(acts(w), []);

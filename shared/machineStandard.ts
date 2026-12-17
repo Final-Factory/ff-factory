@@ -52,6 +52,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ciHookRestart: '"enforce"',
   licenseClientHeal: '"enforce"',
   runnerEnvHeal: '"warn"',
+  runnerListenerHeal: '"warn"',
   workerSsh: '"off"',
   runnerPlace: '"warn"',
   runnerStart: '"enforce"',

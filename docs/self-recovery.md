@@ -379,6 +379,29 @@ started only runners the daemon had restarted itself, so ffu-beast-2, whose list
 on 2026-12-03 after GitHub cancelled a job parked by its ci-park hook, stayed offline 5.6 hours through two daemon
 restarts. macOS has launchd's `KeepAlive` and Linux `runnerUnits.ts` for this. Tests: `server/w8040RunnerRevive.test.ts`.
 
+### Dead or stalled runner listeners are self-healed (w9597)
+
+On 2026-12-17 BEAST's `ffu-beast` `Runner.Listener.exe` stayed alive while its `_diag/Runner_*.log` stopped after a routine
+~51-minute token renewal (`15:08:56Z`) and its only GitHub `:443` socket stayed half-closed, leaving GitHub seeing the
+runner offline while the portal saw it running. `machine/runnerListenerHeal.ts` checks every owned registered CI runner
+once a minute on Windows, macOS and Linux:
+
+- **Dead listener:** no `Runner.Listener` process for 2 consecutive looks (while idle, unheld, not scaled off, not moving,
+  and registration not running elsewhere).
+- **Stalled listener:** alive and idle (no `Runner.Worker`, not `busy`, not paused, past 5-min resume grace), latest
+  `_diag/Runner_*.log` timestamp >= 75 minutes old (1.47x the 51-min renewal cadence), and no `ESTABLISHED` TCP `:443`
+  socket (`netstat -ano` on Windows, `ss -Htnp` on Linux, `lsof` on macOS) while at least one unpaused sibling listener
+  has one (when siblings exist), for 2 consecutive looks.
+- **Safety & rate limit:** never touches a runner with an active `Runner.Worker` or busy log (rechecked fresh right before
+  restart), never touches an operations runner, rate-limited to 3 restarts per runner in 24 h (10-min cooldown, persisted
+  in `tmp-daemon/runner-listener-heal.json`).
+- **Mode switch & status:** `daemon.json` `runnerListenerHeal` (`off` | `warn` | `enforce`, default `warn`, read at every
+  look; `--runner-listener-heal` / `-RunnerListenerHeal` / `ops_worker machine_update runner_listener_heal`). Per-runner
+  health (`healthy` / `stalled` / `dead`, mode, 24 h restart count) is reported on machine status (`shared/ciRunnerCounts.ts`).
+- **Restart-on-exit task/service settings:** Windows `runnerAdopt.ts` and the daemon task check set `RestartCount=999`,
+  `RestartInterval=PT1M`, `MultipleInstances=IgnoreNew`; Linux `ff-runner-recovery.conf` sets `Restart=always`; macOS
+  `runnerEnv.ts` ensures `KeepAlive=true` on LaunchAgent plists. Tests: `server/w9597RunnerListenerHeal.test.ts`.
+
 ### The runners' ci-park hook copies stay fresh (w6847)
 
 The game repo's job-started hook (`scripts/bench/install_ci_runner_hook.sh`) runs copies of `bench_queue.py` and
