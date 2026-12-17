@@ -1145,9 +1145,9 @@ test('w920: a worker has portal_logs on the machine tool belt and in its brief, 
   const tool = spec.mcp?.tools.find((x) => x.name === 'portal_logs');
   assert.ok(tool, 'a worker has portal_logs');
   assert.match(tool.description, /read-only/);
-  assert.match(tool.description, /never state\.json, the vault, logins, sessions, keys/);
+  assert.match(tool.description, /Secrets are redacted before filtering; fixed allow-list only/);
   assert.match(spec.append, /mcp__machine__portal_logs/);
-  assert.match(spec.append, /Check what FF Factory itself did \(a deploy, a clean-up, a restart, a tool that behaved oddly\) with `mcp__machine__portal_logs` before you infer it/);
+  assert.match(spec.append, /Check FF Factory events .* with `mcp__machine__portal_logs` before inferring/);
   const h = machines.hooks!.handlersFor(info, m);
   assert.equal(typeof h.portal_logs, 'function');
 

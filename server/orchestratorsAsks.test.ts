@@ -217,7 +217,7 @@ test('w4739: the w3031 replay: a design request closing with no open questions h
   const info = store.sessions.get(id)!;
   await firstTurn(info);
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
-  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask them all together on one card \(one `waiting_on_person` call with every one in `questions`\)/);
+  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask all open questions together on one `waiting_on_person` card/);
   // Revisions 1 to 3 left questions open; the link keeps them.
   await h.file_report!({ title: 'Multi-selecting mobile stations to move them: options and recommendation', kind: 'design', body: '## Open questions\n1. **Q4:** control groups in v1?\n2. **Q5:** cap the selection?\n' });
   assert.deepEqual(store.work.get('w1')!.reports![0].openQuestions, ['Q4: control groups in v1?', 'Q5: cap the selection?']);
