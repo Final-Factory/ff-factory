@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { OwnLeftoverPlan } from './ownLeftovers.ts';
 import { boundedSizes, guardedMediaFolder } from './homeWalk.ts';
 import { onInstallDrive } from './rootFence.ts';
-import { fenceToRoot, hasLocalWork, neverDelete, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type PassOptions } from './cleanup.ts';
+import { fenceToRoot, hasLocalWork, neverDelete, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
 
 /**
  * Stale, rebuildable output in the places agents work (w459, docs/self-recovery.md "Stale build output"): player builds
@@ -370,6 +370,10 @@ export async function cleanupPass(o: {
   firstSweep?: { plan(): Promise<StalePlan>; report?(items: CleanupItem[], ms: number, run?: CleanupRun): void };
   /** FF Factory's own leftovers (server/ownLeftovers.ts, w626): the caller passes them only while free space is low. */
   own?: { plan(): Promise<OwnLeftoverPlan>; run(plan: OwnLeftoverPlan): Promise<CleanupRun> };
+  /** w9564: dead slot caches (machine/slotCaches.ts), pruned right after ownRemove and before the long walks. */
+  deadSlotCaches?: () => Promise<string | undefined>;
+  /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
+  failedLeftovers?: FailedLeftoverCache;
   /** Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends); not in a dry run. */
   /** Asked right before an item's removal: a reason to keep it now, or undefined (w5502: a runner's job started since the plan). */
   busyNow?: (it: CleanupItem) => Promise<string | undefined>;
@@ -411,7 +415,7 @@ export async function cleanupPass(o: {
     }
   };
   const none: OwnLeftoverPlan = { items: [], listed: [] };
-  const remove = (items: CleanupItem[]) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, o.busyNow)) : runCleanup(items, o.guard, o.busyNow));
+  const remove = (items: CleanupItem[]) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, o.busyNow, o.failedLeftovers)) : runCleanup(items, o.guard, o.busyNow, o.failedLeftovers));
   // What a step's removal has tried so far: own's removal keeps clear of it (withoutOverlap).
   const attempted: CleanupItem[] = [];
   // The first step's items: removed before own was planned, so an own item inside one is dropped outright (withoutOverlap
@@ -443,6 +447,13 @@ export async function cleanupPass(o: {
   const own0 = ownPlan ? await timed('own', () => ownPlan.plan().catch(() => none)) : none;
   const own = { ...own0, items: fence(own0.items) };
   const dry = !!o.opts.dryRun;
+  // w9564: fast, high-value removals (idle player slots in ownRemove, dead slot caches) run before the long regular/stale walks
+  // so a pass cut off by a daemon restart still frees space.
+  if (!dry) {
+    own.items = withoutOverlap(firstTaken, own).own.filter((i) => !firstTaken.some((t) => within(i.path, t.path)));
+    if (ownPlan && own.items.length) add(await timed('ownRemove', () => ownPlan.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun)));
+    if (o.deadSlotCaches) await timed('deadSlotCaches', () => o.deadSlotCaches!().catch(() => undefined));
+  }
   // Each step's plan removed at once, not after every step is planned (w5795): LothDesktop's low passes planned for about
   // 55 min, its daemon restarted about hourly, and four passes in a row were cut off having removed nothing.
   const removeNow = async (name: string, items: CleanupItem[]) => {
@@ -484,8 +495,6 @@ export async function cleanupPass(o: {
     const listed = await measureListed();
     return { removed: [], failed: [], bytes: 0, planned: await timed('size', () => sizePlan([...regular, ...plan.items, ...own.items])), listed, ...kept };
   }
-  own.items = withoutOverlap(attempted, own).own.filter((i) => !firstTaken.some((t) => within(i.path, t.path)));
-  if (ownPlan && own.items.length) add(await timed('ownRemove', () => ownPlan.run(own).catch((e) => ({ removed: [], failed: [{ path: '(own leftovers)', why: (e as Error).message }], bytes: 0 }) as CleanupRun)));
   const listed = await measureListed();
   return { ...r, ...(o.mode === 'dry-run' && plan.items.length ? { planned: await sizePlan(plan.items) } : {}), listed, ...kept };
 }

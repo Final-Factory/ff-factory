@@ -31,7 +31,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { planCargoSweep } from '../server/cargoGraphSweep.ts';
-import { cargoTargetBusy, cargoTargetRunners, newestTopWrite, runsFromDir, type ProcLite } from '../server/installLeftovers.ts';
+import { INSTALL_LEFTOVER_DEFAULTS, cargoTargetBusy, cargoTargetRunners, newestTopWrite, runsFromDir, type ProcLite } from '../server/installLeftovers.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { realDeps, type UnityPlatform } from './unity.ts';
 import { sizeOf, within } from '../server/cleanup.ts';
@@ -98,6 +98,8 @@ export interface TakeSweepOptions {
   places?: () => Promise<ProcPlace[] | undefined>;
   remove?: (p: string) => void;
   clock?: () => number;
+  /** w9564: narrow the sweep window to 15 min when remaining target size exceeds this cap (default ffuSlotTargetCapGB, 16 GB). 0 disables narrowing. */
+  capGB?: number;
 }
 
 export interface TakeSweepResult {
@@ -140,21 +142,33 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   // Programs started from the target since (a test binary) pin their units, as the clean-up pass's sweep pins them.
   const pinned = blind ? [] : cargoTargetRunners(target, await readProcs()).map((p) => p.cmd);
   const t0 = clock();
-  const plan = await planCargoSweep(target, { keepHours: TAKE_SWEEP_KEEP_HOURS, settleMs: TAKE_SWEEP_SETTLE_MS, now, pinned });
+  const capBytes = (o.capGB ?? INSTALL_LEFTOVER_DEFAULTS.ffuSlotTargetCapGB) * GB;
   const incremental = path.join(target, 'debug', 'incremental');
+  const incIdle = fs.existsSync(incremental) && (await newestTopWrite(incremental)) <= now - TAKE_SWEEP_SETTLE_MS;
+  const incBytes = incIdle ? await sizeOf(incremental) : 0;
+  let plan = await planCargoSweep(target, { keepHours: TAKE_SWEEP_KEEP_HOURS, settleMs: TAKE_SWEEP_SETTLE_MS, now, pinned });
+  let narrowed = false;
+  // w9564: under heavy multi-worker churn a 1 h window can keep 25-35 GB of units; narrow to 15 min when still over the slot cap.
+  if (capBytes > 0) {
+    const totalBytes = await sizeOf(target);
+    const after = totalBytes - plan.bytes - Math.max(0, incBytes - plan.incrementalBytes);
+    if (after > capBytes) {
+      plan = await planCargoSweep(target, { keepHours: 0.25, settleMs: TAKE_SWEEP_SETTLE_MS, now, pinned });
+      narrowed = true;
+    }
+  }
   // Only entries inside this target (the plan's own are; a link or a stray path never leads the delete outside it).
   let paths = plan.paths.filter((p) => within(p, target) && path.resolve(p) !== path.resolve(target));
   let bytes = plan.bytes;
   let incText = '';
-  if (fs.existsSync(incremental) && (await newestTopWrite(incremental)) <= now - TAKE_SWEEP_SETTLE_MS) {
-    const inc = await sizeOf(incremental);
+  if (incIdle) {
     paths = [...paths.filter((p) => !within(p, incremental)), incremental];
     const inDebugIncremental = plan.paths.filter((p) => within(p, incremental));
-    bytes = bytes - (await sizesOf(inDebugIncremental)) + inc;
-    incText = `, debug/incremental ${gbs(inc)}`;
+    bytes = bytes - (await sizesOf(inDebugIncremental)) + incBytes;
+    incText = `, debug/incremental ${gbs(incBytes)}`;
   }
   const planMs = clock() - t0;
-  const what = `${plan.units - plan.live} stale unit(s) of ${plan.units}, ${plan.objects} superseded object file(s)${incText}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
+  const what = `${plan.units - plan.live} stale unit(s) of ${plan.units}, ${plan.objects} superseded object file(s)${incText}${narrowed ? ' (narrowed to 15 min over cap)' : ''}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
   if (!paths.length) return say(`nothing stale (${what})${blindNote}`);
   if (o.mode !== 'on') return say(`would take ${what}${blindNote}`, bytes, paths.length);
   const partial = (o.partialView ?? partialView)();
