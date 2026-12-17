@@ -3732,8 +3732,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const modelPerson = this.modelPersonFor(req.workId, req.requestedBy?.userId);
     const forced = req.modelPinned === 'auto' ? undefined : this.workerForcedModel(modelPerson, !!req.small);
     let model = req.model || forced || autoWorkerModel(this.cfg);
-    // w9590: if a new worker would start on Claude while its person's Claude pool is held/refused/used up,
-    // move it to an Antigravity/Gemini model with room instead of parking it on the Claude pool limit.
+    // w9590: symmetric cross-provider fallback for new workers: if the chosen provider is unavailable (Claude pool
+    // held/refused/used up, or Gemini/Neon held by agyCap or 5h/weekly quota) and the other provider has room, start there.
     let providerFallbackNote: string | undefined;
     if (engineOf(model) === 'claude') {
       const claude = this.claudePool(modelPerson, false, { worker: true });
@@ -3744,6 +3744,20 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           console.log(providerFallbackNote);
           model = fb;
         }
+      }
+    } else if (engineOf(model) === 'agy') {
+      let agyOut: string | undefined;
+      try {
+        agyOut = this.agyCapHeldFor?.(modelPerson);
+      } catch {
+        agyOut = undefined;
+      }
+      agyOut ??= this.gemini({ person: modelPerson }).out;
+      if (agyOut && !this.claudePool(modelPerson, false, { worker: true }).out) {
+        const fb = this.claudeFallbackModel(modelPerson, !!req.small);
+        providerFallbackNote = `provider fallback (w9590): new worker for ${req.workId ?? title} moved from ${model} to ${fb}: ${agyOut}`;
+        console.log(providerFallbackNote);
+        model = fb;
       }
     }
     // A person's own start from the dashboard naming another model than the form's preselected one (their default): asked.
@@ -4444,21 +4458,25 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const model = this.claudeFallbackModel(person, i.modelList === 'small');
       return { model, auto: false, why: `${AGY_CAP_MOVE_WHY} (${clip(held, 160)})`, ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id), ...(i.sdkSessionId ? { fresh: true as const } : {}) };
     }
-    // w9590: for a stopped worker resuming on agy when Gemini is otherwise out (e.g. 100% quota) and Claude has room, fall back to Claude.
-    if (!opts?.live) {
-      const gem = this.gemini({ person });
-      if (gem.out && !this.claudePool(person, false, { worker: true }).out) {
-        const model = this.claudeFallbackModel(person, i.modelList === 'small');
-        return {
-          model,
-          auto: false,
-          why: `Gemini is unavailable (${clip(gem.out, 160)}) (w9590)`,
-          ...(person ? { owner: person } : {}),
-          requests: hand.map((x) => x.id),
-          ...(i.sdkSessionId ? { fresh: true as const } : {}),
-          handOffOpening: `[FF Factory] Handover (w9590): Gemini is unavailable (${clip(gem.out, 160)}), so your process now runs on Claude (${model}), which cannot resume a Gemini conversation`,
-        };
-      }
+    // w9590: symmetric Neon/agy -> Claude fallback when Gemini is unavailable (5-hour or weekly quota at 100%, or sign-in
+    // unavailable) for both live idle and stopped workers, or when a stopped/errored agy worker just hit a runtime quota
+    // error (e.g. RESOURCE_EXHAUSTED before the next agy usage poll), provided Claude has room.
+    const gem = this.gemini({ person });
+    const runtimeQuotaOut = !opts?.live && i.status === 'error' && /resource_exhausted|quota|rate.?limit|usage.?limit|\b429\b|exhausted/i.test(i.statusDetail ?? '')
+      ? `Gemini turn failed on quota/limit (${clip((i.statusDetail ?? '').replace(/\s+/g, ' '), 120)})`
+      : undefined;
+    const agyWhy = gem.out ?? runtimeQuotaOut;
+    if (agyWhy && !this.claudePool(person, false, { worker: true }).out) {
+      const model = this.claudeFallbackModel(person, i.modelList === 'small');
+      return {
+        model,
+        auto: false,
+        why: `Gemini is unavailable (${clip(agyWhy, 160)}) (w9590)`,
+        ...(person ? { owner: person } : {}),
+        requests: hand.map((x) => x.id),
+        ...(i.sdkSessionId ? { fresh: true as const } : {}),
+        handOffOpening: `[FF Factory] Handover (w9590): Gemini is unavailable (${clip(agyWhy, 160)}), so your process now runs on Claude (${model}), which cannot resume a Gemini conversation`,
+      };
     }
     return undefined;
   }

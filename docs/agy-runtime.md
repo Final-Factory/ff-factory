@@ -128,8 +128,9 @@ since, free; else free. Every agy start asks it afresh: no agent judges it.
   person's Claude pool cannot serve workers (held, retired, exhausted, refused, or no token) and their pool's Antigravity
   sign-in has room under the cap, new workers and stopped Claude worker resumes move to their model-list Gemini entry (else
   `gemini-4-neon`) in a new conversation opened with a hand-off, logged in `modelSwitches` and the request's ledger log, and
-  stay on Gemini when Claude frees up. Stopped Gemini workers whose sign-in hits agy's own 100% quota likewise fall back to
-  Claude when Claude has room.
+  stay on Gemini when Claude frees up. Symmetrically, new Gemini starts (`startWorker`), live idle/stopped Gemini workers
+  whose sign-in hits Neon's 5-hour or weekly 100% quota, and errored Gemini workers resuming after a runtime quota error
+  (`RESOURCE_EXHAUSTED`) fall back to Claude when Claude has room.
 - The All projects chat of the sign-in's owner gets one line when the hold engages and one when it lifts.
 - system_status and the Usage view carry a `Gemini weekly cap` line per sign-in: the cap, the percent and held or free.
 

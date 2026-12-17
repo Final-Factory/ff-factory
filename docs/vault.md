@@ -287,8 +287,9 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   Live idle Claude workers are left alone under a 5-hour hold so their warm prompt cache is not discarded; once a worker moves
   to the fallback provider, it stays there when Claude frees up (no context-losing bounce). Requests already Blocked on a held
   Claude pool's usage gate also wake up once that pool's Antigravity sign-in has room (`ownerPoolServes`). The reverse
-  direction moves Gemini workers to Claude on `agyCap` (`w9491`, live idle and stopped) or agy 100% quota exhaustion (`w9590`,
-  stopped resumes). A coordinator takes its Chat or
+  direction is symmetric: new Gemini starts (`startWorker`), live idle and stopped Gemini workers (`agyCapPlan`) move to
+  Claude when `agyCap` holds (`w9491`), when Neon's 5-hour or weekly quota hits 100% (`w9590`), or when an errored Gemini
+  worker resumes after a runtime quota error (`RESOURCE_EXHAUSTED` / rate limit) before the next poll refresh. A coordinator takes its Chat or
   Dispatcher pick at its next turn (`chatForcedModel`), moves between Claude and agy between turns (`coordinatorGemini`,
   `applyAccountConfig`), and falls back to agy in `orchestratorEnv` if its Claude pool is completely exhausted/refused even on
   a Claude-only list (`w9590`). An ops job takes the Workers list's Claude pick (`opsModelFor`).

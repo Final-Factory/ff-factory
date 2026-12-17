@@ -298,7 +298,7 @@ test('w9590: reverse direction: agyCap (80%) and agy 100% quota fall back to Cla
   const results = store.readTranscript(id).filter((e) => e.kind === 'result').map((e) => e.text).join('\n');
   assert.match(results, /Handover \(w9491\): the Google account your Gemini runs on reached the portal's weekly Gemini cap/);
 
-  // Also verify stopped worker on agy when agyCap is off (100%) but agy quota is 100% exhausted falls back to Claude.
+  // Also verify stopped worker on agy when agyCap is off (100%) but agy 5h/weekly quota is 100% exhausted falls back to Claude.
   store.putWork(item('w11'));
   store.workSeq = 11;
   env.setAgy({ weeklyPct: 40, capPct: 100, hardOut: undefined });
@@ -307,13 +307,33 @@ test('w9590: reverse direction: agyCap (80%) and agy 100% quota fall back to Cla
   const s2 = sessions.get(id2);
   await until('w11 first turn done', () => s2.info.status === 'idle' && replies(store, id2) === 1);
   assert.equal(s2.info.model, 'gemini-4-neon');
-  s2.stop();
-  await until('w11 stopped', () => !s2.live && s2.info.status === 'stopped');
-  env.setAgy({ hardOut: 'Gemini quota used up until 2026-12-20 00:00 UTC' });
-  sessions.send(id2, 'Resume w11.', 'system');
-  await until('w11 resumed on fable', () => s2.info.model === 'fable' && s2.info.status === 'idle' && replies(store, id2) === 2);
+  // Live idle Gemini worker also moves to Claude when Neon 5-hour/weekly quota hits 100% (next turn would fail on agy).
+  env.setAgy({ hardOut: 'Gemini quota (Five Hour) used up until 2026-12-20 00:00 UTC' });
+  sessions.send(id2, 'Next step after Neon 5h limit.', 'orchestrator');
+  await until('w11 live idle moved to fable on Neon 5h limit', () => s2.info.model === 'fable' && s2.info.status === 'idle' && replies(store, id2) === 2);
   const res2 = store.readTranscript(id2).filter((e) => e.kind === 'result').map((e) => e.text).join('\n');
-  assert.match(res2, /Handover \(w9590\): Gemini is unavailable/);
+  assert.match(res2, /Handover \(w9590\): Gemini is unavailable.*Five Hour/);
+
+  // New worker on a Gemini-only list starts on Claude when Neon is out (5h/weekly or agyCap).
+  agents.setModelList('lothsahn', 'worker', { primary: ['gemini-4-neon'], fallback: [] }, 'Lothsahn');
+  store.putWork(item('w12'));
+  store.workSeq = 12;
+  const r3 = await call(dispatcher(), 'start_agent', { sandbox: 'pc/gamma', prompt: 'Start w12.', title: 'w12 task', work_id: 'w12' });
+  assert.equal(r3.isError, false, r3.text);
+  const s3 = sessions.get(idOf(r3.text));
+  await until('w12 started on opus fallback', () => s3.info.status === 'idle' && replies(store, s3.info.id) === 1);
+  assert.equal(s3.info.model, 'opus', 'Gemini-only list falls back to Claude when Neon is out');
+  assert.ok(store.work.get('w12')!.log.some((l) => /provider fallback \(w9590\).*moved from gemini-4-neon to opus/.test(l)), store.work.get('w12')!.log.join('\n'));
+
+  // Stopped/errored agy worker that hit RESOURCE_EXHAUSTED before the next agy usage poll also falls back to Claude on resume.
+  env.setAgy({ weeklyPct: 40, capPct: 100, hardOut: undefined });
+  const planOf = (info: SessionInfo) => (agents as unknown as { modelPlan(i: SessionInfo): { model: string; why: string; fresh?: true } | undefined }).modelPlan(info);
+  const errAgy = { id: 'w-err-agy', kind: 'worker', machineId: 'pc', model: 'gemini-4-neon', sdkSessionId: 'agy-1', ranFor: 'lothsahn', status: 'error', statusDetail: 'RESOURCE_EXHAUSTED: Gemini 5h quota exhausted' } as SessionInfo;
+  const errPlan = planOf(errAgy);
+  assert.ok(errPlan, 'errored agy worker on RESOURCE_EXHAUSTED falls back to Claude even before poll refresh');
+  assert.equal(errPlan.model, 'opus');
+  assert.equal(errPlan.fresh, true);
+  assert.match(errPlan.why, /RESOURCE_EXHAUSTED/);
 });
 
 test('w9590: when both Claude and agyCap are held, no fallback is picked until agyCap lifts', async (t) => {
