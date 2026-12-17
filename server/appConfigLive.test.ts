@@ -26,6 +26,8 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'voice.ttsVoice': 'am_adam',
   'publicGitIdentity.name': 'Final Factory',
   'publicGitIdentity.email': '1+ff@users.noreply.github.com',
+  'agyCap.weeklyPercent': 70,
+  'agyCap.staleMinutes': 45,
   'hostGuard.devDriveVhdx': 'D:\\dev.vhdx',
   'hostGuard.warnFreeGB': 60,
   'hostGuard.criticalFreeGB': 20,

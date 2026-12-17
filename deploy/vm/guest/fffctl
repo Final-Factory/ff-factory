@@ -54,6 +54,7 @@
 #                                       the FFBox connector hash file (its last four characters), and whether the retired
 #                                       Claude token file is gone, by key names only; exit 1 while one still holds a secret
 #   fffctl conf [get [KEY]] | conf set KEY VALUE
+#   fffctl agy-cap [--percent N] [--json]      the Gemini weekly cap per sign-in (w9491); exit 2 when held
 #                                       fff.conf's settings (w1537): get prints each with its value, or <redacted> for a
 #                                       credential, key, secret or another setting that is a person's; set changes one, keeps
 #                                       the file before as fff.conf.prev, and prints only that setting, old -> new, and when it
@@ -814,6 +815,20 @@ conf_portal() {
   fi
 }
 
+# w9491 (ben: "make sure that this portal cannot use more than 80% of my weekly google usage"): the Gemini weekly cap's
+# check, the same deterministic rule the portal runs at every agy start, on the readings it kept (quota-history.json).
+# Read only: it prints each Antigravity sign-in free or HELD; --percent N asks "what if the cap were N". Exit 2 when held.
+# The threshold itself is config.json agyCap.weeklyPercent, set with set_app_config (docs/agy-runtime.md "The weekly cap").
+cmd_agy_cap() {
+  local cfg=$FFF_ROOT/config/config.json
+  [ -f "$cfg" ] || die "no $cfg: run deploy/vm/guest/install.sh first"
+  if [ "${FFF_TEST_NOROOT:-}" = 1 ]; then
+    (cd "$CURRENT" && FFSB_CONFIG=$cfg node server/agyCapCli.ts "$@")
+  else
+    as_fff_in "$CURRENT" env FFSB_CONFIG="$cfg" node server/agyCapCli.ts "$@"
+  fi
+}
+
 cmd_conf() {
   local what=${1:-get} k v why old tmp
   if [ $# -ge 2 ] && conf_is_portal "$2"; then
@@ -1341,6 +1356,7 @@ case "${1:-status}" in
   configure) shift; cmd_configure "$@" ;;
   config) shift; cmd_config "$@" ;;
   conf) shift; cmd_conf "$@" ;;
+  agy-cap) shift; cmd_agy_cap "$@" ;;
   approvals) shift; cmd_approvals "$@" ;;
   disk-usage) shift; cmd_disk_usage "$@" ;;
   fence-check) shift; cmd_fence_check "$@" ;;

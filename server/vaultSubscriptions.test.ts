@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SUBSCRIPTION_KINDS, Vault, newKeyText, parseAgyPin, setVaultContext, type VaultContext } from './vault.ts';
-import { coordinatorAgyEnv } from './secrets.ts';
+import { PoolHeldError, SUBSCRIPTION_KINDS, Vault, newKeyText, parseAgyPin, setVaultContext, type VaultContext } from './vault.ts';
+import { agySessionEnv, coordinatorAgyEnv } from './secrets.ts';
 import { setAppConfig } from './appConfig.ts';
 import { poolLimits } from './tokenPool.ts';
 import type { Config } from './config.ts';
@@ -134,6 +134,22 @@ test("w9028: every coordinator stays on Ben's Neon: the live pin, and its new fo
     assert.ok(!got.account.includes('"files"'));
   }
   assert.throws(() => coordinatorAgyEnv({ model: 'gemini-4-neon', signIn: 'pool:lothsahn', home: '/tmp/h' }, ctx), /no usable Antigravity sign-in for pool:lothsahn/);
+});
+
+test('w9491: a sign-in the weekly cap holds is refused at every agy start, and only that one', (t) => {
+  const { make } = setup(t);
+  const v = make();
+  seedLive(v);
+  const why = "agy-ben: Gemini held for its owner's own use: at or over the portal's 80% cap (w9491)";
+  const ctx: VaultContext = { vault: v, payer: () => 'ben', onProblem: () => {}, onGithubMissing: () => {}, limits: () => poolLimits(undefined), agyPath: () => '/opt/agy', agyHeld: (n) => (n === 'agy-ben' ? { why, until: '2026-12-20T00:00:00.000Z' } : undefined) };
+  setVaultContext(ctx);
+  // a coordinator: PoolHeldError, which its caller answers on Claude
+  assert.throws(() => coordinatorAgyEnv({ model: 'gemini-4-neon', signIn: 'agy-ben', home: '/tmp/h' }, ctx), (e: unknown) => e instanceof PoolHeldError && /80% cap/.test((e as Error).message));
+  // a worker or standing agent: waits until the weekly reset
+  assert.throws(() => agySessionEnv('ben', 'w1 (test)', ctx, false), (e: unknown) => e instanceof PoolHeldError && (e as PoolHeldError).next === '2026-12-20T00:00:00.000Z');
+  // with no hold the same start goes ahead
+  const free: VaultContext = { ...ctx, agyHeld: () => undefined };
+  assert.equal(coordinatorAgyEnv({ model: 'gemini-4-neon', signIn: 'agy-ben', home: '/tmp/h' }, free).env.FF_AGY_MODEL, 'gemini-4-neon');
 });
 
 test('w9028: set_app_config takes orchestrator.agySignIn in the pin forms and refuses anything else', (t) => {

@@ -41,12 +41,12 @@ function toolLine(name: string, input: unknown): string {
  * The hand-off that opens its new conversation: why it is new, where it works and for which requests, and from its old
  * conversation (the tail of the transcript) what it last said and the tools it last used, newest last.
  */
-export function handOffText(info: Pick<SessionInfo, 'machineId' | 'machineSandbox'>, lostId: string, events: TranscriptEvent[], requests: string[]): string {
+export function handOffText(info: Pick<SessionInfo, 'machineId' | 'machineSandbox'>, lostId: string, events: TranscriptEvent[], requests: string[], opening?: string): string {
   const said = events.filter((e): e is Extract<TranscriptEvent, { kind: 'assistant' }> => e.kind === 'assistant' && !!e.text.trim()).slice(-SAID);
   const tools = events.filter((e): e is Extract<TranscriptEvent, { kind: 'tool_use' }> => e.kind === 'tool_use' && !e.parentToolUseId).slice(-TOOLS);
   const where = info.machineSandbox ? `${info.machineId ? `${info.machineId}/` : ''}${info.machineSandbox}, on the branch you had` : '';
   const lines = [
-    `[FF Factory] Handover (w9304): your agent process could not resume its conversation (${lostId}: "No conversation found with session ID", its runtime no longer has it), so this is a NEW conversation of the same agent${requests.length ? ` on ${requests.join(', ')}` : ''}${where ? `, in the same folder (${where})` : ''}. You remember nothing of the earlier one: below is FF Factory's own record of its end. Read the request${requests.length > 1 ? 's' : ''} again (read_work) and check the folder (git status, git log, what you left in your temp folder) before you repeat a step.`,
+    `${opening ?? `[FF Factory] Handover (w9304): your agent process could not resume its conversation (${lostId}: "No conversation found with session ID", its runtime no longer has it)`}, so this is a NEW conversation of the same agent${requests.length ? ` on ${requests.join(', ')}` : ''}${where ? `, in the same folder (${where})` : ''}. You remember nothing of the earlier one: below is FF Factory's own record of its end. Read the request${requests.length > 1 ? 's' : ''} again (read_work) and check the folder (git status, git log, what you left in your temp folder) before you repeat a step.`,
   ];
   if (said.length) {
     lines.push('', 'What you said last (newest last):');

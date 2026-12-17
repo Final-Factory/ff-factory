@@ -1292,6 +1292,8 @@ export interface VaultContext {
   agyPath?: () => string | undefined;
   /** w8912: the Gemini model a person picked for agy (Settings, modelPrefs.ts geminiModelIdOf); undefined: agy's default. */
   agyModelFor?: (person: string | undefined) => string | undefined;
+  /** w9491: why the portal's weekly Gemini cap keeps it off this Antigravity sign-in now, and until when (server/agyCap.ts); undefined: free. */
+  agyHeld?: (signInName: string) => { why: string; until?: string } | undefined;
   /** A run that wanted a vault Claude token and fell back, or an entry that would not open: for the log and system_status. */
   onProblem?: (line: string) => void;
   /** Whether a GitHub token may be handed out (not refused by GitHub, not expired: server/githubTokens.ts, w868). */

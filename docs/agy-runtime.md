@@ -90,3 +90,41 @@ Both are set live with `set_app_config` (owners only): `orchestrator.gemini` is 
 ## Skills from the Claude plugin marketplaces
 
 A session on agy gets its own global `config/plugins.json` in its `--gemini-dir` (server/agyQuery.ts `writePluginBridge`). It inherits the `.agents/plugins.json` of every Claude Code plugin marketplace the run has (`<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/marketplaces/<name>/`). So a marketplace that is also an Antigravity plugin source (each plugin folder holds a `plugin.json` and `skills/<name>/SKILL.md`, and the repo root lists the plugins folder in `.agents/plugins.json`) gives its skills to the person's agy sessions with no install step. A marketplace without that file is skipped.
+
+## The weekly cap (w9491)
+
+Ben, 2026-12-16: "make sure that this portal cannot use more than 80% of my weekly google usage so i have 20% for my personal
+use". The portal stops using an Antigravity sign-in once its weekly Gemini meter (the `Gemini Models` weekly window of
+`agy usage`) reaches the cap, until that window resets. The rest of the week's quota is the owner's own.
+
+**Where the threshold lives:** config.json `agyCap.weeklyPercent` (default 80). Ben (an owner) changes it with
+`set_app_config agyCap.weeklyPercent <0..100>`; it applies at once, no restart. 100 turns the cap off. Two more keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `agyCap.weeklyPercent` | 80 | Percent used at or above which the portal holds the sign-in. |
+| `agyCap.staleMinutes` | 60 | A reading older than this counts as unknown, and unknown is held (fail safe), 10 to 720. |
+| `agyCap.signIns` | every sign-in | Vault entry names the cap applies to (edit config.json). |
+
+**The rule** is one pure function, `agyCapState` in server/agyCap.ts, of the newest reading, the config and the clock:
+over the cap, held until the weekly reset; no reading or a stale one, held as unknown; a reading whose window has reset
+since, free; else free. Every agy start asks it afresh: no agent judges it.
+
+**What a hold does:**
+- Model lists show the sign-in's Gemini as out (as at agy's own 100%): Auto workers and coordinators pick Claude.
+- Coordinators (orchestrators, the dispatcher, standing agents on agentProvider agy): `coordinatorAgyEnv` refuses, and they
+  answer on Claude; one running a turn on Gemini finishes that turn and moves to Claude when idle (within 30 s).
+- Workers: `agySessionEnv` refuses with a wait until the reset. A worker already running on Gemini moves to Claude before
+  its next turn (agents.ts `agyCapPlan`), in a new conversation with a hand-off (Claude cannot resume a Gemini
+  conversation), even when its model was pinned. So the most a running session overshoots is the one turn it was in.
+- The All projects chat of the sign-in's owner gets one line when the hold engages and one when it lifts.
+- system_status and the Usage view carry a `Gemini weekly cap` line per sign-in: the cap, the percent and held or free.
+
+**The meter:** AgyAccounts reads `agy usage` every 15 minutes (`usagePollMinutes`); the cap asks for a fresh reading every 5
+minutes within 15 points of the cap or while unknown, every 30 elsewhere. 60 minutes of staleness is two missed checks at
+the slow pace: one failed `agy usage` does not flip the portal to Claude, and an unread meter spends at most about an hour
+of the portal's use.
+
+**Checking it from a shell:** `fffctl agy-cap` on the VM (`node server/agyCapCli.ts` in the portal's folder elsewhere)
+prints each sign-in free or HELD from the readings the portal kept (`<dataDir>/quota-history.json`); `--percent N` asks
+"what if the cap were N" and changes nothing; `--json`; exit 2 when held.

@@ -198,6 +198,7 @@ import { collectResume, orchestratorWasBusy, readUpdateResult, restartSummary, r
 import { appVersion, formatVersion } from './version.ts';
 import { ffuSlotLines, type FfuHolder } from './ffuSlotsView.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
+import { AGY_CAP_MOVE_WHY } from './agyCap.ts';
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 /** What the MCP SDK passes a tool handler besides its arguments: enough to send a progress notice to a client that asked for them. */
@@ -1478,6 +1479,7 @@ export class Agents {
       accountOf: (id) => this.launchedAs.get(id),
       personOf: (id) => this.launchedFor.get(id),
       modelFor: (info) => this.modelPlan(info),
+      freshHandOff: (info) => this.agyCapHandOff(info),
       modelMoved: (info, from, why) => this.modelMoved(info, from, why),
       specFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.spec(this.standing.require(info.standingId ?? ''));
@@ -4346,8 +4348,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * follows nobody. MachineManager.dispatchSend asks this at every start of a worker's process (a resume after a stop, a
    * pause, a limit, CI, a blocker or a check-in), so a stopped worker comes back on the model with no restart of its own.
    */
-  private modelPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[] } | undefined {
-    if (i.kind !== 'worker' || !i.machineId || i.modelPinned) return undefined;
+  private modelPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true } | undefined {
+    if (i.kind !== 'worker' || !i.machineId) return undefined;
+    const cap = this.agyCapPlan(i, inHand);
+    if (cap) return cap;
+    if (i.modelPinned) return undefined;
     // Nobody has a default model and nothing was forced on it: no reason to read the ledger (every send asks this). A worker
     // off the default model may have been put there by a default before modelAuto was kept (w8742): its start line says.
     const prefs = this.store.settings.model;
@@ -4374,6 +4379,44 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (i.sdkSessionId && engineOf(want.model) !== engineOf(i.model ?? autoWorkerModel(this.cfg))) return undefined;
     const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
     return { ...want, why, ...(want.auto ? {} : { person }), ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id) };
+  }
+
+  /**
+   * w9491: the Antigravity sign-in a session of `person` runs Gemini on is held by the portal's weekly cap (server/agyCap.ts):
+   * the reason, else undefined. Set by index.ts from AgyCapWatch.
+   */
+  agyCapHeldFor?: (person: string | undefined) => string | undefined;
+
+  /**
+   * w9491: a worker on Gemini whose sign-in the weekly cap holds starts its next process on Claude (its person's Claude pick,
+   * else the Claude model Auto starts workers on), pinned to a model by a person or not. Its agy conversation cannot be
+   * resumed by Claude Code (w9304), so the new process starts a NEW conversation with a hand-off (`fresh`, machines.ts).
+   * Asked at every start of its process (MachineManager.dispatchSend) and before a message to it (modelMove): so the turn
+   * running when the cap engages ends on Gemini, and the next one is on Claude.
+   */
+  private agyCapPlan(i: SessionInfo, inHand?: WorkItem[]): { model: string; auto: boolean; why: string; person?: string; owner?: string; requests: string[]; fresh?: true } | undefined {
+    if (!this.agyCapHeldFor || !i.model || engineOf(i.model) !== 'agy') return undefined;
+    const hand = inHand ?? this.orchestrators.requestsInHand(i.id);
+    const w = hand[0] ?? this.store.work.get(this.startingFor.get(i.id) ?? '');
+    const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
+    let held: string | undefined;
+    try {
+      held = this.agyCapHeldFor(person);
+    } catch {
+      held = undefined;
+    }
+    if (!held) return undefined;
+    const pick = this.workerForcedModel(person, i.modelList === 'small');
+    const auto = autoWorkerModel(this.cfg);
+    const model = pick && engineOf(pick) === 'claude' ? pick : engineOf(auto) === 'claude' ? auto : this.cfg.orchestrator.model || 'opus';
+    return { model, auto: false, why: `${AGY_CAP_MOVE_WHY} (${clip(held, 160)})`, ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id), ...(i.sdkSessionId ? { fresh: true as const } : {}) };
+  }
+
+  /** w9491: the hand-off that opens a worker's new conversation on Claude after the weekly cap moved it off Gemini. */
+  agyCapHandOff(info: SessionInfo): string {
+    const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
+    const events = this.store.readTranscript(info.id, 2000);
+    return handOffText(info, info.sdkSessionId ?? 'its agy conversation', events, requests, `[FF Factory] Handover (w9491): the Google account your Gemini runs on reached the portal's weekly Gemini cap, so your process now runs on Claude, which cannot resume a Gemini conversation`);
   }
 
   /**
@@ -4433,9 +4476,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     this.dueMemo = undefined;
     if (!info.sdkSessionId) return; // its first process: a start, not a switch
     const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
-    const line = this.modelSwitches.record({ sessionId: info.id, title: info.title, from: from ?? 'unknown', to, why: `${why}; its conversation is kept`, requests });
+    // w9491: from Gemini to Claude there is no conversation to keep (machines.ts sends a hand-off instead).
+    const fresh = engineOf(from ?? '') !== engineOf(to);
+    const line = this.modelSwitches.record({ sessionId: info.id, title: info.title, from: from ?? 'unknown', to, why: `${why}; ${fresh ? 'a new conversation, opened with a hand-off' : 'its conversation is kept'}`, requests });
     console.log(line);
-    this.store.append(info.id, { kind: 'system', text: `Its process starts on ${to} (was ${from ?? 'unknown'}), its conversation kept: ${why} (w8703).` });
+    this.store.append(info.id, { kind: 'system', text: `Its process starts on ${to} (was ${from ?? 'unknown'}), ${fresh ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}: ${why} (w8703).` });
     for (const id of requests) this.orchestrators.noteMove(id, line);
   }
 

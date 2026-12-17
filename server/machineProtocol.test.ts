@@ -264,7 +264,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // (runSpec) and the portal never sends; an older daemon never sets it.
 // w9269 (no bump): `process_throttle` (daemon to portal, new): ci_first lower/raise and bench_quiet suspend/resume events for a
 // session; an older portal has no case for it and drops it, and an older daemon never sends it (portal_logs process_throttle stays empty).
-const DECIDED = { protocol: 9, fingerprint: 'ddcdee23c9257166' };
+// w9491 (no bump): `fresh` on `send` (portal to daemon, optional): the weekly Gemini cap moved a worker to Claude, so its
+// daemon drops the stored conversation id and starts a new one. An older daemon ignores it and tries the Gemini id, which the
+// w9304 lost-conversation heal answers with a hand-off; an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '440183547bdd601b' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
