@@ -4535,24 +4535,45 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // setting and a move clear it).
     if (this.dueMemo && Date.now() - this.dueMemo.at < 5_000) return this.dueMemo.list;
     const out: ModelMoveDue[] = [];
-    // One index of the ledger for every worker (w6336: a scan per worker was seconds).
+    // One index of the ledger and one vault.pools/agyFor snapshot for every worker (w6336, w9590: a pools/liveCounter scan per worker stalled the event loop).
     const { of, byId } = holdsIndex([...this.store.work.values()]);
-    for (const i of this.store.sessions.values()) {
-      if (i.kind !== 'worker' || !i.machineId || i.modelPinned || i.status === 'error') continue;
-      const mine = of.get(i.id);
-      if (!mine && !this.startingFor.has(i.id)) continue;
-      const h = holdsOf(i.id, mine ?? [], byId);
-      // The order requestsInHand gives the move itself: held and paused first, then served.
-      const hand = [...new Set([...[...new Set([...h.held, ...h.paused.keys()])].sort(), ...[...new Set(h.served)].sort()])].flatMap((id) => byId.get(id) ?? []);
-      const plan = this.modelPlan(i, hand, { live: this.sessions.sessions.get(i.id)?.live ?? false });
-      if (!plan) continue;
-      const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : undefined;
-      out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), ...(plan.owner ? { owner: plan.owner } : {}), ...(!plan.person && !plan.auto ? { reason: plan.why } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
+    const ctx = vaultContext();
+    this.poolsPassMemo = ctx && typeof ctx.vault.pools === 'function'
+      ? ctx.vault.pools({ usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, now: ctx.now, reservedFor: ctx.reservedFor })
+      : undefined;
+    this.agyForPassMemo = new Map();
+    try {
+      for (const i of this.store.sessions.values()) {
+        if (i.kind !== 'worker' || !i.machineId || i.modelPinned || i.status === 'error') continue;
+        const mine = of.get(i.id);
+        if (!mine && !this.startingFor.has(i.id)) continue;
+        const h = holdsOf(i.id, mine ?? [], byId);
+        // The order requestsInHand gives the move itself: held and paused first, then served.
+        const hand = [...new Set([...[...new Set([...h.held, ...h.paused.keys()])].sort(), ...[...new Set(h.served)].sort()])].flatMap((id) => byId.get(id) ?? []);
+        const plan = this.modelPlan(i, hand, { live: this.sessions.sessions.get(i.id)?.live ?? false });
+        if (!plan) continue;
+        const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : undefined;
+        out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), ...(plan.owner ? { owner: plan.owner } : {}), ...(!plan.person && !plan.auto ? { reason: plan.why } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
+      }
+    } finally {
+      this.poolsPassMemo = undefined;
+      this.agyForPassMemo = undefined;
     }
     this.dueMemo = { at: Date.now(), list: out };
     return out;
   }
   private dueMemo: { at: number; list: ModelMoveDue[] } | undefined;
+  private poolsPassMemo: ReturnType<NonNullable<ReturnType<typeof vaultContext>>['vault']['pools']> | undefined;
+  private agyForPassMemo: Map<string, { entry: { name: string } } | undefined> | undefined;
+
+  private cachedAgyFor(ctx: NonNullable<ReturnType<typeof vaultContext>>, pool: string | undefined): { entry: { name: string } } | undefined {
+    if (!this.agyForPassMemo) return ctx.vault.agyFor?.(pool);
+    const key = (pool ?? '').toLowerCase();
+    if (this.agyForPassMemo.has(key)) return this.agyForPassMemo.get(key);
+    const got = ctx.vault.agyFor?.(pool);
+    this.agyForPassMemo.set(key, got);
+    return got;
+  }
 
   /**
    * Why a message to a worker must wait for its process to restart on the FF Factory code its machine runs now (w1166,
@@ -4797,7 +4818,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
     const pool = (ownPool ? person : (ctx.poolOf?.(person) ?? person)).toLowerCase();
-    const list = ctx.vault.pools({ usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, now: ctx.now, reservedFor: ctx.reservedFor }).get(pool) ?? [];
+    const pools = this.poolsPassMemo ?? ctx.vault.pools({ usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, now: ctx.now, reservedFor: ctx.reservedFor });
+    const list = pools.get(pool) ?? [];
     if (!list.length) return { out: `${pool}'s pool has no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
@@ -4884,7 +4906,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
               const ctx = vaultContext();
               if (ctx) {
                 const pool = person ? (opts.ownPool ? person : (ctx.poolOf?.(person) ?? person)) : undefined;
-                const got = ctx.vault.agyFor?.(pool);
+                const got = this.cachedAgyFor(ctx, pool);
                 if (got) {
                   const q = this.agyQuota?.(got.entry.name, ctx.limits?.()?.resetOffsetHours);
                   if (q?.out) return { why: `Gemini is unavailable (${clip(`${got.entry.name}: ${q.out}`, 160)})` };
@@ -4971,11 +4993,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       got = ctx.vault.agyForPin?.(pin);
       whose = `config orchestrator.agySignIn (${pin})`;
     } else if (o.dispatcher) {
-      got = ctx.vault.agyFor?.(this.identity.systemPayer().userId);
+      got = this.cachedAgyFor(ctx, this.identity.systemPayer().userId);
       whose = "the system payer's pool";
     } else {
       const pool = o.person ? (o.ownPool ? o.person : (ctx.poolOf?.(o.person) ?? o.person)) : undefined;
-      got = ctx.vault.agyFor?.(pool);
+      got = this.cachedAgyFor(ctx, pool);
       whose = `${pool ?? 'nobody'}'s pool`;
     }
     if (!got) return { out: `no Antigravity sign-in in ${whose}` };

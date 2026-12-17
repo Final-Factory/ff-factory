@@ -4952,34 +4952,37 @@ const vaultLines = () => {
  * Each person's Claude token pool as the rules read it now, and the dispatcher's reserve on its pinned token (w739,
  * docs/vault.md section 4): system_status lines and the dashboard's warnings. Only names, last four characters and numbers.
  */
-function tokenReport(now = Date.now()): { lines: string[]; warnings: TokenWarning[] } {
+function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lines: string[]; warnings: TokenWarning[] } {
   const usageOfKey = (key: string) => usage.usageOf(key);
+  const warningsOnly = !!opts?.warningsOnly;
   // w8703: each agent with the model it runs on, and the model its next turn starts on when its person's default moves it.
-  const due = new Map(agents.modelMovesDue().map((d) => [d.sessionId, d.to]));
-  const agentsOn = (key: string) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => ({ title: s.title, model: s.activeModel ?? s.model, next: due.get(s.id) }));
+  const due = warningsOnly ? undefined : new Map(agents.modelMovesDue().map((d) => [d.sessionId, d.to]));
+  const agentsOn = (key: string) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => ({ title: s.title, model: s.activeModel ?? s.model, next: due?.get(s.id) }));
   const pools = vault.pools({ usageOf: (fp) => usageOfKey(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), now: () => now, reservedFor });
   const lines: string[] = [];
   const warnings: TokenWarning[] = [];
   for (const [person, list] of [...pools].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const each = list.map((t) => {
-      const on = agentsOnLine(agentsOn(`token:${t.entry.fingerprint}`));
-      return `${t.entry.name} …${t.entry.last4} ${poolLabel(t.view, t.priority)} (${t.view.shown}${t.view.weeklyResetsAt ? `; weekly resets ${clock(t.view.weeklyResetsAt)}` : ''}${on ? `; ${on}` : ''})`;
-    });
     const views = list.map((t) => t.view);
-    const kind = poolKind(views);
-    const next = firstFree(views);
     // Every person's orchestrator runs on their pool (w1078).
     const vaultOrch = true;
-    // The same words as the queue's reason and the banner (w747): "over its caps" only when every token is held, retired or used up.
-    const verdict =
-      kind === 'used-up'
-        ? `every token is used up: ${person}'s new work waits until ${clock(next)}${vaultOrch ? ' and their orchestrator is stopped' : ''}`
-        : kind === 'over'
-          ? `every token is at a limit: ${person}'s new work waits until ${clock(next)}${vaultOrch ? '; their orchestrator uses the pool up (the token with the most room)' : ''}`
-          : kind === 'slot-taken'
-            ? `no token is free for a new job right now (the ones that still work are busy with their one job): a new job starts when the running one finishes${next ? `, or when a limit lifts ${clock(next)}` : ''}`
-            : 'workers and agents served';
-    lines.push(`Claude token pool, ${person} (${list.length} token${list.length === 1 ? '' : 's'}, the one a new job gets is marked priority; caps ${poolLimits(cfg).sessionHold}% 5-hour / ${poolLimits(cfg).onePerWeekly}% one at a time / ${poolLimits(cfg).retireWeekly}% retired${ownCaps(list.map((t) => t.entry.name))}): ${each.join('; ')}. ${verdict}`);
+    if (!warningsOnly) {
+      const each = list.map((t) => {
+        const on = agentsOnLine(agentsOn(`token:${t.entry.fingerprint}`));
+        return `${t.entry.name} …${t.entry.last4} ${poolLabel(t.view, t.priority)} (${t.view.shown}${t.view.weeklyResetsAt ? `; weekly resets ${clock(t.view.weeklyResetsAt)}` : ''}${on ? `; ${on}` : ''})`;
+      });
+      const kind = poolKind(views);
+      const next = firstFree(views);
+      // The same words as the queue's reason and the banner (w747): "over its caps" only when every token is held, retired or used up.
+      const verdict =
+        kind === 'used-up'
+          ? `every token is used up: ${person}'s new work waits until ${clock(next)}${vaultOrch ? ' and their orchestrator is stopped' : ''}`
+          : kind === 'over'
+            ? `every token is at a limit: ${person}'s new work waits until ${clock(next)}${vaultOrch ? '; their orchestrator uses the pool up (the token with the most room)' : ''}`
+            : kind === 'slot-taken'
+              ? `no token is free for a new job right now (the ones that still work are busy with their one job): a new job starts when the running one finishes${next ? `, or when a limit lifts ${clock(next)}` : ''}`
+              : 'workers and agents served';
+      lines.push(`Claude token pool, ${person} (${list.length} token${list.length === 1 ? '' : 's'}, the one a new job gets is marked priority; caps ${poolLimits(cfg).sessionHold}% 5-hour / ${poolLimits(cfg).onePerWeekly}% one at a time / ${poolLimits(cfg).retireWeekly}% retired${ownCaps(list.map((t) => t.entry.name))}): ${each.join('; ')}. ${verdict}`);
+    }
     const banner = poolBanner(list.map((t) => ({ name: t.entry.name, last4: t.entry.last4, view: t.view })), 'your', vaultOrch);
     // For this person's own pages only (broadcast and appState filter on `person`): nobody else's top banner shows it.
     if (banner) warnings.push({ id: `pool:${person}`, kind: banner.kind, person, text: banner.text });
@@ -5021,7 +5024,7 @@ function ownCaps(names: readonly string[]): string {
 let tokenWarningsShown = '';
 /** The dashboard's token banners follow the meters and the sessions: refreshed on a timer, broadcast when they change. */
 function refreshTokenWarnings() {
-  const w = tokenReport().warnings;
+  const w = tokenReport(Date.now(), { warningsOnly: true }).warnings;
   const sig = JSON.stringify(w);
   if (sig === tokenWarningsShown) return;
   tokenWarningsShown = sig;
