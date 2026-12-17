@@ -71,7 +71,9 @@ test('w6906: worker.ts asks for helper tasks with the strict launch and the pers
   assert.match(fn, /devDriveEnsure\(host, ensureArgs, 'ensure', 'devdrive', 5 \* 60_000, true\)/, 'strict: a declined prompt is not logged as done');
   assert.match(fn, /helperAskDecision\(readHelperAsks\(host\), task, personRan \|\| elevated\(\)\)/);
   assert.match(fn, /noteHelperDeclined\(host, task, why\)/);
-  for (const t of ['ffsb-helper-grow', 'ffsb-helper-dedup', 'ffsb-helper-deduprepair', 'ffsb-helper-livedumps']) assert.match(src, new RegExp(`ensureHelperTask\\('${t}', [^\\n]*, personRan\\);`), t);
+  for (const t of ['ffsb-helper-grow', 'ffsb-helper-dedup', 'ffsb-helper-deduprepair']) assert.match(src, new RegExp(`ensureHelperTask\\('${t}', [^\\n]*, personRan\\);`), t);
+  assert.doesNotMatch(src, /ensureHelperTask\('ffsb-helper-livedumps'/, 'w9528: the prune task is no longer installed');
+  assert.match(src, /await retireLiveDumpFolder\(host, ensureArgs\(state\.maxGB\), personRan\);/, 'w9528: an update takes it away');
   assert.match(src, /const personRan = !o\.update \|\| !!process\.stdin\.isTTY;/, 'w6913: no install_helpers flavour');
 });
 
