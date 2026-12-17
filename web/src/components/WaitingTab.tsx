@@ -10,7 +10,7 @@ import { namesReporter, sourceLabel, untrustedLabel } from '../../../shared/work
 import { api } from '../api';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
 import { handUpCardOf } from '../../../shared/workState';
-import { attempt, focusWait, sessionsByIds, toast, useStore } from '../store';
+import { attempt, flushPendingClear, focusWait, sessionsByIds, toast, useStore } from '../store';
 import { fmtClock, fmtRelative, href, navigate } from '../util';
 import { LocalImages, Markdown } from './Markdown';
 import { DetailLine, Previews, QuestionCard, type CardSummary } from './QuestionCard';
@@ -431,6 +431,7 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
     const words = answersText(asks, answers);
     const left = asks.length > 1 && answers.length < asks.length ? asks.map((_, i) => i + 1).slice(answers.length) : [];
     const message = whom ? ownerAnswerMessage(w, words, forOwner!, left, own ? part : undefined) : answerMessage(w, words, own ? part : undefined);
+    await flushPendingClear(app.orchestratorId);
     const ok = await attempt(api.sendMessage(app.orchestratorId, message, undefined, files));
     if (ok === undefined) return false;
     toast(whom ? `Sent to your orchestrator: it records your answer on ${w.id} for ${whom}, who is told.` : `Sent to your orchestrator: it records the answer on ${w.id}.`);
@@ -511,6 +512,7 @@ export function AskWaitCard({ app, item, now, holds }: { app: AppState; item: As
   };
   const onAnswer = async (text: string, _answers: string[], files: string[]) => {
     const i = a.ask.options.findIndex((o) => o.label === text);
+    await flushPendingClear(sessionId);
     const ok = i >= 0 ? await attempt(api.answer(sessionId, a.seq, i, files)) : await attempt(api.sendMessage(sessionId, text, undefined, files, a.seq));
     if (ok === undefined) return false;
     toast('Sent to your orchestrator as your answer.');

@@ -162,6 +162,8 @@ export function moveBeforeOf(w: WorkItem, sessionId: string): MoveBefore {
 
 /** w2045: the most of a worker's after-merge report a merge-on-green gate keeps (a DONE report is rarely longer). */
 const MERGE_ON_GREEN_REPORT_CHARS = 12_000;
+/** A request's title as stored (fileNow), and as a repeat is compared with it (w9430). */
+const TITLE_CHARS = 120;
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
@@ -1219,6 +1221,9 @@ export class Orchestrators {
     h.info.personMessages = keep.length ? keep : undefined;
     h.info.forYou = keepMine.length ? keepMine : undefined;
     this.store.putSession(h.info);
+    // w9430: who cleared what, so an orchestrator's close_question on a [for you] message gone from the list can be traced.
+    const mineGone = mine.length - keepMine.length;
+    console.log(`bubble (w1546): ${sessionId} cleared ${gone - mineGone} person message(s) and ${mineGone} [for you] message(s)${mineGone ? ` (${mine.filter((m) => !keepMine.includes(m)).map((m) => m.seq).join(', ')})` : ''}`);
     return gone;
   }
 
@@ -1997,6 +2002,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       items: [...(was?.items ?? []), ...h.items],
       ...(h.line ? { line: h.line } : was?.line ? { line: was.line } : {}),
       to: to.map((r) => r.userId), filed: was?.filed ?? [],
+      ...(was?.filedItems?.length ? { filedItems: was.filedItems } : {}),
     };
     const what = h.items.length ? `${h.items.length} brief${h.items.length === 1 ? '' : 's'} with hand_up_requests` : `"${clip(h.line ?? '', 160)}"`;
     this.stamp(w, to.length ? `${HAND_UP_TAG} sent to ${to[0].displayName}'s orchestrator: worker ${worker} handed up ${what}; its DONE waits until they are filed or dropped (w2969)` : `worker ${worker} handed up ${what}, and its requester has no orchestrator to tell (w2969)`);
@@ -2123,6 +2129,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * the tool calls were 2.9 s of it. Each item still goes through file(), so every request_work guard holds: the chat's filing
    * budget, the person's limits, a repeat of an open request, a gated call held for the person's next message.
    */
+  /** w9430: the request fileNow last filed or found filed already (read right after a file() call by fileFollowUps). */
+  private lastFiled?: string;
+
   fileFollowUps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }): string {
     const owner = this.ownerOf(chat.info);
     if (!owner) throw new Error('only a person’s own orchestrator files work requests');
@@ -2144,8 +2153,24 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         out.push(`${n}. "${clip(i.title, 80)}": dropped already, not filed (w6581)`);
         continue;
       }
+      const had = h.filedItems?.find((f) => f.n === n);
+      if (had) {
+        const x = this.store.work.get(had.id);
+        out.push(`${n}. "${clip(i.title, 80)}": Already filed as ${had.id}${x ? ` (${x.status})` : ''} by an earlier file_follow_ups; not filed again (w9430).`);
+        continue;
+      }
       try {
-        out.push(`${n}. "${clip(i.title, 80)}": ${this.file(chat, { title: i.title, brief: i.brief, related_ids: [w.id], follow_up_of: w.id, ...(priority ? { priority } : {}) }, { followUp: true })}`);
+        this.lastFiled = undefined;
+        const said = this.file(chat, { title: i.title, brief: i.brief, related_ids: [w.id], follow_up_of: w.id, ...(priority ? { priority } : {}) }, { followUp: true });
+        out.push(`${n}. "${clip(i.title, 80)}": ${said}`);
+        // w9430: the request it became (new, or the open one it repeats), so a later call skips it whatever its title.
+        const made = this.lastFiled as string | undefined;
+        const now: WorkHandedUp = this.store.work.get(w.id)?.handedUp ?? h;
+        if (made && this.store.work.has(made) && !now.filedItems?.some((f) => f.n === n)) {
+          now.filedItems = [...(now.filedItems ?? []), { n, id: made }];
+          if (now !== h) h.filedItems = now.filedItems;
+          this.store.putWork(this.store.work.get(w.id) ?? w);
+        }
       } catch (e) {
         // a guard refused it (the filing budget, a limit, a gate): the rest would be refused the same way, so stop and say so
         out.push(`${n}. "${clip(i.title, 80)}": refused: ${e instanceof Error ? e.message : String(e)}`);
@@ -2978,7 +3003,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const human = mine.own;
     const cloneMachine = input.main_clone ? this.mainCloneMachine(owner, input.main_clone, human, mine.hint) : undefined;
     const cleanupMachine = input.disk_cleanup?.trim() ? this.machineIdOf('disk_cleanup', input.disk_cleanup) : undefined;
-    const repeat = repeatOf(this.store.work.values(), owner, title);
+    // w9430: compared as it is stored (clipped to TITLE_CHARS below): a longer title never matched its own earlier filing.
+    const repeat = repeatOf(this.store.work.values(), owner, clip(title, TITLE_CHARS));
     if (repeat) {
       this.stamp(repeat, `filed again by ${owner.displayName}'s orchestrator${human ? ' in their own turn' : ''}: ${firstLine(brief)}`);
       // Filed again in the person's own turn: they asked for it themselves now, which the destructive tools need.
@@ -2987,6 +3013,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (human) this.takeOver(repeat, owner, `${owner.displayName} filed it again`);
       this.store.putWork(repeat);
       if (confirmed) this.gatherForDispatcher(owner, updateNotice(repeat, owner, 'asked for it again in their own words'));
+      this.lastFiled = repeat.id;
       return `Already filed as ${repeat.id} (${repeat.status}); the new text is in its log. To change what it asks for, use update_work with a note${cloneMachine ? ` (and main_clone: "${cloneMachine}" for the main-clone grant)` : ''}.`;
     }
     // w7316: something its person decided against, held until their own words ask for it (override_decline); anyone else's, noted.
@@ -3032,7 +3059,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const priority = failurePriority(input.priority, failure);
     const w: WorkItem = {
       id,
-      title: clip(title, 120),
+      title: clip(title, TITLE_CHARS),
       brief: clip(brief, 8000),
       ...(input.constraints?.trim() ? { constraints: clip(input.constraints.trim(), 2000) } : {}),
       priority,
@@ -3074,6 +3101,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const overlap = `${w.overlaps.length ? ` Possible overlap: ${w.overlaps.slice(0, 3).map(overlapLine).join('; ')}. Tell ${owner.displayName}; the dispatcher decides.` : ''}${declinedLines.length && !mineDeclined.length ? ` ${declinedLines.join(' ')} Tell ${owner.displayName}.` : ''}`;
     const urgent = failure && priority !== (input.priority ?? 'normal') ? ` Filed urgent: it is a ${failure.kind} (${failure.why}); desyncs, crashes and hangs are urgent (w4810). Lower it with update_work only if it is not one.` : '';
     const relayed = !human && (chat.turnFrom ?? chat.lastFrom) === 'human' ? ` Filed as not ${owner.displayName}'s own ask${mine.hint} (w5507): the tools that need their ask refuse it until update_work with their words.` : '';
+    this.lastFiled = id;
     return `${relayed ? relayed.trim() + ' ' : ''}Filed ${id} with the dispatcher${w.report ? (w.report.asked === false ? `; marked ${w.report.kind}, but not asked by a person: a worker note, no report for people and no DONE gate (w5223; mark it from a turn of their own words)` : `; its result is a report (${w.report.kind}), which its worker files with file_report`) : ''}.${overlap} You get a [dispatch] message with its decision.${urgent}`;
   }
 
@@ -4090,9 +4118,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const openList = [...open, ...waiting].map((a) => a.seq).join(', ') || 'none open';
       const later = this.store.readTranscriptFrom(chat.info.id, seq);
       const ev = later.find((e) => e.seq === seq);
+      // w9430: a [for you] message of this chat that is not waiting any more was taken off the list already: they replied to
+      // it, or cleared it from the bubble over their message box (readPersonMessages), maybe after FF Factory listed it with
+      // their message. Nothing is left to close, so that is the answer, not an error.
       if (ev?.kind === 'assistant' && splitForYou(ev.text).forYou) {
         const replied = later.some((e) => e.kind === 'user' && e.from === 'human' && splitReply(e.text, NOTE_MARKS).quote?.seq === seq);
-        if (replied) throw new Error(`#${seq} is already closed by their reply (no close_question needed; open now: ${openList})`);
+        return `#${seq} is off your person's list, ${replied ? 'already closed by their reply' : 'already cleared by them from the bubble over their message box'}. Nothing to close (open now: ${openList}).`;
       }
       throw new Error(`#${seq} is not an open question or [for you] message of yours (${openList})`);
     }

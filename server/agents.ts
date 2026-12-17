@@ -11608,7 +11608,7 @@ A report is for a person who asked for one, and people want very few. File one w
         `File the follow-ups a worker handed up on a request ([follow-ups to file], w2969) in one call, each with its title and brief as the worker wrote it and related to that request, through request_work and its limits, except the filings limit: they have a budget of their own, ${FOLLOW_UP_FILINGS_PER_MESSAGE} between two messages of your person in any turn (w9350), so a standing decision to file them files a whole backlog at once. Only when your person asked for that next step or has a standing decision to file them; otherwise ask them first (w5222). With drop true it files nothing and drops them instead (w6581): when your person already decided against them or they are outdated, with reason quoting your person’s words or naming that fact; the request then no longer waits on them, and their card goes.`,
         {
           request: z.string().min(2).max(16).describe('The request they were handed up on, e.g. "w5196".'),
-          items: z.array(z.number().int().min(1)).max(10).optional().describe('Which, by their number in the message (default: all).'),
+          items: z.array(z.number().int().min(1)).max(100).optional().describe('Which, by their number in the message (default: all). A request can hold more than one hand-up’s worth (each takes 10, and they add up), so any subset goes in one call (w9430).'),
           priority: priority.optional().describe('For all of them; default normal.'),
           drop: z.boolean().optional().describe('Drop them instead of filing them (w6581); needs reason.'),
           reason: z.string().max(300).optional().describe('With drop: your person’s words, quoted, or the fact that makes them outdated.'),
