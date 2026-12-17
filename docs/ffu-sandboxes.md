@@ -1437,8 +1437,11 @@ reachable. Workers off that LAN build as they did before.
     `workerIntegrity: "low"`. Other OS accounts reaching the cache are left open too (lothsahn: "Let's just leave the
     security risk open for now."). The port rule names ports, not addresses: it refuses those ports on every host, a remote one too
     (a fenced worker cannot reach `example.com:4433` or `:4443`), and every loopback form (`127.0.0.1`, `0.0.0.0`, `::1`;
-    all three are in the live test). TCP Fast Open (`sendto` with `MSG_FASTOPEN`) connects without `connect(2)`;
-    the Linux live test sends it to a pool port and asserts it is refused.
+    all three are in the live test). TCP Fast Open (`sendto` with `MSG_FASTOPEN`) connects without `connect(2)`:
+    Landlock ABI 4+ only refuses it on kernels carrying the upstream fix `landlock: Fix TCP Fast Open connection bypass`
+    (backported to Ubuntu `resolute` in `linux 7.0.0-41.41`, LP: #2169641; unpatched kernels such as `7.0.0-38-generic`
+    let `tcp_sendmsg_fastopen()` bypass `LANDLOCK_ACCESS_NET_CONNECT_TCP`, w9588); the Linux live test sends
+    `MSG_FASTOPEN` to a pool port on both `127.0.0.1` and `::1` and asserts it is refused.
   - **Tests**: `server/w8066SccacheFence.test.ts`. The whole macOS profile is compiled by libsandbox on every Mac run (inside
     a fenced worker too; m3, 2026-12-03); the kernel's refusals run on CI's macOS runner (worker-update.yml), since a fenced
     worker cannot nest `sandbox-exec`, and on Linux where the kernel has ABI 4. The macOS live test connects to
