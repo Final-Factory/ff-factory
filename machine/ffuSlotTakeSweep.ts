@@ -30,7 +30,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { planCargoSweep } from '../server/cargoGraphSweep.ts';
+import { idleLeafDirs, planCargoSweep } from '../server/cargoGraphSweep.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, cargoTargetBusy, cargoTargetRunners, newestTopWrite, runsFromDir, type ProcLite } from '../server/installLeftovers.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { realDeps, type UnityPlatform } from './unity.ts';
@@ -146,12 +146,15 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   const incremental = path.join(target, 'debug', 'incremental');
   const incIdle = fs.existsSync(incremental) && (await newestTopWrite(incremental)) <= now - TAKE_SWEEP_SETTLE_MS;
   const incBytes = incIdle ? await sizeOf(incremental) : 0;
+  const leaf = await idleLeafDirs(target, TAKE_SWEEP_SETTLE_MS, now);
   let plan = await planCargoSweep(target, { keepHours: TAKE_SWEEP_KEEP_HOURS, settleMs: TAKE_SWEEP_SETTLE_MS, now, pinned });
   let narrowed = false;
   // w9564: under heavy multi-worker churn a 1 h window can keep 25-35 GB of units; narrow to 15 min when still over the slot cap.
   if (capBytes > 0) {
     const totalBytes = await sizeOf(target);
-    const after = totalBytes - plan.bytes - Math.max(0, incBytes - plan.incrementalBytes);
+    const inLeaf = plan.paths.filter((p) => leaf.paths.some((d) => within(p, d)));
+    const leafOverlap = inLeaf.length ? await sizesOf(inLeaf) : 0;
+    const after = totalBytes - plan.bytes - Math.max(0, incBytes - plan.incrementalBytes) - Math.max(0, leaf.bytes - leafOverlap);
     if (after > capBytes) {
       plan = await planCargoSweep(target, { keepHours: 0.25, settleMs: TAKE_SWEEP_SETTLE_MS, now, pinned });
       narrowed = true;
@@ -167,8 +170,15 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
     bytes = bytes - (await sizesOf(inDebugIncremental)) + incBytes;
     incText = `, debug/incremental ${gbs(incBytes)}`;
   }
+  let leafText = '';
+  if (leaf.paths.length) {
+    const inLeaf = paths.filter((p) => leaf.paths.some((d) => within(p, d)));
+    paths = [...paths.filter((p) => !leaf.paths.some((d) => within(p, d))), ...leaf.paths];
+    bytes = bytes - (await sizesOf(inLeaf)) + leaf.bytes;
+    leafText = `, examples/hot-reload ${gbs(leaf.bytes)}`;
+  }
   const planMs = clock() - t0;
-  const what = `${plan.units - plan.live} stale unit(s) of ${plan.units}, ${plan.objects} superseded object file(s)${incText}${narrowed ? ' (narrowed to 15 min over cap)' : ''}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
+  const what = `${plan.units - plan.live} stale unit(s) of ${plan.units}, ${plan.objects} superseded object file(s)${incText}${leafText}${narrowed ? ' (narrowed to 15 min over cap)' : ''}: ${paths.length} entr${paths.length === 1 ? 'y' : 'ies'}, ${gbs(bytes)}; plan ${planMs} ms`;
   if (!paths.length) return say(`nothing stale (${what})${blindNote}`);
   if (o.mode !== 'on') return say(`would take ${what}${blindNote}`, bytes, paths.length);
   const partial = (o.partialView ?? partialView)();
