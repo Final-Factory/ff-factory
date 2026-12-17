@@ -85,7 +85,8 @@ test('the Requests tab shows what each request is doing now, with counts per sta
   await expect(panel.getByTestId(`live-${queued}`)).toContainText('Queued');
   await expect(panel.getByTestId(`room-${queued}`)).toHaveCount(0);
   await expect(panel.getByTestId(`live-${blocked}`)).toContainText(`Blocked on ${queued} finishing`);
-  await expect(panel.getByTestId(`live-${fresh}`)).toContainText('Working', { timeout: 10_000 });
+  // w9482: a request the dispatcher has not decided yet is Queued, not Working.
+  await expect(panel.getByTestId(`live-${fresh}`)).toContainText('Queued', { timeout: 10_000 });
   await panel.getByTestId(`work-${blocked}`).getByRole('button', { name: new RegExp(`Blocked one ${tag}`) }).click();
   await expect(panel.getByTestId(`blocked-${blocked}`)).toContainText(`Blocked on ${queued} finishing: ${queued}'s table ${tag} (set by dispatcher`);
   await expect(panel.getByTestId(`live-${stalled}`)).toContainText('Stalled');

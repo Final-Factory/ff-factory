@@ -150,7 +150,7 @@ test('w643: decide_work block records a structured blocker; the request reads Bl
   const line = (await call(dispatcher().info, 'list_work', { state: 'blocked' })).text;
   assert.match(line, /^- w2 \[blocked\] Blocked on w1 reporting \(w1's timing table \(since 0 min ago, set by dispatcher\)\): "Speed up the nightly lab"/);
   assert.match((await call(dispatcher().info, 'list_work', { status: 'blocked' })).text, /^- w2 /);
-  assert.match((await call(dispatcher().info, 'list_work', {})).text, /Now: 1 working, 1 blocked\./, 'w1 is with the dispatcher; w2 blocked; nothing Queued');
+  assert.match((await call(dispatcher().info, 'list_work', {})).text, /Now: 1 queued, 1 blocked\./, 'w1 waits for the dispatcher to decide it: Queued, not Working (w9482); w2 blocked');
   await until("Lothsahn's orchestrator hears it is blocked", () => heard(chat(LOTH).info.id, '[dispatch] w2').some((e) => /blocked on w1 reporting \(w1's timing table\); it starts by itself when that clears/.test(e.text)));
 
   const watch = new BlockerWatch({ store, orchestrators: o });
@@ -385,7 +385,7 @@ test('w643: Queued only on a real capacity shortage: queue needs no room on a co
   const ok = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'queue', note: 'needs the M5, which is busy', needs: ['M5'] });
   assert.equal(ok.isError, false, ok.text);
   assert.deepEqual(store.work.get('w1')!.queuedFor?.needs, ['m5']);
-  assert.match((await call(dispatcher().info, 'list_work', { state: 'queued' })).text, /^- w1 \[queued\] Queued \(queued for capacity on m5: no computer that could take it has room\)/);
+  assert.match((await call(dispatcher().info, 'list_work', { state: 'queued' })).text, /^- w1 \[queued\] Queued \(queued for capacity on m5: no computer that could take it has room\)/m);
   // Any computer can take w2, and LothDesktop has room: refused.
   assert.equal((await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'queue', note: 'later' })).isError, true);
   // The M5 frees and nobody starts w1: after the grace it is flagged, once, to the dispatcher and in its log.

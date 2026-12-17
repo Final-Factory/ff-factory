@@ -5,7 +5,8 @@
 //
 // The three waits (w643, Lothsahn: "make sure you consistently apply all 3 states in all cases"): Waiting on input is a
 // PERSON who must act, and says on whom; Queued is capacity ONLY (no free machine, sandbox or agent slot), and a Queued
-// request while a computer that could take it has room is flagged; Blocked is a THING (another request, a deploy, a
+// request while a computer that could take it has room is flagged (w9482: one not decided yet, its [work request] in the
+// dispatcher's pile, is Queued too, for the dispatcher, unflagged); Blocked is a THING (another request, a deploy, a
 // machine, a usage limit, a lock, a time, CI) and names it. A worker between turns with its own work still going (a
 // background job such as CI, a check-in it set) is Working: it holds the request and comes back to it by itself.
 //
@@ -1104,6 +1105,24 @@ function queuedLive(w: WorkItem, f: WorkLiveFacts, wanted: readonly string[] | u
 }
 
 /**
+ * A request not decided yet (`new`), as Queued (w9482, lothsahn: "If they're queued why are they working in the dispatchers
+ * view?"): no worker, no sandbox, only its [work request] in the dispatcher's pile, so nothing works on it. It was Working
+ * since w643, and a backlog of ~150 FFU fixes the dispatcher worked through a few a turn showed as 150 Working beside ~19
+ * live workers. Its line says what it waits for: the dispatcher's decision, and the room a computer it could take has (an
+ * agent slot, a game sandbox; an FFU build slot when all of a computer's are held, ffuSlotsPass). No `roomOn`: the WRONG flag
+ * is for work the dispatcher queued beside room; one it has not decided turns Stalled past the bound (w2217) instead.
+ */
+function undecidedLive(w: WorkItem, f: WorkLiveFacts): WorkLive {
+  const head = `waiting for the dispatcher to decide it, since ${ago(w.updatedAt, f.now)}`;
+  const { kind, known, fits, unfit } = roomFor(w, f, undefined);
+  if (!known) return { state: 'queued', why: head };
+  const slot = kind === 'agent' ? 'an agent slot' : 'room';
+  if (fits.length) return { state: 'queued', why: `${head}; ${fits.join(', ')} ${fits.length > 1 ? 'have' : 'has'} ${slot} for it` };
+  const cannot = unfit.length ? `; ${unfit.map((u) => `${u.id} has ${slot} but cannot take it: ${u.why}`).join('; ')}` : '';
+  return { state: 'queued', why: `${head}; no computer that could take it has ${slot} now${cannot}` };
+}
+
+/**
  * A request's legs held for named computers (w1863, WorkItem.legs), as Queued, or undefined without one. Its own status is
  * another matter (active: its worker works elsewhere), so this is read before the states a worker's turn would give it.
  */
@@ -1387,9 +1406,12 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     if (f.dispatcherLimited) {
       const since = Date.parse(u?.since ?? w.updatedAt) || f.now;
       const mins = Math.round((f.now - since) / 60_000);
-      return { state: since && f.now - since >= UNDECIDED_BOUND_MS ? 'stalled' : 'working', why: `undecided for ${mins} min: ${f.dispatcherLimited} (w5921), so nothing decides it before then` };
+      // w9482: a usage limit is a thing it waits on (Blocked), not work going on.
+      return since && f.now - since >= UNDECIDED_BOUND_MS
+        ? { state: 'stalled', why: `undecided for ${mins} min: ${f.dispatcherLimited} (w5921), so nothing decides it before then` }
+        : { state: 'blocked', why: `undecided for ${mins} min: ${f.dispatcherLimited} (w5921), so nothing decides it before then`, waitsOn: ["the dispatcher's usage limit"] };
     }
-    return { state: 'working', why: `the dispatcher has it to decide, since ${ago(w.updatedAt, f.now)}` };
+    return undecidedLive(w, f);
   }
 
   // Queued: capacity only. With a computer that could take it free, that is wrong, and says so (w643).
