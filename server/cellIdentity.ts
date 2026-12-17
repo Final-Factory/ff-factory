@@ -93,6 +93,8 @@ function kindOf(pathname: string): 'internal' | 'machine' | 'person' {
   if (
     pathname === '/machine' ||
     pathname.startsWith('/machine/') ||
+    pathname === '/join' ||
+    pathname.startsWith('/join/') ||
     pathname === '/provider' ||
     pathname === '/api/intake/nightly' ||
     pathname === '/api/intake/ffbox'
