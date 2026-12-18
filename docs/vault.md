@@ -1180,8 +1180,8 @@ in the ledger and his orchestrator hears their reports.
 ```
 
 `claude-token` stays and is a pool of one. A `<name>` in `claude-tokens/` or `gemini-tokens/` is 1 to 16 of `a-z 0-9 . _ -`, starting with a letter or digit
-(upper case is read as lower). Each file is an entry `vault-<user>-<name>` (`claude-token` is `vault-<user>`); all of a person's Claude entries are
-their pool (section 4). Each file in `gemini-tokens/` is an Antigravity CLI sign-in (`kind: antigravity`) under the same `vault-<user>-<name>` scheme (using the next free number `<n>` that no Claude or Gemini entry holds, never colliding), with `<name>.meta` recording `type=gemini` and its grants (`share`, `roles`, `machines`; defaulting to `share=owner`, `roles=workers,standing`, `machines=*` if `.meta` is absent).
+(upper case is read as lower). Each file in `claude-tokens/` is an entry `vault-<user>-<name>` (`claude-token` is `vault-<user>`); all of a person's Claude entries are
+their pool (section 4). Each file in `gemini-tokens/` is an Antigravity CLI sign-in (`kind: antigravity`) named **`vault-<user>-gemini-<name>`** (w9741, e.g. `vault-ben-gemini-1` — separate from Claude slots so `claude-tokens/1` and `gemini-tokens/1` never collide), with `<name>.meta` recording `type=gemini` and its grants (`share`, `roles`, `machines`; defaulting to `share=owner`, `roles=workers,standing`, `machines=*` if `.meta` is absent). Renaming an Antigravity entry (`fffctl vault rename` or `fffctl vault put` matching its fingerprint) preserves its entry `id`, fingerprint, cell lending, and usage/spend calibration history, and automatically repoints `config.json`'s `orchestrator.agySignIn` when it named the old entry.
 
 **How the VM gets them: pushed in, not shared.** `sudo fff-vm vault-sync` (`deploy/vm/host/vault.sh`) sends each file
 over ssh's stdin to `fffctl vault put` in the VM, as the installer already sends the Claude and GitHub tokens
@@ -1259,14 +1259,15 @@ only they have a naming scheme the pool reads.
 
 Two host-side timers run the same read-from-VM copy (`vault_pull`, host-initiated over root-to-root ssh):
 
-- **Periodic copy (`fff-vm-vault-pull.timer`, w9697):** runs `fff-vm vault-pull-tick` every `VAULT_PULL_INTERVAL_SEC` seconds
+- **Periodic copy (`fff-vm-vault-pull.timer`, w9697, w9741):** runs `fff-vm vault-pull-tick` every `VAULT_PULL_INTERVAL_SEC` seconds
   (default **120 s**, `AccuracySec=10s`, so any Claude token, Antigravity/Gemini sign-in, or fine-grained GitHub token added
   or rotated in the portal reaches `/etc/fff-vm/secrets/people/<id>/...` within ~2 minutes; set `VAULT_PULL_INTERVAL_SEC=0`
   to disable). It skips quietly while the VM is off or in nightly maintenance, holds a non-blocking lock
   (`/run/fff-vm/vault-pull.lock`), and deduplicates conflict/failure alerts (`vault-pull-alert.sha`) so one problem alerts once.
   It **only pulls** — it never pushes to the VM, never overwrites a Claude/GitHub host file (host-file-wins on conflict stays),
-  and never resurrects an entry removed in the portal. The §12.3 security boundary is unchanged: the VM never writes host files
-  and never triggers commands on the host.
+  applies VM deletion tombstones (`fffctl vault export --deleted`) to remove matching host copies, and records each entry's
+  `disabled` state (`vault-disabled` and `vault-extra/<name>/meta`). The §12.3 security boundary is unchanged: the VM never
+  writes host files and never triggers commands on the host.
 - **Nightly copy (`fff-vm-nightly.timer`, 12:00 UTC):** `fff-vm nightly` runs `nightly_vault_copy` **first**, while the VM is
   up and before it drains the portal: every vault entry that exists in the VM and has no file on the host is copied to the host.
   It runs every night whether or not the VM restarts tonight (`NIGHTLY_MODE=off` skips the whole nightly). It never holds the
@@ -1279,16 +1280,20 @@ Two host-side timers run the same read-from-VM copy (`vault_pull`, host-initiate
 |---|---|
 | Claude, `vault-<person>` | `people/<person>/claude-token` |
 | Claude, `vault-<person>-<n>` (not `-github`) | `people/<person>/claude-tokens/<n>` |
-| Antigravity (Gemini), `vault-<person>-<n>` (not `-github`), owned by `<person>` (w9697) | `people/<person>/gemini-tokens/<n>`, with `type=gemini`, `kind=antigravity` and its grants in `<n>.meta` |
+| Antigravity (Gemini), `vault-<person>-gemini-<n>` owned by `<person>` (w9697, w9741) | `people/<person>/gemini-tokens/<n>`, with `type=gemini`, `kind=antigravity` and its grants in `<n>.meta` |
 | GitHub, `vault-<person>-github`, a fine-grained token | `people/<person>/github-token` |
-| anything else: an `env` entry (Max's `max-discord`), an ownerless Antigravity entry, a Settings-dialog entry, a classic `ghp_` token, a name that is none of the above | `vault-extra/<name>/value`, with its kind, variable and grants in `vault-extra/<name>/meta` |
+| any other personal entry owned by `<person>` (w9741): `share: owner` entries such as named GitHub tokens (`finalfactory-git-ben`), personal `env` entries, `gemini` API keys, classic `ghp_` tokens, or personal Claude/Antigravity sign-ins | `people/<person>/extras/<name>/value`, with its kind, variable, grants and `disabled` flag in `people/<person>/extras/<name>/meta` |
+| shared, ownerless, or build/release accounts: Max's `max-discord`, build/release credentials (`roles` containing `releases`, e.g. `lothsahn-steam` / `FFSTEAM_PASSWORD` even when `owner` names a person), shared `env`/`github`/`gemini` entries (`share: anyone`), or ownerless entries (`owner: -`) | `vault-extra/<name>/value`, with its kind, variable, grants and `disabled` flag in `vault-extra/<name>/meta` |
 
-*Why the others go to `vault-extra/` and not into `people/`:* `people/<id>/` is what `vault_sync` reads and pushes, and its
-file names can say only a person's Claude or GitHub token. An env entry has a variable, a share and machine grants that a
-file name cannot carry, and a classic GitHub token is what the sync refuses by design (section 11). `vault-extra/` is a
-backup only: the sync never reads it into a person's pool. When the VM lacks an entry that has a copy there (a rebuilt VM),
-`vault_restore_extras` puts it back with its grants (`fffctl vault put`); it only ever creates, and an entry the VM has is
-never changed from the host.
+*Why personal non-standard entries live in `people/<person>/extras/<name>/` and shared/build accounts stay in `vault-extra/` (w9741):*
+personal entries stay under `people/<person>/`, whatever their name, keeping their exact VM name and grants
+(`env`, `share`, `roles`, `machines`, `disabled`) in `meta` — e.g. `finalfactory-git-ben` under `people/ben/extras/finalfactory-git-ben/`.
+Shared or build/release accounts (such as `lothsahn-steam` with `FFSTEAM_PASSWORD`, `share=anyone`, `roles=releases`) stay in
+`vault-extra/` even when their `owner` field names a person. Legacy personal entries still in `vault-extra/` are migrated
+automatically into `people/<person>/extras/<name>/` (with the old `vault-extra/<name>/` copy removed once verified) on the
+next `vault-pull` or `vault-sync`, with no manual file moves and no duplicate entries. When the VM lacks an entry that has a
+copy in `people/<person>/extras/` or `vault-extra/` (a rebuilt VM), `vault_restore_extras` puts it back with its grants
+(`fffctl vault put`); it only ever creates, and an entry the VM has is never changed from the host.
 
 **What the VM lists is not trusted.** `fffctl vault export --manifest` lists each entry's name, kind, variable, owner,
 grants, fingerprint and last four characters, no value. The host checks every field against the pattern a vault entry can
@@ -1384,23 +1389,37 @@ and the host still has the old one in its file. The nightly then logs and alerts
 token back. To keep the new one, put it in the host file (`/etc/fff-vm/secrets/people/ben/claude-tokens/2`) and run
 `sudo fff-vm vault-sync`. `fffctl vault rotate` on a `vault-…` entry says this where it is done. **Antigravity sign-ins (`people/<id>/gemini-tokens/`, w9697):** `agy` refreshes its Google OAuth token in the VM automatically (`server/agyAccounts.ts` rotates the vault entry), so when the VM holds a newer bundle than the host file, `vault-pull` / `nightly_vault_copy` updates `people/<id>/gemini-tokens/<name>` from the VM (keeping the previous bundle as `<name>.prev`, ignored by `vault-sync`) with no conflict alert, so `vault-sync` never reverts a live refreshed OAuth token. An existing `<name>.meta` file is left untouched by `vault-pull`, so host-side grant edits (`share=anyone`, `roles`, `machines`) win on `vault-sync`. **Extras are the other way round:** they have no editor but the VM, so a changed value there replaces the host copy (the old one kept as `value.prev`) and the VM wins.
 
-### 12.5 Removing a token for good
+### 12.5 Removing or disabling a token for good (updated w9741)
 
-The host's files are the backup, and a name the last sync found a file for is remembered (`vault-synced`, beside the keys):
-an entry whose file is gone is a deletion, and an entry nobody has a file for is a new one.
+The host's files are the backup, and three small host-side state files beside the keys keep delete and disabled state in step:
+`vault-synced` (names the last sync found a file for), `vault-tombstones` (VM deletion records already applied on this host),
+and `vault-disabled` (names of `people/` entries disabled in the VM; `vault-extra/<name>/meta` carries `disabled=0|1`).
 
-- **A token with a host file** (made there, or copied by the nightly — including `people/<id>/gemini-tokens/<name>`): delete the file (and `<name>.meta` / `<name>.prev` if present), then `sudo fff-vm vault-sync`. The
-  entry leaves the VM, and a nightly in between does not bring the file back. Revoke the token (or Google sign-in) where it was made, too.
-- **Added in the VM and not copied yet** (the same day, before 12:00 UTC): `sudo fffctl vault remove vault-<person>-<n>`
-  in the VM. If it was copied, the line above.
-- **Removed in the VM / portal only:** the periodic `fff-vm-vault-pull.timer` never pushes to the VM, so it will **not**
-  resurrect a portal-removed entry. However, the next explicit `sudo fff-vm vault-sync` (or a rebuilt VM) restores it from the
-  host file — that is what the host backup is for. To remove an entry permanently, delete its host file and run
-  `sudo fff-vm vault-sync`.
-- **An extra:** `sudo fffctl vault remove <name>` in the VM, and `sudo rm -r /etc/fff-vm/secrets/vault-extra/<name>` on the
-  host (its value, `value.prev` and `meta`); otherwise the nightly copies it back or a rebuilt VM gets it back.
+- **Deleted in the portal (`DELETE /api/vault/<name>`) or in the VM (`sudo fffctl vault remove <name>`) (w9741):** `Vault.remove`
+  records a deletion tombstone in `data/vault.json` (`deleted[name] = { at, fingerprint, kind, owner? }`, metadata only, never a
+  value), cleared when that name is added or renamed back. On the next `fff-vm vault-pull` (the 2-minute timer, the nightly, or
+  the first step of `fff-vm vault-sync`), the host reads `fffctl vault export --deleted`, validates each record, and removes any
+  host copy (`people/<id>/...` or `vault-extra/<name>/`) whose fingerprint matches the tombstone, dropping the name from
+  `vault-synced` and `vault-disabled` and recording `(name, fingerprint, at)` in `vault-tombstones`. A deleted entry therefore
+  stays deleted across `fff-vm vault-sync` and across a VM rebuild. Two safeguards keep host edits safe:
+  - if the host file holds a **different** value (different fingerprint), it is kept and the next `vault-sync` pushes the new
+    token and clears the tombstone;
+  - each tombstone is applied once (tracked in `vault-tombstones`), so deliberately placing the same token back on the host later
+    is not undone by an older tombstone;
+  - a rebuilt VM has an empty `data/vault.json` with no tombstones, so `fff-vm vault-sync` still restores every remaining host
+    backup file.
+- **Deleted on the host (`people/<id>/...`):** delete the file (and `<name>.meta` / `<name>.prev` if present), then run
+  `sudo fff-vm vault-sync`. The entry leaves the VM, and a pull in between does not bring the file back. Revoke the token (or
+  Google sign-in) where it was made, too.
+- **Disabled in the portal (`PATCH /api/vault/<name> { disabled: true }`) or VM (`fffctl vault grant <name> --disable`) (w9741):**
+  `fffctl vault put` never flips an existing entry's `disabled` flag unless `--enable` or `--disable` is explicitly passed.
+  `vault-pull` records the VM's `disabled` state in `vault-disabled` (for `people/` entries) and `disabled=1` in
+  `vault-extra/<name>/meta` (updating `meta` even when the secret value is unchanged). `vault-sync` and `vault_restore_extras`
+  pass `--disable` for disabled entries, so a disabled entry stays disabled across `fff-vm vault-sync` and across a VM rebuild,
+  and re-enabling it in the portal clears the host disabled record on the next pull.
 - A host that has never run the sync with this change has no `vault-synced`: an entry with no file is then taken for a new
-  one and copied (the safe way round), until one sync has recorded the names.
+  one and copied (the safe way round), until one sync has recorded the names. A portal older than w9741 does not know
+  `export --deleted` and is skipped quietly without failing `vault-pull`.
 
 ### 12.6 Install (nothing runs until lothsahn does it)
 

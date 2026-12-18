@@ -40,9 +40,22 @@ interface VaultEntry extends VaultEntryMeta {
   keyId: string;
 }
 
+/**
+ * w9741: a deletion record kept in vault.json when a local entry is removed (DELETE /api/vault/<name> or fffctl vault remove).
+ * `fffctl vault export --deleted` lists these (metadata only, never values) so the FFBox host's vault-pull / vault-sync
+ * removes its matching host copy instead of resurrecting the deleted entry. Cleared when the name is added again.
+ */
+export interface VaultTombstone {
+  at: string;
+  fingerprint: string;
+  kind: VaultKind;
+  owner?: string;
+}
+
 interface VaultFile {
   version: 1;
   entries: VaultEntry[];
+  deleted?: Record<string, VaultTombstone>;
 }
 
 /** The systemd credential the portal's unit loads (deploy/vm/guest/units/fff-portal.service, LoadCredential). */
@@ -565,6 +578,8 @@ export interface AddInput {
   appOwners?: string[];
   installations?: number[];
   uninstallOthers?: boolean;
+  /** Whether the entry starts disabled (w9741: `fffctl vault put --disable` when restoring a disabled entry). */
+  disabled?: boolean;
 }
 
 export type UpdateInput = Partial<Pick<VaultEntryMeta, 'owner' | 'share' | 'roles' | 'machines' | 'disabled' | 'email' | 'appId' | 'appOwners' | 'installations' | 'uninstallOthers'>>;
@@ -621,6 +636,14 @@ function checkVault(v: unknown): string | undefined {
   if (f.version !== 1 || !Array.isArray(f.entries)) return 'not a version 1 vault';
   for (const e of f.entries) if (!e || typeof e.id !== 'string' || typeof e.name !== 'string' || !VAULT_KINDS.includes(e.kind) || !e.sealed || typeof e.keyId !== 'string') return 'an entry is malformed';
   for (const e of f.entries) if (e.fromHub !== undefined && (!e.fromHub || typeof e.fromHub.id !== 'string')) return 'an entry from the hub is malformed';
+  if (f.deleted !== undefined) {
+    const dc = checkObject(f.deleted);
+    if (dc) return 'deleted tombstones are malformed';
+    for (const [k, t] of Object.entries(f.deleted)) {
+      if (!NAME.test(k) || !t || typeof t !== 'object' || typeof t.at !== 'string' || typeof t.fingerprint !== 'string' || !VAULT_KINDS.includes(t.kind)) return 'a deletion tombstone is malformed';
+      if (t.owner !== undefined && typeof t.owner !== 'string') return 'a deletion tombstone is malformed';
+    }
+  }
   return undefined;
 }
 
@@ -712,6 +735,14 @@ export class Vault {
     return this.data.entries.map((e) => this.meta(e));
   }
 
+  /** w9741: deletion tombstones recorded when local entries were removed, keyed by entry name. */
+  deleted(): Record<string, VaultTombstone> {
+    this.reload();
+    const out: Record<string, VaultTombstone> = {};
+    for (const [k, t] of Object.entries(this.data.deleted ?? {})) out[k] = { ...t };
+    return out;
+  }
+
   private meta(e: VaultEntry): VaultEntryMeta {
     const { sealed: _s, keyId: _k, ...meta } = e;
     return { ...meta, roles: [...meta.roles], machines: [...meta.machines], ...(meta.fromHub ? { fromHub: { ...meta.fromHub } } : {}) };
@@ -783,8 +814,12 @@ export class Vault {
       const dup = this.data.entries.find((e) => e.fingerprint === fp);
       if (dup) throw new Error(`that value is already in the vault as ${dup.name}`);
       const at = this.now();
-      const meta: VaultEntryMeta = { id: randomBytes(4).toString('hex'), name: i.name, kind: i.kind, ...(i.env ? { env: i.env } : {}), ...(i.owner ? { owner: i.owner } : {}), ...(grant.email ? { email: grant.email } : {}), share, roles: grant.roles, machines: grant.machines, ...app, fingerprint: fp, last4: lastFourOf(i.kind, i.value), createdAt: at, updatedAt: at };
+      const meta: VaultEntryMeta = { id: randomBytes(4).toString('hex'), name: i.name, kind: i.kind, ...(i.env ? { env: i.env } : {}), ...(i.owner ? { owner: i.owner } : {}), ...(grant.email ? { email: grant.email } : {}), share, roles: grant.roles, machines: grant.machines, ...app, ...(i.disabled ? { disabled: true } : {}), fingerprint: fp, last4: lastFourOf(i.kind, i.value), createdAt: at, updatedAt: at };
       this.data.entries.push({ ...meta, sealed: seal(key!, meta, i.value), keyId: keyIdOf(key!) });
+      if (this.data.deleted?.[i.name]) {
+        delete this.data.deleted[i.name];
+        if (!Object.keys(this.data.deleted).length) delete this.data.deleted;
+      }
       return meta;
     }, true);
   }
@@ -834,6 +869,10 @@ export class Vault {
       const e = this.find(from);
       if (from !== to && this.data.entries.some((x) => x.name === to)) throw new Error(`a vault entry named ${to} exists`);
       Object.assign(e, { name: to, updatedAt: this.now() });
+      if (this.data.deleted?.[to]) {
+        delete this.data.deleted[to];
+        if (!Object.keys(this.data.deleted).length) delete this.data.deleted;
+      }
       return this.meta(e);
     }, false);
   }
@@ -843,6 +882,10 @@ export class Vault {
       const e = this.find(name);
       this.data.entries = this.data.entries.filter((x) => x.id !== e.id);
       for (const [s, id] of this.lastPick) if (id === e.id) this.lastPick.delete(s);
+      if (!e.fromHub) {
+        this.data.deleted ??= {};
+        this.data.deleted[e.name] = { at: this.now(), fingerprint: e.fingerprint, kind: e.kind, ...(e.owner ? { owner: e.owner } : {}) };
+      }
       return this.meta(e);
     }, false);
   }
