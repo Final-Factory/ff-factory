@@ -60,6 +60,7 @@ import { adoptSurvivors, longRunsRpcHandlers, longRunsSetting, type LongRunsDeps
 import { playerFenceFor, type PlayerFence } from './playerFence.ts';
 import { PauseSccache, endPid, samePathOn, sccacheProcs, type SccacheServer } from './pauseSccache.ts';
 import { daemonSccacheLayout, sccacheLayout } from '../server/agentSccache.ts';
+import { pinnedSccacheReadyOffLoop, type SccacheReady } from '../server/sccacheReadyClient.ts';
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
 import { moveSandboxSidecars } from './sandboxRename.ts';
@@ -9173,26 +9174,60 @@ async function runnerPowerShell(script: string): Promise<string> {
  * w7864: the compile cache's FF_* pairs (compileCacheEnv) from daemon.json's compileCache read now, kept 60 s so the runner
  * loops do not hash the sccache folder at every look; what daemon.json's compileCache holds that makes no sense is said once.
  * daemon.json unreadable: the startup config's. Empty (nothing to change) while no root is set or the sccache is not placed.
+ *
+ * w9764: the sccache check (pinnedSccacheReady: lstat, realpath and hashing under `<root>/tools`) is never run here. It is
+ * asked of `ready` (its own thread by default, server/sccacheReadyClient.ts), at most once a minute and one ask at a time;
+ * the caller gets the last pairs at once and the new ones once it answers. On BEAST's F: Dev Drive one realpath of it held
+ * the daemon's event loop 20-95 s (stall profiles 2026-12-18 07:53-08:35Z, through compileCacheBreaker's url/look). Until the
+ * first answer: no pairs (the agents and runners then build without the cache, as on a machine with none).
  */
-export function compileCacheEnvSource(cfg: DaemonConfig, real: boolean, log: (line: string) => void, now: () => number = Date.now): () => [string, string][] {
+export type CompileCacheEnvSource = (() => [string, string][]) & {
+  /** Tests: the ask in flight, if any, answered and folded in. */
+  settled: () => Promise<void>;
+};
+
+export function compileCacheEnvSource(
+  cfg: DaemonConfig,
+  real: boolean,
+  log: (line: string) => void,
+  now: () => number = Date.now,
+  ready: (root: string) => Promise<SccacheReady> = (root) => pinnedSccacheReadyOffLoop(root),
+): CompileCacheEnvSource {
   let at = -Infinity;
   let last: [string, string][] = [];
+  let asking: Promise<void> | undefined;
   const said = new Set<string>();
-  return () => {
-    if (!real || !cfg.root) return [];
-    if (now() - at < 60_000) return last;
+  const why = (w: string) => {
+    if (said.has(w)) return;
+    said.add(w);
+    log(`compile cache: ${w} (w7864)`);
+  };
+  const fold = (root: string, r: SccacheReady) => {
     const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
     const raw = file ? file.compileCache : cfg.compileCache;
-    last = compileCacheEnv(cfg.root, raw, process.platform, {
-      why: (w) => {
-        if (said.has(w)) return;
-        said.add(w);
-        log(`compile cache: ${w} (w7864)`);
-      },
-    });
-    at = now();
-    return last;
+    last = compileCacheEnv(root, raw, process.platform, { ready: () => r, why });
   };
+  const src = (() => {
+    const root = cfg.root;
+    if (!real || !root) return [];
+    if (!asking && now() - at >= 60_000) {
+      at = now();
+      asking = ready(root)
+        .catch((e: unknown) => ({ ok: false, why: `its check failed (${(e as Error)?.message ?? e})` }))
+        .then((r) => fold(root, r))
+        .catch((e: unknown) => why(`the pairs could not be made: ${(e as Error)?.message ?? e}`))
+        .finally(() => {
+          // the minute counts from the answer: a check that took long is not asked again at once
+          at = now();
+          asking = undefined;
+        });
+    }
+    return last;
+  }) as CompileCacheEnvSource;
+  src.settled = async () => {
+    await asking;
+  };
+  return src;
 }
 
 /** w7864: daemon.json compileCache.cargoEnv (compileCacheCargoEnv: its default when absent or bad), read live and kept 60 s. */

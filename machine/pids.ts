@@ -165,6 +165,13 @@ export function sweepAnchorTmp(file: string, alive: (pid: number) => boolean = p
   return removed;
 }
 
+/** What a save writes now: the anchor's boot, the uptime and the time, and a suspect verdict of this boot. */
+function anchorText(a: NonNullable<typeof anchor>, uptimeS: number, now: number): string {
+  const suspect = a.suspect && a.suspect.boot === a.boot ? { suspect: a.suspect } : {};
+  return JSON.stringify({ boot: a.boot, uptime: uptimeS, at: new Date(now).toISOString(), ...suspect });
+}
+
+/** The daemon start's save (initBootAnchor), on the event loop: once per start, before anything else waits on it. */
 function save(uptimeS: number, now = Date.now()) {
   if (!anchor?.file) return;
   const tmp = `${anchor.file}.${process.pid}.tmp`;
@@ -174,8 +181,7 @@ function save(uptimeS: number, now = Date.now()) {
     fs.mkdirSync(path.dirname(anchor.file), { recursive: true });
     const fd = fs.openSync(tmp, 'w');
     try {
-      const suspect = anchor.suspect && anchor.suspect.boot === anchor.boot ? { suspect: anchor.suspect } : {};
-      fs.writeSync(fd, JSON.stringify({ boot: anchor.boot, uptime: uptimeS, at: new Date(now).toISOString(), ...suspect }));
+      fs.writeSync(fd, anchorText(anchor, uptimeS, now));
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -192,6 +198,50 @@ function save(uptimeS: number, now = Date.now()) {
   }
 }
 
+/** The save running now (saveLater), and the newest one asked for while it ran. */
+let saving: Promise<void> | undefined;
+let saveNext: { a: NonNullable<typeof anchor>; file: string; text: string; uptimeS: number } | undefined;
+
+/**
+ * w9764: the minute's save, off the event loop (fs.promises: the same temp file, fsync and rename as save). On BEAST's F: Dev
+ * Drive the synchronous one's close held the daemon's event loop 9.7 s (daemon.log stall profile, 2026-12-18). One at a time;
+ * asks while one runs are folded into one save of the newest anchor after it.
+ */
+function saveLater(uptimeS: number, now: number) {
+  if (!anchor?.file) return;
+  saveNext = { a: anchor, file: anchor.file, text: anchorText(anchor, uptimeS, now), uptimeS };
+  if (saving) return;
+  saving = (async () => {
+    while (saveNext) {
+      const { a, file, text, uptimeS: up } = saveNext;
+      saveNext = undefined;
+      const tmp = `${file}.${process.pid}.tmp`;
+      try {
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        const fh = await fs.promises.open(tmp, 'w');
+        try {
+          await fh.writeFile(text);
+          await fh.sync();
+        } finally {
+          await fh.close();
+        }
+        await fs.promises.rename(tmp, file);
+        if (a.savedUptime < up) a.savedUptime = up;
+      } catch {
+        // the anchor in memory still holds for this process
+        await fs.promises.unlink(tmp).catch(() => {}); // w8850: a save that failed leaves no temp file behind
+      }
+    }
+  })().finally(() => {
+    saving = undefined;
+  });
+}
+
+/** The minute's saves asked for so far, written (tests; w9764). */
+export async function bootAnchorSaved(): Promise<void> {
+  while (saving) await saving;
+}
+
 /** This boot's anchor, folding in the moment's rawBootMs (undefined without initBootAnchor). Saved once a minute or when it moves. */
 export function bootedAtMs(now = Date.now(), uptimeS = os.uptime()): number | undefined {
   if (!anchor) return undefined;
@@ -201,7 +251,7 @@ export function bootedAtMs(now = Date.now(), uptimeS = os.uptime()): number | un
     anchor.boot = raw;
     anchor.suspect = undefined; // an earlier raw boot than the suspect one: that one is no longer the anchor
   }
-  if (moved || uptimeS - anchor.savedUptime >= 60) save(uptimeS, now);
+  if (moved || (uptimeS - anchor.savedUptime >= 60 && !saving)) saveLater(uptimeS, now);
   return anchor.boot;
 }
 

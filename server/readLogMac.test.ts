@@ -104,6 +104,7 @@ test('w7024: the daemon speaks to the root helper over its socket: allowlist, wo
   say(c, { event: 'read', root: 0, rootAt: 0, pid: 102, image: '/bin/cat', path: '/Users/me/Documents/a' });
   say(c, { event: 'stat', fileEvents: 9, procEvents: 3, tracked: 2, reported: 2, dropped: 0, overflow: 0, lost: 4 });
   await until(() => lines.some((l) => /Endpoint Security lost/.test(l)));
+  await r.flushed();
   const file = fs.readFileSync(path.join(appDir, 'logs', 'read-log-2026-11-29.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(file[0], { t: now.toISOString(), session: 'sess-1', sandbox: 'agent5', pid: 101, image: '/usr/bin/git', path: '/Users/me/.ssh/id_ed25519' });
   assert.ok(lines.includes('read log: sess-1 (agent5): git read /Users/me/.ssh/id_ed25519, outside the work folder and not on the allowlist (warn only: nothing was refused)'), lines.join('\n'));

@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerFence } from '../machine/playerFence.ts';
 import { REGULAR_READ_CAP } from './fsLink.ts';
 import { CacheBreaker, BREAKER_CONNECT_MS, BREAKER_EVERY_MS, BREAKER_FAILS, BREAKER_TOTAL_MS, healthAnswers, listening, realBreakerDeps } from '../machine/compileCacheBreaker.ts';
-import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, cargoHomeRemap, cargoHomeRemapVar, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv, slotBasedirs } from '../machine/compileCache.ts';
+import { addrPairs, addrText, slotServerAddr, type SlotServerAddr, COMPILE_CACHE_CARGO_ENV_VAR, COMPILE_CACHE_CI_CARGO_ENV, COMPILE_CACHE_CI_CARGO_NAMES, CARGO_HOME_REMAP_VAR, cargoHomeRemap, cargoHomeRemapVar, ciCargoEnv, COMPILE_CACHE_ENV, COMPILE_CACHE_KEY_PREFIX, REMOTE_TRIPPED_FILE, LOCAL_ONLY_CONF, SLOT_CONF_FILE, remoteConf, writeConfFile, slotCacheSize, writableDir, SLOT_SCCACHE_NAMES, cargoVarUnhashed, compileCacheCargoEnv, slotLocalPairs, compileCacheEnv, COMPILE_CACHE_DEFAULT_GB, compileCacheLines, compileCacheSetting, probeCacheServer, slotCacheEnv, slotPortsText, slotServerOk, startSccacheServer, stopSccacheServer, stopSlotServer, withRunnerPort, type CompileCacheLinesInput, type SlotCacheEnv, slotBasedirs } from '../machine/compileCache.ts';
 import { POOL_BASE, POOL_SPAN, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotServerTag, type PortRegistry } from '../machine/compileCachePorts.ts';
 import { compileCacheEnvSource, type DaemonConfig } from '../machine/daemon.ts';
 import { cacheLines, envLines, realFfuSlotDeps, slotCheckout, slotDir, stopCacheServers, type FfuSlotDeps } from '../machine/ffuSlots.ts';
@@ -18,7 +18,8 @@ import { RUNNER_CACHE_FILE, RUNNER_CACHE_NAMES, RunnerCacheFiles, insideRoot, ru
 import { SHARED_SEED_DIRS, WORKER_CACHE_CHILDREN, sharedLockRel } from '../machine/sharedLockPaths.ts';
 import { DAEMON_CHOICE_KEYS } from '../shared/machineConfig.ts';
 import { FEATURE_KEYS, NON_FEATURE_KEYS } from '../shared/machineBaseline.ts';
-import { sccacheLayout } from './agentSccache.ts';
+import { pinnedSccacheReady, sccacheLayout } from './agentSccache.ts';
+import { pinnedSccacheReadyOffLoop, stopSccacheThreadForTests } from './sccacheReadyClient.ts';
 import { tmpDir } from './testTmp.ts';
 import { reservePort } from './testPorts.ts';
 
@@ -951,15 +952,17 @@ test('the config key is a per-machine choice, in the machine config and out of t
   assert.equal(cfg.compileCache?.gb, 5);
 });
 
-test('the daemon reads daemon.json live, once a minute, and says a bad value once', () => {
+test('the daemon reads daemon.json live, once a minute, and says a bad value once', async () => {
   const root = tmpDir('w7864-daemon-');
   const file = path.join(root, 'daemon.json');
   fs.writeFileSync(file, JSON.stringify({ compileCache: { gb: 3 } }));
   const logs: string[] = [];
   let now = 1_000_000;
   const cfg = { root, configFile: file } as DaemonConfig;
-  // no sccache placed under this root: nothing to change
+  // no sccache placed under this root: nothing to change. The check runs on its own thread (w9764): nothing until it answers
   const src = compileCacheEnvSource(cfg, true, (l) => logs.push(l), () => now);
+  assert.deepEqual(src(), []);
+  await src.settled();
   assert.deepEqual(src(), []);
   assert.match(logs.join('\n'), /compile cache: no sccache: none there/);
   assert.deepEqual(compileCacheEnvSource(cfg, false, () => {}, () => now)(), [], 'a test daemon changes nothing');
@@ -967,14 +970,85 @@ test('the daemon reads daemon.json live, once a minute, and says a bad value onc
   // off clears whatever is placed, and a bad url is named
   fs.writeFileSync(file, JSON.stringify({ compileCache: { off: true } }));
   assert.deepEqual(src(), [], 'kept for a minute');
+  await src.settled();
+  assert.deepEqual(src(), [], 'still kept: nothing was asked within the minute');
   now += 61_000;
+  src();
+  await src.settled();
   assert.deepEqual(src(), COMPILE_CACHE_ENV.map((k) => [k, '']));
   fs.writeFileSync(file, JSON.stringify({ compileCache: { off: true, url: 'x y' } }));
   now += 61_000;
   src();
+  await src.settled();
   now += 61_000;
   src();
+  await src.settled();
   assert.equal(logs.filter((l) => /url "x y"/.test(l)).length, 1, 'said once');
+});
+
+test('w9764: the sccache check never holds the caller: the last pairs at once, one ask at a time, at most one a minute from its answer', async () => {
+  const root = tmpDir('w9764-src-');
+  const cfg = { root } as DaemonConfig;
+  let now = 1_000_000;
+  const asks: Array<(r: { ok: boolean; why: string }) => void> = [];
+  const ready = (r: string) => {
+    assert.equal(r, root);
+    return new Promise<{ ok: boolean; why: string }>((res) => asks.push(res));
+  };
+  const logs: string[] = [];
+  const src = compileCacheEnvSource(cfg, true, (l) => logs.push(l), () => now, ready);
+  assert.deepEqual(src(), [], 'no answer yet: no pairs, and the call returns');
+  assert.equal(asks.length, 1);
+  // the drive is slow (BEAST's F:, 95 s): every call meanwhile returns at once and asks nothing more
+  for (let i = 0; i < 5; i++) {
+    now += 30_000;
+    assert.deepEqual(src(), []);
+  }
+  assert.equal(asks.length, 1, 'one ask in flight, however long it takes');
+  asks[0]({ ok: true, why: 'stamped' });
+  await src.settled();
+  const l = sccacheLayout(root, process.platform);
+  assert.deepEqual(src(), [['FF_SCCACHE', l.exe], ['FF_COMPILE_CACHE_DIR', l.cache], ['FF_COMPILE_CACHE_GB', String(COMPILE_CACHE_DEFAULT_GB)], ['FF_COMPILE_CACHE_URL', '']], 'the answer is used at once');
+  assert.equal(asks.length, 1, 'the minute counts from the answer, not from the ask');
+  now += 59_000;
+  src();
+  assert.equal(asks.length, 1);
+  now += 1_000;
+  const before = src();
+  assert.equal(asks.length, 2, 'asked again a minute after the answer');
+  assert.equal(before.length, 4, 'the last pairs are given while it is asked');
+  asks[1]({ ok: false, why: 'none there' });
+  await src.settled();
+  assert.deepEqual(src(), [], 'a copy gone: no pairs');
+  assert.match(logs.join('\n'), /no sccache: none there/);
+});
+
+test('w9764: a sccache check that fails is a no, said once, and never throws into the caller', async () => {
+  const logs: string[] = [];
+  let now = 0;
+  const src = compileCacheEnvSource({ root: tmpDir('w9764-fail-') } as DaemonConfig, true, (l) => logs.push(l), () => now, () => Promise.reject(new Error('EIO')));
+  assert.deepEqual(src(), []);
+  await src.settled();
+  now += 61_000;
+  src();
+  await src.settled();
+  assert.deepEqual(src(), []);
+  assert.equal(logs.filter((l) => /its check failed \(EIO\)/.test(l)).length, 1, logs.join('\n'));
+});
+
+test('w9764: pinnedSccacheReady off the event loop answers as it does on it, and a thread that died is started again', async () => {
+  const root = tmpDir('w9764-thread-');
+  assert.deepEqual(await pinnedSccacheReadyOffLoop(root), pinnedSccacheReady(root));
+  assert.deepEqual(await pinnedSccacheReadyOffLoop(root, 'win32', 'mips'), pinnedSccacheReady(root, 'win32', 'mips'));
+  // the event loop runs while the thread checks: a timer set after the ask fires before its answer is awaited
+  let ticked = false;
+  const asked = pinnedSccacheReadyOffLoop(root);
+  setImmediate(() => (ticked = true));
+  await asked;
+  await new Promise((r) => setImmediate(r));
+  assert.ok(ticked);
+  await stopSccacheThreadForTests();
+  assert.deepEqual(await pinnedSccacheReadyOffLoop(root), { ok: false, why: 'none there' }, 'a new thread after the old one stopped');
 });
 
 const PAIRS: [string, string][] = [['FF_SCCACHE', '/home/b/ffw/tools/sccache-0.20.1/sccache'], ['FF_COMPILE_CACHE_DIR', '/home/b/ffw/cache/sccache'], ['FF_COMPILE_CACHE_GB', '10'], ['FF_COMPILE_CACHE_URL', '']];

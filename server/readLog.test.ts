@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createInterface as readlineOf } from 'node:readline';
-import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, ReadLog, folderOf, helperEnv, readAllowFor, readAllowLinux, readAllowRules, readAllowWin, readAllowedFor, readLogInstance, readLogModeOf, serviceOfRoot, socketDirProblem } from '../machine/readLog.ts';
+import { READ_LOG_LINES_A_DAY, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, READ_LOG_MAX_BYTES, ReadLog, folderOf, helperEnv, readAllowFor, readAllowLinux, readAllowRules, readAllowWin, readAllowedFor, readLogInstance, readLogModeOf, serviceOfRoot, socketDirProblem } from '../machine/readLog.ts';
 import { csHelper } from '../machine/workerCaps.ts';
 
 const ENV = { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', ProgramData: 'C:\\ProgramData' };
@@ -119,6 +119,7 @@ test('w6599: the daemon writes no line for a read readAllowedFor allows, and fla
   f.say({ event: 'read', root: 100, rootAt: 1000, pid: 101, image: 'C:\\x\\bash.exe', path: 'C:\\SteamCMD\\rg.exe' });
   f.say({ event: 'read', root: 100, rootAt: 1000, pid: 101, image: 'C:\\x\\bash.exe', path: 'C:\\SteamCMD\\token' });
   await flush();
+  await r.flushed();
   const file = fs.readFileSync(path.join(appDir, 'logs', 'read-log-2026-12-01.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(file.map((e) => e.path), ['C:\\SteamCMD\\token']);
   assert.ok(lines.some((l) => l.includes('read C:\\SteamCMD\\token')) && !lines.some((l) => l.includes('rg.exe')));
@@ -199,6 +200,7 @@ test('w6599: the daemon sends the allowlist and the live hosts, writes each read
   f.say({ event: 'stat', fileEvents: 10, procEvents: 1, tracked: 3, reported: 0, dropped: 0, overflow: 2, lost: 0 });
   await flush();
   assert.ok(lines.includes("read log: 0 reads over the helper's cap, 2 events over a process's waiting cap and 0 events ETW lost in the last minute (not in the file)"));
+  await r.flushed();
   const file = fs.readFileSync(path.join(appDir, 'logs', 'read-log-2026-11-27.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(file.length, 4);
   assert.deepEqual(Object.keys(file[0]).sort(), ['image', 'path', 'pid', 'sandbox', 'session', 't'], 'paths and the reading process only');
@@ -310,6 +312,7 @@ test('w6599: the real ETW helper reports a file a host\'s child opens outside th
     const line = lines.find((l) => l.includes(outside))!;
     assert.match(line, /^read log: test-session: cmd\.exe read /i);
     const file = fs.readdirSync(path.join(appDir, 'logs')).find((n) => n.startsWith('read-log-'))!;
+    await r.flushed();
     const rows = fs.readFileSync(path.join(appDir, 'logs', file), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { path: string });
     assert.ok(!rows.some((x) => x.path.toLowerCase() === inside.toLowerCase()), 'a file under the root is not reported');
   } finally {
@@ -387,6 +390,7 @@ test('w7351: a worker\'s orphan names its own session; reads past the cap are co
   assert.ok(lines.some((l) => l.startsWith('read log: a Low worker process: a.exe read E:\\x\\y.txt')), lines.join('\n'));
   assert.ok(lines.some((l) => l.startsWith('read log: sess-7 (agent3): b.exe read G:\\x\\y.txt')), lines.join('\n'));
   assert.ok(lines.some((l) => /^read log: 5000 reads past the helper's minute cap, counted by folder in .*read-log-2026-11-30\.jsonl \("over" lines\)$/.test(l)), lines.join('\n'));
+  await r.flushed();
   const file = fs.readFileSync(path.join(appDir, 'logs', 'read-log-2026-11-30.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(file.map((e) => e.session), ['sess-7', 'sess-gone', null, 'sess-7', 'sess-7']);
   assert.deepEqual(file[4], { t: '2026-11-30T18:00:00.000Z', session: 'sess-7', sandbox: 'agent3', image: 'C:\\x\\rg.exe', over: { dir: 'C:\\Windows\\WinSxS', n: 5000, sample: 'C:\\Windows\\WinSxS\\a.dll' } });
@@ -681,6 +685,7 @@ test('w7025: on Linux the daemon speaks to the root unit over its socket: the al
   await flush();
   assert.ok(lines.some((l) => l.includes(`running (the root helper, ${LINUX_READ_LOG_UNIT})`)), lines.join('\n'));
   assert.ok(lines.includes('read log: sess-1 (agent1): cat read /home/ben/.ssh/id_ed25519, outside the work folder and not on the allowlist (warn only: nothing was refused)'), lines.join('\n'));
+  await r.flushed();
   const file = JSON.parse(fs.readFileSync(path.join(appDir, 'logs', 'read-log-2026-11-29.jsonl'), 'utf8').trim());
   assert.deepEqual(file, { t: '2026-11-29T12:00:00.000Z', session: 'sess-1', sandbox: 'agent1', pid: 101, image: '/usr/bin/cat', path: '/home/ben/.ssh/id_ed25519' });
   // the unit restarted (an update): tried again in a minute
@@ -843,4 +848,26 @@ test('w7367: the daemon takes its service from root.json, and its helper instanc
   lines = say({ rootJson: { service: 'com.fffactory.agent' } });
   assert.deepEqual(seen.splice(0), [LINUX_READ_LOG_SOCKET]);
   assert.ok(lines.some((l) => l.includes('"com.fffactory.agent" has no read log instance')), lines.join('\n'));
+});
+
+test('w9764: the read log writes its lines off the event loop, in order, and stops at the day file\'s cap', async (t) => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  t.after(() => fs.rmSync(appDir, { recursive: true, force: true }));
+  const day = new Date('2026-12-18T08:00:00Z');
+  const r = new ReadLog({ appDir, root: '/w', mode: 'warn', platform: 'linux', hosts: () => [], log: () => {}, now: () => day });
+  const w = r as unknown as { rollDay(t: Date): void; append(t: Date, entry: string): void };
+  const file = path.join(appDir, 'logs', 'read-log-2026-12-18.jsonl');
+  w.rollDay(day);
+  for (let i = 0; i < 50; i++) w.append(day, JSON.stringify({ i }));
+  assert.equal(fs.existsSync(file), false, 'nothing is written on the caller\'s turn');
+  await r.flushed();
+  assert.deepEqual(fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l).i), Array.from({ length: 50 }, (_, i) => i));
+  // a day file already at the cap (a daemon restarted that day): its size is read on the chain, and no line is added
+  const day2 = new Date('2026-12-19T08:00:00Z');
+  const file2 = path.join(appDir, 'logs', 'read-log-2026-12-19.jsonl');
+  fs.writeFileSync(file2, Buffer.alloc(READ_LOG_MAX_BYTES, 0x20));
+  w.rollDay(day2);
+  w.append(day2, '{"late":1}');
+  await r.flushed();
+  assert.equal(fs.statSync(file2).size, READ_LOG_MAX_BYTES);
 });
