@@ -1684,6 +1684,35 @@ export function removeFenceProblem(p: string, root: string, o: { home: string; d
   return undefined;
 }
 
+/**
+ * w9768: why this process cannot delete `p` itself, or undefined. A sandbox worker's write fence (Seatbelt, w5333) refuses
+ * writes to other workers' folders and to a sibling ParrelSync clone, which `folders` judges DELETE all the same: on m5 a
+ * worker's `remove` of sandboxes/slot2_clone_0/Library (25.3 GB) and seven dead tmp/ffa-* folders failed EPERM on each
+ * (w3133, 2026-12-18). access(W_OK) does not ask the fence, so a real write answers: a probe folder made and removed in
+ * the folder to delete (its entries are unlinked from it), or in its parent for a file. The probe changes nothing a verdict
+ * reads when it is refused, and the folder goes next when it is not.
+ */
+export function fenceRefusesRemove(p: string): string | undefined {
+  let dir = p;
+  try {
+    if (!fs.lstatSync(p).isDirectory()) dir = path.dirname(p);
+  } catch {
+    return undefined;
+  }
+  try {
+    fs.rmdirSync(fs.mkdtempSync(path.join(dir, '.ff-leftovers-probe-')));
+    return undefined;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'EPERM' || code === 'EACCES' ? code : undefined;
+  }
+}
+
+/** w9768: the KEEP line for a DELETE row this worker's fence cannot write: the daemon's pass takes it, not this worker. */
+export function fenceRefusedWhy(code: string): string {
+  return `this worker cannot write here (${code}: the worker write fence, or a folder made read-only), so nothing was touched; the FF Factory daemon runs outside the fence and its own clean-up pass removes such a leftover by the same rules (hourly; on a disk clean-up request of this machine, mcp__machine__machine_cleanup runs that pass now) (w9768)`;
+}
+
 export async function removeFolders(
   args: string[],
   facts: CleanupFacts | undefined,
@@ -1747,6 +1776,11 @@ export async function removeFolders(
     const fenceAgain = removeFenceProblem(p, root, { home, daemonDir: o.daemonDir, cwd });
     if (again.verdict !== 'delete' || fenceAgain) {
       no(a, `${fenceAgain ?? again.why} (seen on the second look, just before the delete)`);
+      continue;
+    }
+    const denied = fenceRefusesRemove(p);
+    if (denied) {
+      no(a, fenceRefusedWhy(denied));
       continue;
     }
     const freeBefore = apfs ? await volume(path.dirname(p)) : undefined;

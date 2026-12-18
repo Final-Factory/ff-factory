@@ -2299,26 +2299,41 @@ export async function planInstallLeftovers(o: {
 
   // w9542/w9544: stale ParrelSync clones (<slot>_clone_<N>/Library) beside managed sandboxes.
   // Targets Library/ specifically (99.5% of disk space; zero junctions to parent sandbox) and verifies linkOnPath.
+  // w9768: measured as `ff-leftovers folders` measures it (judgeParrelClonePath): the Library's own writes and Temp's, not the
+  // clone's top (its Assets, Packages, ProjectSettings and FMODProject links into the live sandbox). Every clone it keeps is
+  // listed with the reason: m5's slot2_clone_0/Library (25.3 GB, 22 days unwritten) was DELETE in `ff-leftovers folders`
+  // and absent from every daemon pass, with no line saying why.
   if (s.deadLeftoversMode !== 'off' && o.scope !== 'sandboxes') {
     const managed = new Set(o.sandboxes.map((sb) => norm(sb)));
     const parents = [...new Set(o.sandboxes.map((sb) => path.dirname(sb)))];
+    const idleMs = s.parrelSyncCloneDays * DAY;
     for (const parent of parents) {
       if (!within(parent, root)) continue;
       for (const e of await children(parent)) {
         if (!e.isDirectory() || e.isSymbolicLink()) continue;
         const p = path.join(parent, e.name);
         if (managed.has(norm(p)) || !within(p, root) || !isParrelSyncClone(p)) continue;
-        if (fs.existsSync(path.join(p, '.git'))) continue;
         const lib = path.join(p, 'Library');
         if (!fs.existsSync(lib) || isLink(lib) || items.has(lib)) continue;
-        if (neverDelete(lib, o.guard)) continue;
-        if (!o.procs) continue;
-        if (runsFromDir(p, p, await expandedProcs(), await places())) continue;
-        if (await linkOnPath(root, lib, true)) continue;
-        const lockSt = fs.statSync(path.join(p, 'Temp', 'UnityLockfile'), { throwIfNoEntry: false });
-        if (lockSt && lockSt.mtimeMs > now - s.parrelSyncCloneDays * DAY) continue;
-        const newest = Math.max(await newestTopWrite(p), await newestTopWrite(lib));
-        if (!newest || newest > now - s.parrelSyncCloneDays * DAY) continue;
+        const keep = (why: string) => listed.set(lib, `a ParrelSync clone's Library (${e.name}/Library) kept: ${why} (w9768)`);
+        if (fs.existsSync(path.join(p, '.git'))) { keep('the clone holds a .git (a checkout of its own, not a ParrelSync link set)'); continue; }
+        const no = neverDelete(lib, o.guard);
+        if (no) { keep(`the guard keeps it (${no})`); continue; }
+        if (!o.procs) { keep('the running processes could not be read'); continue; }
+        const runs = runsFromDir(p, p, await expandedProcs(), await places());
+        if (runs) { keep(runs); continue; }
+        const held = await procMentioning(p);
+        if (held) { keep(`a running process names it (pid ${held.pid}: ${held.cmd.slice(0, 120)})`); continue; }
+        // POSIX: rm unlinks a link inside without following it, so only the Library's own path is checked; Windows walks it.
+        const link = await linkOnPath(root, lib, process.platform === 'win32');
+        if (link) { keep(link); continue; }
+        // An editor killed or crashed leaves Temp/UnityLockfile behind: a lock whose Temp was not written for the idle days is
+        // not an open editor (judgeParrelClonePath reads it the same way).
+        const tempLast = fs.existsSync(path.join(p, 'Temp', 'UnityLockfile')) ? await newestTopWrite(path.join(p, 'Temp')) : 0;
+        if (tempLast > now - idleMs) { keep(`an editor or batchmode build has it open (Temp/UnityLockfile, Temp written ${agoText(now - tempLast)} ago)`); continue; }
+        const newest = await newestTopWrite(lib);
+        if (!newest) { keep('its write times could not be read'); continue; }
+        if (newest > now - idleMs) { keep(`its Library was written ${agoText(now - newest)} ago, within ${s.parrelSyncCloneDays} days`); continue; }
         const why = `a stale ParrelSync clone's Library (${e.name}/Library) untouched for ${agoText(now - newest)} with no running editor (w9542/w9544)`;
         if (s.deadLeftoversMode === 'warn') listed.set(lib, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
         else items.set(lib, { path: lib, rule: 'parrelsync-clone', why, base: parent });
