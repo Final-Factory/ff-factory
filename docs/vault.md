@@ -1282,17 +1282,17 @@ Two host-side timers run the same read-from-VM copy (`vault_pull`, host-initiate
 | Claude, `vault-<person>-<n>` (not `-github`) | `people/<person>/claude-tokens/<n>` |
 | Antigravity (Gemini), `vault-<person>-<n>` (not `-github`), owned by `<person>` (w9697) | `people/<person>/gemini-tokens/<n>`, with `type=gemini`, `kind=antigravity` and its grants in `<n>.meta` |
 | GitHub, `vault-<person>-github`, a fine-grained token | `people/<person>/github-token` |
-| any other entry owned by `<person>` (w9741): named GitHub tokens (`finalfactory-git-ben`), personal `env` entries (`lothsahn-steam`, `FFSTEAM_PASSWORD`), `gemini` API keys, classic `ghp_` tokens, non-standard names | `people/<person>/extras/<name>/value`, with its kind, variable, grants and `disabled` flag in `people/<person>/extras/<name>/meta` |
-| ownerless / shared entries only (`owner: -`): Max's `max-discord`, an ownerless Antigravity entry | `vault-extra/<name>/value`, with its kind, variable, grants and `disabled` flag in `vault-extra/<name>/meta` |
+| any other personal entry owned by `<person>` (w9741): `share: owner` entries such as named GitHub tokens (`finalfactory-git-ben`), personal `env` entries, `gemini` API keys, classic `ghp_` tokens, or personal Claude/Antigravity sign-ins | `people/<person>/extras/<name>/value`, with its kind, variable, grants and `disabled` flag in `people/<person>/extras/<name>/meta` |
+| shared, ownerless, or build/release accounts: Max's `max-discord`, build/release credentials (`roles` containing `releases`, e.g. `lothsahn-steam` / `FFSTEAM_PASSWORD` even when `owner` names a person), shared `env`/`github`/`gemini` entries (`share: anyone`), or ownerless entries (`owner: -`) | `vault-extra/<name>/value`, with its kind, variable, grants and `disabled` flag in `vault-extra/<name>/meta` |
 
-*Why owned non-standard entries live in `people/<person>/extras/<name>/` and ownerless entries in `vault-extra/` (w9741):*
-every entry tied to a person stays under `people/<person>/`, whatever its kind or name, keeping its exact VM name and grants
-(`env`, `share`, `roles`, `machines`, `disabled`) in `meta` — e.g. `finalfactory-git-ben` under `people/ben/extras/finalfactory-git-ben/`
-and `lothsahn-steam` (`FFSTEAM_PASSWORD`, `share=anyone`, `roles=releases`) under `people/lothsahn/extras/lothsahn-steam/`.
-`vault-extra/` holds only shared/ownerless entries. Legacy owned entries still in `vault-extra/` are migrated automatically
-into `people/<person>/extras/<name>/` (with the old `vault-extra/<name>/` copy removed once verified) on the next `vault-pull`
-or `vault-sync`, with no manual file moves and no duplicate entries. When the VM lacks an entry that has a copy in
-`people/<person>/extras/` or `vault-extra/` (a rebuilt VM), `vault_restore_extras` puts it back with its grants
+*Why personal non-standard entries live in `people/<person>/extras/<name>/` and shared/build accounts stay in `vault-extra/` (w9741):*
+personal entries stay under `people/<person>/`, whatever their name, keeping their exact VM name and grants
+(`env`, `share`, `roles`, `machines`, `disabled`) in `meta` — e.g. `finalfactory-git-ben` under `people/ben/extras/finalfactory-git-ben/`.
+Shared or build/release accounts (such as `lothsahn-steam` with `FFSTEAM_PASSWORD`, `share=anyone`, `roles=releases`) stay in
+`vault-extra/` even when their `owner` field names a person. Legacy personal entries still in `vault-extra/` are migrated
+automatically into `people/<person>/extras/<name>/` (with the old `vault-extra/<name>/` copy removed once verified) on the
+next `vault-pull` or `vault-sync`, with no manual file moves and no duplicate entries. When the VM lacks an entry that has a
+copy in `people/<person>/extras/` or `vault-extra/` (a rebuilt VM), `vault_restore_extras` puts it back with its grants
 (`fffctl vault put`); it only ever creates, and an entry the VM has is never changed from the host.
 
 **What the VM lists is not trusted.** `fffctl vault export --manifest` lists each entry's name, kind, variable, owner,

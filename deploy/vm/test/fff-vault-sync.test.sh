@@ -500,9 +500,9 @@ vm_add vault-ben-gemini gemini ben "$gem" "" owner workers,standing '*'
 out=$(standalone); secret=$out; noleak "$b1" "$b2" "$steam" "$gem"
 printf '%s' "$out" | matches 'not shaped like a vault entry' && fail "releases/gemini: still refused: $out"
 [ "$(names)" = "lothsahn-steam vault-ben-1 vault-ben-gemini" ] || fail "releases/gemini: the vault holds $(names), not the steam and gemini entries without vault-ben-2: $out"
-[ "$(cat "$(people_file lothsahn/extras/lothsahn-steam/value)")" = "$steam" ] && [ "$(cat "$(people_file ben/extras/vault-ben-gemini/value)")" = "$gem" ] || fail "releases/gemini: not copied to people/<owner>/extras/"
-[ ! -e "$X/lothsahn-steam" ] && [ ! -e "$X/vault-ben-gemini" ] || fail "releases/gemini: owned entries should not be in vault-extra"
-[ "$(cat "$(people_file lothsahn/extras/lothsahn-steam/meta)")" = "$(printf 'kind=env\nenv=FFSTEAM_PASSWORD\nowner=lothsahn\nshare=anyone\nroles=releases\nmachines=beast,lothdesktop\ndisabled=0')" ] || fail "releases: meta: $(cat "$(people_file lothsahn/extras/lothsahn-steam/meta)")"
+[ "$(cat "$X/lothsahn-steam/value")" = "$steam" ] && [ ! -e "$(people_file lothsahn/extras/lothsahn-steam)" ] || fail "releases: lothsahn-steam (build account) should stay in vault-extra"
+[ "$(cat "$(people_file ben/extras/vault-ben-gemini/value)")" = "$gem" ] && [ ! -e "$X/vault-ben-gemini" ] || fail "gemini: personal vault-ben-gemini should go under people/ben/extras/"
+[ "$(cat "$X/lothsahn-steam/meta")" = "$(printf 'kind=env\nenv=FFSTEAM_PASSWORD\nowner=lothsahn\nshare=anyone\nroles=releases\nmachines=beast,lothdesktop\ndisabled=0')" ] || fail "releases: meta: $(cat "$X/lothsahn-steam/meta")"
 printf '%s' "$out" | matches -F 'removed vault-ben-2' || fail "releases/gemini: the deleted entry was not removed: $out"
 # recovery: a rebuilt VM gets both back, the role and the kind kept
 rm -f "$FAKE/vault/lothsahn-steam" "$FAKE/values/lothsahn-steam" "$FAKE/meta/lothsahn-steam" "$FAKE/vault/vault-ben-gemini" "$FAKE/values/vault-ben-gemini" "$FAKE/meta/vault-ben-gemini"
@@ -869,8 +869,9 @@ out=$(FAKE_NO_DELETED=1 standalone)
 [ -f "$FAKE/vault/vault-ben-1" ] || fail "w9741: older portal without --deleted failed sync: $out"
 ok "w9741: disabled entries (people/ and people/extras/) stay disabled across sync and VM rebuild, re-enabling sticks, malformed tombstones skipped, older portals compatible"
 
-# 3) Personal entries live under people/<id>/extras/<name>/ and legacy vault-extra/ copies (finalfactory-git-ben, lothsahn-steam)
-#    auto-migrate without creating duplicates; vault-extra/ keeps only shared/ownerless entries (max-discord).
+# 3) Personal entries live under people/<id>/extras/<name>/ and legacy vault-extra/ copies (finalfactory-git-ben)
+#    auto-migrate without creating duplicates; shared/build accounts (lothsahn-steam, max-discord) stay in vault-extra/
+#    even when owner names a person.
 fresh
 X=$T/etc/secrets/vault-extra
 gh_ben="github_pat_$(rnd 40)"; steam_pw=$(rnd 30); disc=$(rnd 40)
@@ -882,36 +883,36 @@ printf '%s\n' "$steam_pw" >"$X/lothsahn-steam/value"
 printf 'kind=env\nenv=FFSTEAM_PASSWORD\nowner=lothsahn\nshare=anyone\nroles=releases\nmachines=beast,lothdesktop\ndisabled=0\n' >"$X/lothsahn-steam/meta"
 printf '%s\n' "$disc" >"$X/max-discord/value"
 printf 'kind=env\nenv=FFDISCORD_APP_TOKEN\nowner=-\nshare=anyone\nroles=workers\nmachines=lothdesktop\ndisabled=0\n' >"$X/max-discord/meta"
-# Case A: live VM with all three entries -> vault-pull auto-migrates finalfactory-git-ben & lothsahn-steam, keeps max-discord in vault-extra/.
+# Case A: live VM with all three entries -> vault-pull auto-migrates finalfactory-git-ben; lothsahn-steam (shared build account) and max-discord stay in vault-extra/.
 vm_add finalfactory-git-ben github ben "$gh_ben" "" owner workers,standing '*' 0
 vm_add lothsahn-steam env lothsahn "$steam_pw" FFSTEAM_PASSWORD anyone releases beast,lothdesktop 0
 vm_add max-discord env "" "$disc" FFDISCORD_APP_TOKEN anyone workers lothdesktop 0
 out=$(pull); secret=$out; noleak "$gh_ben" "$steam_pw" "$disc"
 [ -f "$(people_file ben/extras/finalfactory-git-ben/value)" ] && [ ! -e "$X/finalfactory-git-ben" ] || fail "w9741 migrate pull: finalfactory-git-ben not migrated: $out"
-[ -f "$(people_file lothsahn/extras/lothsahn-steam/value)" ] && [ ! -e "$X/lothsahn-steam" ] || fail "w9741 migrate pull: lothsahn-steam not migrated: $out"
+[ -f "$X/lothsahn-steam/value" ] && [ ! -e "$(people_file lothsahn/extras/lothsahn-steam)" ] || fail "w9741 migrate pull: build account lothsahn-steam must stay in vault-extra: $out"
 [ -f "$X/max-discord/value" ] || fail "w9741 migrate pull: ownerless max-discord should remain in vault-extra"
 modeis "$(people_file ben/extras/finalfactory-git-ben/value)" 600 || fail "w9741 migrate: value not 0600"
-modeis "$(people_file lothsahn/extras/lothsahn-steam)" 700 || fail "w9741 migrate: folder not 0700"
+modeis "$(people_file ben/extras/finalfactory-git-ben)" 700 || fail "w9741 migrate: folder not 0700"
 printf '%s' "$out" | matches -F 'migrated finalfactory-git-ben' || fail "w9741 migrate: finalfactory-git-ben migration not logged: $out"
-printf '%s' "$out" | matches -F 'migrated lothsahn-steam' || fail "w9741 migrate: lothsahn-steam migration not logged: $out"
 # Sync makes no duplicates and leaves all three intact.
 out=$(standalone); secret=$out
 [ "$(names)" = "finalfactory-git-ben lothsahn-steam max-discord" ] || fail "w9741 migrate sync: $(names): $out"
-# Rebuilt VM restores all three from their new locations with exact grants (including FFSTEAM_PASSWORD, releases, share=anyone).
+# Rebuilt VM restores all three from their locations with exact grants (including FFSTEAM_PASSWORD, releases, share=anyone).
 rm -rf "$FAKE/vault" "$FAKE/values" "$FAKE/meta" "$FAKE/deleted"; mkdir -p "$FAKE/vault" "$FAKE/values" "$FAKE/meta" "$FAKE/deleted"
 out=$(standalone); secret=$out; noleak "$gh_ben" "$steam_pw" "$disc"
 [ "$(names)" = "finalfactory-git-ben lothsahn-steam max-discord" ] || fail "w9741 migrate rebuild: $(names): $out"
 [ "$(cat "$FAKE/meta/lothsahn-steam")" = "env|FFSTEAM_PASSWORD|lothsahn|anyone|releases|beast,lothdesktop|0" ] || fail "w9741 rebuild lothsahn-steam meta: $(cat "$FAKE/meta/lothsahn-steam")"
 [ "$(cat "$FAKE/meta/finalfactory-git-ben")" = "github||ben|owner|workers,standing|*|0" ] || fail "w9741 rebuild finalfactory-git-ben meta: $(cat "$FAKE/meta/finalfactory-git-ben")"
-# Case B: rebuilt VM BEFORE vault-pull migrated a legacy vault-extra/ entry -> vault_restore_extras auto-migrates and restores without duplicates.
-rm -rf "$(people_file ben/extras)" "$(people_file lothsahn/extras)" "$FAKE/vault" "$FAKE/values" "$FAKE/meta" "$FAKE/deleted"
-mkdir -p "$FAKE/vault" "$FAKE/values" "$FAKE/meta" "$FAKE/deleted" "$X/lothsahn-steam"
-printf '%s\n' "$steam_pw" >"$X/lothsahn-steam/value"
-printf 'kind=env\nenv=FFSTEAM_PASSWORD\nowner=lothsahn\nshare=anyone\nroles=releases\nmachines=beast,lothdesktop\ndisabled=0\n' >"$X/lothsahn-steam/meta"
-out=$(standalone); secret=$out; noleak "$steam_pw" "$disc"
-[ -f "$(people_file lothsahn/extras/lothsahn-steam/value)" ] && [ ! -e "$X/lothsahn-steam" ] || fail "w9741 migrate rebuild-first: lothsahn-steam not migrated: $out"
-[ "$(names)" = "lothsahn-steam max-discord" ] || fail "w9741 migrate rebuild-first: $(names): $out"
-ok "w9741: personal entries (finalfactory-git-ben, lothsahn-steam) live under people/<id>/extras/<name>/ and auto-migrate from vault-extra/ without duplicates; ownerless entries stay in vault-extra/"
+# Case B: rebuilt VM BEFORE vault-pull migrated a legacy personal vault-extra/ entry -> vault_restore_extras auto-migrates finalfactory-git-ben and leaves lothsahn-steam in vault-extra/.
+rm -rf "$(people_file ben/extras)" "$FAKE/vault" "$FAKE/values" "$FAKE/meta" "$FAKE/deleted"
+mkdir -p "$FAKE/vault" "$FAKE/values" "$FAKE/meta" "$FAKE/deleted" "$X/finalfactory-git-ben"
+printf '%s\n' "$gh_ben" >"$X/finalfactory-git-ben/value"
+printf 'kind=github\nenv=-\nowner=ben\nshare=owner\nroles=workers,standing\nmachines=*\ndisabled=0\n' >"$X/finalfactory-git-ben/meta"
+out=$(standalone); secret=$out; noleak "$gh_ben" "$steam_pw" "$disc"
+[ -f "$(people_file ben/extras/finalfactory-git-ben/value)" ] && [ ! -e "$X/finalfactory-git-ben" ] || fail "w9741 migrate rebuild-first: finalfactory-git-ben not migrated: $out"
+[ -f "$X/lothsahn-steam/value" ] && [ ! -e "$(people_file lothsahn/extras/lothsahn-steam)" ] || fail "w9741 migrate rebuild-first: lothsahn-steam must stay in vault-extra: $out"
+[ "$(names)" = "finalfactory-git-ben lothsahn-steam max-discord" ] || fail "w9741 migrate rebuild-first: $(names): $out"
+ok "w9741: personal entries (finalfactory-git-ben) live under people/<id>/extras/<name>/ and auto-migrate from vault-extra/; shared/build accounts (lothsahn-steam, max-discord) stay in vault-extra/"
 
 # ---------------------------------------------------------------- w749: the nightly's copy is in fff-vm, before the VM stops
 awk '/^cmd_nightly\(\) \{/ {n = 1} n && /nightly_vault_copy$/ {c = NR} n && /prepare-shutdown/ {p = NR} END {exit !(c && p && c < p)}' "$H/fff-vm" || fail "fff-vm nightly does not copy the vault entries before it drains and stops the VM"

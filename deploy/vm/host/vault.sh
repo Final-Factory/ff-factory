@@ -15,9 +15,11 @@
 #                                                        in <name>.meta (type=gemini, kind=antigravity, share, roles, machines)
 #   /etc/fff-vm/secrets/people/<user id>/github-token    one fine-grained GitHub token (github_pat_...)
 #   /etc/fff-vm/secrets/people/<user id>/extras/<name>/{value,meta}
-#                                                        any other entry owned by <user id> (w9741: named GitHub tokens like
-#                                                        finalfactory-git-ben, personal env entries like lothsahn-steam,
-#                                                        gemini API keys, classic GitHub tokens): keeps its VM name and grants
+#                                                        any other personal entry owned by <user id> (w9741: named GitHub
+#                                                        tokens like finalfactory-git-ben, personal env entries with
+#                                                        share=owner, gemini API keys, classic GitHub tokens): keeps its VM
+#                                                        name and grants. Shared or build/release accounts (e.g. lothsahn-steam,
+#                                                        roles=releases or share=anyone env entries) stay in vault-extra/.
 #   /etc/fff-vm/secrets/vault.key                        the spare copy of the VM's vault key (kept in step with it)
 # Each value goes into the VM only over ssh's stdin, to `fffctl vault put`, and is never on a command line, in a log or in
 # the VM's daily backup (fff-backup leaves data/vault.json out; this host is where a rebuilt VM gets them back from).
@@ -30,9 +32,10 @@
 
 VAULT_PEOPLE=$FFF_VM_ETC/secrets/people
 VAULT_KEY_COPY=$FFF_VM_ETC/secrets/vault.key
-# What vault_pull keeps beside the people's files (docs/vault.md, section 12): shared / ownerless entries only
-# (Max's Discord token, ownerless Antigravity sign-ins), one folder per entry: value (0600), meta (its kind and grants).
-# Owned entries live under $VAULT_PEOPLE/<owner>/extras/<name>/ (w9741), and any legacy owned copy here is auto-migrated.
+# What vault_pull keeps beside the people's files (docs/vault.md, section 12): shared, ownerless, and build/release entries
+# (Max's Discord token, lothsahn-steam, ownerless Antigravity sign-ins), one folder per entry: value (0600), meta (its kind
+# and grants). Personal owned entries live under $VAULT_PEOPLE/<owner>/extras/<name>/ (w9741), and legacy personal copies here
+# are auto-migrated.
 VAULT_EXTRA=$FFF_VM_ETC/secrets/vault-extra
 # The names the last sync found a file for: an entry in the VM with no file is one whose file was removed here (to be removed in
 # the VM) when its name is on this list, and one added in the VM (to be copied here) when it is not.
@@ -195,12 +198,25 @@ vault_write_gemini_meta() {
   mv -f "$meta" "${1}.meta"
 }
 
-# vault_target NAME KIND OWNER: the file on this host that holds a VM entry: the person's claude-token, claude-tokens/<n>,
-# gemini-tokens/<name> or github-token (the names vault_sync makes), else "person-extra:<people/<owner>/extras/<name>>" for
-# any other entry owned by a person (w9741), else "extra" (ownerless, kept in $VAULT_EXTRA). The owner's folder is the one
-# that exists whatever its case. NAME, KIND and OWNER have been checked by the caller.
+# vault_is_personal_extra KIND OWNER SHARE ROLES: whether a non-standard entry belongs under people/<owner>/extras/
+# (personal to one person) vs $VAULT_EXTRA/ (shared or build/release account, even when owner names a person, w9741).
+# Build/release credentials (roles containing releases) and shared env/github/gemini entries (share=anyone) stay in vault-extra/.
+vault_is_personal_extra() {
+  local kind=$1 owner=$2 share=${3:-owner} roles=${4:-workers,standing}
+  [ "$owner" != - ] && [[ "$owner" =~ ^[A-Za-z0-9._-]{1,30}$ ]] || return 1
+  [[ ",$roles," == *,releases,* ]] && return 1
+  if [ "$share" = owner ]; then return 0; fi
+  case "$kind" in claude | antigravity) return 0 ;; esac
+  return 1
+}
+
+# vault_target NAME KIND OWNER [SHARE [ROLES]]: the file on this host that holds a VM entry: the person's claude-token,
+# claude-tokens/<n>, gemini-tokens/<name> or github-token (the names vault_sync makes), else
+# "person-extra:<people/<owner>/extras/<name>>" for personal entries owned by a person (w9741), else "extra" (shared,
+# ownerless, or build/release accounts like lothsahn-steam, kept in $VAULT_EXTRA). The owner's folder is the one that exists
+# whatever its case. NAME, KIND and OWNER have been checked by the caller.
 vault_target() {
-  local name=$1 kind=$2 owner=$3 lower slot d
+  local name=$1 kind=$2 owner=$3 share=${4:-owner} roles=${5:-workers,standing} lower slot d
   if [ "$owner" != - ] && [[ "$owner" =~ ^[A-Za-z0-9._-]{1,30}$ ]]; then
     lower=$(tr '[:upper:]' '[:lower:]' <<<"$owner")
     for d in "$VAULT_PEOPLE"/*/; do
@@ -219,8 +235,10 @@ vault_target() {
         ;;
       github) if [ "$name" = "vault-$lower-github" ]; then echo "$VAULT_PEOPLE/$owner/github-token"; return; fi ;;
     esac
-    echo "person-extra:$VAULT_PEOPLE/$owner/extras/$name"
-    return
+    if vault_is_personal_extra "$kind" "$owner" "$share" "$roles"; then
+      echo "person-extra:$VAULT_PEOPLE/$owner/extras/$name"
+      return
+    fi
   fi
   echo extra
 }
@@ -309,7 +327,7 @@ vault_pull() {
     else
       vault_list_drop "$VAULT_DISABLED" "$name" || true
     fi
-    target=$(vault_target "$name" "$kind" "$owner")
+    target=$(vault_target "$name" "$kind" "$owner" "$share" "$roles")
     if [ "$target" != extra ] && [[ "$target" != person-extra:* ]]; then
       if [ -f "$target" ]; then
         hostfp=$(vault_fp "$target")
@@ -438,7 +456,7 @@ vault_pull_tombstones() {
     if [ -f "$VAULT_TOMBSTONES" ] && grep -qxF -e "$key" "$VAULT_TOMBSTONES"; then
       continue
     fi
-    target=$(vault_target "$name" "$kind" "$owner")
+    target=$(vault_target "$name" "$kind" "$owner" "$share" "$roles")
     if [[ "$target" == person-extra:* ]]; then
       local pex=${target#person-extra:}
       if [ -f "$pex/value" ]; then
@@ -501,7 +519,7 @@ vault_migrate_legacy_extras() {
     bad=$(vault_shape_problems "$name" "$kind" "$env" "$owner" "$share" "$roles" "$machines")
     [ -z "$disabled" ] || [ "$disabled" = 0 ] || [ "$disabled" = 1 ] || bad="${bad:+$bad }disabled"
     [ -z "$bad" ] || continue
-    [ "$owner" != - ] && [[ "$owner" =~ ^[A-Za-z0-9._-]{1,30}$ ]] || continue
+    vault_is_personal_extra "$kind" "$owner" "$share" "$roles" || continue
     # Keep w9697's pre-migration antigravity safety: a leftover vault-extra/agy-ben whose bundle already lives in
     # people/<owner>/gemini-tokens/ (or was deleted from people/) is left for vault_restore_extras to skip, not migrated.
     if [ "$kind" = antigravity ]; then
