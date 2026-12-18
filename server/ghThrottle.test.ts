@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyGh, GhThrottle, outcomeOf, throttleLine, type GhLane } from '../shared/ghThrottle.ts';
-import { ghRpc, resetGhThrottle, throttledRun, runsOf, jobsOf, type ThrottleClock } from './ghThrottleHub.ts';
+import { ghRpc, resetGhThrottle, setThrottleWaitLog, throttledRun, runsOf, jobsOf, type ThrottleClock } from './ghThrottleHub.ts';
 import { withGhThrottle, slowWatch, rateLimitOutcome, workerLane, type GhExecResult, type ThrottleDeps } from '../machine/ghThrottleClient.ts';
 import type { RunResult } from './proc.ts';
 
@@ -125,6 +125,41 @@ test('throttleLine names each account\'s lanes, waits and refusals', () => {
   const g = t.acquire('lothsahn', 'merge', 5, 0, 'm');
   t.release('lothsahn', g.lease!, { kind: 'ok' }, 0);
   assert.match(throttleLine(t.takeStats()), /lothsahn: merge 1 \(5 pts\)/);
+});
+
+test('a download gives its bulk slot back as it starts; a portal call that waited a minute or more is logged with who it was', async (t) => {
+  assert.equal(classifyGh(['run', 'download', '1', '-n', 'player']).long, true);
+  const lines: string[] = [];
+  setThrottleWaitLog((l) => lines.push(l));
+  t.after(() => {
+    setThrottleWaitLog((l) => console.log(l));
+    resetGhThrottle();
+  });
+  resetGhThrottle();
+  let now = 1_000_000;
+  const clock: ThrottleClock = { now: () => now, sleep: async (ms) => void (now += ms) };
+  // Two downloads of minutes at once: once started, neither holds a bulk slot, so a bulk read goes at once.
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const slow = async (): Promise<RunResult> => (await held, { code: 0, stdout: '', stderr: '' });
+  const d1 = throttledRun('a', ['run', 'download', '1'], 'w1 download', slow, { clock });
+  const d2 = throttledRun('a', ['run', 'download', '2'], 'w2 download', slow, { clock });
+  await new Promise((r) => setImmediate(r));
+  const start = now;
+  await throttledRun('a', ['run', 'list', '-L', '400'], 'portal: history', async () => ({ code: 0, stdout: '[]', stderr: '' }), { clock });
+  assert.equal(now - start, 0, 'no wait behind the downloads');
+  release();
+  await Promise.all([d1, d2]);
+  assert.deepEqual(lines, []);
+  // The bulk lane's two slots held by two lists that never end: a third waits, and is logged once it has its turn.
+  resetGhThrottle();
+  const hub = new GhThrottle();
+  resetGhThrottle(hub);
+  hub.acquire('a', 'bulk', 5, now, 'x');
+  hub.acquire('a', 'bulk', 5, now, 'y');
+  await throttledRun('a', ['run', 'list', '-L', '400'], 'CI history', async () => ({ code: 0, stdout: '[]', stderr: '' }), { clock });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^github throttle \(w9813\): CI history waited \d+ s in the bulk lane of a/);
 });
 
 // ---------------------------------------------------------------- the hub's RPC and cached history

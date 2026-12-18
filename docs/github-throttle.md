@@ -43,10 +43,12 @@ flowchart LR
   past that it is refused with "held by FF Factory's GitHub throttle" and pointed at ff-runs. A rate-limited read or merge is
   tried again after the wait. If the portal cannot be reached, the shim runs gh as before (it fails open): the throttle must
   never be the reason a worker cannot use GitHub.
-- **Long commands** (`gh run watch`, `gh pr checks --watch`) give their slot back once started; `gh run watch` gets
-  `--interval 30` unless it names its own.
+- **Long commands** (`gh run watch`, `gh pr checks --watch`, `gh run download`) give their slot back once started; `gh run
+  watch` gets `--interval 30` unless it names its own. A download is a byte transfer of minutes, not API calls: on its first
+  live quarter hour a bulk read waited 290 s behind two of them, with GitHub refusing nothing.
 - The portal logs a line every 15 minutes: `github throttle, last 15 min (w9813): …` with calls, waits, holds and refusals
-  per account and lane.
+  per account and lane, and `github throttle (w9813): <who> waited N s in the <lane> lane …` for each of its own calls that
+  waited a minute or more.
 
 ## ff-runs: run history without a fan-out
 

@@ -36,10 +36,21 @@ test('sequential and non-GitHub work is left alone', () => {
   assert.equal(fanOutRefusal('python -c "from concurrent.futures import ThreadPoolExecutor; ThreadPoolExecutor(8).map(print, range(9))"'), undefined);
   assert.equal(fanOutRefusal('ff-runs -R Final-Factory/FinalFactory -L 400 --jobs'), undefined);
   assert.equal(fanOutRefusal('npm test & gh pr view 3'), undefined);
+  // 2026-12-18 17:58 UTC, live: a grep in FF Factory's own repo was refused, the file it searched read as a script it runs.
+  const daemon = (f: string) => (f.endsWith('daemon.ts') ? 'await Promise.all(xs.map((x) => run(["gh", "api", x])))' : undefined);
+  assert.equal(fanOutRefusal('grep -n "installRunsShim" -A25 machine/daemon.ts | head -20', {}, '/w', daemon), undefined);
+  assert.equal(fanOutRefusal('cat machine/daemon.ts; sed -n 1,9p machine/daemon.ts', {}, '/w', daemon), undefined);
+  assert.equal(fanOutRefusal('grep -n "Promise.all" server/x.ts; gh pr view 1'), undefined, 'code words in a plain command are its arguments');
+  assert.ok(fanOutRefusal('node machine/daemon.ts', {}, '/w', daemon), 'running it is still read');
+  assert.equal(fanOutRefusal('node --test server/ghFanOut.test.ts', {}, '/w', () => PRJOBS), undefined, 'a test file holds fan-outs as data');
 });
 
 test('scriptsOf and resolveScript: the files a command runs, as the shell would find them', () => {
   assert.deepEqual(scriptsOf('python "$TMPDIR/a.py" x && node ./b.mjs; bash c.sh'), ['$TMPDIR/a.py', './b.mjs', 'c.sh']);
+  assert.deepEqual(scriptsOf('uv run -q --no-project --with pillow --with imageio-ffmpeg python3 "$TMPDIR/s.py" a.ts'), ['$TMPDIR/s.py', 'a.ts']);
+  assert.deepEqual(scriptsOf('timeout 60 node --import ./scripts/testEnv.ts --test x.test.ts'), ['./scripts/testEnv.ts', 'x.test.ts']);
+  assert.deepEqual(scriptsOf('FOO=1 ./run.sh && /usr/bin/python3 -u t.py'), ['./run.sh', 't.py']);
+  assert.deepEqual(scriptsOf('grep -rn gh a.py b.ts | wc -l; cat c.sh; git diff -- d.py; code e.js'), []);
   assert.equal(resolveScript('/v/ffw/tmp/a.py', {}, undefined, 'win32'), 'v:/ffw/tmp/a.py');
   assert.equal(resolveScript('$TMPDIR/a.py', { TMPDIR: '/tmp/ffa-1' }, '/w', 'linux'), '/tmp/ffa-1/a.py');
   assert.equal(resolveScript('b.py', {}, '/w', 'linux'), '/w/b.py');
