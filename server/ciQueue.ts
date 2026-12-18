@@ -16,9 +16,9 @@
 //   trunk's own runs, releases, tags, schedules and dispatches are never held back; their queued jobs are counted.
 // - Fail open: nothing is held back unless FF Factory is up to do it. A push always creates its run, and a held-back wait
 //   whose queue has not looked for QUEUE_STALE_MS wakes its worker as a plain cancel did before.
-// - A repo-wide hold (an owner's, a trunk-red hold, a mass merge; w7945, w9701) is a state of this queue: while one holds,
-//   nothing is admitted but what it lets through, and the runs it cancelled wait here, admitted by priority on today's
-//   trunk when it clears, instead of each worker being woken to merge and push.
+// - A repo-wide hold (an owner's, a trunk-red hold, a mass merge; w7945, w9701) is this queue's paused state: while one
+//   holds, the queue cancels and admits nothing (the hold does its own cancels and paced give-backs), so no run is
+//   cancelled twice by two mechanisms; the runs re-pushed when it clears enter the queue like any other.
 import type { CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import { priorityIndex } from '../shared/types.ts';
 import type { ActionsRunner } from './repoCi.ts';
