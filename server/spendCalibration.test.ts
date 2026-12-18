@@ -422,6 +422,15 @@ test('w9226: canonicalAccount resolves rotated agy fingerprints across restarts 
         ? { label: 'agy-ben', weeklyPct: 20, calibration: { unitsPerWeeklyPct: 2_000_000, weeklyStretches: 2, fiveHourStretches: 0, method: 'stretches' } }
         : { label: 'vault-loth-1 …EAAA', weeklyPct: 30, calibration: { unitsPerWeeklyPct: 40, weeklyStretches: 2, fiveHourStretches: 0, method: 'stretches' } },
   });
+  // w9697: renaming agy-ben -> vault-ben-4 merges prior samples & aliases so spend/usage history stays joined.
+  reloaded.recordSample({ at: iso(T0 + 7_200_000), account: 'vault-ben-4', aliases: ['agy:newfp2', 'account agy:newfp2'], provider: 'gemini', weeklyPct: 25, weeklyResetsAt: reset });
+  reloaded.flush();
+  const afterRename = new QuotaCalibrationStore(dir, () => T0 + 7_200_000);
+  assert.equal(afterRename.canonicalAccount('agy-ben'), 'vault-ben-4');
+  assert.equal(afterRename.canonicalAccount('Antigravity sign-in agy-ben'), 'vault-ben-4');
+  assert.equal(afterRename.canonicalAccount('account agy:oldfp1'), 'vault-ben-4');
+  assert.equal(afterRename.canonicalAccount('account agy:newfp2'), 'vault-ben-4');
+  assert.equal(afterRename.samplesFor('vault-ben-4').length, 3);
   assert.equal(rep.gemini!.bySignIn.length, 1, 'merged rotated agy fingerprints into one agy-ben row');
   assert.equal(rep.gemini!.bySignIn[0].turns, 2);
   const claudePlans = rep.plans!.filter((p) => p.provider === 'claude');

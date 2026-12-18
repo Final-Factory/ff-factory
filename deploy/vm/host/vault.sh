@@ -10,7 +10,8 @@
 #                                                        <name> is 1-16 of a-z 0-9 . _ - and starts with a letter or digit)
 #   /etc/fff-vm/secrets/people/<user id>/gemini-tokens/<name>
 #                                                        one Antigravity (Gemini) CLI sign-in bundle per file (w9697; <name>
-#                                                        is the vault entry's name, 1-40 of a-z 0-9 . _ -), with its metadata
+#                                                        is 1-16 of a-z 0-9 . _ - starting with a letter or digit, same slot
+#                                                        scheme as claude-tokens/ -> vault-<user>-<name>), with its metadata
 #                                                        in <name>.meta (type=gemini, kind=antigravity, share, roles, machines)
 #   /etc/fff-vm/secrets/people/<user id>/github-token    one fine-grained GitHub token (github_pat_...)
 #   /etc/fff-vm/secrets/vault.key                        the spare copy of the VM's vault key (kept in step with it)
@@ -169,7 +170,8 @@ vault_target() {
         if [ "$slot" != "$name" ] && [ "$slot" != github ] && [[ "$slot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]]; then echo "$VAULT_PEOPLE/$owner/claude-tokens/$slot"; return; fi
         ;;
       antigravity)
-        if [[ "$name" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]]; then echo "$VAULT_PEOPLE/$owner/gemini-tokens/$name"; return; fi
+        slot=${name#"vault-$lower-"}
+        if [ "$slot" != "$name" ] && [ "$slot" != github ] && [[ "$slot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]]; then echo "$VAULT_PEOPLE/$owner/gemini-tokens/$slot"; return; fi
         ;;
       github) if [ "$name" = "vault-$lower-github" ]; then echo "$VAULT_PEOPLE/$owner/github-token"; return; fi ;;
     esac
@@ -359,10 +361,24 @@ vault_restore_extras() {
       rc=1
       continue
     fi
-    # A leftover vault-extra/<name> for an entry that now lives under people/ (or was deleted from people/) must not double-restore it.
-    if [ "$kind" = antigravity ] && [ "$owner" != - ] && [[ " ${VAULT_PULL_GONE[*]:-} " == *" $name "* ]]; then
-      warn "vault: $d is a leftover copy of $name (deleted from $VAULT_PEOPLE); not restored (remove $d)"
-      continue
+    # A leftover vault-extra/<name> for an entry that now lives under people/ (or was deleted from people/, or was renamed
+    # to vault-<owner>-<n> under people/<owner>/gemini-tokens/) must not double-restore or re-add it.
+    if [ "$kind" = antigravity ] && [ "$owner" != - ]; then
+      if [[ " ${VAULT_PULL_GONE[*]:-} " == *" $name "* ]]; then
+        warn "vault: $d is a leftover copy of $name (deleted from $VAULT_PEOPLE); not restored (remove $d)"
+        continue
+      fi
+      local exfp gmatch="" gfile
+      exfp=$(vault_fp "${d}value")
+      for gfile in "$VAULT_PEOPLE/$owner/gemini-tokens"/*; do
+        [ -f "$gfile" ] || continue
+        case "$(basename "$gfile")" in *.meta | *.prev | *.tmp) continue ;; esac
+        if [ "$(vault_fp "$gfile")" = "$exfp" ]; then gmatch=$gfile; break; fi
+      done
+      if [ -n "$gmatch" ]; then
+        log "vault: $d is a backup of the sign-in now at $gmatch; skipped (remove $d once verified)"
+        continue
+      fi
     fi
     args="--name $name --kind $kind --share $share --roles $roles --machines '$machines'"
     [ "$env" = - ] || args+=" --env $env"
@@ -417,12 +433,12 @@ vault_sync() {
         chmod 0700 "${dir}gemini-tokens"
         for file in "${dir}gemini-tokens"/*; do
           [ -f "$file" ] || continue
-          local gname
-          gname=$(basename "$file")
-          case "$gname" in *.meta | *.prev | *.tmp) continue ;; esac
-          gname=$(tr '[:upper:]' '[:lower:]' <<<"$gname")
-          [[ "$gname" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || { warn "vault: $file is not named 1-40 of a-z 0-9 . _ - (starting with a letter or digit); skipped"; rc=1; continue; }
-          todo+=("antigravity|$file|$gname|")
+          local gslot
+          gslot=$(basename "$file")
+          case "$gslot" in *.meta | *.prev | *.tmp) continue ;; esac
+          gslot=$(tr '[:upper:]' '[:lower:]' <<<"$gslot")
+          [[ "$gslot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]] || { warn "vault: $file is not named 1-16 of a-z 0-9 . _ - (starting with a letter or digit); skipped"; rc=1; continue; }
+          todo+=("antigravity|$file|vault-$lower-$gslot|")
         done
       fi
       local item

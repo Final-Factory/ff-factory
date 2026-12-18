@@ -192,31 +192,56 @@ export class QuotaCalibrationStore {
   recordSample(s: QuotaSample): void {
     if (s.weeklyPct === undefined && s.fiveHourPct === undefined) return;
     const key = s.account;
+    // w9697: if a sign-in was renamed (e.g. agy-ben -> vault-ben-4), merge the old key's history and aliases into the new key
+    // when any incoming alias (such as agy:<fingerprint>) already belongs to an existing entry of the same provider.
+    let mergedAliases: string[] | undefined = s.aliases ? [...s.aliases] : undefined;
+    if (s.aliases?.length) {
+      const incoming = new Set(s.aliases.map((a) => a.toLowerCase()));
+      for (const [oldKey, oldList] of [...this.byAccount]) {
+        if (oldKey === key) continue;
+        const matchesOld = oldList.some(
+          (x) => x.provider === s.provider && x.aliases?.some((a) => incoming.has(a.toLowerCase())),
+        );
+        if (!matchesOld) continue;
+        const cur = this.byAccount.get(key) ?? [];
+        const moved = oldList.map((x) => ({
+          ...x,
+          account: key,
+          aliases: [...new Set([...(x.aliases ?? []), oldKey])],
+        }));
+        const combined = [...moved, ...cur].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
+        this.byAccount.set(key, combined);
+        this.byAccount.delete(oldKey);
+        mergedAliases = [...new Set([...(mergedAliases ?? []), oldKey])];
+        this.file.changed();
+      }
+    }
+    const sample: QuotaSample = mergedAliases ? { ...s, aliases: mergedAliases } : s;
     const list = this.byAccount.get(key) ?? [];
     const last = list.at(-1);
-    const tMs = Date.parse(s.at) || this.now();
+    const tMs = Date.parse(sample.at) || this.now();
     if (
       last &&
       tMs - (Date.parse(last.at) || 0) < DEDUPE_MS &&
-      last.weeklyPct === s.weeklyPct &&
-      last.fiveHourPct === s.fiveHourPct &&
-      last.weeklyResetsAt === s.weeklyResetsAt &&
-      last.fiveHourResetsAt === s.fiveHourResetsAt
+      last.weeklyPct === sample.weeklyPct &&
+      last.fiveHourPct === sample.fiveHourPct &&
+      last.weeklyResetsAt === sample.weeklyResetsAt &&
+      last.fiveHourResetsAt === sample.fiveHourResetsAt
     ) {
       return;
     }
-    list.push(s);
+    list.push(sample);
     const cutoff = this.now() - RETENTION_MS;
     const trimmed = list.filter((x) => (Date.parse(x.at) || 0) >= cutoff).slice(-MAX_SAMPLES_PER_ACCOUNT);
     this.byAccount.set(key, trimmed);
     this.file.changed();
   }
 
-  /** Resolve an account key or persisted alias (e.g. a rotated `account agy:<fp>`) back to its canonical plan key. */
+  /** Resolve an account key or persisted alias (e.g. a rotated `account agy:<fp>` or renamed `Antigravity sign-in agy-ben`) back to its canonical plan key. */
   canonicalAccount(account: string): string | undefined {
     if (this.byAccount.has(account)) return account;
     const low = account.toLowerCase();
-    const bare = low.replace(/^account /, '');
+    const bare = low.replace(/^account /, '').replace(/^antigravity sign-in /, '').split(/\s+/)[0];
     for (const [k, list] of this.byAccount) {
       const kl = k.toLowerCase();
       if (kl === low || kl === bare) return k;

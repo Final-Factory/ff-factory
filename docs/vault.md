@@ -1179,9 +1179,9 @@ in the ledger and his orchestrator hears their reports.
   vault.key                              0600: the spare copy of the VM's vault key
 ```
 
-`claude-token` stays and is a pool of one. A Claude `<name>` is 1 to 16 of `a-z 0-9 . _ -`, starting with a letter or digit
+`claude-token` stays and is a pool of one. A `<name>` in `claude-tokens/` or `gemini-tokens/` is 1 to 16 of `a-z 0-9 . _ -`, starting with a letter or digit
 (upper case is read as lower). Each file is an entry `vault-<user>-<name>` (`claude-token` is `vault-<user>`); all of a person's Claude entries are
-their pool (section 4). Each file in `gemini-tokens/` is an Antigravity CLI sign-in (`kind: antigravity`) whose vault entry keeps its exact `<name>` (1 to 40 of `a-z 0-9 . _ -`, e.g. `agy-ben`), with `<name>.meta` recording `type=gemini` and its grants (`share`, `roles`, `machines`; defaulting to `share=owner`, `roles=workers,standing`, `machines=*` if `.meta` is absent).
+their pool (section 4). Each file in `gemini-tokens/` is an Antigravity CLI sign-in (`kind: antigravity`) under the same `vault-<user>-<name>` scheme (using the next free number `<n>` that no Claude or Gemini entry holds, never colliding), with `<name>.meta` recording `type=gemini` and its grants (`share`, `roles`, `machines`; defaulting to `share=owner`, `roles=workers,standing`, `machines=*` if `.meta` is absent).
 
 **How the VM gets them: pushed in, not shared.** `sudo fff-vm vault-sync` (`deploy/vm/host/vault.sh`) sends each file
 over ssh's stdin to `fffctl vault put` in the VM, as the installer already sends the Claude and GitHub tokens
@@ -1269,7 +1269,7 @@ removes nothing and says so.
 |---|---|
 | Claude, `vault-<person>` | `people/<person>/claude-token` |
 | Claude, `vault-<person>-<n>` (not `-github`) | `people/<person>/claude-tokens/<n>` |
-| Antigravity (Gemini), `<name>`, owned by `<person>` (w9697) | `people/<person>/gemini-tokens/<name>`, with `type=gemini`, `kind=antigravity` and its grants in `<name>.meta` |
+| Antigravity (Gemini), `vault-<person>-<n>` (not `-github`), owned by `<person>` (w9697) | `people/<person>/gemini-tokens/<n>`, with `type=gemini`, `kind=antigravity` and its grants in `<n>.meta` |
 | GitHub, `vault-<person>-github`, a fine-grained token | `people/<person>/github-token` |
 | anything else: an `env` entry (Max's `max-discord`), an ownerless Antigravity entry, a Settings-dialog entry, a classic `ghp_` token, a name that is none of the above | `vault-extra/<name>/value`, with its kind, variable and grants in `vault-extra/<name>/meta` |
 
@@ -1822,7 +1822,7 @@ entirely: `sudo fff-vm ssh 'sudo fffctl machine-credential revoke <id>'`.
 host file, then `sudo fff-vm vault-sync` (section 12.5).
 
 **Antigravity (Gemini) sign-ins (w9697):**
-- **Find:** `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<name>` (0600, sealed bundle) and `<name>.meta` (0600, `type=gemini`, `kind=antigravity`, `share`, `roles`, `machines`), e.g. `/etc/fff-vm/secrets/people/ben/gemini-tokens/agy-ben`. List in the VM with `sudo fffctl vault list` (shows `type gemini`, share, and coordinator pin).
+- **Find:** `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<n>` (0600, sealed bundle) and `<n>.meta` (0600, `type=gemini`, `kind=antigravity`, `share`, `roles`, `machines`), synced as `vault-<id>-<n>` (same slot scheme as `claude-tokens/`). List in the VM with `sudo fffctl vault list` (shows `type gemini`, share, and coordinator pin).
 - **Add:** sign in through Portal settings → Token vault → "Sign in a Google account (Antigravity CLI)" (or `/agy-sign-in/<id>`). The nightly copy copies it to `people/<id>/gemini-tokens/<name>` + `<name>.meta`, or run `sudo fff-vm vault-pull` on the FFBox host now.
 - **Rotate:** sign in again through Settings → Token vault (Google OAuth refreshes are also rotated automatically by the portal); `sudo fff-vm vault-pull` / nightly updates the host file and keeps `<name>.prev`. To change grants (`share=anyone` vs `owner`), edit `<name>.meta` and run `sudo fff-vm vault-sync`.
 - **Remove:** delete `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<name>` (and `<name>.meta` / `<name>.prev`), then `sudo fff-vm vault-sync`, and revoke the sign-in in Google Account settings.
@@ -2093,26 +2093,35 @@ how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) liste
 - Left as it was: H4's split (w8946) still puts `agy-ben` in one vault only. Each side refreshes its own copy, so two
   copies would race. A cell that needs it gets it through §17's lending, which carries both kinds.
 
-**Host files under `people/<id>/gemini-tokens/` (w9697).** lothsahn (2026-12-18): "Specifically I'd like them in `/etc/fff-vm/secrets/people/ben` like `claude-tokens`. Put it in a `gemini-tokens` folder" with metadata indicating type `gemini`.
-- **Layout:** `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<name>` (`0600` in a `0700` folder) holds the sealed bundle JSON, and `<name>.meta` (`0600`) holds `type=gemini`, `kind=antigravity`, `share`, `roles`, and `machines` (for `agy-ben`: `share=anyone`, `roles=workers,standing`, `machines=*`). The vault entry keeps its exact `<name>` (e.g. `agy-ben`), so `orchestrator.agySignIn`, `fffctl vault list`, and the H4 hub/cell split (`h4FinalFactoryCell.ts`) work unchanged.
-- **Sync, nightly copy, refresh, removal, rebuild:** `vault-pull` / `nightly_vault_copy` copies any owned `antigravity` entry from the VM into `people/<id>/gemini-tokens/<name>` + `<name>.meta` (updating `<name>` and keeping `<name>.prev` when `agy` refreshes its OAuth token in the VM, without clobbering `<name>.meta` or raising a conflict alert). `vault-sync` pushes `people/<id>/gemini-tokens/<name>` with its `.meta` grants (`fffctl vault put --kind antigravity`), restores it into a rebuilt VM, and removes it from the VM when the host bundle file is deleted (tracked in `vault-synced`). Any leftover duplicate under `vault-extra/<name>/` is warned on and never double-restored or resurrected after deletion.
-- **Migrating `agy-ben` on the FFBox host (root; copy-first, zero-loss order):**
-  1. Install updated host scripts and copy `agy-ben` from the VM into `people/ben/gemini-tokens/` without touching the VM entry or any `vault-extra/` copy:
+**Host files under `people/<id>/gemini-tokens/` and `vault-<id>-<n>` naming (w9697).** lothsahn (2026-12-18): "Specifically I'd like them in `/etc/fff-vm/secrets/people/ben` like `claude-tokens`. Put it in a `gemini-tokens` folder" with metadata indicating type `gemini`, and "agy-ben should probably end up getting renamed `vault-ben-#`".
+- **Layout:** `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<n>` (`0600` in a `0700` folder) holds the sealed bundle JSON, and `<n>.meta` (`0600`) holds `type=gemini`, `kind=antigravity`, `share`, `roles`, and `machines` (for Ben's shared sign-in: `share=anyone`, `roles=workers,standing`, `machines=*`). It syncs as `vault-<id>-<n>` using the next free slot number `<n>` that no Claude or Gemini entry holds (`vault-sync` refuses any slot collision with `claude-tokens/`). The `type=gemini` metadata (and `kind: antigravity` in `vault.json`), not the entry name, distinguishes Gemini sign-ins from Claude tokens.
+- **Sync, nightly copy, refresh, removal, rebuild:** `vault-pull` / `nightly_vault_copy` copies any owned `vault-<id>-<n>` `antigravity` entry from the VM into `people/<id>/gemini-tokens/<n>` + `<n>.meta` (updating `<n>` and keeping `<n>.prev` when `agy` refreshes its OAuth token in the VM, without clobbering `<n>.meta` or raising a conflict alert). `vault-sync` pushes `people/<id>/gemini-tokens/<n>` with its `.meta` grants (`fffctl vault put --kind antigravity`), restores it into a rebuilt VM, and removes it from the VM when the host bundle file is deleted (tracked in `vault-synced`). Pre-rename entries (e.g. `agy-ben`) back up safely to `vault-extra/agy-ben/`, are never deleted mid-migration, and are skipped (never double-restored) once renamed under `people/<id>/gemini-tokens/<n>`.
+- **Cell lending & usage/spend continuity:** `Vault.syncFromHub` propagates a hub rename (`agy-ben` → `vault-ben-<n>`) to lent cell entries by `fromHub.id`, and `QuotaCalibrationStore.recordSample` merges prior `agy-ben` samples and aliases into `vault-ben-<n>` on the first poll so usage meters and spend history stay joined.
+- **Migrating and renaming `agy-ben` → `vault-ben-<n>` on the FFBox host (root; copy-first, zero-loss order):**
+  1. Install updated host scripts and back up `agy-ben` from the VM before changing anything (keeps `vault-extra/agy-ben/` as the untouched pre-migration backup):
      ```bash
      cd /opt/ff-factory && sudo git pull
      sudo deploy/vm/host/install.sh --guest-only     # installs updated vault.sh on the host
-     sudo fff-vm vault-pull                          # copies agy-ben to people/ben/gemini-tokens/agy-ben (+ .meta, share=anyone)
+     sudo fff-vm vault-pull                          # backs up agy-ben to vault-extra/agy-ben/ (verified by SHA-256)
      ```
-  2. Verify the host copy byte-for-byte against the VM entry by SHA-256 fingerprint (never print the secret value), verify `.meta`, and run `vault-sync` + `vault list` while keeping any `vault-extra/agy-ben` copy intact:
+  2. Pick the next free `<n>` for `ben` across all `vault-ben-*` entries (e.g. `4` if `vault-ben-1..3` exist; never collide with a Claude entry), temporarily point `orchestrator.agySignIn` to `"pool:ben"` (or update it immediately after rename), rename `agy-ben` in place, and pin `orchestrator.agySignIn` to `"vault:vault-ben-<n>"`:
      ```bash
-     sudo sh -c 'tr -d "[:space:]" </etc/fff-vm/secrets/people/ben/gemini-tokens/agy-ben | sha256sum | cut -c1-12'
-     sudo fff-vm ssh 'sudo fffctl vault export --manifest' | awk -F'\t' '$1=="agy-ben"{print $1,$2,$4,$5,$8}'
-     sudo cat /etc/fff-vm/secrets/people/ben/gemini-tokens/agy-ben.meta
-     sudo fff-vm vault-sync                          # keeps agy-ben unchanged; warns if vault-extra/agy-ben exists (leaves it intact)
-     sudo fff-vm ssh 'sudo fffctl vault list'        # verify agy-ben shows type gemini, shared with anyone, coordinators
+     sudo fff-vm ssh 'sudo fffctl vault list --names'   # pick next free <n> for ben
+     # Set config orchestrator.agySignIn to "pool:ben" (zero-gap during rename) via set_app_config
+     sudo fff-vm ssh 'sudo fffctl vault rename agy-ben vault-ben-<n>'
+     # Set config orchestrator.agySignIn to "vault:vault-ben-<n>" via set_app_config
      ```
-  3. Confirm a Gemini run starts and succeeds on `agy-ben`. If any step above fails, stop immediately with both copies intact and report.
-  4. **Only after** that Gemini run succeeds, remove any duplicate `vault-extra/agy-ben` copy:
+  3. Pull `vault-ben-<n>` into `people/ben/gemini-tokens/<n>` + `<n>.meta`, verify SHA-256 fingerprint matches both the VM manifest and `vault-extra/agy-ben/value` (never print the secret), and run `vault-sync` + `vault list` while keeping `vault-extra/agy-ben/` untouched:
+     ```bash
+     sudo fff-vm vault-pull
+     sudo sh -c 'tr -d "[:space:]" </etc/fff-vm/secrets/people/ben/gemini-tokens/<n> | sha256sum | cut -c1-12'
+     sudo fff-vm ssh 'sudo fffctl vault export --manifest' | awk -F'\t' '$1=="vault-ben-<n>"{print $1,$2,$4,$5,$8}'
+     sudo cat /etc/fff-vm/secrets/people/ben/gemini-tokens/<n>.meta
+     sudo fff-vm vault-sync                          # keeps vault-ben-<n> unchanged; skips vault-extra/agy-ben without double-restore
+     sudo fff-vm ssh 'sudo fffctl vault list'        # verify vault-ben-<n> shows type gemini, shared with anyone, coordinators
+     ```
+  4. Confirm a Gemini run starts and succeeds on `vault-ben-<n>`. If any step above fails, stop immediately with both copies intact and report.
+  5. **Only after** that Gemini run succeeds, remove the pre-migration `vault-extra/agy-ben` backup:
      ```bash
      sudo rm -rf /etc/fff-vm/secrets/vault-extra/agy-ben
      ```

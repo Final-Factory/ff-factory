@@ -279,8 +279,17 @@ test("w8912: an owner's Antigravity CLI sign-in is lent like a Claude token, and
   assert.deepEqual(e?.fromHub, { id: theirs[1].id });
   assert.equal(cell.agyFor('ben')?.token, bundle, "Ben's agy sessions on the cell run on the lent sign-in");
   assert.equal(cell.agyFor('scott'), undefined, 'an owner-only sign-in serves no one else');
-  // The same push writes nothing; withdrawing it takes it back.
+  // The same push writes nothing; renaming on the hub (w9697: agy-ben -> vault-ben-4) propagates to the cell.
   assert.deepEqual(cell.syncFromHub(body as LentClaude[], (p) => p === 'ben').added, []);
-  assert.deepEqual(cell.syncFromHub([(body as LentClaude[])[0]], (p) => p === 'ben').removed, ['agy-ben']);
+  hub.rename('agy-ben', 'vault-ben-4');
+  const renamed = hub.lendable('ben')!;
+  const rRen = cell.syncFromHub(renamed, (p) => p === 'ben');
+  assert.deepEqual(rRen.updated, ['vault-ben-4']);
+  assert.deepEqual(rRen.problems, []);
+  assert.equal(cell.list().find((x) => x.name === 'agy-ben'), undefined);
+  assert.equal(cell.list().find((x) => x.name === 'vault-ben-4')?.fromHub?.id, theirs[1].id);
+  assert.equal(cell.agyFor('ben')?.token, bundle);
+  // Withdrawing it takes it back.
+  assert.deepEqual(cell.syncFromHub([renamed[0]], (p) => p === 'ben').removed, ['vault-ben-4']);
   assert.equal(cell.agyFor('ben'), undefined);
 });

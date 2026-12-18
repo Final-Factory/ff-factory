@@ -313,9 +313,9 @@ case "$*" in
   'sudo fffctl vault export --manifest')
     [ -z "${FAKE_SSH_FAIL:-}" ] || exit 255
     printf 'vault-ben-2\tclaude\t-\tben\towner\tworkers,standing\t*\t%s\t%s\t0\n' "$FAKE_FP" "$FAKE_L4"
-    printf 'agy-ben\tantigravity\t-\tben\tanyone\tworkers,standing\t*\t%s\t%s\t0\n' "$FAKE_AGY_FP" "$FAKE_AGY_L4" ;;
+    printf 'vault-ben-4\tantigravity\t-\tben\tanyone\tworkers,standing\t*\t%s\t%s\t0\n' "$FAKE_AGY_FP" "$FAKE_AGY_L4" ;;
   'sudo fffctl vault export vault-ben-2') cat "$D/value" ;;
-  'sudo fffctl vault export agy-ben') cat "$D/agy-value" ;;
+  'sudo fffctl vault export vault-ben-4') cat "$D/agy-value" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -339,11 +339,11 @@ nightly
 [ "$rc" = 0 ] || fail "11: exit $rc"
 f=$T/etc/secrets/people/ben/claude-tokens/2
 [ "$(cat "$f" 2>/dev/null)" = "$tokn" ] || fail "11: the VM's entry was not copied to $f"
-ag=$T/etc/secrets/people/ben/gemini-tokens/agy-ben
-[ "$(cat "$ag" 2>/dev/null)" = "$agy_val" ] || fail "11: agy-ben was not copied to $ag"
-[ "$(cat "${ag}.meta" 2>/dev/null)" = "$(printf 'type=gemini\nkind=antigravity\nshare=anyone\nroles=workers,standing\nmachines=*')" ] || fail "11: agy-ben.meta missing or wrong"
+ag=$T/etc/secrets/people/ben/gemini-tokens/4
+[ "$(cat "$ag" 2>/dev/null)" = "$agy_val" ] || fail "11: vault-ben-4 was not copied to $ag"
+[ "$(cat "${ag}.meta" 2>/dev/null)" = "$(printf 'type=gemini\nkind=antigravity\nshare=anyone\nroles=workers,standing\nmachines=*')" ] || fail "11: 4.meta missing or wrong"
 matches -F "copied vault-ben-2 (…${tokn: -4}, " "$T/out" || fail "11: the copy is not logged with its name and last four characters"
-matches -F "copied agy-ben (…$FAKE_AGY_L4, " "$T/out" || fail "11: agy-ben copy is not logged"
+matches -F "copied vault-ben-4 (…$FAKE_AGY_L4, " "$T/out" || fail "11: vault-ben-4 copy is not logged"
 ! matches -F "${tokn:13:30}" "$T/out" || fail "11: a token value reached the nightly's log"
 ! matches -F "$agy_sec" "$T/out" || fail "11: an agy bundle secret reached the nightly's log"
 awk '/^ssh sudo fffctl vault export --manifest/ {s = NR} /^qemu-agent-command/ && !a {a = NR} END {exit !(s && a && s < a)}' "$FAKE_DIR/calls" || fail "11: the copy did not come before the first guest command (the drain)"
