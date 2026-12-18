@@ -60,7 +60,7 @@ async function send(page: Page) {
   else await page.locator(`.orch ${BOX}`).press('Enter');
 }
 
-for (let rep = 1; rep <= 10; rep++) test(`a dictated message reaches the orchestrator marked [voice] with a mic tag; a typed one is not marked (CI repeat ${rep}, w9747, temporary)`, async ({ authed: page, browserName }) => {
+test('a dictated message reaches the orchestrator marked [voice] with a mic tag; a typed one is not marked', async ({ authed: page, browserName }) => {
   await page.addInitScript(fakeVoice, { fakeAudio: browserName === 'webkit' });
   // The browser engine, whose recognizer e2e/voice.ts scripts. Left on "auto", the engine is picked at the click from the
   // server's voice status, and until that status has loaded "unknown" means Whisper (shared/voice.ts chooseEngine): a
