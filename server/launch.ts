@@ -771,7 +771,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
-  const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN)) : undefined;
+  // w9813: and its commands that would fan GitHub calls out in parallel are refused (server/ghFanOut.ts).
+  const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN), Date.now, { env: agentEnv }) : undefined;
   const hooks = [
     sandboxGuard({
       sandboxId: g.id,

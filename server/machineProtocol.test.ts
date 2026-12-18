@@ -283,7 +283,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w9771 (no bump): `workBars?: WorkBars` on `bench_priorities` (portal to daemon, optional): pushes per-machine work bars
 // (noBuildWork, noLoadTests, noGpuWork) to priorities.json so the daemon's guard enforces them locally. An older daemon
 // ignores workBars; an older portal omits it and the daemon leaves work_bars unset.
-const DECIDED = { protocol: 9, fingerprint: 'f8d6c29b3fdeaddd' };
+// w9813 (no bump): `gh_permit`, `gh_done`, `gh_runs` and `gh_jobs` (daemon to portal, new rpc methods for the GitHub throttle
+// and ff-runs). An older portal answers them as unknown and the gh shim runs gh unthrottled (it fails open); an older daemon
+// never sends them.
+const DECIDED = { protocol: 9, fingerprint: 'bbe5318219df8145' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -58,6 +58,7 @@ import { usable as poolViewUsable } from './tokenPool.ts';
 import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, tokenPersonForWork, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
+import { ghRpc } from './ghThrottleHub.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
 import { CONTEXT_PORTAL_EVENTS, readPortalLogs, realJournal, type PortalLogsInput } from './portalLogs.ts';
@@ -1490,6 +1491,12 @@ export class Agents {
         throw new Error('workers run in sandboxes only (w536)');
       },
       rescuePublish: async (info, m, a) => this.attachmentUploadPlan(m.id, info, a),
+      // w9813: a worker's GitHub calls take the portal's one throttle; its run history reads go on its own person's token.
+      ghRpc: (info, method, args) =>
+        ghRpc(method, info.id, args, {
+          accountOf: (fp) => githubTokens()?.accountOf(fp) ?? `token ${fp.slice(0, 6)}`,
+          runner: (what) => ghRunner(this.githubUserOf(info.id) ?? info.requestedBy?.userId, what),
+        }),
       handlersFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.handlers(info.standingId ?? '');
         const sb = info.machineSandbox;

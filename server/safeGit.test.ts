@@ -48,6 +48,8 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'machine/ghRuns.ts|process.execPath': "node running the gh shim's script (gh through FF Factory's GitHub throttle) for ff-runs' page-by-page fallback (w9813)",
+  'machine/ghThrottleClient.ts|gh': 'the real gh, found past the shim on PATH, for `gh api rate_limit` and the shimmed command itself (w9813)',
   'machine/childDaemons.ts|cmd': "whoami.exe and icacls.exe by full path (System32 under SystemRoot), locking a child daemon's secrets folder (lockSecrets), and node (process.execPath) starting a child daemon from the parent's code (ChildDaemons spawn, w8913 S3)",
   'scripts/worker/sleepAware.ts|cmd': "pmset and sysctl, `pmset -g batt` and `sysctl -n kern.sleeptime` on macOS: the power source and last sleep before an update (powerState, w9199)",
   'machine/evalRuns.ts|d.node ?? process.execPath': 'node (the daemon itself, or a test stand-in) running an allow-listed eval script from the deployed code (ff-eval, w8920)',

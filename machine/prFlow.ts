@@ -15,7 +15,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ghEnvFor, readGhAppTokens, remotesOf } from './ghApp.ts';
 import { gitFenceSync, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
 import { slotWriteRefusal } from './ffuSlots.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
@@ -762,11 +761,15 @@ export function prMain(argv: string[], d: PrDeps): number {
 
 export const realPrDeps: PrDeps = {
   run: (cmd, args) => {
-    // gh on a repository a GitHub App is installed on (w1519): the app's token. Node finds gh.exe itself on Windows, past the
-    // gh shim (a .cmd), so ff-pr asks machine/ghApp.ts directly; elsewhere the shim would do the same.
-    const env = cmd === 'gh' && process.env.FF_GH_APP_NAMES ? (ghEnvFor(args, process.env, readGhAppTokens(process.env.FF_GH_APP_SESSION_FILE), remotesOf(process.cwd()), Date.now()) as NodeJS.ProcessEnv) : undefined;
+    // gh goes through machine/ghApp.ts's gh shim on every OS (Node finds gh.exe itself on Windows, past the shim's .cmd): a
+    // GitHub App's token on a repository the app is installed on (w1519), and the fleet's GitHub throttle (w9813), in the
+    // merge lane for `ff-pr merge` (prMainLane).
+    if (cmd === 'gh') {
+      const r = spawnSync(process.execPath, [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), GH_SHIM_SCRIPT, 'gh', ...args], { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 15 * 60_000 });
+      return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
+    }
     // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-    const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? gitFenceSync(args, { env }) : { args, env };
+    const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? gitFenceSync(args, {}) : { args };
     if (f.refused !== undefined) return { code: REFUSED_EXIT, out: '', err: refusedStderr(f.refused) };
     const r = spawnSync(cmd, f.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(f.env ? { env: f.env } : {}) });
     return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
@@ -799,8 +802,19 @@ export function installPrShim(bin: string, node = process.execPath, nodeArgs = p
   fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: a worker's pull request routine (machine/prFlow.ts).\r\n${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
 }
 
+/** machine/ghApp.ts beside this file: ff-pr's gh calls run through it (realPrDeps.run). */
+const GH_SHIM_SCRIPT = path.join(path.dirname(import.meta.filename), 'ghApp.ts');
+
+/**
+ * w9813: the throttle lane ff-pr's gh calls take: `ff-pr merge`'s (its CI reads and the merge) the merge lane, which goes
+ * ahead of every worker's reads, so a merge is never refused because workers are reading run history; else the shim's own.
+ */
+export const prMainLane = (argv: readonly string[]) => (argv[0] === 'merge' ? 'merge' : undefined);
+
 // Run when started directly (the ff-pr shim).
 if (isMainModule(import.meta.filename)) {
+  const lane = prMainLane(process.argv.slice(2));
+  if (lane) process.env.FF_GH_LANE = lane;
   try {
     process.exit(prMain(process.argv.slice(2), realPrDeps));
   } catch (e) {
