@@ -10,6 +10,8 @@ import { ghChecks } from './blockerWatch.ts';
 import { githubNetEnv } from '../machine/daemon.ts';
 import { GITHUB_HELPER } from './launch.ts';
 import { setAppConfig, OWNER_ONLY_KEYS } from './appConfig.ts';
+import { resetGhThrottle } from './ghThrottleHub.ts';
+import { GhThrottle } from '../shared/ghThrottle.ts';
 import type { RunOptions, RunResult } from './proc.ts';
 import type { Config } from './config.ts';
 
@@ -477,6 +479,10 @@ test('rate limit (w1186): a portal gh call that GitHub rate limits is neither a 
   const gh = fakeGh(() => (limited ? [1, '', 'gh: API rate limit exceeded for user ID 10092359. If you reach out to GitHub Support for help, please include the request ID ABCD:1234 (HTTP 403)'] : [0, '{"state":"OPEN"}', '']));
   const g = tokens(vault, { githubFromVault: true }, gh.run, { probePortalLogin: false });
   const loth = () => g.list().find((h) => h.name === 'vault-lothsahn-github')!;
+  // w9813: each call on a fresh GitHub throttle whose cool-down outlasts the portal's patience, so a refusal comes back at once.
+  const fresh = () => resetGhThrottle(new GhThrottle({ coolMinMs: 3_600_000, coolMaxMs: 3_600_000 }));
+  t.after(() => resetGhThrottle());
+  fresh();
   const r = await g.runner('lothsahn', 'CI on #1')('gh', ['pr', 'view', '1']);
   assert.equal(r.code, 1, 'the refusal is handed back as it was');
   assert.equal(gh.calls.length, 1, 'no second try on the portal login');
@@ -485,14 +491,17 @@ test('rate limit (w1186): a portal gh call that GitHub rate limits is neither a 
   assert.deepEqual(g.banners().map((b) => b.kind), ['github-rate-limit']);
   assert.match(g.banners()[0].text, /GitHub did not say when it resets; the portal reads it again every 10 minutes/);
   limited = false;
+  fresh();
   await g.runner('lothsahn', 'CI on #1')('gh', ['pr', 'view', '1']);
   assert.deepEqual(g.banners(), []);
   // The portal's own login, too.
   limited = true;
   const plain = tokens(vault, {}, gh.run, { probePortalLogin: false });
+  fresh();
   await plain.runner('lothsahn', 'x')('gh', ['pr', 'view', '1']);
   assert.deepEqual(plain.banners().map((b) => b.id), ['github-rate-limit:10092359']);
   limited = false;
+  fresh();
   await plain.runner('lothsahn', 'x')('gh', ['pr', 'view', '1']);
   assert.deepEqual(plain.banners(), []);
 });

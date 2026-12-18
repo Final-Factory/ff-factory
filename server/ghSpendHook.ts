@@ -41,6 +41,7 @@ const shared = new Map<string, { at: number; p: Promise<CoreBudget | undefined> 
 export function rateLimitReader(token: string, fetcher: typeof fetch = fetch, now: () => number = Date.now): BudgetReader {
   const key = createHash('sha256').update(token).digest('hex').slice(0, 12);
   return () => {
+    if (fetcher !== fetch) return readOnce();
     const hit = shared.get(key);
     if (hit && now() - hit.at < READ_SHARE_MS) return hit.p;
     const p = readOnce();

@@ -95,6 +95,7 @@ test('outside writes: a batch Unity run without -logFile gets one in the worker\
  * the write into it if it can (rootEnv, sharedCaches.ts), else add it to docs/worker-root.md 2.6 and raise the count here.
  */
 const KNOWN: Record<string, [number, string]> = {
+  'server/ghFanOut.ts': [2, 'w9813: reads HOME/USERPROFILE only to resolve a ~/ script path the fan-out guard reads; writes nothing'],
   'server/agyQuery.ts': [5, "w8912: an agy session's sign-in copy goes in the run's own TMPDIR/TEMP (inside the root for workers); the system temp only for a run with neither; removed on close. HOME/USERPROFILE: reads the Claude plugin marketplaces' .agents/plugins.json when CLAUDE_CONFIG_DIR is unset (marketplacePluginLists), writes nothing there"],
   'machine/benchQueue.ts': [1, 'exception: the bench helper\'s status file with no root given, warned in the log (w5834: <root>/tmp/bench-status otherwise)'],
   'machine/burstPref.ts': [1, 'exception: Unity\'s Burst EditorPref (registry, plist, ~/.local/share/unity3d)'],

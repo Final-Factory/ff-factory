@@ -30,9 +30,10 @@ export function resolveScript(p: string, env: Record<string, string | undefined>
     return v ?? '';
   });
   if (unknown) return undefined;
-  if (s.startsWith('~/')) s = path.join(env.HOME ?? env.USERPROFILE ?? '', s.slice(2));
+  const P = platform === 'win32' ? path.win32 : path.posix;
+  if (s.startsWith('~/')) s = P.join(env.HOME ?? env.USERPROFILE ?? '', s.slice(2));
   if (platform === 'win32') s = s.replace(/^\/([a-zA-Z])(?=\/)/, '$1:');
-  return path.isAbsolute(s) ? s : cwd ? path.join(cwd, s) : undefined;
+  return P.isAbsolute(s) ? s : cwd ? P.join(cwd, s) : undefined;
 }
 
 const MAX_SCRIPT = 512 * 1024;

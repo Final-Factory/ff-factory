@@ -82,7 +82,9 @@ test('w9686: Windows daemon, runner fallback, proc relay, and ffuTestRunner avoi
 
   const ghAppSrc = fs.readFileSync(path.join(ROOT, 'machine', 'ghApp.ts'), 'utf8');
   assert.doesNotMatch(ghAppSrc, /windowsHide:\s*false/);
-  assert.match(ghAppSrc, /spawnSync\(gh,\s*args,\s*\{[^}]*windowsHide:\s*true/);
+  const ghClientSrc = fs.readFileSync(path.join(ROOT, 'machine', 'ghThrottleClient.ts'), 'utf8');
+  assert.doesNotMatch(ghClientSrc, /windowsHide:\s*false/);
+  assert.match(ghClientSrc, /spawn\(gh,\s*args,\s*\{[^}]*windowsHide:\s*true/, "w9813: the shim's gh runs through ghThrottleClient's spawnGh");
 
   const spawnThreadSrc = fs.readFileSync(path.join(ROOT, 'server', 'spawnThread.ts'), 'utf8');
   assert.match(spawnThreadSrc, /const opts = \{ windowsHide: true, \.\.\.m\.opts \}/);

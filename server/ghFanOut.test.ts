@@ -16,9 +16,9 @@ with ThreadPoolExecutor(8) as ex:
 `;
 
 test('the 2026-12-18 script is refused, by its file and inline', () => {
-  const files: Record<string, string> = { 'V:/tmp/ffa-1/prjobs.py': PRJOBS };
+  const files: Record<string, string> = { '/tmp/ffa-1/prjobs.py': PRJOBS };
   const read = (f: string) => files[f.replace(/\\/g, '/')];
-  const why = fanOutRefusal('python "$TMPDIR/prjobs.py" pr.tsv', { TMPDIR: 'V:/tmp/ffa-1' }, 'V:/work', read);
+  const why = fanOutRefusal('python "$TMPDIR/prjobs.py" pr.tsv', { TMPDIR: '/tmp/ffa-1' }, '/work', read);
   assert.match(why ?? '', /prjobs\.py calls GitHub in parallel \((ThreadPoolExecutor|concurrent\.futures)\).*ff-runs/);
   assert.match(fanOutRefusal(`python - <<'EOF'\n${PRJOBS}EOF`) ?? '', /this command calls GitHub in parallel/);
 });
@@ -41,6 +41,8 @@ test('sequential and non-GitHub work is left alone', () => {
 test('scriptsOf and resolveScript: the files a command runs, as the shell would find them', () => {
   assert.deepEqual(scriptsOf('python "$TMPDIR/a.py" x && node ./b.mjs; bash c.sh'), ['$TMPDIR/a.py', './b.mjs', 'c.sh']);
   assert.equal(resolveScript('/v/ffw/tmp/a.py', {}, undefined, 'win32'), 'v:/ffw/tmp/a.py');
+  assert.equal(resolveScript('$TMPDIR/a.py', { TMPDIR: '/tmp/ffa-1' }, '/w', 'linux'), '/tmp/ffa-1/a.py');
+  assert.equal(resolveScript('b.py', {}, '/w', 'linux'), '/w/b.py');
   assert.equal(resolveScript('$NOPE/a.py', {}, '/w'), undefined);
 });
 
