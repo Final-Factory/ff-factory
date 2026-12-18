@@ -915,7 +915,11 @@ export class ReadLog {
       }
       if (this.bytes >= READ_LOG_MAX_BYTES) return;
       try {
-        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        // the logs folder only, never the app folder above it: a line still on the chain after the folder was removed
+        // (a test's clean-up) must not make it again
+        await fs.promises.mkdir(path.dirname(file)).catch((e: NodeJS.ErrnoException) => {
+          if (e.code !== 'EEXIST') throw e;
+        });
         await fs.promises.appendFile(file, `${entry}\n`);
         this.bytes += entry.length + 1;
       } catch {

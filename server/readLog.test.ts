@@ -871,3 +871,15 @@ test('w9764: the read log writes its lines off the event loop, in order, and sto
   await r.flushed();
   assert.equal(fs.statSync(file2).size, READ_LOG_MAX_BYTES);
 });
+
+test('w9764: a line still being written after the app folder is removed does not make the folder again', async () => {
+  const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
+  const day = new Date('2026-12-18T08:00:00Z');
+  const r = new ReadLog({ appDir, root: '/w', mode: 'warn', platform: 'linux', hosts: () => [], log: () => {}, now: () => day });
+  const w = r as unknown as { rollDay(t: Date): void; append(t: Date, entry: string): void };
+  w.rollDay(day);
+  w.append(day, '{"i":0}');
+  fs.rmSync(appDir, { recursive: true, force: true });
+  await r.flushed();
+  assert.equal(fs.existsSync(appDir), false);
+});
