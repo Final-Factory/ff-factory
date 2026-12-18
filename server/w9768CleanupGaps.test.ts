@@ -4,6 +4,7 @@
 // whose links point into the live sandbox) and lists why it keeps a clone. (a) is in cleanupFolders.test.ts (remove).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from './testTmp.ts';
@@ -115,4 +116,96 @@ test('w9768 (c): a clone the daemon keeps is listed with the reason, never skipp
   assert.equal(p.items.some((i) => i.path === stale.lib), false);
   assert.match(p.listed?.find((l) => l.path === stale.lib)?.why ?? '', /kept: .*pid 4242/);
   assert.ok(fs.existsSync(clone));
+});
+
+test('w9785: parrelsync-clone relaxes the sandboxes parent guard while keeping sibling managed sandboxes protected', { skip: process.platform === 'win32' ? 'symlinks' : false }, async (t) => {
+  const root = tmpDir('w9785-guard-', t);
+  const now = Date.now();
+  const { sb, clone, lib } = cloneWorld(root, now, 22);
+  const sbLib = path.join(sb, 'Library');
+  fs.mkdirSync(sbLib, { recursive: true });
+  fs.writeFileSync(path.join(sbLib, 'keep.txt'), 'keep');
+  const sandboxesParent = path.join(root, 'sandboxes');
+  // Production cleanupGuard() includes both the sandboxes parent folder and every managed sandbox in guard.keep.
+  const guard: CleanupGuard = { home: path.join(root, 'home'), keep: [sandboxesParent, sb], inUse: [] };
+  const p = await planInstallLeftovers({ root, sandboxes: [sb], tempRoots: [], guard, procs: [], places: [], now, settings: installLeftoverSettings({ deadLeftoversMode: 'on' }) });
+  const it = p.items.find((i) => i.path === lib);
+  assert.ok(it, `expected ${lib} planned; listed=${JSON.stringify(p.listed)}`);
+  assert.equal(it.rule, 'parrelsync-clone');
+  assert.equal(p.items.some((i) => i.path === sb || i.path === sbLib), false);
+
+  // runCleanup also relaxes guard for it.base (sandboxesParent) and removes the clone Library without touching slot2.
+  const r = await runCleanup([it], guard);
+  assert.deepEqual(r.failed, []);
+  assert.equal(r.removed.length, 1);
+  assert.equal(fs.existsSync(lib), false);
+  assert.ok(fs.existsSync(path.join(sbLib, 'keep.txt')), 'sibling managed sandbox Library stays untouched');
+  assert.ok(fs.existsSync(clone), 'clone folder itself stays (only Library removed)');
+
+  // An explicit guard entry on the clone itself still keeps its Library.
+  const root2 = tmpDir('w9785-guard-clone-', t);
+  const c2 = cloneWorld(root2, now, 22);
+  const p2 = await planInstallLeftovers({
+    root: root2,
+    sandboxes: [c2.sb],
+    tempRoots: [],
+    guard: { home: path.join(root2, 'home'), keep: [path.join(root2, 'sandboxes'), c2.sb, c2.clone], inUse: [] },
+    procs: [],
+    places: [],
+    now,
+    settings: installLeftoverSettings({ deadLeftoversMode: 'on' }),
+  });
+  assert.equal(p2.items.some((i) => i.path === c2.lib), false);
+  assert.match(p2.listed?.find((l) => l.path === c2.lib)?.why ?? '', /kept: the guard keeps it/);
+});
+
+function initLocalRepo(dir: string) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'a');
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 't@example.com' };
+  execFileSync('git', ['init', '-q'], { cwd: dir, env });
+  execFileSync('git', ['add', 'a.txt'], { cwd: dir, env });
+  execFileSync('git', ['commit', '-q', '-m', 'a'], { cwd: dir, env });
+}
+
+test('w9785: closed temp folders holding agent-tools-* or ffw-w1379-* fixture repos are planned for removal', async (t) => {
+  const root = tmpDir('w9785-fixtures-', t);
+  const now = Date.now();
+  const old = now - 2 * DAY;
+  const tmp = path.join(root, 'tmp');
+  const sAgent = path.join(tmp, 'ffa-0f35f23e');
+  const sW1379 = path.join(tmp, 'ffa-f24692fc');
+  const sReal = path.join(tmp, 'ffa-33a82b38');
+  initLocalRepo(path.join(sAgent, 'agent-tools-BLq3Hi', 'ffw', 'tools-medium', 'final-factory-agents.broken'));
+  initLocalRepo(path.join(sW1379, 'ffw-w1379-ai8FZC', 'tmp', 'ffa-b0b0b0b0', 'ff'));
+  initLocalRepo(path.join(sReal, 'ffu'));
+  // Backdate every file and directory so untouched checks pass.
+  const backdate = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) backdate(p);
+      setMtime(p, old);
+    }
+    setMtime(d, old);
+  };
+  backdate(sAgent);
+  backdate(sW1379);
+  backdate(sReal);
+
+  const guard: CleanupGuard = { home: path.join(root, 'home'), keep: [tmp], inUse: [] };
+  const p = await planInstallLeftovers({
+    root,
+    sandboxes: [],
+    tempRoots: [tmp],
+    guard,
+    procs: [],
+    places: [],
+    now,
+    closed: [sAgent, sW1379, sReal],
+    settings: installLeftoverSettings({}),
+  });
+  assert.ok(p.items.some((i) => i.path === sAgent), `expected ${sAgent} planned; listed=${JSON.stringify(p.listed)}`);
+  assert.ok(p.items.some((i) => i.path === sW1379), `expected ${sW1379} planned; listed=${JSON.stringify(p.listed)}`);
+  assert.equal(p.items.some((i) => i.path === sReal), false, 'real unpushed repo stays protected');
+  assert.ok(p.listed?.some((l) => l.path === path.join(sReal, 'ffu')), `expected real repo listed; listed=${JSON.stringify(p.listed)}`);
 });

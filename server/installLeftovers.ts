@@ -605,11 +605,12 @@ const GB = 1024 ** 3;
 /** Names that are never looked into, under any place. */
 const NEVER_SEGMENT = /^(library|assets|projectsettings|packages|usersettings|inbox|\.git|\.claude|node_modules)$/i;
 /**
- * Fixture repos of tests (ffbox-test-*; ff-factory's e2e/server.ts ffsb-e2e-<port>/base; the game repo's scripts/tests
- * mkdtemp repos, which Windows leaves half deleted since rmtree(ignore_errors=True) skips git's read-only objects): scratch
- * though they hold commits by design. Any folder on the way to the repo may carry the name.
+ * Fixture repos of tests (ffbox-test-*; ff-factory's e2e/server.ts ffsb-e2e-<port>/base; agentTools.test.ts agent-tools-*;
+ * cleanupFolders.test.ts ffw-w1379-*; the game repo's scripts/tests mkdtemp repos, which Windows leaves half deleted since
+ * rmtree(ignore_errors=True) skips git's read-only objects): scratch though they hold commits by design. Any folder on the
+ * way to the repo may carry the name (w9785).
  */
-const FIXTURE_REPO = /^(ffbox-test-|ffsb-e2e-|build-player-restore-|w\d+-lostlines-|w\d+-lines-)/i;
+const FIXTURE_REPO = /^(ffbox-test-|ffsb-e2e-|build-player-restore-|w\d+-lostlines-|w\d+-lines-|agent-tools-|ffw-w1379-)/i;
 /** How deep a stopped session's folder is taken apart when it cannot go whole. */
 const SPLIT_DEPTH = 3;
 /**
@@ -2317,7 +2318,9 @@ export async function planInstallLeftovers(o: {
         if (!fs.existsSync(lib) || isLink(lib) || items.has(lib)) continue;
         const keep = (why: string) => listed.set(lib, `a ParrelSync clone's Library (${e.name}/Library) kept: ${why} (w9768)`);
         if (fs.existsSync(path.join(p, '.git'))) { keep('the clone holds a .git (a checkout of its own, not a ParrelSync link set)'); continue; }
-        const no = neverDelete(lib, o.guard);
+        // w9785: relax the sandboxes parent directory itself (cleanupGuard puts it in guard.keep) while keeping every
+        // managed sandbox (e.g. slot2) and any explicit guard entry inside parent intact.
+        const no = neverDelete(lib, relaxed(parent));
         if (no) { keep(`the guard keeps it (${no})`); continue; }
         if (!o.procs) { keep('the running processes could not be read'); continue; }
         const runs = runsFromDir(p, p, await expandedProcs(), await places());
