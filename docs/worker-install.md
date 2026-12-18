@@ -1256,6 +1256,33 @@ makes the helpers" above):
   it is as the installer gives it. It is a report, never a verdict: a read that fails or throws is said and the update
   goes on as it would without it (a link update is never put back for it).
 
+### Dev Drive Microsoft Defender performance mode and exclusions (w9743)
+
+On Windows, every worker install with a Dev Drive configures Microsoft Defender in the installer's same single
+administrator step (`scripts/worker/defender.ps1`, run alongside `firewall.ps1`; opt out with `--no-defender` or a
+test install's `--firewall-suffix`):
+
+1. **Dev Drive trust + Microsoft Defender Performance Mode:** ensures the Dev Drive volume is marked trusted
+   (`fsutil devdrv trust <Letter>:`) and Defender Performance Mode is enabled
+   (`Set-MpPreference -PerformanceModeStatus Enabled`; `Get-MpPreference` reports `PerformanceModeStatus = 1` when
+   enabled and `0` when disabled, per Microsoft Learn *"Protect Dev Drive using performance mode"*). This enables
+   asynchronous scanning on the Dev Drive while leaving standard synchronous real-time protection intact on `C:` and
+   all other volumes.
+2. **Scoped Dev Drive path exclusion:** Microsoft's Performance Mode documentation notes that Performance Mode alone
+   does not eliminate high `MsMpEng.exe` CPU / I/O contention during heavy builds (such as Rust linking on ReFS). The
+   installer therefore also adds a Microsoft Defender path exclusion (`Add-MpPreference -ExclusionPath`) strictly scoped
+   to the worker's dedicated Dev Drive (`<Letter>:\`) and, when the worker root lives outside the Dev Drive (legacy
+   layout), the worker install folder itself. Both `defender.ps1` and `elevatedCheck.ts` refuse `C:`, the system drive,
+   non-Dev-Drive volume roots, and `\Users\` paths. Uninstall (`defender.ps1 -Action remove`) removes only the path
+   exclusion(s) the installer added and leaves global Performance Mode enabled.
+
+`machine/helperBaseline.ts` reads Defender unelevated (`Get-MpPreference`, combined with the elevated verification
+record in `root.json` since Windows 11 hides `ExclusionPath` from non-administrators) and reports a canonical,
+drive-letter-independent `install.devDriveDefender` flag (`ok (excluded, performance mode on, trusted)`,
+`ok (no Dev Drive)`, `missing`, `performance mode off`, `exclusion missing`, `untrusted`) in the machine baseline and
+as `Dev Drive Defender (w9743): ...` in `list_machines`. Any non-`ok` value is helper baseline drift healed by the next
+install or update under `helper_heal on`. macOS and Linux have no Windows Defender or Dev Drive and skip this step.
+
 The baseline is what the one installer gives every Windows worker (w6913). daemon.json `helperHeal` (`ops_worker
 machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or
 Linux machine accepts and keeps without effect) sets what an update over the daemon's link does when the machine is off it:

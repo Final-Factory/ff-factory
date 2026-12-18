@@ -59,7 +59,7 @@ import { mainCloneWorktrees } from '../../machine/storeLock.ts';
 import type { MachinePlatform } from '../../shared/types.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { editorWhere, helperDrift, helperDriftLine, helperHealSetting, promptRulesReport, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type EditorWhere, type HelperHealSetting } from '../../machine/helperBaseline.ts';
+import { editorWhere, helperDrift, helperDriftLine, helperHealSetting, promptRulesReport, readHealRecord, readHelperBaseline, readUnixHelpers, unityEditors, type DevDriveDefenderRecord, type EditorWhere, type HelperHealSetting } from '../../machine/helperBaseline.ts';
 import { machineConfigWriters, repairMachineConfigWriters } from '../../machine/machineConfigWriters.ts';
 import { dropDaemonJsonBefore, keepDaemonJsonBefore, MachineConfigRaced, machineConfigOwnerProblem, readMachineConfigFile, readMachineConfigReport, writeMachineConfigFile } from '../../machine/machineConfig.ts';
 import { convergeDaemonConfig, machineConfigAfter, machineConfigMode, machineConfigWritersMode, writersWords, WRITERS_UNREAD, parseMachineConfig, machineConfigPath, machineConfigUpdateLine, workerFenceOf, type MachineConfigConverge, type MachineConfigMode } from '../../shared/machineConfig.ts';
@@ -161,7 +161,7 @@ export const anchorOf = (m: Pick<Manifest, 'devDrive'> | undefined) => (m?.devDr
 
 /** What the uninstall removes besides the root, recorded as the install makes it. */
 export interface OutsideItem {
-  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit' | 'baseline-runner' | 'game-ports';
+  kind: 'task' | 'launchagent' | 'systemd-unit' | 'firewall-group' | 'file' | 'authorized-key' | 'dev-drive' | 'defender-devdrive' | 'read-log-task' | 'read-log-daemon' | 'read-log-unit' | 'baseline-runner' | 'game-ports';
   name: string;
   /** authorized-key: the key's base64 (the lines the uninstall removes). */
   note?: string;
@@ -190,6 +190,8 @@ export interface Manifest {
   outside: OutsideItem[];
   /** Windows: the Dev Drive this install made in its root (w900, docs/worker-install.md "The Dev Drive"). */
   devDrive?: DevDriveRecord;
+  /** Windows: verified Dev Drive Defender performance mode / exclusion status (w9743). */
+  devDriveDefender?: DevDriveDefenderRecord;
   /** A play-only computer (w1946, w2004): no game repo clone and no Dev Drive, now and at every update; the tray app stays. */
   playOnly?: boolean;
   /** Its portal's project is no Unity game (install --no-unity, w57): it may run no Unity editor, now and at every update. */
@@ -291,6 +293,8 @@ export interface InstallOptions {
   /** Windows task name or Mac LaunchAgent label; a second install on one computer (a test root) uses its own. */
   service: string;
   firewall: boolean;
+  /** Windows: configure Dev Drive Defender trust, performance mode, and scoped Dev Drive exclusion (w9743; default true, --no-defender turns off). */
+  defender?: boolean;
   /** w8274, Linux and macOS: put in the game ports' tailnet-only rules (gamePorts.ts); once a machine has them, every install or update keeps them current without it. */
   gamePorts?: boolean;
   /** No clean-up passes of its own (a test install on a computer that holds other work). */
@@ -2214,9 +2218,44 @@ export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number,
  */
 export type { ElevatedStep } from './elevatedCheck.ts';
 
+/** defender.ps1's arguments (w9743): Dev Drive trust, performance mode, and scoped Dev Drive exclusion (never C:). */
+export function defenderArgs(action: 'ensure' | 'status' | 'remove', letter: string, workerRoot?: string): string[] {
+  const script = path.join(SRC, 'scripts', 'worker', 'defender.ps1');
+  const l = letter.toUpperCase();
+  const wr = workerRoot && !windowsPathForm(workerRoot).toUpperCase().startsWith(`${l}:\\`) ? ['-WorkerRoot', windowsPathForm(workerRoot)] : [];
+  return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action, '-Letter', l, ...wr];
+}
+
+/** Parse defender.ps1's trailing `FFW-DEFENDER {json}` line into a DevDriveDefenderRecord (w9743). */
+export function parseDefenderOutput(text: string, now = new Date()): DevDriveDefenderRecord | undefined {
+  const lines = text.replace(/\r/g, '').split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line.startsWith('FFW-DEFENDER ')) continue;
+    try {
+      const j = JSON.parse(line.slice('FFW-DEFENDER '.length)) as Record<string, unknown>;
+      if (typeof j.letter !== 'string' || !/^[A-Za-z]$/.test(j.letter)) return undefined;
+      return {
+        letter: j.letter.toUpperCase(),
+        paths: Array.isArray(j.paths) ? j.paths.filter((x): x is string => typeof x === 'string') : [],
+        devDrive: !!j.devDrive,
+        trusted: !!j.trusted,
+        performanceMode: !!j.performanceMode,
+        excluded: !!j.excluded,
+        ...(typeof j.defenderAvailable === 'boolean' ? { defenderAvailable: j.defenderAvailable } : {}),
+        checkedAt: now.toISOString(),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /** What an administrator step does, in the install's words (w6599 added the read log's task). */
 function stepWhat(s: ElevatedStep, doing = false): string {
   if (s.kind === 'firewall') return doing ? 'Windows Firewall: making the rules' : 'the firewall rules';
+  if (s.kind === 'defender') return doing ? 'Windows Defender: configuring Dev Drive performance mode and exclusions (w9743)' : 'the Dev Drive Defender settings';
   if (s.kind === 'read-log-task') return "the read log's elevated helper (the FFFactoryReadLog task)";
   if (s.kind === 'baseline-runner') return `the baseline runner (the ${BASELINE_TASK} task, w7248, warn only)`;
   return doing ? "the portal's ssh key into administrators_authorized_keys" : "the portal's ssh key in administrators_authorized_keys";
@@ -2699,6 +2738,11 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   if (hold) say(`Skipped the firewall rules (w6913): ${hold}. machine_update helper_heal on makes them.`);
   else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
+  // w9743: Windows Dev Drive Defender performance mode, trust, and scoped Dev Drive path exclusion, in the same one prompt.
+  const devDriveLetter = m.devDrive?.letter && /^[A-Za-z]$/.test(m.devDrive.letter) && m.devDrive.letter.toUpperCase() !== 'C' ? m.devDrive.letter.toUpperCase() : undefined;
+  const wantDefender = isWin && o.defender !== false && !o.firewallSuffix && !!devDriveLetter;
+  if (wantDefender) steps.push({ kind: 'defender', args: defenderArgs('ensure', devDriveLetter!, l.root) });
+  else if (isWin && o.defender === false) say('Skipped Dev Drive Defender configuration (--no-defender).');
   // w8275 (warn only): the Windows-prompt rules on finalfactory.exe and Unity.exe copies, listed for lothsahn's review.
   if (isWin && o.firewall) {
     await sayPromptRules(path.join(l.root, 'tmp'));
@@ -2736,7 +2780,7 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
     // Only what this run's steps can put right counts (w6913 review): the key only with a key step (the installer writes it
     // only where an sshd answers its keyscan, which a Running service on another port does not), the rules only with the
     // firewall step. Else an accepted prompt that fixes nothing would be asked again at every update.
-    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^readLogTask /.test(d) ? readLog : /^baselineRunner /.test(d) ? baseline : steps.some((s) => s.kind === 'firewall'));
+    const addressed = (d: string) => (/^portalSsh /.test(d) ? steps.some((s) => s.kind === 'authorize-key') : /^devDriveDefender /.test(d) ? steps.some((s) => s.kind === 'defender') : /^readLogTask /.test(d) ? readLog : /^baselineRunner /.test(d) ? baseline : steps.some((s) => s.kind === 'firewall'));
     const read = unattended ? await helperDriftNow(l, m, keyExisted !== undefined, readLog, baseline) : undefined;
     const drift = read?.filter(addressed);
     const decision = helperHealDecision({ update: !!o.update, elevated: elevated(), console: !!process.stdin.isTTY, desktop: unattended && (await hasDesktop()), heal, drift, declined: readHealRecord(l.root) });
@@ -2751,6 +2795,14 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
         if (steps.some((s) => s.kind === 'firewall')) {
           recordFirewall();
           say("The agent node's rule: from the tailnet only (100.64.0.0/10, fd7a:115c:a1e0::/48), on every Windows worker (w6913).");
+        }
+        if (steps.some((s) => s.kind === 'defender')) {
+          const defRec = parseDefenderOutput(text);
+          if (defRec) {
+            m.devDriveDefender = defRec;
+            noteOutside(m, { kind: 'defender-devdrive', name: `${defRec.letter}:\\`, note: `Windows Defender Dev Drive performance mode and scoped exclusion for ${defRec.paths.join(', ') || `${defRec.letter}:\\`} (w9743)` });
+            writeManifest(l.root, m);
+          }
         }
         // Read again: what the step could not put right is noted as asked, so the next update does not ask for it again
         // (only something new missing does); all of it put right clears the note.
@@ -2892,8 +2944,9 @@ export interface UpdateFlags {
   ref?: string;
   /** A local ff-factory checkout to install from instead, with no download at all. */
   source?: string;
-  /** Override what the install did: firewall rules (Windows) and the portal's ssh (--no-firewall, --no-ssh). */
+  /** Override what the install did: firewall rules (Windows), Dev Drive Defender (Windows, w9743) and the portal's ssh (--no-firewall, --no-defender, --no-ssh). */
   firewall?: boolean;
+  defender?: boolean;
   ssh?: boolean;
   /** w8274: put in the game ports' tailnet-only rules on Linux or macOS (--game-ports). */
   gamePorts?: boolean;
@@ -3519,6 +3572,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     // off (this update's flag, else daemon.json) is the way back: an update then keeps to what root.json remembers, as
     // before w6913, so a machine on warn (BEAST under Ben's hold) gains nothing new from any update, elevated or not.
     firewall: f.firewall ?? ((!testInstall && healOn) || m.outside.some((x) => x.kind === 'firewall-group')),
+    defender: f.defender ?? ((!testInstall && healOn) || !!m.devDriveDefender || m.outside.some((x) => x.kind === 'defender-devdrive')),
     // w6919: a key whose fetch failed (root.json portalKeyPending) is still wanted, so this update tries it again.
     ssh: f.ssh ?? ((!testInstall && healOn) || m.outside.some((x) => x.kind === 'authorized-key') || !!m.portalKeyPending),
     ...(m.firewallSuffix ? { firewallSuffix: m.firewallSuffix } : {}),
@@ -5215,6 +5269,12 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   // 4. Firewall rules, the portal's ssh key (w568: exactly its lines, unless they were there before) and the slot config.
   const steps: ElevatedStep[] = [];
   if (isWin && m.outside.some((x) => x.kind === 'firewall-group')) steps.push({ kind: 'firewall', args: firewallArgs('remove', l, m.slots, [], m.firewallSuffix) });
+  if (isWin && (m.devDriveDefender || m.outside.some((x) => x.kind === 'defender-devdrive'))) {
+    const defLetter = m.devDriveDefender?.letter ?? m.devDrive?.letter;
+    if (defLetter && /^[A-Za-z]$/.test(defLetter) && defLetter.toUpperCase() !== 'C') {
+      steps.push({ kind: 'defender', args: defenderArgs('remove', defLetter, l.root) });
+    }
+  }
   for (const k of m.outside.filter((x) => x.kind === 'authorized-key' && !x.existed && x.note)) {
     if (isWin && /administrators_authorized_keys$/i.test(k.name)) steps.push({ kind: 'revoke-key', file: k.name, blob: k.note! });
     else say(`The portal's ssh key: removed ${revokeIn(k.name, k.note!)} line(s) from ${k.name}.`);
@@ -5468,7 +5528,7 @@ async function readCredential(): Promise<string> {
 
 const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall|check|tools|read-log-helper|baseline-runner|game-ports|prompt-rules> --root <folder> [options]
   install   --portal-url <url> --credential-stdin [--max-sandboxes 3] [--max-agents-per-sandbox 2] [--max-unity 2]
-            [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--game-ports (w8274, Linux and macOS: UDP 7777-9999 from the tailnet only)] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
+            [--repo-url ${DEFAULT_REPO}] [--service <task or label>] [--no-firewall] [--no-defender] [--game-ports (w8274, Linux and macOS: UDP 7777-9999 from the tailnet only)] [--no-cleanup] [--absolute-worktrees] [--unity-slots-dir <dir> (a test install)]
             [--instance <name> [--claude-config-dir <dir>] (a second instance's daemon beside the main one: docs/instances.md)]
             [--owner <user> (Windows: run elevated, e.g. over ssh, and give what it makes to that user)]
             [--seed-from <a local clone of the game repo> (its origin branches seed the root's clone: no download, and no
@@ -5484,7 +5544,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--machine-standard warn|heal] (w7745: daemon.json machineStandard, as on the update)
   update    [--max-sandboxes N] [--max-agents-per-sandbox N] [--max-unity N] (only to change them)
             [--ref portal|main|<commit> (the daemon code; default: the commit the portal runs)] [--source <checkout>]
-            [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-ssh] [--game-ports (w8274)]
+            [--owner <user> (Windows, elevated: default the user the daemon's task runs as)] [--no-firewall] [--no-defender] [--no-ssh] [--game-ports (w8274)]
             (this machine's own install, in place: every setting, the credential and the PATH carried; no game-repo
              fetch; restarts the daemon and checks the portal sees it; docs/worker-install.md, "Updating")
             [--voice-whisper <model>|off] (the GPU Whisper for the portal's mic, w615; default: as daemon.json has it)
@@ -5716,6 +5776,7 @@ export async function main(argv = process.argv.slice(2)) {
       repoUrl: opts['repo-url'] ?? DEFAULT_REPO,
       service: opts.service ?? (isWin ? win.TASK_NAME : LABEL),
       firewall: !flags.has('no-firewall'),
+      defender: !flags.has('no-defender'),
       noCleanup: flags.has('no-cleanup'),
       absoluteWorktrees: flags.has('absolute-worktrees'),
       unitySlotsDir: opts['unity-slots-dir'],
@@ -5793,6 +5854,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(opts.ref ? { ref: opts.ref } : {}),
       ...(opts.source ? { source: opts.source } : {}),
       ...(flags.has('no-firewall') ? { firewall: false } : {}),
+      ...(flags.has('no-defender') ? { defender: false } : {}),
       ...(flags.has('no-ssh') ? { ssh: false } : {}),
       ...(opts['voice-whisper'] !== undefined ? { voiceWhisper: opts['voice-whisper'] } : {}),
       ...(workerFence ? { workerFence } : {}),
@@ -5849,6 +5911,7 @@ export async function main(argv = process.argv.slice(2)) {
       maxUnity: opt('max-unity'),
       ...(opts.owner ? { owner: opts.owner } : {}),
       ...(flags.has('no-firewall') ? { firewall: false } : {}),
+      ...(flags.has('no-defender') ? { defender: false } : {}),
       ...(flags.has('no-ssh') ? { ssh: false } : {}),
       ...devDriveFlags(opts, flags),
       ...(flags.has('game-ports') ? { gamePorts: true } : {}),
@@ -5888,6 +5951,7 @@ export async function main(argv = process.argv.slice(2)) {
               repoUrl: opts['repo-url'] ?? (opts.config ? '' : DEFAULT_REPO),
           service: opts.service ?? (isWin ? win.TASK_NAME : LABEL),
           firewall: !flags.has('no-firewall'),
+          defender: !flags.has('no-defender'),
           noCleanup: flags.has('no-cleanup'),
           absoluteWorktrees: flags.has('absolute-worktrees'),
           owner: opts.owner,

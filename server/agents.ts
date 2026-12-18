@@ -4,7 +4,7 @@ import { agentOthersLine } from './machineCensus.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
 import { standardGaps, standardLine } from '../shared/machineStandard.ts';
-import { helperBaselineLine, promptRulesLine } from '../machine/helperBaseline.ts';
+import { devDriveDefenderLine, helperBaselineLine, promptRulesLine } from '../machine/helperBaseline.ts';
 import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigLine } from '../shared/machineConfig.ts';
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
 import { describePortalPin } from '../machine/portalPin.ts';
@@ -10842,6 +10842,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ...(this.standardText(m) ? [`  standard (w7745, warn only): off the ${platformNoun(m.platform)} standard: ${this.standardText(m)}`] : []),
       // w8275: the Windows-prompt firewall rules, its own line (a list, never drift; review of #2016).
       ...(promptRulesLine(m.platform, m.info?.baseline?.flags) ? [`  ${promptRulesLine(m.platform, m.info?.baseline?.flags)}`] : []),
+      // w9743: Windows Dev Drive Defender performance mode / exclusion status, always shown on Windows when reported.
+      ...(devDriveDefenderLine(m.platform, m.info?.baseline?.flags) ? [`  ${devDriveDefenderLine(m.platform, m.info?.baseline?.flags)}`] : []),
       ...(this.runnerHoldLine(m) ? [`  CI runners (w5916): ${this.runnerHoldLine(m)}`] : []),
       ...(detail ? [`  folders: ${describeDirs(m)}${m.protectedPaths?.length ? `; protected: ${m.protectedPaths.join(', ')}` : ''}`] : []),
       // The portal hosts its daemon follows (w5576): online machines only.
