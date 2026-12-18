@@ -1,0 +1,5 @@
+- **Portal vault deletes now stay deleted across `fff-vm vault-sync` and VM rebuilds, and disabled entries stay disabled** (w9741):
+  - `Vault.remove` (`server/vault.ts`) records a non-secret deletion tombstone (`at`, `fingerprint`, `kind`, `owner?`) in `data/vault.json`, cleared on re-add or rename. `fffctl vault export --deleted` (`server/vaultCli.ts`) lists tombstones for the FFBox host.
+  - `vault_pull` (`deploy/vm/host/vault.sh`) reads `export --deleted`, validates each record, and removes matching host copies (`people/<id>/...` and `vault-extra/<name>/`) whose fingerprint matches, tracking applied tombstones in `/etc/fff-vm/secrets/vault-tombstones` so a later host-side re-add is never undone.
+  - `fffctl vault put` preserves an existing entry's `disabled` flag unless `--enable` or `--disable` is explicitly passed; `vault_pull` tracks disabled state in `vault-disabled` and `vault-extra/<name>/meta` (`disabled=0|1`) so disabled entries stay disabled across `vault-sync` and VM rebuilds.
+  - Documented in `docs/vault.md` (§12.2, §12.5); tests in `server/vault.test.ts` and `deploy/vm/test/fff-vault-sync.test.sh`.
