@@ -512,21 +512,26 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
     );
   const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   const work: string[] = [];
-  try {
-    let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', '--remotes'));
-    if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs);
-    if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
-  } catch {
-    // no HEAD, or not readable: nothing git can show
-  }
+  let hasStash = false;
   try {
     const [gitDir, common] = (await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).split('\n');
     if (gitDir === common) {
       const stashes = await git('stash', 'list');
-      if (stashes) work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
+      if (stashes) {
+        hasStash = true;
+        work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
+      }
     }
   } catch {
     // as above
+  }
+  try {
+    let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', '--remotes'));
+    if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs);
+    if (ahead > 0 && !hasStash && (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs))) ahead = 0;
+    if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
+  } catch {
+    // no HEAD, or not readable: nothing git can show
   }
   try {
     work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
@@ -798,7 +803,8 @@ export class RepoVerdictCache {
   async check(kind: 'local' | 'unpushed', dir: string, compute: () => Promise<string | undefined>, now = Date.now()): Promise<string | undefined> {
     this.load();
     const stamp = await repoStamp(dir);
-    const key = `${kind}:${norm(dir)}`;
+    // w9684: v2 key invalidates pre-w9684 cached KEEP verdicts so squash-merged/throwaway clones re-check on update.
+    const key = `v2:${kind}:${norm(dir)}`;
     if (stamp) {
       const hit = this.entries.get(key);
       if (hit && hit.stamp === stamp && now >= hit.at && now - hit.at < this.ttlMs) return hit.why;
@@ -1029,6 +1035,148 @@ let githubContains: GithubContains = ghContains;
 /** Tests swap GitHub's answer; undefined puts gh back. */
 export function setGithubContains(f: GithubContains | undefined): void {
   githubContains = f ?? ghContains;
+}
+
+/**
+ * w9684: recognised throwaway proof branch names (e.g. `w7343-proof-m3-165740`, `proof-m3-165736`,
+ * `proof/w7343-m3`, `throwaway/smoke-test`, `w7343-throwaway-proof`). Kept narrow so real feature branches
+ * like `w1234-proof-of-concept` or `fix-proof-ui` are never matched.
+ */
+const THROWAWAY_PROOF_BRANCH = /^(?:(?:w\d+-)?proof-[a-z0-9-]+-\d{6,}|(?:proof|throwaway)\/.+|(?:w\d+-)?throwaway-proof(?:-[a-z0-9-]+)?)$/i;
+
+export function isThrowawayProofBranch(branch: string): boolean {
+  return THROWAWAY_PROOF_BRANCH.test(branch.trim());
+}
+
+const PROTECTED_PR_BRANCH = /^(?:main|master|develop|release)$/i;
+
+/**
+ * w9684: whether GitHub's `slug` has a merged pull request whose head branch is `branch`: true, false, or undefined
+ * when unknown (gh missing or logged out, API error, timeout). Refuses default/protected branch names so unpushed
+ * commits on main/master are never excused by branch name.
+ */
+export type GithubMergedPr = (slug: string, branch: string, timeoutMs: number) => Promise<boolean | undefined>;
+
+const mergedPrBranches = new Set<string>();
+
+const ghMergedPr: GithubMergedPr = async (slug, branch, timeoutMs) => {
+  if (!branch || PROTECTED_PR_BRANCH.test(branch) || branch === defaultBranches.get(slug)) return false;
+  const key = `${slug} ${branch}`;
+  if (mergedPrBranches.has(key)) return true;
+  try {
+    const out = await gh(['pr', 'list', '--repo', slug, '--state', 'merged', '--head', branch, '--limit', '5', '--json', 'number,headRefName'], timeoutMs);
+    const list = JSON.parse(out) as unknown;
+    if (!Array.isArray(list)) return undefined;
+    const yes = list.some((pr) => pr && typeof pr === 'object' && (pr as { headRefName?: unknown }).headRefName === branch);
+    if (yes) mergedPrBranches.add(key);
+    return yes;
+  } catch {
+    return undefined;
+  }
+};
+
+let githubMergedPr: GithubMergedPr = ghMergedPr;
+/** Tests swap GitHub's merged-PR answer; undefined puts gh back. */
+export function setGithubMergedPr(f: GithubMergedPr | undefined): void {
+  githubMergedPr = f ?? ghMergedPr;
+}
+
+/**
+ * w9684: whether commit `sha` exists in GitHub repo `slug` (e.g. a pre-squash commit from a merged PR or a grafted
+ * shallow clone whose tip is on GitHub): true, false, or undefined when unknown (gh missing or logged out, API error,
+ * timeout).
+ */
+export type GithubCommitExists = (slug: string, sha: string, timeoutMs: number) => Promise<boolean | undefined>;
+
+const existingCommits = new Set<string>();
+
+const ghCommitExists: GithubCommitExists = async (slug, sha, timeoutMs) => {
+  if (!/^[0-9a-f]{40,64}$/i.test(sha)) return false;
+  const key = `${slug} ${sha.toLowerCase()}`;
+  if (existingCommits.has(key)) return true;
+  try {
+    const out = await gh(['api', `repos/${slug}/commits/${sha}`, '--jq', '.sha'], timeoutMs);
+    const yes = out.trim().toLowerCase() === sha.toLowerCase();
+    if (yes) existingCommits.add(key);
+    return yes;
+  } catch {
+    return undefined;
+  }
+};
+
+let githubCommitExists: GithubCommitExists = ghCommitExists;
+/** Tests swap GitHub's commit-exists answer; undefined puts gh back. */
+export function setGithubCommitExists(f: GithubCommitExists | undefined): void {
+  githubCommitExists = f ?? ghCommitExists;
+}
+
+/**
+ * w9684: for a closed-request clone with no stash and no uncommitted changes, returns true when EVERY local branch
+ * with unpushed commits (and detached HEAD, if detached) is verified safe to delete:
+ *   (a) has a merged PR on GitHub for that branch name (`gh pr list --state merged --head <branch>`),
+ *   (b) has its tip SHA reachable on GitHub (the commit exists in the repo, or a remote contains it), or
+ *   (c) is a recognised throwaway proof branch.
+ * Conservative: dirty working tree, any git/gh error, unknown branch, or non-verifiable tip returns false (KEEP).
+ * Works cleanly on grafted shallow clones because each branch tip is checked by name/SHA without requiring ancestry.
+ */
+async function unpushedBranchesMergedOrThrowaway(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<boolean> {
+  try {
+    const status = await git('status', '--porcelain');
+    if (status) {
+      const changes = await realChanges(dir, status.split(/\r?\n/).filter(Boolean), Math.max(timeoutMs, 60_000));
+      if (changes > 0) return false;
+    }
+    const urls = [
+      ...new Set(
+        (await git('config', '--get-regexp', '^remote\\..*\\.url$').catch(() => ''))
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^\S+\s+/, '').trim())
+          .filter(Boolean),
+      ),
+    ];
+    const slugs = [...new Set(urls.map(githubSlug).filter((s): s is string => Boolean(s)))];
+
+    const tipVerified = async (branch: string | undefined, sha: string): Promise<boolean> => {
+      if (branch && isThrowawayProofBranch(branch)) return true;
+      for (const slug of slugs) {
+        if (branch && !PROTECTED_PR_BRANCH.test(branch) && (await githubMergedPr(slug, branch, timeoutMs)) === true) return true;
+        if ((await githubCommitExists(slug, sha, timeoutMs)) === true) return true;
+      }
+      for (const url of urls) {
+        if (await remoteContains(url, dir, sha, timeoutMs)) return true;
+      }
+      return false;
+    };
+
+    const branchLines = (await git('for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads'))
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    let checkedAny = false;
+    for (const line of branchLines) {
+      const sp = line.lastIndexOf(' ');
+      if (sp <= 0) return false;
+      const branch = line.slice(0, sp);
+      const sha = line.slice(sp + 1);
+      const count = Number(await git('rev-list', '--count', `refs/heads/${branch}`, '--not', '--remotes'));
+      if (!Number.isFinite(count)) return false;
+      if (count === 0) continue;
+      checkedAny = true;
+      if (!(await tipVerified(branch, sha))) return false;
+    }
+
+    const symHead = await git('symbolic-ref', '-q', 'HEAD').catch(() => '');
+    if (!symHead) {
+      const headSha = await git('rev-parse', 'HEAD');
+      checkedAny = true;
+      if (!(await tipVerified(undefined, headSha))) return false;
+    }
+
+    return checkedAny;
+  } catch {
+    return false;
+  }
 }
 
 /** Whether the remote at `url` holds `sha` now: a ref of a local remote contains it, or a GitHub remote's default branch does. */
