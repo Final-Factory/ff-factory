@@ -123,11 +123,11 @@
   slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
   the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER FfuCacheShare
-  With -Update (w8814, a prototype on LothDesktop only): set daemon.json's ffuCacheShare, as ops_worker machine_update
-  ffu_cache_share does, every OS. on: ffu slots on this machine share one cargo home (<root>/cache/ffu-shared/cargo) and one
-  sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is
-  deleted; off or unset: each slot keeps its own, as before. Takes effect at the daemon's next start. Left out: the install
-  keeps what it has.
+  With -Update (w8814/w9593): set daemon.json's ffuCacheShare, as ops_worker machine_update ffu_cache_share does, every OS.
+  cargo: ffu slots share one cargo home (<root>/cache/ffu-shared/cargo) while keeping each slot's target warm on release and
+  the existing sccache store; on: also shares one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS)
+  and deletes a released slot's target folder; off or unset: each slot keeps its own, as before. Takes effect at the daemon's
+  next start. Left out: the install keeps what it has.
 .PARAMETER RustBuildJobs
   With -Update (w5768, docs/worker-caps.md): cap the parallel rustc and linker jobs of every worker this machine's daemon starts, as
   ops_worker machine_update rust_build_jobs does, every OS: a whole number from 1 to 256 is written as daemon.json's
@@ -290,7 +290,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
-    [ValidateSet('off', 'on')][string]$FfuCacheShare,
+    [ValidateSet('off', 'cargo', 'on')][string]$FfuCacheShare,
     [string]$RustBuildJobs,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,

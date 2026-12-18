@@ -2949,8 +2949,8 @@ export interface UpdateFlags {
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
   ffuSlotLease?: 'off' | 'on' | 'start';
-  /** w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`) and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. A prototype on LothDesktop only. Takes effect at the daemon's next start. */
-  ffuCacheShare?: 'off' | 'on';
+  /** w8814/w9593: daemon.json `ffuCacheShare`, every OS. cargo (w9593): ffu slots share one cargo home (`<root>/cache/ffu-shared/cargo`) while keeping each slot's target warm on release and the existing sccache store. on (w8814): shared cargo home plus one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off or unset: as before. Takes effect at the daemon's next start. */
+  ffuCacheShare?: 'off' | 'cargo' | 'on';
   /** w5768: daemon.json `rustBuildJobs`, every OS: 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts (CARGO_BUILD_JOBS, FF_RUST_BUILD_JOBS); 0 deletes the key (the default: unset, cargo's own default); unset carries daemon.json's. Takes effect for each worker started after the update. */
   rustBuildJobs?: number;
   /** w8623: daemon.json `ffuTakeSweepMode` (w8544, ffu-slot take's stale-unit sweep), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
@@ -3294,10 +3294,10 @@ export function ffuSlotLeaseFlag(v: string | undefined): 'off' | 'on' | 'start' 
   return v;
 }
 
-/** `--ffu-cache-share off|on` (w8814): anything else is refused, never guessed at. Exported for tests. */
-export function ffuCacheShareFlag(v: string | undefined): 'off' | 'on' | undefined {
+/** `--ffu-cache-share off|cargo|on` (w8814/w9593): anything else is refused, never guessed at. Exported for tests. */
+export function ffuCacheShareFlag(v: string | undefined): 'off' | 'cargo' | 'on' | undefined {
   if (v === undefined) return undefined;
-  if (v !== 'off' && v !== 'on') throw new Error(`--ffu-cache-share is off or on, not "${v}"`);
+  if (v !== 'off' && v !== 'cargo' && v !== 'on') throw new Error(`--ffu-cache-share is off, cargo or on, not "${v}"`);
   return v;
 }
 
@@ -3449,8 +3449,8 @@ export function applyFfuSlotLease(config: Record<string, unknown>, setting: 'off
   return setting ? { ...config, ffuSlotLease: setting } : config;
 }
 
-/** daemon.json with ffuCacheShare set (w8814); every platform. Exported for tests. */
-export function applyFfuCacheShare(config: Record<string, unknown>, setting: 'off' | 'on' | undefined): Record<string, unknown> {
+/** daemon.json with ffuCacheShare set (w8814/w9593); every platform. Exported for tests. */
+export function applyFfuCacheShare(config: Record<string, unknown>, setting: 'off' | 'cargo' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, ffuCacheShare: setting } : config;
 }
 
@@ -5569,10 +5569,11 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              does that and also takes an ffu slot for an ffu request's worker as it starts (lease stage 3); off, the
              default and the way back, has the worker's ffu-slot write them itself; daemon.json ffuSlotLease; takes effect at the daemon's
              next start; default: as daemon.json has it, off if it has none)
-            [--ffu-cache-share off|on] (w8814, every OS, a prototype on LothDesktop only: on has the ffu slots share one cargo home
-             (<root>/cache/ffu-shared/cargo) and one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and
-             deletes a released slot's target folder; off, the default and the way back, leaves each slot its own; daemon.json
-             ffuCacheShare; takes effect at the daemon's next start; default: as daemon.json has it, off if it has none)
+            [--ffu-cache-share off|cargo|on] (w8814/w9593, every OS: cargo shares one cargo home (<root>/cache/ffu-shared/cargo) while
+             keeping each slot's target warm on release and the existing sccache store; on also shares one sccache store
+             (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS) and deletes a released slot's target folder; off, the
+             default and the way back, leaves each slot its own; daemon.json ffuCacheShare; takes effect at the daemon's next
+             start; default: as daemon.json has it, off if it has none)
             [--rust-build-jobs N] (w5768, every OS: 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts, as
              CARGO_BUILD_JOBS and FF_RUST_BUILD_JOBS; 0 clears it; daemon.json rustBuildJobs; takes effect for each worker started after
              the update; default: as daemon.json has it, unset if it has none)

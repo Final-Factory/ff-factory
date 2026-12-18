@@ -263,10 +263,15 @@ export interface FfuSlotDeps {
   /** w5616: daemon.json `ffuSlotLease` is on (FFU_SLOT_LEASE_VAR): each slot builds with its own CARGO_HOME (slotLeaseCargoHome). */
   lease?: boolean;
   /**
-   * w8814: daemon.json `ffuCacheShare` is on (FFU_CACHE_SHARE_VAR): every slot builds with the machine's one cargo home
+   * w8814: daemon.json `ffuCacheShare` is on (FFU_CACHE_SHARE_VAR "on"): every slot builds with the machine's one cargo home
    * (ffuSharedCargoHome) and one sccache store, with no base dirs, and a released slot's target is deleted (dropTargets).
    */
   share?: boolean;
+  /**
+   * w9593: daemon.json `ffuCacheShare` is "cargo" (FFU_CACHE_SHARE_VAR "cargo"): every slot builds with the machine's one
+   * cargo home (ffuSharedCargoHome), while keeping each slot's target warm on release and the machine's existing sccache store.
+   */
+  shareCargo?: boolean;
   /** w7548: whether a process runs (a lock or a place in its line whose process is gone is dropped at once); absent: pidRuns. */
   pidRuns?: (pid: number) => boolean;
   /** w8544: sweep a slot's stale cargo units right after a take claims it from someone else (machine/ffuSlotTakeSweep.ts);
@@ -2142,7 +2147,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, fetchNow: 
       // is not known to be one folder, so nobody prefers it.
       const home = takerCargoHome(d);
       // w5616: under the lease each slot has its own home, so no slot is preferred for it.
-      const sameHome = (l: FfuSlot[]) => (d.lease || d.share || home === INHERITED_CARGO_HOME ? [] : l.filter((s) => s.cargoHome === home));
+      const sameHome = (l: FfuSlot[]) => (d.lease || d.share || d.shareCargo || home === INHERITED_CARGO_HOME ? [] : l.filter((s) => s.cargoHome === home));
       const instead = () => {
         const b = clean(sameHome(onBranch));
         if (b.length) return b;
@@ -2560,9 +2565,9 @@ export function startLease(release: (slot: string) => void): { taken: (slot: str
 
 /** w5616: a slot's own CARGO_HOME under the lease, beside its checkout and target; the daemon seeds it from the machine's (seedCargoHome). */
 export const slotLeaseCargoHome = (root: string, id: string) => path.join(slotDir(root, id), 'cargo');
-/** The CARGO_HOME `take` and `where` export for slot `id`: under the lease the slot's own, else slotCargoHome's (none for a Medium agent). */
-export const cargoHomeFor = (d: Pick<FfuSlotDeps, 'root' | 'cargoHome' | 'medium' | 'lease' | 'share'>, id: string) =>
-  d.medium ? undefined : d.share ? ffuSharedCargoHome(d.root) : d.lease ? slotLeaseCargoHome(d.root, id) : d.cargoHome;
+/** The CARGO_HOME `take` and `where` export for slot `id`: under share/shareCargo the machine's shared home, under the lease the slot's own, else slotCargoHome's (none for a Medium agent). */
+export const cargoHomeFor = (d: Pick<FfuSlotDeps, 'root' | 'cargoHome' | 'medium' | 'lease' | 'share' | 'shareCargo'>, id: string) =>
+  d.medium ? undefined : d.share || d.shareCargo ? ffuSharedCargoHome(d.root) : d.lease ? slotLeaseCargoHome(d.root, id) : d.cargoHome;
 
 /** w8814: where a released slot's target waits to be deleted: beside it, so the move is one rename on the same disk. */
 export const GONE_TARGET_PREFIX = 'target.gone-';
@@ -2922,7 +2927,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     facts,
     ...(env[MEDIUM_AGENT_VAR] ? { medium: env[MEDIUM_AGENT_VAR] } : {}),
     ...(env[FFU_SLOT_LEASE_VAR] === 'on' || env[FFU_SLOT_LEASE_VAR] === 'run' ? { lease: true } : {}),
-    ...(env[FFU_CACHE_SHARE_VAR] === 'on' ? { share: true } : {}),
+    ...(env[FFU_CACHE_SHARE_VAR] === 'on' ? { share: true } : env[FFU_CACHE_SHARE_VAR] === 'cargo' ? { shareCargo: true } : {}),
     keptCargoHome: env.CARGO_HOME?.trim() ? path.resolve(env.CARGO_HOME.trim()) : path.join(os.homedir(), '.cargo'),
     pinMode: liveCheckoutPinMode(root, env), // w7100: the daemon's file first, so a flip back to warn reaches a running agent
     readPinMode: () => liveCheckoutPinMode(root, env),
@@ -3150,7 +3155,7 @@ export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.
  * too), so no orphan writes the shared clone after the lock's dead-pid rule passes the lock on. A caller that hangs up does
  * not kill it (brokeredTake stops asking and gives back what it took).
  */
-export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; share?: boolean; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
+export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; share?: boolean; shareCargo?: boolean; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
   const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
   // Review w7796 2: the run's own limit (armRunWatchdog), a minute past the daemon's, for when the daemon is gone.
   delete env[FFU_RUN_LIMIT_VAR];
@@ -3160,9 +3165,10 @@ export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: nu
   // w7864: and none of the compile cache's (FF_SCCACHE, FF_SCCACHE_PORT, FF_SCCACHE_SLOT_PORTS, FF_COMPILE_CACHE_*, whatever daemon.json's
   // env set): `take` would start an sccache server from them, and the daemon's own are not for a take it runs for an agent.
   for (const k of Object.keys(env)) if (/^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)) delete env[k];
-  // w8814: the mode itself the run does need: it records the slot's cargo home and sets a released slot's target aside
+  // w8814/w9593: the mode itself the run does need: it records the slot's cargo home (on & cargo) and sets a released slot's target aside (on only)
   delete env[FFU_CACHE_SHARE_VAR];
   if (o.share) env[FFU_CACHE_SHARE_VAR] = 'on';
+  else if (o.shareCargo) env[FFU_CACHE_SHARE_VAR] = 'cargo';
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, ...o.argv];
   return new Promise((resolve) => {
     let pid = 0;
@@ -3360,6 +3366,8 @@ export interface FfuSlotRpcDeps {
   leaseOn: () => boolean;
   /** w8814: daemon.json ffuCacheShare is "on" now (read per call): the run records the shared cargo home, and a released slot's target is deleted. */
   shareOn?: () => boolean;
+  /** w9593: daemon.json ffuCacheShare is "cargo" now (read per call): the run records the shared cargo home, and a released slot's target stays warm. */
+  shareCargoOn?: () => boolean;
   /** Tests: the delete of the targets a release set aside (default: dropTargets). */
   dropTargets?: typeof dropTargets;
   factsFile: () => string;
@@ -3405,8 +3413,9 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
     const run = o.run ?? runFfuSlotBrokered;
     // Review w7766 2: each run is marked as the daemon's while it runs, not the whole wait between runs.
     const share = o.shareOn?.() === true;
+    const shareCargo = !share && o.shareCargoOn?.() === true;
     const once = async (args: string[]) => {
-      const r = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS, ...(share ? { share } : {}) }), owned);
+      const r = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: FFU_SLOTS_DEFAULT_MAX, session: c.session, argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS, ...(share ? { share } : shareCargo ? { shareCargo } : {}) }), owned);
       // w8814: a released slot's target, set aside by the run, is deleted here, after the answer: the delete of some 15 GB
       // would outlast the run's time limit, and the daemon lives on. Not awaited.
       if (share && args[0] === 'release' && r.code === 0) {

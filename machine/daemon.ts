@@ -606,11 +606,12 @@ export interface DaemonConfig {
    */
   ffuSlotLease?: 'off' | 'on' | 'start';
   /**
-   * w8814: daemon.json `ffuCacheShare`, every OS. on: ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`)
-   * and one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is
-   * deleted. Off or unset: as before. A prototype on LothDesktop only. Takes effect at the daemon's next start.
+   * w8814/w9593: daemon.json `ffuCacheShare`, every OS.
+   * - `cargo` (w9593): ffu slots on this machine share one cargo home (`<root>/cache/ffu-shared/cargo`), while keeping each slot's target warm on release and the existing sccache store.
+   * - `on` (w8814): shared cargo home plus one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted.
+   * - `off` or unset: as before. Takes effect at the daemon's next start.
    */
-  ffuCacheShare?: 'off' | 'on';
+  ffuCacheShare?: 'off' | 'cargo' | 'on';
   /**
    * w8544: daemon.json `ffuTakeSweepMode`, every OS: what `ffu-slot take` does with the last holder's stale cargo units when
    * a slot changes hands (machine/ffuSlotTakeSweep.ts). warn (the default): log what it would take; on: take them; off: nothing.
@@ -5967,7 +5968,7 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && this.cfg.ffuCacheShare === 'on' ? { [FFU_CACHE_SHARE_VAR]: 'on' } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**
@@ -6045,6 +6046,7 @@ export class Daemon {
         root,
         leaseOn: () => ffuLeaseOn(this.cfg.ffuSlotLease),
         shareOn: () => this.cfg.ffuCacheShare === 'on',
+        shareCargoOn: () => this.cfg.ffuCacheShare === 'cargo',
         factsFile: () => cleanupFactsFile(appDirOfConfig(this.cfg)),
         checkoutPin: () => {
           this.keepCheckoutPin();
@@ -6055,7 +6057,7 @@ export class Daemon {
         // w8814: under ffuCacheShare every slot builds with the one shared home, so that is what gets seeded (seedCargoHome skips pieces already there).
         seed: (id) => {
           const from = process.env.CARGO_HOME || workerCargoHomeDir(root);
-          if (this.cfg.ffuCacheShare !== 'on') return seedCargoHome(from, slotLeaseCargoHome(root, id));
+          if (this.cfg.ffuCacheShare !== 'on' && this.cfg.ffuCacheShare !== 'cargo') return seedCargoHome(from, slotLeaseCargoHome(root, id));
           // one at a time: two takes at once would both stage their copies in the one home's .seed folder
           const next = this.sharedCargoSeed.then(() => seedCargoHome(from, ffuSharedCargoHome(root)));
           this.sharedCargoSeed = next.catch(() => '');

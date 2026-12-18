@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FFU_CACHE_SHARE_VAR, FFU_SHARED_MIN_GB, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, type CompileCacheLinesInput } from '../machine/compileCache.ts';
-import { GONE_TARGET_PREFIX, dropTargets, dropTargetsSync, ffuSlotRpcHandler, goneTargets, setTargetAside, sharedCacheEnv, slotDir } from '../machine/ffuSlots.ts';
+import { GONE_TARGET_PREFIX, cargoHomeFor, dropTargets, dropTargetsSync, ffuSlotRpcHandler, goneTargets, setTargetAside, sharedCacheEnv, slotDir } from '../machine/ffuSlots.ts';
 import { WORKER_CACHE_CHILDREN } from '../machine/sharedLockPaths.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -39,7 +39,7 @@ function lines(env: CompileCacheLinesInput['env']) {
 
 test('the mode comes from the environment the daemon gives an agent, and only "on" turns it on', () => {
   assert.equal(slotCacheEnv({ [FFU_CACHE_SHARE_VAR]: 'on' }).share, true);
-  for (const v of ['off', '1', 'true', '']) assert.equal(slotCacheEnv({ [FFU_CACHE_SHARE_VAR]: v }).share, undefined, v);
+  for (const v of ['off', 'cargo', '1', 'true', '']) assert.equal(slotCacheEnv({ [FFU_CACHE_SHARE_VAR]: v }).share, undefined, v);
   assert.equal(slotCacheEnv({}).share, undefined);
 });
 
@@ -158,4 +158,32 @@ test('the daemon deletes a released slot\'s target after it answered, and only i
   }
   await settled();
   for (const p of [none, failed, sweep]) assert.deepEqual(p.seen.dropped, []);
+});
+
+test('w9593: ffuCacheShare "cargo" shares CARGO_HOME without switching sccache or deleting released slot targets', async () => {
+  const root = path.resolve('/w');
+  assert.equal(cargoHomeFor({ root, cargoHome: '/w/cache/cargo', lease: true, shareCargo: true }, 'slot2'), ffuSharedCargoHome(root));
+  assert.equal(cargoHomeFor({ root, cargoHome: '/w/cache/cargo', medium: '1', lease: true, shareCargo: true }, 'slot2'), undefined);
+  assert.equal(slotCacheEnv({ [FFU_CACHE_SHARE_VAR]: 'cargo' }).share, undefined, 'cargo mode keeps existing sccache store and base dirs');
+
+  const seen = { dropped: [] as string[][], share: [] as (boolean | undefined)[], shareCargo: [] as (boolean | undefined)[] };
+  const h = ffuSlotRpcHandler({
+    root,
+    leaseOn: () => true,
+    shareOn: () => false,
+    shareCargoOn: () => true,
+    factsFile: () => '/w/facts.json',
+    checkoutPin: () => 'warn',
+    sharedWrite: (f) => f(),
+    seed: async (id) => `seeded ${id}`,
+    log: () => {},
+    waiterSince: () => undefined,
+    dropTargets: async (_root, ids) => (seen.dropped.push([...ids]), []),
+    run: async (r) => (seen.share.push(r.share), seen.shareCargo.push(r.shareCargo), { code: 0, say: 'ffu-slot: released slot2; its target stays warm for the next worker\n' }),
+  });
+  assert.equal(((await h({ session: 'aaaa1111', sandbox: 'agent20' }, { cmd: 'release' })) as { code: number }).code, 0);
+  await settled();
+  assert.deepEqual(seen.share, [undefined]);
+  assert.deepEqual(seen.shareCargo, [true]);
+  assert.deepEqual(seen.dropped, [], 'cargo mode keeps released slot targets warm');
 });
