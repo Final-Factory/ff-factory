@@ -4716,6 +4716,8 @@ export class Daemon {
     // portal's rollout read the commit as unknown in that window. A reconnect says hello at once with the earlier probes.
     // w6486: looked at beside the probes, off the event loop
     const fixtures = this.labFixturesLook();
+    // w9686: read-only visible Windows Terminal window count, in parallel with the hello probes.
+    const terminalWindowsPromise = probeTerminalWindows();
     let probed = this.helloProbes;
     if (!probed || Date.now() - probed.at > HELLO_PROBE_TTL_MS) {
       // w6603: the claude its agents run (the SDK's own when none is configured), and the machine baseline beside it.
@@ -4737,7 +4739,8 @@ export class Daemon {
       if (late) void late.then((h) => this.resendBaseline(h));
     }
     const { osv, claude, baseline } = probed!;
-    const labFixtures = await fixtures;
+    const [labFixtures, terminalWindows] = await Promise.all([fixtures, terminalWindowsPromise]);
+    if (terminalWindows !== undefined) log(`terminal windows (w9686): ${terminalWindows} visible CASCADIA_HOSTING_WINDOW_CLASS`);
     // w7093 review: a resend that finished after these probes is the fresher read.
     const helloBaseline = this.resentBaseline && this.resentBaseline.at > probed!.at ? this.resentBaseline.baseline : baseline;
     const selfUpdate = this.selfUpdate.offered();
@@ -4814,6 +4817,7 @@ export class Daemon {
         ...(helloBaseline ? { baseline: helloBaseline } : {}),
         // w6949 (warn stage): where daemon.json is off its machine config, and the config's portal section to compare.
         machineConfig: this.machineConfigSent(this.machineConfigReport()),
+        ...(terminalWindows !== undefined ? { terminalWindows } : {}),
       },
     });
     this.flush();
@@ -8917,7 +8921,47 @@ export function keepAwakeCommand(platform: NodeJS.Platform, pid: number): string
     '[void]$t::SetThreadExecutionState([uint32]2147483649)',
     `Wait-Process -Id ${Math.trunc(pid)} -ErrorAction SilentlyContinue`,
   ].join('; ');
-  return ['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')];
+  return ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')];
+}
+
+/** Parse the stdout of the visible Windows Terminal window count probe (w9686). Exported for tests. */
+export function parseTerminalWindowCount(stdout: string): number | undefined {
+  const m = /^\s*(\d+)\s*$/.exec(stdout);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) && n >= 0 && n <= 10_000 ? n : undefined;
+}
+
+/**
+ * Count visible top-level Windows Terminal windows (`CASCADIA_HOSTING_WINDOW_CLASS`) in this desktop session (w9686).
+ * Read-only, Windows only, skipped in tests (`FF_KEEP_AWAKE=off`), never throws.
+ */
+export async function probeTerminalWindows(): Promise<number | undefined> {
+  if (process.platform !== 'win32' || process.env.FF_KEEP_AWAKE === 'off') return undefined;
+  const cs = [
+    'public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);',
+    '[DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);',
+    '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);',
+    '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);',
+    'public static int Count() {',
+    '  int n = 0;',
+    '  EnumWindows((h, l) => {',
+    '    if (!IsWindowVisible(h)) return true;',
+    '    var sb = new System.Text.StringBuilder(256);',
+    '    GetClassName(h, sb, sb.Capacity);',
+    '    if (sb.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS") n++;',
+    '    return true;',
+    '  }, IntPtr.Zero);',
+    '  return n;',
+    '}',
+  ].join(' ');
+  const ps = `Add-Type -Name FFTermCount -Namespace FFFactory -MemberDefinition '${cs}'; [Console]::Out.Write([FFFactory.FFTermCount]::Count())`;
+  try {
+    const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { timeoutMs: 10_000 });
+    return r.code === 0 ? parseTerminalWindowCount(r.stdout) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** How long a hello's OS and claude probes are reused by the next one. */
