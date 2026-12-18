@@ -4862,7 +4862,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const nowMs = ctx.now?.() ?? Date.now();
     const offsetHours = ctx.limits?.()?.resetOffsetHours ?? DEFAULT_RESET_OFFSET_HOURS;
     const score = best.view.known
-      ? quotaScorePerDay({ weeklyPercent: best.view.weekly, weeklyResetsAt: best.view.weeklyResetsAt, sessionPercent: best.view.session, now: nowMs, offsetHours })
+      ? quotaScorePerDay({ weeklyPercent: best.view.weekly, weeklyResetsAt: best.view.weeklyResetsAt, sessionPercent: best.view.session, now: nowMs, offsetHours, capPercent: ctx.limits?.()?.weeklyCaps?.[best.entry.name] })
       : undefined;
     return {
       ...(best.view.weeklyResetsAt ? { resetsAt: best.view.weeklyResetsAt } : {}),

@@ -258,6 +258,10 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   - **Plans with a 5-hour window** (e.g. Gemini Neon, Claude Max): ordered among themselves by the **weighted quota score**
     (`quotaScorePerDay`: `(100 - weekly %) / effectiveHours(hoursToReset, resetOffsetHours) * 24 * (100 - 5-hour %) / 100`,
     in %/day, with default 24 h soft offset and `MIN_HOURS_TO_RESET = 1`).
+    **The weekly room counts only up to the plan's cap (w9203):** `cap - weekly %` in place of `100 - weekly %`, where the cap
+    is Gemini's 80% hold (`agyCap`, w9491) once that hold applies to the account, else 100. Without it Neon at 70% weekly
+    scored as if it had 30 points left when the portal could use only 10, so it outranked Opus and was drained to its 80% cap
+    3.4 days before its reset (measured 2026-12-17/18).
   - **Mixed (both kinds present):** the highest-scoring 5-hour plan competes against the **soonest-expiring weekly-only plan**
     on the same `%/day` headroom-per-effective-hour scale, with a `3×` pacing weight (`FIVE_HOUR_MIXED_WEIGHT`) on the 5-hour
     plan (and full `1.0×` 5-hour room on the weekly-only plan, never the old 50% placeholder of r36). Because a 5-hour plan
@@ -470,6 +474,8 @@ my default pool for another operator (ben) and then all my billing goes there, o
 - **5-hour tokens** (plans with a 5-hour window): ordered among themselves by the **weighted quota score** (`scoreOf`:
   `((100 - weekly %) / effectiveHours(hoursToWeeklyReset, resetOffsetHours)) * 24 * (100 - 5-hour %) / 100`, in %/day, with
   `MIN_HOURS_TO_RESET = 1` and default `resetOffsetHours = 24`).
+  A token with its own `vault.pool.weeklyCapPercent` (w2785) scores `cap - weekly %` in place of `100 - weekly %` (w9203):
+  the share its person keeps is not room the pool can plan with.
 - **Mixed pools (both kinds present):** the highest-scoring 5-hour token competes against the **soonest-expiring weekly-only
   token** on the same `%/day` headroom-per-effective-hour scale, with a `3×` pacing weight (`FIVE_HOUR_MIXED_WEIGHT`) on the
   5-hour token so it consumes its 5-hour sessions steadily through the week instead of getting stranded at 5-hour caps near
