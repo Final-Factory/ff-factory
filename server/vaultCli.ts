@@ -30,7 +30,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { loadConfig } from './config.ts';
+import { setAppConfig } from './appConfig.ts';
+import { configPath, loadConfig } from './config.ts';
 import { enrolledMachines, issueMachineToken, machineTokensFile, revokeMachineToken } from './machineTokens.ts';
 import type { PlanUsage } from '../shared/types.ts';
 import { liveOnAccount, reservedCredentials } from './secrets.ts';
@@ -105,6 +106,32 @@ const show = (e: VaultEntryMeta) =>
 
 const cfg = loadConfig();
 const cmd = args[0];
+
+/**
+ * w9741: when an Antigravity sign-in is renamed (e.g. vault-ben-2 -> vault-ben-gemini-1), repoint config.json's
+ * orchestrator.agySignIn in the same step if it named the old entry (preserving a "vault:" prefix when used).
+ */
+function repointAgyPin(from: string, to: string): string | undefined {
+  const cur = cfg.orchestrator?.agySignIn;
+  if (!cur) return undefined;
+  const low = cur.toLowerCase();
+  const bare = from.toLowerCase();
+  let next: string | undefined;
+  if (low === bare) next = to;
+  else if (low === `vault:${bare}`) next = `vault:${to}`;
+  if (!next) return undefined;
+  const file = configPath();
+  setAppConfig(file, cfg, 'orchestrator.agySignIn', next);
+  if (isRoot()) {
+    try {
+      const st = fs.statSync(cfg.dataDir);
+      fs.chownSync(file, st.uid, st.gid);
+    } catch {
+      // best-effort ownership match
+    }
+  }
+  return next;
+}
 
 if (cmd === 'new-key') {
   const file = args[1] ?? die('new-key FILE');
@@ -254,11 +281,18 @@ try {
       // holding this very value under the old name is renamed, not added again (a value may be in the vault once), so the
       // pool, its meters and its sessions carry over and nobody enters a token again.
       let renamedFrom: string | undefined;
+      let repointedPin: string | undefined;
       if (!was && /^vault-/.test(name)) {
-        const old = vault.list().find((e) => e.kind === kind && /^host-/.test(e.name) && e.fingerprint === fingerprintOf(value));
+        const fp = fingerprintOf(value);
+        const old =
+          vault.list().find((e) => e.kind === kind && /^host-/.test(e.name) && e.fingerprint === fp) ??
+          (kind === 'antigravity' && /^vault-[a-z0-9._-]+-gemini-[a-z0-9][a-z0-9._-]{0,15}$/.test(name)
+            ? vault.list().find((e) => e.kind === 'antigravity' && e.fingerprint === fp)
+            : undefined);
         if (old) {
           vault.rename(old.name, name);
           renamedFrom = old.name;
+          if (kind === 'antigravity') repointedPin = repointAgyPin(old.name, name);
           was = vault.list().find((e) => e.name === name);
         }
       }
@@ -275,7 +309,7 @@ try {
       const regrant = (grants.owner ?? '') !== (was.owner ?? '') || grants.share !== was.share || !same(grants.roles, was.roles) || !same(grants.machines.map((m) => m.toLowerCase()), was.machines) || disabledChange;
       const emailChange = o.email !== undefined && o.email.trim() !== (was.email ?? '');
       const e = regrant || emailChange ? vault.update(name, { ...grants, owner: grants.owner ?? '', ...(wantDisabled !== undefined ? { disabled: wantDisabled } : {}), ...(o.email !== undefined ? { email: o.email } : {}) }) : vault.list().find((x) => x.name === name)!;
-      console.log(`${renamedFrom ? 'renamed' : rotated ? 'rotated' : regrant || emailChange ? 'regranted' : 'unchanged'}: ${show(e)}${renamedFrom ? ` (was ${renamedFrom})` : ''}`);
+      console.log(`${renamedFrom ? 'renamed' : rotated ? 'rotated' : regrant || emailChange ? 'regranted' : 'unchanged'}: ${show(e)}${renamedFrom ? ` (was ${renamedFrom})` : ''}${repointedPin ? ` (orchestrator.agySignIn -> ${repointedPin})` : ''}`);
       break;
     }
     case 'export': {
@@ -322,8 +356,11 @@ try {
       break;
     }
     case 'rename': {
-      const e = vault.rename(args[1] ?? die('rename OLD NEW'), args[2] ?? die('rename OLD NEW'));
-      console.log(`renamed: ${show(e)}`);
+      const from = args[1] ?? die('rename OLD NEW');
+      const to = args[2] ?? die('rename OLD NEW');
+      const e = vault.rename(from, to);
+      const repointed = e.kind === 'antigravity' ? repointAgyPin(from, to) : undefined;
+      console.log(`renamed: ${show(e)}${repointed ? ` (orchestrator.agySignIn -> ${repointed})` : ''}`);
       break;
     }
     case 'remove': {
