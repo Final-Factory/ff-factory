@@ -137,9 +137,10 @@ test('w1596: a worker install says it updates over its link; the portal sends th
   assert.equal(r.commit, s.repo.commit);
   const f = updateFiles(s.appDir);
   assert.equal(git(f.src, 'rev-parse', 'HEAD'), s.repo.commit, "the install's checkout is at the portal's commit");
+  // w9796: the mark is written off the event loop, just after the report went
+  await until('the daemon marked the report sent', () => readJson<UpdateJob>(f.job)?.reported === true);
   const job = readJson<UpdateJob>(f.job)!;
   assert.deepEqual([job.form, job.commit, job.flags, job.service, job.root], ['update', s.repo.commit, { maxUnity: 2 }, 'com.fffactory.linktest', s.root]);
-  assert.equal(job.reported, true, 'the daemon marked the report sent');
   await s.d.selfUpdate.tick();
   assert.deepEqual(removed, ['com.fffactory.linktest'], "the ended job's task or LaunchAgent is removed once reported");
   assert.equal(readJson<UpdateJob>(f.job)?.removed, true);
@@ -358,7 +359,8 @@ test('w1596: a restart over the link answers, then the daemon exits for its supe
     await new Promise((r) => setTimeout(r, 300));
   };
   const ticking = s.d.selfUpdate.tick();
-  assert.equal(removal, true, 'the removal is under way');
+  // w9796: the tick reads the job off the event loop first
+  await until('the removal is under way', () => removal);
   await s.mm.linkControl('mx', 'uninstall');
   await ticking;
   assert.equal(readJson<UpdateJob>(updateFiles(s.appDir).job)?.form, 'uninstall');

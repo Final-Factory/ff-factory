@@ -787,7 +787,7 @@ function writeAtomic(file: string, data: string) {
  * writeAtomic off the loop (w6695): the same file, written whole the same way. In the arbiter's look one write held BEAST's
  * daemon 14.7 s (2026-11-28 04:28Z, a busy disk).
  */
-async function writeAtomicAsync(file: string, data: string, beforeRename?: () => boolean): Promise<boolean> {
+async function writeAtomicAsync(file: string, data: string, beforeRename?: () => boolean | Promise<boolean>): Promise<boolean> {
   const tmp = `${file}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
   try {
     await fs.promises.writeFile(tmp, data);
@@ -795,9 +795,9 @@ async function writeAtomicAsync(file: string, data: string, beforeRename?: () =>
     await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
     throw e;
   }
-  // Last before the rename, on the loop: what reads the file it replaces (the arbiter's look reads another arbiter's
+  // Last before the rename: what reads the file it replaces (the arbiter's look reads another arbiter's
   // arbiter.json here, so nothing it writes meanwhile is overwritten unseen). False: the file is left as it is.
-  if (beforeRename && !beforeRename()) {
+  if (beforeRename && !(await beforeRename())) {
     await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
     return false;
   }
@@ -819,6 +819,15 @@ async function writeAtomicAsync(file: string, data: string, beforeRename?: () =>
 function readJson<T>(file: string): T | undefined {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+/** readJson off the event loop (w9796): the arbiter's twin check read arbiter.json for 5.3 s on BEAST's F: (2026-12-18). */
+async function readJsonAsync<T>(file: string): Promise<T | undefined> {
+  try {
+    return JSON.parse(await fs.promises.readFile(file, 'utf8')) as T;
   } catch {
     return undefined;
   }
@@ -1036,9 +1045,9 @@ export class UnitySlots {
     // limit: the orchestrator hears of it once per arbiter, so it can be stopped. Read just before this look's own
     // arbiter.json replaces it (w6695: the write is awaited, and one read before it missed a twin written meanwhile).
     let checked = false;
-    const twin = (): boolean => {
+    const twin = async (): Promise<boolean> => {
       checked = true;
-      const cur = readJson<ArbiterFile>(arbiterFile(this.d.dir));
+      const cur = await readJsonAsync<ArbiterFile>(arbiterFile(this.d.dir));
       const other = !!cur?.instance && cur.instance !== this.instance && now - Date.parse(cur.at) <= ARBITER_FRESH_MS && this.d.alive(cur.pid);
       if (other && this.d.onNewerTwin && this.d.machine && cur!.machine === this.d.machine && cur!.startedAt && Date.parse(cur!.startedAt) > this.started) {
         // The same machine's newer daemon (an update started it beside this one): it keeps the mailbox, this one ends.
@@ -1060,7 +1069,7 @@ export class UnitySlots {
       // The next look writes it again; clients count it as gone only after a minute without one.
       this.d.log?.(`unity slots: could not write ${arbiterFile(this.d.dir)}: ${(e as Error).message}`);
       // A failed temporary write never reached the twin check: it runs on its own then, as before.
-      if (!checked) twin();
+      if (!checked) await twin();
     }
     return a;
   }

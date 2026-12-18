@@ -119,6 +119,10 @@ test('macOS runs cp inside the Seatbelt fence with its read rules on; Linux unde
   await assert.rejects(workerCopier({ platform: 'win32', run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst3'), { links: 'keep' }), /no Low node/);
   await workerCopier({ platform: 'win32', lowNode: () => 'C:/low/node.exe', run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst4'), { links: 'refuse' });
   assert.deepEqual(ran[2], ['C:/low/node.exe', ['-e', LOW_COPY_SCRIPT, path.join(d, 'src'), path.join(d, 'dst4'), 'refuse']]);
+  // w9796: the daemon's Low node copy is made off its event loop: an answer that comes later is awaited
+  await workerCopier({ platform: 'win32', lowNode: async () => 'C:/low/node2.exe', run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst5'), { links: 'keep' });
+  assert.equal(ran[3][0], 'C:/low/node2.exe');
+  await assert.rejects(workerCopier({ platform: 'win32', lowNode: async () => undefined, run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst6'), { links: 'keep' }), /no Low node/);
 });
 
 test('LOW_COPY_SCRIPT walks the tree without entering a link: keep makes it again, refuse ends with exit 3', async (t) => {

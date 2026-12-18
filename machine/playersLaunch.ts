@@ -43,7 +43,8 @@ export interface BrokerLauncherDeps {
   /** The player fence (Linux, macOS), probed once by the caller. */
   playerFence: () => PlayerFence;
   /** Windows: the Low-labelled node copy, or undefined when none can be made. */
-  lowNode?: () => string | undefined;
+  /** w9796: may answer later (the daemon makes the copy off its event loop). */
+  lowNode?: () => string | undefined | Promise<string | undefined>;
   base?: NodeJS.ProcessEnv;
   /** w8295: the sandbox's own determinism audit folder (daemon.ts lockEnvFor), or undefined to keep the daemon's. */
   sandboxAuditDir?: (sandbox: string) => string | undefined;
@@ -71,7 +72,7 @@ export function brokerLauncher(d: BrokerLauncherDeps): (l: BrokerLaunch) => Prom
     preparePlayerHome(playerHomeEnv(base, exeReadsGameDataDir(l.exe), platform));
     preparePlayerTemp(playerTempEnv(base, platform));
     if (platform === 'win32') {
-      const node = d.lowNode?.();
+      const node = await d.lowNode?.();
       if (!node) return { refused: "no Low node copy to start it with; a worker's build is never started at the daemon's Medium integrity" };
       if (d.start) return { pid: await d.start(node, ['-e', FENCED_LAUNCH_SCRIPT, l.exe, l.cwd, JSON.stringify(l.args)], l.cwd, env) };
       const r = await run(node, ['-e', FENCED_LAUNCH_SCRIPT, l.exe, l.cwd, JSON.stringify(l.args)], { timeoutMs: 60_000, env });
