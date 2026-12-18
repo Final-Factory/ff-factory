@@ -7,17 +7,50 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-/** Something that runs calls at once: threads or processes, async gathers, xargs -P, GNU parallel. */
-const PARALLEL = /\bThreadPoolExecutor\b|\bProcessPoolExecutor\b|\bconcurrent\.futures\b|\bmultiprocessing\b|\bthreading\.Thread\b|\basyncio\.gather\b|\baiohttp\b|\bhttpx\.AsyncClient\b|\bPromise\.(all|allSettled|any)\s*\(|\bxargs\b[^\n|;]*\s-P\s*\d*|\bparallel\s+[^\n]*\bgh\b|\bStart-Job\b|\bForEach-Object\s+-Parallel\b/;
+/** Code that runs calls at once: threads or processes, async gathers. It counts in a script file a command runs, or in a program
+ * written inline (`python -c`, `node -e`, a heredoc), never in a plain command's arguments (`grep -n Promise.all x.ts`). */
+const CODE_PARALLEL = /\bThreadPoolExecutor\b|\bProcessPoolExecutor\b|\bconcurrent\.futures\b|\bmultiprocessing\b|\bthreading\.Thread\b|\basyncio\.gather\b|\baiohttp\b|\bhttpx\.AsyncClient\b|\bPromise\.(all|allSettled|any)\s*\(/;
+/** The shell's own fan-outs: xargs -P, GNU parallel, PowerShell jobs. */
+const SHELL_PARALLEL = /\bxargs\b[^\n|;]*\s-P\s*\d*|\bparallel\s+[^\n]*\bgh\b|\bStart-Job\b|\bForEach-Object\s+-Parallel\b/;
+const PARALLEL = new RegExp(`${CODE_PARALLEL.source}|${SHELL_PARALLEL.source}`);
+/** A program written into the command: `-c`, `-e`, `-Command`, a heredoc. */
+const INLINE = /\s-(c|e|Command)\s|<</;
 /** Calls to GitHub's API: its host, the gh CLI as a subprocess, or a GitHub client library. */
 const GITHUB = /api\.github\.com|["'`]gh["'`]|\bgh\s+(api|run|pr|issue|repo|release|workflow|search)\b|\bPyGithub\b|\bfrom github import\b|\bOctokit\b|\b@octokit\//;
 /** `gh …&` (a call sent to the background) inside a loop. */
 const BACKGROUND_GH = /\b(for|while)\b[\s\S]*\bgh\s+\S[^\n;]*[^&]&(\s|;|$)[\s\S]*\bdone\b/;
 
-/** The script files a command runs, as written (quotes off): `python x.py`, `node y.mjs`, `bash z.sh`, `./a.sh`. */
+const SCRIPT = /\.(?:py|mjs|cjs|js|ts|sh|ps1|rb|pl)$/i;
+const INTERPRETER = /^(?:python[\d.]*|py|node|bash|sh|zsh|pwsh|powershell|ruby|perl|deno|bun|tsx|ts-node)$/i;
+/** Words that run the command after them: `timeout 60 node x.mjs`, `uv run --with pillow python3 x.py`. */
+const WRAPPER = /^(?:sudo|time|nice|env|exec|npx|nohup|timeout|uv|run|xvfb-run)$/i;
+/** A wrapper's options that take the next word. */
+const VALUED = /^(?:--(?:with|from|python|project|directory|env-file|signal|kill-after)|-[sku])$/;
+
+/**
+ * The script files a command runs, as written (quotes off): the program of a simple command (`./a.sh`), or a script handed to
+ * an interpreter (`python x.py`, `node --import ./t.ts y.ts`, `uv run --with x python3 z.py`). A script only named as an
+ * argument (`grep -n x machine/daemon.ts`, `cat a.py`) is not run, so it is not read.
+ */
 export function scriptsOf(command: string): string[] {
   const out: string[] = [];
-  for (const m of command.matchAll(/(?:^|[\s;&|(])["']?((?:[A-Za-z]:)?[^\s"';&|()<>]+\.(?:py|mjs|cjs|js|ts|sh|ps1|rb|pl))["']?(?=[\s;&|)]|$)/g)) out.push(m[1]);
+  for (const seg of command.split(/&&|\|\||[;&|\n()]/)) {
+    const words = seg.trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, '')).filter(Boolean);
+    let i = 0;
+    while (i < words.length && /^\w+=/.test(words[i])) i++;
+    // Past wrappers and their options (`timeout 60`, `uv run -q --with pillow`) to the program.
+    for (let wrapped = false; i < words.length; ) {
+      const w = words[i];
+      if (WRAPPER.test(w)) wrapped = true;
+      else if (!wrapped || !(w.startsWith('-') || /^\d+(\.\d+)?[smhd]?$/.test(w))) break;
+      i += wrapped && VALUED.test(w) ? 2 : 1;
+    }
+    const program = words[i];
+    if (!program) continue;
+    const name = program.replace(/\\/g, '/').split('/').pop()!.replace(/\.exe$/i, '');
+    if (SCRIPT.test(program)) out.push(program);
+    else if (INTERPRETER.test(name)) for (const w of words.slice(i + 1)) if (SCRIPT.test(w)) out.push(w);
+  }
   return [...new Set(out)];
 }
 
@@ -42,6 +75,8 @@ const MAX_SCRIPT = 512 * 1024;
 export function textsOf(command: string, env: Record<string, string | undefined>, cwd: string | undefined, read: (f: string) => string | undefined = readHead): { where: string; text: string }[] {
   const out = [{ where: 'the command', text: command }];
   for (const s of scriptsOf(command)) {
+    // A test file holds fan-outs as its data (ghFanOut.test.ts holds the 2026-12-18 script): running it calls nothing.
+    if (/\.test\.[cm]?[jt]s$/i.test(s)) continue;
     const f = resolveScript(s, env, cwd);
     const text = f ? read(f) : undefined;
     if (text) out.push({ where: s, text });
@@ -71,7 +106,8 @@ export const FAN_OUT_FIX =
 export function fanOutRefusal(command: string, env: Record<string, string | undefined> = {}, cwd?: string, read?: (f: string) => string | undefined): string | undefined {
   if (BACKGROUND_GH.test(command)) return `Refused (w9813): this command sends gh calls to the background in a loop, so they run at once on the shared GitHub account. ${FAN_OUT_FIX}`;
   for (const t of textsOf(command, env, cwd, read)) {
-    if (PARALLEL.test(t.text) && GITHUB.test(t.text)) return `Refused (w9813): ${t.where === 'the command' ? 'this command' : t.where} calls GitHub in parallel (${PARALLEL.exec(t.text)![0].trim()}). ${FAN_OUT_FIX}`;
+    const fanOut = t.where === 'the command' && !INLINE.test(t.text) ? SHELL_PARALLEL : PARALLEL;
+    if (fanOut.test(t.text) && GITHUB.test(t.text)) return `Refused (w9813): ${t.where === 'the command' ? 'this command' : t.where} calls GitHub in parallel (${fanOut.exec(t.text)![0].trim()}). ${FAN_OUT_FIX}`;
   }
   return undefined;
 }

@@ -1,0 +1,6 @@
+- **The GitHub fan-out guard reads only the scripts a command runs** (w9813, for lothsahn): live on 2026-12-18 it refused
+  `grep … machine/daemon.ts`, `rm -f x.py` and `node --test server/ghFanOut.test.ts`, taking every file named in a command
+  for a script it runs. It now reads the program of each simple command and the scripts handed to an interpreter (past
+  `timeout`, `env`, `uv run --with …` and the like), skips `*.test.*` files, and counts thread pools or `Promise.all` in the
+  command's own text only in an inline program (`-c`, `-e`, a heredoc); `xargs -P`, GNU parallel and `gh … &` in a loop
+  are still refused anywhere.
