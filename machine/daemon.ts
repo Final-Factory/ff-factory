@@ -146,6 +146,7 @@ import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
+import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
 import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
@@ -3711,6 +3712,8 @@ export class Daemon {
       installLeftoversShim(bin, node, undefined, undefined, cleanupFactsFile(appDirOfConfig(this.cfg)));
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
       installPrShim(bin, node);
+      // ff-runs (w9813): a repository's CI run history through the GitHub throttle's cache, never a fan-out of gh calls.
+      installRunsShim(bin, node);
       // ff-eval (w8920): a model eval on the worker's own Claude login, run here (machine/evalRuns.ts).
       installEvalShim(bin, node);
       // w5836: python where a macOS or Linux machine has only python3, for the documented `python "$FF_SKILLS/…"` commands.
@@ -4097,7 +4100,7 @@ export class Daemon {
       key: this.rpcKey,
       infoFile: rpcInfoFile(appDirOfConfig(this.cfg)),
       alsoInfoFile: legacyRpcInfoFile(appDirOfConfig(this.cfg)),
-      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers(), ...this.evalRunsHandlers(), ...this.evidenceRefreshHandlers() },
+      handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers(), ...this.evalRunsHandlers(), ...this.evidenceRefreshHandlers(), ...this.ghThrottleHandlers() },
       bodyLimits: { 'eval/run': EVAL_BODY_LIMIT },
       ...(this.cfg.root ? { benchLock: benchLockDir(this.cfg.root) } : {}),
       log: (line) => log(line),
@@ -5998,6 +6001,26 @@ export class Daemon {
       killTree: (child) => (child.pid ? killTree(child.pid, 5000).catch(() => undefined) : undefined),
       log: (l) => log(l),
     });
+  }
+
+  /**
+   * w9813: the fleet's GitHub throttle for this machine's workers: a gh shim's lease and its return (`gh/permit`, `gh/done`),
+   * and ff-runs' cached run history (`gh/runs`, `gh/jobs`), each passed to the portal for the session that asks
+   * (server/ghThrottleHub.ts). A refusal comes back as the portal's words; the shim then runs gh as before (it fails open).
+   */
+  private ghThrottleHandlers(): Record<string, RpcHandler> {
+    const fwd =
+      (method: string, timeoutMs: number): RpcHandler =>
+      async (caller, body) => {
+        let text: string;
+        try {
+          text = await this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: caller.session, method, args: body }, timeoutMs);
+        } catch (e) {
+          throw new RpcRefused((e as Error).message, 503);
+        }
+        return JSON.parse(text || '{}') as Record<string, unknown>;
+      };
+    return { 'gh/permit': fwd('gh_permit', 10_000), 'gh/done': fwd('gh_done', 10_000), 'gh/runs': fwd('gh_runs', 10 * 60_000), 'gh/jobs': fwd('gh_jobs', 10 * 60_000) };
   }
 
   /** w9186: `evidence/refresh`, so `ff-pr` refreshes `<root>/tools-medium/final-factory-agents` outside the worker fence. */

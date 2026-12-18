@@ -114,6 +114,7 @@ import { CiQueueWatch } from './ciQueueWatch.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
+import { startThrottleLog } from './ghThrottleHub.ts';
 import { CiReadWatch, ciReadBanner, ciReadLine, repoSlug } from './ciReadHealth.ts';
 import { ghLoginBanner, ghLoginStatusLines } from '../shared/ghLogin.ts';
 import { GITHUB_REQUIRED_REPOS } from '../shared/githubRequirements.ts';
@@ -463,6 +464,8 @@ const ensurePortalAgy = () => {
 ensurePortalAgy();
 // w3758: the portal's gh calls by caller, with the token's budget beside them, every 15 minutes (server/ghBudget.ts).
 startGhCallLog(ghRunner(undefined, 'the rate limit read'));
+// w9813: what the GitHub throttle held back, by account and lane, every 15 minutes (docs/github-throttle.md).
+startThrottleLog();
 // w5888: what a start can put off waits until the coordinators resumed after a restart have answered (their first turns waited
 // 2-5 min while these chores held the VM's two vCPUs, measured 2026-11-26), from 30 s after the start (the resumes are asked
 // for at 2 s) and never more than 5 min.

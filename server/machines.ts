@@ -1,4 +1,5 @@
 import type { LongRunHold } from '../machine/longRunHold.ts';
+import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf } from '../shared/workSettings.ts';
 import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
@@ -562,6 +563,8 @@ export interface MachineHooks {
   specFor: (info: SessionInfo, m: Machine) => LaunchSpec;
   /** Answers for the MCP tools a session's spec lists. */
   handlersFor: (info: SessionInfo, m: Machine) => Partial<Record<CatalogTool, ToolHandler>>;
+  /** w9813: the GitHub throttle's calls a session's daemon forwards (server/ghThrottleHub.ts ghRpc); the answer is JSON text. */
+  ghRpc?: (info: SessionInfo, method: GhRpcMethod, args: Record<string, unknown>) => Promise<string>;
   /** w6998: a move rescue's publish_attachment for worker `info` (stopped or moved), opened by its move_rescue call (M6). */
   rescuePublish?: (info: SessionInfo, m: Machine, args: Record<string, unknown>) => Promise<string>;
   /** The Claude account the last spec built for a session names, in words safe to show (w1031): kept as SessionInfo.ranAs when a process starts. */
@@ -4815,6 +4818,11 @@ export class MachineManager {
       if (ri && this.hooks?.rescuePublish) return { type: 'rpc_result', id: msg.id, ok: true, text: await this.hooks.rescuePublish(ri, this.require(id), msg.args) };
       const s = this.handle(msg.sessionId);
       if (!s || s.info.machineId !== id) throw new Error('unknown session');
+      // w9813: the GitHub throttle's calls (a worker's gh shim, ff-pr, ff-runs), answered by the portal's one throttle.
+      if (isGhRpcMethod(msg.method)) {
+        if (!this.hooks?.ghRpc) throw new Error(`${msg.method} is not available on this portal`);
+        return { type: 'rpc_result', id: msg.id, ok: true, text: await this.hooks.ghRpc(s.info, msg.method, msg.args) };
+      }
       const h = this.hooks?.handlersFor(s.info, this.require(id))[msg.method];
       if (!h) throw new Error(`${msg.method} is not available to this session`);
       reply = { type: 'rpc_result', id: msg.id, ok: true, text: await h(msg.args) };
