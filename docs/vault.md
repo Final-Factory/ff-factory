@@ -1180,8 +1180,8 @@ in the ledger and his orchestrator hears their reports.
 ```
 
 `claude-token` stays and is a pool of one. A `<name>` in `claude-tokens/` or `gemini-tokens/` is 1 to 16 of `a-z 0-9 . _ -`, starting with a letter or digit
-(upper case is read as lower). Each file is an entry `vault-<user>-<name>` (`claude-token` is `vault-<user>`); all of a person's Claude entries are
-their pool (section 4). Each file in `gemini-tokens/` is an Antigravity CLI sign-in (`kind: antigravity`) under the same `vault-<user>-<name>` scheme (using the next free number `<n>` that no Claude or Gemini entry holds, never colliding), with `<name>.meta` recording `type=gemini` and its grants (`share`, `roles`, `machines`; defaulting to `share=owner`, `roles=workers,standing`, `machines=*` if `.meta` is absent).
+(upper case is read as lower). Each file in `claude-tokens/` is an entry `vault-<user>-<name>` (`claude-token` is `vault-<user>`); all of a person's Claude entries are
+their pool (section 4). Each file in `gemini-tokens/` is an Antigravity CLI sign-in (`kind: antigravity`) named **`vault-<user>-gemini-<name>`** (w9741, e.g. `vault-ben-gemini-1` — separate from Claude slots so `claude-tokens/1` and `gemini-tokens/1` never collide), with `<name>.meta` recording `type=gemini` and its grants (`share`, `roles`, `machines`; defaulting to `share=owner`, `roles=workers,standing`, `machines=*` if `.meta` is absent). Renaming an Antigravity entry (`fffctl vault rename` or `fffctl vault put` matching its fingerprint) preserves its entry `id`, fingerprint, cell lending, and usage/spend calibration history, and automatically repoints `config.json`'s `orchestrator.agySignIn` when it named the old entry.
 
 **How the VM gets them: pushed in, not shared.** `sudo fff-vm vault-sync` (`deploy/vm/host/vault.sh`) sends each file
 over ssh's stdin to `fffctl vault put` in the VM, as the installer already sends the Claude and GitHub tokens
@@ -1280,7 +1280,7 @@ Two host-side timers run the same read-from-VM copy (`vault_pull`, host-initiate
 |---|---|
 | Claude, `vault-<person>` | `people/<person>/claude-token` |
 | Claude, `vault-<person>-<n>` (not `-github`) | `people/<person>/claude-tokens/<n>` |
-| Antigravity (Gemini), `vault-<person>-<n>` (not `-github`), owned by `<person>` (w9697) | `people/<person>/gemini-tokens/<n>`, with `type=gemini`, `kind=antigravity` and its grants in `<n>.meta` |
+| Antigravity (Gemini), `vault-<person>-gemini-<n>` owned by `<person>` (w9697, w9741) | `people/<person>/gemini-tokens/<n>`, with `type=gemini`, `kind=antigravity` and its grants in `<n>.meta` |
 | GitHub, `vault-<person>-github`, a fine-grained token | `people/<person>/github-token` |
 | any other personal entry owned by `<person>` (w9741): `share: owner` entries such as named GitHub tokens (`finalfactory-git-ben`), personal `env` entries, `gemini` API keys, classic `ghp_` tokens, or personal Claude/Antigravity sign-ins | `people/<person>/extras/<name>/value`, with its kind, variable, grants and `disabled` flag in `people/<person>/extras/<name>/meta` |
 | shared, ownerless, or build/release accounts: Max's `max-discord`, build/release credentials (`roles` containing `releases`, e.g. `lothsahn-steam` / `FFSTEAM_PASSWORD` even when `owner` names a person), shared `env`/`github`/`gemini` entries (`share: anyone`), or ownerless entries (`owner: -`) | `vault-extra/<name>/value`, with its kind, variable, grants and `disabled` flag in `vault-extra/<name>/meta` |

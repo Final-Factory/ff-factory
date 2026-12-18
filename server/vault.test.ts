@@ -817,4 +817,23 @@ test('w9741: vault remove records a tombstone cleared on re-add or rename; vault
   assert.deepEqual(v.releaseSecrets('lothdesktop'), { env: { FFSTEAM_PASSWORD: STEAM_PW }, problems: [] });
   assert.deepEqual(v.releaseSecrets('m3').env, {}, 'only on granted release machines');
   assert.equal(v.forRun({ machineId: 'beast', role: 'workers', userId: 'lothsahn' }, { claude: false }).env.FFSTEAM_PASSWORD, undefined, 'kept out of worker runs');
+
+  // Antigravity rename (w9741): vault-ben-2 -> vault-ben-gemini-1 repoints config.json orchestrator.agySignIn
+  // (both via explicit `vault rename` and via `vault put` fingerprint-rename) while preserving id and fingerprint.
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/antigravity-oauth-token': Buffer.from('token-9741').toString('base64') } });
+  const putAgy = cli(`${bundle}\n`, 'put', '--name', 'vault-ben-2', '--kind', 'antigravity', '--owner', 'ben', '--share', 'anyone', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(putAgy.status, 0, putAgy.stderr);
+  const beforeId = v.list().find((e) => e.name === 'vault-ben-2')?.id;
+  fs.writeFileSync(cfgFile, JSON.stringify({ dataDir: data, sandboxRoot: path.join(dir, 'sb'), repo: { url: 'https://example.test/g.git', basePath: path.join(dir, 'base') }, unity: { editorPath: 'x' }, orchestrator: { agySignIn: 'vault-ben-2' } }));
+  const putRename = cli(`${bundle}\n`, 'put', '--name', 'vault-ben-gemini-1', '--kind', 'antigravity', '--owner', 'ben', '--share', 'anyone', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(putRename.status, 0, putRename.stderr);
+  assert.match(putRename.stdout, /^renamed: vault-ben-gemini-1 .*\(was vault-ben-2\) \(orchestrator\.agySignIn -> vault-ben-gemini-1\)/);
+  assert.equal(v.list().find((e) => e.name === 'vault-ben-gemini-1')?.id, beforeId, 'id preserved across rename');
+  assert.equal(JSON.parse(fs.readFileSync(cfgFile, 'utf8')).orchestrator.agySignIn, 'vault-ben-gemini-1');
+  // Explicit `vault rename` also repoints orchestrator.agySignIn (preserving "vault:" prefix when used).
+  fs.writeFileSync(cfgFile, JSON.stringify({ dataDir: data, sandboxRoot: path.join(dir, 'sb'), repo: { url: 'https://example.test/g.git', basePath: path.join(dir, 'base') }, unity: { editorPath: 'x' }, orchestrator: { agySignIn: 'vault:vault-ben-gemini-1' } }));
+  const explicitRename = cli(undefined, 'rename', 'vault-ben-gemini-1', 'vault-ben-gemini-2');
+  assert.equal(explicitRename.status, 0, explicitRename.stderr);
+  assert.match(explicitRename.stdout, /\(orchestrator\.agySignIn -> vault:vault-ben-gemini-2\)/);
+  assert.equal(JSON.parse(fs.readFileSync(cfgFile, 'utf8')).orchestrator.agySignIn, 'vault:vault-ben-gemini-2');
 });

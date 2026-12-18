@@ -9,10 +9,10 @@
 #                                                        more of them, one token per file (w739: a person's pool; the
 #                                                        <name> is 1-16 of a-z 0-9 . _ - and starts with a letter or digit)
 #   /etc/fff-vm/secrets/people/<user id>/gemini-tokens/<name>
-#                                                        one Antigravity (Gemini) CLI sign-in bundle per file (w9697; <name>
-#                                                        is 1-16 of a-z 0-9 . _ - starting with a letter or digit, same slot
-#                                                        scheme as claude-tokens/ -> vault-<user>-<name>), with its metadata
-#                                                        in <name>.meta (type=gemini, kind=antigravity, share, roles, machines)
+#                                                        one Antigravity (Gemini) CLI sign-in bundle per file (w9697, w9741;
+#                                                        <name> is 1-16 of a-z 0-9 . _ - starting with a letter or digit ->
+#                                                        vault-<user>-gemini-<name>, e.g. vault-ben-gemini-1), with its
+#                                                        metadata in <name>.meta (type=gemini, kind=antigravity, share, roles, machines)
 #   /etc/fff-vm/secrets/people/<user id>/github-token    one fine-grained GitHub token (github_pat_...)
 #   /etc/fff-vm/secrets/people/<user id>/extras/<name>/{value,meta}
 #                                                        any other personal entry owned by <user id> (w9741: named GitHub
@@ -230,8 +230,8 @@ vault_target() {
         if [ "$slot" != "$name" ] && [ "$slot" != github ] && [[ "$slot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]]; then echo "$VAULT_PEOPLE/$owner/claude-tokens/$slot"; return; fi
         ;;
       antigravity)
-        slot=${name#"vault-$lower-"}
-        if [ "$slot" != "$name" ] && [ "$slot" != github ] && [[ "$slot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]]; then echo "$VAULT_PEOPLE/$owner/gemini-tokens/$slot"; return; fi
+        slot=${name#"vault-$lower-gemini-"}
+        if [ "$slot" != "$name" ] && [[ "$slot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]]; then echo "$VAULT_PEOPLE/$owner/gemini-tokens/$slot"; return; fi
         ;;
       github) if [ "$name" = "vault-$lower-github" ]; then echo "$VAULT_PEOPLE/$owner/github-token"; return; fi ;;
     esac
@@ -671,7 +671,7 @@ vault_sync() {
           case "$gslot" in *.meta | *.prev | *.tmp) continue ;; esac
           gslot=$(tr '[:upper:]' '[:lower:]' <<<"$gslot")
           [[ "$gslot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]] || { warn "vault: $file is not named 1-16 of a-z 0-9 . _ - (starting with a letter or digit); skipped"; rc=1; continue; }
-          todo+=("antigravity|$file|vault-$lower-$gslot|")
+          todo+=("antigravity|$file|vault-$lower-gemini-$gslot|")
         done
       fi
       local item
