@@ -2096,15 +2096,26 @@ how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) liste
 **Host files under `people/<id>/gemini-tokens/` (w9697).** lothsahn (2026-12-18): "Specifically I'd like them in `/etc/fff-vm/secrets/people/ben` like `claude-tokens`. Put it in a `gemini-tokens` folder" with metadata indicating type `gemini`.
 - **Layout:** `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<name>` (`0600` in a `0700` folder) holds the sealed bundle JSON, and `<name>.meta` (`0600`) holds `type=gemini`, `kind=antigravity`, `share`, `roles`, and `machines` (for `agy-ben`: `share=anyone`, `roles=workers,standing`, `machines=*`). The vault entry keeps its exact `<name>` (e.g. `agy-ben`), so `orchestrator.agySignIn`, `fffctl vault list`, and the H4 hub/cell split (`h4FinalFactoryCell.ts`) work unchanged.
 - **Sync, nightly copy, refresh, removal, rebuild:** `vault-pull` / `nightly_vault_copy` copies any owned `antigravity` entry from the VM into `people/<id>/gemini-tokens/<name>` + `<name>.meta` (updating `<name>` and keeping `<name>.prev` when `agy` refreshes its OAuth token in the VM, without clobbering `<name>.meta` or raising a conflict alert). `vault-sync` pushes `people/<id>/gemini-tokens/<name>` with its `.meta` grants (`fffctl vault put --kind antigravity`), restores it into a rebuilt VM, and removes it from the VM when the host bundle file is deleted (tracked in `vault-synced`). Any leftover duplicate under `vault-extra/<name>/` is warned on and never double-restored or resurrected after deletion.
-- **Migrating `agy-ben` on the FFBox host (root):**
-  ```bash
-  cd /opt/ff-factory && sudo git pull
-  sudo deploy/vm/host/install.sh --guest-only     # installs updated vault.sh on the host
-  sudo fff-vm vault-sync                          # pulls agy-ben into people/ben/gemini-tokens/agy-ben (+ .meta, share=anyone)
-  sudo rm -rf /etc/fff-vm/secrets/vault-extra/agy-ben   # remove any duplicate vault-extra copy if present
-  sudo ls -la /etc/fff-vm/secrets/people/ben/gemini-tokens/
-  sudo fff-vm ssh 'sudo fffctl vault list'        # verify agy-ben shows type gemini, shared with anyone, coordinators
-  ```
+- **Migrating `agy-ben` on the FFBox host (root; copy-first, zero-loss order):**
+  1. Install updated host scripts and copy `agy-ben` from the VM into `people/ben/gemini-tokens/` without touching the VM entry or any `vault-extra/` copy:
+     ```bash
+     cd /opt/ff-factory && sudo git pull
+     sudo deploy/vm/host/install.sh --guest-only     # installs updated vault.sh on the host
+     sudo fff-vm vault-pull                          # copies agy-ben to people/ben/gemini-tokens/agy-ben (+ .meta, share=anyone)
+     ```
+  2. Verify the host copy byte-for-byte against the VM entry by SHA-256 fingerprint (never print the secret value), verify `.meta`, and run `vault-sync` + `vault list` while keeping any `vault-extra/agy-ben` copy intact:
+     ```bash
+     sudo sh -c 'tr -d "[:space:]" </etc/fff-vm/secrets/people/ben/gemini-tokens/agy-ben | sha256sum | cut -c1-12'
+     sudo fff-vm ssh 'sudo fffctl vault export --manifest' | awk -F'\t' '$1=="agy-ben"{print $1,$2,$4,$5,$8}'
+     sudo cat /etc/fff-vm/secrets/people/ben/gemini-tokens/agy-ben.meta
+     sudo fff-vm vault-sync                          # keeps agy-ben unchanged; warns if vault-extra/agy-ben exists (leaves it intact)
+     sudo fff-vm ssh 'sudo fffctl vault list'        # verify agy-ben shows type gemini, shared with anyone, coordinators
+     ```
+  3. Confirm a Gemini run starts and succeeds on `agy-ben`. If any step above fails, stop immediately with both copies intact and report.
+  4. **Only after** that Gemini run succeeds, remove any duplicate `vault-extra/agy-ben` copy:
+     ```bash
+     sudo rm -rf /etc/fff-vm/secrets/vault-extra/agy-ben
+     ```
 
 ## 17. Claude sign-ins lent from the main portal to project cells (w8926)
 

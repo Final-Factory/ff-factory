@@ -736,6 +736,30 @@ out=$(pull); secret=$out
 [ -f "$X/agy-orphan/value" ] && [ "$(cat "$X/agy-orphan/value")" = "$agy2" ] || fail "orphan antigravity did not go to vault-extra: $out"
 ok "migration from vault-extra/agy-ben: lands in gemini-tokens/ without double-restore, warns on duplicate, never resurrects a deletion; ownerless antigravity stays in vault-extra/"
 
+# Mid-migration safety (w9697): no path in vault-sync, nightly_vault_copy, or --prune may delete a not-yet-copied agy-ben.
+fresh
+vm_add agy-ben antigravity ben "$agy1" "" anyone workers,standing '*'
+mkdir -p "$X/agy-ben"
+printf '%s\n' "$agy1" >"$X/agy-ben/value"
+printf 'kind=antigravity\nenv=-\nowner=ben\nshare=anyone\nroles=workers,standing\nmachines=*\n' >"$X/agy-ben/meta"
+# 1) Export fails mid-migration (normal sync and --prune): agy-ben stays in VM and vault-extra stays untouched.
+out=$(FAKE_EXPORT_FAIL=agy-ben standalone); secret=$out
+[ -f "$FAKE/vault/agy-ben" ] && [ "$(vm_value agy-ben)" = "$agy1" ] && [ -f "$X/agy-ben/value" ] || fail "mid-migration export fail: agy-ben was lost: $out"
+out=$(FAKE_EXPORT_FAIL=agy-ben standalone --prune); secret=$out
+[ -f "$FAKE/vault/agy-ben" ] && [ "$(vm_value agy-ben)" = "$agy1" ] && [ -f "$X/agy-ben/value" ] || fail "mid-migration export fail --prune: agy-ben was lost: $out"
+# 2) Manifest fails mid-migration (--prune): agy-ben stays in VM.
+out=$(FAKE_NO_EXPORT=1 standalone --prune); secret=$out
+[ -f "$FAKE/vault/agy-ben" ] && [ "$(vm_value agy-ben)" = "$agy1" ] || fail "mid-migration manifest fail --prune: agy-ben was lost: $out"
+# 3) --prune before any prior pull: vault_pull copies agy-ben first and --prune keeps it, leaving vault-extra untouched too.
+out=$(standalone --prune); secret=$out
+[ -f "$FAKE/vault/agy-ben" ] && [ "$(vm_value agy-ben)" = "$agy1" ] || fail "mid-migration --prune: agy-ben was removed from VM: $out"
+[ -f "$gf" ] && [ "$(cat "$gf")" = "$agy1" ] && [ -f "$X/agy-ben/value" ] || fail "mid-migration --prune: host copy or vault-extra copy missing: $out"
+# 4) While both people/ben/gemini-tokens/agy-ben and vault-extra/agy-ben coexist (awaiting Gemini run confirmation), pull and sync keep both and VM untouched.
+out=$(pull); secret=$out
+out2=$(standalone); secret=$out2
+[ "$(vm_value agy-ben)" = "$agy1" ] && [ "$(cat "$gf")" = "$agy1" ] && [ "$(cat "$X/agy-ben/value")" = "$agy1" ] || fail "mid-migration coexist: a copy was altered or removed"
+ok "mid-migration safety: vault-sync, vault-pull, and --prune never delete a not-yet-copied agy-ben (even on export/manifest failure) and keep both copies intact until cleanup"
+
 # ---------------------------------------------------------------- w749: the nightly's copy is in fff-vm, before the VM stops
 awk '/^cmd_nightly\(\) \{/ {n = 1} n && /nightly_vault_copy$/ {c = NR} n && /prepare-shutdown/ {p = NR} END {exit !(c && p && c < p)}' "$H/fff-vm" || fail "fff-vm nightly does not copy the vault entries before it drains and stops the VM"
 ok "fff-vm nightly runs the copy before the drain and the shutdown"
