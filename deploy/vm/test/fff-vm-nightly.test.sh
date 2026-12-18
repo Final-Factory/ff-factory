@@ -360,4 +360,64 @@ matches 'the portal is up' "$T/out" || fail "11: a failing copy held the restart
 matches -F 'vault copy' "$FAKE_DIR/calls" || matches '^ntfy' "$FAKE_DIR/calls" || fail "11: a failing copy sent no alert: $(grep -n 'vault' "$T/out")"
 ok "nightly: the VM's vault entries are copied to the host before the drain; a failing copy alerts and the restart goes on"
 
+# 12. Periodic host-side vault pull (fff-vm-vault-pull.timer -> fff-vm vault-pull-tick, w9697):
+# copies portal-added Claude, Gemini (Antigravity) and GitHub tokens within a tick, never pushes or resurrects deletions,
+# deduplicates conflict/failure alerts, and skips while the VM is down or in maintenance.
+host VM_MEMORY_MB=8192 VM_VCPUS=2 "NTFY_URL_FILE=$T/ntfy-url"
+echo http://ntfy.invalid/topic >"$T/ntfy-url"
+mkdir -p "$T/etc/ssh"
+: >"$T/etc/ssh/id_ed25519"
+gh_tok="github_pat_$(head -c 64 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -c 40)"
+printf '%s\n' "$tokn" >"$FAKE_DIR/value"
+printf '%s\n' "$agy_val" >"$FAKE_DIR/agy-value"
+printf '%s\n' "$gh_tok" >"$FAKE_DIR/gh-value"
+export FAKE_GH_FP FAKE_GH_L4
+FAKE_GH_FP=$(printf %s "$gh_tok" | sha256sum | cut -c1-12)
+FAKE_GH_L4=${gh_tok: -4}
+cat >"$T/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+D=$FAKE_DIR
+while [ $# -gt 0 ]; do case "$1" in -i | -o) shift 2 ;; *@*) shift; break ;; *) shift ;; esac; done
+echo "ssh $*" >>"$D/calls"
+case "$*" in
+  'sudo fffctl vault export --manifest')
+    [ -z "${FAKE_SSH_FAIL:-}" ] || exit 255
+    [ -n "${FAKE_REMOVED_CLAUDE:-}" ] || printf 'vault-ben-2\tclaude\t-\tben\towner\tworkers,standing\t*\t%s\t%s\t0\n' "$FAKE_FP" "$FAKE_L4"
+    printf 'vault-ben-4\tantigravity\t-\tben\tanyone\tworkers,standing\t*\t%s\t%s\t0\n' "$FAKE_AGY_FP" "$FAKE_AGY_L4"
+    printf 'vault-ben-github\tgithub\t-\tben\towner\tworkers,standing\t*\t%s\t%s\t0\n' "$FAKE_GH_FP" "$FAKE_GH_L4" ;;
+  'sudo fffctl vault export vault-ben-2') cat "$D/value" ;;
+  'sudo fffctl vault export vault-ben-4') cat "$D/agy-value" ;;
+  'sudo fffctl vault export vault-ben-github') cat "$D/gh-value" ;;
+  *) echo "unexpected ssh: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$T/bin/ssh"
+# Skipped while maintenance marker exists or VM is shut off
+mkdir -p "$T/run"
+: >"$T/run/maintenance"
+bash "$FFF_VM_LIB/fff-vm" vault-pull-tick >"$T/out" 2>&1
+[ ! -e "$T/etc/secrets/people/ben/claude-tokens/2" ] || fail "12: vault-pull-tick ran during maintenance"
+rm -f "$T/run/maintenance"
+echo "shut off" >"$FAKE_DIR/state"
+bash "$FFF_VM_LIB/fff-vm" vault-pull-tick >"$T/out" 2>&1
+[ ! -e "$T/etc/secrets/people/ben/claude-tokens/2" ] || fail "12: vault-pull-tick ran while VM was shut off"
+echo running >"$FAKE_DIR/state"
+# Normal tick copies Claude, Gemini (Antigravity) and GitHub entries and never pushes to VM
+bash "$FFF_VM_LIB/fff-vm" vault-pull-tick >"$T/out" 2>&1
+[ "$(cat "$T/etc/secrets/people/ben/claude-tokens/2" 2>/dev/null)" = "$tokn" ] || fail "12: claude token not pulled"
+[ "$(cat "$T/etc/secrets/people/ben/gemini-tokens/4" 2>/dev/null)" = "$agy_val" ] || fail "12: gemini sign-in not pulled"
+[ "$(cat "$T/etc/secrets/people/ben/github-token" 2>/dev/null)" = "$gh_tok" ] || fail "12: github token not pulled"
+! matches 'vault put' "$FAKE_DIR/calls" || fail "12: vault-pull-tick pushed to VM"
+! matches '^ntfy' "$FAKE_DIR/calls" || fail "12: clean vault-pull-tick alerted"
+# Removing an entry in the portal: vault-pull-tick never resurrects it (no vault put call)
+FAKE_REMOVED_CLAUDE=1 bash "$FFF_VM_LIB/fff-vm" vault-pull-tick >"$T/out" 2>&1
+! matches 'vault put' "$FAKE_DIR/calls" || fail "12: vault-pull-tick resurrected a portal-removed entry"
+# Failure alert deduplicates across repeated ticks and clears on recovery
+FAKE_SSH_FAIL=1 bash "$FFF_VM_LIB/fff-vm" vault-pull-tick >"$T/out" 2>&1
+FAKE_SSH_FAIL=1 bash "$FFF_VM_LIB/fff-vm" vault-pull-tick >"$T/out" 2>&1
+[ "$(grep -c '^ntfy' "$FAKE_DIR/calls")" = 1 ] || fail "12: repeated failure alerted $(grep -c '^ntfy' "$FAKE_DIR/calls") times instead of once"
+bash "$FFF_VM_LIB/fff-vm" vault-pull-tick >"$T/out" 2>&1
+[ ! -e "$T/state/vault-pull-alert.sha" ] || fail "12: alert dedup state not cleared after recovery"
+ok "periodic vault-pull-tick: copies Claude/Gemini/GitHub tokens, never pushes or resurrects deletions, deduplicates alerts, skips during maintenance/shutoff"
+
 echo "fff-vm-nightly.test.sh: $PASS passed"

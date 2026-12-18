@@ -1255,15 +1255,25 @@ had a vault entry for 'x'"), so a mistyped user id is noticed; `sudo fffctl vaul
 command line, never shown back), and the nightly copies them too (12.2). Only Claude tokens have the short form, because
 only they have a naming scheme the pool reads.
 
-### 12.2 The nightly copy to the host
+### 12.2 The periodic and nightly copy to the host
 
-`fff-vm nightly` (12:00 UTC, `fff-vm-nightly.timer`) runs `nightly_vault_copy` **first**, while the VM is up and before it
-drains the portal: every vault entry that exists in the VM and has no file on the host is copied to the host. It runs every
-night whether or not the VM restarts tonight (`NIGHTLY_MODE=off` skips the whole nightly). It never holds the restart back
-and never fails it: a problem is logged and sent as an alert (names and last four characters only). The same copy is
-`sudo fff-vm vault-pull` by hand, and the first step of every `fff-vm vault-sync` and of the installer's own sync, so a sync
-**never removes an entry that only the VM has**; when the copy cannot run (the VM's portal is not updated yet) the sync
-removes nothing and says so.
+Two host-side timers run the same read-from-VM copy (`vault_pull`, host-initiated over root-to-root ssh):
+
+- **Periodic copy (`fff-vm-vault-pull.timer`, w9697):** runs `fff-vm vault-pull-tick` every `VAULT_PULL_INTERVAL_SEC` seconds
+  (default **120 s**, `AccuracySec=10s`, so any Claude token, Antigravity/Gemini sign-in, or fine-grained GitHub token added
+  or rotated in the portal reaches `/etc/fff-vm/secrets/people/<id>/...` within ~2 minutes; set `VAULT_PULL_INTERVAL_SEC=0`
+  to disable). It skips quietly while the VM is off or in nightly maintenance, holds a non-blocking lock
+  (`/run/fff-vm/vault-pull.lock`), and deduplicates conflict/failure alerts (`vault-pull-alert.sha`) so one problem alerts once.
+  It **only pulls** — it never pushes to the VM, never overwrites a Claude/GitHub host file (host-file-wins on conflict stays),
+  and never resurrects an entry removed in the portal. The §12.3 security boundary is unchanged: the VM never writes host files
+  and never triggers commands on the host.
+- **Nightly copy (`fff-vm-nightly.timer`, 12:00 UTC):** `fff-vm nightly` runs `nightly_vault_copy` **first**, while the VM is
+  up and before it drains the portal: every vault entry that exists in the VM and has no file on the host is copied to the host.
+  It runs every night whether or not the VM restarts tonight (`NIGHTLY_MODE=off` skips the whole nightly). It never holds the
+  restart back and never fails it: a problem is logged and sent as an alert (names and last four characters only). The same
+  copy is `sudo fff-vm vault-pull` by hand, and the first step of every `fff-vm vault-sync` and of the installer's own sync, so
+  a sync **never removes an entry that only the VM has**; when the copy cannot run (the VM's portal is not updated yet) the
+  sync removes nothing and says so.
 
 | The VM's entry | The host's file (`/etc/fff-vm/secrets/`, files 0600 root, folders 0700) |
 |---|---|
@@ -1383,7 +1393,10 @@ an entry whose file is gone is a deletion, and an entry nobody has a file for is
   entry leaves the VM, and a nightly in between does not bring the file back. Revoke the token (or Google sign-in) where it was made, too.
 - **Added in the VM and not copied yet** (the same day, before 12:00 UTC): `sudo fffctl vault remove vault-<person>-<n>`
   in the VM. If it was copied, the line above.
-- **Removed in the VM only:** it comes back at the next sync, from the host file. That is what the host copy is for.
+- **Removed in the VM / portal only:** the periodic `fff-vm-vault-pull.timer` never pushes to the VM, so it will **not**
+  resurrect a portal-removed entry. However, the next explicit `sudo fff-vm vault-sync` (or a rebuilt VM) restores it from the
+  host file — that is what the host backup is for. To remove an entry permanently, delete its host file and run
+  `sudo fff-vm vault-sync`.
 - **An extra:** `sudo fffctl vault remove <name>` in the VM, and `sudo rm -r /etc/fff-vm/secrets/vault-extra/<name>` on the
   host (its value, `value.prev` and `meta`); otherwise the nightly copies it back or a rebuilt VM gets it back.
 - A host that has never run the sync with this change has no `vault-synced`: an entry with no file is then taken for a new
@@ -2098,10 +2111,10 @@ how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) liste
 - **Sync, nightly copy, refresh, removal, rebuild:** `vault-pull` / `nightly_vault_copy` copies any owned `vault-<id>-<n>` `antigravity` entry from the VM into `people/<id>/gemini-tokens/<n>` + `<n>.meta` (updating `<n>` and keeping `<n>.prev` when `agy` refreshes its OAuth token in the VM, without clobbering `<n>.meta` or raising a conflict alert). `vault-sync` pushes `people/<id>/gemini-tokens/<n>` with its `.meta` grants (`fffctl vault put --kind antigravity`), restores it into a rebuilt VM, and removes it from the VM when the host bundle file is deleted (tracked in `vault-synced`). Pre-rename entries (e.g. `agy-ben`) back up safely to `vault-extra/agy-ben/`, are never deleted mid-migration, and are skipped (never double-restored) once renamed under `people/<id>/gemini-tokens/<n>`.
 - **Cell lending & usage/spend continuity:** `Vault.syncFromHub` propagates a hub rename (`agy-ben` → `vault-ben-<n>`) to lent cell entries by `fromHub.id`, and `QuotaCalibrationStore.recordSample` merges prior `agy-ben` samples and aliases into `vault-ben-<n>` on the first poll so usage meters and spend history stay joined.
 - **Migrating and renaming `agy-ben` → `vault-ben-<n>` on the FFBox host (root; copy-first, zero-loss order):**
-  1. Install updated host scripts and back up `agy-ben` from the VM before changing anything (keeps `vault-extra/agy-ben/` as the untouched pre-migration backup):
+  1. Install updated host scripts and the periodic `fff-vm-vault-pull.timer` unit, then back up `agy-ben` from the VM before changing anything (keeps `vault-extra/agy-ben/` as the untouched pre-migration backup):
      ```bash
      cd /opt/ff-factory && sudo git pull
-     sudo deploy/vm/host/install.sh --guest-only     # installs updated vault.sh on the host
+     sudo deploy/vm/host/install.sh --host-only --yes # installs updated vault.sh, fff-vm, and fff-vm-vault-pull.timer (every 120s)
      sudo fff-vm vault-pull                          # backs up agy-ben to vault-extra/agy-ben/ (verified by SHA-256)
      ```
   2. Pick the next free `<n>` for `ben` across all `vault-ben-*` entries (e.g. `4` if `vault-ben-1..3` exist; never collide with a Claude entry), temporarily point `orchestrator.agySignIn` to `"pool:ben"` (or update it immediately after rename), rename `agy-ben` in place, and pin `orchestrator.agySignIn` to `"vault:vault-ben-<n>"`:

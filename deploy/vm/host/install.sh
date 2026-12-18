@@ -619,7 +619,7 @@ log "10/12 fff-vm, hang detection, nightly reboot and alerts"
 install_host_scripts "$here"
 [ -f "$NTFY_URL_FILE" ] || warn "no $NTFY_URL_FILE: alerts are logged only. Put the ntfy URL with FF Factory's outside-watch topic there (one line, chmod 600)"
 changed=""
-for u in fff-vm-watch.service fff-vm-nightly.service fff-vm-events.service; do
+for u in fff-vm-watch.service fff-vm-nightly.service fff-vm-vault-pull.service fff-vm-events.service; do
   changed+=$(write_file "/etc/systemd/system/$u" 0644 <"$here/units/$u")
 done
 changed+=$(write_file /etc/systemd/system/fff-vm-watch.timer 0644 <<EOF
@@ -643,9 +643,21 @@ Persistent=false
 WantedBy=timers.target
 EOF
 )
+changed+=$(write_file /etc/systemd/system/fff-vm-vault-pull.timer 0644 <<EOF
+[Unit]
+Description=fff-vm: periodic copy of new VM vault entries to this host (every ${VAULT_PULL_INTERVAL_SEC}s)
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=${VAULT_PULL_INTERVAL_SEC}s
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
+EOF
+)
 [ -z "$changed" ] || run_cmd systemctl daemon-reload
 run_cmd systemctl enable fff-vm-watch.timer fff-vm-events.service
 if [ "$NIGHTLY_MODE" = off ]; then run_cmd systemctl disable --now fff-vm-nightly.timer; else run_cmd systemctl enable fff-vm-nightly.timer; fi
+if [ "${VAULT_PULL_INTERVAL_SEC:-120}" = 0 ]; then run_cmd systemctl disable --now fff-vm-vault-pull.timer; else run_cmd systemctl enable fff-vm-vault-pull.timer; fi
 lan_proxy_changed=""
 if [ -n "$LAN_PROXY_BIND" ]; then
   lan_tls_dir="$FFF_VM_ETC/lan-tls"
@@ -712,7 +724,7 @@ elif systemctl cat fff-vm-lan-proxy.service >/dev/null 2>&1; then
 fi
 # Every host unit starts at boot, and so does the VM (w698): checked, not assumed. The nightly timer is off only by NIGHTLY_MODE=off.
 if [ "$DRY_RUN" != 1 ]; then
-  for u in fff-vm-firewall.service fff-vm-watch.timer fff-vm-events.service $([ "$NIGHTLY_MODE" = off ] || echo fff-vm-nightly.timer) $([ -z "$LAN_PROXY_BIND" ] || echo fff-vm-lan-proxy.service); do
+  for u in fff-vm-firewall.service fff-vm-watch.timer fff-vm-events.service $([ "$NIGHTLY_MODE" = off ] || echo fff-vm-nightly.timer) $([ "${VAULT_PULL_INTERVAL_SEC:-120}" = 0 ] || echo fff-vm-vault-pull.timer) $([ -z "$LAN_PROXY_BIND" ] || echo fff-vm-lan-proxy.service); do
     case $(systemctl is-enabled "$u" 2>/dev/null || true) in
       enabled | enabled-runtime) ;;
       *) die "$u is not enabled after systemctl enable ($(systemctl is-enabled "$u" 2>&1 || true)): it would not start after the host reboots" ;;
@@ -725,6 +737,7 @@ if [ "$START" = 1 ]; then
   [ "$(dom_state)" = running ] || run_cmd virsh --connect qemu:///system start "$VM_NAME"
   run_cmd systemctl start fff-vm-watch.timer fff-vm-events.service
   [ "$NIGHTLY_MODE" = off ] || run_cmd systemctl start fff-vm-nightly.timer
+  [ "${VAULT_PULL_INTERVAL_SEC:-120}" = 0 ] || run_cmd systemctl start fff-vm-vault-pull.timer
   [ -z "$changed" ] || run_cmd systemctl try-restart fff-vm-events.service
   if [ -n "$LAN_PROXY_BIND" ]; then
     if [ -n "$lan_proxy_changed" ]; then run_cmd systemctl restart fff-vm-lan-proxy.service; else run_cmd systemctl start fff-vm-lan-proxy.service; fi
