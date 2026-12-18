@@ -110,6 +110,7 @@ import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } from './modelPrefs.ts';
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { TrunkWatch } from './trunkWatch.ts';
+import { CiQueueWatch } from './ciQueueWatch.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -1580,11 +1581,16 @@ const ledgerSweep = new LedgerSweep({
 // Blocked requests (w643, docs/orchestrators.md "Waiting, Queued, Blocked"): each starts by itself when its blocker clears.
 let nightlyAt: number | undefined;
 const githubStatus = new GithubStatus();
+// w9702: the CI priority queue (server/ciQueue.ts), read and acted on with the portal's token; ci_hold lists it.
+const ciQueue = new CiQueueWatch({ ledger: agents.orchestrators, gh: (repo) => ghRunner(undefined, `w9702 CI queue on ${repo}`) });
+agents.orchestrators.ciQueueListing = () => ciQueue.listing();
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
   // w9701: PR CI held while a repo's trunk does not build, and an operator's mass merge, read and cancelled on the portal's token.
   trunkWatch: new TrunkWatch({ ledger: agents.orchestrators, gh: (repo) => ghRunner(undefined, `w9701 trunk hold on ${repo}`) }),
+  // w9702: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.
+  ciQueue,
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of

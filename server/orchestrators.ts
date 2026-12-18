@@ -115,14 +115,14 @@ import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOw
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, WorkFfbox, WorkFfboxDev, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
 import { waitingItems } from '../shared/waiting.ts';
 import type { WorkLive } from '../shared/workState.ts';
-import { DISK_CLEANUP_FLOOR_GB, REPORT_KINDS, WORK_PRIORITIES, asWorkPriority, atLeast, questionFor, type ReportKind, type ReportSummary } from '../shared/types.ts';
+import { DISK_CLEANUP_FLOOR_GB, REPORT_KINDS, WORK_PRIORITIES, asWorkPriority, atLeast, priorityIndex, questionFor, type ReportKind, type ReportSummary } from '../shared/types.ts';
 import { FOR_YOU_CHARS, FOR_YOU_KEPT, forYouId, splitForYou } from '../shared/forYou.ts';
 
 /** w5976: what a room move changes on a request, taken before it (moveBeforeOf), so Orchestrators.moveUndone can put it back. */
@@ -6107,7 +6107,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     if (!input.repo && !input.prs?.length) {
       const live = all.filter(({ h }) => !h.cleared || this.now().getTime() - Date.parse(h.cleared.at) < 86_400_000);
-      return live.length ? live.map(({ w, h }) => `- ${ciHoldLine(h)} (${w ? `on ${w.id}` : "FF Factory's own"}; ${[...this.store.work.values()].filter((x) => x.ciHeld?.hold === h.id).length} held)`).join('\n') : 'No CI holds.';
+      const holds = live.length ? live.map(({ w, h }) => `- ${ciHoldLine(h)} (${w ? `on ${w.id}` : "FF Factory's own"}; ${[...this.store.work.values()].filter((x) => x.ciHeld?.hold === h.id).length} held)`).join('\n') : 'No CI holds.';
+      // w9702: the CI priority queue of each repo, in order, below the holds.
+      const queue = this.ciQueueListing?.();
+      return queue ? `${holds}\n\n${queue}` : holds;
     }
     if (input.mode === 'mass-merge') return this.startMassMerge(input, whoFor('start a mass merge with'), all);
     const who = whoFor('set');
@@ -6194,6 +6197,65 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const w = this.store.work.get(holderOf(h));
     const refs = w ? gatesOf(w).filter((g) => (g.kind === 'ci' || g.kind === 'pr') && !g.ciHold && repoOfRef(g.ref) === h.repo.toLowerCase()).map((g) => numOfRef(g.ref!)) : [];
     return [...new Set([...h.prs, ...refs.filter((n): n is number => n !== undefined)])];
+  }
+
+  /** w9702: the CI queue's listing for ci_hold (set by the portal once its queue watch exists). */
+  ciQueueListing?: () => string;
+
+  /** w9702: the open CI waits on pull requests of `repo` the CI queue orders (Blocked requests' ci gates no hold set aside). */
+  ciQueueWaits(repo: string): { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string }[] {
+    const r = repo.toLowerCase();
+    const out: { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string }[] = [];
+    const seen = new Set<string>();
+    const ws = [...this.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup').sort((a, b) => priorityIndex(b.priority) - priorityIndex(a.priority));
+    for (const w of ws) {
+      for (const g of gatesOf(w)) {
+        if (g.kind !== 'ci' || !g.ref || repoOfRef(g.ref) !== r) continue;
+        const pr = numOfRef(g.ref);
+        const key = `${g.ref.toLowerCase()}@${(g.head ?? '').toLowerCase()}`;
+        if (pr === undefined || seen.has(key)) continue;
+        seen.add(key);
+        out.push({ request: w.id, ...(w.priority ? { priority: w.priority } : {}), ref: g.ref, pr, ...(g.head ? { head: g.head } : {}), at: g.at });
+      }
+    }
+    return out;
+  }
+
+  /** w9702: whether a live CI hold of any kind holds `repo` (the CI queue then admits and holds back nothing). */
+  ciQueuePaused(repo: string): boolean {
+    return this.allCiHolds().some(({ h, holderOpen }) => holderOpen && !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
+  }
+
+  getCiQueue(repo: string): CiQueueState | undefined {
+    return this.store.settings.ciQueue?.[repo.toLowerCase()];
+  }
+
+  putCiQueue(repo: string, q: CiQueueState): void {
+    this.store.putSettings({ ciQueue: { ...this.store.settings.ciQueue, [repo.toLowerCase()]: q } });
+  }
+
+  /** w9702: the CI queue merged the trunk into `ref`'s branch: its CI waits at `from` wait on `to` now. */
+  moveCiHead(ref: string, from: string, to: string): void {
+    const same = (a: string | undefined, b: string) => !!a && (a.toLowerCase().startsWith(b.toLowerCase()) || b.toLowerCase().startsWith(a.toLowerCase()));
+    for (const w of this.store.work.values()) {
+      if (w.status !== 'blocked') continue;
+      let moved = false;
+      for (const g of gatesOf(w)) {
+        if (g.kind !== 'ci' || g.ref?.toLowerCase() !== ref.toLowerCase() || !same(g.head, from)) continue;
+        g.head = to;
+        moved = true;
+      }
+      if (!moved) continue;
+      this.stamp(w, `${ref}: FF Factory's CI queue merged the trunk into the branch; CI is now waited on at ${to.slice(0, 10)} (pull the branch before pushing again)`);
+      this.store.putWork(w);
+    }
+  }
+
+  /** w9702: wake the requests waiting on CI at `ref` (merging the trunk in conflicted on admission). */
+  wakeCiWait(ref: string, why: string): string[] {
+    const ids = [...this.store.work.values()].filter((w) => w.status === 'blocked' && gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase())).map((w) => w.id);
+    for (const id of ids) this.unblock(id, why);
+    return ids;
   }
 
   /** w9701: whether a held CI wait read failed at `head` failed on its trunk-red hold's break (it is held, not woken). */

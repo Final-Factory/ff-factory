@@ -41,6 +41,12 @@ export interface RepoCi {
    * (runs 50193127349, 50206171555), and mainhash.yml runs no clippy: neither says a clippy break is fixed (w9701).
    */
   trunkBuild: { workflow: string; job: RegExp; step: RegExp };
+  /**
+   * w9702: the CI priority queue (server/ciQueue.ts). `mode` 'on' holds PR gate runs back past the free runners, 'dry'
+   * only works out and logs what it would do, 'off' does nothing. `labels`: the runner labels the gate's jobs ask for (a
+   * runner with all of them can take one); `jobs`: the jobs a gate run queues on them (FF1's PR run queues several).
+   */
+  queue: { mode: 'on' | 'dry' | 'off'; labels: string[]; jobs: number };
 }
 
 export const REPO_CI: readonly RepoCi[] = [
@@ -59,6 +65,8 @@ export const REPO_CI: readonly RepoCi[] = [
     trunkGreen: ['ci.yml'],
     // check (Linux) and check (Windows): the whole workspace's test build with clippy-driver as its rustc wrapper (w7943).
     trunkBuild: { workflow: 'ci.yml', job: /^check \(/, step: /cargo test .*--no-run/ },
+    // The gate job runs on `runs-on: ffu`: any runner labelled ffu, Linux or Windows (ci.yml's gate).
+    queue: { mode: 'on', labels: ['ffu'], jobs: 1 },
   },
   {
     repo: 'Final-Factory/FinalFactory',
@@ -72,6 +80,9 @@ export const REPO_CI: readonly RepoCi[] = [
     trunkCheck: { workflow: 'main.yml' },
     trunkGreen: ['main.yml'],
     trunkBuild: { workflow: 'main.yml', job: /^Test in editmode$/, step: /^Activate Unity and run tests$/ },
+    // Every job of main.yml runs on ffgithubrunners. 'dry' until the queue has run on ffu (lothsahn: "Turn it on for ffu
+    // first if that's safer, then for FF1").
+    queue: { mode: 'dry', labels: ['ffgithubrunners'], jobs: 1 },
   },
 ];
 
@@ -92,6 +103,7 @@ export interface ActionsRun {
   head_branch?: string;
   head_sha?: string;
   created_at?: string;
+  run_attempt?: number;
   pull_requests?: { number: number }[];
 }
 
@@ -99,6 +111,9 @@ export interface ActionsJob {
   id: number;
   name?: string;
   status?: string;
+  labels?: string[];
+  runner_name?: string | null;
+  run_id?: number;
   conclusion?: string | null;
   steps?: { name?: string; status?: string; conclusion?: string | null }[];
 }
@@ -190,4 +205,57 @@ export async function trunkTip(gh: Runner, c: RepoCi): Promise<string> {
   const j = await ghJson<{ sha?: string }>(gh, [`repos/${c.repo}/commits/${c.trunk}`, '--jq', '{sha: .sha}']);
   if (!j.sha) throw new Error(`no tip for ${c.repo}@${c.trunk}`);
   return j.sha;
+}
+
+/** w9702: a self-hosted runner as the organization's list gives it. */
+export interface ActionsRunner {
+  name: string;
+  status?: string;
+  busy?: boolean;
+  labels: string[];
+}
+
+/** w9702: the organization's self-hosted runners (every page). */
+export async function orgRunners(gh: Runner, org: string): Promise<ActionsRunner[]> {
+  const out: ActionsRunner[] = [];
+  for (let page = 1; page <= 5; page++) {
+    const j = await ghJson<{ total_count?: number; runners?: { name: string; status?: string; busy?: boolean; labels?: { name: string }[] }[] }>(gh, ['-X', 'GET', `orgs/${org}/actions/runners?per_page=100&page=${page}`]);
+    for (const r of j.runners ?? []) out.push({ name: r.name, status: r.status, busy: r.busy, labels: (r.labels ?? []).map((l) => l.name) });
+    if ((j.runners ?? []).length < 100) break;
+  }
+  return out;
+}
+
+/** w9702: re-run a finished run, every job (a cancelled gate run held back by the queue). */
+export async function rerunRun(gh: Runner, c: RepoCi, run: number): Promise<void> {
+  const r = await gh('gh', ['api', '-X', 'POST', `repos/${c.repo}/actions/runs/${run}/rerun`]);
+  if (r.code !== 0) throw new Error(`re-run ${run}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+}
+
+/**
+ * w9702: how far a pull request's head is behind the trunk's tip (commits on the trunk it lacks): 0 when it already holds
+ * the tip, so a re-run of its run tests today's trunk.
+ */
+export async function behindTrunk(gh: Runner, c: RepoCi, head: string): Promise<number> {
+  const j = await ghJson<{ behind_by?: number }>(gh, [`repos/${c.repo}/compare/${c.trunk}...${head}`, '--jq', '{behind_by: .behind_by}']);
+  return j.behind_by ?? 0;
+}
+
+/**
+ * w9702: merge the trunk into a pull request's branch on GitHub (the "Update branch" button), at exactly `head`: a new
+ * merge commit, whose push starts a fresh pull_request run. 'conflict' when the trunk does not merge cleanly; throws on
+ * anything else (a moved head, a refused token).
+ */
+export async function updateBranch(gh: Runner, c: RepoCi, pr: number, head: string): Promise<'ok' | 'conflict'> {
+  const r = await gh('gh', ['api', '-X', 'PUT', `repos/${c.repo}/pulls/${pr}/update-branch`, '-f', `expected_head_sha=${head}`]);
+  if (r.code === 0) return 'ok';
+  const said = (r.stderr || r.stdout).trim();
+  if (/merge conflict/i.test(said)) return 'conflict';
+  throw new Error(`update-branch #${pr}: ${said.slice(0, 300)}`);
+}
+
+/** w9702: a pull request's head commit and state now. */
+export async function prHead(gh: Runner, c: RepoCi, pr: number): Promise<{ head: string; state: string }> {
+  const j = await ghJson<{ head?: string; state?: string }>(gh, [`repos/${c.repo}/pulls/${pr}`, '--jq', '{head: .head.sha, state: .state}']);
+  return { head: j.head ?? '', state: j.state ?? '' };
 }

@@ -475,6 +475,18 @@ export function push(d: PrDeps, o: Opts): number {
   // pull_request run already tests the branch merged with the base as it is when the run starts, so merging the base in
   // only to stay current bought nothing and cost every open PR a whole CI run per merge to the base (66 of ffu's 85 PR
   // runs in 3 hours, w7942). The base comes in when it conflicts, which GitHub would refuse to merge, or on --merge-base.
+  // w9702: FF Factory's CI queue merges the base into a held-back branch on GitHub when it admits its run ("Update branch"):
+  // the remote branch is then ahead of this clone, and a plain push would be refused. Its commits come in first.
+  const rf = git(d, ['fetch', '-q', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+  if (rf.code === 0 && git(d, ['merge-base', '--is-ancestor', `origin/${branch}`, 'HEAD']).code === 1) {
+    const m = git(d, ['merge', '--no-edit', `origin/${branch}`]);
+    if (m.code !== 0) {
+      const conflicts = git(d, ['diff', '--name-only', '--diff-filter=U']).out.trim();
+      d.write(`ff-pr: origin/${branch} has commits this clone lacks (FF Factory's CI queue merges ${base} in on GitHub when it starts a held-back run); merging them stopped${conflicts ? ` on conflicts in:\n${conflicts}\n` : `: ${(m.err || m.out).trim()}\n`}Resolve, commit, and run ff-pr push again.\n`);
+      return 1;
+    }
+    d.write(`ff-pr: merged origin/${branch}, which had commits this clone lacked (FF Factory's CI queue merges ${base} in when it starts a held-back run)\n`);
+  }
   if (o.mergeBase !== 'never') {
     const f = git(d, ['fetch', '-q', 'origin', base]);
     if (f.code !== 0) {

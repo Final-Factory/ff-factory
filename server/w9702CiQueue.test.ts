@@ -1,0 +1,372 @@
+// w9702: FF Factory's CI priority queue. The pure rules (order, room, plan, fail-open), then the queue driven through the
+// whole BlockerWatch look against a fake GitHub: PR gate runs past the free runners held back (cancelled while queued) with
+// their workers left asleep, admitted by priority as runners free (a re-run on today's trunk, or the trunk merged in and
+// the wait moved to the new head), a conflict waking its worker, other people's runs counted and never touched, nothing done
+// under a CI hold or in dry mode, and fail-open: a queue that stops looking lets its held-back waits wake as plain cancels.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from './store.ts';
+import { SessionManager } from './sessions.ts';
+import { MachineManager } from './machines.ts';
+import { Agents } from './agents.ts';
+import { Identity } from './identity.ts';
+import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
+import { CiQueueWatch } from './ciQueueWatch.ts';
+import { ADMIT_OLDEST_EVERY, QUEUE_STALE_MS, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
+import { gatesOf } from '../shared/blockers.ts';
+import type { Runner } from './githubTokens.ts';
+import type { Config } from './config.ts';
+import type { Requester, SessionInfo, UserInfo, WorkItem, WorkPriority } from '../shared/types.ts';
+
+const MIN = 60_000;
+const T0 = Date.parse('2026-12-18T09:00:00Z');
+const at = (ms: number) => new Date(T0 + ms).toISOString();
+const FFU = 'Final-Factory/ffu';
+const LOTH: Requester = { userId: 'lothsahn', displayName: 'lothsahn' };
+const PEOPLE: UserInfo[] = [{ ...LOTH, role: 'owner' } as UserInfo];
+
+const cand = (ref: string, priority: WorkPriority, sinceMin: number, more: Partial<QueueCand> = {}): QueueCand => ({ ref, pr: Number(ref.split('#')[1] ?? 1), head: `h${ref}`, run: 1, queued: true, request: `w-${ref}`, priority, since: T0 + sinceMin * MIN, ...more });
+
+test('w9702 order: frantic > urgent > high > normal > low, then oldest; every 4th place goes to the oldest waiter left', () => {
+  const cs = [cand('a', 'normal', 0), cand('b', 'frantic', 50), cand('c', 'urgent', 40), cand('d', 'low', -100), cand('e', 'normal', 10), cand('f', 'high', 30)];
+  assert.equal(ADMIT_OLDEST_EVERY, 4);
+  // Places 1-3 by priority (frantic, urgent, high), place 4 the oldest left (the low one, waiting longest), then priority.
+  assert.deepEqual(queueOrder(cs).map((c) => c.ref), ['b', 'c', 'f', 'd', 'a', 'e']);
+  // Counted on from the admissions so far: the oldest's turn comes first when three were admitted before.
+  assert.deepEqual(queueOrder(cs, 3).map((c) => c.ref), ['d', 'b', 'c', 'f', 'a', 'e']);
+  // Admitted ones first; held ones (a CI hold holds them) left out.
+  assert.deepEqual(queueOrder([cand('x', 'low', 5, { admitted: true }), cand('y', 'frantic', 0, { held: true }), cand('z', 'normal', 0)]).map((c) => c.ref), ['x', 'z']);
+  // Unknown priority reads as normal.
+  assert.deepEqual(queueOrder([cand('u', undefined as unknown as WorkPriority, 0), cand('n', 'normal', 1), cand('l', 'low', -5)]).map((c) => c.ref), ['u', 'n', 'l']);
+});
+
+test('w9702 plan: room is the idle runners plus one, less other queued jobs and pending admissions; one place more is kept, the rest held back', () => {
+  const cs = [cand('a', 'normal', 0), cand('b', 'normal', 1), cand('c', 'normal', 2), cand('d', 'frantic', 3)];
+  // No idle runner: room 1 (the buffer). Order d, a, b, c: d keeps its place, a is the one place more, b and c are held back.
+  let p = queuePlan({ cands: cs, idle: 0, otherQueued: 0, pending: 0, jobs: 1 });
+  assert.equal(p.room, 1);
+  assert.deepEqual(p.cancel.map((c) => c.ref), ['b', 'c']);
+  assert.deepEqual(p.admit, []);
+  // Every runner idle: nothing held back (never a runner idle while a check waits).
+  p = queuePlan({ cands: cs, idle: 4, otherQueued: 0, pending: 0, jobs: 1 });
+  assert.deepEqual(p.cancel, []);
+  // Other people's queued jobs and pending admissions take room first.
+  p = queuePlan({ cands: cs, idle: 2, otherQueued: 2, pending: 1, jobs: 1 });
+  assert.equal(p.room, 0);
+  assert.deepEqual(p.cancel.map((c) => c.ref), ['a', 'b', 'c']);
+  // Held-back ones are admitted into free places by priority; a queued one is never cancelled to admit a held one.
+  const held = [cand('a', 'normal', 0, { queued: false }), cand('b', 'urgent', 5, { queued: false }), cand('c', 'normal', 1)];
+  p = queuePlan({ cands: held, idle: 1, otherQueued: 0, pending: 0, jobs: 1 });
+  assert.equal(p.room, 2);
+  assert.deepEqual(p.admit.map((c) => c.ref), ['b', 'a']);
+  assert.deepEqual(p.cancel, []);
+  // Paused (a CI hold): nothing admitted or held back.
+  p = queuePlan({ cands: cs, idle: 0, otherQueued: 5, pending: 0, jobs: 1, paused: true });
+  assert.deepEqual([p.cancel, p.admit], [[], []]);
+});
+
+test('w9702 pool: online runners carrying every label of the gate, and the idle ones among them', () => {
+  const rs: ActionsRunner[] = [
+    { name: 'a', status: 'online', busy: false, labels: ['self-hosted', 'Linux', 'ffu'] },
+    { name: 'b', status: 'online', busy: true, labels: ['self-hosted', 'Windows', 'ffu'] },
+    { name: 'c', status: 'offline', busy: false, labels: ['self-hosted', 'ffu'] },
+    { name: 'd', status: 'online', busy: false, labels: ['self-hosted', 'ffgithubrunners'] },
+  ];
+  assert.deepEqual(poolOf(rs, ['ffu']), { online: 2, idle: 1 });
+  assert.deepEqual(poolOf(rs, ['FFGitHubRunners']), { online: 1, idle: 1 });
+});
+
+test('w9702 fail open: a queue that has not looked for 10 min holds nothing back, but for 10 min after the portal starts', () => {
+  const s = { entries: [{ ref: `${FFU}#5`, head: 'abc', run: 1, since: at(0), why: 'queue' }], lookedAt: at(0) };
+  assert.equal(queueAlive(s, T0 + QUEUE_STALE_MS - 1, 0), true);
+  assert.equal(queueAlive(s, T0 + QUEUE_STALE_MS, 0), false);
+  assert.equal(queueAlive(s, T0 + 3 * QUEUE_STALE_MS, T0 + 3 * QUEUE_STALE_MS - MIN), true);
+  const p = placeOf(s, `${FFU}#5`, 'abcdef', [`${FFU}#9`, `${FFU}#5`])!;
+  assert.equal(p.place, 2);
+  assert.match(heldBackText(`${FFU}#5`, p), /held back in FF Factory's CI queue, place 2 of 2 \(no free runner, since 09:00Z\)/);
+  assert.equal(placeOf(s, `${FFU}#5`, 'fff'), undefined, 'another head is not the held-back run');
+});
+
+// ——— The queue through the whole look, against a fake GitHub ———
+
+/** GitHub as the queue reads it: runs and their jobs, the org's runners, cancels, re-runs, compares, update-branch. */
+class FakeGitHub {
+  runs: ActionsRun[] = [];
+  runners: ActionsRunner[] = [];
+  behind = new Map<string, number>();
+  conflict = new Set<number>();
+  heads = new Map<number, string>();
+  cancelled: number[] = [];
+  reran: number[] = [];
+  updated: number[] = [];
+  down = false;
+  gh: Runner = async (_cmd, args) => {
+    const ok = (o: unknown) => ({ code: 0, stdout: JSON.stringify(o), stderr: '' });
+    if (this.down) return { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+    const a = args.filter((x) => !['api', '-X', 'GET', 'POST', 'PUT', '--jq'].includes(x));
+    const url = a[0];
+    let m: RegExpExecArray | null;
+    if ((m = /actions\/runs\/(\d+)\/cancel$/.exec(url))) {
+      const r = this.runs.find((x) => x.id === Number(m![1]));
+      if (!r || r.status === 'completed') return { code: 1, stdout: '', stderr: 'HTTP 409' };
+      Object.assign(r, { status: 'completed', conclusion: 'cancelled' });
+      this.cancelled.push(r.id);
+      return ok({});
+    }
+    if ((m = /actions\/runs\/(\d+)\/rerun$/.exec(url))) {
+      const r = this.runs.find((x) => x.id === Number(m![1]))!;
+      Object.assign(r, { status: 'queued', conclusion: null });
+      this.reran.push(r.id);
+      return ok({});
+    }
+    if ((m = /pulls\/(\d+)\/update-branch$/.exec(url))) {
+      const n = Number(m[1]);
+      if (this.conflict.has(n)) return { code: 1, stdout: '', stderr: 'gh: merge conflict between base and head (HTTP 422)' };
+      this.updated.push(n);
+      const head = `merged${n}000000`;
+      this.heads.set(n, head);
+      this.runs.push({ id: 900 + n, event: 'pull_request', path: '.github/workflows/ci.yml', status: 'queued', head_sha: head, created_at: at(0), pull_requests: [] });
+      return ok({ message: 'Updating pull request branch.' });
+    }
+    if ((m = /pulls\/(\d+)$/.exec(url))) return ok({ head: this.heads.get(Number(m[1])) ?? '', state: 'open' });
+    if ((m = /compare\/main\.\.\.(.+)$/.exec(url))) return ok({ behind_by: this.behind.get(m[1]) ?? 0 });
+    if (/orgs\/Final-Factory\/actions\/runners/.test(url)) return ok({ runners: this.runners.map((r) => ({ ...r, labels: r.labels.map((name) => ({ name })) })) });
+    if ((m = /actions\/runs\?status=(\w+)/.exec(url))) return ok({ workflow_runs: this.runs.filter((r) => r.status === m![1]) });
+    if ((m = /actions\/runs\/(\d+)\/jobs/.exec(url))) {
+      const r = this.runs.find((x) => x.id === Number(m![1]));
+      return ok({ jobs: [{ id: Number(m[1]) * 10, name: 'gate', status: r?.status === 'in_progress' ? 'in_progress' : 'queued', labels: ['ffu'] }] });
+    }
+    return { code: 1, stdout: '', stderr: `fake gh: no route for ${args.join(' ')}` };
+  };
+  gate(id: number, head: string, status = 'queued', more: Partial<ActionsRun> = {}) {
+    this.runs.push({ id, event: 'pull_request', path: '.github/workflows/ci.yml', status, head_sha: head, created_at: at(0), pull_requests: [], ...more });
+  }
+  pool(idle: number, busy: number) {
+    this.runners = [...Array.from({ length: idle }, (_, i) => ({ name: `i${i}`, status: 'online', busy: false, labels: ['self-hosted', 'Linux', 'ffu'] })), ...Array.from({ length: busy }, (_, i) => ({ name: `b${i}`, status: 'online', busy: true, labels: ['self-hosted', 'Linux', 'ffu'] }))];
+  }
+}
+
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w9702-'));
+  const cfg = {
+    dataDir: dir, sandboxRoot: dir, standingRoot: path.join(dir, '_agents'),
+    repo: { url: path.join(dir, 'base'), basePath: path.join(dir, 'base') },
+    defaultBase: 'origin/master', models: ['opus'], defaultModel: 'opus', protectedPaths: [],
+    limits: { maxSessions: 30, maxUnity: 2, maxSandboxes: 4, minFreeGB: 0, minFreeRamGB: 0 },
+    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: false },
+    worker: { permissionMode: 'bypassPermissions', effort: 'low' }, unity: {},
+  } as unknown as Config;
+  const store = new Store(dir);
+  const sessions = new SessionManager(cfg, store);
+  const machines = new MachineManager(cfg, store, sessions);
+  const agents = new Agents(cfg, store, sessions, machines, new Identity(cfg, () => PEOPLE));
+  agents.boot();
+  t.after(async () => {
+    agents.orchestrators.close();
+    clearInterval(agents.placeAgainTick);
+    agents.close();
+    sessions.stopAll();
+    await new Promise((r) => setTimeout(r, 60));
+    store.flush();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const o = agents.orchestrators;
+  let now = T0;
+  (o as unknown as { now: () => Date }).now = () => new Date(now);
+  (sessions as unknown as { send: () => void }).send = () => {};
+  const wakes: { sid: string; note: string }[] = [];
+  (o as unknown as { wakeNow: (sid: string, note: string) => boolean }).wakeNow = (sid, note) => (wakes.push({ sid, note }), true);
+  const waiter = (id: string, pr: number, head: string, priority: WorkPriority, setMin: number) => {
+    const sid = `s-${id}`;
+    store.putSession({ id: sid, kind: 'worker', title: `worker ${sid}`, status: 'stopped', permissionMode: 'default', createdAt: at(-60 * MIN), lastActivityAt: at(-5 * MIN), turns: 3, costUsd: 0, pendingPermissions: [], machineId: 'lothdesktop' } as unknown as SessionInfo);
+    store.putWork({ id, title: `Request ${id}`, brief: 'Do it.', priority, keys: [], requestedBy: LOTH, requesters: [LOTH], humanAsked: true, status: 'blocked', createdAt: at(-120 * MIN), updatedAt: at(-5 * MIN), sessionIds: [sid], overlaps: [], asks: 0, log: [], blocked: { kind: 'ci', ref: `${repo.repo}#${pr}`, what: `CI on ${repo.repo}#${pr}`, at: at(setMin * MIN), by: `worker ${sid}`, head } } as WorkItem);
+  };
+  const gh = new FakeGitHub();
+  const lines: string[] = [];
+  /** What GitHub's runs read as for each PR: the run of the wait's head, as the CI read would see it. */
+  const ciRead = async (ref: string, _p?: string, head?: string) => {
+    const r = gh.runs.filter((x) => x.head_sha && head && x.head_sha.startsWith(head.slice(0, 7))).pop();
+    if (!r) return { done: false, none: true, text: `no CI run on ${ref} yet` };
+    if (r.conclusion === 'cancelled') return { done: true, cancelled: true as const, text: `CI on ${ref} finished: 1 of 1 workflow runs cancelled`, head };
+    if (r.status === 'completed') return { done: true, ...(r.conclusion === 'success' ? { green: true as const } : { failed: 'ci: failure' }), text: `CI on ${ref} finished: ${r.conclusion}`, head };
+    return { done: false, text: `1 of 1 workflow runs on ${ref} still ${r.status}`, head };
+  };
+  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners });
+  let ticking = true;
+  const watch = new BlockerWatch({
+    store, orchestrators: o, now: () => now,
+    ci: ciRead,
+    pr: async (ref: string) => ({ state: 'open', text: `PR ${ref} is open` }),
+    prHealth: async () => ({ state: 'open' }),
+    ciQueue: { tick: () => (ticking ? queueWatch.tick() : Promise.resolve()), hold: (ref: string, head: string | undefined, r: never) => queueWatch.hold(ref, head, r) },
+  } as unknown as BlockerWatchDeps);
+  o.ciQueueListing = () => queueWatch.listing();
+  const run = async (from: number, to: number) => {
+    for (let m = from; m <= to; m++) {
+      now = T0 + m * MIN;
+      await watch.tick();
+    }
+  };
+  return {
+    store, o, gh, wakes, lines, run,
+    waiter,
+    /** The portal stops looking at the queue (FF Factory down for it), or starts again as a new process. */
+    stopQueue: () => (ticking = false),
+    restart: () => {
+      ticking = true;
+      queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners });
+    },
+    head: (id: string) => gatesOf(s(id)).find((g) => g.kind === 'ci')?.head,
+    s,
+  };
+  function s(id: string) {
+    return store.work.get(id)!;
+  }
+}
+
+test('w9702 watch: runs past the free runners are held back with their workers asleep; admitted by priority on today\'s trunk as runners free', async (t) => {
+  const s = await setup(t);
+  s.gh.pool(0, 2); // both runners busy
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -20);
+  s.waiter('w4', 104, 'ddd4444', 'frantic', -1);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333', 'ddd4444'].entries()) s.gh.gate(11 + i, h);
+  // Ben's own push and main's batch: counted, never touched.
+  s.gh.gate(50, 'eee5555', 'queued', { head_branch: 'ben-thing' });
+  s.gh.runs.push({ id: 51, event: 'workflow_dispatch', path: '.github/workflows/ci.yml', status: 'queued', head_branch: 'main', head_sha: 'fff6666', created_at: at(0) });
+  await s.run(1, 1);
+  // Room: 0 idle + 1 buffer - 2 other queued jobs = 0. Order: w4 (frantic), w1, w2, w3. The frantic one keeps the one
+  // place more; the three normal ones are held back.
+  assert.deepEqual(s.gh.cancelled.sort(), [11, 12, 13]);
+  assert.ok(!s.gh.cancelled.includes(50) && !s.gh.cancelled.includes(51));
+  await s.run(2, 4);
+  assert.equal(s.wakes.length, 0, 'held-back workers sleep on');
+  assert.equal(s.s('w2').status, 'blocked');
+  const list = s.o.ciHold({ info: { id: 'orch', kind: 'orchestrator', orchestratorRole: 'personal', requestedBy: LOTH }, turnFrom: 'human', lastFrom: 'human', turnRelayed: false } as never, {});
+  assert.match(list, /CI queue on Final-Factory\/ffu \(on\): 3 held back/);
+  assert.match(list, /1\. Final-Factory\/ffu#104 w4 in GitHub's queue \(frantic/);
+  assert.match(list, /#102 w2 held back \(normal/);
+  assert.match(s.s('w2').blocked!.read?.text ?? '', /held back in FF Factory's CI queue, place 3 of 4 \(no free runner/);
+  // Runners free (the other runs started): room 2 + 1. w1 and w2 hold main's tip, so their runs are re-run; w3 is behind,
+  // so main is merged in.
+  s.gh.behind.set('ccc3333', 7);
+  for (const id of [14, 50, 51]) s.gh.runs.find((r) => r.id === id)!.status = 'in_progress';
+  s.gh.pool(2, 2);
+  await s.run(5, 5);
+  assert.deepEqual(s.gh.reran, [11, 12]);
+  assert.deepEqual(s.gh.updated, [103]);
+  assert.match(s.lines.join('\n'), /admit Final-Factory\/ffu#103 w3 \(normal\): merged main in \(7 behind\)/);
+  await s.run(6, 6);
+  assert.equal(s.head('w3'), 'merged103000000', "the wait moved to the merged head, so merge-on-green merges what was tested");
+  assert.equal(s.wakes.length, 0);
+  // Started: the entries end; a pass then wakes the worker as ever.
+  for (const id of [11, 12, 1003]) s.gh.runs.find((r) => r.id === id)!.status = 'in_progress';
+  await s.run(7, 7);
+  assert.equal((s.store.settings.ciQueue?.['final-factory/ffu']?.entries ?? []).length, 0);
+  Object.assign(s.gh.runs.find((r) => r.id === 1003)!, { status: 'completed', conclusion: 'success' });
+  await s.run(8, 9);
+  assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3']);
+  assert.deepEqual(s.store.settings.ciQueue?.['final-factory/ffu']?.counts, { deferred: 3, admitted: 3, merged: 1, conflicts: 0 });
+});
+
+test('w9702 watch: merging the trunk in conflicts on admission: its worker is woken to resolve, and keeps its place by age', async (t) => {
+  const s = await setup(t);
+  s.gh.pool(0, 1);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -20);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) s.gh.gate(11 + i, h);
+  await s.run(1, 1);
+  assert.deepEqual(s.gh.cancelled, [13]);
+  s.gh.behind.set('ccc3333', 3);
+  s.gh.conflict.add(103);
+  for (const id of [11, 12]) s.gh.runs.find((r) => r.id === id)!.status = 'in_progress';
+  s.gh.pool(1, 1);
+  await s.run(2, 2);
+  assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3']);
+  assert.match(s.wakes[0].note, /merging main into it conflicts/);
+  assert.equal(s.store.settings.ciQueue?.['final-factory/ffu']?.entries[0]?.conflict !== undefined, true, 'its entry stays, for its place');
+  // It resolves and blocks on CI again at a new head: its age is that of its first wait.
+  s.waiter('w3', 103, 'ccc9999', 'normal', 2);
+  s.gh.gate(23, 'ccc9999');
+  s.gh.pool(0, 2);
+  s.waiter('w5', 105, 'eee5555', 'normal', -25);
+  s.gh.gate(25, 'eee5555');
+  await s.run(3, 3);
+  // w5 waited since -25 min, w3 since -20 min: w5 first, w3 the one place more; neither held back.
+  assert.deepEqual(s.gh.cancelled, [13]);
+});
+
+test('w9702 fail open: GitHub refusing the queue\'s reads, or the queue not looking, lets a held-back wait wake as a plain cancel after 10 min', async (t) => {
+  const s = await setup(t);
+  s.gh.pool(0, 1);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'low', -20);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) s.gh.gate(11 + i, h);
+  await s.run(1, 1);
+  assert.deepEqual(s.gh.cancelled, [13]);
+  s.stopQueue();
+  // A new push while the queue is stopped is never touched: its check starts as GitHub schedules it.
+  s.waiter('w4', 104, 'ddd4444', 'low', 1);
+  s.gh.gate(14, 'ddd4444');
+  await s.run(2, 10);
+  assert.equal(s.wakes.length, 0, 'held back while the queue looked within 10 min');
+  await s.run(11, 13);
+  assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3'], 'the queue went quiet: the cancel reads as a cancel and wakes its worker');
+  assert.match(s.wakes[0].note, /cancelled/);
+  assert.deepEqual(s.gh.cancelled, [13], 'nothing more cancelled while stopped');
+  assert.equal(s.gh.runs.find((r) => r.id === 14)!.status, 'queued');
+});
+
+test('w9702 fail open: GitHub down for the queue cancels nothing and admits nothing', async (t) => {
+  const s = await setup(t);
+  s.gh.pool(0, 1);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -20);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) s.gh.gate(11 + i, h);
+  s.gh.down = true;
+  await s.run(1, 3);
+  s.gh.down = false;
+  assert.deepEqual(s.gh.cancelled, []);
+  assert.match(s.lines.join('\n'), /Final-Factory\/ffu: .*502/);
+});
+
+test('w9702 watch: under a CI hold the queue holds back and admits nothing (the hold is the queue\'s paused state)', async (t) => {
+  const s = await setup(t);
+  s.gh.pool(0, 1);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -20);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) s.gh.gate(11 + i, h);
+  s.o.putRepoCiHold({ id: 'ffu-trunk-1', repo: FFU, prs: [], by: 'FF Factory', why: 'main does not build', at: at(0), kind: 'trunk-red' });
+  assert.equal(s.o.ciQueuePaused(FFU), true);
+  assert.equal(s.o.ciQueuePaused('Final-Factory/FinalFactory'), false);
+  // Only the queue's part: the trunk watch (not run here) does the hold's own cancels.
+  const q = new CiQueueWatch({ ledger: s.o, gh: () => s.gh.gh, now: () => T0 + MIN, repos: [repoCi(FFU)!], runners: async () => s.gh.runners, log: () => {} });
+  await q.look(repoCi(FFU)!);
+  assert.deepEqual(s.gh.cancelled, []);
+});
+
+test('w9702 watch: FF1 in dry mode logs what it would hold back and touches nothing', async (t) => {
+  const ff1 = repoCi('Final-Factory/FinalFactory')!;
+  assert.equal(ff1.queue.mode, 'dry');
+  assert.deepEqual(ff1.queue.labels, ['ffgithubrunners']);
+  const s = await setup(t, ff1);
+  s.gh.runners = [{ name: 'l1', status: 'online', busy: true, labels: ['self-hosted', 'ffgithubrunners'] }];
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'urgent', -20);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333'].entries()) s.gh.runs.push({ id: 11 + i, event: 'pull_request', path: '.github/workflows/main.yml', status: 'queued', head_sha: h, created_at: at(0), pull_requests: [] });
+  // The fake's compare answers for main; FF1's trunk is master, but dry mode admits nothing anyway.
+  await s.run(1, 2);
+  assert.deepEqual(s.gh.cancelled, []);
+  assert.match(s.lines.join('\n'), /dry: would hold back Final-Factory\/FinalFactory#102 w2 \(normal\)/);
+  assert.equal(s.wakes.length, 0);
+});
