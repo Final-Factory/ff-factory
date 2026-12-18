@@ -14,6 +14,10 @@
 #                                                        scheme as claude-tokens/ -> vault-<user>-<name>), with its metadata
 #                                                        in <name>.meta (type=gemini, kind=antigravity, share, roles, machines)
 #   /etc/fff-vm/secrets/people/<user id>/github-token    one fine-grained GitHub token (github_pat_...)
+#   /etc/fff-vm/secrets/people/<user id>/extras/<name>/{value,meta}
+#                                                        any other entry owned by <user id> (w9741: named GitHub tokens like
+#                                                        finalfactory-git-ben, personal env entries like lothsahn-steam,
+#                                                        gemini API keys, classic GitHub tokens): keeps its VM name and grants
 #   /etc/fff-vm/secrets/vault.key                        the spare copy of the VM's vault key (kept in step with it)
 # Each value goes into the VM only over ssh's stdin, to `fffctl vault put`, and is never on a command line, in a log or in
 # the VM's daily backup (fff-backup leaves data/vault.json out; this host is where a rebuilt VM gets them back from).
@@ -26,8 +30,9 @@
 
 VAULT_PEOPLE=$FFF_VM_ETC/secrets/people
 VAULT_KEY_COPY=$FFF_VM_ETC/secrets/vault.key
-# What vault_pull keeps beside the people's files (docs/vault.md, section 12): an entry that is not one person's Claude or GitHub
-# token (Max's Discord token, a settings-dialog entry), one folder per entry: value (0600), meta (its kind and grants).
+# What vault_pull keeps beside the people's files (docs/vault.md, section 12): shared / ownerless entries only
+# (Max's Discord token, ownerless Antigravity sign-ins), one folder per entry: value (0600), meta (its kind and grants).
+# Owned entries live under $VAULT_PEOPLE/<owner>/extras/<name>/ (w9741), and any legacy owned copy here is auto-migrated.
 VAULT_EXTRA=$FFF_VM_ETC/secrets/vault-extra
 # The names the last sync found a file for: an entry in the VM with no file is one whose file was removed here (to be removed in
 # the VM) when its name is on this list, and one added in the VM (to be copied here) when it is not.
@@ -191,8 +196,9 @@ vault_write_gemini_meta() {
 }
 
 # vault_target NAME KIND OWNER: the file on this host that holds a VM entry: the person's claude-token, claude-tokens/<n>,
-# gemini-tokens/<name> or github-token (the names vault_sync makes), else "extra" (kept in $VAULT_EXTRA). The owner's folder
-# is the one that exists whatever its case. NAME, KIND and OWNER have been checked by the caller.
+# gemini-tokens/<name> or github-token (the names vault_sync makes), else "person-extra:<people/<owner>/extras/<name>>" for
+# any other entry owned by a person (w9741), else "extra" (ownerless, kept in $VAULT_EXTRA). The owner's folder is the one
+# that exists whatever its case. NAME, KIND and OWNER have been checked by the caller.
 vault_target() {
   local name=$1 kind=$2 owner=$3 lower slot d
   if [ "$owner" != - ] && [[ "$owner" =~ ^[A-Za-z0-9._-]{1,30}$ ]]; then
@@ -213,6 +219,8 @@ vault_target() {
         ;;
       github) if [ "$name" = "vault-$lower-github" ]; then echo "$VAULT_PEOPLE/$owner/github-token"; return; fi ;;
     esac
+    echo "person-extra:$VAULT_PEOPLE/$owner/extras/$name"
+    return
   fi
   echo extra
 }
@@ -302,7 +310,7 @@ vault_pull() {
       vault_list_drop "$VAULT_DISABLED" "$name" || true
     fi
     target=$(vault_target "$name" "$kind" "$owner")
-    if [ "$target" != extra ]; then
+    if [ "$target" != extra ] && [[ "$target" != person-extra:* ]]; then
       if [ -f "$target" ]; then
         hostfp=$(vault_fp "$target")
         if [ "$hostfp" = "$fp" ]; then
@@ -332,9 +340,10 @@ vault_pull() {
         continue
       fi
       vault_fetch "$name" "$kind" "$fp" "$tmp" || { rc=1; VAULT_PULL_NEWS+="$name was not copied. "; continue; }
-      # A classic GitHub token is not what the sync takes for github-token (fine-grained only): kept as an extra instead.
+      # A classic GitHub token is not what the sync takes for github-token (fine-grained only): kept under people/<owner>/extras/<name>/ instead.
       if [ "$kind" = github ] && ! [[ "$(tr -d '[:space:]' <"$tmp")" =~ ^github_pat_ ]]; then
-        target=extra
+        pdir=${target#"$VAULT_PEOPLE/"}
+        target="person-extra:$VAULT_PEOPLE/${pdir%%/*}/extras/$name"
       else
         pdir=${target#"$VAULT_PEOPLE/"}
         vault_dir0700 "$FFF_VM_ETC/secrets" "$VAULT_PEOPLE" "$VAULT_PEOPLE/${pdir%%/*}" "$(dirname "$target")"
@@ -351,8 +360,15 @@ vault_pull() {
         continue
       fi
     fi
-    # An entry that is not a person's claude/github token (or a GitHub token that is not fine-grained): an extra.
-    d=$VAULT_EXTRA/$name
+    # An entry kept as {value,meta}: owned entries go under people/<owner>/extras/<name>/ (w9741), ownerless entries go under $VAULT_EXTRA/<name>/.
+    local extra_root=$VAULT_EXTRA legacy_extra=""
+    if [[ "$target" == person-extra:* ]]; then
+      d=${target#person-extra:}
+      extra_root=$(dirname "$d")
+      legacy_extra=$VAULT_EXTRA/$name
+    else
+      d=$VAULT_EXTRA/$name
+    fi
     local want_meta
     want_meta=$(printf 'kind=%s\nenv=%s\nowner=%s\nshare=%s\nroles=%s\nmachines=%s\ndisabled=%s' "$kind" "$env" "$owner" "$share" "$roles" "$machines" "$disabled")
     if [ -f "$d/value" ] && [ "$(vault_fp "$d/value")" = "$fp" ]; then
@@ -361,11 +377,19 @@ vault_pull() {
         (umask 077 && printf '%s\n' "$want_meta" >"$meta")
         mv -f "$meta" "$d/meta"
       fi
+      if [ -n "$legacy_extra" ] && [ -d "$legacy_extra" ]; then
+        rm -rf -- "${VAULT_EXTRA:?}/$name"
+        log "vault: removed legacy copy $legacy_extra (already under $d)"
+      fi
       same=$((same + 1))
       continue
     fi
     [ -f "$tmp" ] || vault_fetch "$name" "$kind" "$fp" "$tmp" || { rc=1; VAULT_PULL_NEWS+="$name was not copied. "; continue; }
-    vault_dir0700 "$FFF_VM_ETC/secrets" "$VAULT_EXTRA" "$d"
+    if [[ "$target" == person-extra:* ]]; then
+      vault_dir0700 "$FFF_VM_ETC/secrets" "$VAULT_PEOPLE" "$(dirname "$extra_root")" "$extra_root" "$d"
+    else
+      vault_dir0700 "$FFF_VM_ETC/secrets" "$VAULT_EXTRA" "$d"
+    fi
     hostfp=""
     if [ -f "$d/value" ]; then
       hostfp=$(vault_fp "$d/value")
@@ -376,7 +400,10 @@ vault_pull() {
     (umask 077 && printf '%s\n' "$want_meta" >"$meta")
     mv -f "$meta" "$d/meta"
     copied=$((copied + 1))
-    if [ -n "$hostfp" ]; then
+    if [ -n "$legacy_extra" ] && [ -d "$legacy_extra" ]; then
+      rm -rf -- "${VAULT_EXTRA:?}/$name"
+      log "vault: migrated $name from $legacy_extra to $d (…$l4, $fp)"
+    elif [ -n "$hostfp" ]; then
       log "vault: updated the copy of $name from the VM (…$l4, $fp; it was $hostfp; the old one kept as $d/value.prev)"
     else
       log "vault: copied $name (…$l4, $fp) from the VM to $d/value"
@@ -412,7 +439,20 @@ vault_pull_tombstones() {
       continue
     fi
     target=$(vault_target "$name" "$kind" "$owner")
-    if [ "$target" != extra ] && [ -f "$target" ]; then
+    if [[ "$target" == person-extra:* ]]; then
+      local pex=${target#person-extra:}
+      if [ -f "$pex/value" ]; then
+        if [ "$(vault_fp "$pex/value")" = "$fp" ]; then
+          rm -rf -- "${pex:?}"
+          vault_list_drop "$VAULT_SEEN" "$name" || true
+          vault_list_drop "$VAULT_DISABLED" "$name" || true
+          removed=$((removed + 1))
+          log "vault: removed host copy of $name ($pex; deleted in the VM, $fp)"
+        else
+          log "vault: $name was deleted in the VM ($fp), but $pex/value holds a different value ($(vault_fp "$pex/value")); keeping host copy"
+        fi
+      fi
+    elif [ "$target" != extra ] && [ -f "$target" ]; then
       if [ "$(vault_fp "$target")" = "$fp" ]; then
         rm -f -- "$target"
         if [ "$kind" = antigravity ]; then
@@ -446,14 +486,75 @@ vault_pull_tombstones() {
   [ "$removed" -eq 0 ] || log "vault: applied $removed VM deletion(s) to host copies"
 }
 
-# vault_restore_extras: the extras (Max's Discord token, ...) back into a VM that lacks them: a rebuilt VM, then the sync gets them
-# from here. Only ever creates: an entry the VM has is never changed from here (it is the VM's own, vault_pull refreshes this
-# copy). Returns 1 when one could not be put.
+# vault_migrate_legacy_extras: move any owned entry still sitting in $VAULT_EXTRA/<name>/ (from before w9741) into
+# $VAULT_PEOPLE/<owner>/extras/<name>/, skipping pre-migration antigravity backups that already live in gemini-tokens/.
+vault_migrate_legacy_extras() {
+  local d name kind env owner share roles machines disabled bad lower pd own_dir dest exfp gfile gmatch
+  [ -d "$VAULT_EXTRA" ] || return 0
+  for d in "$VAULT_EXTRA"/*/; do
+    [ -f "${d}value" ] && [ -f "${d}meta" ] || continue
+    name=$(basename "$d")
+    [[ "$name" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || continue
+    kind=$(sed -n 's/^kind=//p' "${d}meta"); env=$(sed -n 's/^env=//p' "${d}meta"); owner=$(sed -n 's/^owner=//p' "${d}meta")
+    share=$(sed -n 's/^share=//p' "${d}meta"); roles=$(sed -n 's/^roles=//p' "${d}meta"); machines=$(sed -n 's/^machines=//p' "${d}meta")
+    disabled=$(sed -n 's/^disabled=//p' "${d}meta")
+    bad=$(vault_shape_problems "$name" "$kind" "$env" "$owner" "$share" "$roles" "$machines")
+    [ -z "$disabled" ] || [ "$disabled" = 0 ] || [ "$disabled" = 1 ] || bad="${bad:+$bad }disabled"
+    [ -z "$bad" ] || continue
+    [ "$owner" != - ] && [[ "$owner" =~ ^[A-Za-z0-9._-]{1,30}$ ]] || continue
+    # Keep w9697's pre-migration antigravity safety: a leftover vault-extra/agy-ben whose bundle already lives in
+    # people/<owner>/gemini-tokens/ (or was deleted from people/) is left for vault_restore_extras to skip, not migrated.
+    if [ "$kind" = antigravity ]; then
+      [[ " ${VAULT_PULL_GONE[*]:-} " == *" $name "* ]] && continue
+      exfp=$(vault_fp "${d}value")
+      gmatch=""
+      for gfile in "$VAULT_PEOPLE/$owner/gemini-tokens"/*; do
+        [ -f "$gfile" ] || continue
+        case "$(basename "$gfile")" in *.meta | *.prev | *.tmp) continue ;; esac
+        if [ "$(vault_fp "$gfile")" = "$exfp" ]; then gmatch=$gfile; break; fi
+      done
+      [ -z "$gmatch" ] || continue
+    fi
+    own_dir=$owner
+    lower=$(tr '[:upper:]' '[:lower:]' <<<"$owner")
+    for pd in "$VAULT_PEOPLE"/*/; do
+      [ -d "$pd" ] || continue
+      [ "$(tr '[:upper:]' '[:lower:]' <<<"$(basename "$pd")")" = "$lower" ] && own_dir=$(basename "$pd")
+    done
+    dest=$VAULT_PEOPLE/$own_dir/extras/$name
+    if [ -f "$dest/value" ]; then
+      if [ "$(vault_fp "$dest/value")" = "$(vault_fp "${d}value")" ]; then
+        rm -rf -- "${VAULT_EXTRA:?}/$name"
+        log "vault: removed duplicate legacy copy $VAULT_EXTRA/$name (already under $dest)"
+      fi
+      continue
+    fi
+    vault_dir0700 "$FFF_VM_ETC/secrets" "$VAULT_PEOPLE" "$VAULT_PEOPLE/$own_dir" "$VAULT_PEOPLE/$own_dir/extras" "$dest"
+    (umask 077 && cp "${d}value" "$dest/value.tmp" && cp "${d}meta" "$dest/meta.tmp")
+    chmod 0600 "$dest/value.tmp" "$dest/meta.tmp"
+    if [ "$(vault_fp "$dest/value.tmp")" = "$(vault_fp "${d}value")" ]; then
+      mv -f "$dest/value.tmp" "$dest/value"
+      mv -f "$dest/meta.tmp" "$dest/meta"
+      rm -rf -- "${VAULT_EXTRA:?}/$name"
+      log "vault: migrated $name from $VAULT_EXTRA/$name to $dest"
+    else
+      rm -f "$dest/value.tmp" "$dest/meta.tmp"
+    fi
+  done
+}
+
+# vault_restore_extras: restore personal extras ($VAULT_PEOPLE/*/extras/*/, w9741) and shared extras ($VAULT_EXTRA/*/)
+# into a VM that lacks them (e.g. a rebuilt VM). Only ever creates: an entry the VM has is never changed from here.
+# Returns 1 when one could not be put.
 vault_restore_extras() {
   local d name kind env owner share roles machines disabled args rc=0 have out bad
-  [ -d "$VAULT_EXTRA" ] || return 0
+  local -a dirs=()
+  vault_migrate_legacy_extras
+  for d in "$VAULT_PEOPLE"/*/extras/*/; do [ -d "$d" ] && dirs+=("$d"); done
+  for d in "$VAULT_EXTRA"/*/; do [ -d "$d" ] && dirs+=("$d"); done
+  [ ${#dirs[@]} -gt 0 ] || return 0
   have=$(vssh 'sudo fffctl vault list --names') || return 1
-  for d in "$VAULT_EXTRA"/*/; do
+  for d in "${dirs[@]}"; do
     [ -f "${d}value" ] && [ -f "${d}meta" ] || continue
     name=$(basename "$d")
     [[ "$name" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || { warn "vault: $d is not named like an entry; skipped"; rc=1; continue; }
@@ -498,6 +599,7 @@ vault_restore_extras() {
     [ "$disabled" = 1 ] && args+=" --disable"
     # shellcheck disable=SC2029 # the entry is built on this side on purpose: every part of it matched a pattern above
     if out=$(vssh "sudo fffctl vault put $args --stdin" <"${d}value" 2>&1); then
+      have+=$'\n'"$name"
       log "vault: restored $name into the VM (${out%%:*}, …$(vault_last4 "${d}value" "$kind"))"
     else
       warn "vault: $name: ${out##*vault: }"
@@ -612,13 +714,13 @@ vault_sync() {
   # w744 removed a whole pool this way): nothing is removed then, unless `fff-vm vault-sync --prune` says so.
   local -a held=() extras=() unremoved=()
   local listed d exname
-  for d in "$VAULT_EXTRA"/*/; do
+  vault_restore_extras || rc=1
+  for d in "$VAULT_PEOPLE"/*/extras/*/ "$VAULT_EXTRA"/*/; do
     [ -f "${d}value" ] || continue
     exname=$(basename "$d")
     [[ " ${VAULT_PULL_GONE[*]:-} " == *" $exname "* ]] && continue
     extras+=("$exname")
   done
-  vault_restore_extras || rc=1
   listed=$(vssh 'sudo fffctl vault list --names') || listed=""
   for name in $listed; do
     case "$name" in

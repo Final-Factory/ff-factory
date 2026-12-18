@@ -807,4 +807,14 @@ test('w9741: vault remove records a tombstone cleared on re-add or rename; vault
   assert.equal(cols[3], metaB.fingerprint);
   assert.ok(!expDel.stdout.includes(B.slice(11, 35)), 'export --deleted never leaks a value');
   assert.equal(metaA.fingerprint.length, 12);
+
+  // Release lane proof (w9741): lothsahn-steam restored from people/lothsahn/extras/lothsahn-steam/ via `vault put`
+  // keeps its env FFSTEAM_PASSWORD, owner lothsahn, share anyone, roles releases, and still resolves via releaseSecrets.
+  const STEAM_PW = 'steam-release-pw-9741';
+  const putSteam = cli(`${STEAM_PW}\n`, 'put', '--name', 'lothsahn-steam', '--kind', 'env', '--env', 'FFSTEAM_PASSWORD', '--owner', 'lothsahn', '--share', 'anyone', '--roles', 'releases', '--machines', 'beast,lothdesktop', '--stdin');
+  assert.equal(putSteam.status, 0, putSteam.stderr);
+  assert.deepEqual(v.releaseSecrets('beast'), { env: { FFSTEAM_PASSWORD: STEAM_PW }, problems: [] });
+  assert.deepEqual(v.releaseSecrets('lothdesktop'), { env: { FFSTEAM_PASSWORD: STEAM_PW }, problems: [] });
+  assert.deepEqual(v.releaseSecrets('m3').env, {}, 'only on granted release machines');
+  assert.equal(v.forRun({ machineId: 'beast', role: 'workers', userId: 'lothsahn' }, { claude: false }).env.FFSTEAM_PASSWORD, undefined, 'kept out of worker runs');
 });

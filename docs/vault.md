@@ -1282,14 +1282,18 @@ Two host-side timers run the same read-from-VM copy (`vault_pull`, host-initiate
 | Claude, `vault-<person>-<n>` (not `-github`) | `people/<person>/claude-tokens/<n>` |
 | Antigravity (Gemini), `vault-<person>-<n>` (not `-github`), owned by `<person>` (w9697) | `people/<person>/gemini-tokens/<n>`, with `type=gemini`, `kind=antigravity` and its grants in `<n>.meta` |
 | GitHub, `vault-<person>-github`, a fine-grained token | `people/<person>/github-token` |
-| anything else: an `env` entry (Max's `max-discord`), an ownerless Antigravity entry, a Settings-dialog entry, a classic `ghp_` token, a name that is none of the above | `vault-extra/<name>/value`, with its kind, variable and grants in `vault-extra/<name>/meta` |
+| any other entry owned by `<person>` (w9741): named GitHub tokens (`finalfactory-git-ben`), personal `env` entries (`lothsahn-steam`, `FFSTEAM_PASSWORD`), `gemini` API keys, classic `ghp_` tokens, non-standard names | `people/<person>/extras/<name>/value`, with its kind, variable, grants and `disabled` flag in `people/<person>/extras/<name>/meta` |
+| ownerless / shared entries only (`owner: -`): Max's `max-discord`, an ownerless Antigravity entry | `vault-extra/<name>/value`, with its kind, variable, grants and `disabled` flag in `vault-extra/<name>/meta` |
 
-*Why the others go to `vault-extra/` and not into `people/`:* `people/<id>/` is what `vault_sync` reads and pushes, and its
-file names can say only a person's Claude or GitHub token. An env entry has a variable, a share and machine grants that a
-file name cannot carry, and a classic GitHub token is what the sync refuses by design (section 11). `vault-extra/` is a
-backup only: the sync never reads it into a person's pool. When the VM lacks an entry that has a copy there (a rebuilt VM),
-`vault_restore_extras` puts it back with its grants (`fffctl vault put`); it only ever creates, and an entry the VM has is
-never changed from the host.
+*Why owned non-standard entries live in `people/<person>/extras/<name>/` and ownerless entries in `vault-extra/` (w9741):*
+every entry tied to a person stays under `people/<person>/`, whatever its kind or name, keeping its exact VM name and grants
+(`env`, `share`, `roles`, `machines`, `disabled`) in `meta` — e.g. `finalfactory-git-ben` under `people/ben/extras/finalfactory-git-ben/`
+and `lothsahn-steam` (`FFSTEAM_PASSWORD`, `share=anyone`, `roles=releases`) under `people/lothsahn/extras/lothsahn-steam/`.
+`vault-extra/` holds only shared/ownerless entries. Legacy owned entries still in `vault-extra/` are migrated automatically
+into `people/<person>/extras/<name>/` (with the old `vault-extra/<name>/` copy removed once verified) on the next `vault-pull`
+or `vault-sync`, with no manual file moves and no duplicate entries. When the VM lacks an entry that has a copy in
+`people/<person>/extras/` or `vault-extra/` (a rebuilt VM), `vault_restore_extras` puts it back with its grants
+(`fffctl vault put`); it only ever creates, and an entry the VM has is never changed from the host.
 
 **What the VM lists is not trusted.** `fffctl vault export --manifest` lists each entry's name, kind, variable, owner,
 grants, fingerprint and last four characters, no value. The host checks every field against the pattern a vault entry can
