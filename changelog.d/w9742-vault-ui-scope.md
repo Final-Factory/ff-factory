@@ -1,0 +1,4 @@
+- **Portal Vault settings page shows personal (`People: <Name>`) vs. `Global` entries** (w9742):
+  - Added `shared/vaultScope.ts` (`vaultScopeOf`, `isPersonalExtra`) mirroring `deploy/vm/host/vault.sh`'s `vault_target` / `vault_is_personal_extra` rules (w9741) so personal vs. global classification matches the FFBox host storage layout (`people/<id>/` vs. `vault-extra/`, or VM-only for `github-app`) and never relies on `owner` alone (`lothsahn-steam` stays Global).
+  - `GET /api/vault` (`server/index.ts`) includes `scope` and `hostPath` on every entry; `web/src/components/Vault.tsx` groups entries into `People: <Name>` sections and a `Global` section, shows `Personal · <Name>` / `Global` badges with host-path tooltips on every row, and adds a Personal vs. Global scope selector with a live storage-path hint to the Add form.
+  - Tests in `shared/vaultScope.test.ts` (cross-checked against `deploy/vm/host/vault.sh`) and `e2e/vault.spec.ts`.

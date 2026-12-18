@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultLending, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
+import { vaultScopeOf, type VaultScope } from '../../../shared/vaultScope';
 import { ApiError, vaultApi } from '../api';
 import { toast, toastError } from '../store';
 
@@ -75,11 +76,7 @@ function VaultBody() {
         {s.why ? `: ${s.why}` : ''}
       </p>
       {view.entries.length ? (
-        <ul className="vault-list">
-          {view.entries.map((e) => (
-            <VaultRow key={e.id} e={e} claude={view.claude?.find((c) => c.fingerprint === e.fingerprint)} people={view.people} github={view.github?.find((g) => g.fingerprint === e.fingerprint)} app={view.githubApps?.find((g) => g.name === e.name)} gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)} agy={view.antigravity?.find((g) => g.name === e.name)} onChange={act} />
-          ))}
-        </ul>
+        <VaultGroups view={view} onChange={act} />
       ) : (
         <p className="small dim">No entries yet.</p>
       )}
@@ -124,6 +121,73 @@ function VaultBody() {
 type Act = (p: Promise<VaultView>, done: string) => Promise<boolean>;
 const list = (v: string) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
+/**
+ * w9742: group vault entries into "People: <Name>" sections (personal entries stored under `/etc/fff-vm/secrets/people/<id>/`)
+ * and a "Global" section (shared & build accounts under `vault-extra/`, plus VM-only GitHub Apps).
+ */
+function VaultGroups({ view, onChange }: { view: VaultView; onChange: Act }) {
+  const personName = (id: string) => view.people.find((p) => p.userId.toLowerCase() === id.toLowerCase())?.displayName ?? id;
+  const byPerson = new Map<string, { id: string; label: string; entries: VaultEntryMeta[] }>();
+  const globalEntries: VaultEntryMeta[] = [];
+  for (const e of view.entries) {
+    const info = vaultScopeOf(e);
+    const scope = e.scope ?? info.scope;
+    if (scope === 'personal' && info.person) {
+      const key = info.person.toLowerCase();
+      let g = byPerson.get(key);
+      if (!g) {
+        g = { id: info.person, label: personName(info.person), entries: [] };
+        byPerson.set(key, g);
+      }
+      g.entries.push(e);
+    } else {
+      globalEntries.push(e);
+    }
+  }
+  const peopleGroups = [...byPerson.values()].sort((a, b) => a.label.localeCompare(b.label));
+  const renderRow = (e: VaultEntryMeta) => (
+    <VaultRow
+      key={e.id}
+      e={e}
+      claude={view.claude?.find((c) => c.fingerprint === e.fingerprint)}
+      people={view.people}
+      github={view.github?.find((g) => g.fingerprint === e.fingerprint)}
+      app={view.githubApps?.find((g) => g.name === e.name)}
+      gemini={view.gemini?.find((g) => g.fingerprint === e.fingerprint)}
+      agy={view.antigravity?.find((g) => g.name === e.name)}
+      onChange={onChange}
+    />
+  );
+  return (
+    <div className="vault-groups" data-testid="vault-groups">
+      {peopleGroups.map((g) => (
+        <section key={g.id} className="vault-group" data-testid={`vault-group-person-${g.id.toLowerCase()}`}>
+          <div className="vault-group-head">
+            <span className="vault-group-title">People: {g.label}</span>
+            <span className="small dim mono">people/{g.id}/</span>
+            <span className="small dim">
+              {g.entries.length} {g.entries.length === 1 ? 'entry' : 'entries'}
+            </span>
+          </div>
+          <ul className="vault-list">{g.entries.map(renderRow)}</ul>
+        </section>
+      ))}
+      {globalEntries.length > 0 && (
+        <section className="vault-group" data-testid="vault-group-global">
+          <div className="vault-group-head">
+            <span className="vault-group-title">Global</span>
+            <span className="small dim">Shared &amp; build accounts · vault-extra/</span>
+            <span className="small dim">
+              {globalEntries.length} {globalEntries.length === 1 ? 'entry' : 'entries'}
+            </span>
+          </div>
+          <ul className="vault-list">{globalEntries.map(renderRow)}</ul>
+        </section>
+      )}
+    </div>
+  );
+}
+
 function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e: VaultEntryMeta; claude?: VaultClaudeState; people: VaultView['people']; github?: GithubTokenHealth; app?: GithubAppHealth; gemini?: GeminiAccountHealth; agy?: AgyAccountHealth; onChange: Act }) {
   const api = useVaultApi();
   const [rotating, setRotating] = useState(false);
@@ -137,10 +201,18 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
   const [uninstallOthers, setUninstallOthers] = useState(!!e.uninstallOthers);
   const [sure, setSure] = useState(false);
   const owner = people.find((p) => p.userId.toLowerCase() === e.owner?.toLowerCase())?.displayName ?? e.owner;
+  const scopeInfo = vaultScopeOf(e);
+  const scope: VaultScope = e.scope ?? scopeInfo.scope;
+  const hostPath = e.hostPath ?? scopeInfo.hostPath;
+  const hostTip = hostPath === 'vm-only' ? 'Global GitHub App (stored in the portal VM only)' : `FFBox host path: /etc/fff-vm/secrets/${hostPath}`;
   return (
     <li className={`vault-row${e.disabled ? ' dim' : ''}`} data-testid={`vault-${e.name}`}>
-      <div>
-        <b>{e.name}</b> <span className="dim">{e.kind === 'env' ? e.env : e.kind}</span> <span className="mono">…{e.last4}</span>{' '}
+      <div className="vault-row-head">
+        <b>{e.name}</b>
+        <span className={`vault-scope vault-scope-${scope}`} data-testid={`vault-scope-${e.name}`} title={hostTip}>
+          {scope === 'personal' ? `Personal · ${owner}` : 'Global'}
+        </span>
+        <span className="dim">{e.kind === 'env' ? e.env : e.kind}</span> <span className="mono">…{e.last4}</span>{' '}
         <span className="mono dim" title="the first 12 hex characters of its SHA-256">
           {e.fingerprint}
         </span>
@@ -305,6 +377,22 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
   const [appOwners, setAppOwners] = useState('');
   const [uninstallOthers, setUninstallOthers] = useState(false);
   const [value, setValue] = useState('');
+  const preview = vaultScopeOf({
+    name: name.trim() || 'entry',
+    kind,
+    owner: owner || undefined,
+    share,
+    roles: list(roles) as VaultRole[],
+  });
+  const chooseScope = (next: VaultScope) => {
+    if (next === 'global') {
+      setShare('anyone');
+      if (kind === 'claude') setOwner('');
+    } else {
+      setShare('owner');
+      if (!owner && view.people.length) setOwner(view.people[0].userId);
+    }
+  };
   if (!open)
     return (
       <button className="btn btn-outline btn-sm" onClick={() => setOpen(true)}>
@@ -315,7 +403,16 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
     <div className="vault-add">
       <div className="field-row">
         <input className="input" aria-label="name" placeholder="name, e.g. ben-max" value={name} onChange={(x) => setName(x.target.value)} />
-        <select className="input" aria-label="kind" value={kind} onChange={(x) => setKind(x.target.value as VaultKind)}>
+        <select
+          className="input"
+          aria-label="kind"
+          value={kind}
+          onChange={(x) => {
+            const next = x.target.value as VaultKind;
+            setKind(next);
+            if (next === 'github-app') setShare('anyone');
+          }}
+        >
           {view.kinds.filter((k) => k !== 'antigravity').map((k) => (
             <option key={k} value={k}>
               {k === 'claude' ? 'Claude token (setup-token)' : k === 'github' ? 'GitHub token' : k === 'github-app' ? 'GitHub App (private key)' : k === 'gemini' ? 'Gemini API key (Google account)' : 'another secret (env)'}
@@ -325,6 +422,17 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
         {kind === 'env' && <input className="input" aria-label="variable" placeholder="FFDISCORD_APP_TOKEN" value={env} onChange={(x) => setEnv(x.target.value)} />}
       </div>
       <div className="field-row">
+        <select
+          className="input"
+          aria-label="scope"
+          data-testid="vault-add-scope"
+          value={preview.scope}
+          disabled={kind === 'github-app'}
+          onChange={(x) => chooseScope(x.target.value as VaultScope)}
+        >
+          <option value="personal">Personal (under people/)</option>
+          <option value="global">Global (shared / build)</option>
+        </select>
         <select className="input" aria-label="owner" value={owner} onChange={(x) => setOwner(x.target.value)}>
           <option value="">no owner</option>
           {view.people.map((p) => (
@@ -337,6 +445,13 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
           <option value="owner">the owner's own work only</option>
           <option value="anyone">any run</option>
         </select>
+      </div>
+      <div className="small dim" data-testid="vault-add-scope-hint">
+        {preview.scope === 'personal'
+          ? `Personal (${view.people.find((p) => p.userId === preview.person)?.displayName ?? preview.person}) · stored on FFBox under ${preview.hostPath}`
+          : preview.hostPath === 'vm-only'
+            ? 'Global · stored in the portal VM only'
+            : `Global · stored on FFBox under ${preview.hostPath}`}
       </div>
       <div className="field-row">
         <input className="input" aria-label="roles" placeholder="roles: workers, standing" value={roles} onChange={(x) => setRoles(x.target.value)} />

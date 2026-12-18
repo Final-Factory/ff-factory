@@ -7749,8 +7749,21 @@ a.wc-pr:hover {
 .timer-actions { display: flex; flex-wrap: wrap; gap: 4px; flex-shrink: 0; margin-left: auto; }
 
 /* The token vault in the settings dialog (docs/vault.md): an owner's only. */
+.vault-groups { display: flex; flex-direction: column; gap: 12px; margin-bottom: 8px; }
+.vault-group { display: flex; flex-direction: column; gap: 6px; }
+.vault-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; padding-bottom: 2px; border-bottom: 1px solid var(--border); }
+.vault-group-title { font-weight: 600; font-size: 13px; color: var(--fg); }
 .vault-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.vault-group .vault-list { margin-bottom: 0; }
 .vault-row { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+.vault-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.vault-scope { display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; line-height: 1.2; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); }
+.vault-scope-personal { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.42); color: #7dd3fc; }
+.vault-scope-global { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.42); color: var(--amber, #f59e0b); }
+@media (prefers-color-scheme: light) {
+  .vault-scope-personal { background: rgba(2, 132, 199, 0.10); border-color: rgba(2, 132, 199, 0.35); color: #0369a1; }
+  .vault-scope-global { background: rgba(217, 119, 6, 0.10); border-color: rgba(217, 119, 6, 0.35); color: #b45309; }
+}
 .vault-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 /* w8986: Remove cannot be undone: red, and set apart at the row's end from the routine actions. */
 .vault-actions .vault-remove { margin-left: auto; }
