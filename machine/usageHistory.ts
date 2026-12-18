@@ -306,25 +306,56 @@ export function parseLinuxThermal(
 }
 
 /** Parse Unix `ps -eo pid=,pcpu=,rss=,comm=,args=` output into topCpu and topRam lists. */
+/** Extract a readable executable name from a Unix `args` command line (used on macOS where `comm` truncates full paths to 16 chars). */
+export function extractProcNameFromArgs(args: string): string {
+  const s = args.trim();
+  if (!s) return 'unknown';
+  const macApp = /\/Contents\/MacOS\/([^/\r\n]+?)(?:\s+(?:-|\/)|$)/.exec(s);
+  if (macApp?.[1]) return macApp[1].trim().slice(0, 48);
+  const first = s.split(/\s+/)[0] ?? s;
+  const base = path.posix.basename(first).replace(/^-+/, '');
+  return (base || first).slice(0, 48);
+}
+
+/**
+ * Parse `ps -eo pid=,pcpu=,rss=,comm=,args=` (Linux, `hasComm = true`) or `ps -eo pid=,pcpu=,rss=,args=`
+ * (macOS, `hasComm = false`, since BSD `comm` truncates full paths to 16 chars).
+ */
 export function parseUnixPsOutput(
   out: string,
   redact: (s: string) => string = redactLogText,
+  hasComm = true,
 ): { topCpu: UsageProc[]; topRam: UsageProc[] } {
   const procs: UsageProc[] = [];
   for (const raw of out.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    const m = /^(\d+)\s+(\d+(?:\.\d+)?)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
-    if (!m) continue;
-    const pid = Number(m[1]);
-    const cpuPct = Number(m[2]);
-    const rssKiB = Number(m[3]);
-    const comm = path.basename(m[4]);
-    const args = m[5] || comm;
+    let pid: number;
+    let cpuPct: number;
+    let rssKiB: number;
+    let name: string;
+    let args: string;
+    if (hasComm) {
+      const m = /^(\d+)\s+(\d+(?:\.\d+)?)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+      if (!m) continue;
+      pid = Number(m[1]);
+      cpuPct = Number(m[2]);
+      rssKiB = Number(m[3]);
+      name = path.posix.basename(m[4]).slice(0, 48);
+      args = m[5] || m[4];
+    } else {
+      const m = /^(\d+)\s+(\d+(?:\.\d+)?)\s+(\d+)\s+(.+)$/.exec(line);
+      if (!m) continue;
+      pid = Number(m[1]);
+      cpuPct = Number(m[2]);
+      rssKiB = Number(m[3]);
+      args = m[4];
+      name = extractProcNameFromArgs(args);
+    }
     if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(cpuPct) || !Number.isFinite(rssKiB)) continue;
     procs.push({
       pid,
-      name: comm.slice(0, 48),
+      name,
       cpuPct: round1(cpuPct),
       rssMiB: Math.round(rssKiB / 1024),
       cmd: truncCmd(args, redact),
@@ -428,8 +459,8 @@ let lastLinuxDiskstat: LinuxDiskstatSnap | undefined;
 async function probePlatform(platform: NodeJS.Platform): Promise<PlatformProbeData> {
   if (platform === 'win32') {
     const encoded = Buffer.from(WIN_USAGE_SCRIPT, 'utf16le').toString('base64');
-    const r = await runOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 15_000);
-    return r.code === 0 ? parseWinUsageOut(r.stdout) : {};
+    const r = await runOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 30_000);
+    return r.stdout.trim() ? parseWinUsageOut(r.stdout) : {};
   }
 
   if (platform === 'darwin') {
@@ -437,11 +468,11 @@ async function probePlatform(platform: NodeJS.Platform): Promise<PlatformProbeDa
       runOffThread('df', ['-k', '-l'], 5000),
       runOffThread('iostat', ['-d', '-c', '2', '-w', '1'], 5000),
       runOffThread('pmset', ['-g', 'therm'], 5000),
-      runOffThread('ps', ['-eo', 'pid=,pcpu=,rss=,comm=,args='], 5000),
+      runOffThread('ps', ['-eo', 'pid=,pcpu=,rss=,args='], 5000),
     ]);
     const disks = [...(df.code === 0 ? parseDfOutput(df.stdout) : []), ...(io.code === 0 ? parseMacIostatOutput(io.stdout) : [])];
     const thermal = therm.code === 0 ? parseMacThermal(therm.stdout) : [];
-    const { topCpu, topRam } = ps.code === 0 ? parseUnixPsOutput(ps.stdout) : { topCpu: [], topRam: [] };
+    const { topCpu, topRam } = ps.code === 0 ? parseUnixPsOutput(ps.stdout, redactLogText, false) : { topCpu: [], topRam: [] };
     return {
       ...(disks.length ? { disks } : {}),
       ...(thermal.length ? { thermal } : {}),

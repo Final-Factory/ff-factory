@@ -116,6 +116,20 @@ test('w9691: macOS & Linux parsers (df, iostat, diskstats delta, thermal, ps)', 
   assert.equal(topCpu[0].pid, 123);
   assert.equal(topRam[0].pid, 456);
   assert.equal(topRam[0].rssMiB, 4096);
+
+  const macPsOut = [
+    ' 5563  23.1  465920 /Applications/Utilities/Terminal.app/Contents/MacOS/Terminal',
+    ' 6332  21.1  204800 /Users/benryding/ffw/tools/node/bin/node /Users/benryding/ffw/daemon/app/machine/daemon.ts',
+    ' 5880   5.0  337920 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=renderer',
+    '  872   1.2  650240 /System/Library/CoreServices/WindowServer -daemon',
+    ' 9001   0.1   10240 -zsh',
+  ].join('\n');
+  const macPs = parseUnixPsOutput(macPsOut, undefined, false);
+  assert.equal(macPs.topCpu[0].name, 'Terminal');
+  assert.equal(macPs.topCpu[1].name, 'node');
+  assert.equal(macPs.topCpu[2].name, 'Google Chrome');
+  assert.equal(macPs.topRam[0].name, 'WindowServer');
+  assert.equal(macPs.topCpu[4].name, 'zsh');
 });
 
 test('w9691: parseRunnerJobFromLogs and buildBusyRunners extract GitHub job ID and name', () => {
