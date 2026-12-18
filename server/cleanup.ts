@@ -8,7 +8,7 @@ import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from 
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
-import { renameAway } from './renameAway.ts';
+import { removeTree, renameAway } from './renameAway.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
@@ -1674,7 +1674,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     return false;
   }
   try {
-    await fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 });
+    await removeTree(doomed);
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
     out.bytes += bytes;
     return true;
@@ -1731,7 +1731,7 @@ async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean>
         const live = (await clearDeadMounts(m)).live;
         if (live) throw new Error(`a live mount inside (${live})`);
         const doomed = await renameAway(m);
-        await fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 });
+        await removeTree(doomed);
       } else await fs.promises.unlink(m);
       bytes += size;
       await noteOurDelete(m, times);
