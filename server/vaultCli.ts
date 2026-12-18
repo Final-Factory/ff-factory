@@ -13,6 +13,8 @@
 //   node server/vaultCli.ts rotate NAME (--file FILE | --stdin)
 //   node server/vaultCli.ts export --manifest             every entry's name, kind, owner, grants, fingerprint and last four characters,
 //                                                         tab-separated, no value (the FFBox host's nightly copy, docs/vault.md section 12)
+//   node server/vaultCli.ts export --deleted              deletion tombstones (name, kind, owner, fingerprint, deleted-at), tab-separated,
+//                                                         no value (w9741: so host vault-pull / vault-sync honours portal deletes)
 //   node server/vaultCli.ts export NAME                   ONE VALUE to stdout, root only, never to a terminal: the host's copy of an entry
 //                                                         that exists only here. Not read-only; the ops worker is refused it
 //   node server/vaultCli.ts grant NAME [--email ADDRESS | --email ''] [--owner USER] [--share owner|anyone] [--roles …] [--machines …] [--enable | --disable]
@@ -28,7 +30,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { loadConfig } from './config.ts';
+import { setAppConfig } from './appConfig.ts';
+import { configPath, loadConfig } from './config.ts';
 import { enrolledMachines, issueMachineToken, machineTokensFile, revokeMachineToken } from './machineTokens.ts';
 import type { PlanUsage } from '../shared/types.ts';
 import { liveOnAccount, reservedCredentials } from './secrets.ts';
@@ -51,6 +54,7 @@ const { values: o, positionals: args } = parseArgs({
     out: { type: 'string' },
     names: { type: 'boolean' },
     manifest: { type: 'boolean' },
+    deleted: { type: 'boolean' },
     force: { type: 'boolean' },
     enable: { type: 'boolean' },
     disable: { type: 'boolean' },
@@ -102,6 +106,32 @@ const show = (e: VaultEntryMeta) =>
 
 const cfg = loadConfig();
 const cmd = args[0];
+
+/**
+ * w9741: when an Antigravity sign-in is renamed (e.g. vault-ben-2 -> vault-ben-gemini-1), repoint config.json's
+ * orchestrator.agySignIn in the same step if it named the old entry (preserving a "vault:" prefix when used).
+ */
+function repointAgyPin(from: string, to: string): string | undefined {
+  const cur = cfg.orchestrator?.agySignIn;
+  if (!cur) return undefined;
+  const low = cur.toLowerCase();
+  const bare = from.toLowerCase();
+  let next: string | undefined;
+  if (low === bare) next = to;
+  else if (low === `vault:${bare}`) next = `vault:${to}`;
+  if (!next) return undefined;
+  const file = configPath();
+  setAppConfig(file, cfg, 'orchestrator.agySignIn', next);
+  if (isRoot()) {
+    try {
+      const st = fs.statSync(cfg.dataDir);
+      fs.chownSync(file, st.uid, st.gid);
+    } catch {
+      // best-effort ownership match
+    }
+  }
+  return next;
+}
 
 if (cmd === 'new-key') {
   const file = args[1] ?? die('new-key FILE');
@@ -234,6 +264,8 @@ try {
     }
     case 'put': {
       // Idempotent: the same value and grants change nothing; a new value rotates; other grants are set.
+      // w9741: leaves an existing entry's disabled flag alone unless --enable or --disable is explicitly given.
+      if (o.enable && o.disable) die('--enable or --disable, not both');
       const name = o.name ?? die('--name NAME');
       const kind = (o.kind ?? die('--kind claude|github|env|gemini|antigravity')) as VaultKind;
       const value = readValue();
@@ -243,21 +275,29 @@ try {
         roles: (list(o.roles) ?? ['workers', 'standing']) as VaultRole[],
         machines: list(o.machines) ?? ['*'],
       };
+      const wantDisabled = o.enable ? false : o.disable ? true : undefined;
       let was = vault.list().find((e) => e.name === name);
       // The host's sync names its entries vault-<person>[-<n>] since w748 (host-<person>-claude[-<n>] before): the entry
       // holding this very value under the old name is renamed, not added again (a value may be in the vault once), so the
       // pool, its meters and its sessions carry over and nobody enters a token again.
       let renamedFrom: string | undefined;
+      let repointedPin: string | undefined;
       if (!was && /^vault-/.test(name)) {
-        const old = vault.list().find((e) => e.kind === kind && /^host-/.test(e.name) && e.fingerprint === fingerprintOf(value));
+        const fp = fingerprintOf(value);
+        const old =
+          vault.list().find((e) => e.kind === kind && /^host-/.test(e.name) && e.fingerprint === fp) ??
+          (kind === 'antigravity' && /^vault-[a-z0-9._-]+-gemini-[a-z0-9][a-z0-9._-]{0,15}$/.test(name)
+            ? vault.list().find((e) => e.kind === 'antigravity' && e.fingerprint === fp)
+            : undefined);
         if (old) {
           vault.rename(old.name, name);
           renamedFrom = old.name;
+          if (kind === 'antigravity') repointedPin = repointAgyPin(old.name, name);
           was = vault.list().find((e) => e.name === name);
         }
       }
       if (!was) {
-        const e = vault.add({ name, kind, value, env: o.env, ...grants, email: o.email });
+        const e = vault.add({ name, kind, value, env: o.env, ...grants, email: o.email, ...(wantDisabled ? { disabled: true } : {}) });
         console.log(`added: ${show(e)}`);
         break;
       }
@@ -265,10 +305,11 @@ try {
       const rotated = was.fingerprint !== fingerprintOf(value);
       if (rotated) vault.rotate(name, value);
       const same = (a: string[], b: string[]) => a.join() === b.join();
-      const regrant = (grants.owner ?? '') !== (was.owner ?? '') || grants.share !== was.share || !same(grants.roles, was.roles) || !same(grants.machines.map((m) => m.toLowerCase()), was.machines) || was.disabled;
+      const disabledChange = wantDisabled !== undefined && wantDisabled !== Boolean(was.disabled);
+      const regrant = (grants.owner ?? '') !== (was.owner ?? '') || grants.share !== was.share || !same(grants.roles, was.roles) || !same(grants.machines.map((m) => m.toLowerCase()), was.machines) || disabledChange;
       const emailChange = o.email !== undefined && o.email.trim() !== (was.email ?? '');
-      const e = regrant || emailChange ? vault.update(name, { ...grants, owner: grants.owner ?? '', disabled: false, ...(o.email !== undefined ? { email: o.email } : {}) }) : vault.list().find((x) => x.name === name)!;
-      console.log(`${renamedFrom ? 'renamed' : rotated ? 'rotated' : regrant || emailChange ? 'regranted' : 'unchanged'}: ${show(e)}${renamedFrom ? ` (was ${renamedFrom})` : ''}`);
+      const e = regrant || emailChange ? vault.update(name, { ...grants, owner: grants.owner ?? '', ...(wantDisabled !== undefined ? { disabled: wantDisabled } : {}), ...(o.email !== undefined ? { email: o.email } : {}) }) : vault.list().find((x) => x.name === name)!;
+      console.log(`${renamedFrom ? 'renamed' : rotated ? 'rotated' : regrant || emailChange ? 'regranted' : 'unchanged'}: ${show(e)}${renamedFrom ? ` (was ${renamedFrom})` : ''}${repointedPin ? ` (orchestrator.agySignIn -> ${repointedPin})` : ''}`);
       break;
     }
     case 'export': {
@@ -281,9 +322,17 @@ try {
         for (const e of vault.list().filter((x) => x.kind !== 'github-app')) console.log([e.name, e.kind, field(e.env), field(e.owner), e.share, e.roles.join(','), e.machines.join(','), e.fingerprint, e.last4, e.disabled ? '1' : '0'].join('\t'));
         break;
       }
+      if (o.deleted) {
+        const field = (x: string | undefined) => (x === undefined || x === '' ? '-' : x);
+        for (const [name, t] of Object.entries(vault.deleted())) {
+          if (t.kind === 'github-app') continue;
+          console.log([name, t.kind, field(t.owner), t.fingerprint, t.at].join('\t'));
+        }
+        break;
+      }
       if (!isRoot() && process.env.FFF_TEST_NOROOT !== '1') die('export is root only (sudo fffctl vault export NAME)');
       if (process.stdout.isTTY) die('export writes a value: send it to a file or a pipe (the FFBox host does, over ssh), never to a screen');
-      const name = args[1] ?? die('export NAME | export --manifest');
+      const name = args[1] ?? die('export NAME | export --manifest | export --deleted');
       process.stdout.write(`${vault.reveal(name)}\n`);
       break;
     }
@@ -307,8 +356,11 @@ try {
       break;
     }
     case 'rename': {
-      const e = vault.rename(args[1] ?? die('rename OLD NEW'), args[2] ?? die('rename OLD NEW'));
-      console.log(`renamed: ${show(e)}`);
+      const from = args[1] ?? die('rename OLD NEW');
+      const to = args[2] ?? die('rename OLD NEW');
+      const e = vault.rename(from, to);
+      const repointed = e.kind === 'antigravity' ? repointAgyPin(from, to) : undefined;
+      console.log(`renamed: ${show(e)}${repointed ? ` (orchestrator.agySignIn -> ${repointed})` : ''}`);
       break;
     }
     case 'remove': {
