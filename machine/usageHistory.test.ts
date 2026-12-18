@@ -15,7 +15,9 @@ import {
   parseRunnerJobFromLogs,
   parseUnixPsOutput,
   parseWinUsageOut,
+  winUsageScript,
 } from './usageHistory.ts';
+import { spawnSync } from 'node:child_process';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
 import { USAGE_HISTORY_FILE, type UsageSample } from '../shared/usageHistory.ts';
 import { benchLockDir } from './benchLock.ts';
@@ -249,4 +251,35 @@ test('w9691: local JSONL rotates in place (preserving inode), deduplicates, and 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w9700: the Windows probe reads process CPU from the kernel table, keeps a state file, and quotes its path', () => {
+  const script = winUsageScript("C:\\x\\it's\\state.txt");
+  assert.match(script, /^\$statePath = 'C:\\x\\it''s\\state\.txt'$/m);
+  assert.match(script, /NtQuerySystemInformation\(5,/);
+  // the formatted per-process class (WmiPrvSE measuring itself) is only the fallback when the table cannot be read
+  const main = script.slice(0, script.indexOf('if (-not $procs.Count)'));
+  assert.doesNotMatch(main, /PerfProc_Process/);
+  assert.doesNotMatch(main.replace(/-Filter \(\$need/, ''), /Get-CimInstance Win32_Process /);
+  assert.match(script, /Get-CimInstance Win32_Process -Filter \(\$need -join ' OR '\)/);
+});
+
+test('w9700: on Windows the probe runs, writes its CPU state, and a second run answers from it', { skip: process.platform !== 'win32' }, () => {
+  const dir = tmp('w9700');
+  const state = path.join(dir, 'cpu.txt');
+  const file = path.join(dir, 'probe.ps1');
+  fs.writeFileSync(file, winUsageScript(state), 'utf8');
+  const run = () => spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8', timeout: 60_000 });
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  const lines = fs.readFileSync(state, 'utf8').trim().split(/\r?\n/);
+  assert.match(lines[0], /^at\|\d+$/);
+  assert.ok(lines.slice(1).every((l) => /^\d+\|\d+\|\d+$/.test(l)), lines.slice(1, 4).join(' / '));
+  assert.ok(lines.length > 2);
+  const first2 = parseWinUsageOut(first.stdout);
+  assert.ok(first2.topCpu?.length && first2.topRam?.length);
+  // a state under 5 s old is not a window: the second run waits its own 2 s and still answers
+  const second = parseWinUsageOut(run().stdout);
+  assert.ok(second.topRam?.every((p) => p.cpuPct >= 0 && p.rssMiB >= 0 && p.cmd.length > 0));
+  fs.rmSync(dir, { recursive: true, force: true });
 });

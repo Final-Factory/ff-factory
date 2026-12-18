@@ -4884,6 +4884,8 @@ export class Daemon {
       const sample = await collectUsageSample({
         root: this.cfg.root,
         extraLocked: !!this.timed?.busy(),
+        // w9700: each process's CPU time at the last sample, so a Windows sample's CPU is the 10-minute average
+        winCpuStatePath: path.join(appDirOfConfig(this.cfg), 'logs', 'usage-cpu-state.txt'),
         getHostStats: async () =>
           this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.probes.stats(this.diskPath()),
         getProcs: () => procs,
