@@ -3,7 +3,7 @@
 // entry's name, kind, grants, fingerprint and last four characters.
 //
 //   node server/vaultCli.ts list
-//   node server/vaultCli.ts add --name NAME --kind claude|github|env|gemini [--env VAR] [--owner USER] [--share owner|anyone]
+//   node server/vaultCli.ts add --name NAME --kind claude|github|env|gemini|antigravity [--env VAR] [--owner USER] [--share owner|anyone]
 //                               [--roles workers,standing] [--machines m3,m5|*] (--file FILE | --stdin)
 //   node server/vaultCli.ts add --name NAME --kind github-app --app-id ID --app-owners Gherik1[,…] [--installations N,…]
 //                               [--uninstall-others] [the grants above] --file KEY.pem    a GitHub App (w1519, docs/github-apps.md)
@@ -189,7 +189,7 @@ function agyPoolSection() {
 Antigravity CLI sign-ins, by pool${pin ? ` (config orchestrator.agySignIn "${pin}": every coordinator on Gemini runs on the one marked)` : ''}:`);
   for (const [person, list] of agy.sort((a, b) => a[0].localeCompare(b[0]))) {
     console.log(`  ${person}`);
-    for (const e of list) console.log(`    ${e.name.padEnd(24)} …${e.last4}  shared with ${e.share}${e.id === coordinators ? '  coordinators' : ''}`);
+    for (const e of list) console.log(`    ${e.name.padEnd(24)} …${e.last4}  type gemini  shared with ${e.share}${e.id === coordinators ? '  coordinators' : ''}`);
   }
   if (orphans.length) console.log(`  in no pool (no owner): ${orphans.map((e) => `${e.name} …${e.last4}`).join(', ')}`);
 }
@@ -219,7 +219,7 @@ try {
     case 'add': {
       const e = vault.add({
         name: o.name ?? die('--name NAME'),
-        kind: (o.kind ?? die('--kind claude|github|env|gemini')) as VaultKind,
+        kind: (o.kind ?? die('--kind claude|github|env|gemini|antigravity')) as VaultKind,
         value: readValue(),
         env: o.env,
         owner: o.owner,
@@ -235,7 +235,7 @@ try {
     case 'put': {
       // Idempotent: the same value and grants change nothing; a new value rotates; other grants are set.
       const name = o.name ?? die('--name NAME');
-      const kind = (o.kind ?? die('--kind claude|github|env|gemini')) as VaultKind;
+      const kind = (o.kind ?? die('--kind claude|github|env|gemini|antigravity')) as VaultKind;
       const value = readValue();
       const grants = {
         ...(o.owner !== undefined ? { owner: o.owner } : {}),

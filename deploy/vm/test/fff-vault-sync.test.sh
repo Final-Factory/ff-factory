@@ -47,7 +47,9 @@ case "$cmd" in
       [ -f "$V/$n" ] || continue
       IFS='|' read -r kind env owner share roles machines <"$m"
       v=$(tr -d '[:space:]' <"$FAKE/values/$n")
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t0\n' "$n" "$kind" "${env:--}" "${owner:--}" "$share" "$roles" "$machines" "$(printf %s "$v" | sha256sum | cut -c1-12)" "${v: -4}"
+      fp=$(printf %s "$v" | sha256sum | cut -c1-12)
+      l4=${v: -4}; [ "$kind" = antigravity ] && l4=${fp: -4}
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t0\n' "$n" "$kind" "${env:--}" "${owner:--}" "$share" "$roles" "$machines" "$fp" "$l4"
     done
     # a line as a hostile VM could send it
     [ -z "${FAKE_MANIFEST_EXTRA:-}" ] || printf '%b\n' "$FAKE_MANIFEST_EXTRA" ;;
@@ -621,6 +623,118 @@ printf '%s' "$out" | matches -F "odd-extra/meta is not a vault entry's grants (r
 printf '%s' "$out" | matches -F 'restored max-discord' || fail "malformed extra: the good extra beside it was not restored: $out"
 [ "$(cat "$X/odd-extra/value")" = "$junk" ] && [ "$(cat "$X/odd-extra/meta")" = "$meta0" ] || fail "malformed extra: the host copy was changed"
 ok "an extra whose meta is not a vault entry's grants is not restored (the field said), its host copy is kept, and the others are restored"
+
+# ---------------------------------------------------------------- w9697: Antigravity (Gemini) sign-ins in people/<id>/gemini-tokens/<name>
+agy_bundle() {
+  local tok_b64 scope_b64
+  tok_b64=$(printf '{"refresh_token":"%s"}' "$1" | base64 | tr -d '\r\n')
+  scope_b64=$(printf 'user' | base64 | tr -d '\r\n')
+  printf '{"v":1,"files":{".gemini/antigravity-cli/antigravity-oauth-token":"%s",".config/antigravity/credential-user-scope":"%s"}}' "$tok_b64" "$scope_b64"
+}
+# Live-like layout: Ben's Claude pool + GitHub token + agy-ben (kind antigravity, share anyone), lothsahn's Claude token.
+fresh
+b1=$(tok); b3=$(tok); l1=$(tok); gh="github_pat_$(rnd 40)"; asec1=$(rnd 36); asec2=$(rnd 36)
+agy1=$(agy_bundle "$asec1"); agy2=$(agy_bundle "$asec2")
+put ben claude-tokens/1 "$b1"; put ben claude-tokens/3 "$b3"; put ben github-token "$gh"; put lothsahn claude-tokens/1 "$l1"
+standalone >/dev/null
+vm_add agy-ben antigravity ben "$agy1" "" anyone workers,standing '*'
+out=$(pull); secret=$out; noleak "$b1" "$b3" "$l1" "$gh"
+if printf '%s' "$out" | matches -F "$asec1"; then fail "gemini-tokens: a bundle secret reached the output"; fi
+gf=$(people_file ben/gemini-tokens/agy-ben)
+gm=${gf}.meta
+[ -f "$gf" ] && [ -f "$gm" ] || fail "gemini-tokens: agy-ben or its .meta was not copied to people/ben/gemini-tokens/: $out"
+[ "$(cat "$gf")" = "$agy1" ] || fail "gemini-tokens: host file does not hold the VM's bundle"
+[ ! -e "$X/agy-ben" ] || fail "gemini-tokens: agy-ben went to vault-extra instead of people/ben/gemini-tokens/"
+if ! { modeis "$gf" 600 && modeis "$gm" 600 && modeis "$(people_file ben/gemini-tokens)" 700; }; then fail "gemini-tokens: permissions are not 0600 in 0700 folder"; fi
+[ "$(cat "$gm")" = "$(printf 'type=gemini\nkind=antigravity\nshare=anyone\nroles=workers,standing\nmachines=*')" ] || fail "gemini-tokens: unexpected .meta: $(cat "$gm")"
+printf '%s' "$out" | matches -F "copied agy-ben (…" || fail "gemini-tokens: copy not logged: $out"
+# Second pull is a no-op; sync keeps agy-ben with share=anyone and records it in vault-synced.
+out=$(pull); secret=$out
+printf '%s' "$out" | matches '0 copied, 5 already here' || fail "gemini-tokens: second pull copied again: $out"
+out=$(standalone); secret=$out
+[ "$(names)" = "agy-ben vault-ben-1 vault-ben-3 vault-ben-github vault-lothsahn-1" ] && [ "$(calls removed)" = 0 ] || fail "gemini-tokens: sync changed the vault: $(names): $out"
+[ "$(cat "$FAKE/meta/agy-ben")" = "antigravity||ben|anyone|workers,standing|*" ] || fail "gemini-tokens: sync changed agy-ben's grants: $(cat "$FAKE/meta/agy-ben")"
+grep -qxF agy-ben "$T/etc/secrets/vault-synced" || fail "gemini-tokens: agy-ben not recorded in vault-synced"
+ok "antigravity sign-ins copy to people/<id>/gemini-tokens/<name> + <name>.meta (type=gemini, 0600 in 0700) and sync unchanged"
+
+# VM OAuth refresh (agyAccounts rotates agy-ben in the VM): pull updates host file, keeps .prev and .meta, no conflict alert, sync does not revert.
+vm_add agy-ben antigravity ben "$agy2" "" anyone workers,standing '*'
+news=$( . "$H/lib.sh"; . "$H/vault.sh"; DRY_RUN=0; vault_pull >/dev/null 2>&1; printf '%s' "$VAULT_PULL_NEWS" )
+[ -z "$news" ] || fail "gemini-tokens refresh: raised a conflict alert: $news"
+[ "$(cat "$gf")" = "$agy2" ] && [ "$(cat "${gf}.prev")" = "$agy1" ] || fail "gemini-tokens refresh: host file not updated or .prev not kept"
+[ "$(cat "$gm")" = "$(printf 'type=gemini\nkind=antigravity\nshare=anyone\nroles=workers,standing\nmachines=*')" ] || fail "gemini-tokens refresh: .meta changed"
+out=$(standalone); secret=$out
+if printf '%s' "$out" | matches -F "$asec2"; then fail "gemini-tokens refresh: secret leaked"; fi
+[ "$(vm_value agy-ben)" = "$agy2" ] || fail "gemini-tokens refresh: sync reverted the refreshed VM bundle"
+[ "$(names)" = "agy-ben vault-ben-1 vault-ben-3 vault-ben-github vault-lothsahn-1" ] || fail "gemini-tokens refresh: .meta or .prev became a vault entry: $(names)"
+ok "antigravity OAuth refresh in VM updates host file (keeping .prev and .meta) with no conflict alert, and sync never reverts it"
+
+# Host-side .meta edit (share change) pushes to VM; bad bundle or bad .meta warns and never removes agy-ben.
+printf 'type=gemini\nkind=antigravity\nshare=owner\nroles=workers,standing\nmachines=*\n' >"$gm"
+out=$(standalone); secret=$out
+[ "$(cat "$FAKE/meta/agy-ben")" = "antigravity||ben|owner|workers,standing|*" ] || fail "gemini-tokens: host .meta grant edit did not sync: $(cat "$FAKE/meta/agy-ben")"
+printf 'type=gemini\nkind=antigravity\nshare=anyone\nroles=workers,standing\nmachines=*\n' >"$gm"
+standalone >/dev/null
+printf 'type=claude\nkind=antigravity\nshare=anyone\nroles=workers,standing\nmachines=*\n' >"$gm"
+out=$(standalone); secret=$out
+[ -f "$FAKE/vault/agy-ben" ] || fail "gemini-tokens: bad .meta removed agy-ben: $out"
+printf '%s' "$out" | matches -F 'not a gemini-tokens entry'\''s metadata (type)' || fail "gemini-tokens: bad .meta not warned by field: $out"
+printf 'type=gemini\nkind=antigravity\nshare=anyone\nroles=workers,standing\nmachines=*\n' >"$gm"
+printf 'not-a-bundle\n' >"$gf"
+out=$(standalone); secret=$out
+[ -f "$FAKE/vault/agy-ben" ] || fail "gemini-tokens: bad bundle removed agy-ben: $out"
+printf '%s\n' "$agy2" >"$gf"
+standalone >/dev/null
+ok "gemini-tokens .meta edits sync to VM; bad .meta or bad bundle warns and never removes the entry"
+
+# Restore after VM rebuild: wipe VM vault completely, sync restores agy-ben with exact bundle, name, owner, share=anyone.
+rm -rf "$FAKE/vault" "$FAKE/values" "$FAKE/meta"; mkdir -p "$FAKE/vault"
+out=$(standalone); secret=$out
+if printf '%s' "$out" | matches -F "$asec2"; then fail "gemini-tokens rebuild: secret leaked"; fi
+[ "$(names)" = "agy-ben vault-ben-1 vault-ben-3 vault-ben-github vault-lothsahn-1" ] || fail "gemini-tokens rebuild: $(names): $out"
+[ "$(vm_value agy-ben)" = "$agy2" ] && [ "$(cat "$FAKE/meta/agy-ben")" = "antigravity||ben|anyone|workers,standing|*" ] || fail "gemini-tokens rebuild: agy-ben came back wrong: $(cat "$FAKE/meta/agy-ben")"
+ok "rebuilt VM gets agy-ben back from people/ben/gemini-tokens/agy-ben with its exact bundle, name, owner and share=anyone"
+
+# Removal rule: delete host bundle file (even leaving .meta behind) -> pull does not copy back, sync removes from VM; re-adding in VM copies again.
+rm -f "$gf"
+out=$(pull); secret=$out
+[ ! -e "$gf" ] || fail "gemini-tokens removal: pull copied deleted file back: $out"
+printf '%s' "$out" | matches -F 'not copied: agy-ben' || fail "gemini-tokens removal: pull did not log deletion: $out"
+out=$(standalone); secret=$out
+[ ! -f "$FAKE/vault/agy-ben" ] || fail "gemini-tokens removal: sync did not remove agy-ben: $out"
+printf '%s' "$out" | matches -F 'removed agy-ben' || fail "gemini-tokens removal: removal not logged: $out"
+! grep -qxF agy-ben "$T/etc/secrets/vault-synced" || fail "gemini-tokens removal: agy-ben still in vault-synced"
+vm_add agy-ben antigravity ben "$agy1" "" anyone workers,standing '*'
+out=$(pull); secret=$out
+[ -f "$gf" ] && [ "$(cat "$gf")" = "$agy1" ] || fail "gemini-tokens re-add: re-signed-in agy-ben was not copied: $out"
+ok "deleting people/<id>/gemini-tokens/<name> removes the VM entry (even with .meta left behind); a new sign-in afterwards copies back"
+
+# Migration from vault-extra/agy-ben: no double-restore, duplicate warned, and deleting from people/ still removes even if stale vault-extra/agy-ben lingers.
+fresh
+put ben claude-tokens/1 "$b1"
+vm_add agy-ben antigravity ben "$agy1" "" anyone workers,standing '*'
+mkdir -p "$X/agy-ben"
+printf '%s\n' "$agy1" >"$X/agy-ben/value"
+printf 'kind=antigravity\nenv=-\nowner=ben\nshare=anyone\nroles=workers,standing\nmachines=*\n' >"$X/agy-ben/meta"
+out=$(standalone); secret=$out
+[ -f "$gf" ] && [ -f "$gm" ] || fail "migration: agy-ben did not land in people/ben/gemini-tokens/: $out"
+[ "$(names)" = "agy-ben vault-ben-1" ] || fail "migration: vault holds $(names): $out"
+printf '%s' "$out" | matches -F 'duplicates a people/ entry (agy-ben)' || fail "migration: duplicate vault-extra/agy-ben not warned: $out"
+rm -rf "$X/agy-ben"
+out=$(standalone); secret=$out
+if printf '%s' "$out" | matches 'duplicates'; then fail "migration: warning stayed after removing vault-extra/agy-ben: $out"; fi
+# Stale vault-extra/agy-ben left behind when people/ben/gemini-tokens/agy-ben is deleted must NOT resurrect it.
+mkdir -p "$X/agy-ben"
+printf '%s\n' "$agy1" >"$X/agy-ben/value"
+printf 'kind=antigravity\nenv=-\nowner=ben\nshare=anyone\nroles=workers,standing\nmachines=*\n' >"$X/agy-ben/meta"
+rm -f "$gf"
+out=$(standalone); secret=$out
+[ ! -f "$FAKE/vault/agy-ben" ] || fail "migration deletion: stale vault-extra/agy-ben resurrected deleted agy-ben: $out"
+# Orphan antigravity (no owner) still goes to vault-extra/.
+vm_add agy-orphan antigravity "" "$agy2" "" anyone workers,standing '*'
+out=$(pull); secret=$out
+[ -f "$X/agy-orphan/value" ] && [ "$(cat "$X/agy-orphan/value")" = "$agy2" ] || fail "orphan antigravity did not go to vault-extra: $out"
+ok "migration from vault-extra/agy-ben: lands in gemini-tokens/ without double-restore, warns on duplicate, never resurrects a deletion; ownerless antigravity stays in vault-extra/"
 
 # ---------------------------------------------------------------- w749: the nightly's copy is in fff-vm, before the VM stops
 awk '/^cmd_nightly\(\) \{/ {n = 1} n && /nightly_vault_copy$/ {c = NR} n && /prepare-shutdown/ {p = NR} END {exit !(c && p && c < p)}' "$H/fff-vm" || fail "fff-vm nightly does not copy the vault entries before it drains and stops the VM"
