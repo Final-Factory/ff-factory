@@ -114,7 +114,9 @@ export function classifyGh(args: readonly string[]): GhCall {
     }
     if (a1 === 'watch') return { lane: 'worker', cost: 1, read: true, long: true };
     if (a1 === 'view') return has(args, '--log', '--log-failed') ? { lane: 'worker', cost: 3, read: true } : { lane: 'worker', cost: 2, read: true };
-    if (a1 === 'download') return { lane: 'bulk', cost: 3, read: true };
+    // A download is mostly a byte transfer of minutes, not API calls: its slot goes back once it has started (w9813: two
+    // downloads held both bulk slots, and a portal bulk read waited 290 s with GitHub's budget nearly untouched).
+    if (a1 === 'download') return { lane: 'bulk', cost: 3, read: true, long: true };
     if (['rerun', 'cancel', 'delete'].includes(a1)) return { lane: 'worker', cost: 5, read: false };
   }
   if (a0 === 'pr') {

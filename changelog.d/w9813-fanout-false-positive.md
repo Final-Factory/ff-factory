@@ -4,4 +4,6 @@
   `timeout`, `env`, `uv run --with …` and the like), skips `*.test.*` files, and counts thread pools or `Promise.all` in the
   command's own text only in an inline program (`-c`, `-e`, a heredoc); `xargs -P`, GNU parallel and `gh … &` in a loop
   are still refused anywhere. And `ff-runs` now reaches Windows workers: the daemon's stray-shim check (w6101) moved it out
-  of the shims folder as soon as it was written, since its list of the daemon's shims did not name it.
+  of the shims folder as soon as it was written, since its list of the daemon's shims did not name it. `gh run download`
+  gives its throttle slot back once started (a bulk read waited 290 s behind downloads), and a portal call that waited a
+  minute or more is logged with who it was.

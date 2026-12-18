@@ -32,6 +32,13 @@ const realClock: ThrottleClock = { now: () => Date.now(), sleep: (ms) => new Pro
 export const PORTAL_MAX_WAIT_MS: Record<GhLane, number> = { merge: 10 * 60_000, portal: 2 * 60_000, worker: 2 * 60_000, bulk: 10 * 60_000 };
 /** Tries of a read or a merge GitHub refused for a rate limit. */
 export const PORTAL_TRIES = 3;
+/** A portal call that waited this long for its lease is logged with who it was (the 15-minute line has only counts). */
+export const LONG_WAIT_MS = 60_000;
+let waitLog: (line: string) => void = (l) => console.log(l);
+/** For tests: where the long-wait lines go. */
+export const setThrottleWaitLog = (f: (line: string) => void) => {
+  waitLog = f;
+};
 
 /** The lane a portal call takes: a merge is a merge, a big list is bulk, every other read of the portal's goes ahead of the workers'. */
 export function portalLane(c: GhCall): GhLane {
@@ -65,6 +72,13 @@ export async function throttledRun(account: string, args: readonly string[], who
         break;
       }
       await clock.sleep(g.waitMs);
+    }
+    const waited = clock.now() - start;
+    if (waited >= LONG_WAIT_MS) waitLog(`github throttle (w9813): ${who} waited ${Math.round(waited / 1000)} s in the ${lane} lane of ${account}${lease ? '' : ', then ran past its patience'}`);
+    // A long command (a download, a watch) gives its slot back as it starts; what GitHub answers is still noted.
+    if (lease && c.long) {
+      hub.release(account, lease, undefined, clock.now());
+      lease = undefined;
     }
     const r = await exec();
     const out = outcomeOf(r.code, r.stderr, r.stdout.slice(0, 4000));
