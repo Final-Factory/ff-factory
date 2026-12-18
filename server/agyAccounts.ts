@@ -341,7 +341,7 @@ export class AgyRunner {
 
   private exec(cmd: string, args: string[], cwd: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const p = nodeSpawn(cmd, args, { cwd, stdio: "ignore" });
+      const p = nodeSpawn(cmd, args, { cwd, stdio: "ignore", windowsHide: true });
       p.on("error", reject);
       p.on("exit", (c) =>
         c === 0 ? resolve() : reject(new Error(`${cmd} exited ${c}`)),
@@ -359,7 +359,7 @@ export class AgyRunner {
   /** agy in a pseudo-terminal (it shows its sign-in only on one; measured: piped, it asks for a -p prompt). */
   pty(agy: string, args: string[], home: string): ChildProcess {
     const sp =
-      this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe" }));
+      this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe", windowsHide: true }));
     // w8912: Windows has no pty module, and needs none: `agy acp --login` with plain pipes prints the sign-in link and
     // "Then paste the authorization code ... and press Enter:", reads the code from stdin and exits once signed in, and it
     // waits for the code without a limit (measured on LothDesktop, agy 1.5.23: still waiting at 100 s; `agy -p` gives up
@@ -384,7 +384,7 @@ export class AgyRunner {
     const sp =
       this.d.spawn ??
       ((c, a, o) =>
-        nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"] }));
+        nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
     const t0 = Date.now();
     return new Promise((resolve) => {
       const p = sp(agy, args, { cwd: home, env: agyEnv(home, this.d.platform ?? process.platform) });
