@@ -6305,6 +6305,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       for (const g of gatesOf(w)) {
         if (g.kind !== 'ci' || g.ref?.toLowerCase() !== ref.toLowerCase() || !same(g.head, from)) continue;
         g.head = to;
+        // The merge on green the worker left (w2045) merges at `to` too: at its old head GitHub refused it with "Head branch
+        // was modified" (ffu#2704, #2707, #2719, #2727, FinalFactory#4798, 18 Dec), and the worker was woken to merge it itself.
+        // `to` is `from` plus GitHub's own merge of the trunk, the commit whose CI the gate waits on, so only green CI merges it.
+        if (g.mergeOnGreen && same(g.mergeOnGreen.head, from)) g.mergeOnGreen = { ...g.mergeOnGreen, head: to.toLowerCase() };
         moved = true;
       }
       if (!moved) continue;

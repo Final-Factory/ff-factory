@@ -418,3 +418,21 @@ test('w9702 watch: with nothing to order a look reads no runners and no jobs (on
   await q.look(repoCi(FFU)!);
   assert.equal(runnerReads, 1);
 });
+
+test('w9702: the trunk merged in by the queue moves the merge on green to the new head (it was refused "Head branch was modified")', async (t) => {
+  const { store, o, waiter, head } = await setup(t);
+  const from = 'a'.repeat(40);
+  const to = 'B'.repeat(40);
+  waiter('w1', 11, from, 'urgent', -10);
+  waiter('w2', 12, 'c'.repeat(40), 'normal', -10);
+  for (const id of ['w1', 'w2']) {
+    const w = store.work.get(id)!;
+    w.blocked = { ...w.blocked!, mergeOnGreen: { head: w.blocked!.head!, report: `DONE: ${id}`, session: `s-${id}` } };
+    store.putWork(w);
+  }
+  o.moveCiHead(`${FFU}#11`, from.slice(0, 12), to);
+  assert.equal(head('w1'), to);
+  assert.equal(store.work.get('w1')!.blocked!.mergeOnGreen!.head, to.toLowerCase(), 'merged at the commit whose CI the gate waits on');
+  assert.equal(store.work.get('w1')!.blocked!.mergeOnGreen!.report, 'DONE: w1', 'the report it left is kept');
+  assert.equal(store.work.get('w2')!.blocked!.mergeOnGreen!.head, 'c'.repeat(40), 'another pull request is untouched');
+});
