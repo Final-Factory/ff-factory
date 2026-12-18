@@ -382,7 +382,7 @@ export function visualCueProblem(
 }
 
 const CARD_HAS_COST_RE = /\b\d+(?:\.\d+)?\s*(?:mb|gb|kb|ms|µs|us|sec|seconds?|%|fps|weeks?|days?|hours?|minutes?)\b|\$\d|\b(?:cost|costs|save|saves|saving|savings|video\s+memory|vram|frame\s+time|budget)\b/i;
-const OPTION_COST_OR_IMPACT_RE = /\b\d+(?:\.\d+)?\s*(?:mb|gb|kb|ms|µs|us|s|sec|seconds?|%|fps|weeks?|days?|hours?|minutes?)\b|\$\d|\b(?:cost|costs|save|saves|saving|savings|memory|vram|frame\s+time|faster|slower|heavier|lighter|sharper|softer|smoother|not\s+measured|unmeasured|no\s+cost|free|no\s+change|nothing\s+changes|unchanged|stays?|keeps?|leaves?|holds?|none|same|risk|without)\b/i;
+const OPTION_COST_OR_IMPACT_RE = /\b\d+(?:\.\d+)?\s*(?:mb|gb|kb|ms|µs|us|s|sec|seconds?|%|fps|weeks?|days?|hours?|minutes?)\b|\$\d|\b(?:cost|costs|save|saves|saving|savings|memory|vram|frame\s+time|faster|slower|heavier|lighter|sharper|softer|smoother|not\s+measured|unmeasured|no\s+(?:extra\s+|performance\s+|perf\s+|layout\s+|memory\s+|visual\s+)?(?:cost|change|impact)|free|nothing\s+changes|unchanged|stays?|keeps?|leaves?|holds?|none|same|risk|without)\b/i;
 
 /**
  * On visual-review and trade-off cards (cards with stills, or cards whose `about`/options mention a cost, saving, memory,
