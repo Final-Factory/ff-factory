@@ -14,6 +14,16 @@ import path from 'node:path';
  * Review w7023 (w5616): a junction whose target is gone is no entry to lstat on a Dev Drive (ReFS: ENOENT, measured on
  * BEAST F:), while its folder still lists it; such a name is a link too.
  */
+/**
+ * w9694: On Windows ReFS (e.g. BEAST's F: Dev Drive), deleting a directory watched by fs.watch leaves
+ * libuv's ReadDirectoryChangesW spinning in a tight loop (~130k events/s) emitting `rename` with
+ * `name = "\\\\?\\<full-path>"` and never emitting `error`. That prefix is never a real child name;
+ * closing the watcher on it stops the spin after 1 event.
+ */
+export function isDeadWatchName(name: unknown): boolean {
+  return typeof name === 'string' && name.startsWith('\\\\?\\');
+}
+
 export function isLink(p: string): boolean {
   try {
     if (fs.lstatSync(p).isSymbolicLink()) return true;

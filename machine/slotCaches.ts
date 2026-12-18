@@ -39,7 +39,7 @@ import path from "node:path";
 import { sharedCacheDir } from "./sharedCaches.ts";
 import { isLinkAt, plainDirAt, writeFileSafe, type WorkerCopy } from "./workerCopy.ts";
 import { sharedLockParents, sharedLockRel } from "./sharedLockPaths.ts";
-import { isLink, linkSame } from "../server/fsLink.ts";
+import { isDeadWatchName, isLink, linkSame } from "../server/fsLink.ts";
 import type { ProcPlace } from "../server/procPlaces.ts";
 
 export type SharedLockSetting = "off" | "warn" | "on";
@@ -1794,6 +1794,19 @@ export function inFolder(folder: string, p: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
+/** w9694: Pre-normalized path for DaemonWrites hot path (resolved once; lowercased on Windows). */
+function normWatchPath(p: string): string {
+  const r = path.resolve(p);
+  return process.platform === "win32" ? r.toLowerCase() : r;
+}
+
+/** w9694: Whether pre-normalized `p` is `folder` or inside it, without calling path.resolve/path.relative. */
+function sameOrUnderNorm(folder: string, p: string): boolean {
+  if (p === folder) return true;
+  const prefix = folder.endsWith(path.sep) ? folder : `${folder}${path.sep}`;
+  return p.startsWith(prefix);
+}
+
 /**
  * The daemon's own writes in the shared-lock folders, per folder (w6314, review w6316 finding 3): a write marks only the
  * folders it touches, while it runs and for the grace after it ends (macOS reports its events late, w6274), so a worker's
@@ -1813,7 +1826,7 @@ export class DaemonWrites {
   }
   /** Marks `folders` as being written; the answer ends the mark (once). */
   begin(folders: string[]): () => void {
-    const fs0 = [...new Set(folders.map((f) => path.resolve(f)))];
+    const fs0 = [...new Set(folders.map((f) => normWatchPath(f)))];
     const from = this.now();
     for (const f of fs0) this.active.set(f, (this.active.get(f) ?? 0) + 1);
     let done = false;
@@ -1850,17 +1863,22 @@ export class DaemonWrites {
    * there ended within DAEMON_GONE_GRACE_MS (a delete leaves no date to read).
    */
   owns(file: string, t = this.now(), changed?: number | null): boolean {
+    if (this.active.size === 0 && this.ended.size === 0 && (changed === undefined || this.past.length === 0)) return false;
     const grace = this.o.graceMs ?? DAEMON_GRACE_MS;
-    const hit = (f: string) => inFolder(f, file) || inFolder(file, f);
+    const fileNorm = normWatchPath(file);
+    const hit = (f: string) => sameOrUnderNorm(f, fileNorm) || sameOrUnderNorm(fileNorm, f);
     for (const f of this.active.keys()) if (hit(f)) return true;
     for (const [f, at] of this.ended) {
       if (t - at >= grace) this.ended.delete(f);
       else if (hit(f)) return true;
     }
     if (changed === undefined) return false;
-    for (const w of this.past) {
-      if (!hit(w.f)) continue;
-      if (changed === null ? t - w.to < DAEMON_GONE_GRACE_MS : changed > w.from - DAEMON_MTIME_SLACK_MS && changed < w.to + grace) return true;
+    for (let i = this.past.length - 1; i >= 0; i--) {
+      const w = this.past[i]!;
+      const timeOk = changed === null
+        ? t - w.to < DAEMON_GONE_GRACE_MS
+        : changed > w.from - DAEMON_MTIME_SLACK_MS && changed < w.to + grace;
+      if (timeOk && hit(w.f)) return true;
     }
     return false;
   }
@@ -2012,7 +2030,18 @@ export function sharedEventHandler(
     )
       return;
     if (dir === top && o.skipTop?.(top, n)) return;
+    // w9694: compute dedup key before lstatSync + daemonOwns so repeated events for an already-logged key take 0 syscalls.
+    const grouped = RANDOM_TMP.test(n);
+    const atomicOf = n.replace(ATOMIC_TMP, "");
+    const cleanName = !grouped && atomicOf ? atomicOf : n;
+    const file = path.join(dir, cleanName);
+    // perFolder: a top entry keys as its own path, the key its contents log under, so a folder and a file in it are one
+    // line (Windows reports the folder too when a file in it is written, w5616).
+    const key = grouped ? `${dir}/.tmp*` : o.perFolder ? (dir === top ? file : dir) : `${top}/${cleanName}`;
+    if ((said.get(key) ?? -Infinity) > t - 3600_000) return;
     const written = path.join(dir, n);
+    // w9694: check active/grace daemonOwns before lstatSync so active daemon writes take 0 syscalls.
+    if (o.daemonOwns?.(written, t)) return;
     // w5616: dated by when the entry changed, not only by when its event arrived (macOS reports a daemon write seconds late
     // under load): null when it is gone.
     let changed: number | null | undefined;
@@ -2024,16 +2053,8 @@ export function sharedEventHandler(
         changed = null; // gone: a delete counts
       }
     }
-    if (o.daemonOwns?.(written, t, changed)) return;
+    if (changed !== undefined && o.daemonOwns?.(written, t, changed)) return;
     if (typeof changed === "number" && changed < t - STALE_MS) return;
-    const grouped = RANDOM_TMP.test(n);
-    const atomicOf = n.replace(ATOMIC_TMP, "");
-    if (!grouped && atomicOf) n = atomicOf;
-    const file = path.join(dir, n);
-    // perFolder: a top entry keys as its own path, the key its contents log under, so a folder and a file in it are one
-    // line (Windows reports the folder too when a file in it is written, w5616).
-    const key = grouped ? `${dir}/.tmp*` : o.perFolder ? (dir === top ? file : dir) : `${top}/${n}`;
-    if ((said.get(key) ?? -Infinity) > t - 3600_000) return;
     if (o.topCap && dir === top && !grouped) {
       const c = topNames.get(top);
       if (!c || c.since <= t - 3600_000) topNames.set(top, { since: t, names: 1 });
@@ -2065,9 +2086,13 @@ export function watchShared(
   const ws: fs.FSWatcher[] = [];
   const watchOne = (dir: string, top: string) => {
     try {
-      const w = fs.watch(dir, { persistent: false }, (_ev, name) =>
-        on(dir, top, typeof name === "string" ? name : ""),
-      );
+      const w = fs.watch(dir, { persistent: false }, (_ev, name) => {
+        if (isDeadWatchName(name)) {
+          w.close();
+          return;
+        }
+        on(dir, top, typeof name === "string" ? name : "");
+      });
       w.on("error", () => undefined);
       ws.push(w);
     } catch {
