@@ -356,10 +356,10 @@ export function bySoonestReset(a: PoolToken, b: PoolToken): number {
  * in %/day. A plan with no 5-hour window (noSessionLimit, w2709) has m.session = 0 so it keeps full 5-hour room (never the
  * old 50% placeholder of r36). `undefined` without a known reading or weekly reset time, ranking after every scored token.
  */
-export function scoreOf(t: PoolToken, now: number, offset = 0): { perDay?: number } {
+export function scoreOf(t: PoolToken, now: number, offset = 0, caps?: Readonly<Record<string, number>>): { perDay?: number } {
   const m = metersOf(t.usage);
   if (!m.known) return {};
-  const perDay = quotaScorePerDay({ weeklyPercent: m.weekly, weeklyResetsAt: m.weeklyResetsAt, sessionPercent: m.session, now, offsetHours: offset });
+  const perDay = quotaScorePerDay({ weeklyPercent: m.weekly, weeklyResetsAt: m.weeklyResetsAt, sessionPercent: m.session, now, offsetHours: offset, capPercent: caps?.[t.name] });
   return perDay !== undefined ? { perDay } : {};
 }
 
@@ -391,7 +391,7 @@ export function rankPoolTokens(tokens: readonly PoolToken[], limits: PoolLimits,
   const items = tokens.map((token) => {
     const m = metersOf(token.usage);
     const score = m.known
-      ? quotaScorePerDay({ weeklyPercent: m.weekly, weeklyResetsAt: m.weeklyResetsAt, sessionPercent: m.session, now, offsetHours: limits.resetOffsetHours })
+      ? quotaScorePerDay({ weeklyPercent: m.weekly, weeklyResetsAt: m.weeklyResetsAt, sessionPercent: m.session, now, offsetHours: limits.resetOffsetHours, capPercent: capOf(token.name, limits) })
       : undefined;
     return { token, score, resetsAtMs: ms(m.weeklyResetsAt), hasSessionLimit: !m.noSessionLimit };
   });

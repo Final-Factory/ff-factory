@@ -5311,7 +5311,10 @@ agents.planQuota = (account, provider) => {
 agents.agyQuota = (name, offsetHours) => {
   // w9491: a sign-in the weekly cap holds is out to every model list, as a used-up one is: Auto falls back to Claude.
   const held = agyCap.held(name);
-  return held ? { out: held.why, ...(held.until ? { resetsAt: held.until } : {}) } : agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota, Date.now(), offsetHours);
+  if (held) return { out: held.why, ...(held.until ? { resetsAt: held.until } : {}) };
+  // w9203: score Gemini's weekly room up to the cap, not to 100% (the owner's share is not the portal's to plan with).
+  const st = agyCap.state(name);
+  return agyGeminiQuota(agyAccounts.list().find((h) => h.name === name)?.quota, Date.now(), offsetHours, st.capped ? st.capPercent : 100);
 };
 agents.agyCapHeldFor = (person) => {
   const got = vault.agyFor?.(person ? agents.poolOf(person) : undefined);

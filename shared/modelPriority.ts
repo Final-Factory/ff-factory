@@ -107,6 +107,9 @@ export function effectiveHours(hours: number, offset = DEFAULT_RESET_OFFSET_HOUR
  * Weighted quota score in %/day (w971, w1659, restored w9194):
  * ((100 - weeklyPercent) / effectiveHours(hoursToWeeklyReset, offsetHours)) * 24 * (100 - sessionPercent) / 100.
  * A plan with no 5-hour limit passes sessionPercent = 0 (full 5-hour room, never the old 50% placeholder of r36).
+ * `capPercent` (default 100) is the share of the weekly quota the portal may use (w9203): the Gemini cap (w9491, 80) or a
+ * Claude token's own weekly cap (w2785). The weekly room is measured up to it, not to 100%, so a plan nearing its cap is not
+ * scored as if the owner's reserved share were still open to the portal.
  * Returns undefined when weeklyResetsAt is missing or unparseable.
  */
 export function quotaScorePerDay(o: {
@@ -115,11 +118,13 @@ export function quotaScorePerDay(o: {
   sessionPercent?: number;
   now: number;
   offsetHours?: number;
+  capPercent?: number;
 }): number | undefined {
   const reset = o.weeklyResetsAt ? Date.parse(o.weeklyResetsAt) : NaN;
   if (!Number.isFinite(reset)) return undefined;
   const hours = effectiveHours((reset - o.now) / 3_600_000, o.offsetHours ?? DEFAULT_RESET_OFFSET_HOURS);
-  const left = Math.max(0, 100 - o.weeklyPercent);
+  const cap = typeof o.capPercent === 'number' && Number.isFinite(o.capPercent) ? Math.min(100, Math.max(0, o.capPercent)) : 100;
+  const left = Math.max(0, cap - o.weeklyPercent);
   const sessionLeft = Math.max(0, 100 - (o.sessionPercent ?? 0));
   return ((left / hours) * 24 * sessionLeft) / 100;
 }
@@ -432,6 +437,7 @@ export function agyGeminiQuota(
   groups: readonly { group: string; weekly?: { percent: number; resetsAt?: string }; fiveHour?: { percent: number; resetsAt?: string } }[] | undefined,
   now = Date.now(),
   offsetHours = DEFAULT_RESET_OFFSET_HOURS,
+  capPercent = 100,
 ): ModelState {
   const gem = (groups ?? []).filter((g) => /gemini/i.test(g.group));
   const live = (iso: string | undefined) => !iso || !(Date.parse(iso) <= now);
@@ -446,7 +452,7 @@ export function agyGeminiQuota(
     if (g.weekly && future(g.weekly.resetsAt)) {
       const hasSessionLimit = !!g.fiveHour;
       const sessionPercent = g.fiveHour && live(g.fiveHour.resetsAt) ? g.fiveHour.percent : 0;
-      const score = quotaScorePerDay({ weeklyPercent: g.weekly.percent, weeklyResetsAt: g.weekly.resetsAt, sessionPercent, now, offsetHours });
+      const score = quotaScorePerDay({ weeklyPercent: g.weekly.percent, weeklyResetsAt: g.weekly.resetsAt, sessionPercent, now, offsetHours, capPercent });
       if (score !== undefined) scored.push({ resetsAt: g.weekly.resetsAt, score, hasSessionLimit });
     } else if (g.fiveHour && future(g.fiveHour.resetsAt)) {
       const score = quotaScorePerDay({ weeklyPercent: g.fiveHour.percent, weeklyResetsAt: g.fiveHour.resetsAt, sessionPercent: 0, now, offsetHours: 0 });
