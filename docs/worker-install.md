@@ -1275,6 +1275,21 @@ test install's `--firewall-suffix`):
    layout), the worker install folder itself. Both `defender.ps1` and `elevatedCheck.ts` refuse `C:`, the system drive,
    non-Dev-Drive volume roots, and `\Users\` paths. Uninstall (`defender.ps1 -Action remove`) removes only the path
    exclusion(s) the installer added and leaves global Performance Mode enabled.
+3. **A root on its own ReFS drive (w9801):** an install whose root sits on a ReFS volume the installer did not make
+   (BEAST's `F:\ffw`; `root.json` has no `devDrive`) is configured too, since that volume is a Dev Drive in all but
+   name. The drive gets trust and Performance Mode as above, but the exclusion is the worker root alone
+   (`defender.ps1 -WorkerRoot <root> -RootOnly`), never the whole drive, which may hold other things. Before w9801 such
+   a machine was skipped and its baseline said `ok (no Dev Drive)`. The exclusion check reads the paths
+   `defender.ps1` recorded in `root.json`, so a root-only exclusion is judged against the root, not the drive.
+
+The installer only ever adds and removes its own entries: exclusions a person made (a machine's own `C:\` or `D:\`
+folders) are never touched, and the baseline does not count them against the machine.
+
+**Applying it with nobody at the PC.** Under `helper_heal on`, an update over the daemon's link asks one administrator
+prompt on the desktop; with nobody there it is cancelled (Windows code 1223), and the baseline then says
+`devDriveDefender missing`. An `ops_worker machine_update <machine>` over the portal's administrator ssh runs elevated
+in-process and applies it with no prompt (see "Recovery" above). A machine with no sshd (LothLaptop) needs its prompt
+accepted at the desktop.
 
 `machine/helperBaseline.ts` reads Defender unelevated (`Get-MpPreference`, combined with the elevated verification
 record in `root.json` since Windows 11 hides `ExclusionPath` from non-administrators) and reports a canonical,

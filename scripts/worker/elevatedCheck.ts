@@ -144,10 +144,12 @@ const DEVDRIVE_PARAMS: Record<string, 'action' | 'local' | 'int' | 'letter' | 'l
   '-DaemonConfig': 'daemonjson',
 };
 /** defender.ps1's param() block (w9743): strictly scoped to the worker Dev Drive letter (never C:) and optional worker root subfolder. */
-const DEFENDER_PARAMS: Record<string, 'action' | 'devletter' | 'workerroot'> = {
+const DEFENDER_PARAMS: Record<string, 'action' | 'devletter' | 'workerroot' | 'switch'> = {
   '-Action': 'action',
   '-Letter': 'devletter',
   '-WorkerRoot': 'workerroot',
+  // w9801: the root's own volume is the ReFS drive (BEAST's F:\ffw): exclude the worker root only, never the whole drive.
+  '-RootOnly': 'switch',
 };
 const PS_PREFIX = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File'];
 const PS_PREFIX_DEVDRIVE = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File'];
@@ -232,6 +234,13 @@ export function checkSteps(steps: unknown[], c: CheckContext): string[] {
         if (c.root && !under(v)) return `is not under the worker root ${c.root}`;
         return undefined;
       });
+      // w9801: -RootOnly excludes the worker root alone, so it needs one, on the drive it names.
+      if (rest.includes('-RootOnly')) {
+        const wr = rest[rest.indexOf('-WorkerRoot') + 1];
+        const letter = rest[rest.indexOf('-Letter') + 1];
+        if (!rest.includes('-WorkerRoot') || typeof wr !== 'string') out.push(`step ${n}: -RootOnly needs -WorkerRoot`);
+        else if (typeof letter === 'string' && !wr.toUpperCase().startsWith(`${letter.toUpperCase()}:\\`)) out.push(`step ${n}: -RootOnly's -WorkerRoot ${JSON.stringify(wr).slice(0, 120)} is not on ${letter}:`);
+      }
     } else if (st.kind === 'dev-drive') {
       const rest = prefixed(n, st.args, PS_PREFIX_DEVDRIVE, c.devDriveScript);
       if (!rest) return;
