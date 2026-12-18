@@ -8,6 +8,11 @@
 #   /etc/fff-vm/secrets/people/<user id>/claude-tokens/<name>
 #                                                        more of them, one token per file (w739: a person's pool; the
 #                                                        <name> is 1-16 of a-z 0-9 . _ - and starts with a letter or digit)
+#   /etc/fff-vm/secrets/people/<user id>/gemini-tokens/<name>
+#                                                        one Antigravity (Gemini) CLI sign-in bundle per file (w9697; <name>
+#                                                        is 1-16 of a-z 0-9 . _ - starting with a letter or digit, same slot
+#                                                        scheme as claude-tokens/ -> vault-<user>-<name>), with its metadata
+#                                                        in <name>.meta (type=gemini, kind=antigravity, share, roles, machines)
 #   /etc/fff-vm/secrets/people/<user id>/github-token    one fine-grained GitHub token (github_pat_...)
 #   /etc/fff-vm/secrets/vault.key                        the spare copy of the VM's vault key (kept in step with it)
 # Each value goes into the VM only over ssh's stdin, to `fffctl vault put`, and is never on a command line, in a log or in
@@ -33,9 +38,32 @@ vssh() {
     -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=6 -o BatchMode=yes -o LogLevel=ERROR "$VM_ADMIN_USER@$NET_VM_IP" "$@"
 }
 
+# vault_agy_ok FILE: whether FILE holds one compact Antigravity CLI sign-in bundle (server/vault.ts agyBundleProblem),
+# checked without printing its content: <= 48 KB, no whitespace, valid JSON {v:1, files:{path:base64}}, 1-8 files under
+# .gemini/ or .config/antigravity/ with no .. or empty segments.
+vault_agy_ok() {
+  local raw sz
+  raw=$(tr -d '\r\n' <"$1")
+  sz=${#raw}
+  [ "$sz" -ge 16 ] && [ "$sz" -le 49152 ] || return 1
+  [[ "$raw" != *[[:space:]]* ]] || return 1
+  jq -e '
+    type == "object" and .v == 1 and (.files | type == "object")
+    and ((.files | length) >= 1 and (.files | length) <= 8)
+    and (.files | to_entries | all(
+      (.key | test("^(\\.gemini/|\\.config/antigravity/)[A-Za-z0-9._/-]{1,160}$"))
+      and (.key | split("/") | all(. != "" and . != "." and . != ".."))
+      and (.value | type == "string" and test("^[A-Za-z0-9+/]*={0,2}$"))
+    ))
+  ' >/dev/null 2>&1 <<<"$raw"
+}
+
 # vault_value_ok KIND FILE: whether FILE holds what that kind takes, read without printing it.
 vault_value_ok() {
   local v
+  case "$1" in
+    antigravity) vault_agy_ok "$2"; return ;;
+  esac
   v=$(tr -d '[:space:]' <"$2")
   case "$1" in
     claude) [[ "$v" =~ ^sk-ant-oat01-[A-Za-z0-9_-]{40,}$ ]] ;;
@@ -44,10 +72,12 @@ vault_value_ok() {
   esac
 }
 
-# vault_put NAME KIND OWNER FILE: the value into the vault through ssh's stdin. Prints added, rotated, regranted or unchanged.
+# vault_put NAME KIND OWNER FILE [SHARE [ROLES [MACHINES]]]: the value into the vault through ssh's stdin. Prints added,
+# rotated, regranted or unchanged.
 vault_put() {
-  local out
-  if ! out=$(vssh "sudo fffctl vault put --name $1 --kind $2 --owner $3 --share owner --roles workers,standing --machines '*' --stdin" <"$4" 2>&1); then
+  local share=${5:-owner} roles=${6:-workers,standing} machines=${7:-*} out
+  # shellcheck disable=SC2029 # every argument is checked by the caller before reaching ssh
+  if ! out=$(vssh "sudo fffctl vault put --name $1 --kind $2 --owner $3 --share $share --roles $roles --machines '$machines' --stdin" <"$4" 2>&1); then
     warn "vault: $1: ${out##*vault: }"
     return 1
   fi
@@ -72,18 +102,22 @@ vault_key_copy() {
 # vault_fp FILE: the vault's fingerprint of a file's value (the first 12 hex characters of the SHA-256 of the value without its
 # whitespace: `fffctl vault list` shows the same). Names a value without showing it.
 vault_fp() { tr -d '[:space:]' <"$1" | sha256sum | cut -c1-12; }
-# vault_last4 FILE: the last four characters of a file's value, the one piece of it a log may carry.
-vault_last4() { tr -d '[:space:]' <"$1" | tail -c 4; }
+# vault_last4 FILE [KIND]: the last four characters of a file's value, the one piece of it a log may carry.
+# For antigravity bundles, matches server/vault.ts lastFourOf (last 4 hex chars of the fingerprint).
+vault_last4() {
+  if [ "${2:-}" = antigravity ]; then vault_fp "$1" | tail -c 4; else tr -d '[:space:]' <"$1" | tail -c 4; fi
+}
 
 # vault_shape_problems NAME KIND ENV OWNER SHARE ROLES MACHINES [FP]: the names of the fields of a VM entry (a manifest line, or a
 # vault-extra meta) that do not match what a vault entry can be, space-separated; nothing when every one does. Only field NAMES
 # are printed, never a value. The kinds and roles are the portal's (server/vault.ts VAULT_KINDS less github-app, which the
-# manifest leaves out; VAULT_ROLES): w8078, a Steam build-account entry has role releases (w5551) and was refused here. Each
-# pattern still allows only letters, digits and . _ - (and , * in the lists), so a ../, a ; or a space is refused.
+# manifest leaves out; VAULT_ROLES): w8078, a Steam build-account entry has role releases (w5551) and was refused here; w9697 adds
+# antigravity (Gemini CLI sign-ins). Each pattern still allows only letters, digits and . _ - (and , * in the lists), so a ../,
+# a ; or a space is refused.
 vault_shape_problems() {
   local bad=() role
   [[ "$1" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || bad+=(name)
-  [[ "$2" =~ ^(claude|github|env|gemini)$ ]] || bad+=(kind)
+  [[ "$2" =~ ^(claude|github|env|gemini|antigravity)$ ]] || bad+=(kind)
   [[ "$3" =~ ^(-|[A-Z][A-Z0-9_]{1,63})$ ]] || bad+=(env)
   [[ "$4" =~ ^(-|[A-Za-z0-9._-]{1,64})$ ]] || bad+=(owner)
   [[ "$5" =~ ^(owner|anyone)$ ]] || bad+=(share)
@@ -97,6 +131,9 @@ vault_shape_problems() {
 # vault_copy_ok KIND FILE: whether a value that came out of the VM is what its kind takes (read without printing it).
 vault_copy_ok() {
   local v
+  case "$1" in
+    antigravity) vault_agy_ok "$2"; return ;;
+  esac
   v=$(tr -d '[:space:]' <"$2")
   case "$1" in
     claude) [[ "$v" =~ ^sk-ant-oat01-[A-Za-z0-9_-]{40,}$ ]] ;;
@@ -107,9 +144,17 @@ vault_copy_ok() {
   esac
 }
 
-# vault_target NAME KIND OWNER: the file on this host that holds a VM entry: the person's claude-token, claude-tokens/<n> or
-# github-token (the names vault_sync makes), else "extra" (kept in $VAULT_EXTRA). The owner's folder is the one that exists
-# whatever its case. NAME, KIND and OWNER have been checked by the caller.
+# vault_write_gemini_meta FILE SHARE ROLES MACHINES: write the sidecar metadata for a gemini-tokens/<name> file (0600, atomic).
+vault_write_gemini_meta() {
+  local meta=${1}.meta.tmp
+  (umask 077 && printf 'type=gemini\nkind=antigravity\nshare=%s\nroles=%s\nmachines=%s\n' "$2" "$3" "$4" >"$meta")
+  chmod 0600 "$meta"
+  mv -f "$meta" "${1}.meta"
+}
+
+# vault_target NAME KIND OWNER: the file on this host that holds a VM entry: the person's claude-token, claude-tokens/<n>,
+# gemini-tokens/<name> or github-token (the names vault_sync makes), else "extra" (kept in $VAULT_EXTRA). The owner's folder
+# is the one that exists whatever its case. NAME, KIND and OWNER have been checked by the caller.
 vault_target() {
   local name=$1 kind=$2 owner=$3 lower slot d
   if [ "$owner" != - ] && [[ "$owner" =~ ^[A-Za-z0-9._-]{1,30}$ ]]; then
@@ -123,6 +168,10 @@ vault_target() {
         if [ "$name" = "vault-$lower" ]; then echo "$VAULT_PEOPLE/$owner/claude-token"; return; fi
         slot=${name#"vault-$lower-"}
         if [ "$slot" != "$name" ] && [ "$slot" != github ] && [[ "$slot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]]; then echo "$VAULT_PEOPLE/$owner/claude-tokens/$slot"; return; fi
+        ;;
+      antigravity)
+        slot=${name#"vault-$lower-"}
+        if [ "$slot" != "$name" ] && [ "$slot" != github ] && [[ "$slot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]]; then echo "$VAULT_PEOPLE/$owner/gemini-tokens/$slot"; return; fi
         ;;
       github) if [ "$name" = "vault-$lower-github" ]; then echo "$VAULT_PEOPLE/$owner/github-token"; return; fi ;;
     esac
@@ -214,10 +263,21 @@ vault_pull() {
         hostfp=$(vault_fp "$target")
         if [ "$hostfp" = "$fp" ]; then
           same=$((same + 1))
+          [ "$kind" = antigravity ] && [ ! -f "${target}.meta" ] && vault_write_gemini_meta "$target" "$share" "$roles" "$machines"
+        elif [ "$kind" = antigravity ]; then
+          # Antigravity OAuth tokens refresh automatically in the VM (server/agyAccounts.ts): keep the host backup current,
+          # keeping the previous bundle as <name>.prev, and leave an existing <name>.meta untouched so host grant edits win.
+          vault_fetch "$name" "$kind" "$fp" "$tmp" || { rc=1; VAULT_PULL_NEWS+="$name was not copied. "; continue; }
+          mv -f "$target" "${target}.prev"
+          mv -f "$tmp" "$target"
+          chmod 0600 "$target"
+          [ -f "${target}.meta" ] || vault_write_gemini_meta "$target" "$share" "$roles" "$machines"
+          copied=$((copied + 1))
+          log "vault: updated $name from the VM (…$l4, $fp; it was $hostfp; the old one kept as ${target}.prev)"
         else
           conflicts=$((conflicts + 1))
-          warn "vault: conflict on $name: the VM holds …$l4 ($fp), the host file holds …$(vault_last4 "$target") ($hostfp); the host file wins and the next sync rotates the VM entry to it. To keep the VM's value instead, put it in $target"
-          VAULT_PULL_NEWS+="$name differs between the VM (…$l4) and the host file (…$(vault_last4 "$target")): the host file wins. "
+          warn "vault: conflict on $name: the VM holds …$l4 ($fp), the host file holds …$(vault_last4 "$target" "$kind") ($hostfp); the host file wins and the next sync rotates the VM entry to it. To keep the VM's value instead, put it in $target"
+          VAULT_PULL_NEWS+="$name differs between the VM (…$l4) and the host file (…$(vault_last4 "$target" "$kind")): the host file wins. "
         fi
         continue
       fi
@@ -237,6 +297,7 @@ vault_pull() {
         if ln "$tmp" "$target" 2>/dev/null; then
           rm -f "$tmp"
           chmod 0600 "$target"
+          [ "$kind" = antigravity ] && vault_write_gemini_meta "$target" "$share" "$roles" "$machines"
           copied=$((copied + 1))
           log "vault: copied $name (…$l4, $fp) from the VM to $target"
         else
@@ -286,7 +347,12 @@ vault_restore_extras() {
     [ -f "${d}value" ] && [ -f "${d}meta" ] || continue
     name=$(basename "$d")
     [[ "$name" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || { warn "vault: $d is not named like an entry; skipped"; rc=1; continue; }
-    grep -qxF -e "$name" <<<"$have" && continue
+    grep -qxF -e "$name" <<<"$have" && {
+      if [[ " ${synced[*]:-} " == *" $name "* ]]; then
+        warn "vault: $d duplicates a people/ entry ($name); remove $d"
+      fi
+      continue
+    }
     kind=$(sed -n 's/^kind=//p' "${d}meta"); env=$(sed -n 's/^env=//p' "${d}meta"); owner=$(sed -n 's/^owner=//p' "${d}meta")
     share=$(sed -n 's/^share=//p' "${d}meta"); roles=$(sed -n 's/^roles=//p' "${d}meta"); machines=$(sed -n 's/^machines=//p' "${d}meta")
     bad=$(vault_shape_problems "$name" "$kind" "$env" "$owner" "$share" "$roles" "$machines")
@@ -295,12 +361,31 @@ vault_restore_extras() {
       rc=1
       continue
     fi
+    # A leftover vault-extra/<name> for an entry that now lives under people/ (or was deleted from people/, or was renamed
+    # to vault-<owner>-<n> under people/<owner>/gemini-tokens/) must not double-restore or re-add it.
+    if [ "$kind" = antigravity ] && [ "$owner" != - ]; then
+      if [[ " ${VAULT_PULL_GONE[*]:-} " == *" $name "* ]]; then
+        warn "vault: $d is a leftover copy of $name (deleted from $VAULT_PEOPLE); not restored (remove $d)"
+        continue
+      fi
+      local exfp gmatch="" gfile
+      exfp=$(vault_fp "${d}value")
+      for gfile in "$VAULT_PEOPLE/$owner/gemini-tokens"/*; do
+        [ -f "$gfile" ] || continue
+        case "$(basename "$gfile")" in *.meta | *.prev | *.tmp) continue ;; esac
+        if [ "$(vault_fp "$gfile")" = "$exfp" ]; then gmatch=$gfile; break; fi
+      done
+      if [ -n "$gmatch" ]; then
+        log "vault: $d is a backup of the sign-in now at $gmatch; skipped (remove $d once verified)"
+        continue
+      fi
+    fi
     args="--name $name --kind $kind --share $share --roles $roles --machines '$machines'"
     [ "$env" = - ] || args+=" --env $env"
     [ "$owner" = - ] || args+=" --owner $owner"
     # shellcheck disable=SC2029 # the entry is built on this side on purpose: every part of it matched a pattern above
     if out=$(vssh "sudo fffctl vault put $args --stdin" <"${d}value" 2>&1); then
-      log "vault: restored $name into the VM (${out%%:*}, …$(vault_last4 "${d}value"))"
+      log "vault: restored $name into the VM (${out%%:*}, …$(vault_last4 "${d}value" "$kind"))"
     else
       warn "vault: $name: ${out##*vault: }"
       rc=1
@@ -344,6 +429,18 @@ vault_sync() {
           todo+=("claude|$file|vault-$lower-$slot|host-$lower-claude-$slot")
         done
       fi
+      if [ -d "${dir}gemini-tokens" ]; then
+        chmod 0700 "${dir}gemini-tokens"
+        for file in "${dir}gemini-tokens"/*; do
+          [ -f "$file" ] || continue
+          local gslot
+          gslot=$(basename "$file")
+          case "$gslot" in *.meta | *.prev | *.tmp) continue ;; esac
+          gslot=$(tr '[:upper:]' '[:lower:]' <<<"$gslot")
+          [[ "$gslot" =~ ^[a-z0-9][a-z0-9._-]{0,15}$ ]] || { warn "vault: $file is not named 1-16 of a-z 0-9 . _ - (starting with a letter or digit); skipped"; rc=1; continue; }
+          todo+=("antigravity|$file|vault-$lower-$gslot|")
+        done
+      fi
       local item
       for item in "${todo[@]}"; do
         IFS='|' read -r kind file name old <<<"$item"
@@ -358,31 +455,64 @@ vault_sync() {
         fi
         # Named before it is checked: an entry whose file exists is never removed, even when the file is not a token now (a bad paste).
         synced+=("$name")
-        legacy["$old"]=$name
+        [ -z "$old" ] || legacy["$old"]=$name
         if ! vault_value_ok "$kind" "$file"; then
-          warn "vault: $file is not $([ "$kind" = claude ] && echo "one 'claude setup-token' token (sk-ant-oat01-...)" || echo 'one fine-grained GitHub token (github_pat_...)'); skipped (its content is not shown)"
+          case "$kind" in
+            claude) warn "vault: $file is not one 'claude setup-token' token (sk-ant-oat01-...); skipped (its content is not shown)" ;;
+            github) warn "vault: $file is not one fine-grained GitHub token (github_pat_...); skipped (its content is not shown)" ;;
+            antigravity) warn "vault: $file is not one Antigravity CLI sign-in bundle; skipped (its content is not shown)" ;;
+          esac
           rc=1
           continue
         fi
-        vault_put "$name" "$kind" "$person" "$file" || rc=1
+        if [ "$kind" = antigravity ]; then
+          local gtype=gemini gkind=antigravity gshare=owner groles=workers,standing gmachines='*' gbad=""
+          if [ -f "${file}.meta" ]; then
+            chmod 0600 "${file}.meta"
+            gtype=$(sed -n 's/^type=//p' "${file}.meta")
+            gkind=$(sed -n 's/^kind=//p' "${file}.meta")
+            gshare=$(sed -n 's/^share=//p' "${file}.meta")
+            groles=$(sed -n 's/^roles=//p' "${file}.meta")
+            gmachines=$(sed -n 's/^machines=//p' "${file}.meta")
+            [ "$gtype" = gemini ] || gbad="type"
+            [ "$gkind" = antigravity ] || gbad="${gbad:+$gbad }kind"
+            local sbad
+            sbad=$(vault_shape_problems "$name" "${gkind:-invalid}" - "$person" "$gshare" "$groles" "$gmachines")
+            [ -z "$sbad" ] || gbad="${gbad:+$gbad }$sbad"
+            if [ -n "$gbad" ]; then
+              warn "vault: ${file}.meta is not a gemini-tokens entry's metadata ($gbad); $name skipped"
+              rc=1
+              continue
+            fi
+          fi
+          vault_put "$name" "$kind" "$person" "$file" "$gshare" "$groles" "$gmachines" || rc=1
+        else
+          vault_put "$name" "$kind" "$person" "$file" || rc=1
+        fi
       done
     done
   fi
   # Entries whose file is gone are removed. A scan that found no token file at all while the vault holds vault-* or host-*
-  # entries is not trusted (a folder that moved, a script that does not know a layout: w744 removed a whole pool this way):
-  # nothing is removed then, unless `fff-vm vault-sync --prune` says so.
+  # (or previously synced gemini-tokens) entries is not trusted (a folder that moved, a script that does not know a layout:
+  # w744 removed a whole pool this way): nothing is removed then, unless `fff-vm vault-sync --prune` says so.
   local -a held=() extras=() unremoved=()
-  local listed d
+  local listed d exname
   for d in "$VAULT_EXTRA"/*/; do
-    [ -f "${d}value" ] && extras+=("$(basename "$d")")
+    [ -f "${d}value" ] || continue
+    exname=$(basename "$d")
+    [[ " ${VAULT_PULL_GONE[*]:-} " == *" $exname "* ]] && continue
+    extras+=("$exname")
   done
   vault_restore_extras || rc=1
   listed=$(vssh 'sudo fffctl vault list --names') || listed=""
   for name in $listed; do
-    case "$name" in vault-* | host-*) held+=("$name") ;; esac
+    case "$name" in
+      vault-* | host-*) held+=("$name") ;;
+      *) [ -f "$VAULT_SEEN" ] && grep -qxF -e "$name" "$VAULT_SEEN" && held+=("$name") ;;
+    esac
   done
   if [ ${#held[@]} -gt 0 ] && [ ${#synced[@]} -eq 0 ] && [ "${VAULT_PRUNE:-0}" != 1 ]; then
-    warn "vault: found no token file under $VAULT_PEOPLE (claude-token, claude-tokens/<name>, github-token) but the vault holds ${held[*]}: removed none. If every person's files are really gone, run: sudo fff-vm vault-sync --prune"
+    warn "vault: found no token file under $VAULT_PEOPLE (claude-token, claude-tokens/<name>, gemini-tokens/<name>, github-token) but the vault holds ${held[*]}: removed none. If every person's files are really gone, run: sudo fff-vm vault-sync --prune"
     rc=1
     distrust=1
   elif [ "$pulled" = 1 ] && [ "${VAULT_PULL_LISTED:-0}" != 1 ]; then

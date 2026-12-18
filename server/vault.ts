@@ -988,8 +988,9 @@ export class Vault {
       fps.add(fp);
       take.push(i);
     }
+    const canRename = (e: VaultEntry, i: LentClaude) => e.name !== i.name && !this.data.entries.some((x) => x.name === i.name && x.id !== e.id);
     const unchanged = (e: VaultEntry, i: LentClaude) =>
-      e.kind === (i.kind ?? 'claude') && e.fingerprint === fingerprintOf(i.value) && same(e.owner, i.owner) && (e.email ?? '') === (i.email ?? '') && e.share === i.share && e.roles.join() === i.roles.join() && e.machines.join() === i.machines.map((m) => m.toLowerCase()).join() && !e.disabled;
+      !canRename(e, i) && e.kind === (i.kind ?? 'claude') && e.fingerprint === fingerprintOf(i.value) && same(e.owner, i.owner) && (e.email ?? '') === (i.email ?? '') && e.share === i.share && e.roles.join() === i.roles.join() && e.machines.join() === i.machines.map((m) => m.toLowerCase()).join() && !e.disabled;
     // Nothing to write when every entry is as the hub has it (the hub sends again every ten minutes).
     this.reload();
     const now = this.data.entries.filter((e) => e.fromHub);
@@ -1021,6 +1022,7 @@ export class Vault {
         let e = this.data.entries.find((x) => x.fromHub?.id === i.id);
         if (e) {
           if (unchanged(e, i)) continue;
+          if (canRename(e, i)) e.name = i.name;
           if (e.fingerprint !== fp) {
             const dup = clash(e);
             if (dup) {

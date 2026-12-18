@@ -555,8 +555,10 @@ export class AgyAccounts {
   }
 
   private base(e: VaultEntryMeta): AgyAccountHealth {
-    const seen = this.prints.get(e.name) ?? new Set<string>();
+    const key = e.id || e.name;
+    const seen = this.prints.get(key) ?? this.prints.get(e.name) ?? new Set<string>();
     seen.add(e.fingerprint);
+    this.prints.set(key, seen);
     this.prints.set(e.name, seen);
     return {
       name: e.name,

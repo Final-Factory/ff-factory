@@ -573,6 +573,36 @@ test('vaultCli export (w749): the manifest has no value; one value goes to a pip
   assert.match(wrong.stderr, /cannot be opened with the vault key/);
 });
 
+test('vaultCli antigravity (w9697): put, rename agy-ben -> vault-ben-4, list (shows type gemini and share), export --manifest and export', (t) => {
+  const { dir, data, keyFile } = setup(t);
+  const cfgFile = path.join(dir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ dataDir: data, sandboxRoot: path.join(dir, 'sb'), repo: { url: 'https://example.test/g.git', basePath: path.join(dir, 'base') }, unity: { editorPath: 'x' }, orchestrator: { agySignIn: 'vault:vault-ben-4' } }));
+  const env = { ...process.env, FFSB_CONFIG: cfgFile, FFF_VAULT_KEY_FILE: keyFile, FFF_TEST_NOROOT: '1' };
+  const cli = (input: string | undefined, ...a: string[]) => spawnSync(process.execPath, ['server/vaultCli.ts', ...a], { env, encoding: 'utf8', input });
+  const secret = 'refresh-secret-value-for-w9697-test';
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/antigravity-oauth-token': Buffer.from(JSON.stringify({ refresh_token: secret })).toString('base64') } });
+  const put1 = cli(`${bundle}\n`, 'put', '--name', 'agy-ben', '--kind', 'antigravity', '--owner', 'ben', '--share', 'anyone', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(put1.status, 0, put1.stderr);
+  assert.match(put1.stdout, /^added: agy-ben/);
+  const ren = cli(undefined, 'rename', 'agy-ben', 'vault-ben-4');
+  assert.equal(ren.status, 0, ren.stderr);
+  assert.match(ren.stdout, /^renamed: vault-ben-4/);
+  const put2 = cli(`${bundle}\n`, 'put', '--name', 'vault-ben-4', '--kind', 'antigravity', '--owner', 'ben', '--share', 'anyone', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(put2.status, 0, put2.stderr);
+  assert.match(put2.stdout, /^unchanged: vault-ben-4/);
+  const listed = cli(undefined, 'list');
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, /vault-ben-4\s+…[0-9a-f]{4}\s+type gemini\s+shared with anyone\s+coordinators/);
+  assert.ok(!listed.stdout.includes(secret) && !listed.stdout.includes('"files"'), 'no bundle content on list');
+  const manifest = cli(undefined, 'export', '--manifest');
+  assert.equal(manifest.status, 0, manifest.stderr);
+  const fp = fingerprintOf(bundle);
+  assert.deepEqual(manifest.stdout.trim().split('\t'), ['vault-ben-4', 'antigravity', '-', 'ben', 'anyone', 'workers,standing', '*', fp, fp.slice(-4), '0']);
+  const exported = cli(undefined, 'export', 'vault-ben-4');
+  assert.equal(exported.status, 0, exported.stderr);
+  assert.equal(exported.stdout, `${bundle}\n`);
+});
+
 test('Vault.reveal (w749) has one caller: the root-only CLI export, never a route, a tool or the portal itself', () => {
   const reveals = (file: string) => /\.reveal\(/.test(fs.readFileSync(file, 'utf8'));
   const callers = fs
