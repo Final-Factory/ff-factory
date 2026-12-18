@@ -777,7 +777,7 @@ export const posixDaemonNodeExe = (root: string) => path.posix.join(root, 'daemo
 /** What a node's `--version` gave: its answer, undefined when it failed, or `timedOut` when it did not answer in 10 s. */
 export type NodeVersionAnswer = string | undefined | { timedOut: true };
 const runNodeVersion = (exe: string): NodeVersionAnswer => {
-  const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000 });
+  const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000, windowsHide: true });
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return { timedOut: true };
   return r.status === 0 ? r.stdout.trim() : undefined;
 };

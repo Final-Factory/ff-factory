@@ -293,7 +293,8 @@ function main(argv: string[]): number {
       return 127;
     }
     const env = { ...ghEnvFor(args, process.env, tokens, remotesOf(process.cwd()), Date.now()), FF_GH_APP_DEPTH: String(depth + 1) };
-    const r = spawnSync(gh, args, { stdio: 'inherit', env: env as NodeJS.ProcessEnv, windowsHide: false });
+    // w9686: hide the child console on Windows so gh invocations from console-less workers never flash a Windows Terminal window.
+    const r = spawnSync(gh, args, { stdio: 'inherit', env: env as NodeJS.ProcessEnv, windowsHide: true });
     return r.status ?? 1;
   }
   process.stderr.write('usage: ghApp.ts credential get | ghApp.ts gh [args]\n');

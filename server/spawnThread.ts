@@ -97,7 +97,8 @@ parentPort.on('message', (m) => {
   };
   try {
     const hasInput = m.input !== undefined;
-    c = m.opts.detached ? groupExec(spawn, m.cmd, m.args, hasInput ? { ...m.opts, input: m.input } : m.opts, done) : execFile(m.cmd, m.args, m.opts, done);
+    const opts = { windowsHide: true, ...m.opts };
+    c = opts.detached ? groupExec(spawn, m.cmd, m.args, hasInput ? { ...opts, input: m.input } : opts, done) : execFile(m.cmd, m.args, opts, done);
     if (hasInput && !m.opts.detached && c.stdin) {
       c.stdin.on('error', () => {});
       c.stdin.end(m.input);
@@ -297,9 +298,10 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
         ticket.done();
         cb(err as Parameters<ExecCallback>[0], String(stdout), String(stderr));
       };
-      child = execOpts.detached
-        ? groupExec(spawn, cmd, args, input !== undefined ? { ...execOpts, input } : execOpts, after)
-        : execFile(cmd, args, { ...execOpts, encoding: execOpts.encoding ?? 'utf8' }, after);
+      const opts = { windowsHide: true, ...execOpts };
+      child = opts.detached
+        ? groupExec(spawn, cmd, args, input !== undefined ? { ...opts, input } : opts, after)
+        : execFile(cmd, args, { ...opts, encoding: opts.encoding ?? 'utf8' }, after);
       if (input !== undefined && !execOpts.detached && child.stdin) {
         child.stdin.on('error', () => {});
         child.stdin.end(input);

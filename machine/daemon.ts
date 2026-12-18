@@ -1887,7 +1887,7 @@ export class Daemon {
       real && process.platform === 'win32'
         ? async (root: string) => {
             const r = await new Promise<{ code: number; out: string; err: string }>((resolve) =>
-              execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(root)], { timeout: 60_000 }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
+              execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(root)], { timeout: 60_000, windowsHide: true }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
             );
             if (r.code !== 0) throw new Error((r.err || r.out || `exit ${r.code}`).trim());
             return r.out.trim() || 'started';

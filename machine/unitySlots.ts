@@ -1785,6 +1785,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     const child = spawn(run.cmd, run.args, {
       stdio: 'inherit',
       shell: run.shell,
+      windowsHide: true,
       env: { ...childEnv, FF_UNITY_SLOT_HELD: String(Math.max(held, o.count)), ...(h?.id ? { FF_UNITY_SLOT_ID: h.id } : {}), ...(ticketName ? { FF_BENCH_TICKET: ticketName } : {}) },
     });
     process.on('SIGINT', () => child.kill('SIGINT'));

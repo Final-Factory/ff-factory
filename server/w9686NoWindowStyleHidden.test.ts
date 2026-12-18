@@ -79,6 +79,50 @@ test('w9686: Windows daemon, runner fallback, proc relay, and ffuTestRunner avoi
   const testRunnerSrc = fs.readFileSync(path.join(ROOT, 'machine', 'ffuTestRunner.ts'), 'utf8');
   assert.match(testRunnerSrc, /windowsHide:\s*true/);
   assert.doesNotMatch(testRunnerSrc, /windowsHide:\s*false/);
+
+  const ghAppSrc = fs.readFileSync(path.join(ROOT, 'machine', 'ghApp.ts'), 'utf8');
+  assert.doesNotMatch(ghAppSrc, /windowsHide:\s*false/);
+  assert.match(ghAppSrc, /spawnSync\(gh,\s*args,\s*\{[^}]*windowsHide:\s*true/);
+
+  const spawnThreadSrc = fs.readFileSync(path.join(ROOT, 'server', 'spawnThread.ts'), 'utf8');
+  assert.match(spawnThreadSrc, /const opts = \{ windowsHide: true, \.\.\.m\.opts \}/);
+  assert.match(spawnThreadSrc, /const opts = \{ windowsHide: true, \.\.\.execOpts \}/);
+
+  const safeGitSrc = fs.readFileSync(path.join(ROOT, 'server', 'safeGit.ts'), 'utf8');
+  assert.match(safeGitSrc, /execFileSync\('git', f\.args, \{ windowsHide: true,/);
+  assert.match(safeGitSrc, /spawnSync\('git', f\.args, \{ windowsHide: true,/);
+  assert.match(safeGitSrc, /spawn\('git', f\.args, \{ windowsHide: true,/);
+});
+
+const WINDOWS_HIDE_FALSE = /windowsHide:\s*false\b/;
+const GUI_WINDOWS_HIDE_FALSE_ALLOWLIST = new Set([
+  'machine/playersLaunch.ts',
+  'machine/steamStart.ts',
+  'machine/timedRunner.ts',
+  'machine/tray.ts',
+  'machine/unity.ts',
+  'server/proc.ts',
+]);
+
+test('w9686: no non-GUI production spawn passes windowsHide: false', () => {
+  const files = ['machine', 'server', 'scripts'].flatMap((d) => walk(path.join(ROOT, d)));
+  const hits: string[] = [];
+  for (const f of files) {
+    const rel = path.relative(ROOT, f).replace(/\\/g, '/');
+    if (GUI_WINDOWS_HIDE_FALSE_ALLOWLIST.has(rel)) continue;
+    const lines = fs.readFileSync(f, 'utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+      if (WINDOWS_HIDE_FALSE.test(lines[i])) hits.push(`${rel}:${i + 1}: ${trimmed}`);
+    }
+  }
+  assert.deepEqual(
+    hits,
+    [],
+    'Found non-GUI production spawn(s) with windowsHide: false; use windowsHide: true so console-less workers never flash Windows Terminal windows:\n' +
+      hits.join('\n'),
+  );
 });
 
 test('w9686: parseTerminalWindowCount parses valid counts and rejects malformed output', () => {

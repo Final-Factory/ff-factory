@@ -511,7 +511,7 @@ export function realWalk(appDir: string, log: (s: string) => void): Walker {
         ionice: found(['/usr/bin/ionice', '/bin/ionice']),
         taskpolicy: found(['/usr/sbin/taskpolicy']),
         run: (cmd, args) => {
-          spawn(cmd, args, { stdio: 'ignore' }).on('error', () => undefined);
+          spawn(cmd, args, { stdio: 'ignore', windowsHide: true }).on('error', () => undefined);
         },
       },
       spec,
