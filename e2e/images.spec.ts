@@ -261,8 +261,8 @@ test('w1419: a question with buttons (ask_person) shows the stills and clips its
     question: `Where should Save New Blueprint go (${tag})? ![Current blueprint bar layout](<${review}/option-a-1280.png>)`,
     about: 'The blueprint bar is getting a Save New Blueprint button, and its place on screen is the one thing left to pick',
     options: [
-      { label: `Option A, left of the item rows (${tag})`, description: `Left of the hotbar. ![Option A button placement](<${review}/option-a-1280.png>)`, recommended: true },
-      { label: `Option B, above the hint (${tag})`, description: `Above the held-blueprint hint. ![Option B button placement clip](<${review}/clip.webm>)` },
+      { label: `Option A, left of the item rows (${tag})`, description: `Left of the hotbar. No performance change. ![Option A button placement](<${review}/option-a-1280.png>)`, recommended: true },
+      { label: `Option B, above the hint (${tag})`, description: `Above the held-blueprint hint. No performance change. ![Option B button placement clip](<${review}/clip.webm>)` },
     ],
   };
   expect(await useTool(page.request, me.orchestratorId, 'ask_person', q)).not.toMatch(/^ERROR/);

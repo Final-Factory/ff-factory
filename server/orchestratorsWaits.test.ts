@@ -1161,7 +1161,7 @@ test('w1955: a card answered in typed words stays open, and request_work and upd
   const quiet = await call(loth.info, 'update_work', { id: wid, note: 'Timer note.' });
   assert.doesNotMatch(quiet.text, /open question/);
   const brief = (env.agents as unknown as { personalBrief(r: Requester): string }).personalBrief(LOTH);
-  assert.match(brief, /Answered in typed words: close_question that card that turn \(w1955\)/);
+  assert.match(brief, /Typed answer: close_question that turn \(w1955\)/);
 });
 
 test('w1955: a typed message starts its turn with the open cards asked before it, once; a click or a reply quoting a card leaves that card out', async (t) => {
@@ -1352,7 +1352,7 @@ test('w1868: waiting_on_person refuses a still on the worker’s own machine; th
   );
   assert.equal(info.waitingOn, undefined, 'nothing recorded');
   const brief = (agents as unknown as { personalBrief(r: Requester): string }).personalBrief(LOTH);
-  assert.match(brief, /Ask every question to Lothsahn with ask_person, never in text only \(w1868: each is a Waiting-tab card/);
+  assert.match(brief, /Ask Lothsahn with ask_person, never text only \(w1868;/);
 });
 
 test('w1812: no [needs you] when the answer is already logged after the question was raised, on its request or on another its worker holds; a new question still goes', async (t) => {
