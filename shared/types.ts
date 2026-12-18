@@ -2485,6 +2485,11 @@ export interface AppSettings {
    */
   ciHolds?: CiHold[];
   /**
+   * w9702: the CI priority queue of each repo (server/ciQueue.ts), by "owner/repo" lower-case: the PR gate runs FF Factory
+   * holds back (cancelled while queued, on no runner) until a runner is free for them, highest priority first.
+   */
+  ciQueue?: Record<string, CiQueueState>;
+  /**
    * The events each person closed a banner about, by user id (lowercase): a restart the VM watchdog made, as
    * `shared/dismissals.ts` unitEventKey. The banner stays hidden for those events and returns for a new one (w751).
    */
@@ -3557,6 +3562,40 @@ export interface CiHold {
   /** w9701, a mass merge: the trunk commit its last trunk check was dispatched at, and when (one check a trunk commit). */
   checkSha?: string;
   checkAt?: string;
+}
+
+/**
+ * w9702: one pull request FF Factory's CI queue holds back: its gate run was cancelled while it queued (or by a hold), and
+ * it is started again (re-run, or the trunk merged in first) when it is admitted.
+ */
+export interface CiQueueEntry {
+  /** "owner/repo#123". */
+  ref: string;
+  /** The head commit whose run was held back (moved to the new head when FF Factory merged the trunk in). */
+  head: string;
+  /** The run cancelled (re-run on admission when the branch already holds the trunk's tip). */
+  run: number;
+  /** When it joined the queue: its run's creation, kept through re-pushes, so it keeps its place by age. */
+  since: string;
+  /** Why it is held back: 'queue' (no free runner), or a hold's id that cancelled it. */
+  why: string;
+  /** Set when admitted: its run was re-run or the trunk merged in, and its new run is let through. */
+  admittedAt?: string;
+  /** How it was started: 'rerun', or 'merged' (the trunk merged in on GitHub; `head` then names the new head once read). */
+  how?: 'rerun' | 'merged';
+  /** The head before FF Factory merged the trunk in (its waits are moved from it to `head`). */
+  from?: string;
+  /** Set when merging the trunk in conflicted: its worker was woken to resolve it; a new head of its own re-queues it. */
+  conflict?: string;
+}
+
+/** w9702: a repo's CI queue state (AppSettings.ciQueue). */
+export interface CiQueueState {
+  entries: CiQueueEntry[];
+  /** The last look that read the runners and runs (fail open: past QUEUE_STALE_MS a held-back wait wakes as before). */
+  lookedAt?: string;
+  /** Counts, for its record and the report. */
+  counts?: { deferred: number; admitted: number; merged: number; conflicts: number };
 }
 
 /** w9701: a trunk build break, as read from the gate's build step logs (server/trunkHold.ts). */

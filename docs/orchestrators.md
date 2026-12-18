@@ -1864,6 +1864,44 @@ server/orchestrators.ts. The hold model (`CiHold.kind`: `prs`, `trunk-red` or `m
 the portal's settings, one record per hold, per repo) is what w9702 (the shared CI priority queue) builds on. Tests:
 server/w9701TrunkHold.test.ts and server/w9701TrunkWatch.test.ts.
 
+### The CI priority queue (w9702)
+
+GitHub hands a repo's queued jobs to its self-hosted runners first come, first served, and knows nothing of request
+priority. On 2026-12-17 ffu's PR gate jobs waited a median 36.9 min and up to 9.3 h for a runner (measured), with a frantic
+CI fix (ffu#2686) waiting 61 min behind normal work. And a pull_request run tests the merge GitHub made when it was
+*created*, not when it starts: a run that queued 9.4 h tested main 56 merges old (measured, job 154086732798). Over that
+week, 52% of ffu's gate runs started after main had moved (measured).
+
+FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQueue.ts`, `server/ciQueueWatch.ts`,
+`queue` in `server/repoCi.ts`). Once a minute per repo:
+
+- **Room:** idle online org runners carrying the gate's labels (ffu: `ffu`; FinalFactory: `ffgithubrunners`), plus one,
+  less the jobs queued for that pool by runs the queue does not order, less admissions not started yet.
+- **Order:** the PR gate runs of requests Blocked on CI there, by request priority (frantic > urgent > high > normal >
+  low), then oldest wait. Every 4th place goes to the oldest waiter whatever its priority, so low and normal work still
+  moves during a stream of urgent work.
+- **Held back:** a run queued in GitHub past the room (and one place more) is cancelled while it is still queued, so no
+  runner time is lost. Its worker's CI wait reads `held back in FF Factory's CI queue, place N of M` and does not wake.
+- **Admitted** as runners free, in order, on today's trunk: if the branch already holds the trunk's tip its run is
+  re-run; otherwise FF Factory merges the trunk in on GitHub (update-branch), the wait moves to the new head, and that
+  push starts a fresh run. A conflict wakes the worker to resolve, `ff-pr push` and block again; it keeps its place by
+  age. `ff-pr push` merges commits the remote branch has and the clone lacks before pushing.
+- **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
+  yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
+- **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue there: it holds back
+  and admits nothing while the hold does its own cancels and give-backs.
+- **Fail open:** nothing changes in the workflows. FF Factory down means nothing is cancelled and every push runs as
+  before. A held-back wait whose queue has not looked for 10 min (FF Factory stopped, GitHub refusing it) reads as a
+  plain cancel again, and its worker is woken to re-run it. An admission GitHub refuses drops the entry the same way.
+
+**Seeing it:** `ci_hold` with no arguments lists the holds, then each repo's queue in order (`1. Final-Factory/ffu#2686
+w9696 in GitHub's queue (frantic, waiting since 03:05Z)`), with counts of held back, admitted, merged-in and conflicts. A
+held-back request's CI wait text names its place. The portal log has `ci queue:` lines for every hold-back and admission
+(`portal_logs` with `ci queue`).
+
+**Modes per repo** (`queue.mode` in `REPO_CI`): `on` acts, `dry` only logs `ci queue: dry: would hold back ...`, `off`
+does nothing. ffu started `on`; FinalFactory started `dry` and is turned on once its dry log reads right.
+
 ### Capacity is never a question (w2147)
 
 lothsahn, 2026-10-25: "Stop asking to bring computers online. It's a cluster where computers are sometimes online and
