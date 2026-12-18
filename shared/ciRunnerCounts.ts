@@ -15,7 +15,8 @@
  * ffgithubrunners), ffu's GPU runners (ffu-gpu), ffu's world runner (ffu-world), the other ffu runners (ffu), and anything
  * else (other). Read from GitHub's runner list on 2026-12-17: ffgithubrunners on ffghr-loth2400-1..7; ffu on
  * ffghr-loth2400-ffu1/ffu3, ffu-beast-2/-3, ffu-lothlaptop-3/-4; ffu-gpu on ffu-beast, ffu-biscuit, ffu-lothdesktop-1/-2,
- * ffu-lothlaptop-1/-2; ffu-world on ffu-biscuit-world.
+ * ffu-lothlaptop-1/-2; ffu-world on ffu-biscuit-world. w9800 (lothsahn, 2026-12-18): ffu-lothdesktop-1/-2 carry ffu beside
+ * ffu-gpu, so they take ffu's CPU jobs too; they stay kind ffu-gpu here, as every runner carrying both does.
  */
 export const CI_RUNNER_KINDS = ['game', 'ffu', 'ffu-gpu', 'ffu-world', 'other'] as const;
 export type CiRunnerKind = (typeof CI_RUNNER_KINDS)[number];
