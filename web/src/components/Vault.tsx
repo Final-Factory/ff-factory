@@ -658,7 +658,7 @@ function AgySignInPanel({
           <input
             className="input"
             aria-label="name"
-            placeholder="name, e.g. agy-ben"
+            placeholder="name, e.g. vault-ben-gemini-1"
             value={name}
             onChange={(x) => setName(x.target.value)}
           />

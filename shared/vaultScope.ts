@@ -45,7 +45,9 @@ export function vaultScopeOf(e: VaultScopeInput): VaultScopeInfo {
       if (e.name === `vault-${lower}`) return { scope: 'personal', person: owner, hostPath: `people/${owner}/claude-token` };
       if (slot && slot !== 'github' && SLOT.test(slot)) return { scope: 'personal', person: owner, hostPath: `people/${owner}/claude-tokens/${slot}` };
     } else if (e.kind === 'antigravity') {
-      if (slot && slot !== 'github' && SLOT.test(slot)) return { scope: 'personal', person: owner, hostPath: `people/${owner}/gemini-tokens/${slot}` };
+      const gPrefix = `vault-${lower}-gemini-`;
+      const gSlot = e.name.startsWith(gPrefix) ? e.name.slice(gPrefix.length) : '';
+      if (gSlot && SLOT.test(gSlot)) return { scope: 'personal', person: owner, hostPath: `people/${owner}/gemini-tokens/${gSlot}` };
     } else if (e.kind === 'github' && e.name === `vault-${lower}-github`) {
       return { scope: 'personal', person: owner, hostPath: `people/${owner}/github-token` };
     }

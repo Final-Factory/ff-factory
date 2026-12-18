@@ -7,7 +7,7 @@ test('w9742: vaultScopeOf classifies personal vs global entries and matches depl
   const cases: { entry: VaultScopeInput; scope: 'personal' | 'global'; person?: string; hostPath: string }[] = [
     { entry: { name: 'vault-ben', kind: 'claude', owner: 'ben', share: 'owner', roles: ['workers', 'standing'] }, scope: 'personal', person: 'ben', hostPath: 'people/ben/claude-token' },
     { entry: { name: 'vault-ben-1', kind: 'claude', owner: 'ben', share: 'owner', roles: ['workers', 'standing'] }, scope: 'personal', person: 'ben', hostPath: 'people/ben/claude-tokens/1' },
-    { entry: { name: 'vault-ben-4', kind: 'antigravity', owner: 'ben', share: 'anyone', roles: ['workers', 'standing'] }, scope: 'personal', person: 'ben', hostPath: 'people/ben/gemini-tokens/4' },
+    { entry: { name: 'vault-ben-gemini-1', kind: 'antigravity', owner: 'ben', share: 'anyone', roles: ['workers', 'standing'] }, scope: 'personal', person: 'ben', hostPath: 'people/ben/gemini-tokens/1' },
     { entry: { name: 'vault-ben-github', kind: 'github', owner: 'ben', share: 'owner', roles: ['workers', 'standing'] }, scope: 'personal', person: 'ben', hostPath: 'people/ben/github-token' },
     { entry: { name: 'finalfactory-git-ben', kind: 'github', owner: 'ben', share: 'owner', roles: ['workers', 'standing'] }, scope: 'personal', person: 'ben', hostPath: 'people/ben/extras/finalfactory-git-ben' },
     { entry: { name: 'ben-pw', kind: 'env', owner: 'ben', share: 'owner', roles: ['workers', 'standing'] }, scope: 'personal', person: 'ben', hostPath: 'people/ben/extras/ben-pw' },
