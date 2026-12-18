@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /** What needs administrator rights on Windows, done in ONE elevated step (one UAC prompt). worker.ts re-exports it. */
-export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string; strict?: true } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string } | { kind: 'baseline-runner'; action: 'add' | 'remove'; machine?: string };
+export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'defender'; args: string[] } | { kind: 'authorize-key'; file: string; line: string; strict?: true } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string } | { kind: 'baseline-runner'; action: 'add' | 'remove'; machine?: string };
 
 /** The largest steps file the elevated half reads (a real one is a few KB: the firewall step's paths). */
 export const MAX_STEPS_BYTES = 64 * 1024;
@@ -91,6 +91,7 @@ export interface CheckContext {
   root?: string;
   /** This code's own scripts: a step runs only these. */
   firewallScript: string;
+  defenderScript?: string;
   devDriveScript: string;
   /** The shared admin key file (portalSsh.ts authorizedKeysFile(win32, _, true)). */
   adminKeysFile: string;
@@ -141,6 +142,12 @@ const DEVDRIVE_PARAMS: Record<string, 'action' | 'local' | 'int' | 'letter' | 'l
   '-NoTasks': 'switch',
   '-WorkerRoot': 'local',
   '-DaemonConfig': 'daemonjson',
+};
+/** defender.ps1's param() block (w9743): strictly scoped to the worker Dev Drive letter (never C:) and optional worker root subfolder. */
+const DEFENDER_PARAMS: Record<string, 'action' | 'devletter' | 'workerroot'> = {
+  '-Action': 'action',
+  '-Letter': 'devletter',
+  '-WorkerRoot': 'workerroot',
 };
 const PS_PREFIX = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File'];
 const PS_PREFIX_DEVDRIVE = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File'];
@@ -210,6 +217,20 @@ export function checkSteps(steps: unknown[], c: CheckContext): string[] {
         if (kind === 'int') return /^\d{1,3}$/.test(v) ? undefined : 'is not a small whole number';
         if (kind === 'unity') return v.split(';').every((x) => plain(x) && /[\\/]Unity\.exe$/i.test(x)) ? undefined : 'is not a list of absolute paths to Unity.exe';
         return SUFFIX_RE.test(v) ? undefined : 'is not a short group suffix';
+      });
+    } else if (st.kind === 'defender') {
+      const script = c.defenderScript ?? p.join(p.dirname(c.firewallScript), 'defender.ps1');
+      const rest = prefixed(n, st.args, PS_PREFIX_DEVDRIVE, script);
+      if (!rest) return;
+      params(n, rest, DEFENDER_PARAMS, (kind, _flag, v) => {
+        if (kind === 'action') return ['ensure', 'status', 'remove'].includes(v) ? undefined : 'is not ensure, status or remove';
+        if (kind === 'devletter') return /^[A-Za-z]$/.test(v) && v.toUpperCase() !== 'C' ? undefined : 'is not a non-C drive letter';
+        // WorkerRoot: absolute local path under c.root (when provided), never a drive root (e.g. C:\ or D:\), never under \Users\.
+        if (!plain(v)) return 'is not an absolute local path';
+        if (/^[A-Za-z]:\\?$/.test(v)) return 'must not be a drive root';
+        if (/^[A-Za-z]:\\users(\\|$)/i.test(v)) return 'must not be under Users';
+        if (c.root && !under(v)) return `is not under the worker root ${c.root}`;
+        return undefined;
       });
     } else if (st.kind === 'dev-drive') {
       const rest = prefixed(n, st.args, PS_PREFIX_DEVDRIVE, c.devDriveScript);
