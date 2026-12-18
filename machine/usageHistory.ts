@@ -37,47 +37,148 @@ const round1 = (n: number) => Math.round(n * 10) / 10;
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /**
- * Single PowerShell probe for Windows (w9691): fixed-drive free space, per-drive disk I/O, thermal zones
- * (where ACPI exposes them), visible Windows Terminal & Console window counts (w9686), and top 5 CPU + top 5 RAM
- * processes with truncated command lines. Runs via `runOffThread` (`windowsHide: true`, no `-WindowStyle Hidden`).
+ * w9700: each process's CPU read from the kernel's process table (NtQuerySystemInformation, SystemProcessInformation:
+ * the list Task Manager reads), never WMI. One line a process, `pid|created|cpu|workingSet|name`, created and cpu in
+ * 100 ns units. x64 offsets of SYSTEM_PROCESS_INFORMATION; anything else answers nothing and the probe falls back to WMI.
  */
-export const WIN_USAGE_SCRIPT = [
-  "$ErrorActionPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue'",
-  "foreach ($d in [System.IO.DriveInfo]::GetDrives()) {",
-  "  if ($d.IsReady -and $d.DriveType -eq 'Fixed') {",
-  "    $n = $d.Name.TrimEnd('\\')",
-  '    "drive|$n|$($d.TotalSize)|$($d.AvailableFreeSpace)"',
+const WIN_PROC_TABLE_CS = [
+  '[DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int c, IntPtr b, int len, out int ret);',
+  'public static string[] Procs() {',
+  '  if (IntPtr.Size != 8) return new string[0];',
+  '  int len = 1 << 20;',
+  '  for (int i = 0; i < 8; i++) {',
+  '    IntPtr buf = Marshal.AllocHGlobal(len);',
+  '    try {',
+  '      int ret;',
+  '      int st = NtQuerySystemInformation(5, buf, len, out ret);',
+  '      if (st == unchecked((int)0xC0000004)) { len = Math.Max(len * 2, ret + 65536); continue; }',
+  '      if (st != 0) return new string[0];',
+  '      var list = new System.Collections.Generic.List<string>();',
+  '      long off = 0;',
+  '      while (true) {',
+  '        IntPtr p = new IntPtr(buf.ToInt64() + off);',
+  '        int next = Marshal.ReadInt32(p, 0);',
+  '        long created = Marshal.ReadInt64(p, 32);',
+  '        long cpu = Marshal.ReadInt64(p, 40) + Marshal.ReadInt64(p, 48);',
+  '        int nlen = Marshal.ReadInt16(p, 56) & 0xFFFF;',
+  '        IntPtr nbuf = Marshal.ReadIntPtr(p, 64);',
+  '        long pid = Marshal.ReadIntPtr(p, 80).ToInt64();',
+  '        long ws = Marshal.ReadIntPtr(p, 144).ToInt64();',
+  '        string name = nbuf == IntPtr.Zero ? "" : Marshal.PtrToStringUni(nbuf, nlen / 2);',
+  '        if (pid > 0) list.Add(pid + "|" + created + "|" + cpu + "|" + ws + "|" + name.Replace("|", " "));',
+  '        if (next == 0) break;',
+  '        off += next;',
+  '      }',
+  '      return list.ToArray();',
+  '    } finally { Marshal.FreeHGlobal(buf); }',
   '  }',
+  '  return new string[0];',
   '}',
-  "foreach ($io in Get-CimInstance Win32_PerfFormattedData_PerfDisk_LogicalDisk) {",
-  "  if ($io.Name -and $io.Name -ne '_Total' -and $io.Name -notmatch 'HarddiskVolume') {",
-  '    "diskio|$($io.Name)|$($io.PercentDiskTime)|$($io.DiskReadBytesPersec)|$($io.DiskWriteBytesPersec)"',
-  '  }',
-  '}',
-  'foreach ($tz in Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation) {',
-  '  if ($tz.Name) { "therm|$($tz.Name)|$($tz.Temperature)|$($tz.PercentPassiveLimit)|$($tz.ThrottleReasons)" }',
-  '}',
-  'try {',
-  "  $cs = 'public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam); [DllImport(\"user32.dll\")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam); [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr hWnd); [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount); public static string Count() { int wt = 0, con = 0; EnumWindows((h, l) => { if (!IsWindowVisible(h)) return true; var sb = new System.Text.StringBuilder(128); if (GetClassName(h, sb, sb.Capacity) > 0) { var c = sb.ToString(); if (c == \"CASCADIA_HOSTING_WINDOW_CLASS\") wt++; else if (c == \"ConsoleWindowClass\") con++; } return true; }, IntPtr.Zero); return wt + \"|\" + con; }'",
-  '  Add-Type -Name FFUsageTermCount -Namespace FFFactory -MemberDefinition $cs',
-  '  "terms|$([FFFactory.FFUsageTermCount]::Count())"',
-  '} catch {}',
-  '$cpuMap = @{}',
-  'foreach ($p in Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property IDProcess,PercentProcessorTime) {',
-  '  if ($p.IDProcess -gt 0) { $cpuMap[[int]$p.IDProcess] = [double]$p.PercentProcessorTime }',
-  '}',
-  '$procs = @(Get-CimInstance Win32_Process -Property ProcessId,Name,WorkingSetSize,CommandLine | Where-Object { $_.ProcessId -gt 0 } | ForEach-Object {',
-  '  $id = [int]$_.ProcessId',
-  '  $c = if ($cpuMap.ContainsKey($id)) { $cpuMap[$id] } else { 0 }',
-  "  $cmd = if ($_.CommandLine) { ($_.CommandLine -replace '[\\r\\n\\|]+', ' ') } else { $_.Name }",
-  '  if ($cmd.Length -gt 180) { $cmd = $cmd.Substring(0, 180) }',
-  '  [PSCustomObject]@{ pid = $id; name = $_.Name; cpu = $c; rss = [double]$_.WorkingSetSize; cmd = $cmd }',
-  '})',
-  '$seen = @{}',
-  'foreach ($x in ($procs | Sort-Object cpu -Descending | Select-Object -First 8)) { $seen[$x.pid] = $x }',
-  'foreach ($x in ($procs | Sort-Object rss -Descending | Select-Object -First 8)) { $seen[$x.pid] = $x }',
-  'foreach ($x in $seen.Values) { "proc|$($x.pid)|$($x.name)|$($x.cpu)|$($x.rss)|$($x.cmd)" }',
 ].join('\n');
+
+const WIN_TERM_COUNT_CS =
+  'public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam); [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount); public static string Count() { int wt = 0, con = 0; EnumWindows((h, l) => { if (!IsWindowVisible(h)) return true; var sb = new System.Text.StringBuilder(128); if (GetClassName(h, sb, sb.Capacity) > 0) { var c = sb.ToString(); if (c == "CASCADIA_HOSTING_WINDOW_CLASS") wt++; else if (c == "ConsoleWindowClass") con++; } return true; }, IntPtr.Zero); return wt + "|" + con; }';
+
+/** A PowerShell single-quoted string literal. */
+const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+/**
+ * Single PowerShell probe for Windows (w9691): fixed-drive free space, per-drive disk I/O, thermal zones
+ * (where ACPI exposes them), visible Windows Terminal & Console window counts (w9686), and top 8 CPU + top 8 RAM
+ * processes with truncated command lines. Runs via `runOffThread` (`windowsHide: true`, no `-WindowStyle Hidden`).
+ *
+ * w9700: a process's CPU is its average over the whole interval since the last sample (its CPU time then and now, from
+ * the kernel's process table, kept in `statePath`), not Win32_PerfFormattedData_PerfProc_Process. That class cooks
+ * the rate over a quarter second inside the query itself, so WmiPrvSE, busy answering it, read as 105-138% of a core in
+ * most of LothLaptop's samples; and a 10-minute history wants the 10-minute average, not one instant. Without a usable
+ * earlier state (the first sample, a gap over 30 min) the window is the 2 s the probe waits. Only the command lines of
+ * the processes kept still come from WMI (Win32_Process filtered to those ids); WMI is the fallback when the table
+ * cannot be read.
+ */
+export function winUsageScript(statePath?: string): string {
+  return [
+    "$ErrorActionPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue'",
+    `$statePath = ${psQuote(statePath ?? '')}`,
+    "foreach ($d in [System.IO.DriveInfo]::GetDrives()) {",
+    "  if ($d.IsReady -and $d.DriveType -eq 'Fixed') {",
+    "    $n = $d.Name.TrimEnd('\\')",
+    '    "drive|$n|$($d.TotalSize)|$($d.AvailableFreeSpace)"',
+    '  }',
+    '}',
+    "foreach ($io in Get-CimInstance Win32_PerfFormattedData_PerfDisk_LogicalDisk) {",
+    "  if ($io.Name -and $io.Name -ne '_Total' -and $io.Name -notmatch 'HarddiskVolume') {",
+    '    "diskio|$($io.Name)|$($io.PercentDiskTime)|$($io.DiskReadBytesPersec)|$($io.DiskWriteBytesPersec)"',
+    '  }',
+    '}',
+    'foreach ($tz in Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation) {',
+    '  if ($tz.Name) { "therm|$($tz.Name)|$($tz.Temperature)|$($tz.PercentPassiveLimit)|$($tz.ThrottleReasons)" }',
+    '}',
+    '$table = $false',
+    'try {',
+    "  $cs = @'",
+    WIN_TERM_COUNT_CS,
+    WIN_PROC_TABLE_CS,
+    "'@",
+    '  Add-Type -Name FFUsageTermCount -Namespace FFFactory -MemberDefinition $cs',
+    '  "terms|$([FFFactory.FFUsageTermCount]::Count())"',
+    '  $table = $true',
+    '} catch {}',
+    '$procs = @()',
+    'if ($table) {',
+    '  function Read-Table { $h = @{}; foreach ($l in [FFFactory.FFUsageTermCount]::Procs()) { $a = $l.Split([char]124, 5); if ($a.Count -eq 5) { $h["$($a[0])|$($a[1])"] = $a } }; $h }',
+    '  $prev = @{}; $prevAt = [long]0',
+    '  if ($statePath -and (Test-Path -LiteralPath $statePath)) {',
+    '    foreach ($l in @(Get-Content -LiteralPath $statePath)) {',
+    "      $a = $l.Split([char]124)",
+    "      if ($a.Count -eq 2 -and $a[0] -eq 'at') { $prevAt = [long]$a[1] } elseif ($a.Count -eq 3) { $prev[\"$($a[0])|$($a[1])\"] = [long]$a[2] }",
+    '    }',
+    '  }',
+    '  $cur = Read-Table; $nowT = [DateTime]::UtcNow.ToFileTimeUtc()',
+    '  if ($cur.Count -gt 0) {',
+    '    $gap = $nowT - $prevAt',
+    '    if ($prevAt -le 0 -or $prev.Count -eq 0 -or $gap -lt 50000000 -or $gap -gt 18000000000) {',
+    '      $prev = @{}; foreach ($k in $cur.Keys) { $prev[$k] = [long]$cur[$k][2] }; $prevAt = $nowT',
+    '      Start-Sleep -Seconds 2',
+    '      $cur = Read-Table; $nowT = [DateTime]::UtcNow.ToFileTimeUtc()',
+    '    }',
+    '    $state = New-Object System.Collections.Generic.List[string]; $state.Add("at|$nowT")',
+    '    $procs = @(foreach ($k in $cur.Keys) {',
+    '      $a = $cur[$k]; $created = [long]$a[1]; $cpuT = [long]$a[2]',
+    '      $state.Add("$k|$cpuT")',
+    '      $c = 0',
+    '      if ($prev.ContainsKey($k)) { $from = $prevAt; $c0 = $prev[$k] } elseif ($created -gt $prevAt) { $from = $created; $c0 = 0 } else { $from = $nowT; $c0 = $cpuT }',
+    '      if ($nowT -gt $from) { $c = [math]::Round(100.0 * ($cpuT - $c0) / ($nowT - $from), 1) }',
+    '      [PSCustomObject]@{ pid = [int]$a[0]; name = $a[4]; cpu = $(if ($c -gt 0) { $c } else { 0 }); rss = [double]$a[3]; cmd = $null }',
+    '    })',
+    '    if ($statePath) { Set-Content -LiteralPath $statePath -Value $state -Encoding ASCII }',
+    '  }',
+    '}',
+    'if (-not $procs.Count) {',
+    '  $cpuMap = @{}',
+    '  foreach ($p in Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property IDProcess,PercentProcessorTime) {',
+    '    if ($p.IDProcess -gt 0) { $cpuMap[[int]$p.IDProcess] = [double]$p.PercentProcessorTime }',
+    '  }',
+    '  $procs = @(Get-CimInstance Win32_Process -Property ProcessId,Name,WorkingSetSize,CommandLine | Where-Object { $_.ProcessId -gt 0 } | ForEach-Object {',
+    '    $id = [int]$_.ProcessId',
+    '    $c = if ($cpuMap.ContainsKey($id)) { $cpuMap[$id] } else { 0 }',
+    '    [PSCustomObject]@{ pid = $id; name = $_.Name; cpu = $c; rss = [double]$_.WorkingSetSize; cmd = $_.CommandLine }',
+    '  })',
+    '}',
+    '$seen = @{}',
+    'foreach ($x in ($procs | Sort-Object cpu -Descending | Select-Object -First 8)) { $seen[$x.pid] = $x }',
+    'foreach ($x in ($procs | Sort-Object rss -Descending | Select-Object -First 8)) { $seen[$x.pid] = $x }',
+    '$need = @($seen.Values | Where-Object { $null -eq $_.cmd } | ForEach-Object { "ProcessId=$($_.pid)" })',
+    "if ($need.Count) { foreach ($w in Get-CimInstance Win32_Process -Filter ($need -join ' OR ') -Property ProcessId,CommandLine) { $x = $seen[[int]$w.ProcessId]; if ($x) { $x.cmd = $w.CommandLine } } }",
+    'foreach ($x in $seen.Values) {',
+    "  $cmd = if ($x.cmd) { ([string]$x.cmd -replace '[\\r\\n\\|]+', ' ') } else { $x.name }",
+    '  if ($cmd.Length -gt 180) { $cmd = $cmd.Substring(0, 180) }',
+    '  "proc|$($x.pid)|$($x.name)|$($x.cpu)|$($x.rss)|$cmd"',
+    '}',
+  ].join('\n');
+}
+
+/** The Windows probe without a CPU state file (each sample's window is the 2 s it waits). */
+export const WIN_USAGE_SCRIPT = winUsageScript();
 
 export interface PlatformProbeData {
   disks?: UsageDisk[];
@@ -456,9 +557,9 @@ export function buildBusyRunners(
 
 let lastLinuxDiskstat: LinuxDiskstatSnap | undefined;
 
-async function probePlatform(platform: NodeJS.Platform): Promise<PlatformProbeData> {
+async function probePlatform(platform: NodeJS.Platform, winCpuStatePath?: string): Promise<PlatformProbeData> {
   if (platform === 'win32') {
-    const encoded = Buffer.from(WIN_USAGE_SCRIPT, 'utf16le').toString('base64');
+    const encoded = Buffer.from(winUsageScript(winCpuStatePath), 'utf16le').toString('base64');
     const r = await runOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 30_000);
     return r.stdout.trim() ? parseWinUsageOut(r.stdout) : {};
   }
@@ -549,6 +650,8 @@ export interface CollectUsageDeps {
   getUnity?: () => UnitySlotsReport | undefined;
   getAgents?: () => UsageAgents | undefined;
   probe?: (platform: NodeJS.Platform) => Promise<PlatformProbeData>;
+  /** w9700: where the Windows probe keeps each process's CPU time between samples (per-interval averages). */
+  winCpuStatePath?: string;
   readRunnerLogs?: (root: string) => { runnerTail?: string; workerHead?: string };
 }
 
@@ -562,7 +665,7 @@ export async function collectUsageSample(deps: CollectUsageDeps): Promise<UsageS
   const nowMs = (deps.now ?? Date.now)();
   const [host, plat] = await Promise.all([
     deps.getHostStats(),
-    (deps.probe ?? probePlatform)(platform).catch(() => ({} as PlatformProbeData)),
+    (deps.probe ? deps.probe(platform) : probePlatform(platform, deps.winCpuStatePath)).catch(() => ({} as PlatformProbeData)),
   ]);
 
   const procs = deps.getProcs?.() ?? [];
