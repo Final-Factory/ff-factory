@@ -2303,6 +2303,8 @@ export interface CleanupSummary {
   failed?: number;
   /** Free space after the pass on the fullest disk volume it watches (home, data, ...): never a RAM-backed one (w566). */
   freeBytes?: number;
+  /** w9602: a path on the volume freeBytes was read from (the fullest watched), so the figure names its drive. */
+  freePath?: string;
   /** Temp folders on a volume apart from that disk, each as RAM (a tmpfs) or a disk volume of its own: shown, never counted. */
   temp?: { path: string; freeBytes?: number; totalBytes?: number; ram: boolean }[];
   softFreeGB: number;

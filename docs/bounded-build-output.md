@@ -53,3 +53,7 @@ All four proven cleanup switches default to **`on`** in `shared/machineStandard.
 | `sccache` (`cache/sccache`, `cache/ffu-shared/sccache`, FFBox `/opt/ffcache/compile`) | All machines + FFBox | 10 GB default (40 GB shared / FFBox LRU every 10 min → 90%) | `SCCACHE_CACHE_SIZE` + CI `rust-cache.sh` + FFBox `ffcompilecache.py` | `machine/compileCache.ts`, `Final-Factory/ffbox` |
 | FFU CI workspaces on FFBox | **FFBox** | 40 GiB tmpfs destroyed at job end; `/opt/ffcache` ZFS quota | Container teardown + 15-min `reap.sh` | `Final-Factory/ffbox` (`ci_lane.py`) |
 | Agent temp `tmp/ffa-*` | All machines | 8 GB cargo target cap (0 GB if holding ffu slot), 40 GB Library cap, 2 GB output cap; closed sessions 30 min | `SessionSweeper` (30 s) + hourly `cap` + daily `stale` | `server/sessionSweep.ts`, `server/installLeftovers.ts` |
+
+## Reading the free-space figure (w9602)
+
+A clean-up pass's "N GB free on disk" is the fullest of the watched paths (home, repo, sandbox root), now named in the line as "(the volume of <path>, the fullest one watched)". On a Windows machine whose install folder is on F: this is often C: (the home folder): BEAST's "179.1 GB free" baseline for w9594 was C:, not F:. To judge build-output growth on F:, read F: itself (the machine's usage history), not the clean-up figure.

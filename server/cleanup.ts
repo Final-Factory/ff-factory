@@ -2219,15 +2219,15 @@ export class CleanupRunner {
   }
 
   /** The disk's free space (its fullest volume, RAM never), and the temp volumes apart from it. */
-  private async volumes(): Promise<{ free?: number; total?: number; temp: NonNullable<CleanupSummary['temp']> }> {
-    const disk: VolumeStat[] = [];
+  private async volumes(): Promise<{ free?: number; total?: number; path?: string; temp: NonNullable<CleanupSummary['temp']> }> {
+    const disk: (VolumeStat & { path: string })[] = [];
     const temp: NonNullable<CleanupSummary['temp']> = [];
     const read = (p: string) => this.d.statfs(p).catch(() => undefined);
     for (const p of [...new Set(this.d.diskPaths())]) {
       const s = await read(p);
       if (!s) continue;
       if (isRamVolume(s)) temp.push({ path: p, freeBytes: s.free, totalBytes: s.total, ram: true });
-      else disk.push(s);
+      else disk.push({ ...s, path: p });
     }
     for (const p of [...new Set(this.d.tempPaths?.() ?? [])]) {
       const s = await read(p);
@@ -2238,7 +2238,7 @@ export class CleanupRunner {
       if (!temp.some((t) => t.path === p)) temp.push({ path: p, freeBytes: s.free, totalBytes: s.total, ram });
     }
     const fullest = disk.length ? disk.reduce((a, b) => (b.free < a.free ? b : a)) : undefined;
-    return { free: fullest?.free, total: fullest?.total, temp };
+    return { free: fullest?.free, total: fullest?.total, ...(fullest ? { path: fullest.path } : {}), temp };
   }
 
 
@@ -2386,6 +2386,7 @@ export class CleanupRunner {
         freedBytes: r.bytes,
         failed: r.failed.length,
         freeBytes: after,
+        ...(vols.path ? { freePath: vols.path } : {}),
         softFreeGB: Math.round(soft / GB),
         ...(this.d.root?.() ? { root: this.d.root() } : {}),
         belowSoft,
@@ -2430,6 +2431,7 @@ export class CleanupRunner {
         const again = await this.volumes();
         if (again.free === undefined) return;
         summary.freeBytes = again.free;
+        if (again.path) summary.freePath = again.path;
         summary.belowSoft = again.free < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? again.total : undefined);
         summary.freeReadAt = new Date(this.now()).toISOString();
       };
@@ -2526,6 +2528,11 @@ export class CleanupRunner {
 }
 
 const gb = (b: number) => `${(b / GB).toFixed(1)} GB`;
+/**
+ * w9602: which volume "free on disk" is. It is the fullest of the watched paths (home, repo, sandbox root), so on a Windows
+ * machine with its install folder on F: it is often C: (the home folder): BEAST's "179.1 GB free" was read as F: for w9594.
+ */
+const volumeOf = (s: CleanupSummary) => (s.freePath ? ` (the volume of ${s.freePath}, the fullest one watched)` : '');
 
 /** The notice text: what the pass freed, how far below the soft threshold it still is, and what holds the space. */
 export function describeShortfall(s: CleanupSummary): string {
@@ -2551,7 +2558,7 @@ export function describeShortfall(s: CleanupSummary): string {
   const action = warmOnly
     ? ` What is left is dominated by ${gb(heldBytes)} of warm in-use caches (${s.held!.length} place(s)) that must NOT be trimmed (cold rebuilds cost CPU; lothsahn, w9544). A hand clean-up worker working under the same rules cannot free warm caches: do NOT file a routine hand clean-up worker unless disk_usage shows dead leftovers outside the daemon's rules; instead report the warm-vs-dead breakdown and ask the machine's owner about adding disk space or lowering concurrent slots.`
     : ` What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).`;
-  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${readAt}, below the soft threshold of ${s.softFreeGB} GB.${action}${overran}${rule}${biggest}${staleLine(s)}`;
+  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${volumeOf(s)}${readAt}, below the soft threshold of ${s.softFreeGB} GB.${action}${overran}${rule}${biggest}${staleLine(s)}`;
 }
 
 /** The stale Unity Libraries, as a sentence (empty without any). */
@@ -2564,7 +2571,7 @@ function staleLine(s: CleanupSummary): string {
 export function describeCleanup(s: CleanupSummary): string {
   // w8603: a cut-off pass and a first step run alone say so, or the portal's clean-up log shows them as finished passes.
   if (s.cutOff) return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}, cut off by a restart): ${s.text ?? 'the pass was cut off before it ended (w5795).'} Removed before then: ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}.`;
-  const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
+  const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${volumeOf(s)}${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
   const temp = s.temp?.length ? ` Temp, apart from the disk: ${s.temp.map((t) => `${t.path} ${t.freeBytes === undefined ? '?' : gb(t.freeBytes)} free of ${t.totalBytes === undefined ? '?' : gb(t.totalBytes)} (${t.ram ? 'RAM, tmpfs' : 'a disk volume of its own'})`).join(', ')}.` : '';
   const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Stale output in dry-run mode, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
