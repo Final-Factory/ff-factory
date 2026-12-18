@@ -13,6 +13,9 @@ import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
 import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, type MainCloneGrant } from './mainCloneGuard.ts';
 import { checkTiming } from './timingGuard.ts';
+import { checkWorkBarsLaunch } from './workBarsGuard.ts';
+import type { BenchRefusalMark } from '../machine/benchLock.ts';
+import type { WorkBars } from '../shared/workSettings.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
 import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
@@ -212,6 +215,17 @@ export function sandboxGuard(opts: {
    */
   crashHeld?: () => CrashHoldMark | undefined;
   /**
+   * w9771: this machine's active work settings (noBuildWork, noLoadTests, noGpuWork; machine/benchLock.ts readWorkBars),
+   * else undefined. On a noGpuWork machine, game players, FFU clients and screen captures are refused; on a noLoadTests
+   * machine, uncapped/frame-rate/timing/load/bench runs are refused (server/workBarsGuard.ts). Absent: not checked.
+   */
+  workBars?: () => WorkBars | undefined;
+  /**
+   * w9771: this worker session's recent refused exclusive bench-lock attempt on this machine (machine/benchLock.ts
+   * readBenchRefusal), else undefined. Once refused, game/FFU/uncapped/load runs cannot run unticketed here. Absent: not checked.
+   */
+  benchRefusal?: () => BenchRefusalMark | undefined;
+  /**
    * w1829: while another worker's timed run keeps this sandbox's editor closed, the refusal for a Unity MCP call into it
    * (machine/benchTurn.ts closedRefusalFor), else undefined. Absent: not checked.
    */
@@ -381,6 +395,8 @@ export function sandboxGuard(opts: {
         (opts.benchBusy ? checkBenchBusyLaunch(cmd, opts.benchBusy) : undefined) ??
         (opts.personBusy ? checkPersonPlayLaunch(cmd, opts.personBusy) : undefined) ??
         (opts.crashHeld ? checkCrashHoldLaunch(cmd, opts.crashHeld) : undefined) ??
+        // w9771: enforce noGpuWork, noLoadTests, and refused exclusive bench-lock guards on direct commands and invoked scripts.
+        (opts.workBars || opts.benchRefusal ? checkWorkBarsLaunch(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, workBars: opts.workBars, benchRefusal: opts.benchRefusal, ownHold: opts.timingHold }) : undefined) ??
         checkRawUnityBatch(cmd, cloneSpellings) ??
         // w3703: no full clone of the game repo (its LFS files and Library copies filled V: and F:); players build in the sandbox.
         checkGameRepoClone(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, gameRepos: opts.gameRepos ?? [], sandboxPath: opts.sandboxPath }) ??

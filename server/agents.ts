@@ -5329,6 +5329,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const at = (this.orchestrators?.now() ?? new Date()).toISOString();
     const next = a.value === 'default' ? rest : { ...rest, [a.setting]: { on: a.value === 'on', why: a.why!.trim(), by, at } };
     mm.update(m.id, { workSettings: Object.keys(next).length ? next : undefined });
+    // w9771: push updated workBars/noTimedRuns to the daemon immediately so its shell guard enforces changes without waiting a minute.
+    mm.pushBenchPrioritiesTo(m.id);
     const now = !!workSettingOf(m.id, a.setting);
     console.log(`[machines] ${m.id} ${a.setting} ${a.value === 'default' ? 'back to its default' : a.value} by ${by}${a.why?.trim() ? `: ${a.why.trim()}` : ''} (was ${was ? 'on' : 'off'}, now ${now ? 'on' : 'off'}; w8509)`);
     if (was && !now) this.orchestrators?.capacityMayHaveFreed(`${m.id}'s ${a.setting} turned off`);

@@ -241,11 +241,38 @@ export function decideTimedPlace(a: TimedPlaceInput): TimedPlaceDecision {
   const os = a.platform === 'win32' ? ' on Windows' : a.platform === 'darwin' ? ' on macOS' : '';
   if (a.exempt === 'approved') return { verdict: 'here', why: `a person approved this worker a longer exclusive turn on ${here?.id ?? 'this computer'} (w3186)` };
   if (a.exempt) return { verdict: 'here', why: 'the nightly times on its own computer (w1832)' };
+  const barOf = (c: Computer | undefined): string | undefined =>
+    !c
+      ? undefined
+      : c.noTimedRuns
+        ? `${c.id} takes no timed runs (${c.noTimedRuns}; w1861)`
+        : c.noGpuWork
+          ? `${c.id} takes no GPU work (${c.noGpuWork}; w8509, w9771)`
+          : c.noLoadTests
+            ? `${c.id} takes no load tests (${c.noLoadTests}; w8509, w9287, w9771)`
+            : c.noBuildWork
+              ? `${c.id} takes no build work (${c.noBuildWork}; w8509)`
+              : undefined;
   if (a.pinned) {
     // w2521: before every other rule, w2055's idle computer and same_machine included: a pin is a hardware need, not a cost.
+    // w9771: except when the pinned machine's work settings bar timed/GPU/load work (noLoadTests, noGpuWork, noBuildWork,
+    // noTimedRuns) — never run there even when the brief names it; measure on a permitted timing machine and scale.
     const id = a.pinned.id;
+    const p = a.places.find((c) => c.id === id) ?? (here?.id === id ? here : undefined);
+    const pinnedBar = barOf(p);
+    if (pinnedBar) {
+      const smallForPin = smallTimedRank(a.places, a.prefs, a.platform, id, a.now, a.waitMs);
+      const allForPin = [...a.places].filter((c) => c.id !== id && !timedEligible(c, a.prefs ?? {}, a.platform)).sort(bySize).map((c) => c.id);
+      const needs = smallForPin.length ? smallForPin.map((c) => c.id) : allForPin;
+      const where = smallForPin.length ? smallForPin.map(sizeText).join(' > ') : needs.length ? needs.join(' > ') : 'a permitted timing machine';
+      return {
+        verdict: 'elsewhere',
+        needs,
+        ...(a.ownLeg ? { ownLeg: a.ownLeg.id } : {}),
+        why: `${pinnedBar}, even though the brief names ${id} (${a.pinned.why}): do not run timed or load work on ${id}. Measure on a permitted timing machine (${where}) instead and scale the numbers for ${id}, labeling scaled numbers as estimates (w9771)`,
+      };
+    }
     if (here?.id === id) return { verdict: 'here', pinned: true, why: `it must run on ${id} (${a.pinned.why}), and this is ${id}` };
-    const p = a.places.find((c) => c.id === id);
     const state = !p ? 'not known to the portal now' : !p.online ? 'offline now' : hasRoom(p) ? 'free now' : `busy now (${p.live} of ${p.maxAgents} agent slot${p.maxAgents === 1 ? '' : 's'} live)`;
     return { verdict: 'elsewhere', needs: [id], pinned: true, ...(a.ownLeg ? { ownLeg: a.ownLeg.id } : {}), why: `it must run on ${id} only (${a.pinned.why}): the leg waits on ${id}, which is ${state}, and starts there by itself when ${id} can take it; it never falls back to another computer, however idle (w2521)` };
   }
@@ -255,11 +282,7 @@ export function decideTimedPlace(a: TimedPlaceInput): TimedPlaceDecision {
   // w4621: the computers a leg was filed for that take no timed runs now (the m3, which runs no game players: w4584 was filed
   // for it before the portal knew) drop out, so the leg never moves toward a computer that cannot run it.
   const filed = a.ownLeg ? ownLegTargets(a.ownLeg.small, a.places) : undefined;
-  const hereNo = here.noTimedRuns
-    ? `${here.id} takes no timed runs (${here.noTimedRuns}; w1861)`
-    : here.noLoadTests
-      ? `${here.id} takes no load tests (${here.noLoadTests}; w8509, w9287)`
-      : undefined;
+  const hereNo = barOf(here);
   if (hereNo && a.ownLeg) {
     const need = filed!.ok.filter((id) => id !== here.id);
     const to = need.length ? need : small.map((c) => c.id);
