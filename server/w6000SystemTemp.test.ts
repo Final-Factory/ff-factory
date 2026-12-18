@@ -182,6 +182,7 @@ const CENSUS: Record<string, [number, string]> = {
   'server/testTmp.ts': [2, 'test kit: a test\'s own folder in the test run\'s TMPDIR, removed when it is done (w6476)'],
   'server/tmpWriteFence.ts': [2, 'the temp-write fence: asks cygpath where Git Bash maps /tmp, and names it in a comment; it writes nothing there (w7771)'],
   'server/testPorts.ts': [1, 'test kit: port lock files in the test run\'s TMPDIR'],
+  'server/workBarsGuard.ts': [3, "w9771: maps Windows Git Bash '/tmp/...' script paths to the session's TMPDIR so the guard can read and inspect them; writes nothing there"],
 };
 
 /**

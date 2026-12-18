@@ -280,7 +280,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w9691 (no bump): `usage_sample` and `usage_history_sync` (daemon to portal, new): 10-minute machine usage samples for
 // portal_logs usage_history / system_status history mode. An older portal has no case for them and drops them; an older daemon
 // never sends them (usage history stays empty until it updates).
-const DECIDED = { protocol: 9, fingerprint: '9b94da77ac302d49' };
+// w9771 (no bump): `workBars?: WorkBars` on `bench_priorities` (portal to daemon, optional): pushes per-machine work bars
+// (noBuildWork, noLoadTests, noGpuWork) to priorities.json so the daemon's guard enforces them locally. An older daemon
+// ignores workBars; an older portal omits it and the daemon leaves work_bars unset.
+const DECIDED = { protocol: 9, fingerprint: 'f8d6c29b3fdeaddd' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
