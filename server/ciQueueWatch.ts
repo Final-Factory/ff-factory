@@ -121,7 +121,7 @@ export class CiQueueWatch {
     const dry = c.queue.mode !== 'on';
     const prev = this.d.ledger.getCiQueue(c.repo);
     const s: CiQueueState = { entries: dry ? [] : [...(prev?.entries ?? [])], counts: { deferred: 0, admitted: 0, merged: 0, conflicts: 0, ...prev?.counts } };
-    const [runs, runners] = await Promise.all([unfinishedRuns(gh, c), (this.d.runners ?? orgRunners)(gh, c.repo.split('/')[0])]);
+    const runs = await unfinishedRuns(gh, c);
     const gate = runs.filter((r) => r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow);
     const waits = this.d.ledger.ciQueueWaits(c.repo);
     // 1. Admitted entries: the merged head is picked up, a run seen started ends the entry, one never seen is dropped.
@@ -158,6 +158,14 @@ export class CiQueueWatch {
       if (e?.conflict) s.entries = s.entries.filter((x) => x !== e);
       cands.push({ ref: w.ref, pr: w.pr, head: w.head, run: q.id, queued: true, request: w.request, ...(w.priority ? { priority: w.priority } : {}), since });
     }
+    // Nothing to order (no wait's gate run queued, nothing held back or admitted): no runner or job reads, the look ends here.
+    if (!cands.length && !s.entries.length) {
+      this.orders.set(c.repo, []);
+      s.lookedAt = iso(now);
+      if (!dry || prev?.lookedAt === undefined || now - Date.parse(prev.lookedAt) > 5 * 60_000) this.d.ledger.putCiQueue(c.repo, s);
+      return;
+    }
+    const runners = await (this.d.runners ?? orgRunners)(gh, c.repo.split('/')[0]);
     // 4. The room: idle pool runners, less the jobs queued for the pool that the queue does not order, less admissions pending.
     const pool = poolOf(runners, c.queue.labels);
     const mine = new Set(cands.filter((x) => x.queued).map((x) => x.run));
