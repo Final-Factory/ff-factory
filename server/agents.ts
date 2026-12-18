@@ -10562,12 +10562,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'system_status',
-          "Load of every computer: this host, the portal's (CPU, RAM, disk free, GPU memory) and each machine (the same, as its daemon reports it; a Mac's GPU shares its RAM, so its line gives how busy the GPU is and the memory pressure), each machine's room for agents and editors (the Capacity block), and the plan usage of every Claude account in use (weekly limit, 5-hour session limit, per-model weekly limits): the host token the agents run on, this host's own login, each Mac's own login, with which agents run on each; and which account each kind of agent runs on (the orchestrators and the dispatcher here: config claudeAccounts; each machine's workers and standing agents: machines.useHostClaudeEnv), with a warning when a role set to this host's login cannot use it. Pass machine, from and/or to (ISO times with zone) to read 10-minute historical usage samples (CPU, RAM, disk free/IO, GPU, thermal, load, top procs, busy CI runners & job ids, agents, Unity, Windows terminals; 14 days kept) instead of live status.",
+          "Live load of portal and machines (CPU, RAM, disk, GPU/pressure), Capacity block, and Claude account plan usage/routing (claudeAccounts, useHostClaudeEnv, host-login warnings). Pass machine, from, to (ISO with zone) and/or limit for 10-min usage history (14d: CPU/RAM/disk IO/GPU/thermal/load/top procs/CI runners/agents/Unity/Windows terminals) instead.",
           {
-            machine: z.string().max(41).optional().describe('History mode: one machine id (e.g. "beast", "lothlaptop"); omit with from/to for all machines.'),
-            from: z.string().max(40).optional().describe('History mode: ISO UTC/zoned start time (e.g. "2026-12-18T00:00:00Z") to correlate with GitHub job timestamps.'),
-            to: z.string().max(40).optional().describe('History mode: ISO UTC/zoned end time (default now).'),
-            limit: z.number().int().min(1).max(2000).optional().describe('History mode: max samples to return (default 200).'),
+            machine: z.string().max(41).optional(),
+            from: z.string().max(40).optional(),
+            to: z.string().max(40).optional(),
+            limit: z.number().int().min(1).max(2000).optional(),
           },
           wrap(async ({ machine, from, to, limit }) => {
             if (machine !== undefined || from !== undefined || to !== undefined) {
