@@ -28,6 +28,9 @@ param(
     [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z]$')][string]$Letter,
     # Optional worker root when it lives outside the Dev Drive (legacy w900 layout). Must be a subfolder, never a drive root or under C:\Users.
     [string]$WorkerRoot = '',
+    # w9801: the worker root sits on its own ReFS/Dev Drive volume that the installer did not make (BEAST's F:\ffw):
+    # exclude the worker root only, never the whole drive, which may hold other things.
+    [switch]$RootOnly,
     [string]$LogFile = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -85,10 +88,18 @@ if ($WorkerRoot) {
     if ($wr -match '^[A-Za-z]:$') {
         throw "Refusing to exclude whole volume as WorkerRoot: $wr"
     }
-    # Only add WorkerRoot if it is not already inside the Dev Drive
-    if (-not $wr.StartsWith($driveRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    if ($RootOnly) {
+        if (-not $wr.StartsWith($driveRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing -RootOnly: WorkerRoot $wr is not on ${Letter}:"
+        }
+        $targets.Clear()
+        $targets.Add($wr)
+    } elseif (-not $wr.StartsWith($driveRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        # Only add WorkerRoot if it is not already inside the Dev Drive
         $targets.Add($wr)
     }
+} elseif ($RootOnly) {
+    throw 'Refusing -RootOnly without -WorkerRoot'
 }
 
 function Query-DevDrive([string]$l) {

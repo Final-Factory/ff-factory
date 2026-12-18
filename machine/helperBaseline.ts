@@ -90,10 +90,13 @@ export interface DevDriveDefenderRecord {
  * program, with the agents' node and ffu-server checked for tailnet only (w5581), and the player slots and the Unity
  * editors for the tailnet and the home network (w6948).
  */
-export function helperBaselineScript(p: HelperPrograms, tmp: string): string {
+export function helperBaselineScript(p: HelperPrograms, tmp: string, root?: string): string {
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
   const defender = `try { $mp = Get-MpPreference -ErrorAction Stop; if ($null -ne $mp.PSObject.Properties['PerformanceModeStatus']) { "defender-perf $($mp.PerformanceModeStatus)" }; $ep = @($mp.ExclusionPath | Where-Object { $_ }); if ($ep.Count) { "defender-excl $($ep -join ';')" } else { 'defender-excl hidden-or-none' } } catch { "defender-unread $($_.Exception.Message -replace '\\s+',' ')" }\n`;
-  return sshd + defender + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity, true);
+  // w9801: the root volume's file system, so a root on its own ReFS drive (BEAST's F:\\ffw) is checked like a Dev Drive.
+  const rootLetter = root ? /^([A-Za-z]):/.exec(root)?.[1] : undefined;
+  const rootFs = rootLetter ? `try { $v = Get-Volume -DriveLetter '${rootLetter}' -ErrorAction Stop; "rootfs $($v.FileSystem)" } catch { 'rootfs unread' }\n` : '';
+  return sshd + defender + rootFs + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity, true);
 }
 
 /** What helperBaselineScript read, or undefined when its output could not be read. */
@@ -105,6 +108,8 @@ export interface HelperRead {
   defenderExcl?: string[] | 'hidden-or-none';
   /** w9743: error message when Get-MpPreference threw unelevated. */
   defenderUnread?: string;
+  /** w9801: the root volume's file system (Get-Volume), when read. */
+  rootFs?: string;
   /** Programs read with an allow rule ("ok <path>"). A program on neither list was not read, and is never taken as ok. */
   ok: string[];
   missing: string[];
@@ -135,6 +140,7 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const dp = /^defender-perf (\d+)/m.exec(joined);
   const de = /^defender-excl (.+)$/m.exec(joined);
   const du = /^defender-unread (.+)$/m.exec(joined);
+  const rf = /^rootfs (\S+)$/m.exec(joined);
   const defenderExcl = de ? (de[1] === 'hidden-or-none' ? 'hidden-or-none' as const : de[1].split(';').map((x) => x.trim().replace(/\\+$/, '').toLowerCase()).filter(Boolean)) : undefined;
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
   // Only a running service counts (w6913 review): the installer's own test is that an sshd answers (worker.ts sshdAnswers),
@@ -144,6 +150,7 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
     ...(dp ? { defenderPerf: Number(dp[1]) } : {}),
     ...(defenderExcl !== undefined ? { defenderExcl } : {}),
     ...(du ? { defenderUnread: du[1] } : {}),
+    ...(rf && rf[1] !== 'unread' ? { rootFs: rf[1] } : {}),
     ok, missing: seen.missing, blocked: seen.blocked, absent: seen.absent, wide: seen.wide, public: seen.public, half: seen.half, prompts: parsePromptRules(out), addressesRead: seen.from.filter((f) => !/ unread: /.test(f)), addressesFailed: seen.from.filter((f) => / unread: /.test(f)), stale: seen.stale,
   };
 }
@@ -181,7 +188,9 @@ export function devDriveDefenderFlag(devDriveLetter: string | undefined, record:
     if (!record.excluded) return 'exclusion missing';
     if (record.devDrive && !record.trusted) return 'untrusted';
     if (!record.performanceMode) return 'performance mode off';
-    if (Array.isArray(read?.defenderExcl) && !read.defenderExcl.includes(`${letter.toLowerCase()}:`)) return 'exclusion missing';
+    // The paths defender.ps1 excluded (the drive, or the worker root alone: w9801), read live when visible unelevated.
+    const want = (Array.isArray(record.paths) && record.paths.length ? record.paths : [`${letter}:`]).map((x) => String(x).replace(/\\+$/, '').toLowerCase());
+    if (Array.isArray(read?.defenderExcl) && want.some((w) => !(read.defenderExcl as string[]).includes(w))) return 'exclusion missing';
     return record.devDrive ? 'ok (excluded, performance mode on, trusted)' : 'ok (excluded, performance mode on, plain ReFS)';
   }
   return 'missing';
@@ -560,7 +569,7 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
 export async function readHelperBaseline(o: { root: string; pairs: number; key: boolean; ps: (script: string) => Promise<string>; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; where?: EditorWhere; env?: NodeJS.ProcessEnv; read?: (f: string) => string; devDriveLetter?: string; defenderRecord?: DevDriveDefenderRecord }): Promise<Record<string, string>> {
   if ((o.platform ?? process.platform) !== 'win32') return {};
   const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env, o.where ?? editorWhere(path.join(o.root, 'daemon'), o.read)));
-  const out = await o.ps(helperBaselineScript(p, path.join(o.root, 'tmp'))).catch(() => '');
+  const out = await o.ps(helperBaselineScript(p, path.join(o.root, 'tmp'), o.root)).catch(() => '');
   const parsed = parseHelperBaseline(out);
   let devDriveLetter = o.devDriveLetter;
   let defenderRecord = o.defenderRecord;
@@ -573,6 +582,11 @@ export async function readHelperBaseline(o: { root: string; pairs: number; key: 
     } catch {
       // no root.json or unreadable
     }
+  }
+  // w9801: no installer Dev Drive, but the root's own volume is ReFS (BEAST's F:\\ffw): that drive is the one to check.
+  if (!o.suffix && devDriveLetter === undefined) {
+    const rl = /^([A-Za-z]):/.exec(o.root)?.[1];
+    if (rl && rl.toUpperCase() !== 'C' && (/^refs$/i.test(parsed?.rootFs ?? '') || defenderRecord?.letter?.toUpperCase() === rl.toUpperCase())) devDriveLetter = rl.toUpperCase();
   }
   const defenderFlag = o.suffix ? undefined : devDriveDefenderFlag(devDriveLetter, defenderRecord, parsed);
   const flags = helperFlags(p, parsed, o.key, o.suffix ? undefined : slotFileState(winSlotConfig(o.env), o.root, o.pairs, o.read), defenderFlag);

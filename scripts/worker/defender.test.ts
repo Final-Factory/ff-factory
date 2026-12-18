@@ -7,7 +7,7 @@ import test from 'node:test';
 import { checkSteps, type CheckContext } from './elevatedCheck.ts';
 import { ELEVATED_CODE } from './elevatedRoute.ts';
 import { helperHealDecision } from './helperAsks.ts';
-import { defenderArgs, parseDefenderOutput } from './worker.ts';
+import { defenderArgs, defenderTarget, parseDefenderOutput } from './worker.ts';
 import {
   devDriveDefenderFlag,
   devDriveDefenderLine,
@@ -236,4 +236,39 @@ test('w9743: readHelperBaseline reads root.json devDrive + devDriveDefender and 
   const p = helperPrograms('V:\\ffw', 1, []);
   const fWithMissing = helperFlags(p, parseHelperBaseline(await psOk()), true, 'ok', 'missing');
   assert.match(helperBaselineLine('win32', fWithMissing) ?? '', /devDriveDefender missing/);
+});
+
+test('w9801: defenderTarget takes the installer Dev Drive whole, and a root on its own ReFS drive (BEAST F:\\ffw) as root-only', () => {
+  assert.deepEqual(defenderTarget('v', 'D:\\work\\ffw', 'NTFS'), { letter: 'V', rootOnly: false });
+  assert.deepEqual(defenderTarget(undefined, 'F:\\ffw', 'ReFS'), { letter: 'F', rootOnly: true });
+  assert.equal(defenderTarget(undefined, 'D:\\work\\ffw', 'NTFS'), undefined, 'no Dev Drive, root on NTFS: nothing to configure');
+  assert.equal(defenderTarget(undefined, 'C:\\ffw', 'ReFS'), undefined, 'never the system drive');
+  assert.equal(defenderTarget(undefined, 'E:\\ffw', 'ReFS', 'E:'), undefined, 'never a non-C system drive');
+  assert.equal(defenderTarget('C', 'C:\\ffw', 'NTFS'), undefined);
+});
+
+test('w9801: defenderArgs -RootOnly passes the worker root and checkSteps accepts it only on the named drive', () => {
+  const ctx: CheckContext = { ...WIN_CTX, root: 'F:\\ffw', defenderScript: 'F:\\ffw\\daemon\\src\\scripts\\worker\\defender.ps1' };
+  const ps = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ctx.defenderScript!];
+  const args = defenderArgs('ensure', 'f', 'F:\\ffw', true);
+  const i = args.indexOf('-WorkerRoot');
+  assert.ok(i >= 0 && args[i + 1] === 'F:\\ffw' && args.includes('-RootOnly'));
+  assert.deepEqual(checkSteps([{ kind: 'defender', args: [...ps, '-Action', 'ensure', '-Letter', 'F', '-WorkerRoot', 'F:\\ffw', '-RootOnly'] }], ctx), []);
+  assert.match(checkSteps([{ kind: 'defender', args: [...ps, '-Action', 'ensure', '-Letter', 'F', '-RootOnly'] }], ctx).join(' '), /-RootOnly needs -WorkerRoot/);
+  assert.match(checkSteps([{ kind: 'defender', args: [...ps, '-Action', 'ensure', '-Letter', 'G', '-WorkerRoot', 'F:\\ffw', '-RootOnly'] }], ctx).join(' '), /is not on G:/);
+});
+
+test('w9801: readHelperBaseline checks a root on its own ReFS drive (no root.json devDrive) instead of saying no Dev Drive', async () => {
+  const slot = JSON.stringify({ root: path.win32.join('F:\\ffw', 'players'), count: 1 });
+  const ps = (excl: string) => async () => `sshd none\r\ndefender-perf 1\r\ndefender-excl ${excl}\r\nrootfs ReFS\r\nread apps=0 addrs=0 inbound=0\r\nstale=0`;
+  const unconfigured = await readHelperBaseline({ root: 'F:\\ffw', pairs: 1, key: true, platform: 'win32', unity: [], ps: ps('hidden-or-none'), read: (f) => (f.endsWith('root.json') ? '{}' : slot) });
+  assert.equal(unconfigured['install.devDriveDefender'], 'missing');
+  const rec = { letter: 'F', paths: ['F:\\ffw'], devDrive: true, trusted: true, performanceMode: true, excluded: true, defenderAvailable: true, checkedAt: '2026-12-18T15:00:00Z' };
+  const rootJson = JSON.stringify({ devDriveDefender: rec });
+  const ok = await readHelperBaseline({ root: 'F:\\ffw', pairs: 1, key: true, platform: 'win32', unity: [], ps: ps('F:\\ffw;D:\\other'), read: (f) => (f.endsWith('root.json') ? rootJson : slot) });
+  assert.equal(ok['install.devDriveDefender'], 'ok (excluded, performance mode on, trusted)');
+  const gone = await readHelperBaseline({ root: 'F:\\ffw', pairs: 1, key: true, platform: 'win32', unity: [], ps: ps('F:\\other'), read: (f) => (f.endsWith('root.json') ? rootJson : slot) });
+  assert.equal(gone['install.devDriveDefender'], 'exclusion missing');
+  const ntfs = await readHelperBaseline({ root: 'D:\\work\\ffw', pairs: 1, key: true, platform: 'win32', unity: [], ps: async () => 'sshd none\r\nrootfs NTFS\r\nread apps=0 addrs=0 inbound=0\r\nstale=0', read: (f) => (f.endsWith('root.json') ? '{}' : slot) });
+  assert.equal(ntfs['install.devDriveDefender'], 'ok (no Dev Drive)');
 });

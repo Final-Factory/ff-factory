@@ -2219,11 +2219,27 @@ export function firewallArgs(action: 'add' | 'remove', l: Layout, slots: number,
 export type { ElevatedStep } from './elevatedCheck.ts';
 
 /** defender.ps1's arguments (w9743): Dev Drive trust, performance mode, and scoped Dev Drive exclusion (never C:). */
-export function defenderArgs(action: 'ensure' | 'status' | 'remove', letter: string, workerRoot?: string): string[] {
+export function defenderArgs(action: 'ensure' | 'status' | 'remove', letter: string, workerRoot?: string, rootOnly = false): string[] {
   const script = path.join(SRC, 'scripts', 'worker', 'defender.ps1');
   const l = letter.toUpperCase();
+  if (rootOnly && workerRoot) return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action, '-Letter', l, '-WorkerRoot', windowsPathForm(workerRoot), '-RootOnly'];
   const wr = workerRoot && !windowsPathForm(workerRoot).toUpperCase().startsWith(`${l}:\\`) ? ['-WorkerRoot', windowsPathForm(workerRoot)] : [];
   return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action, '-Letter', l, ...wr];
+}
+
+/**
+ * w9743/w9801: which drive defender.ps1 configures, and whether it excludes only the worker root. The installer's own Dev
+ * Drive (root.json devDrive) is excluded whole; a root that sits on its own ReFS volume the installer did not make
+ * (BEAST's F:\\ffw) gets the drive's trust and performance mode but an exclusion of the worker root only, since that
+ * drive may hold other things. Never C: or the system drive. undefined: no Dev Drive to configure.
+ */
+export function defenderTarget(devDriveLetter: string | undefined, root: string, rootFileSystem: string | undefined, systemDrive = 'C'): { letter: string; rootOnly: boolean } | undefined {
+  const sys = (systemDrive || 'C').slice(0, 1).toUpperCase();
+  const ok = (l: string | undefined): l is string => !!l && /^[A-Za-z]$/.test(l) && l.toUpperCase() !== 'C' && l.toUpperCase() !== sys;
+  if (ok(devDriveLetter)) return { letter: devDriveLetter.toUpperCase(), rootOnly: false };
+  const rootLetter = /^([A-Za-z]):[\\/]/.exec(windowsPathForm(root))?.[1];
+  if (/^refs$/i.test(rootFileSystem ?? '') && ok(rootLetter)) return { letter: rootLetter.toUpperCase(), rootOnly: true };
+  return undefined;
 }
 
 /** Parse defender.ps1's trailing `FFW-DEFENDER {json}` line into a DevDriveDefenderRecord (w9743). */
@@ -2739,9 +2755,10 @@ async function installLocked(o: InstallOptions, from = SRC, phase: 'all' | 'prep
   else if (isWin && o.firewall) steps.unshift({ kind: 'firewall', args: firewallArgs('add', l, o.maxSandboxes, editors, o.firewallSuffix) });
   else if (isWin) say('Skipped the firewall rules (--no-firewall): players will prompt on first start.');
   // w9743: Windows Dev Drive Defender performance mode, trust, and scoped Dev Drive path exclusion, in the same one prompt.
-  const devDriveLetter = m.devDrive?.letter && /^[A-Za-z]$/.test(m.devDrive.letter) && m.devDrive.letter.toUpperCase() !== 'C' ? m.devDrive.letter.toUpperCase() : undefined;
-  const wantDefender = isWin && o.defender !== false && !o.firewallSuffix && !!devDriveLetter;
-  if (wantDefender) steps.push({ kind: 'defender', args: defenderArgs('ensure', devDriveLetter!, l.root) });
+  // w9801: a root on its own ReFS volume (BEAST's F:\\ffw) is configured too, its exclusion the worker root only.
+  const defTarget = defenderTarget(m.devDrive?.letter, l.root, f.rootFileSystem, process.env.SystemDrive);
+  const wantDefender = isWin && o.defender !== false && !o.firewallSuffix && !!defTarget;
+  if (wantDefender) steps.push({ kind: 'defender', args: defenderArgs('ensure', defTarget!.letter, l.root, defTarget!.rootOnly) });
   else if (isWin && o.defender === false) say('Skipped Dev Drive Defender configuration (--no-defender).');
   // w8275 (warn only): the Windows-prompt rules on finalfactory.exe and Unity.exe copies, listed for lothsahn's review.
   if (isWin && o.firewall) {
@@ -5272,7 +5289,8 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   if (isWin && (m.devDriveDefender || m.outside.some((x) => x.kind === 'defender-devdrive'))) {
     const defLetter = m.devDriveDefender?.letter ?? m.devDrive?.letter;
     if (defLetter && /^[A-Za-z]$/.test(defLetter) && defLetter.toUpperCase() !== 'C') {
-      steps.push({ kind: 'defender', args: defenderArgs('remove', defLetter, l.root) });
+      // w9801: no installer Dev Drive means the exclusion was the worker root only (defenderTarget's rootOnly).
+      steps.push({ kind: 'defender', args: defenderArgs('remove', defLetter, l.root, !m.devDrive?.letter) });
     }
   }
   for (const k of m.outside.filter((x) => x.kind === 'authorized-key' && !x.existed && x.note)) {
