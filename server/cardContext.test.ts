@@ -13,6 +13,7 @@ import {
   clarityProblem,
   optionCostProblem,
   plainWords,
+  pointerQuestionProblem,
   unpublishedMediaProblem,
   visualCueProblem,
 } from '../shared/cardContext.ts';
@@ -540,4 +541,26 @@ test('w9238: cardQualityStats computes click, typed, and ask-back rates', () => 
     askedBack: 2,
     askBackRate: 0.5,
   });
+});
+
+test('w9238 (w9675): refuses status lines and pointers to questions shown elsewhere', () => {
+  const w9675StatusLine = 'w9675: still open: waiting on lothsahn to answer the three questions on the card about loosening FFU\'s PR checks';
+  assert.ok(pointerQuestionProblem(w9675StatusLine), 'today\'s w9675 status line must be refused');
+  assert.ok(pointerQuestionProblem('See the card for the three options on loosening checks.'), '"see the card" pointer must be refused');
+  assert.ok(pointerQuestionProblem('Please answer the three questions shown above.'), 'pointer to questions above must be refused');
+  assert.ok(pointerQuestionProblem('Waiting on lothsahn to answer the questions in my report.'), 'status line pointer must be refused');
+  assert.equal(pointerQuestionProblem('Should FFU skip the re-run after a clean merge of main?'), undefined, 'real question passes');
+  assert.equal(pointerQuestionProblem('Have you rebooted the m3 and logged in?'), undefined, 'real action question passes');
+
+  // Also enforced via cardReviewProblem (ask_person, waiting_on_person, decide_work ask).
+  const badCard = [
+    {
+      question: w9675StatusLine,
+      options: [
+        { label: 'Keep every check', description: 'No checks are loosened; nothing changes.' },
+        { label: 'Loosen checks', description: 'Applies the loosening options from the report.' },
+      ],
+    },
+  ];
+  assert.match(cardReviewProblem(badCard) ?? '', /status line or points to questions shown somewhere else/i);
 });

@@ -2071,3 +2071,78 @@ test('w9197: answers_question routes cleanly to the waiting worker on a 2-worker
   assert.equal(wakeOf(agents, wB), undefined, 'wB was not woken');
   agents.cancelWake(wA);
 });
+
+test('w9238 (w9675): follow-up turn ending with a status line never overwrites a worker\'s declared card, and worker cards get pointer + critic checks', async (t) => {
+  const { store, machines, sessions, o, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const loth = chat(LOTH).info;
+  await call(loth, 'request_work', { title: 'Make the FFU PR CI gate 3x faster', brief: 'Measure where the time goes and ship wins.' });
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: Make the FFU PR CI gate 3x faster', work_id: 'w1' });
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  const info = store.sessions.get(id)!;
+  await firstTurn(info);
+  const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
+
+  // 1. Worker waiting_on_person refuses today's w9675 status line / "questions on the card" pointer.
+  const w9675Line = "w1: still open: waiting on lothsahn to answer the three questions on the card about loosening FFU's PR checks";
+  await assert.rejects(
+    h.waiting_on_person!({ who: 'Lothsahn', what: w9675Line, about: ABOUT, request: 'w1' }),
+    /status line or points to questions shown somewhere else/i,
+  );
+
+  // 2. Worker waiting_on_person runs the same reader-critic pass as ask_person before recording.
+  const { CardCritic } = await import('./cardCritic.ts');
+  let criticCalls = 0;
+  o.cardCritic = new CardCritic(async () => {
+    criticCalls++;
+    return criticCalls === 1 ? '{"ok":false,"reason":"Missing what happens on option 2."}' : '{"ok":true}';
+  });
+  const questions = [
+    {
+      question: 'Should FFU reuse an earlier green check after a clean merge of main?',
+      options: [
+        { label: 'No, always re-run', description: 'Keeps full check coverage; no time saved.', recommended: true },
+        { label: 'Yes, reuse green', description: 'Skips 12 of 58 repeat runs (measured), but misses merge conflicts.' },
+      ],
+    },
+    {
+      question: 'Should FFU run the determinism check only on main?',
+      options: [
+        { label: 'No, keep it on pull requests', description: 'Catches determinism breaks before merge; no time saved.', recommended: true },
+        { label: 'Yes, main only', description: 'Cuts test step from ~250 s to ~100 s (measured), risk of red main.' },
+      ],
+    },
+    {
+      question: 'Should FFBox run 3 server tests at once instead of 2?',
+      options: [
+        { label: 'No, keep 2 at once', description: 'Keeps server tests stable; no time saved.', recommended: true },
+        { label: 'Yes, allow 3 at once', description: 'Saves ~30 s (estimate) on some runs, higher flake risk.' },
+      ],
+    },
+  ];
+  await assert.rejects(
+    h.waiting_on_person!({ who: 'Lothsahn', what: 'pick which loosening options to adopt', what_changed: ABOUT, questions, request: 'w1' }),
+    /Card review check failed \(w9238\): Missing what happens on option 2/,
+  );
+  assert.equal(info.waitingOn, undefined, 'refused by critic: nothing recorded');
+
+  // Second attempt passes the critic and records the 3 structured questions.
+  await h.waiting_on_person!({ who: 'Lothsahn', what: 'pick which loosening options to adopt', what_changed: ABOUT, questions, request: 'w1' });
+  assert.equal(store.sessions.get(id)!.waitingOn?.asks?.length, 3);
+  sessions.events.emit('turnEnd', sessions.get(id), w9675Line);
+  await until('Lothsahn receives declared [needs you]', () => heard(loth.id, '[needs you]').length === 1);
+  const firstRecord = store.work.get('w1')!.needsYou!;
+  assert.equal(firstRecord.kind, 'declared');
+  assert.equal(firstRecord.asks?.length, 3);
+
+  // 3. Reproduce w9675: a system wake-up (like [follow-up filed]) clears waitingOn, and the worker ends its next
+  // turn with the status line pointing at "the three questions on the card" without re-declaring waiting_on_person.
+  // The portal MUST keep the declared 3-question card intact and NOT overwrite it with a bare report status line.
+  delete info.waitingOn;
+  store.putSession(info);
+  sessions.events.emit('turnEnd', sessions.get(id), `The follow-up is filed.\n\n${w9675Line}`);
+  await new Promise((r) => setTimeout(r, 150));
+  const afterRecord = store.work.get('w1')!.needsYou!;
+  assert.equal(afterRecord.kind, 'declared', 'declared card must not be overwritten by report status line');
+  assert.equal(afterRecord.asks?.length, 3, 'all 3 structured questions and options stay intact');
+  assert.equal(heard(loth.id, '[needs you]').length, 1, 'no second bogus [needs you] sent');
+});

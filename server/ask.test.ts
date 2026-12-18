@@ -284,8 +284,8 @@ test('w1397: the brief tells the orchestrator to ask every question this way, an
   const env = setup(t);
   const ben = env.o.personalFor(BEN);
   const prompt = (env.agents.orchestratorOptions(ben.info) as { systemPrompt: { append: string } }).systemPrompt.append;
-  assert.match(prompt, /Ask every question to Ben with ask_person/);
-  assert.match(prompt, /one recommended option/);
+  assert.match(prompt, /Ask (?:every question to )?Ben with ask_person/);
+  assert.match(prompt, /one recommended (?:option|pick)/);
   assert.ok(prompt.includes('never copy it with ask_person (w6813)'), 'w6813: a [needs you] that lists its answers is its own card');
   assert.ok(prompt.includes('or on a blocked request, with ask_person;'));
 });
@@ -532,7 +532,7 @@ test('w1602: the brief tells the orchestrator a visual question carries its prev
   const env = setup(t);
   const ben = env.o.personalFor(BEN);
   const prompt = (env.agents.orchestratorOptions(ben.info) as { systemPrompt: { append: string } }).systemPrompt.append;
-  assert.match(prompt, /A visual question carries its stills and clips in it as/);
+  assert.match(prompt, /Visual: stills \(.*\/srv\/fff\/review\/.*no_previews/);
 });
 
 test('w1602: a refused call is no question: its click is refused too, whatever its card shows', async (t) => {

@@ -93,7 +93,7 @@ import {
   type CrossChatSnapshot,
   type CrossChatTimer,
 } from '../shared/crossChatAsk.ts';
-import { aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem } from '../shared/cardContext.ts';
+import { aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import type { CardCritic } from './cardCritic.ts';
 import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, REPLY_MARK, replyText, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
 import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
@@ -1526,6 +1526,17 @@ export class Orchestrators {
    */
   private placeNeedsYou(w: WorkItem, wait: NeedsYouWait, opts: { also?: readonly WorkItem[]; digest?: boolean; at?: string; told?: string }): { r: WorkNeedsYou; to: Requester[] } | undefined {
     if (!isOpen(w) || alreadySent(w, wait.key)) return undefined;
+    // w9238 (w9675): never let a bare report status line overwrite an unanswered declared card with structured options
+    // from the same worker (e.g. when a system notice cleared waitingOn and the worker restated its status line).
+    if (
+      wait.kind === 'report' &&
+      w.needsYou &&
+      !w.needsYou.answered &&
+      w.needsYou.worker === wait.worker &&
+      (w.needsYou.asks?.length || (w.needsYou.kind === 'declared' && pointerQuestionProblem(wait.question)))
+    ) {
+      return undefined;
+    }
     const to = whoOf(wait.names, this.d.identity.list(), wait.kind === 'question' ? questionFor(w) : w.requesters);
     const at = opts.at ?? this.now().toISOString();
     const carriers = this.carriers(w, wait);

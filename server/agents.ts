@@ -155,7 +155,7 @@ import { quietChatOn } from '../shared/quietTurns.ts';
 import { WAIT_LINE_CHARS, summaryBrief, summaryText, waitSummary } from '../shared/waitSummary.ts';
 import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
-import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem } from '../shared/cardContext.ts';
+import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
 import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
@@ -2332,8 +2332,14 @@ export class Agents {
     }
     // w1868: what the request is and what happens after the answer, as the card says them. A daemon older than w1868 has
     // neither in its tool: the card derives them from the request.
-    const about = typeof a.about === 'string' ? a.about.replace(/\s+/g, ' ').trim().slice(0, WAIT_LINE_CHARS) : '';
+    const about = (typeof a.about === 'string' && a.about.trim() ? a.about : typeof a.what_changed === 'string' ? a.what_changed : '').replace(/\s+/g, ' ').trim().slice(0, WAIT_LINE_CHARS);
     const after = typeof a.after === 'string' ? a.after.replace(/\s+/g, ' ').trim().slice(0, WAIT_LINE_CHARS) : '';
+    const ptrWhat = pointerQuestionProblem(what, 'what');
+    if (ptrWhat) {
+      if (request) this.orchestrators.noteOnRequest(request, `waiting_on_person from worker ${sessionId.slice(0, 8)} refused (w9238): ${clip(ptrWhat, 160)}`);
+      console.log(`waiting_on_person refused (w9238) for worker ${sessionId.slice(0, 8)}: ${ptrWhat.slice(0, 160)}`);
+      throw new Error(`${ptrWhat} Nothing was recorded: call waiting_on_person again with the real question and options.`);
+    }
     // w1871: a still or clip on the worker's own machine shows on no card once it moves on: its published copy, or refused.
     const local = checked?.asks
       .flatMap((x) => [x.question, ...x.options.map((o) => o.description)])
@@ -12170,6 +12176,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             throw new Error(forkAsk);
           }
           const reviewRoot = reviewRootOf(this.cfg);
+          const ptrQ = a.action === 'ask' && typeof a.note === 'string' ? pointerQuestionProblem(a.note, 'note') : undefined;
+          if (ptrQ) throw new Error(`${ptrQ} Call decide_work ask again with the real question and options.`);
           const clarity = checked && 'asks' in checked ? cardClarityProblem(checked.asks) : undefined;
           if (clarity) throw new Error(`${clarity} Call decide_work ask again with plain, short words.`);
           // w2478: a question about a request with review stills or clips shows one of them, or says why none applies.
@@ -12314,6 +12322,17 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         .find((x) => x.p || (l.state === 'waiting' && asksAPerson(report(x.s))));
       if (!said) continue;
       const line = said.p?.line ?? reportTail((report(said.s) ?? '').trim(), 600);
+      // w9238 (w9675): a worker's later turn (e.g. woken by [follow-up filed], which clears waitingOn) may end with a
+      // status line like "w9675: still open: waiting on lothsahn to answer the three questions on the card...". Never
+      // emit a bare report wait that would overwrite an already-open declared card with structured questions/options.
+      if (
+        w.needsYou &&
+        !w.needsYou.answered &&
+        w.needsYou.worker === said.s.id &&
+        (w.needsYou.asks?.length || (w.needsYou.kind === 'declared' && pointerQuestionProblem(line)))
+      ) {
+        continue;
+      }
       // w9032: one spelling per person ("ben" from a standing agent's request, "Ben" from a worker's line).
       const names = [...new Set((said.p?.who ? [said.p.who] : l.state === 'waiting' && l.waitsOn?.length ? l.waitsOn : w.requesters.map((r) => r.displayName)).map((n) => canonicalPerson(n, this.identity.list(), [w.requestedBy, ...w.requesters])))];
       // When it was said (w1812): the turn that just ended is now; a kept report is its own time.

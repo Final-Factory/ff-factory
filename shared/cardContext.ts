@@ -411,17 +411,40 @@ export function optionCostProblem(
   return undefined;
 }
 
+const STATUS_LINE_QUESTION_RE = /^\s*w\d+\s*:\s*still\s+open\b|\bstill\s+open\s*:\s*waiting\s+on\b|^\s*waiting\s+on\s+\w+\s+to\s+answer\b/i;
+const POINTER_QUESTION_RE =
+  /\b(?:the\s+)?(?:(?:two|three|four|five|six|\d+)\s+)?questions?\s+on\s+(?:the|your|that|this|another)\s+card\b|\b(?:see|check|read|open|answer(?:\s+on)?|refer\s+to)\s+(?:the|your|that|another)\s+(?:other\s+|waiting\s+)?card\b|\b(?:the\s+)?questions?\s+(?:shown|listed|asked|given|posted)\s+(?:elsewhere|somewhere\s+else|above|below|in\s+(?:chat|the\s+chat|the\s+report|my\s+report|the\s+card|another\s+card))\b|\b(?:answer|reply\s+to)\s+(?:the\s+)?(?:(?:two|three|four|five|six|\d+)\s+)?(?:above|below|earlier|previous)\s+questions?\b|\bwaiting\s+on\s+\w+\s+to\s+answer\s+(?:the\s+)?(?:(?:two|three|four|five|six|\d+)\s+)?questions?\b/i;
+
+/**
+ * Refuse a "question" that is a worker status line ("w9675: still open: waiting on lothsahn to answer...") or points at
+ * questions shown somewhere else ("the three questions on the card", "see the card", "answer the questions above") (w9238).
+ */
+export function pointerQuestionProblem(text: string, where = 'question'): string | undefined {
+  const words = splitMedia(text ?? '').text.replace(/\s+/g, ' ').trim();
+  if (!words) return undefined;
+  if (STATUS_LINE_QUESTION_RE.test(words) || POINTER_QUESTION_RE.test(words)) {
+    return `${where}: "${words.slice(0, 120)}" is a status line or points to questions shown somewhere else instead of asking the actual question (w9238). Put the real question and its 2-4 options directly on the card.`;
+  }
+  return undefined;
+}
+
 /**
  * Combined review-card check (w9238):
- * 1. Every still/clip must be a published portal path, never a worker's local machine path.
- * 2. One decision per card (refuses bundled decisions).
- * 3. Cards with stills carry per-still captions saying what to look at and which side is which.
- * 4. Visual-review / trade-off cards state each option's cost/saving/impact (or "not measured" / "no change").
+ * 1. Never a status line or a "see the card" pointer to questions shown elsewhere.
+ * 2. Every still/clip must be a published portal path, never a worker's local machine path.
+ * 3. One decision per card (refuses bundled decisions).
+ * 4. Cards with stills carry per-still captions saying what to look at and which side is which.
+ * 5. Visual-review / trade-off cards state each option's cost/saving/impact (or "not measured" / "no change").
  */
 export function cardReviewProblem(
   asks: readonly { question: string; options: readonly { label: string; description?: string }[] }[],
   opts: { about?: string; reviewRoot?: string } = {},
 ): string | undefined {
+  for (const [qi, a] of asks.entries()) {
+    const qName = asks.length > 1 ? `question ${qi + 1}` : 'question';
+    const ptr = pointerQuestionProblem(a.question, qName);
+    if (ptr) return ptr;
+  }
   return (
     unpublishedMediaProblem(asks, opts) ??
     bundledDecisionProblem(asks) ??
