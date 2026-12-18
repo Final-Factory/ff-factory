@@ -2,7 +2,8 @@
 // queued jobs to its self-hosted runners first come, first served: on 2026-12-17 ffu#2686, a frantic CI fix, waited about
 // 30 minutes behind some 40 normal PR gate runs. FF Factory now decides when each of its own PR gate runs starts:
 //
-// - Only about as many gate runs as there are idle matching runners, plus a buffer of QUEUE_BUFFER jobs, sit in GitHub's
+// - Only about as many gate runs as there are idle matching runners, plus a buffer of QUEUE_BUFFER jobs (and never fewer
+//   than QUEUE_FLOOR runs, so the queue's top runs are never starved by other people's queued jobs), sit in GitHub's
 //   queue at once. A queued run past that is cancelled; a queued run holds no runner, so nothing ran is lost. It is
 //   "held back": its worker's CI wait reads "held back in FF Factory's CI queue" instead of "cancelled" and does not wake.
 // - A held-back run is admitted as runners free up, highest request priority first (frantic > urgent > high > normal >
@@ -25,6 +26,14 @@ import type { ActionsRunner } from './repoCi.ts';
 
 /** Queued jobs past the idle runners kept in GitHub's queue, so a runner that frees takes the next at once. */
 export const QUEUE_BUFFER = 1;
+/**
+ * The places that stay in or join GitHub's queue however busy the pool is. Live on 2026-12-18 (09:04Z to 13:08Z) the room
+ * alone admitted 1 of 17 held-back ffu runs and 0 of 5 FinalFactory runs (3 of them frantic): GitHub hands a freed runner
+ * to the oldest queued job, and the jobs of runs the queue does not order (FFBox, schedules) were always queued, so the
+ * room stayed 0 and the queue's own runs starved behind them. With this floor the queue's top runs always wait in GitHub's
+ * queue beside the others; the throttle still keeps the rest out of it.
+ */
+export const QUEUE_FLOOR = 2;
 /** Every this many admissions one goes to the oldest waiter, whatever its priority (anti-starvation). */
 export const ADMIT_OLDEST_EVERY = 4;
 /** An admitted run not seen yet counts against the runners this long (a re-run or a merge push takes seconds). */
@@ -111,16 +120,16 @@ export interface QueuePlan {
 /**
  * What to do this look. `idle`: idle runners of the gate's pool; `otherQueued`: jobs queued for that pool the queue does
  * not hold back (other PRs, the trunk, releases); `pending`: admitted runs not seen yet; `jobs`: a gate run's jobs.
- * The first `room` places stay in or join GitHub's queue; a queued run past them (and one place more, so a run that
+ * The first `room` places (at least QUEUE_FLOOR) stay in or join GitHub's queue; a queued run past them (and one place more, so a run that
  * would start next is not cancelled and started again) is held back. While `paused` (a hold that stops every admission),
  * nothing is admitted or cancelled: the hold cancels what it holds.
  */
-export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean }): QueuePlan {
+export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQueued: number; pending: number; jobs: number; admittedSoFar?: number; paused?: boolean; floor?: number }): QueuePlan {
   const order = queueOrder(o.cands, o.admittedSoFar ?? 0);
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
   if (o.paused) return { room, order, cancel: [], admit: [] };
   const admitted = order.filter((c) => c.admitted).length;
-  const places = Math.max(room, admitted);
+  const places = Math.max(room, o.floor ?? QUEUE_FLOOR, admitted);
   const admit = order.slice(0, places).filter((c) => !c.queued && !c.admitted);
   const cancel = order.slice(places + 1).filter((c) => c.queued && !c.admitted);
   return { room, order, cancel, admit };

@@ -39,6 +39,8 @@ export interface CiQueueWatchDeps {
   log?: (line: string) => void;
   /** The org's runners (default: read through the repo's gh). */
   runners?: (gh: Runner, org: string) => Promise<ActionsRunner[]>;
+  /** The places always kept in GitHub's queue (default QUEUE_FLOOR; tests of the room alone set 0). */
+  floor?: number;
 }
 
 const iso = (t: number) => new Date(t).toISOString();
@@ -172,7 +174,7 @@ export class CiQueueWatch {
     const otherQueued = await this.otherQueued(gh, c, runs.filter((r) => !mine.has(r.id)), runners);
     const pending = s.entries.filter((e) => e.admittedAt && !cands.some((x) => x.ref === e.ref && x.queued)).length * c.queue.jobs;
     const paused = this.d.ledger.ciQueuePaused(c.repo);
-    const plan = queuePlan({ cands, idle: pool.idle, otherQueued, pending, jobs: c.queue.jobs, admittedSoFar: s.counts!.admitted, paused });
+    const plan = queuePlan({ cands, idle: pool.idle, otherQueued, pending, jobs: c.queue.jobs, admittedSoFar: s.counts!.admitted, paused, floor: this.d.floor });
     this.orders.set(c.repo, plan.order);
     const tag = dry ? 'dry: would ' : '';
     // 5. Hold back.
