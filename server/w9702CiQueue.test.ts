@@ -15,7 +15,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, QUEUE_STALE_MS, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { ADMIT_OLDEST_EVERY, QUEUE_FLOOR, QUEUE_STALE_MS, heldBackText, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
 import { repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import type { Runner } from './githubTokens.ts';
@@ -47,7 +47,7 @@ test('w9702 order: frantic > urgent > high > normal > low, then oldest; every 4t
 test('w9702 plan: room is the idle runners plus one, less other queued jobs and pending admissions; one place more is kept, the rest held back', () => {
   const cs = [cand('a', 'normal', 0), cand('b', 'normal', 1), cand('c', 'normal', 2), cand('d', 'frantic', 3)];
   // No idle runner: room 1 (the buffer). Order d, a, b, c: d keeps its place, a is the one place more, b and c are held back.
-  let p = queuePlan({ cands: cs, idle: 0, otherQueued: 0, pending: 0, jobs: 1 });
+  let p = queuePlan({ cands: cs, idle: 0, otherQueued: 0, pending: 0, jobs: 1, floor: 0 });
   assert.equal(p.room, 1);
   assert.deepEqual(p.cancel.map((c) => c.ref), ['b', 'c']);
   assert.deepEqual(p.admit, []);
@@ -55,7 +55,7 @@ test('w9702 plan: room is the idle runners plus one, less other queued jobs and 
   p = queuePlan({ cands: cs, idle: 4, otherQueued: 0, pending: 0, jobs: 1 });
   assert.deepEqual(p.cancel, []);
   // Other people's queued jobs and pending admissions take room first.
-  p = queuePlan({ cands: cs, idle: 2, otherQueued: 2, pending: 1, jobs: 1 });
+  p = queuePlan({ cands: cs, idle: 2, otherQueued: 2, pending: 1, jobs: 1, floor: 0 });
   assert.equal(p.room, 0);
   assert.deepEqual(p.cancel.map((c) => c.ref), ['a', 'b', 'c']);
   // Held-back ones are admitted into free places by priority; a queued one is never cancelled to admit a held one.
@@ -67,6 +67,18 @@ test('w9702 plan: room is the idle runners plus one, less other queued jobs and 
   // Paused (a CI hold): nothing admitted or held back.
   p = queuePlan({ cands: cs, idle: 0, otherQueued: 5, pending: 0, jobs: 1, paused: true });
   assert.deepEqual([p.cancel, p.admit], [[], []]);
+  // The floor (the default): however many other jobs are queued, the top QUEUE_FLOOR runs stay in or join GitHub's
+  // queue, so other people's queued jobs never starve the queue's own runs (live 2026-12-18: 1 of 17 admitted without it).
+  assert.equal(QUEUE_FLOOR, 2);
+  p = queuePlan({ cands: cs, idle: 0, otherQueued: 6, pending: 0, jobs: 1 });
+  assert.equal(p.room, 0);
+  assert.deepEqual(p.cancel.map((c) => c.ref), ['c'], 'd and a in the floor, b the one place more');
+  const starving = [cand('f', 'frantic', 5, { queued: false }), cand('h', 'high', 0, { queued: false }), cand('n', 'normal', -10, { queued: false })];
+  p = queuePlan({ cands: starving, idle: 0, otherQueued: 6, pending: 0, jobs: 2 });
+  assert.deepEqual(p.admit.map((c) => c.ref), ['f', 'h'], 'the frantic one is admitted at once into a busy pool');
+  // An admission not started yet fills a floor place: no more admitted until it shows.
+  p = queuePlan({ cands: [cand('f', 'frantic', 5, { queued: false, admitted: true }), cand('h', 'high', 0, { queued: false, admitted: true }), cand('n', 'normal', -10, { queued: false })], idle: 0, otherQueued: 6, pending: 2, jobs: 1 });
+  assert.deepEqual(p.admit, []);
 });
 
 test('w9702 pool: online runners carrying every label of the gate, and the idle ones among them', () => {
@@ -150,7 +162,7 @@ class FakeGitHub {
   }
 }
 
-async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!) {
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, repo = repoCi(FFU)!, floor = 0) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w9702-'));
   const cfg = {
     dataDir: dir, sandboxRoot: dir, standingRoot: path.join(dir, '_agents'),
@@ -195,7 +207,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     if (r.status === 'completed') return { done: true, ...(r.conclusion === 'success' ? { green: true as const } : { failed: 'ci: failure' }), text: `CI on ${ref} finished: ${r.conclusion}`, head };
     return { done: false, text: `1 of 1 workflow runs on ${ref} still ${r.status}`, head };
   };
-  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners });
+  let queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor });
   let ticking = true;
   const watch = new BlockerWatch({
     store, orchestrators: o, now: () => now,
@@ -218,7 +230,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, rep
     stopQueue: () => (ticking = false),
     restart: () => {
       ticking = true;
-      queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners });
+      queueWatch = new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repo], log: (l) => lines.push(l), runners: async () => gh.runners, floor });
     },
     head: (id: string) => gatesOf(s(id)).find((g) => g.kind === 'ci')?.head,
     s,
@@ -272,6 +284,26 @@ test('w9702 watch: runs past the free runners are held back with their workers a
   await s.run(8, 9);
   assert.deepEqual(s.wakes.map((w) => w.sid), ['s-w3']);
   assert.deepEqual(s.store.settings.ciQueue?.['final-factory/ffu']?.counts, { deferred: 3, admitted: 3, merged: 1, conflicts: 0 });
+});
+
+test('w9702 watch: the floor admits held-back runs while other people\'s jobs keep GitHub\'s queue full (no starvation)', async (t) => {
+  const s = await setup(t, repoCi(FFU)!, QUEUE_FLOOR);
+  s.gh.pool(0, 2);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w2', 102, 'bbb2222', 'normal', -30);
+  s.waiter('w3', 103, 'ccc3333', 'normal', -20);
+  s.waiter('w4', 104, 'ddd4444', 'frantic', -1);
+  for (const [i, h] of ['aaa1111', 'bbb2222', 'ccc3333', 'ddd4444'].entries()) s.gh.gate(11 + i, h);
+  for (let i = 0; i < 4; i++) s.gh.gate(50 + i, `eee555${i}`, 'queued', { head_branch: `ffbox-${i}` });
+  await s.run(1, 1);
+  // Room 0 (4 other jobs queued), but the floor keeps w4 and w1, and w2 is the one place more: only w3 is held back.
+  assert.deepEqual(s.gh.cancelled, [13]);
+  // w4 and w1 start; GitHub's queue still holds the others' four jobs, so the room stays 0, yet w3 is admitted.
+  for (const id of [11, 14]) s.gh.runs.find((r) => r.id === id)!.status = 'in_progress';
+  await s.run(2, 2);
+  assert.deepEqual(s.gh.reran, [13]);
+  assert.match(s.lines.join('\n'), /admit Final-Factory\/ffu#103 w3 \(normal\)/);
+  assert.deepEqual(s.gh.cancelled, [13], 'nothing of the others touched');
 });
 
 test('w9702 watch: merging the trunk in conflicts on admission: its worker is woken to resolve, and keeps its place by age', async (t) => {

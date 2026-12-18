@@ -1876,7 +1876,11 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
 `queue` in `server/repoCi.ts`). Once a minute per repo:
 
 - **Room:** idle online org runners carrying the gate's labels (ffu: `ffu`; FinalFactory: `ffgithubrunners`), plus one,
-  less the jobs queued for that pool by runs the queue does not order, less admissions not started yet.
+  less the jobs queued for that pool by runs the queue does not order, less admissions not started yet; **never fewer
+  than 2 runs** (`QUEUE_FLOOR`). The floor came from the first live day (2026-12-18, measured): without it the room was
+  almost always 0, because FFBox's and scheduled jobs kept GitHub's queue full, and the queue admitted 1 of 17 held-back
+  ffu runs and 0 of 5 FinalFactory runs (3 of them frantic) in four hours. GitHub gives a freed runner to the oldest
+  queued job, so the queue's top two runs must wait in GitHub's queue beside the others to get one.
 - **Order:** the PR gate runs of requests Blocked on CI there, by request priority (frantic > urgent > high > normal >
   low), then oldest wait. Every 4th place goes to the oldest waiter whatever its priority, so low and normal work still
   moves during a stream of urgent work.
