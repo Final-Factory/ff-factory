@@ -109,6 +109,7 @@ import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } from './modelPrefs.ts';
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
+import { TrunkWatch } from './trunkWatch.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -1582,6 +1583,8 @@ const githubStatus = new GithubStatus();
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
+  // w9701: PR CI held while a repo's trunk does not build, and an operator's mass merge, read and cancelled on the portal's token.
+  trunkWatch: new TrunkWatch({ ledger: agents.orchestrators, gh: (repo) => ghRunner(undefined, `w9701 trunk hold on ${repo}`) }),
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of

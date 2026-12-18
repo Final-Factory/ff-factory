@@ -89,7 +89,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease'>>;
+    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBound' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -135,6 +135,8 @@ export interface BlockerWatchDeps {
   evidenceScript?: () => string | undefined | Promise<string | undefined>;
   /** Whose GitHub token a request's reads use (w868); undefined: the portal's own gh login. */
   githubPerson?: (w: WorkItem) => string | undefined;
+  /** w9701: holds PR CI while a repo's trunk does not build, and runs a mass merge's cancels and check (server/trunkWatch.ts). */
+  trunkWatch?: { tick(): Promise<void> };
   /** w8934: why FF Factory may not merge this request's PR (an owner-only repo, and not every person of it an owner of Final Factory), else undefined. Absent: not checked. */
   ownerOnlyMerge?: (w: WorkItem, ref: string) => string | undefined;
   /**
@@ -414,6 +416,8 @@ export class BlockerWatch {
       for (const [id, why] of this.d.orchestrators.retellReportWaits?.() ?? []) did.set(id, why);
       // w2433: requests Blocked on a machine offline past ledger.offlineNoticeMinutes under their workers are named to the dispatcher.
       for (const id of this.d.orchestrators.noticeLongOffline?.() ?? []) did.set(id, 'named to the dispatcher: its machine has been offline long');
+      // w9701: trunk-red holds set or cleared, and held runs cancelled, before the holds are read below.
+      await this.d.trunkWatch?.tick().catch((e: Error) => console.log(`trunk hold: ${e.message}`));
       const pr = new Map<string, PrState | undefined>();
       // w7945: a repo-wide CI hold's PRs are read first; a hold whose PRs all merged clears, one still holding sets aside the
       // CI waits set in its repo since the last look, and the waits of a cleared hold are given back, staggered.
@@ -480,6 +484,8 @@ export class BlockerWatch {
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
         const hl = g.ref ? health.get(g.ref) : undefined;
         if (heldCancel(r, g) && !(hl?.state === 'open' && hl.conflict)) return false;
+        // w9701: a run that failed on its trunk-red hold's break is the trunk's failure, not the worker's: it stays held.
+        if (r?.done && r.failed && !r.cancelled && !(hl?.state === 'open' && hl.conflict) && this.d.orchestrators.brokeOnTrunk?.(w, r.head ?? g.head)) return false;
         if (g.ref && r?.done && !r.cancelled && tickNow - (this.ciDoneAt.get(ciKey(g.ref, g.head)) ?? tickNow) >= RESUME_SWEEP_MS) return true;
         return blockerVerdict({ ...g, afterHold: undefined }, heldFacts, w.id).state === 'clear';
       };

@@ -1,0 +1,193 @@
+// w9701: what FF Factory knows of each game repo's CI, per repo, so a trunk-red hold and a mass merge (server/trunkHold.ts,
+// server/trunkWatch.ts) work the same on Final-Factory/ffu (main) and Final-Factory/FinalFactory (FF1, master), and the
+// shared CI priority queue (w9702) reads and cancels runs through the same few calls instead of its own.
+//
+// Everything here reads GitHub Actions through gh (`gh api`), with the token the caller's Runner carries: a fine-grained
+// token reads Actions runs, jobs and logs and cancels or dispatches runs, but not check runs (docs/vault.md 13).
+import type { Runner } from './githubTokens.ts';
+
+/** One repo's CI, as the trunk hold and a mass merge see it. */
+export interface RepoCi {
+  /** "owner/repo". */
+  repo: string;
+  /** The trunk branch: main (ffu), master (FF1). */
+  trunk: string;
+  /** The workflow file whose pull request runs are the merge gate ("ci.yml", "main.yml"). */
+  gateWorkflow: string;
+  /** The gate job's name in that workflow ("gate", "Test in editmode"). */
+  gateJob: RegExp;
+  /**
+   * The gate job's step a build break fails in: ffu's test build with clippy inside it; FF1's one step that compiles and
+   * tests, where only a log with a compile error (`error CS…`) counts as a build break.
+   */
+  buildStep: RegExp;
+  /** Which compiler's errors the log carries. */
+  lang: 'rust' | 'csharp';
+  /**
+   * Whether the gate workflow's own runs on the trunk (a push) run the same gate job, so a trunk run that fails in the build
+   * with an error is a break by itself (FF1: main.yml runs "Test in editmode" on every push to master). ffu's trunk runs
+   * are the hourly batch, other jobs: its breaks are read from the pull request runs only.
+   */
+  trunkGate: boolean;
+  /** The workflows whose trunk runs a mass merge coalesces (cancelled while it merges, one check once it ends). */
+  trunkRuns: string[];
+  /** The one trunk check FF Factory dispatches when a mass merge has merged (workflow_dispatch on the trunk). */
+  trunkCheck: { workflow: string; fields?: Record<string, string> };
+  /** The trunk workflow runs whose success says the trunk builds again (a later green clears a trunk-red hold). */
+  trunkGreen: string[];
+  /**
+   * The job and step of a trunk run of `workflow` that build and lint it: when that step passed in every such job, the trunk
+   * builds, whatever its tests did. ffu's main batch failed its GPU test legs all night on 2026-12-17 after it built again
+   * (runs 50193127349, 50206171555), and mainhash.yml runs no clippy: neither says a clippy break is fixed (w9701).
+   */
+  trunkBuild: { workflow: string; job: RegExp; step: RegExp };
+}
+
+export const REPO_CI: readonly RepoCi[] = [
+  {
+    repo: 'Final-Factory/ffu',
+    trunk: 'main',
+    gateWorkflow: 'ci.yml',
+    gateJob: /^gate$/,
+    buildStep: /^the test build, clippy inside it/,
+    lang: 'rust',
+    trunkGate: false,
+    // ci.yml is main's batch (batch.yml dispatches it at most hourly), mainhash.yml runs on every push, culprit.yml bisects a
+    // red batch and reverts: none of them should judge a half-merged main.
+    trunkRuns: ['ci.yml', 'mainhash.yml', 'culprit.yml'],
+    trunkCheck: { workflow: 'ci.yml' },
+    trunkGreen: ['ci.yml'],
+    // check (Linux) and check (Windows): the whole workspace's test build with clippy-driver as its rustc wrapper (w7943).
+    trunkBuild: { workflow: 'ci.yml', job: /^check \(/, step: /cargo test .*--no-run/ },
+  },
+  {
+    repo: 'Final-Factory/FinalFactory',
+    trunk: 'master',
+    gateWorkflow: 'main.yml',
+    gateJob: /^Test in editmode$/,
+    buildStep: /^Activate Unity and run tests$/,
+    lang: 'csharp',
+    trunkGate: true,
+    trunkRuns: ['main.yml', 'master-batch.yml'],
+    trunkCheck: { workflow: 'main.yml' },
+    trunkGreen: ['main.yml'],
+    trunkBuild: { workflow: 'main.yml', job: /^Test in editmode$/, step: /^Activate Unity and run tests$/ },
+  },
+];
+
+/** The CI of `repo` ("owner/repo", any case), or undefined for a repo FF Factory holds nothing in. */
+export function repoCi(repo: string | undefined): RepoCi | undefined {
+  const r = (repo ?? '').trim().toLowerCase();
+  return REPO_CI.find((c) => c.repo.toLowerCase() === r);
+}
+
+/** A workflow run as the Actions API lists it (the fields used here). */
+export interface ActionsRun {
+  id: number;
+  name?: string;
+  path?: string;
+  event?: string;
+  status?: string;
+  conclusion?: string | null;
+  head_branch?: string;
+  head_sha?: string;
+  created_at?: string;
+  pull_requests?: { number: number }[];
+}
+
+export interface ActionsJob {
+  id: number;
+  name?: string;
+  status?: string;
+  conclusion?: string | null;
+  steps?: { name?: string; status?: string; conclusion?: string | null }[];
+}
+
+/** Statuses of a run that has not finished: queued and waiting ones hold no runner yet. */
+export const NOT_DONE = ['queued', 'waiting', 'pending', 'requested', 'in_progress'];
+
+/** The workflow file of a run ("ci.yml" of ".github/workflows/ci.yml"). */
+export function workflowOf(r: Pick<ActionsRun, 'path'>): string {
+  return (r.path ?? '').split('/').pop() ?? '';
+}
+
+/** The pull request number of a pull_request run, or undefined (a fork's run lists none). */
+export function prOfRun(r: ActionsRun): number | undefined {
+  return r.pull_requests?.[0]?.number;
+}
+
+async function ghJson<T>(gh: Runner, args: string[]): Promise<T> {
+  const r = await gh('gh', ['api', ...args]);
+  if (r.code !== 0) throw new Error(`gh api ${args[args.length - 1]}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+  return JSON.parse(r.stdout) as T;
+}
+
+/** Runs of `workflow` in the repo, newest first (one page: `per_page` at most 100). */
+export async function listRuns(gh: Runner, c: RepoCi, workflow: string, q: { event?: string; status?: string; branch?: string; created?: string; per_page?: number } = {}): Promise<ActionsRun[]> {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries({ per_page: 100, ...q })) if (v !== undefined) p.set(k, String(v));
+  const body = await ghJson<{ workflow_runs?: ActionsRun[] }>(gh, ['-X', 'GET', `repos/${c.repo}/actions/workflows/${workflow}/runs?${p}`]);
+  return body.workflow_runs ?? [];
+}
+
+/** The repo's runs that have not finished, every workflow (queued, waiting and in progress). */
+export async function unfinishedRuns(gh: Runner, c: RepoCi): Promise<ActionsRun[]> {
+  const out: ActionsRun[] = [];
+  for (const status of ['queued', 'waiting', 'pending', 'requested', 'in_progress']) {
+    const body = await ghJson<{ workflow_runs?: ActionsRun[] }>(gh, ['-X', 'GET', `repos/${c.repo}/actions/runs?status=${status}&per_page=100`]);
+    out.push(...(body.workflow_runs ?? []));
+  }
+  return [...new Map(out.map((r) => [r.id, r])).values()];
+}
+
+/** Whether a trunk run's jobs built and linted the trunk (RepoCi.trunkBuild): the step passed in each such job, at least one. */
+export function builtIn(c: RepoCi, jobs: readonly ActionsJob[]): boolean {
+  const js = jobs.filter((j) => c.trunkBuild.job.test(j.name ?? ''));
+  return js.length > 0 && js.every((j) => j.steps?.some((st) => c.trunkBuild.step.test(st.name ?? '') && st.conclusion === 'success'));
+}
+
+export async function runJobs(gh: Runner, c: RepoCi, run: number): Promise<ActionsJob[]> {
+  return (await ghJson<{ jobs?: ActionsJob[] }>(gh, [`repos/${c.repo}/actions/runs/${run}/jobs?per_page=100`])).jobs ?? [];
+}
+
+/** A job's whole log (plain text; gh refuses its escape sequences unless told they are fine). */
+export async function jobLog(gh: Runner, c: RepoCi, job: number): Promise<string> {
+  const r = await gh('gh', ['api', '--allow-escape-sequences', `repos/${c.repo}/actions/jobs/${job}/logs`]);
+  if (r.code !== 0) throw new Error(`the log of job ${job}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+  return r.stdout;
+}
+
+/** Cancel a run (one that already finished answers 409: no harm). */
+export async function cancelRun(gh: Runner, c: RepoCi, run: number): Promise<boolean> {
+  const r = await gh('gh', ['api', '-X', 'POST', `repos/${c.repo}/actions/runs/${run}/cancel`]);
+  return r.code === 0;
+}
+
+/** Dispatch `workflow` on `ref` (the trunk check after a mass merge). */
+export async function dispatch(gh: Runner, c: RepoCi, workflow: string, ref: string, fields: Record<string, string> = {}): Promise<void> {
+  const args = ['api', '-X', 'POST', `repos/${c.repo}/actions/workflows/${workflow}/dispatches`, '-f', `ref=${ref}`];
+  for (const [k, v] of Object.entries(fields)) args.push('-f', `inputs[${k}]=${v}`);
+  const r = await gh('gh', args);
+  if (r.code !== 0) throw new Error(`dispatch ${workflow} on ${ref}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+}
+
+/** The files a pull request changes, its labels and title (for a fix's bypass). */
+export async function prFacts(gh: Runner, c: RepoCi, pr: number): Promise<{ files: string[]; labels: string[]; title: string; head?: string }> {
+  const r = await gh('gh', ['pr', 'view', String(pr), '-R', c.repo, '--json', 'files,labels,title,headRefOid']);
+  if (r.code !== 0) throw new Error(`gh pr view ${pr}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+  const j = JSON.parse(r.stdout) as { files?: { path: string }[]; labels?: { name: string }[]; title?: string; headRefOid?: string };
+  return { files: (j.files ?? []).map((f) => f.path), labels: (j.labels ?? []).map((l) => l.name), title: j.title ?? '', ...(j.headRefOid ? { head: j.headRefOid } : {}) };
+}
+
+/** The files changed between two commits (`base...head`; GitHub lists at most 300). */
+export async function changedFiles(gh: Runner, c: RepoCi, base: string, head: string): Promise<string[]> {
+  const j = await ghJson<{ files?: { filename: string }[] }>(gh, [`repos/${c.repo}/compare/${base}...${head}`, '--jq', '{files: [.files[] | {filename}]}']);
+  return (j.files ?? []).map((f) => f.filename);
+}
+
+/** The trunk's tip commit. */
+export async function trunkTip(gh: Runner, c: RepoCi): Promise<string> {
+  const j = await ghJson<{ sha?: string }>(gh, [`repos/${c.repo}/commits/${c.trunk}`, '--jq', '{sha: .sha}']);
+  if (!j.sha) throw new Error(`no tip for ${c.repo}@${c.trunk}`);
+  return j.sha;
+}

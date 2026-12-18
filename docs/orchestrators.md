@@ -1767,6 +1767,103 @@ blocker-watch look), `ciHoldRelease` (a held wait whose own verdict would wake i
 a held repo); and the `afterHold` and cancelled-on-a-conflict branches of the `ci` verdict in shared/blockers.ts. Tests:
 server/w7945CiHold.test.ts and server/w7945CiHoldWatch.test.ts (through the whole blocker-watch look).
 
+### The trunk-red hold and mass merge mode (w9701)
+
+On the night of 2026-12-17 Final-Factory/ffu's `main` stopped building twice. The first was a clippy `int_plus_one` in
+`crates/ffu-sim/tests/it/waypoints.rs:1458:9`, from 23:18Z until its fix (#2656) merged at 00:31Z. The second was an
+E0061 in `crates/ffu-client/src/sound.rs:1085:17` (#2675), from 03:16Z until #2644 merged at 03:49Z. Every pull request
+gate run merges `main` in, so each one failed on the same line. Of the 56 gate jobs started in the first window, one
+passed (measured from the Actions API). The rest each held a runner for about 11 minutes and woke a worker, which re-ran
+or re-pushed and failed again. FF Factory now stops that on its own, per repo (`REPO_CI` in server/repoCi.ts: ffu `main`,
+FinalFactory `master`).
+
+**The trunk-red hold (automatic).** `TrunkWatch` (server/trunkWatch.ts, a look every 2 minutes at the start of the
+blocker watch) reads each repo's failed gate runs of the last 2 hours. For each failed run it reads the log of the
+failed build or lint step once and finds the first compiler or clippy error (`firstBuildError` in server/trunkHold.ts:
+`file:line:col` plus the message, or `CSxxxx` for FinalFactory). It holds when:
+
+- two different branches failed on the same error (`detectBreak`), or
+- in FinalFactory, the trunk's own newest run failed to build.
+
+The hold is FF Factory's own (`ffu-trunk-N` in the portal's settings, `by: FF Factory`), and `ci_hold` lists it. While
+it holds:
+
+- Every CI wait in that repo is held as under a person's hold (above). A failure on the break, meaning a run whose head
+  is one the break was read on, does not wake its worker. A failure of the worker's own still wakes it at once.
+- Queued and running PR gate runs are cancelled. That frees runners; their result was already known. A run created
+  before the first one seen failing on the break is spared: it may be on the trunk before the break.
+- Never cancelled, and never held: a pull request that changes the broken file, or has `fixes-trunk` in its title or
+  labels (the fix, `isFix`); the trunk's own runs; release and tag runs; anything not a `pull_request` run.
+- Merging is never blocked. The hold cancels and holds CI only; it never touches branch protection or merge queues.
+
+It clears at the first of:
+
+- the trunk changed the broken file since the break's base commit (the fix or a revert landed);
+- a trunk run started after the hold began built and linted it (`trunkBuild` in server/repoCi.ts: ffu's `ci.yml`
+  `check (Linux)` and `check (Windows)` test build, clippy inside it; FinalFactory's `main.yml` "Test in editmode"),
+  read while it still runs, or passed whole. Its tests are not waited for: ffu's main batch failed its GPU test legs all
+  night on 2026-12-17 after it built again, and `mainhash.yml` runs no clippy;
+- 6 hours have passed.
+
+Then each held worker is woken once, a minute apart, oldest first. It is told the trunk builds again, not to re-run its
+old runs, and to run `ff-pr push --merge-base` (`trunkLiftText`). Two new failures on the same error after a clear hold
+again. Failures from before the clear are not counted, since their base is the trunk before the fix.
+
+**Mass merge mode (an operator's call, never automatic).** Merging many pull requests at once is very disruptive.
+Each merge moves the trunk, so every open PR's CI and every trunk run is out of date at once. On 2026-12-17, w9674 (the
+batch merge of about 44 ffu pull requests) merged without it, and its main runs and PR re-runs queued behind each other
+for hours. Use mass merge mode only when lothsahn or ben ask for it in their own words (lothsahn: "We should only Mass
+merge when an operator calls for it. It's very disruptive."). An orchestrator may *suggest* one to its operator when
+100 or more pull requests wait only on CI and the queue is not draining. The suggestion states the numbers: PRs waiting
+on CI, queued runs, the oldest wait and runners busy. The orchestrator never starts one on its own judgment.
+
+The runbook, in order:
+
+1. **Operator** (lothsahn or ben): asks for a mass merge of a repo, in their own words, naming or approving the batch.
+2. **Orchestrator** of that operator: files the batch request if none exists (the batch worker's request, e.g. "merge
+   the green and near-green ffu PRs"). Before the first merge it calls `ci_hold` with `mode: "mass-merge"`, `repo`,
+   `request` (the batch request) and `why` (the operator's words quoted), in the operator's own turn or with `words`.
+   The tool answers "Started mass merge wNNNN.hN … Held now: …".
+3. **FF Factory**, at once and then every 2 minutes: holds every CI wait in the repo, as under any hold. It cancels
+   every queued or running PR run except the batch request's own gates, and cancels the trunk's own runs (ffu: `ci`,
+   `mainhash` and `culprit` on `main`) started after the hold. Releases are never touched.
+4. **Batch worker**: merges the batch oldest first, with `gh pr merge --merge` (not `ff-pr merge`, which waits for
+   green CI that is now cancelled). It skips any PR that conflicts and lists it. A batch worker never merges a second
+   batch under the same hold.
+5. **Batch worker**: after the last merge, tells its orchestrator "batch merged". **Orchestrator**: calls `ci_hold` with
+   `merged: "wNNNN.hN"`. No operator words are needed for this step.
+6. **FF Factory**: dispatches the trunk's check once (ffu: `ci.yml` on `main`), at the trunk's tip. If that check fails,
+   it dispatches again only when a new commit lands on the trunk.
+7. **Batch worker** (or a worker the orchestrator files): if the check fails, fixes the trunk in a pull request titled
+   with `fixes-trunk`. That PR's CI runs through the hold. It merges on green. Repeat until the check passes.
+8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk (or passes whole), the hold
+   clears. Each held worker is woken once, a
+   minute apart, to run `ff-pr push --merge-base`. The orchestrator checks that `ci_hold` (no arguments) shows the hold
+   cleared, then reports to the operator: PRs merged, skipped, runs cancelled (the hold's `cancelled` counts) and
+   workers woken.
+
+Checks before moving on: after step 2, `ci_hold` lists the hold and the queued runs fall (`gh run list --status queued`).
+After step 5, the hold reads "checking". Never set a second mass merge on a repo that already has one. The hold lapses
+after 24 hours, or when the batch request closes, so an abandoned batch does not hold a repo for ever.
+
+A replay of the rules over the night's measured ffu runs (21:00Z to 05:00Z; `firstBuildError`, `detectBreak`,
+`addToBreak` and the clear rule run over every failed gate run, one look every 2 minutes) held three times: paste.rs at
+22:30Z (6 min, cleared by #2599), waypoints.rs from 23:20Z to 00:32Z (cleared by #2656), and sound.rs from 03:18Z to
+03:50Z (cleared by #2644). Between 23:00Z and 05:00Z those holds would have held or cancelled 74 gate runs (45 branches in the first, 13 in the second):
+46 of them failed on the break as they ran, 4 passed, and the runs that finished used 13.8 runner-hours after a hold began.
+For w9674's batch (45 merges from 22:48Z to 23:13Z), a mass merge would have held or cancelled 131 PR gate jobs (63
+failed, 7 passed as they ran; 17.2 runner-hours of finished jobs). It would also have cancelled the one `mainhash.yml`
+run left running, which waited 74 minutes for a runner and failed. `mainhash.yml` already batches a burst of pushes
+(w7642: 36 of its 37 runs in that window were replaced before they started), so on ffu a mass merge saves PR runs far
+more than trunk runs.
+
+The code is in server/trunkHold.ts (the pure rules: `firstBuildError`, `detectBreak`, `isFix`, `trunkHoldClears`,
+`cancelPlan` and texts), server/trunkWatch.ts (the GitHub reads, cancels and dispatches), server/repoCi.ts (per-repo
+settings and Actions helpers), and `Orchestrators.ciHold`, `startMassMerge`, `ciHoldCatch` and `brokeOnTrunk` in
+server/orchestrators.ts. The hold model (`CiHold.kind`: `prs`, `trunk-red` or `mass-merge`, kept on a request or in
+the portal's settings, one record per hold, per repo) is what w9702 (the shared CI priority queue) builds on. Tests:
+server/w9701TrunkHold.test.ts and server/w9701TrunkWatch.test.ts.
+
 ### Capacity is never a question (w2147)
 
 lothsahn, 2026-10-25: "Stop asking to bring computers online. It's a cluster where computers are sometimes online and

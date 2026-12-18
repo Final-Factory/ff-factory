@@ -77,7 +77,9 @@ import { workBarText, workBarsOf } from '../shared/workSettings.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
-import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, numOfRef, ownHoldNote, repoOfRef, holderOf, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
+import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
+import { repoCi } from './repoCi.ts';
+import { MASS_MERGE_MAX_MS } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
@@ -6054,9 +6056,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * (a hold id): lift it; the blocker watch gives the waits back, staggered. With neither: list the holds.
    * An owner's own orchestrator sets it as that owner; the dispatcher only for an owner its conversation shows asking (`for`).
    */
-  ciHold(chat: SessionHandle, input: { repo?: string; prs?: number[]; request?: string; why?: string; for?: string; lift?: string; words?: string }): string {
+  ciHold(chat: SessionHandle, input: { repo?: string; prs?: number[]; request?: string; why?: string; for?: string; lift?: string; words?: string; mode?: 'mass-merge'; merged?: string }): string {
     const owner = this.ownerOf(chat.info);
-    const all = [...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).map((h) => ({ w, h })));
+    const all = this.allCiHolds();
     // A hold parks every person's CI waits in the repo: only an owner sets or lifts one, through their own orchestrator or
     // the dispatcher acting for them (`for`, a person of this portal).
     // The dispatcher acts only in a turn that person started by writing to it, with no relayed text joined
@@ -6078,22 +6080,36 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (!this.isOwnerRole(person.userId)) throw new Error(`a repo-wide CI hold parks every person's CI waits in the repo: only an owner can ${doing} one, and ${person.displayName} is not one`);
       return owner ? owner.displayName : `the dispatcher, for ${person.displayName}`;
     };
+    // w9701: a mass merge's batch merged: one trunk check now (FF Factory dispatches it), and the hold clears once it passes.
+    // Not a start: the orchestrator running the batch marks it, without its owner's words (the hold was theirs already).
+    if (input.merged?.trim()) {
+      const id = input.merged.trim().toLowerCase();
+      const hit = all.find(({ h }) => h.id === id);
+      if (!hit || hit.h.kind !== 'mass-merge') throw new Error(`merged: the id of a mass merge${all.some(({ h }) => h.kind === 'mass-merge' && !h.cleared) ? `; there is ${all.filter(({ h }) => h.kind === 'mass-merge' && !h.cleared).map(({ h }) => h.id).join(', ')}` : '; none holds'}`);
+      if (hit.h.cleared) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
+      if (hit.h.phase === 'checking') return `${hit.h.id} was marked merged at ${hit.h.mergedAt}; ${trunkOf(hit.h)}'s check runs (once a ${trunkOf(hit.h)} commit).`;
+      hit.h.phase = 'checking';
+      hit.h.mergedAt = this.now().toISOString();
+      this.saveCiHold(hit.h);
+      return `Marked ${hit.h.id} merged. Within 2 min FF Factory stops cancelling ${trunkOf(hit.h)}'s runs and dispatches ${repoCi(hit.h.repo)?.trunkCheck.workflow ?? 'its CI'} on ${trunkOf(hit.h)} once; PR checks stay held. If it fails, clean-up PRs fix ${trunkOf(hit.h)} (mark each [fixes-trunk] in its title or with the fixes-trunk label so its CI runs): each new ${trunkOf(hit.h)} commit gets one check while it is red. The hold clears when one passes, and each held worker is woken once, one a minute, to merge ${trunkOf(hit.h)} and push.`;
+    }
     if (input.lift?.trim()) {
       const who = whoFor('lift');
       const id = input.lift.trim().toLowerCase();
       const hit = all.find(({ h }) => h.id === id);
       if (!hit) throw new Error(`no CI hold "${input.lift}"${all.length ? `; there are ${all.map(({ h }) => h.id).join(', ')}` : ''}`);
       if (hit.h.cleared) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
-      hit.h.cleared = { at: this.now().toISOString(), why: `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}` };
-      this.stamp(hit.w, `CI hold ${hit.h.id} lifted by ${who}`);
-      this.store.putWork(hit.w);
+      this.clearCiHold(hit.h, `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}`);
       const held = [...this.store.work.values()].filter((w) => w.ciHeld?.hold === hit.h.id).length;
-      return `Lifted ${hit.h.id}. ${held} held request${held === 1 ? '' : 's'} get${held === 1 ? 's' : ''} its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s.`;
+      return waitsForTrunk(hit.h)
+        ? `Lifted ${hit.h.id}. ${held} held request${held === 1 ? '' : 's'} ${held === 1 ? 'is' : 'are'} woken, one every ${CI_HOLD_STAGGER_MS / 1000} s, to merge ${trunkOf(hit.h)} and push once.`
+        : `Lifted ${hit.h.id}. ${held} held request${held === 1 ? '' : 's'} get${held === 1 ? 's' : ''} its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s.`;
     }
     if (!input.repo && !input.prs?.length) {
       const live = all.filter(({ h }) => !h.cleared || this.now().getTime() - Date.parse(h.cleared.at) < 86_400_000);
-      return live.length ? live.map(({ w, h }) => `- ${ciHoldLine(h)} (on ${w.id}; ${[...this.store.work.values()].filter((x) => x.ciHeld?.hold === h.id).length} held)`).join('\n') : 'No CI holds.';
+      return live.length ? live.map(({ w, h }) => `- ${ciHoldLine(h)} (${w ? `on ${w.id}` : "FF Factory's own"}; ${[...this.store.work.values()].filter((x) => x.ciHeld?.hold === h.id).length} held)`).join('\n') : 'No CI holds.';
     }
+    if (input.mode === 'mass-merge') return this.startMassMerge(input, whoFor('start a mass merge with'), all);
     const who = whoFor('set');
     const problem = ciHoldProblem(input);
     if (problem) throw new Error(problem);
@@ -6101,8 +6117,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (!w) throw new Error(`request: the open request this hold serves (the one whose PRs go first, or that cancelled the runs)${input.request ? `; ${input.request} is not in the ledger` : ''}`);
     if (workClosed(w)) throw new Error(`${w.id} is ${w.status}: a hold is kept on an open request, and lifts when it closes`);
     const repo = input.repo!.trim();
-    const same = all.find(({ h }) => !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
-    if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${prList(same.h.prs)}): lift it first (lift "${same.h.id}"), then set the new one`);
+    // A trunk-red hold (FF Factory's own) may hold beside it: it holds different runs and clears by itself.
+    const same = all.find(({ h }) => !h.cleared && h.kind !== 'trunk-red' && h.repo.toLowerCase() === repo.toLowerCase());
+    if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${holdWaitsFor(same.h)}): lift it first (lift "${same.h.id}"), then set the new one`);
     const prs = [...new Set(input.prs!)];
     const seq = Math.max(0, ...(w.ciHolds ?? []).map((h) => Number(/\.h(\d+)$/.exec(h.id)?.[1] ?? 0))) + 1;
     const h: CiHold = { id: `${w.id}.h${seq}`, repo, prs, by: who, why: clip(input.why!.trim(), 400), at: this.now().toISOString() };
@@ -6112,6 +6129,79 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     console.log(`ledger: ${ciHoldLine(h)}`);
     const { held, told } = this.applyCiHold(h);
     return `Set ${h.id}: PR CI on ${repo} waits for ${prList(prs)} merging. ${held.length ? `Held now: ${held.join(', ')}` : 'No request is Blocked on CI there now'}${told.length ? `; told now (in a turn): ${told.join(', ')}` : ''}. A stopped worker is not woken: it hears of the hold in its one wake after it clears. A CI wait there that later reads only cancelled runs is held too, instead of waking its worker; one that passes or fails wakes it as ever. It clears when ${prList(prs)} have all merged (or closed), when lifted, when ${w.id} closes, or after ${CI_HOLD_MAX_MS / 3600_000} h; then each held request gets its CI wait back, one every ${CI_HOLD_STAGGER_MS / 1000} s, and waits up to ${CI_RERUN_WAIT_MS / 60_000} min for its cancelled runs to be re-run before its worker is woken to re-run them once.`;
+  }
+
+  /**
+   * w9701: an operator's mass merge of a repo (docs/orchestrators.md "Mass merge mode"), the ci_hold tool's mode
+   * "mass-merge": only on an owner's own words (whoFor), never by FF Factory itself. Kept on the batch request; holds every
+   * PR CI wait in the repo at once (as a w7945 hold with no PRs), and server/trunkWatch.ts cancels the repo's PR gate runs and
+   * the trunk's own runs while it merges. Merging itself is never held or slowed.
+   */
+  private startMassMerge(input: { repo?: string; prs?: number[]; request?: string; why?: string }, who: string, all: { h: CiHold; w?: WorkItem }[]): string {
+    const c = repoCi(input.repo);
+    if (!c) throw new Error(`repo: a mass merge needs a repo whose CI FF Factory knows (${['Final-Factory/ffu', 'Final-Factory/FinalFactory'].join(', ')})${input.repo ? `; not "${input.repo}"` : ''}`);
+    if (!input.why?.trim()) throw new Error("why: the operator's words that called for the mass merge");
+    const w = input.request ? this.store.work.get(input.request.trim().toLowerCase()) : undefined;
+    if (!w) throw new Error(`request: the open batch request whose worker merges the pull requests${input.request ? `; ${input.request} is not in the ledger` : ''}`);
+    if (workClosed(w)) throw new Error(`${w.id} is ${w.status}: a mass merge is kept on the open batch request, and ends when it closes`);
+    const same = all.find(({ h }) => !h.cleared && h.kind !== 'trunk-red' && h.repo.toLowerCase() === c.repo.toLowerCase());
+    if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${holdWaitsFor(same.h)}): lift it first (lift "${same.h.id}"), then start the mass merge`);
+    const seq = Math.max(0, ...(w.ciHolds ?? []).map((h) => Number(/\.h(\d+)$/.exec(h.id)?.[1] ?? 0))) + 1;
+    const h: CiHold = { id: `${w.id}.h${seq}`, repo: c.repo, prs: [...new Set(input.prs ?? [])], by: who, why: clip(input.why.trim(), 400), at: this.now().toISOString(), kind: 'mass-merge', phase: 'merging' };
+    w.ciHolds = [...(w.ciHolds ?? []).filter((x) => !x.cleared || this.now().getTime() - Date.parse(x.cleared.at) < 7 * 86_400_000), h];
+    this.stamp(w, `Mass merge ${h.id} started by ${who}: PR CI on ${c.repo} held, its runs and ${c.trunk}'s cancelled while the batch merges ("${clip(h.why, 160)}")`);
+    this.store.putWork(w);
+    console.log(`ledger: ${ciHoldLine(h)}`);
+    const { held, told } = this.applyCiHold(h);
+    return `Started mass merge ${h.id} on ${c.repo}. ${held.length ? `Held now: ${held.join(', ')}` : 'No request is Blocked on CI there now'}${told.length ? `; told now (in a turn): ${told.join(', ')}` : ''}. Within 2 min FF Factory cancels every queued and running PR gate run there (but ${w.id}'s own${h.prs.length ? ` and ${prList(h.prs)}` : ''}) and keeps doing so, and cancels ${c.trunk}'s own runs (${c.trunkRuns.join(', ')}) as the merges start them. Merging is not held: merge the batch oldest first. When the last one merged, call ci_hold with merged "${h.id}": ${c.trunk}'s check then runs once, and the hold clears when ${c.trunk} is green, waking each held worker once, one a minute. It ends early on lift "${h.id}", when ${w.id} closes, or after ${MASS_MERGE_MAX_MS / 3600_000} h.`;
+  }
+
+  /** w9701: every CI hold, the requests' (w7945 holds, mass merges) and FF Factory's own (trunk-red, in settings). */
+  allCiHolds(): { h: CiHold; w?: WorkItem; holderOpen: boolean }[] {
+    return [
+      ...[...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).map((h) => ({ h, w, holderOpen: !workClosed(w) }))),
+      ...(this.store.settings.ciHolds ?? []).map((h) => ({ h, holderOpen: true })),
+    ];
+  }
+
+  /** w9701: keep FF Factory's own hold, new or changed (cleared ones a week). */
+  putRepoCiHold(h: CiHold): void {
+    const now = this.now().getTime();
+    const rest = (this.store.settings.ciHolds ?? []).filter((x) => x.id !== h.id && (!x.cleared || now - Date.parse(x.cleared.at) < 7 * 86_400_000));
+    this.store.putSettings({ ciHolds: [...rest, h] });
+  }
+
+  /** w9701: persist a hold where it is kept: its request, or the portal's settings. */
+  saveCiHold(h: CiHold): void {
+    const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
+    if (!w) return this.putRepoCiHold(h);
+    w.ciHolds = w.ciHolds!.map((y) => (y.id === h.id ? h : y));
+    this.store.putWork(w);
+  }
+
+  /** w9701: clear a hold (any kind): its held requests are given back, paced, by ciHoldsPass. */
+  clearCiHold(h: CiHold, why: string): void {
+    if (h.cleared) return;
+    h.cleared = { at: this.now().toISOString(), why };
+    const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
+    if (w) this.stamp(w, `CI hold ${h.id} cleared: ${why}`);
+    this.saveCiHold(h);
+    console.log(`ledger: CI hold ${h.id} cleared: ${why}`);
+  }
+
+  /** w9701: the pull requests a hold lets CI run on: its own, and those its request waits on itself (a batch's own PRs). */
+  ciHoldThrough(h: CiHold): number[] {
+    const w = this.store.work.get(holderOf(h));
+    const refs = w ? gatesOf(w).filter((g) => (g.kind === 'ci' || g.kind === 'pr') && !g.ciHold && repoOfRef(g.ref) === h.repo.toLowerCase()).map((g) => numOfRef(g.ref!)) : [];
+    return [...new Set([...h.prs, ...refs.filter((n): n is number => n !== undefined)])];
+  }
+
+  /** w9701: whether a held CI wait read failed at `head` failed on its trunk-red hold's break (it is held, not woken). */
+  brokeOnTrunk(w: WorkItem, head: string | undefined): boolean {
+    if (!head || !w.ciHeld) return false;
+    const h = this.allCiHolds().find(({ h }) => h.id === w.ciHeld!.hold)?.h;
+    // Cleared too: such a wait is then given back with the hold's others, paced (ciHoldsPass), never all at once.
+    return !!h && h.kind === 'trunk-red' && !!h.trunk?.heads?.some((x) => sameCommit(x, head));
   }
 
   /**
@@ -6143,7 +6233,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // blocked_on replaces only its own gates), and a request never has more gates than before.
       const stand = [...new Set(aside.map((g) => g.by))]
         .filter((by) => !left.some((g) => g.ciHold === h.id && g.by === by))
-        .map((by): WorkBlocker => ({ kind: 'pr', ref: holdRefs(h)[0], what: clip(`PR CI on ${h.repo} is held for ${prList(h.prs)} merging (${h.id}, ${h.by})`, 200), at: now, by, ciHold: h.id }));
+        // w9701: a trunk hold has no PRs of its own: the stand-in names the worker's own pull request.
+        .map((by): WorkBlocker => ({ kind: 'pr', ref: waitsForTrunk(h) ? aside.find((g) => g.by === by)!.ref : holdRefs(h)[0], what: clip(`PR CI on ${h.repo} is held for ${holdWaitsFor(h)} (${h.id}, ${h.by})`, 200), at: now, by, ciHold: h.id }));
       const next = [...left, ...stand];
       w.blocked = next[0];
       w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
@@ -6159,7 +6250,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         w.ciHoldTold = [...(w.ciHoldTold ?? []), `${h.id} ${sid}`].slice(-20);
         told.push(sid);
       }
-      this.stamp(w, `CI hold ${h.id} (${h.by}): its wait on CI on ${refs.join(', ')} now waits for ${prList(h.prs)} merging; its worker is not woken, and gets the CI wait back when the hold clears${cancelled}`);
+      this.stamp(w, `CI hold ${h.id} (${h.by}): its wait on CI on ${refs.join(', ')} now waits for ${holdWaitsFor(h)}; its worker is not woken, and ${waitsForTrunk(h) ? `is woken once to merge ${trunkOf(h)} and push` : 'gets the CI wait back'} when the hold clears${cancelled}`);
       this.store.putWork(w);
       held.push(w.id);
     }
@@ -6217,8 +6308,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** w7945: the hold still holding PR CI on `repo`, if any. */
   activeCiHold(repo: string | undefined): CiHold | undefined {
     if (!repo) return undefined;
-    for (const w of this.store.work.values()) for (const h of w.ciHolds ?? []) if (!h.cleared && h.repo.toLowerCase() === repo.toLowerCase()) return h;
-    return undefined;
+    const live = this.allCiHolds().filter(({ h }) => !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
+    // A request's hold (an owner's, a mass merge) before FF Factory's own trunk-red one beside it.
+    return (live.find(({ w }) => w) ?? live[0])?.h;
   }
 
   /**
@@ -6256,16 +6348,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w7945, each look of the blocker watch, after CI is read and before any gate clears: a CI wait in a held repo whose runs
    * finished only cancelled waits for the hold's PRs instead of waking its worker. One that passed or failed wakes it as ever.
    */
-  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true } | undefined): [string, string][] {
+  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true; failed?: string; head?: string } | undefined): [string, string][] {
     const did: [string, string][] = [];
-    for (const w of [...this.store.work.values()]) {
-      for (const h of w.ciHolds ?? []) {
-        if (h.cleared) continue;
-        // A wait an earlier hold gave back is caught by this one too (its cancelled runs must not be re-run while this holds).
-        // Every CI gate of the worker must read cancelled (applyCiHold): one that failed or runs on keeps all of them.
-        const caught = (g: WorkBlocker) => g.afterHold?.hold !== h.id && !!g.ref && !!ci(g.ref, g.head, g)?.done && !!ci(g.ref, g.head, g)?.cancelled;
-        for (const id of this.applyCiHold(h, caught, true).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled; it waits for ${prList(h.prs)} merging instead of waking its worker`]);
-      }
+    // w9701: a request's holds first, then FF Factory's trunk-red one (a wait is kept by one hold).
+    for (const { h } of this.allCiHolds().sort((a, b) => Number(!a.w) - Number(!b.w))) {
+      if (h.cleared) continue;
+      // A wait an earlier hold gave back is caught by this one too (its cancelled runs must not be re-run while this holds).
+      // Every CI gate of the worker must read cancelled (applyCiHold): one that failed or runs on keeps all of them.
+      // w9701: under a trunk-red hold, also one that failed on the break (its head is among the break's): the trunk's fault.
+      const broke = (r: { failed?: string; head?: string; cancelled?: true } | undefined, g: WorkBlocker) => h.kind === 'trunk-red' && !!r?.failed && !r.cancelled && !!h.trunk?.heads?.some((x) => sameCommit(x, r.head ?? g.head ?? ''));
+      const caught = (g: WorkBlocker) => {
+        const r = g.ref ? ci(g.ref, g.head, g) : undefined;
+        return g.afterHold?.hold !== h.id && !!r?.done && (!!r.cancelled || broke(r, g));
+      };
+      for (const id of this.applyCiHold(h, caught, true).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled${h.kind === 'trunk-red' ? ' or failed on the break' : ''}; it waits for ${holdWaitsFor(h)} instead of waking its worker`]);
     }
     return did;
   }
@@ -6278,18 +6374,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   ciHoldsPass(pr: (ref: string) => PrState | undefined): [string, string][] {
     const did: [string, string][] = [];
     const now = this.now();
-    const holds = new Map<string, { h: CiHold; w: WorkItem }>();
-    for (const w of [...this.store.work.values()]) {
-      for (const h of w.ciHolds ?? []) {
-        holds.set(h.id, { h, w });
-        if (h.cleared) continue;
-        const why = ciHoldClears(h, { now: now.getTime(), holderOpen: !workClosed(w), pr });
-        if (!why) continue;
-        h.cleared = { at: now.toISOString(), why };
-        this.stamp(w, `CI hold ${h.id} cleared: ${why}`);
-        this.store.putWork(w);
-        console.log(`ledger: CI hold ${h.id} cleared: ${why}`);
-      }
+    const holds = new Map<string, { h: CiHold; w?: WorkItem }>();
+    for (const { h, w, holderOpen } of this.allCiHolds()) {
+      holds.set(h.id, { h, w });
+      if (h.cleared) continue;
+      const why = ciHoldClears(h, { now: now.getTime(), holderOpen, pr });
+      if (why) this.clearCiHold(h, why);
     }
     const waiting = [...this.store.work.values()].filter((w) => w.ciHeld).sort((a, b) => Date.parse(a.ciHeld!.at) - Date.parse(b.ciHeld!.at) || a.id.localeCompare(b.id));
     for (const w of waiting) {
@@ -6310,12 +6400,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (h?.releasedAt && now.getTime() - Date.parse(h.releasedAt) < CI_HOLD_STAGGER_MS) continue;
       if (h && holder) {
         h.releasedAt = now.toISOString();
-        this.store.putWork(holder.w);
+        this.saveCiHold(h);
       }
       const text = h ? afterHoldText(h) : `the CI hold ${c.hold} that held it is gone`;
       const left = gatesOf(w).filter((g) => g.ciHold !== c.hold);
       // Only the waits of a worker whose stand-in is still there: one whose own blocked_on replaced it moved on.
-      const back = c.gates.filter((g) => mine.some((m) => m.by === g.by) && !left.some((x) => sameGate(x, g))).map(({ heldCancelled, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? now.toISOString() : g.at, afterHold: { at: now.toISOString(), hold: c.hold, text: clip(text, 400) } }));
+      // w9701: a trunk hold's held runs tested the old trunk: with nothing else to wait on, the worker is woken now, once, to
+      // merge the trunk and push (afterHoldText), not given back a wait on runs that are moot.
+      const back = h && waitsForTrunk(h) && !left.length ? [] : c.gates.filter((g) => mine.some((m) => m.by === g.by) && !left.some((x) => sameGate(x, g))).map(({ heldCancelled, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? now.toISOString() : g.at, afterHold: { at: now.toISOString(), hold: c.hold, text: clip(text, 400) } }));
       const next = [...left, ...back];
       w.ciHeld = undefined;
       if (!next.length) {

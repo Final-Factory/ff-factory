@@ -2480,6 +2480,11 @@ export interface AppSettings {
   /** Each person's heartbeat, by user id: while their workers are mid-turn, their orchestrator is woken every N minutes. */
   heartbeat?: Record<string, number>;
   /**
+   * w9701: the portal's own repo-wide CI holds, kept on no request: a trunk-red hold per repo (server/trunkHold.ts) while
+   * its trunk does not build. Cleared ones stay a week for their record.
+   */
+  ciHolds?: CiHold[];
+  /**
    * The events each person closed a banner about, by user id (lowercase): a restart the VM watchdog made, as
    * `shared/dismissals.ts` unitEventKey. The banner stays hidden for those events and returns for a new one (w751).
    */
@@ -3534,6 +3539,43 @@ export interface CiHold {
   cleared?: { at: string; why: string };
   /** When it last gave a held request its CI wait back (the next waits CI_HOLD_STAGGER_MS from it). */
   releasedAt?: string;
+  /**
+   * w9701: what holds the CI. Absent or 'prs': PR CI waits for `prs` merging (w7945). 'trunk-red': FF Factory's own hold
+   * while the repo's trunk does not build (server/trunkHold.ts), kept on the portal (AppSettings.ciHolds), not a request.
+   * 'mass-merge': an operator's mass merge, kept on the batch request. Both wake each held worker once when they clear,
+   * staggered, to merge the trunk and push; neither ever stops a merge.
+   */
+  kind?: 'prs' | 'trunk-red' | 'mass-merge';
+  /** w9701, a trunk-red hold: the break it holds for. */
+  trunk?: TrunkBreak;
+  /** w9701, a mass merge: 'merging' while the batch merges (the trunk's own runs are coalesced), then 'checking'. */
+  phase?: 'merging' | 'checking';
+  /** w9701: when a mass merge's batch was marked merged and its one trunk check dispatched. */
+  mergedAt?: string;
+  /** w9701: runs FF Factory cancelled under this hold (counted, for its record and the report). */
+  cancelled?: { pr: number; trunk: number };
+  /** w9701, a mass merge: the trunk commit its last trunk check was dispatched at, and when (one check a trunk commit). */
+  checkSha?: string;
+  checkAt?: string;
+}
+
+/** w9701: a trunk build break, as read from the gate's build step logs (server/trunkHold.ts). */
+export interface TrunkBreak {
+  /** When the first run seen failing on it was created: a PR run created before it may be on the trunk before the break, so it is not cancelled. */
+  since?: string;
+  /** The first error, normalised: "<file>:<line>:<col> <message>". */
+  key: string;
+  /** The file it is in (forward slashes, repo-relative). */
+  file: string;
+  /** The error line itself, as the compiler printed it (clipped). */
+  error: string;
+  /** The trunk commits the failing runs merged into (newest last). */
+  bases: string[];
+  /** The runs and branches it was read from (the first two set the hold). */
+  runs: number[];
+  branches: string[];
+  /** The pull request heads whose gate failed on it: a CI wait on one of them is held, not woken (it failed on the trunk). */
+  heads?: string[];
 }
 
 /** w7945: the CI waits of a request that a repo-wide CI hold set aside. */
