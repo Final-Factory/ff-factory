@@ -5,6 +5,8 @@
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react';
 import type { AppState, SessionInfo } from '../../shared/types';
 import { onYou, type OnYou, type OnYouItem, type WaitingItem } from '../../shared/waiting';
+import { splitMedia } from '../../shared/ask';
+import { cardQuestions } from '../../shared/questionCard';
 import { summarizeToolInput, toolDisplayName } from './components/toolSummary';
 import { isPortalHash } from '../../shared/ledgerScope';
 import { openWait, PageBaseContext, setTabWaiting } from './store';
@@ -73,6 +75,8 @@ export function promptFrom(s: SessionInfo | undefined, app: AppState): string {
 function waitLine(i: WaitingItem): string {
   const w = i.w;
   if (i.ask === 'approve') return `Approve or decline ${w.id}`;
+  const cq = cardQuestions(w);
+  if (cq.asks.length) return `Answer ${w.id}: ${clip(splitMedia(cq.asks[0].question).text, 90)}`;
   if (w.question) return `Answer ${w.id}: ${clip(w.question.text, 90)}`;
   if (w.flag) return `Answer ${w.id}: ${clip(w.flag.text, 90)}`;
   if (w.needsYou && !w.needsYou.answered) return `Answer ${w.id}: ${clip(w.needsYou.question, 90)}`;

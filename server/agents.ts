@@ -155,7 +155,7 @@ import { quietChatOn } from '../shared/quietTurns.ts';
 import { WAIT_LINE_CHARS, summaryBrief, summaryText, waitSummary } from '../shared/waitSummary.ts';
 import { isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
-import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem } from '../shared/cardContext.ts';
+import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
 import { barredWorkOf, buildWorkOf, noBuildWorkText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, ffuPlacedSince, ffuSlotFreeOf, ffuSlotsFullOf, isCargoRepo, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
@@ -324,7 +324,7 @@ const LIST_REPORTS_TOOL = "List the reports (docs/reports.md), newest first: the
 
 /** read_work's description (w642, docs/orchestrators.md "Workers read the ledger"). */
 /** The waiting_on_person tool's text (w691), for workers; docs/orchestrators.md, "Waiting, Queued, Blocked". */
-const WAITING_ON_PERSON_TOOL = `Declare that only a person can move you on (reboot/login, decision, approval, secret, hardware). Never for a computer (offline/asleep/paused/busy is Queued; timed_run, timed_place and request_pair queue by themselves — refused otherwise). Fields: who (name), what (action), about (one plain line on why it matters, no ids/PRs), questions (one plain sentence <=200 chars per decision, 2-4 short answers in the person's voice with your pick marked recommended and consequence per option, publish_review stills/clips as previews — required if request has review media unless no_previews explains why non-visual; design picks need stills per option up to 4 — NO file names, paths, code identifiers, jargon or bare ids on the card), after (what happens next). Several decisions = several questions (one card each); you resume once all are answered. End your turn with your report naming the person and action. Shows Waiting on input (never poll for a person with wake_me; optional fallback check-in keeps Waiting on input). Your next message ends the declaration.`;
+const WAITING_ON_PERSON_TOOL = `Declare that only a person can move you on (reboot/login, decision, approval, secret, hardware). Never for a computer (offline/asleep/paused/busy is Queued; timed_run, timed_place and request_pair queue by themselves — refused otherwise). Fields: who (name), what (action), about/what_changed (one plain line on what changed and why it matters, no ids/PRs), questions (ONE decision per question — never bundle two changes — one plain sentence <=200 chars, 2-4 short answers in the person's voice with your pick marked recommended and structured changes + cost with basis or "not measured"/"no change", stills via stills: [{path, look_at, sides}] on published /srv/fff/review/... paths — required if request has review media unless no_previews explains why non-visual; design picks need stills per option up to 4 — NO file names, paths, code identifiers, jargon or bare ids on the card, w9137/w9238), after (what happens next). Several decisions = several questions (one card each); you resume once all are answered. End your turn with your report naming the person and action. Shows Waiting on input (never poll for a person with wake_me; optional fallback check-in keeps Waiting on input). Your next message ends the declaration: if a person is still needed then, declare again.`;
 
 /** start_agent, message_agent and decide_work link: a person's own words to start a request whose gates are still open (w754). */
 const OVERRIDE_GATE = z
@@ -2294,7 +2294,7 @@ export class Agents {
   }
 
   /** The waiting_on_person tool (w691): the worker declares that a person must act; it ends with its next message (RemoteSession.send). */
-  private declareWaiting(sessionId: string, a: Record<string, unknown>): string {
+  private async declareWaiting(sessionId: string, a: Record<string, unknown>): Promise<string> {
     const who = String(a.who ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
     const what = String(a.what ?? '').replace(/\s+/g, ' ').trim().slice(0, 400);
     if (!who || !what) throw new Error('say whose action you wait on (who) and what they must do (what)');
@@ -2332,8 +2332,14 @@ export class Agents {
     }
     // w1868: what the request is and what happens after the answer, as the card says them. A daemon older than w1868 has
     // neither in its tool: the card derives them from the request.
-    const about = typeof a.about === 'string' ? a.about.replace(/\s+/g, ' ').trim().slice(0, WAIT_LINE_CHARS) : '';
+    const about = (typeof a.about === 'string' && a.about.trim() ? a.about : typeof a.what_changed === 'string' ? a.what_changed : '').replace(/\s+/g, ' ').trim().slice(0, WAIT_LINE_CHARS);
     const after = typeof a.after === 'string' ? a.after.replace(/\s+/g, ' ').trim().slice(0, WAIT_LINE_CHARS) : '';
+    const ptrWhat = pointerQuestionProblem(what, 'what');
+    if (ptrWhat) {
+      if (request) this.orchestrators.noteOnRequest(request, `waiting_on_person from worker ${sessionId.slice(0, 8)} refused (w9238): ${clip(ptrWhat, 160)}`);
+      console.log(`waiting_on_person refused (w9238) for worker ${sessionId.slice(0, 8)}: ${ptrWhat.slice(0, 160)}`);
+      throw new Error(`${ptrWhat} Nothing was recorded: call waiting_on_person again with the real question and options.`);
+    }
     // w1871: a still or clip on the worker's own machine shows on no card once it moves on: its published copy, or refused.
     const local = checked?.asks
       .flatMap((x) => [x.question, ...x.options.map((o) => o.description)])
@@ -2344,7 +2350,10 @@ export class Agents {
     const reqs = this.openWorkOf(this.sessions.get(sessionId).info).filter((w) => !request || w.id === request);
     // w7369 & w9137: the card stands on its own in plain, short words with no internals (file names, code, jargon, bare ids).
     const title = reqs.length === 1 ? reqs[0].title : request ? this.store.work.get(request)?.title : undefined;
-    const thin = aboutProblem(about, title ? { title } : {}) ?? (checked && 'asks' in checked ? answersProblem(checked.asks) ?? cardClarityProblem(checked.asks, { about }) : undefined);
+    const reviewRoot = reviewRootOf(this.cfg);
+    const thin =
+      aboutProblem(about, title ? { title } : {}) ??
+      (checked && 'asks' in checked ? answersProblem(checked.asks) ?? cardClarityProblem(checked.asks, { about }) : undefined);
     if (thin) {
       if (request) this.orchestrators.noteOnRequest(request, `waiting_on_person from worker ${sessionId.slice(0, 8)} refused (w7369/w9137): ${clip(thin, 160)}`);
       console.log(`waiting_on_person refused (w7369/w9137) for worker ${sessionId.slice(0, 8)}: ${thin.slice(0, 160)}`);
@@ -2354,7 +2363,7 @@ export class Agents {
       texts: [what, ...(checked?.asks ?? []).flatMap((x) => [x.question, ...x.options.flatMap((o) => [o.label, o.description ?? ''])])],
       asks: checked?.asks ?? [],
       reqs: reqs.length ? reqs : request ? [this.store.work.get(request) ?? { id: request }] : [],
-      root: reviewRootOf(this.cfg),
+      root: reviewRoot,
       noPreviews: a.no_previews,
       tool: 'waiting_on_person',
       person: who,
@@ -2364,9 +2373,28 @@ export class Agents {
       console.log(`waiting_on_person refused (w2478, w2664) for worker ${sessionId.slice(0, 8)}: ${visual.problem.slice(0, 160)}`);
       throw new Error(`${visual.problem} Nothing was recorded.`);
     }
+    const reviewBad = checked && 'asks' in checked ? cardReviewProblem(checked.asks, { about, reviewRoot }) : undefined;
+    if (reviewBad) {
+      if (request) this.orchestrators.noteOnRequest(request, `waiting_on_person from worker ${sessionId.slice(0, 8)} refused (w9238): ${clip(reviewBad, 160)}`);
+      console.log(`waiting_on_person refused (w9238) for worker ${sessionId.slice(0, 8)}: ${reviewBad.slice(0, 160)}`);
+      throw new Error(`${reviewBad} Nothing was recorded: call waiting_on_person again with it.`);
+    }
     if ('optedOut' in visual) {
       console.log(`waiting_on_person without previews (w2478) for worker ${sessionId.slice(0, 8)} on ${visual.ids.join(', ')}: ${visual.optedOut}`);
       for (const id of visual.ids) this.orchestrators.noteOnRequest(id, `waiting_on_person from worker ${sessionId.slice(0, 8)} without previews, though ${id} has review media (no_previews, w2478): "${visual.optedOut}"`);
+    }
+    // w9238: cheap reader-critic pass before recording the card.
+    const critic = this.orchestrators.cardCritic;
+    if (critic && checked && 'asks' in checked) {
+      const payer = this.sessions.get(sessionId).info.requestedBy?.userId ?? who;
+      for (const ask of checked.asks) {
+        const verdict = await critic.review(sessionId, payer, { ...ask, ...(about ? { about } : {}) });
+        if (!verdict.ok && verdict.reason) {
+          if (request) this.orchestrators.noteOnRequest(request, `waiting_on_person from worker ${sessionId.slice(0, 8)} refused by card critic (w9238): ${clip(verdict.reason, 160)}`);
+          console.log(`waiting_on_person refused by card critic (w9238) for worker ${sessionId.slice(0, 8)}: ${verdict.reason.slice(0, 160)}`);
+          throw new Error(`Card review check failed (w9238): ${verdict.reason} Fix the card and call waiting_on_person again. Nothing was recorded.`);
+        }
+      }
     }
     refuseInDryRun('waiting_on_person');
     const s = this.sessions.get(sessionId);
@@ -11917,20 +11945,44 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         ASK_TOOL,
-        `Ask your person a question with one-click answers (w1397): ${MIN_OPTIONS} to ${MAX_OPTIONS} buttons, your recommended pick first, plus "${CHAT_MORE_LABEL}" to reply. A click sends the label as their own message in their turn. Use it for EVERY question, one at a time, then end your turn. Plain short words only (w9137): one short sentence (<=200 chars), why it matters in about, short answers with consequences, no file names, code, jargon or bare ids; detail stays on the request. Stills go in the card only (w2664); a design pick: each option its own, up to 4. Labels are complete answers ("Close w983 as handled"), not "Yes".`,
+        `Ask ONE decision with ${MIN_OPTIONS}-${MAX_OPTIONS} one-click answers (w1397, w9238), recommended first, plus "${CHAT_MORE_LABEL}". Never bundle two decisions. Plain short words (<=200 chars, no internals, w9137). Use stills ([{path, look_at, sides}] on /srv/fff/review/...) and option changes + cost. Stills in card only (w2664); design pick: still per option (<=4). Complete labels, not "Yes".`,
         {
-          question: z.string().min(1).max(QUESTION_CHARS + MEDIA_CHARS).describe('One short plain sentence (<=200 chars; no file names, code, jargon or bare ids). Still/clip: ![what](<absolute path>).'),
+          question: z.string().min(1).max(QUESTION_CHARS + MEDIA_CHARS).describe('One decision in one short plain sentence (<=200 chars; no internals).'),
+          stills: z
+            .array(
+              z.object({
+                path: z.string().min(1).max(400),
+                look_at: z.string().min(1).max(200),
+                sides: z.string().max(120).optional(),
+              }),
+            )
+            .max(4)
+            .optional()
+            .describe('Published /srv/fff/review/... stills (<=4): path, look_at (what to compare), sides (e.g. "left: off, right: 2x").'),
           options: z
             .array(
               z.object({
-                label: z.string().min(1).max(LABEL_INPUT_CHARS).describe(`Short answer in their voice (no files, code or jargon). Over ${LABEL_CHARS} chars shortened into description.`),
-                description: z.string().max(DESCRIPTION_CHARS + MEDIA_CHARS).describe('Consequence in one plain line (3+ words, <=200 chars; no files, code, jargon or bare ids). Stills/clips (<=4): ![what](<path>).'),
-                recommended: z.boolean().optional().describe('true on the ONE option you most prefer.'),
+                label: z.string().min(1).max(LABEL_INPUT_CHARS).describe(`Short answer in their voice (>${LABEL_CHARS} chars moves to description).`),
+                description: z.string().max(DESCRIPTION_CHARS + MEDIA_CHARS).optional().describe('Consequence + cost in one plain line (<=200 chars); prefer changes + cost.'),
+                changes: z.string().max(160).optional().describe('What picking this changes.'),
+                cost: z.string().max(120).optional().describe('Cost/saving with basis, or "not measured" / "no change".'),
+                stills: z
+                  .array(
+                    z.object({
+                      path: z.string().min(1).max(400),
+                      look_at: z.string().min(1).max(200),
+                      sides: z.string().max(120).optional(),
+                    }),
+                  )
+                  .max(4)
+                  .optional(),
+                recommended: z.boolean().optional().describe('true on ONE preferred option.'),
               }),
             )
             .min(MIN_OPTIONS)
             .max(MAX_OPTIONS),
-          about: z.string().max(ABOUT_CHARS).optional().describe(`Required (w7369): what it is and why it matters now, in ${ABOUT_MIN_WORDS}+ plain words (no files, code, jargon or bare ids).`),
+          about: z.string().max(ABOUT_CHARS).optional().describe(`Required (w7369): what changed and why it matters now (${ABOUT_MIN_WORDS}+ plain words).`),
+          what_changed: z.string().max(ABOUT_CHARS).optional().describe('Alias for about (w9238).'),
           request: z.string().max(16).optional().describe('The request it is about ("w1821").'),
           after: z.string().max(WAIT_LINE_CHARS).optional().describe('What happens once they answer, in a line.'),
           no_previews: z.string().max(300).optional().describe('Only for a question about nothing visual on a request that has review stills or clips (a plan, a cost, a merge order): why no preview applies, in a line. Logged on the request (w2478). Never for a design pick (w2664).'),
@@ -12123,14 +12175,35 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (w) o.noteOnRequest(w.id, `decide_work ask refused (w2648): its answers differed only in where or when it runs`);
             throw new Error(forkAsk);
           }
+          const reviewRoot = reviewRootOf(this.cfg);
+          const ptrQ = a.action === 'ask' && typeof a.note === 'string' ? pointerQuestionProblem(a.note, 'note') : undefined;
+          if (ptrQ) throw new Error(`${ptrQ} Call decide_work ask again with the real question and options.`);
           const clarity = checked && 'asks' in checked ? cardClarityProblem(checked.asks) : undefined;
           if (clarity) throw new Error(`${clarity} Call decide_work ask again with plain, short words.`);
           // w2478: a question about a request with review stills or clips shows one of them, or says why none applies.
           if (checked && 'asks' in checked) {
             const w = this.store.work.get(String(a.id ?? '').trim().toLowerCase());
-            const v = visualAskCheck({ texts: checked.asks.flatMap((x) => [x.question, ...x.options.flatMap((op) => [op.label, op.description ?? ''])]), asks: checked.asks, reqs: w ? [w] : [], root: reviewRootOf(this.cfg), noPreviews: a.no_previews, tool: 'decide_work ask', person: w?.requestedBy.displayName ?? 'the person' });
+            const v = visualAskCheck({ texts: checked.asks.flatMap((x) => [x.question, ...x.options.flatMap((op) => [op.label, op.description ?? ''])]), asks: checked.asks, reqs: w ? [w] : [], root: reviewRoot, noPreviews: a.no_previews, tool: 'decide_work ask', person: w?.requestedBy.displayName ?? 'the person' });
             if (!v.ok) throw new Error(v.problem);
+            const localMedia = checked.asks
+              .flatMap((x) => [x.question, ...x.options.map((op) => op.description)])
+              .flatMap((t) => splitMedia(t).media.map((m) => m.url))
+              .find((u) => outsideReview(u, reviewRoot));
+            if (localMedia) throw new Error(`"${localMedia}" is on a worker machine, not published to the portal (w9238). Publish it with publish_review first.`);
+            const reviewBad = cardReviewProblem(checked.asks, { reviewRoot });
+            if (reviewBad) throw new Error(`${reviewBad} Call decide_work ask again with plain, short words.`);
             if ('optedOut' in v && w) o.noteOnRequest(w.id, `decide_work ask without previews, though ${w.id} has review media (no_previews, w2478): "${v.optedOut}"`);
+            const critic = this.orchestrators.cardCritic;
+            if (critic) {
+              const payer = w?.requestedBy.userId ?? 'dispatcher';
+              for (const ask of checked.asks) {
+                const verdict = await critic.review(`dispatcher:${w?.id ?? a.id ?? ''}`, payer, ask);
+                if (!verdict.ok && verdict.reason) {
+                  console.log(`decide_work ask refused by card critic (w9238) on ${w?.id ?? a.id}: ${verdict.reason.slice(0, 160)}`);
+                  throw new Error(`Card review check failed (w9238): ${verdict.reason} Fix the card and call decide_work ask again.`);
+                }
+              }
+            }
           }
           // w8065: a block's pull requests as GitHub reads them, so its own-PR check reads their Request and Part of lines.
           const prHeads = new Map<string, PrHealth | undefined>();
@@ -12249,6 +12322,17 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         .find((x) => x.p || (l.state === 'waiting' && asksAPerson(report(x.s))));
       if (!said) continue;
       const line = said.p?.line ?? reportTail((report(said.s) ?? '').trim(), 600);
+      // w9238 (w9675): a worker's later turn (e.g. woken by [follow-up filed], which clears waitingOn) may end with a
+      // status line like "w9675: still open: waiting on lothsahn to answer the three questions on the card...". Never
+      // emit a bare report wait that would overwrite an already-open declared card with structured questions/options.
+      if (
+        w.needsYou &&
+        !w.needsYou.answered &&
+        w.needsYou.worker === said.s.id &&
+        (w.needsYou.asks?.length || (w.needsYou.kind === 'declared' && pointerQuestionProblem(line)))
+      ) {
+        continue;
+      }
       // w9032: one spelling per person ("ben" from a standing agent's request, "Ben" from a worker's line).
       const names = [...new Set((said.p?.who ? [said.p.who] : l.state === 'waiting' && l.waitsOn?.length ? l.waitsOn : w.requesters.map((r) => r.displayName)).map((n) => canonicalPerson(n, this.identity.list(), [w.requestedBy, ...w.requesters])))];
       // When it was said (w1812): the turn that just ended is now; a kept report is its own time.
@@ -12568,7 +12652,7 @@ ${this.worldBrief(false)}
 - To get work done, request_work with a brief a worker could act on (goal, done-criteria, constraints, the skill to use if one fits, related ids: spec, PR, session, sandbox). For work that spends money, publishes, changes something live, releases or changes what players see, the brief also lists the decisions the work must settle (a list of topics gets topic research), says the worker settles its own guesses by research, and names the first check after it goes live: when, and by which breakdown. A release's brief also says "post the patch notes in #dev-patch-notes once live": a release is done only when it is live and its notes are posted. ${BRIEF_NOW_ONLY} Tell ${n} in a line what you filed and any overlap the tool reported. Do not promise a sandbox or a start time: the dispatcher decides.
 - Desyncs, crashes and hangs are urgent (w4810): raise one of ${n}'s still open below urgent with update_work (a hitch is not a hang; urgent approves nothing).
 - Reports (w5223, docs/reports.md): mark request_work report <kind> only when ${n}'s own words ask for a report or a design to review, or it is a cost estimate; a question or an investigation is answered in the worker's final message.
-- Ask every question to ${n} with ask_person, never in text only (w1868: each is a Waiting-tab card; set about, request, after): one recommended option, plain short words (<=200 chars, no files, code, jargon or bare ids, w9137). A visual question carries its stills and clips in it as ![what](<path>), else refused (w1602, w2478; no_previews: why none applies). Design pick: still per option (<=4; no_previews never excuses it). Previews in card only (w2664); if refused, fix and retry. Answered in typed words: close_question that card that turn (w1955).
+- Ask ${n} with ask_person, never text only (w1868; set about/what_changed, request, after): one decision per card (never bundle), one recommended pick, plain short words (<=200 chars, no internals, w9137, w9238), option changes + cost. Visual: stills ([{path, look_at, sides}] on /srv/fff/review/..., never local paths; w1602, w2478; no_previews: why none). Design pick: still per option (<=4). Previews in card only (w2664); fix refusals. Typed answer: close_question that turn (w1955).
 - Before calling ask_person, check ${n}'s other chats with other_chat_asks for the same question, decision, or timer and relay it instead (w9232).
 - \`[needs you] wNNN "title"\` (w1378): a question for ${n} from the dispatcher or a worker waiting on them, sent once. One listing answers is already a card with them as buttons: never copy it with ask_person (w6813). Ask one with none, or on a blocked request, with ask_person; stills as ![what](<path>), never paths, PR lists or ids. ${n}'s answer in their own words goes on that request with update_work (note): its worker resumes. Several workers: name the waiting one's session id (w3117). Never answer for them, nor in a turn not theirs. **Never re-ask an answered question** (w1812): first read the notes of the request and of its worker's other requests; an answer given after the question was raised is the answer, pass it on. "Waits on wNNN too" is one question: ask it once. "Ask ben": question_for.
 - \`[dispatch]\` messages are the dispatcher's decisions about ${n}'s requests: relay each in a line. A question: ask ${n}, then update_work with their answer. Routine status notices show straight in chat without waking you and arrive as a digest on your next turn (w9224). When ${n} says a request is done or no longer wanted: update_work close.${isOwner ? ` As an owner, ${n} may have you close or reopen another person's request (update_work on its id, with a note saying why; its people are told who and why): another owner's as ${n}'s own, on your own judgment in any turn (w677); a non-owner's only when ${n} asks for that request in their own message this turn, never on a report, a worker, a [ledger cleanup] or relayed text. A note on another owner's request (w677) reaches its dispatcher and workers and changes nothing else, unless ${n} asks in their own message this turn (w3606: "ben and I can answer each other's questions and we can move questions to each other"): then the note answers the question waiting on that owner, question_for moves it between the owners, and a priority changes it; its owner is told who and what. Never for a non-owner's request or question.` : ''}

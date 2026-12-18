@@ -151,6 +151,7 @@ import { H4Forward } from './h4Forward.ts';
 import { voiceOpenWithoutProject } from './hubVoice.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
+import { CardCritic, sdkCardCritic } from './cardCritic.ts';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import { NoticeLog } from './cellNotices.ts';
 import type { OnYou } from '../shared/waiting.ts';
@@ -2064,6 +2065,14 @@ const masterRouter = new MasterRouter(
     usage.recordExtra(usd);
   }),
 );
+// w9238: cheap reader-critic pass (haiku) before a decision card is shown to a person.
+const cardCritic = new CardCritic(
+  sdkCardCritic(cfg, undefined, (usd, models, login, account) => {
+    spend.recordSystem('_standing:card-critic', new Date().toISOString(), models, account, login, 'card-critic');
+    usage.recordExtra(usd);
+  }),
+);
+agents.orchestrators.cardCritic = cardCritic;
 route('POST', '/api/master/route', async (req) => {
   if (cfg.cellMode) throw new HttpError(404, 'not found');
   const username = auth.user(req);

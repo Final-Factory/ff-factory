@@ -89,16 +89,41 @@ export const questionsShape = (bare = false) => {
   };
   const words = d(`ONE plain question of at most ${CARD_QUESTION_CHARS} characters (its stills aside), readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).`);
   const label = d('A full-sentence answer in their voice, sent as their words; never just "Yes". Over 90 characters it is shortened and the full text goes in its description.');
-  const desc = d('One line: what it means.');
+  const desc = d('One line: what it changes and what it costs/saves (or "not measured"). Prefer structured changes + cost fields.');
+  const changes = d('Structured: what picking this option changes, in a few plain words (w9238).');
+  const cost = d('Structured: what it costs or saves with basis, or "not measured" / "no change" (w9238).');
   const rec = d('true on the ONE you recommend.');
+  const stillShape = z.object({
+    path: str(400, 1, d('Published portal path (/srv/fff/review/...) from publish_review.')),
+    look_at: str(200, 1, d('What to look at or compare in this still ("jagged vs smooth station edges").')),
+    sides: str(120, 0, d('Which side is which in a comparison ("left: off, right: 2x").')).optional(),
+  });
+  const stills = z.array(stillShape).max(4).optional().describe('Structured stills/clips (<=4): portal assembles each into a captioned preview (w9238).');
   const options = z.array(
-    z.object({
-      label: str(LABEL_INPUT_CHARS, 1, label),
-      description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
-      recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
-    }),
+    bare
+      ? z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          recommended: z.boolean().optional(),
+        })
+      : z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          changes: str(160, 0, changes).optional(),
+          cost: str(120, 0, cost).optional(),
+          stills,
+          recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
+        }),
   );
-  const asks = z.array(z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options: bare ? options : options.min(MIN_OPTIONS).max(MAX_OPTIONS) }));
+  const asks = z.array(
+    bare
+      ? z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options })
+      : z.object({
+          question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words),
+          stills,
+          options: options.min(MIN_OPTIONS).max(MAX_OPTIONS),
+        }),
+  );
   return bare ? asks : asks.min(1).max(MAX_ASKS);
 };
 
@@ -307,7 +332,8 @@ export const CATALOG = {
     who: z.string().min(1).max(120).describe('Whose action it waits on: a name ("Ben"), several separated by commas, or "a reviewer".'),
     what: z.string().min(1).max(400).describe('What they must do, in a line ("reboot the m3 and log in: FileVault asks for a password").'),
     questions: questionsShape().describe(`What their card on the dashboard asks: ONE question per decision (several decisions: one each, at most ${MAX_ASKS}, a card each, w6925), each with 2 to 4 full-sentence answers as buttons, your pick marked recommended, each answer's description saying what it does and costs (time, spend, risk). An action ("reboot the m3") is a question too: "Have you rebooted the m3 and logged in?" with "Done: the m3 is back" / "Not today". Stills and clips go in as ![what](<path>) previews, by the path publish_review answers (a path on your own machine shows on no card); pull requests, ids and report text stay in your report.`),
-    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
+    about: z.string().min(1).max(WAIT_LINE_CHARS).optional().describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
+    what_changed: z.string().min(1).max(WAIT_LINE_CHARS).optional().describe('Alias for about: what changed and why it matters now, in one plain line (w9238).'),
     after: z.string().min(1).max(WAIT_LINE_CHARS).describe('What happens once they answer ("I merge the fix and it ships in the next dev build"; "I build the picked look and bring you its clip").'),
     request: z.string().max(16).optional().describe('The request ("w665") it is about, when you serve several; default: all of them.'),
     decided_override: z.string().max(300).optional().describe('Only after a refusal that their note already decided it (w2085), or that their own notes on the request may settle a question (w2756): what those notes leave open, for each question. Logged on the request.'),

@@ -77,8 +77,13 @@ function rowWords(app: AppState, it: Card): { question: string; chips: string[];
     }
     case 'wait': {
       const { w, ask } = it.item;
-      // w6925: a question's own card of several shows its own question.
-      const one = it.part ? (w.needsYou?.asks?.length ? w.needsYou.asks : w.question?.asks)?.[it.part.index] : undefined;
+      // w6925 + w9238: always show the actual structured question when one exists (both multi-card parts and single-question cards),
+      // never a summary `what` or worker status line in its place.
+      const asks = w.needsYou && !w.needsYou.answered && w.needsYou.asks?.length ? w.needsYou.asks : w.question?.asks;
+      const openIdx = it.part
+        ? it.part.index
+        : asks?.findIndex((_, i) => !(w.needsYou?.answeredAsks ?? []).includes(i));
+      const one = openIdx !== undefined && openIdx >= 0 ? asks?.[openIdx] : undefined;
       const q = one ? splitMedia(one.question).text : w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
       const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits on this' : ''].filter(Boolean);
       return { question: ask === 'approve' ? `${w.title}` : q, chips, about: `${w.id} · ${clip(w.title, 60)}` };
