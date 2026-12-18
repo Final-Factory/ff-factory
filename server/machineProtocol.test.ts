@@ -277,7 +277,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w9596 (no bump): `renameSandbox?: boolean` on `hello` (daemon to portal, optional) and `sandbox` op `rename` (portal to
 // daemon, sent only to a daemon offering `renameSandbox`, answered by `sandbox_result`). An older portal ignores `renameSandbox`
 // and never sends `rename`; an older daemon omits `renameSandbox` and the portal refuses `rename_sandbox` until it updates.
-const DECIDED = { protocol: 9, fingerprint: 'e4df29bff800a9c9' };
+// w9691 (no bump): `usage_sample` and `usage_history_sync` (daemon to portal, new): 10-minute machine usage samples for
+// portal_logs usage_history / system_status history mode. An older portal has no case for them and drops them; an older daemon
+// never sends them (usage history stays empty until it updates).
+const DECIDED = { protocol: 9, fingerprint: '9b94da77ac302d49' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

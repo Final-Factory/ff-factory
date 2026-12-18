@@ -26,6 +26,7 @@ import { CensusWatch, censusOf, placementCountMode, placementCountOf, type Place
 import type { CatalogTool, LaunchSpec, ToolHandler } from './launch.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
+import type { UsageSample } from '../shared/usageHistory.ts';
 import { AnsweredCalls } from './answeredCalls.ts';
 import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
 import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, unwaitedAnswer } from './machineLink.ts';
@@ -1283,6 +1284,8 @@ export class MachineManager {
   cleanupLog?: (machineId: string, entry: Record<string, unknown>) => void;
   /** w9269: ci first / bench quiet event from a machine daemon, kept on the portal for portal_logs (wired by index.ts). */
   processThrottle?: (machineId: string, event: ProcessThrottleEvent) => void;
+  /** w9691: 10-minute machine usage sample from a daemon, kept on the portal for usage_history (wired by index.ts). */
+  usageSample?: (machineId: string, sample: UsageSample) => void;
   private readonly cleanupCalls = new Map<string, { resolve: (s: CleanupSummary) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8518: firewall_remove_gone runs waiting for their daemon's remove_gone_result. */
   private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
@@ -3975,6 +3978,14 @@ export class MachineManager {
         return;
       case 'process_throttle':
         if (msg.event && typeof msg.event === 'object') this.processThrottle?.(id, msg.event);
+        return;
+      case 'usage_sample':
+        if (msg.sample && typeof msg.sample === 'object') this.usageSample?.(id, msg.sample);
+        return;
+      case 'usage_history_sync':
+        if (Array.isArray(msg.samples)) {
+          for (const s of msg.samples.slice(-144)) if (s && typeof s === 'object') this.usageSample?.(id, s);
+        }
         return;
       case 'disk_usage_result': {
         const call = this.diskUsageCalls.get(msg.id);

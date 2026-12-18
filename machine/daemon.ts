@@ -33,6 +33,9 @@ import { MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VE
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { StallProfiler } from '../server/stallProfile.ts';
+import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
+import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
+import { collectUsageSample } from './usageHistory.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
 import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
@@ -3990,6 +3993,12 @@ export class Daemon {
     this.timers.push(setInterval(loopLabel('timer selfUpdate.tick', () => void this.selfUpdate.tick().catch((e) => log(`update job report: ${(e as Error).message}`))), 10_000));
     this.timers.push(setInterval(loopLabel('timer reportStats', () => void this.reportStats()), STATS_MS));
     this.timers.push(setInterval(loopLabel('timer reportBenchHours', () => void this.reportBenchHours()), BENCH_HOURS_MS));
+    // w9691: 10-minute machine usage-stats history (written locally under <appDir>/logs/ and sent to the portal; skipped while bench/timing locked).
+    if (process.env.FF_KEEP_AWAKE !== 'off') {
+      const usageTick = loopLabel('timer recordUsageSample', () => void this.recordUsageSample());
+      this.timers.push(setTimeout(usageTick, 30_000).unref());
+      this.timers.push(setInterval(usageTick, USAGE_HISTORY_EVERY_MS).unref());
+    }
     this.timers.push(
       setInterval(loopLabel('timer testHistory.tick', () => {
         if (this.ws?.readyState !== WebSocket.OPEN) return;
@@ -4857,6 +4866,59 @@ export class Daemon {
       log(`bench hours: ${(e as Error).message}`);
     } finally {
       this.benchHoursBusy = false;
+    }
+  }
+
+  /**
+   * 10-minute machine usage sample (w9691, machine/usageHistory.ts): CPU, RAM, per-drive disk free & I/O, GPU,
+   * thermal/throttling, load average, top CPU/RAM processes, busy CI runners & job IDs, running agents, Unity editors,
+   * and visible Windows terminal windows. Written locally to `<appDir>/logs/usage-history.jsonl` (readable by
+   * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
+   */
+  private usageHistoryBusy = false;
+  private async recordUsageSample() {
+    if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
+    this.usageHistoryBusy = true;
+    try {
+      const procs = await this.procs().catch(() => []);
+      const sample = await collectUsageSample({
+        root: this.cfg.root,
+        extraLocked: !!this.timed?.busy(),
+        getHostStats: async () =>
+          this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.probes.stats(this.diskPath()),
+        getProcs: () => procs,
+        getUnity: () => this.slots.report(),
+        getAgents: () => {
+          const c = this.census();
+          return {
+            active: this.entries.size,
+            midTurn: c.midTurn.length,
+            ...(c.midTurn.length ? { sessions: c.midTurn.map((x) => x.id).slice(0, 24) } : {}),
+          };
+        },
+      });
+      if (!sample) return;
+      appendUsageSample(path.join(appDirOfConfig(this.cfg), 'logs'), sample);
+      if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: 'usage_sample', sample });
+    } catch (e) {
+      log(`usage history: ${(e as Error).message}`);
+    } finally {
+      this.usageHistoryBusy = false;
+    }
+  }
+
+  /** Backfill recent local usage samples (last 6 h, up to 36) on welcome so portal restarts leave no gaps (w9691). */
+  private syncUsageHistory() {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    try {
+      const samples = readUsageHistory(path.join(appDirOfConfig(this.cfg), 'logs'), {
+        sinceMs: Date.now() - 6 * 60 * 60_000,
+        limit: 36,
+        order: 'oldest',
+      });
+      if (samples.length) this.send({ type: 'usage_history_sync', samples });
+    } catch (e) {
+      log(`usage history sync: ${(e as Error).message}`);
     }
   }
 
@@ -8507,6 +8569,7 @@ export class Daemon {
         // w8913 S3: a child tells its parent it is linked to its cell, on this version (its rollout came through).
         this.reportToParent(true);
         void this.reportBenchHours();
+        this.syncUsageHistory();
         // The worker fence's state (w5555): the portal alerts on a failed one and places no worker here.
         this.send({ type: 'worker_fence', fence: this.fence.state });
         // w5916: what a hold does to the runners, again for this link (the portal sends its hold after the welcome)
