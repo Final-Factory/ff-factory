@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { isDeadWatchName } from "../server/fsLink.ts";
 import {
   MARKER,
   QUIET_MS,
@@ -1758,4 +1759,68 @@ test("review w8278 1, 2: eachUvClone lets a waiting ensure in between clones, an
   await ensured;
   assert.equal(arounds, 3);
   assert.ok(order.indexOf("ensure") < order.indexOf("agent3"), `ensure got the lane before the sweep ended: ${order.join(", ")}`);
+});
+
+test("w9694: isDeadWatchName matches Windows \\\\?\\ deleted-directory sentinel only", () => {
+  assert.equal(isDeadWatchName("\\\\?\\F:\\ffw\\tools\\gh"), true);
+  assert.equal(isDeadWatchName("gh"), false);
+  assert.equal(isDeadWatchName("sub\\file.txt"), false);
+  assert.equal(isDeadWatchName(""), false);
+  assert.equal(isDeadWatchName(null), false);
+  assert.equal(isDeadWatchName(undefined), false);
+});
+
+test("w9694: watchShared closes a watched subdir when it is renamed and deleted without spinning or logging \\\\?\\ paths", async (t) => {
+  const folder = path.join(tmp(t), "tools");
+  const sub = path.join(folder, "gh");
+  const old = path.join(folder, "gh.old-1");
+  fs.mkdirSync(sub, { recursive: true });
+  await wait(300);
+  const lines: string[] = [];
+  let ownsCalls = 0;
+  const stop = watchShared([folder], (l) => lines.push(l), {
+    daemonOwns: () => {
+      ownsCalls++;
+      return false;
+    },
+  });
+  t.after(stop);
+  fs.renameSync(sub, old);
+  fs.rmSync(old, { recursive: true, force: true });
+  await wait(400);
+  assert.equal(
+    lines.some((l) => l.includes("\\?\\")),
+    false,
+    `must not log dead-watcher \\\\?\\ paths: ${lines.join("\n")}`,
+  );
+  // Before w9694 on Windows ReFS, deleting a watched subdir spun ~130k events/s forever.
+  assert.ok(ownsCalls < 200, `expected watcher to stop cleanly, saw ${ownsCalls} daemonOwns calls`);
+});
+
+test("w9694: sharedEventHandler skips daemonOwns after hourly dedup hit and skips second call on active write", () => {
+  let clock = 10_000;
+  const lines: string[] = [];
+  let ownsCalls = 0;
+  let active = false;
+  const on = sharedEventHandler((l) => lines.push(l), {
+    now: () => clock,
+    daemonOwns: (_f, _t, changed) => {
+      ownsCalls++;
+      return active && changed === undefined;
+    },
+  });
+  const top = path.resolve("/ffw/tools");
+  // First event for a missing file: calls daemonOwns(written, t) then daemonOwns(written, t, null), then logs.
+  on(top, top, "foo.txt");
+  assert.equal(lines.length, 1);
+  const afterFirst = ownsCalls;
+  // Repeated events for the same key within the hour must return before lstatSync + daemonOwns.
+  for (let i = 0; i < 100; i++) on(top, top, "foo.txt");
+  assert.equal(ownsCalls, afterFirst, "already-logged key should not call daemonOwns again");
+  // Active daemon write: returns on the first (pre-lstat) daemonOwns check.
+  active = true;
+  const beforeActive = ownsCalls;
+  on(top, top, "bar.txt");
+  assert.equal(ownsCalls, beforeActive + 1, "active daemon write should return before lstatSync");
+  assert.equal(lines.length, 1);
 });
