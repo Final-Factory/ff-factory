@@ -1537,14 +1537,14 @@ lothsahn's to decide. Set it through the ops worker (`machine_update` with `ffu_
 
 What the mode changes for a slot:
 
-| | Before | With `ffuCacheShare` on |
-|---|---|---|
-| Cargo home | one per slot (`ffu-sandboxes/<slot>/cargo-home`, the lease) | one for every slot: `cache/ffu-shared/cargo` |
-| sccache store | `cache/sccache`, 10 GiB, shared with the CI runners' servers | `cache/ffu-shared/sccache`, 40 GiB at least (`compileCache.gb` when that is more), slots only |
-| `SCCACHE_BASEDIRS` | the slot's checkout, cargo home and target's folder | none, and take unsets one an earlier take left in the shell |
-| `--remap-path-prefix` of the cargo home | set | not set |
-| The cross-machine server (`compileCache.url`) | read when it answers | not used |
-| A released slot's target | stays warm for the next holder | set aside in one rename under the slots lock, then deleted |
+| | Before (`off`) | With `ffuCacheShare` `cargo` (w9593) | With `ffuCacheShare` `on` (w8814) |
+|---|---|---|---|
+| Cargo home | one per slot (`ffu-sandboxes/<slot>/cargo`, the lease) | one for every slot: `cache/ffu-shared/cargo` | one for every slot: `cache/ffu-shared/cargo` |
+| sccache store | `cache/sccache`, 10 GiB, shared with the CI runners' servers | unchanged (`cache/sccache`) | `cache/ffu-shared/sccache`, 40 GiB at least (`compileCache.gb` when that is more), slots only |
+| `SCCACHE_BASEDIRS` | the slot's checkout, cargo home and target's folder | unchanged | none, and take unsets one an earlier take left in the shell |
+| `--remap-path-prefix` of the cargo home | set | unchanged | not set |
+| The cross-machine server (`compileCache.url`) | read when it answers | unchanged | not used |
+| A released slot's target | stays warm for the next holder | stays warm for the next holder | set aside in one rename under the slots lock, then deleted |
 
 **Why no base dirs.** `SCCACHE_BASEDIRS` strips the listed folders from a compile's key, so two slots get the same key
 for a crate that reads its own path at compile time (`env!("CARGO_MANIFEST_DIR")`, `env!("OUT_DIR")`), and one slot is

@@ -1567,21 +1567,22 @@ test('review w9084 L5: install.sh and install.ps1 take the same --ffu-slot-lease
   }
 });
 
-test('w8814: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off or on is refused', () => {
+test('w8814/w9593: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off, cargo or on is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-fcs-${process.pid}`);
   const l = layoutOf(root);
-  const written = (config: Record<string, unknown>, f: { ffuCacheShare?: 'off' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const written = (config: Record<string, unknown>, f: { ffuCacheShare?: 'off' | 'cargo' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
   assert.equal('ffuCacheShare' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
-  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuCacheShare: m }, p).ffuCacheShare, m, `${p} ${m}`);
-  const had = { ...BEAST_CONFIG, ffuCacheShare: 'on' };
-  assert.equal(written(had, {}).ffuCacheShare, 'on', 'unset carries it');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'cargo', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuCacheShare: m }, p).ffuCacheShare, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, ffuCacheShare: 'cargo' };
+  assert.equal(written(had, {}).ffuCacheShare, 'cargo', 'unset carries it');
   assert.equal(written(had, { ffuCacheShare: 'off' }).ffuCacheShare, 'off', 'the way back replaces it');
   const cfg = { a: 1 };
   assert.equal(applyFfuCacheShare(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyFfuCacheShare(cfg, 'cargo'), { a: 1, ffuCacheShare: 'cargo' });
   assert.deepEqual(applyFfuCacheShare(cfg, 'on'), { a: 1, ffuCacheShare: 'on' });
   assert.equal(ffuCacheShareFlag(undefined), undefined);
-  for (const m of ['off', 'on']) assert.equal(ffuCacheShareFlag(m), m);
-  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuCacheShareFlag(bad), /--ffu-cache-share is off or on/);
+  for (const m of ['off', 'cargo', 'on']) assert.equal(ffuCacheShareFlag(m), m);
+  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuCacheShareFlag(bad), /--ffu-cache-share is off, cargo or on/);
 });
 
 test('w8623: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cache and --ffu-take-admission write their daemon.json Mode key on every OS; unset carries it; anything but off, warn or on is refused', () => {

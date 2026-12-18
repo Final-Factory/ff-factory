@@ -1472,16 +1472,17 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.deepEqual(machineUpdateSshFlags('darwin', { ffuSlotLease: 'off' }), ['--ffu-slot-lease off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuSlotLease: 'on' }), ['--ffu-slot-lease on'], 'every OS');
   assert.deepEqual(machineUpdateSshFlags('linux', {}), [], 'unset: no flag, the install keeps what daemon.json has');
-  // w8814: the shared compile caches switch, the same way: off or on alone is a valid update over the link, and the ssh route carries it.
-  for (const m of ['off', 'on'] as const) {
+  // w8814/w9593: the shared compile caches switch, the same way: off, cargo or on alone is a valid update over the link, and the ssh route carries it.
+  for (const m of ['off', 'cargo', 'on'] as const) {
     ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: m });
     assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { ffuCacheShare: m } });
   }
   const beforeFcs = asked.length;
-  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: bad as never }), /ffu_cache_share: off or on/);
+  for (const bad of ['yes', 'warn', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', ffuCacheShare: bad as never }), /ffu_cache_share: off, cargo or on/);
   assert.equal(asked.length, beforeFcs, 'a refused value asks nothing');
-  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuCacheShare: 'on' });
-  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuCacheShare: 'on' } }, 'a Windows PC too');
+  ops.machineInstall(ben, { machine: 'coosego', workId: 'w847', ffuCacheShare: 'cargo' });
+  assert.deepEqual(asked.at(-1), { id: 'coosego', flags: { ffuCacheShare: 'cargo' } }, 'a Windows PC too');
+  assert.deepEqual(machineUpdateSshFlags('win32', { ffuCacheShare: 'cargo' }), ['-FfuCacheShare cargo']);
   assert.deepEqual(machineUpdateSshFlags('win32', { ffuCacheShare: 'on' }), ['-FfuCacheShare on']);
   assert.deepEqual(machineUpdateSshFlags('darwin', { ffuCacheShare: 'off' }), ['--ffu-cache-share off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuCacheShare: 'on' }), ['--ffu-cache-share on'], 'every OS');
