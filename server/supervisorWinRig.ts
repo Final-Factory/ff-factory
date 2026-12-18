@@ -145,7 +145,7 @@ export function rig(t: { after: (fn: () => void) => void }, plan: string, opts: 
   assert.ok(s.includes("Join-Path $F 'idle.txt'") && s.includes("Join-Path $F 'console.txt'"), 'the console readers are stubbed');
   // Test speed: 1 s to call a marked daemon stuck, 200 ms steps, 1 s for a kill to take, no back-off.
   s = s.replace(`$stuckAfter = ${win.SUPERVISOR_STUCK_AFTER_S}\n`, '$stuckAfter = 1\n').replace('$waitStepMs = 5000\n', '$waitStepMs = 200\n').replace('$p.WaitForExit(15000)', '$p.WaitForExit(1000)').replace(/\$delay = 10\b/g, `$delay = ${opts.delay ?? 0}`).replace('$leftWaitS = 10\n', '$leftWaitS = 0\n');
-  if (process.platform !== 'win32') s = s.replace(/-WindowStyle Hidden /g, '').replace("'machine\\daemon.ts'", "'machine/daemon.ts'");
+  if (process.platform !== 'win32') s = s.replace(/-(?:WindowStyle Hidden|NoNewWindow) /g, '').replace("'machine\\daemon.ts'", "'machine/daemon.ts'");
   const pids = () =>
     fs.existsSync(path.join(dir, 'pids.txt'))
       ? fs

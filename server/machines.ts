@@ -3491,7 +3491,11 @@ export class MachineManager {
         const baseline = sanitizeBaseline((msg.info as { baseline?: unknown } | undefined)?.baseline);
         // w6949: its machine config report, kept within bounds.
         const machineConfig = sanitizeMachineConfigReport((msg.info as { machineConfig?: unknown } | undefined)?.machineConfig);
-        Object.assign(m, { info: msg.info ? { ...msg.info, baseline, machineConfig } : msg.info, home: msg.home || m.home, platform, daemonStopped: undefined, relocatedTo: undefined, awaitingInstall: undefined });
+        // w9686: visible Windows Terminal window count on Windows daemons, logged so portal_logs shows it directly.
+        const rawTw = (msg.info as { terminalWindows?: unknown } | undefined)?.terminalWindows;
+        const terminalWindows = typeof rawTw === 'number' && Number.isInteger(rawTw) && rawTw >= 0 && rawTw <= 10_000 ? rawTw : undefined;
+        if (terminalWindows !== undefined) console.log(`[machines] ${id} hello: ${terminalWindows} visible Windows Terminal window(s) (w9686)`);
+        Object.assign(m, { info: msg.info ? { ...msg.info, baseline, machineConfig, ...(terminalWindows !== undefined ? { terminalWindows } : {}) } : msg.info, home: msg.home || m.home, platform, daemonStopped: undefined, relocatedTo: undefined, awaitingInstall: undefined });
         // A worker root install (w513): its folders; a pool folder that changed goes back to it at once.
         const relaid = msg.layout ? adoptLayout(m, msg.layout) : leaveRoot(m);
         // w7002: an enforcing file the daemon already trusts (a reconnect) is taken now, after the install's own values.

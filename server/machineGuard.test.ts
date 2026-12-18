@@ -446,7 +446,7 @@ test('w3721: the runner restart script starts the scheduled task naming the runn
   assert.match(s, /^\$root = 'V:\\ffw\\ffu-runners\\ffu-lothdesktop-1'$/m);
   assert.ok(s.includes(String.raw`$re = [regex]::Escape($root) + '(?![\w.-])'`), 'ffu-lothdesktop-1 must not match ffu-lothdesktop-10');
   assert.match(s, /Start-ScheduledTask -InputObject \$t/);
-  assert.match(s, /Start-Process -FilePath \(Join-Path \$root 'run\.cmd'\)/);
+  assert.match(s, /Start-Process -FilePath 'conhost\.exe' -ArgumentList \('--headless cmd\.exe \/c "' \+ \(Join-Path \$root 'run\.cmd'\) \+ '"'\)/);
   assert.throws(() => runnerRestartScript("V:/x'; Write-Host hi"), /not a runner folder/);
   assert.throws(() => runnerRestartScript('/home/x/runner'), /not a runner folder/);
   assert.throws(() => runnerRestartScript('V:/x\u2019; Write-Host hi'), /not a runner folder/);

@@ -177,7 +177,7 @@ test('windows: the supervisor finds its own folder, passes the config, restarts 
   assert.match(s, /\$F = \$PSScriptRoot/, 'not $env:USERPROFILE: the folder it was written to');
   assert.match(s, /'--disable-warning=ExperimentalWarning' \+ ' "' \+ \$daemon \+ '" "' \+ \(Join-Path \$F 'daemon\.json'\)/);
   assert.doesNotMatch(s, /strip-types/);
-  assert.match(s, /-WindowStyle Hidden -PassThru -RedirectStandardOutput/);
+  assert.match(s, /-NoNewWindow -PassThru -RedirectStandardOutput/);
   assert.match(s, /\$delay = \[Math\]::Min\(\$delay \* 2, 300\)/);
   // w2038: each run's log is kept under its own stamp (never one .prev that the next restart overwrites).
   assert.doesNotMatch(s, /\.prev/);

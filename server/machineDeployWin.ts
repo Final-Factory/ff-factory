@@ -380,7 +380,7 @@ function Invoke-FFQuietRelease {
     $flags = $(if ($a.Success) { $a.Groups[1].Value } else { '' })
     $logs = Join-Path $d 'logs'
     try {
-      $p = Start-Process -FilePath $node -ArgumentList ($flags + ' "' + $cli + '" "' + ($root -replace '(\\\\+)$', '$1$1') + '" --daemon-stopped') -WorkingDirectory (Join-Path $d 'app') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs 'quiet-release.log') -RedirectStandardError (Join-Path $logs 'quiet-release.err.log')
+      $p = Start-Process -FilePath $node -ArgumentList ($flags + ' "' + $cli + '" "' + ($root -replace '(\\\\+)$', '$1$1') + '" --daemon-stopped') -WorkingDirectory (Join-Path $d 'app') -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs 'quiet-release.log') -RedirectStandardError (Join-Path $logs 'quiet-release.err.log')
       # the handle read now, or ExitCode is empty once it ended (Start-Process -PassThru; measured on BEAST)
       $null = $p.Handle
       if (-not $p.WaitForExit(${QUIET_RELEASE_WAIT_MS})) { try { $p.Kill() } catch { }; Write-Host "bench quiet (w8143): the resume of what a turn paused took over ${QUIET_RELEASE_WAIT_MS / 1000} s and was ended; see logs\\quiet-release.log" }
@@ -1213,7 +1213,7 @@ while ($true) {
   $asked = $false
   Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
   try {
-    $proc = Start-Process -FilePath $node -ArgumentList $argv -WorkingDirectory $app -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs $out) -RedirectStandardError (Join-Path $logs $err)
+    $proc = Start-Process -FilePath $node -ArgumentList $argv -WorkingDirectory $app -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logs $out) -RedirectStandardError (Join-Path $logs $err)
     $null = $proc.Handle
     Say "started the daemon, pid $($proc.Id)"
     Beat $proc.Id

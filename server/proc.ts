@@ -159,8 +159,9 @@ export async function launchIndependent(cmd: string, args: string[]): Promise<nu
   const relay = [
     '$a = $env:FFSB_LAUNCH_ARGS | ConvertFrom-Json',
     // CreateProcess quoting: quote what needs it, backslash-escape embedded double quotes.
-    String.raw`$q = ($a | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '`,
-    '(Start-Process $env:FFSB_LAUNCH_CMD -WindowStyle Hidden -ArgumentList $q -PassThru).Id',
+    // w9686: launch through conhost.exe --headless so Windows Terminal as default terminal never opens a visible window.
+    String.raw`$q = (@('--headless', $env:FFSB_LAUNCH_CMD) + @($a) | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '`,
+    '(Start-Process conhost.exe -ArgumentList $q -PassThru).Id',
   ].join('; ');
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(relay, 'utf16le').toString('base64')], {
     timeoutMs: 60_000,

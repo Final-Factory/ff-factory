@@ -141,7 +141,7 @@ export function runnerRestartScript(root: string): string {
     `$re = [regex]::Escape($root) + '(?![\\w.-])'`,
     `$t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re } | Select-Object -First 1`,
     `if ($t) { Start-ScheduledTask -InputObject $t; [Console]::Out.Write("scheduled task $($t.TaskName)") }`,
-    `elseif (Test-Path -LiteralPath (Join-Path $root 'run.cmd')) { Start-Process -FilePath (Join-Path $root 'run.cmd') -WorkingDirectory $root -WindowStyle Hidden; [Console]::Out.Write('run.cmd') }`,
+    `elseif (Test-Path -LiteralPath (Join-Path $root 'run.cmd')) { Start-Process -FilePath 'conhost.exe' -ArgumentList ('--headless cmd.exe /c "' + (Join-Path $root 'run.cmd') + '"') -WorkingDirectory $root; [Console]::Out.Write('run.cmd') }`,
     `else { [Console]::Error.Write("no scheduled task and no run.cmd for $root"); exit 3 }`,
   ].join('\n');
 }
