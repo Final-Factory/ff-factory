@@ -39,7 +39,7 @@ import { collectUsageSample } from './usageHistory.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
 import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
-import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfReboot, writeAlive, type PortalUnreachable } from './selfReboot.ts';
+import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
@@ -3970,7 +3970,7 @@ export class Daemon {
     // sends the portal what the supervisor wrote about rebooting this machine (machine/selfReboot.ts).
     const rebootLogs = path.join(appDirOfConfig(this.cfg), 'logs');
     this.timers.push(setInterval(loopLabel('timer selfReboot', () => this.selfRebootTick(rebootLogs)), DAEMON_ALIVE_EVERY_MS));
-    this.selfRebootTick(rebootLogs);
+    void this.selfRebootTick(rebootLogs);
     if (fw && process.env.FF_FREEZE_WATCH !== 'off') {
       try {
         this.freezeWatch = startFreezeWatch({ afterMs: fw.afterMin * 60_000, repeatMs: fw.repeatMin * 60_000, exitMs: fw.exitMin === false || process.env.FF_FREEZE_WATCH === 'log' ? 0 : fw.exitMin * 60_000, markerFile: endingMarker, onError: (e) => log(`freeze watch: its thread failed: ${e.message}`) });
@@ -4442,21 +4442,21 @@ export class Daemon {
     this.send({ type: 'ci_runners', report });
   }
 
-  /** w6792: the heartbeat the supervisor reads (Windows), and the supervisor's self-reboot file to the portal when it changed. */
-  private selfRebootTick(logsDir = path.join(appDirOfConfig(this.cfg), 'logs')) {
+  /**
+   * w6792: the heartbeat the supervisor reads (Windows), and the supervisor's self-reboot file to the portal when it changed.
+   * w9796: both off the event loop (writeAliveAsync, readSelfRebootAsync): the sync write held BEAST's daemon up to 26.4 s.
+   * A failed write (no logs folder, a test's daemon) leaves the supervisor seeing no working daemon, as before w6792.
+   */
+  private selfRebootTick(logsDir = path.join(appDirOfConfig(this.cfg), 'logs')): Promise<void> {
     const linked = this.ws?.readyState === WebSocket.OPEN && this.welcomed && this.welcomedLink === this.ws;
-    if (process.platform === 'win32') {
-      try {
-        writeAlive(logsDir, linked, new Date(), this.portalUnreachable);
-      } catch {
-        // No logs folder (a test's daemon): the supervisor then sees no working daemon, as before w6792.
-      }
-    }
-    const selfReboot = linked ? readSelfReboot(logsDir) : undefined;
-    const json = selfReboot && JSON.stringify(selfReboot);
-    if (!selfReboot || json === this.selfRebootSent) return;
-    this.selfRebootSent = json;
-    this.send({ type: 'self_reboot', selfReboot });
+    if (process.platform === 'win32') void writeAliveAsync(logsDir, linked, new Date(), this.portalUnreachable);
+    if (!linked) return Promise.resolve();
+    return readSelfRebootAsync(logsDir).then((selfReboot) => {
+      const json = selfReboot && JSON.stringify(selfReboot);
+      if (!selfReboot || json === this.selfRebootSent) return;
+      this.selfRebootSent = json;
+      this.send({ type: 'self_reboot', selfReboot });
+    }).catch((e) => log(`self-reboot: could not send the supervisor's state: ${(e as Error).message}`));
   }
 
   private baselineRereading = false;
@@ -4848,7 +4848,7 @@ export class Daemon {
     this.steamClient?.resend();
     // w6792: a portal that restarted has the self-reboot state at once, and the supervisor sees this daemon linked now.
     this.selfRebootSent = undefined;
-    this.selfRebootTick();
+    void this.selfRebootTick();
     // The portal keeps the last report across a reconnect: a flapping link must not start a CLI each time.
     if (Date.now() - this.lastUsage > this.usageMs / 2) void this.reportUsage();
     else this.scheduleUsage();
@@ -6760,7 +6760,7 @@ export class Daemon {
     return workerCopier({
       macFence: () => this.workerFence,
       linuxLock: () => this.writeLock && [...this.writeLock, ...this.readLock],
-      lowNode: () => this.lowMake(process.execPath),
+      lowNode: () => this.lowMakeAsync(process.execPath),
       // Its callers mark their own folders (the slot caches tick its seeds, the broker's calls players; w6314).
       run: (cmd, argv) => run(cmd, argv, { timeoutMs: 30 * 60_000 }),
       removeTree: async (dir) => {
@@ -6774,7 +6774,7 @@ export class Daemon {
     const root = this.cfg.root;
     if (!root || this.sharedLock === 'off') return {};
     let fence: PlayerFence | undefined;
-    const launcher = brokerLauncher({ root, playerFence: () => (fence ??= playerFenceFor()), lowNode: () => this.lowMake(process.execPath), sandboxAuditDir: (s) => this.lockEnvFor(s).FF_DETERMINISM_AUDIT_DIR });
+    const launcher = brokerLauncher({ root, playerFence: () => (fence ??= playerFenceFor()), lowNode: () => this.lowMakeAsync(process.execPath), sandboxAuditDir: (s) => this.lockEnvFor(s).FF_DETERMINISM_AUDIT_DIR });
     // w6274: each call is a daemon write (slot.json, leases, the copy), so the shared-lock watch counts it as the daemon's.
     const handlers = playersRpcHandlers({
       root,
@@ -6827,7 +6827,7 @@ export class Daemon {
       capsMode: () => capsModeOf(this.cfg.workerCaps),
       sandboxPath: (id) => this.pool.list().find((sb) => sb.id === id)?.path,
       isNightly: (session) => this.benchMarks[session]?.exempt === 'nightly',
-      lowNode: () => this.lowMake(process.execPath),
+      lowNode: () => this.lowMakeAsync(process.execPath),
       bash: () => agentGitBash(root),
       jobHelper: () => jobHelper(appDir, (l) => log(l)),
       log: (l) => log(l),
