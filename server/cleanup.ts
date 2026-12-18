@@ -512,15 +512,12 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
     );
   const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   const work: string[] = [];
-  let hasStash = false;
+  let stashWhy: string | undefined;
   try {
     const [gitDir, common] = (await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).split('\n');
     if (gitDir === common) {
       const stashes = await git('stash', 'list');
-      if (stashes) {
-        hasStash = true;
-        work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
-      }
+      if (stashes) stashWhy = n(stashes.split('\n').length, 'stash', 'stashes');
     }
   } catch {
     // as above
@@ -528,11 +525,12 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   try {
     let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', '--remotes'));
     if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs);
-    if (ahead > 0 && !hasStash && (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs))) ahead = 0;
+    if (ahead > 0 && !stashWhy && (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs))) ahead = 0;
     if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
   } catch {
     // no HEAD, or not readable: nothing git can show
   }
+  if (stashWhy) work.push(stashWhy);
   try {
     work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
   } catch {
@@ -802,9 +800,10 @@ export class RepoVerdictCache {
 
   async check(kind: 'local' | 'unpushed', dir: string, compute: () => Promise<string | undefined>, now = Date.now()): Promise<string | undefined> {
     this.load();
-    const stamp = await repoStamp(dir);
-    // w9684: v2 key invalidates pre-w9684 cached KEEP verdicts so squash-merged/throwaway clones re-check on update.
-    const key = `v2:${kind}:${norm(dir)}`;
+    const rawStamp = await repoStamp(dir);
+    // w9684: v2 stamp invalidates pre-w9684 cached KEEP verdicts so squash-merged/throwaway clones re-check on update.
+    const stamp = rawStamp ? `v2:${rawStamp}` : undefined;
+    const key = `${kind}:${norm(dir)}`;
     if (stamp) {
       const hit = this.entries.get(key);
       if (hit && hit.stamp === stamp && now >= hit.at && now - hit.at < this.ttlMs) return hit.why;
