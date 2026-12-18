@@ -667,6 +667,8 @@ ok "gemini-tokens/<slot> never collides with claude-tokens/<slot> (first wins, d
 
 # VM OAuth refresh (agyAccounts rotates vault-ben-4 in the VM): pull updates host file, keeps .prev and .meta, no conflict alert, sync does not revert.
 vm_add vault-ben-4 antigravity ben "$agy2" "" anyone workers,standing '*'
+# shellcheck source=../host/lib.sh
+# shellcheck disable=SC1091,SC2030,SC2031 # a subshell on purpose: it sources the scripts and keeps nothing
 news=$( . "$H/lib.sh"; . "$H/vault.sh"; DRY_RUN=0; vault_pull >/dev/null 2>&1; printf '%s' "$VAULT_PULL_NEWS" )
 [ -z "$news" ] || fail "gemini-tokens refresh: raised a conflict alert: $news"
 [ "$(cat "$gf")" = "$agy2" ] && [ "$(cat "${gf}.prev")" = "$agy1" ] || fail "gemini-tokens refresh: host file not updated or .prev not kept"
