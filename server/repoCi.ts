@@ -82,7 +82,9 @@ export const REPO_CI: readonly RepoCi[] = [
     trunkBuild: { workflow: 'main.yml', job: /^Test in editmode$/, step: /^Activate Unity and run tests$/ },
     // Every job of main.yml runs on ffgithubrunners. 'dry' until the queue has run on ffu (lothsahn: "Turn it on for ffu
     // first if that's safer, then for FF1").
-    queue: { mode: 'dry', labels: ['ffgithubrunners'], jobs: 1 },
+    // w9702: a PR's main.yml starts 4 jobs at once; 2 end within a minute, Nightly e2e ledger in 3-5 min, Test in editmode in
+    // 11-16 min (measured on 5 PR runs, 2026-12-18): about 18 runner-minutes over a 13-minute run, so 2 runners a run.
+    queue: { mode: 'on', labels: ['ffgithubrunners'], jobs: 2 },
   },
 ];
 

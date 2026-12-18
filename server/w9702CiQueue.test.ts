@@ -354,10 +354,12 @@ test('w9702 watch: under a CI hold the queue holds back and admits nothing (the 
   assert.deepEqual(s.gh.cancelled, []);
 });
 
-test('w9702 watch: FF1 in dry mode logs what it would hold back and touches nothing', async (t) => {
-  const ff1 = repoCi('Final-Factory/FinalFactory')!;
-  assert.equal(ff1.queue.mode, 'dry');
-  assert.deepEqual(ff1.queue.labels, ['ffgithubrunners']);
+test('w9702 watch: a repo in dry mode logs what it would hold back and touches nothing (FF1 is on, with 2 runners a run)', async (t) => {
+  const on = repoCi('Final-Factory/FinalFactory')!;
+  assert.equal(on.queue.mode, 'on');
+  assert.deepEqual(on.queue.labels, ['ffgithubrunners']);
+  assert.equal(on.queue.jobs, 2);
+  const ff1 = { ...on, queue: { ...on.queue, mode: 'dry' as const } };
   const s = await setup(t, ff1);
   s.gh.runners = [{ name: 'l1', status: 'online', busy: true, labels: ['self-hosted', 'ffgithubrunners'] }];
   s.waiter('w1', 101, 'aaa1111', 'normal', -40);
@@ -369,4 +371,18 @@ test('w9702 watch: FF1 in dry mode logs what it would hold back and touches noth
   assert.deepEqual(s.gh.cancelled, []);
   assert.match(s.lines.join('\n'), /dry: would hold back Final-Factory\/FinalFactory#102 w2 \(normal\)/);
   assert.equal(s.wakes.length, 0);
+});
+
+test('w9702 watch: with nothing to order a look reads no runners and no jobs (one runs read a minute when idle)', async (t) => {
+  const s = await setup(t);
+  let runnerReads = 0;
+  const q = new CiQueueWatch({ ledger: s.o, gh: () => s.gh.gh, now: () => T0 + MIN, repos: [repoCi(FFU)!], runners: async () => (runnerReads++, s.gh.runners), log: () => {} });
+  s.gh.runs.push({ id: 77, event: 'pull_request', path: '.github/workflows/ci.yml', status: 'queued', head_sha: 'fff9999', created_at: at(0), pull_requests: [] });
+  await q.look(repoCi(FFU)!);
+  assert.equal(runnerReads, 0);
+  assert.ok(s.o.getCiQueue(FFU)?.lookedAt, 'the look still counts as a look (fail open keys on it)');
+  s.waiter('w1', 101, 'aaa1111', 'normal', -10);
+  s.gh.gate(11, 'aaa1111');
+  await q.look(repoCi(FFU)!);
+  assert.equal(runnerReads, 1);
 });

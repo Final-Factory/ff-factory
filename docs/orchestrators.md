@@ -1900,7 +1900,9 @@ held-back request's CI wait text names its place. The portal log has `ci queue:`
 (`portal_logs` with `ci queue`).
 
 **Modes per repo** (`queue.mode` in `REPO_CI`): `on` acts, `dry` only logs `ci queue: dry: would hold back ...`, `off`
-does nothing. ffu started `on`; FinalFactory started `dry` and is turned on once its dry log reads right.
+does nothing. Both ffu (`jobs: 1`) and FinalFactory (`jobs: 2`: its PR main.yml starts 4 jobs, about 18 runner-minutes over a
+13-minute run) are `on`. A look with nothing to order (no wait's gate run queued, nothing held back) reads only the
+repo's unfinished runs, one call a minute.
 
 ### Capacity is never a question (w2147)
 
