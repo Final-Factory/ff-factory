@@ -57,10 +57,15 @@ fi
 EOF
 chmod +x "$tmp/bin/node"
 
+# No port is in use on this machine, whatever it really runs.
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/bin/ss"
+chmod +x "$tmp/bin/ss"
+mkdir -p "$tmp/dry-cells"
+
 legacy=$tmp/legacy-var-tmp-dryrun
 run_dry() {
   FFF_TEST_NOROOT=1 FFF_LIB=$G FFF_CONF=$tmp/fff.conf FFF_VAULT_KEY=$tmp/vault.key \
-    FFF_H4_LEGACY_SCRATCH=$legacy FFF_PATH_PREFIX=$tmp/bin \
+    FFF_CELLS_ETC=$tmp/dry-cells FFF_H4_LEGACY_SCRATCH=$legacy FFF_PATH_PREFIX=$tmp/bin \
     bash "$G/fff-migrate-h4" dry-run "$@" 2>&1
 }
 
@@ -91,6 +96,14 @@ fi
 leftover=$(find "$root" -maxdepth 1 -name '.h4-dryrun.*' -print)
 [ -z "$leftover" ] || fail "scratch left behind after failure: $leftover"
 echo "ok: dry-run failure cleans up scratch under set -u without unbound variable"
+
+# 2b. A port another cell has fails the dry run (2026-12-19: it passed, and the live cut-over failed on it).
+mkdir -p "$tmp/dry-cells/legal"
+printf '{"id":"legal","port":7411}\n' >"$tmp/dry-cells/legal/cell.json"
+if port_out=$(run_dry --port 7411); then fail "dry-run passed with cell legal's port: $port_out"; fi
+printf '%s\n' "$port_out" | matches -F "port 7411 is cell legal's (7412 is free)" || fail "dry-run did not name the port's owner: $port_out"
+run_dry --port 7412 >/dev/null || fail "dry-run refused the free port 7412"
+echo "ok: dry-run refuses a port another cell has, and names a free one"
 
 # 3. Async apply + run-request (off-VM SSH backup + sha256 verify + watchdog pause/resume + portal/cell lifecycle) & rollback (--join).
 h4root=$tmp/h4/srv/fff
@@ -163,7 +176,10 @@ chmod +x "$tmp/bin/fake-ops-ssh"
 cat >"$h4lib/fff-cell" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+# The port check is the real one.
+[ "\$1" != check-port ] || exec bash "$PWD/$G/fff-cell" "\$@"
 echo "\$*" >>"$tmp/cell.log"
+if [ "\$1" = create ] && [ -n "\${FAKE_CREATE_FAIL:-}" ]; then echo "fake create failure" >&2; exit 1; fi
 if [ "\$1" = create ]; then
   mkdir -p "$h4etc/\$2" "$h4root/projects/\$2/config" "$h4root/projects/\$2/data"
   printf '{"id":"%s"}\n' "\$2" >"$h4etc/\$2/cell.json"
@@ -184,6 +200,8 @@ echo "\$*" >>"$tmp/h4-node.log"
 if [ "\${1:-}" = "server/h4FinalFactoryCell.ts" ] && [ "\${2:-}" != "--join" ]; then
   hub=\$2; cell=\$3
   [ ! -f "\$hub/data/alive.json" ] || { echo "alive.json still exists" >&2; exit 9; }
+  [ -e "$h4run/portal.hold" ] || { echo "portal not held during the split" >&2; exit 10; }
+  [ -z "\${FAKE_SPLIT_FAIL:-}" ] || { echo "fake split failure" >&2; exit 11; }
   mkdir -p "\$cell/config" "\$cell/data"
   cp "\$hub/config/config.json" "\$cell/config/config.json"
   cp "\$hub/data/vault.json" "\$cell/data/vault.json"
@@ -266,6 +284,7 @@ exit "$rc"
 EOF
 chmod +x "$tmp/tar1-bin/tar"
 cp "$tmp/bin/node" "$tmp/tar1-bin/node"
+cp "$tmp/bin/ss" "$tmp/tar1-bin/ss"
 cp "$tmp/bin/fake-systemctl" "$tmp/tar1-bin/fake-systemctl"
 cp "$tmp/bin/fake-curl" "$tmp/tar1-bin/fake-curl"
 cp "$tmp/bin/fake-ops-ssh" "$tmp/tar1-bin/fake-ops-ssh"
@@ -303,3 +322,84 @@ fi
 jq -r '.error' "$h4root/data/migrate-h4.result.json" | matches -F "sha256 mismatch" || fail "result error hid concrete cause: $(cat "$h4root/data/migrate-h4.result.json")"
 [ -f "$tmp/h4/units/fff-portal.service" ] || fail "portal was not restarted after backup verification failure"
 echo "ok: off_vm_backup failure records concrete error in migrate-h4.result.json and restarts portal"
+
+# 4. The 2026-12-19 outage: a failed cut-over left the portal stopped and the watchdog paused.
+res=$h4root/data/migrate-h4.result.json
+request() { run_h4 apply --no-wait --port "$1" --agy-owner hub --backup-target biscuit --by ben; }
+portal_up() {
+  [ -f "$tmp/h4/units/fff-portal.service" ] || fail "$1: the portal was left stopped"
+  [ ! -e "$h4run/watchdog.pause" ] || fail "$1: the watchdog was left paused"
+  [ ! -e "$h4run/portal.hold" ] || fail "$1: the portal was left held"
+}
+failed_with() {
+  [ "$(jq -r '.state' "$res")" = failed ] || fail "result is not failed: $(cat "$res")"
+  jq -r '.error' "$res" | matches -F "$1" || fail "result does not say '$1': $(cat "$res")"
+}
+portal_up "before section 4"
+
+# 4a. Another cell's port is refused when asked for, and again by run-request (it may be taken meanwhile), with the portal
+# never stopped.
+rm -rf "$h4etc/final-factory"
+mkdir -p "$h4etc/legal"
+printf '{"id":"legal","port":7411}\n' >"$h4etc/legal/cell.json"
+if out=$(request 7411); then fail "apply --no-wait took cell legal's port: $out"; fi
+printf '%s\n' "$out" | matches -F "port 7411 is cell legal's (7412 is free)" || fail "unexpected refusal: $out"
+[ ! -e "$h4root/data/migrate-h4.request" ] || fail "a refused apply left a request"
+request 7412 >/dev/null || fail "apply --no-wait refused the free port 7412"
+printf '{"id":"legal","port":7412}\n' >"$h4etc/legal/cell.json"
+: >"$tmp/sc.log"
+if out=$(run_h4 run-request); then fail "run-request took cell legal's port: $out"; fi
+! matches -F "stop fff-portal.service" "$tmp/sc.log" || fail "the portal was stopped for a port that was taken"
+portal_up "port taken"
+failed_with "port 7412 is cell legal's"
+printf '{"id":"legal","port":7411}\n' >"$h4etc/legal/cell.json"
+echo "ok: a port another cell has is refused before the portal stops"
+
+# 4b. The cell's creation fails after the stop: the portal and the watchdog come back.
+request 7412 >/dev/null
+if out=$(FAKE_CREATE_FAIL=1 run_h4 run-request); then fail "expected a failed create to fail: $out"; fi
+! printf '%s\n' "$out" | matches -F "unbound variable" || fail "unbound variable in the exit trap: $out"
+portal_up "create failed"
+failed_with "fff-cell create final-factory failed"
+echo "ok: a failure before the split starts the portal and resumes the watchdog"
+
+# 4c. SIGTERM (what TimeoutStartSec sends) during the backup.
+cat >"$tmp/bin/fake-ops-ssh-slow" <<EOF
+#!/usr/bin/env bash
+if [ "\$2" = "uname -s" ]; then echo Linux; exit 0; fi
+touch "$tmp/backup-started"
+cat >/dev/null
+for _ in \$(seq 100); do [ ! -e "$tmp/backup-release" ] || exit 1; sleep 0.1; done
+exit 1
+EOF
+chmod +x "$tmp/bin/fake-ops-ssh-slow"
+request 7412 >/dev/null
+FFF_TEST_NOROOT=1 FFF_LIB=$h4lib FFF_CONF=$tmp/h4.conf FFF_VAULT_KEY=$tmp/vault.key \
+  FFF_CELLS_ETC=$h4etc FFF_RUN_DIR=$h4run FFF_SYSTEMCTL=$tmp/bin/fake-systemctl \
+  FFF_CURL=$tmp/bin/fake-curl FFF_OPS_SSH_WRAPPER=$tmp/bin/fake-ops-ssh-slow \
+  FFF_PATH_PREFIX=$tmp/bin FFF_H4_HEALTH_TIMEOUT_SEC=5 \
+  bash "$G/fff-migrate-h4" run-request >"$tmp/term.out" 2>&1 &
+pid=$!
+for _ in $(seq 100); do [ ! -e "$tmp/backup-started" ] || break; sleep 0.1; done
+[ -e "$tmp/backup-started" ] || fail "the slow backup never started: $(cat "$tmp/term.out")"
+[ ! -f "$tmp/h4/units/fff-portal.service" ] || fail "the portal was not stopped for the backup"
+kill -TERM "$pid"
+touch "$tmp/backup-release" # systemd signals the whole control group; here the child ends by itself
+if wait "$pid"; then fail "run-request succeeded after SIGTERM: $(cat "$tmp/term.out")"; fi
+portal_up "SIGTERM"
+failed_with "stopped by a signal"
+echo "ok: SIGTERM during the backup starts the portal and resumes the watchdog"
+
+# 4d. A failure in the split: the portal stays down and held (half-split data), the watchdog is back, the result says what
+# to do, and a rollback clears the hold.
+request 7412 >/dev/null
+if out=$(FAKE_SPLIT_FAIL=1 run_h4 run-request); then fail "expected a failed split to fail: $out"; fi
+! printf '%s\n' "$out" | matches -F "unbound variable" || fail "unbound variable in the exit trap: $out"
+[ ! -f "$tmp/h4/units/fff-portal.service" ] || fail "the portal was started on half-split data"
+[ -e "$h4run/portal.hold" ] || fail "the portal is not held after a failed split"
+[ ! -e "$h4run/watchdog.pause" ] || fail "the watchdog was left paused after a failed split"
+failed_with "the portal is HELD"
+run_h4 rollback --no-wait --by ben >/dev/null || fail "rollback request failed"
+out=$(run_h4 run-request) || fail "rollback failed: $out"
+portal_up "rollback"
+echo "ok: a failure in the split holds the portal, and a rollback brings it back"
