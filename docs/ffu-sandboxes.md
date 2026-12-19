@@ -478,6 +478,21 @@ before their ref update (git has no hook before them), so the ref stays but the 
 files merged (`git merge --abort` puts them back). Recovery if the check ever misfires: `ffu-slot take` rewrites the holder
 file, and a shell with `FF_SESSION_ID` unset skips the check.
 
+**So a worker's git write in a slot it does not hold is refused before git runs** (w9993). On beast on 2026-12-19 a former
+holder (w9860's worker) ran `cd F:/ffw/ffu-sandboxes/slot2/ffu && git checkout -q --detach origin/main` in the slot w9302's
+worker held: the `reference-transaction` hook refused the HEAD move, but the files and the index were already origin/main's
+(the holder's 8 committed files reverted and staged, 225 files changed, mid ci_local). The PreToolUse guard
+(`server/ffuSlotGitGuard.ts`, beside the cargo fence) now refuses any git command that is not read-only (checkout, switch,
+reset, restore, stash, clean, add, commit, merge, pull, rebase, `checkout -- <path>`, an alias, ...) when it runs in a slot
+checkout whose holder file names another session or none. It follows where git runs as the cargo fence does: the shell's cwd,
+`cd`/`pushd`/`Set-Location`, `git -C`, `--git-dir`/`--work-tree` and `GIT_DIR`/`GIT_WORK_TREE`, in Windows, forward-slash and
+Git Bash (`/f/ffw/...`) spellings, only under this machine's install folder. Let through: read-only git (status, log, diff,
+show, fetch, rev-parse, `branch`/`tag`/`stash`/`remote`/`config` in their listing forms), the holder (on any branch, so
+`git switch <its branch>` still takes it back), git after `eval "$(ffu-slot take ...)" &&`, and a folder the text cannot follow.
+A script's own git (`bash x.sh`) is not seen; the hooks above stay for it. Config `ffuSlotFence` "warn" turns this off with
+the cargo fence. Tested with a real fixture slot (`server/ffuSlotGitGuard.test.ts`): a non-holder's checkout, switch,
+`reset --hard`, restore, stash and `checkout -- <path>` leave HEAD, the index and the files as they were; the holder's run.
+
 **On Windows the slots run a native `reference-transaction`** (w6062). Git runs that hook at every phase of every ref
 transaction: 7 times for one `git commit` (preparing, prepared, committed; preparing, aborted, prepared, committed), and each
 start of Git Bash's `sh` cost about 30 ms on LothDesktop, so the shell hooks added about 210 ms per commit (measured; the
