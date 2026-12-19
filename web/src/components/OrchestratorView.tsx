@@ -4,6 +4,7 @@ import { api } from '../api';
 import { attempt, openSession, reloadTranscript, toast, useStore } from '../store';
 import { Composer } from './Composer';
 import { IdLinksOn } from './IdLink';
+import { NoticeSourceProvider } from './NoticeAnswer';
 import { PeopleMessages } from './PeopleMessages';
 import { ModeSelect } from './SessionView';
 import { Transcript } from './Transcript';
@@ -204,7 +205,10 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       </header>
       {/* The ids its messages name open their page in the right panel (w6216, ./IdLink.tsx). */}
       <IdLinksOn.Provider value>
-        <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
+        {/* w9956: the portal owners' All projects chat answers its notices where they are (NoticeAnswer.tsx). */}
+        <NoticeSourceProvider on={!!session.portal}>
+          <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
+        </NoticeSourceProvider>
       </IdLinksOn.Provider>
       <div className="orch-composer-wrap">
         {/* Messages from other people, unread until cleared here (w1546): right over the box, where you look to write. */}

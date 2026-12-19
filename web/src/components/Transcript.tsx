@@ -19,6 +19,7 @@ import { fileUrl, ImageStrip, MentionedImages, uploadUrl } from './Images';
 import { AttachmentList } from './Attachments';
 import { prettyJson, summarizeToolInput, toolDisplayName, toolLabel, toolsSummary } from './toolSummary';
 import { Icon, type IconName } from './ui';
+import { NoticeAnswer, noticeLinks, NoticeDone, NoticeSourceContext, wordsLink } from './NoticeAnswer';
 import { ChatActionsContext, glance, MessageActions, quoteLabel, Reactions, useActionsHost, type ChatActions } from './MessageActions';
 
 type ToolUse = Extract<TranscriptEvent, { kind: 'tool_use' }>;
@@ -242,6 +243,12 @@ export const Transcript = memo(function Transcript({
     const all = events ?? [];
     return buildItems(quiet?.size ? all.filter((e) => !quiet.has(e.seq)) : all, Date.now());
   }, [events, quiet]);
+  // w9956: in the portal owners' All projects chat, each notice's card (NoticeAnswer.tsx), by item key; elsewhere none.
+  const noticeSource = useContext(NoticeSourceContext);
+  const links = useMemo(
+    () => (noticeSource ? noticeLinks(items.flatMap((it) => (it.type === 'notice' ? [{ key: it.key, n: noticeOfEv(it.ev), at: it.ev.t }] : [])), noticeSource) : undefined),
+    [items, noticeSource],
+  );
   // Reactions on each message (w866), kept as one object while they do not change so a message does not redraw for another's.
   const reactionsKey = useMemo(() => JSON.stringify([...reactionsByMessage((events ?? []).filter((e): e is Extract<TranscriptEvent, { kind: 'user' | 'system' }> => e.kind === 'user' || e.kind === 'system'))]), [events]);
   const actions = useMemo<ChatActions | undefined>(
@@ -556,7 +563,7 @@ export const Transcript = memo(function Transcript({
           )}
           {isEmpty && (empty ?? <div className="transcript-empty">No messages yet.</div>)}
           {items.map((it) => (
-            <ItemView key={it.key} it={it} sessionId={session.id} pending={pendingById} live={it.key === liveGroup} owner={session.requestedBy?.userId} />
+            <ItemView key={it.key} it={it} sessionId={session.id} pending={pendingById} live={it.key === liveGroup} owner={session.requestedBy?.userId} link={links?.get(it.key)} />
           ))}
           {orphanPending.map((p) => (
             <PermissionCard key={p.requestId} sessionId={session.id} requestId={p.requestId} toolName={p.toolName} input={p.input} reason={p.reason} pending />
@@ -618,7 +625,7 @@ export function ForYouTag({ title = 'Your orchestrator marked it for you' }: { t
   );
 }
 
-const ItemView = memo(function ItemView({ it, sessionId, pending, live, owner }: { it: Item; sessionId: string; pending: Map<string, PendingPermission>; live: boolean; owner?: string }) {
+const ItemView = memo(function ItemView({ it, sessionId, pending, live, owner, link }: { it: Item; sessionId: string; pending: Map<string, PendingPermission>; live: boolean; owner?: string; link?: string }) {
   switch (it.type) {
     case 'divider':
       return (
@@ -629,7 +636,7 @@ const ItemView = memo(function ItemView({ it, sessionId, pending, live, owner }:
     case 'user':
       return it.ev.from === 'orchestrator' ? <Brief ev={it.ev} /> : <UserMessage ev={it.ev} sessionId={sessionId} owner={owner} />;
     case 'notice':
-      return <NoticeRow ev={it.ev} />;
+      return <NoticeRow ev={it.ev} link={link} />;
     case 'assistant':
       return <AssistantMessage ev={it.ev} end={it.end} sessionId={sessionId} />;
     case 'ask':
@@ -911,9 +918,23 @@ function describeNotice(n: Notice, { s, m, standing, orchestratorId }: NoticeRef
   }
 }
 
-/** A message from the harness, not from the user: one quiet line with an icon; amber when it needs the user. */
-function NoticeRow({ ev }: { ev: UserEv | SystemEv }) {
-  const n = useMemo(() => parseNotice(ev.text), [ev.text]);
+/** A notice's parsed form, kept with its event: the portal's All projects chat works out every notice's card per read (w9956). */
+const parsedNotices = new WeakMap<UserEv | SystemEv, Notice>();
+function noticeOfEv(ev: UserEv | SystemEv): Notice {
+  let n = parsedNotices.get(ev);
+  if (!n) parsedNotices.set(ev, (n = parseNotice(ev.text)));
+  return n;
+}
+
+/**
+ * A message from the harness, not from the user: one quiet line with an icon; amber when it needs the user. w9956: in the
+ * portal owners' All projects chat, `link` (NoticeAnswer.tsx noticeLinks) adds what the notice offers (Allow and Deny,
+ * Approve, Answer) or how it was answered, as the All projects chat without the portal grant does (MasterView, w8979, w9012).
+ */
+function NoticeRow({ ev, link }: { ev: UserEv | SystemEv; link?: string }) {
+  const n = noticeOfEv(ev);
+  const card = useMemo(() => (link ? wordsLink(link) : undefined), [link]);
+  const src = useContext(NoticeSourceContext);
   const d = describeNotice(n, useNoticeRefs(n));
   // A message from another person, or a question for you (w1378), is to be read, not skimmed: it starts open.
   const [open, setOpen] = useState(n.kind === 'person-message' || n.kind === 'needs-you');
@@ -962,6 +983,8 @@ function NoticeRow({ ev }: { ev: UserEv | SystemEv }) {
           )}
         </div>
       )}
+      {card?.state === 'done' && <NoticeDone link={card} testId={`notice-${ev.seq}`} />}
+      {card?.state === 'waiting' && src && <NoticeAnswer link={card} answerer={src.answerer} testId={`notice-${ev.seq}-answer`} />}
       <Reactions seq={ev.seq} />
     </div>
   );
