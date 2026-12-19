@@ -4094,9 +4094,12 @@ LothDesktop and Beast, not just when BEAST is full").
       count every one (`sandboxTarget`). Low 2: the bundle is published first, and its LFS archive only once the bundle is an
       attachment; a bundle kept here keeps its archive beside it. Low 3: a failed read of the other branches (`for-each-ref`,
       `rev-list --branches`) no longer stops HEAD's own work being saved; it is `othersError`, named in the handover and
-      counted as found work. Info: a partial LFS pack's note is kept beside the keep note. The tests are in three files
-      (`moveRescue`, `moveRescueGuards`, `moveRescueTips`, with `moveRescueTestKit.ts`), each well under the Windows job's
-      180 s per-file cap (w7156). Mutation check: 11 of 11, and 9 of 9 for the placement anchor.
+      counted as found work. Info: a partial LFS pack's note is kept beside the keep note. The tests are in five files
+      (`moveRescue`, `moveRescueGuards`, `moveRescueTips`, and since w9941 `moveRescueLfs` and `moveRescueOthers`, with
+      `moveRescueTestKit.ts`), each well under the Windows job's 180 s per-file cap (w7156): `moveRescueTips` alone reached
+      186 s on a Windows shard (run 50482404120), so w9941 split it again and the kit builds each git fixture once per file
+      and copies it (a fresh one was about 2.4 s of git a test there). Mutation check: 11 of 11, and 9 of 9 for the
+      placement anchor.
 - **Urgent and frantic work keeps its sandbox between turns, and its resume never sits Queued** (w5260, lothsahn: "A
   worker blocked on CI keeps its sandbox, or at least gets it back first. While a frantic or urgent worker is between turns,
   its sandbox is not given to lower-priority work"). On 2026-11-23 w5186 (frantic, the Build 63 release waited on it) ended
