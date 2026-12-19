@@ -168,7 +168,7 @@ import { editorBenchSession, editorSessions, passedShared, raisedSessions, type 
 import { readBenchWarnings } from './benchWarnings.ts';
 import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
-import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeRunnersFile } from './benchRunners.ts';
+import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeCiStarted, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, ffuSharedCargoHome, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
@@ -1870,6 +1870,8 @@ export class Daemon {
       owns: (root) => !machineReal || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
+      // w9960: a CI job that starts inside the turn marks its ticket, which bench_queue.py timed warns its holder of
+      flag: (ticket, mark) => (machineReal && cfg.root ? writeCiStarted(cfg.root, ticket, mark) : 'not a real daemon'),
       read: () => (cfg.root ? readRunnersFile(cfg.root) : undefined),
       write: (st) => cfg.root && writeRunnersFile(cfg.root, st, log),
       log: (line) => log(line),
