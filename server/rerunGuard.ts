@@ -42,6 +42,10 @@ import { simpleCommands } from './waitGuard.ts';
  * 8191 MB" and "##[warning]swap is 100 % full". A kill (bash's "<pid> Killed", exit code 137, or cargo's "signal: 9, SIGKILL")
  * inside a step that failed counts as out of memory only beside that evidence in the same job's log (oomKill): swap under 1 %
  * free, or available memory under 5 % of RAM. A kill without it stays a real failure: a SIGKILL can also be a test's own doing.
+ *
+ * w9894 (lothsahn): a Unity editor that timed out waiting for its license on a loaded runner host exits 198 before any test.
+ * A step that failed so (exit 198, "No valid Unity Editor license found", no test result: unityLicenseFault) is rerun once,
+ * at attempt 1, like w3836's resource fault.
  */
 
 export interface RerunStep {
@@ -99,7 +103,8 @@ const ROUTE =
   'and no failed test, or (with no step that failed) a step that never finished, a missing log (404), or its ' +
   'runner\'s machine disconnecting from the portal within a minute of the job\'s end; or, once (attempt 1), a step that failed because the runner ran out of memory, disk, ' +
   'page file or commit quota (os error 1453, 1455, 112, 28, or Rust\'s "memory allocation of N bytes failed" abort, exit 0xC0000409, with any failed test inside the binary that aborted), or a process SIGKILLed ("Killed", exit code 137) while the ' +
-  'job\'s runner-health step shows swap full or available memory under 5 % of RAM.';
+  'job\'s runner-health step shows swap full or available memory under 5 % of RAM; or, once (attempt 1), a Unity editor that exited 198 with ' +
+  '"No valid Unity Editor license found" and no test result.';
 const LOST = /self-hosted runner lost communication with the server/i;
 
 /**
@@ -187,6 +192,26 @@ export function oomKill(log: string): string | undefined {
   if (!pressure) return undefined;
   const clean = (l: string) => l.replace(/^\S+Z\s+/, '').replace(/\s+/g, ' ').trim();
   return `${clean(lines[k]).slice(0, 160)}; runner health: ${pressure}`;
+}
+
+/**
+ * w9894 (lothsahn): the Unity editor that never got its license. FinalFactory run 50454387840's "Test in editmode" (job
+ * 155679572825, ffghr-loth2400-3, attempt 1, PR #4820) loaded the project for 335 s on a host at load1 84-198 on 40 CPUs,
+ * then logged "[Licensing::Client] Error: Timed-out after 30.00s, waiting for EntitlementDetailsResponse" and "No valid Unity
+ * Editor license found. Please activate your license." and exited 198, Unity's license failure, before its first test. A step
+ * that failed with exit 198 beside that line and no test result (the runner's summary or exit line, the results step's totals,
+ * a failed test case) or real failure anywhere in the log is the runner host's, not the change's.
+ */
+const UNITY_NO_LICENSE = /No valid Unity Editor license found/;
+const EXIT_198 = /##\[error\]Process completed with exit code 198\./;
+const UNITY_TEST_RESULT = /^\[MergeGateTestRunner\] (?:\w+: \d+ passed|exiting with)|^Total: \d+ \| Passed: \d+|^\s*FAIL: |result="Failed"/;
+
+/** w9894: the license line of a job whose editor exited 198 for want of a license before any test result. Exported for tests. */
+export function unityLicenseFault(log: string): string | undefined {
+  const lines = log.replace(ANSI, '').split(/\r?\n/).map((l) => l.replace(/^\S+Z /, ''));
+  if (!lines.some((l) => EXIT_198.test(l))) return undefined;
+  if (lines.some((l) => REAL_FAILURE.test(l) || UNITY_TEST_RESULT.test(l))) return undefined;
+  return lines.find((l) => UNITY_NO_LICENSE.test(l))?.trim().slice(0, 240);
 }
 
 const EXIT_143 = /##\[error\]Process completed with exit code 143\./;
@@ -392,6 +417,11 @@ export async function checkFlakyRerun(cmd: string, ctx: { cwd?: string; env?: Re
       // w6140: a SIGKILL beside the runner's memory pressure is the Linux OOM killer: the same one-time rerun.
       const fault = typeof log === 'string' ? (resourceFault(log) ?? oomKill(log)) : undefined;
       if (fault && j.run_attempt === 1) continue;
+      // w9894: once, a Unity editor that exited 198 without its license before any test ran (a loaded runner host).
+      const license = typeof log === 'string' && !fault ? unityLicenseFault(log) : undefined;
+      if (license && j.run_attempt === 1) continue;
+      if (license)
+        return `Refused (w9894): ${of} failed in its step "${step.name}" because the Unity editor got no license ("${license}", exit 198), but it is attempt ${j.run_attempt ?? 'unknown'}: a license failure is rerun once, at attempt 1. A second one is the runner host's to fix (its load, or the workflow's license wait). Ben's rule: ${RULE} ${ROUTE}`;
       if (fault)
         return `Refused (w3836): ${of} failed in its step "${step.name}" on a runner out of resources ("${fault}"), but it is attempt ${j.run_attempt ?? 'unknown'}: an out-of-resource fault is rerun once, at attempt 1. A second one is the machine's to fix (its page file, disk or runner count) or the job's. Ben's rule: ${RULE} ${ROUTE}`;
       if (typeof log !== 'string')

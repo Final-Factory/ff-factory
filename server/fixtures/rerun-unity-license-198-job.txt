@@ -1,0 +1,125 @@
+2026-12-19T07:00:02.4150511Z 	Untracked: 238356.123ms
+2026-12-19T07:00:02.4150945Z 
+2026-12-19T07:00:02.4151289Z Application.AssetDatabase Initial Refresh End
+2026-12-19T07:00:02.4152183Z Scanning for USB devices : 6.873ms
+2026-12-19T07:00:02.4152965Z Initializing Unity extensions:
+2026-12-19T07:00:02.4154679Z [HostLoad] {"t":1797663569.5,"cpus":40,"busy":80.7,"load1":96.63,"running":37,"psi":21.49,"iopsi":31.19,"blocked":26,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:02.4157280Z [HostLoad] {"t":1797663579.5,"cpus":40,"busy":75.1,"load1":92.03,"running":6,"psi":11.95,"iopsi":51.43,"blocked":37,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:02.4159890Z [HostLoad] {"t":1797663589.5,"cpus":40,"busy":93.8,"load1":90.41,"running":41,"psi":7.36,"iopsi":59.31,"blocked":38,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:02.4162520Z [HostLoad] {"t":1797663599.5,"cpus":40,"busy":98.6,"load1":89.62,"running":41,"psi":9.41,"iopsi":61.65,"blocked":42,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:02.5266874Z UpdateMenuTitleForLanguage: 10
+2026-12-19T07:00:02.5307116Z [MODES] ModeService[none].Initialize
+2026-12-19T07:00:02.5345941Z [MODES] ModeService[none].LoadModes
+2026-12-19T07:00:02.6153838Z [MODES] Loading mode Default (0) for mode-current-id-finalfactory
+2026-12-19T07:00:03.5245937Z Unloading 316 Unused Serialized files (Serialized files now loaded: 0)
+2026-12-19T07:00:58.9177862Z Unloading 17651 unused Assets / (26.8 MB). Loaded Objects now: 18664.
+2026-12-19T07:00:58.9179648Z Memory consumption went from 0.57 GB to 0.55 GB.
+2026-12-19T07:00:58.9180702Z Total: 270.681084 ms (FindLiveObjects: 11.883336 ms CreateObjectMapping: 6.452576 ms MarkObjects: 151.283417 ms  DeleteObjects: 101.058416 ms)
+2026-12-19T07:00:58.9182170Z 
+2026-12-19T07:00:58.9428899Z [MergeGateTestRunner] running 539 test classes by exact name: Tests.Blueprints.CircuitModule2BlueprintTests Tests.BugReporting.DesyncReportSampledCensusTest Tests.Build.PackageManagerStartupPopupGuardTest Tests.Circuits.CircuitModule2Tests Tests.Circuits.CircuitModuleTierApplierTests Tests.Circuits.CircuitSameStationTests Tests.Combat.CombatMoverProviderCatalogTest Tes
+2026-12-19T07:00:58.9668086Z [MergeGateTestRunner] leaving out category Performance: performance tests are local-only (w1687)
+2026-12-19T07:00:58.9669640Z [Project] Loading completed in 334.920 seconds
+2026-12-19T07:00:58.9670565Z 	Project init time: 				333.001 seconds
+2026-12-19T07:00:58.9671408Z 		Template init time: 		0.000 seconds
+2026-12-19T07:00:58.9672252Z 		Package Manager init time: 		1.303 seconds
+2026-12-19T07:00:58.9673157Z 		Asset Database init time: 		1.055 seconds
+2026-12-19T07:00:58.9674221Z 		Global illumination init time: 	0.072 seconds
+2026-12-19T07:00:58.9686821Z 		Assemblies load time: 			9.745 seconds
+2026-12-19T07:00:58.9687708Z 		Unity extensions init time: 	0.062 seconds
+2026-12-19T07:00:58.9688675Z 		Asset Database refresh time: 	286.312 seconds
+2026-12-19T07:00:58.9689564Z 	Scene opening time: 			1.477 seconds
+2026-12-19T07:00:58.9694926Z ##utp:{"type":"ProjectInfo","version":2,"phase":"Immediate","time":1797663604009,"processId":1041,"projectLoad":334.919847029,"projectInit":333.000816998,"templateInit":0.0,"packageManagerInit":1.303387829,"assetDatabaseInit":1.054529663,"globalIlluminationInit":0.07162953,"assembliesLoad":9.744844194,"unityExtensionsInit":0.061950855,"assetDatabaseRefresh":286.3119853
+2026-12-19T07:00:58.9700764Z ##utp:{"type":"EditorInfo","version":2,"phase":"Immediate","time":1797663604009,"processId":1041,"editorVersion":"6000.3.19f1 (7689f4515d75)","branch":"6000.3/staging","buildType":"Release","platform":"Linux"}
+2026-12-19T07:00:58.9704179Z [HostLoad] {"t":1797663609.6,"cpus":40,"busy":98.1,"load1":87.66,"running":41,"psi":13.38,"iopsi":45.66,"blocked":31,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9707653Z [HostLoad] {"t":1797663619.6,"cpus":40,"busy":92.7,"load1":87.25,"running":56,"psi":7.46,"iopsi":48.32,"blocked":46,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9710376Z [HostLoad] {"t":1797663629.6,"cpus":40,"busy":87.8,"load1":86.29,"running":33,"psi":4.79,"iopsi":54.19,"blocked":49,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9712664Z [Licensing::Client] Error: Timed-out after 30.00s, waiting for EntitlementDetailsResponse
+2026-12-19T07:00:58.9714449Z No valid Unity Editor license found. Please activate your license.
+2026-12-19T07:00:58.9716482Z [HostLoad] {"t":1797663639.6,"cpus":40,"busy":82.4,"load1":89.37,"running":33,"psi":3.33,"iopsi":58.08,"blocked":50,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9719233Z [HostLoad] {"t":1797663649.6,"cpus":40,"busy":70.6,"load1":88.61,"running":32,"psi":6.64,"iopsi":61.34,"blocked":50,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:00:58.9721386Z [Licensing::Client] Error: Unexpected message Id: 11, expected: 12
+2026-12-19T07:00:58.9722940Z Curl error 7: Failed to connect to config.uca.cloud.unity3d.com port 443 after 0 ms: Error
+2026-12-19T07:00:58.9725504Z [Licensing::Client] Successfully resolved entitlement details
+2026-12-19T07:00:59.3537226Z Unloading 8 Unused Serialized files (Serialized files now loaded: 0)
+2026-12-19T07:00:59.8586030Z [HostLoad] {"t":1797663659.6,"cpus":40,"busy":75.4,"load1":87.96,"running":142,"psi":5.24,"iopsi":60.85,"blocked":1,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T07:01:00.0158064Z The command could not be loaded, possibly because:
+2026-12-19T07:01:00.0160755Z   * You intended to execute a .NET application:
+2026-12-19T07:01:00.0162064Z       The application 'build-server' does not exist.
+2026-12-19T07:01:00.0163090Z   * You intended to execute a .NET SDK command:
+2026-12-19T07:01:00.0164100Z       No .NET SDKs were found.
+2026-12-19T07:01:00.0164576Z 
+2026-12-19T07:01:00.0164853Z Download a .NET SDK:
+2026-12-19T07:01:00.0165539Z https://aka.ms/dotnet-download
+2026-12-19T07:01:00.0220406Z 
+2026-12-19T07:01:00.0220744Z Learn about SDK resolution:
+2026-12-19T07:01:00.4896003Z https://aka.ms/dotnet/sdk-not-found
+2026-12-19T07:01:00.4899370Z Start importing Assets/Art/Models/ConnectorItems/CircuitModule2ConnectorItemCircuitModuleMaterialGlow.mat using Guid(b273eb3619c40fc48940c9eacc3e0eda) (NativeFormatImporter) -> (artifact id: '612bff15cd5f86789b284b710d1ba0ff') in 0.003031235 seconds
+2026-12-19T07:01:00.5837672Z Refreshing native plugins compatible for Editor in 10.58 ms, found 5 plugins.
+2026-12-19T07:01:00.5839133Z Preloading 0 native plugins for Editor in 0.00 ms.
+2026-12-19T07:01:00.5841141Z Asset Pipeline Refresh (id=b15df3a3e0f84825c99ebac4293352de): Total: 0.661 seconds - Initiated by StopAssetImportingV2(NoUpdateAssetOptions)
+2026-12-19T07:01:00.5843138Z 	Summary:
+2026-12-19T07:01:00.5844185Z 		Imports: total=1 (actual=1, local cache=0, cache server=0)
+2026-12-19T07:01:00.5845340Z 		Asset DB Process Time: managed=0 ms, native=591 ms
+2026-12-19T07:01:00.5846440Z 		Asset DB Callback time: managed=15 ms, native=54 ms
+2026-12-19T07:01:00.5847817Z 		Scripting: domain reloads=0, domain reload time=0 ms, compile time=0 ms, other=0 ms
+2026-12-19T07:01:00.5850215Z 		Project Asset Count: scripts=4075, non-scripts=14442
+2026-12-19T07:01:00.5851397Z 		Asset File Changes: new=0, changed=1, moved=0, deleted=0
+2026-12-19T07:01:00.5852389Z 		Scan Filter Count: 5
+2026-12-19T07:01:00.5853173Z 	InvokeCustomDependenciesCallbacks: 0.006ms
+2026-12-19T07:01:00.5854226Z 	InvokePackagesCallback: 0.001ms
+2026-12-19T07:01:00.5855087Z 	ApplyChangesToAssetFolders: 1.571ms
+2026-12-19T07:01:00.5855902Z 	Scan: 28.706ms
+2026-12-19T07:01:00.5856563Z 	OnSourceAssetsModified: 0.136ms
+2026-12-19T07:01:00.5857482Z 	CategorizeAssetsWithTransientArtifact: 0.021ms
+2026-12-19T07:01:00.5858638Z 	ProcessAssetsWithTransientArtifactChanges: 2.081ms
+2026-12-19T07:01:00.5859648Z 	CategorizeAssets: 385.740ms
+2026-12-19T07:01:00.5860611Z 	ImportOutOfDateAssets: 21.430ms (2.034ms without children)
+2026-12-19T07:01:00.5862651Z 		ImportManagerImport: 7.031ms (3.361ms without children)
+2026-12-19T07:01:00.5863768Z 			ImportInProcess: 3.639ms
+2026-12-19T07:01:00.5864556Z 			UpdateCategorizedAssets: 0.030ms
+2026-12-19T07:01:00.5865425Z 		ReloadNativeAssets: 0.272ms
+2026-12-19T07:01:00.5866225Z 		UnloadImportedAssets: 0.321ms
+2026-12-19T07:01:00.5867025Z 		ReloadImportedAssets: 0.001ms
+2026-12-19T07:01:00.5868039Z 		EnsureUptoDateAssetsAreRegisteredWithGuidPM: 6.464ms
+2026-12-19T07:01:00.5868990Z 		InitializingProgressBar: 0.015ms
+2026-12-19T07:01:00.5870037Z 		PostProcessAllAssetNotificationsAddChangedAssets: 0.002ms
+2026-12-19T07:01:00.5871872Z 		OnDemandSchedulerStart: 5.292ms
+2026-12-19T07:01:00.5872673Z 	PostProcessAllAssets: 56.740ms
+2026-12-19T07:01:00.5873395Z 	Hotreload: 12.654ms
+2026-12-19T07:01:00.5874288Z 	GatherAllCurrentPrimaryArtifactRevisions: 7.890ms
+2026-12-19T07:01:00.5875319Z 	UnloadStreamsBegin: 0.063ms
+2026-12-19T07:01:00.5876103Z 	PersistCurrentRevisions: 4.040ms
+2026-12-19T07:01:00.5876938Z 	UnloadStreamsEnd: 0.078ms
+2026-12-19T07:01:00.5877635Z 	Untracked: 140.157ms
+2026-12-19T07:01:00.5878038Z 
+2026-12-19T07:01:00.6868965Z Unloading 113 unused Assets / (0.5 MB). Loaded Objects now: 18689.
+2026-12-19T07:01:00.6870147Z Memory consumption went from 493.1 MB to 492.6 MB.
+2026-12-19T07:01:00.6871203Z Total: 101.203733 ms (FindLiveObjects: 1.777999 ms CreateObjectMapping: 2.030524 ms MarkObjects: 96.526091 ms  DeleteObjects: 0.866977 ms)
+2026-12-19T07:01:00.6872055Z 
+2026-12-19T07:01:02.5776780Z [Physics::Module] Cleanup current backend.
+2026-12-19T07:01:02.5809330Z [Physics::Module] Id: 0xf2b8ea05
+2026-12-19T07:01:02.5812742Z Input System module state changed to: ShutdownInProgress.
+2026-12-19T07:01:02.5814772Z Input System polling thread exited.
+2026-12-19T07:01:02.5816155Z Input System module state changed to: Shutdown.
+2026-12-19T07:01:02.5818253Z [Licensing::IpcConnector] LicenseClient-root-notifications channel disconnected successfully.
+2026-12-19T07:01:02.5820653Z [Licensing::IpcConnector] LicenseClient-root channel disconnected successfully.
+2026-12-19T07:01:02.6434884Z AcceleratorClientConnectionCallback - disconnected - :0
+2026-12-19T07:01:02.7442360Z [40m[32minfo[39m[22m[49m: Microsoft.Hosting.Lifetime[0]
+2026-12-19T07:01:02.7445695Z       Application is shutting down...
+2026-12-19T07:01:02.7681915Z [40m[32minfo[39m[22m[49m: Unity.ILPP.Runner.PostProcessingAssemblyLoadContext[0]
+2026-12-19T07:01:02.7684932Z       ALC ILPP context 1 is unloading
+2026-12-19T07:01:05.9940413Z Cleanup mono
+2026-12-19T07:01:09.1623188Z debugger-agent: Unable to listen on 40
+2026-12-19T07:01:09.1873108Z 
+2026-12-19T07:01:09.1873889Z SDL leaked 2 allocations
+2026-12-19T07:01:09.8650952Z [HostLoad] {"t":1797663669.9,"cpus":40,"busy":85.5,"load1":84.6,"running":25,"psi":10.3,"iopsi":24.5,"blocked":2,"editors":0,"batch":0,"workers":0,"bee":0}
+2026-12-19T07:01:10.0032813Z ##[notice]Editor cost: 4m56.054s 0m57.436s CPU (user, system); load 84.60 129.67 148.61 after, on 40 CPUs
+2026-12-19T07:01:10.0041766Z ##[error]Process completed with exit code 198.
+2026-12-19T07:01:10.2240233Z ##[group]Run echo ""
+2026-12-19T07:01:10.2240768Z [36;1mecho ""[0m
+2026-12-19T07:01:10.2334405Z 
+2026-12-19T07:01:10.2334658Z ========================================
+2026-12-19T07:01:10.2335161Z          TEST RESULTS SUMMARY
+2026-12-19T07:01:10.2335562Z ========================================
+2026-12-19T07:01:10.2336555Z No results file found at editmode-artifacts/editmode-results.xml
+2026-12-19T07:01:10.2337169Z ========================================
