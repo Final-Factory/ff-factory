@@ -1267,6 +1267,19 @@ test('worker install: an update keeps the elevated Dev Drive Defender record (w9
   assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').devDriveDefender, undefined);
 });
 
+test('worker install: an update carries every root.json key it does not decide, and still drops the ones it does (w9963)', () => {
+  const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 2, repoUrl: 'https://github.com/x/y.git' };
+  const base = manifestFor(undefined, { ...o, firewallSuffix: '-t' }, 'lothdesktop', 'V:\\ffw', '2026-10-24T00:00:00Z', 'win32');
+  const prev = { ...base, portalKeyPending: { at: 'x', error: 'y' }, laterRecord: { kept: true } } as typeof base & { laterRecord: unknown };
+  const next = manifestFor(prev, o, 'lothdesktop', 'V:\\ffw', '2026-12-19T13:02:00Z', 'win32') as typeof prev;
+  assert.deepEqual(next.laterRecord, { kept: true }, 'a key the installer does not know survives the rewrite');
+  assert.equal(next.firewallSuffix, undefined, 'an owned key the update leaves out is still dropped');
+  assert.deepEqual(next.portalKeyPending, { at: 'x', error: 'y' });
+  assert.equal(next.slots, 2);
+  assert.equal(next.updatedAt, '2026-12-19T13:02:00Z');
+  assert.equal(next.installId, base.installId);
+});
+
 test('worker install: a portal whose project is no Unity game installs with no Unity editor, and its updates keep that (w57)', () => {
   // Lens Scout's join codes give maxUnity 0; without --no-unity the preflight still asks for at least one editor.
   assert.match(preflightProblems(GOOD, { ...OPTS, maxUnity: 0 }).join('\n'), /--max-unity must be a whole number from 1 to 8 \(got 0\)/);
