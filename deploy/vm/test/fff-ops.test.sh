@@ -518,6 +518,7 @@ EOF
     'migrate-h4 apply' 'migrate-h4 apply --by lothsahn' 'migrate-h4 apply --port 80 --by ben' \
     'migrate-h4 apply --agy-owner other --by ben' 'migrate-h4 apply --backup-target -oProxyCommand=sh --by ben' \
     'migrate-h4 apply --backup-dir ../escape --by ben' 'migrate-h4 apply --public-url https://evil --by ben' \
+    'migrate-h4 dry-run --measure-minutes 31' 'migrate-h4 dry-run --measure-minutes x' 'migrate-h4 dry-run --backup-dir ../x' \
     'migrate-h4 rollback' 'migrate-h4 rollback --by lothsahn' 'migrate-h4 rollback --restore-backup /tmp/x --by ben'; do
     clear_logs
     rc=0
@@ -529,9 +530,10 @@ EOF
   clear_logs
   kpriv migrate-h4 dry-run >/dev/null || fail "priv: migrate-h4 dry-run failed"
   kpriv migrate-h4 dry-run --port 7411 --agy-owner hub >/dev/null || fail "priv: migrate-h4 dry-run opts failed"
+  kpriv migrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20 >/dev/null || fail "priv: migrate-h4 dry-run backup opts failed"
   kpriv migrate-h4 status >/dev/null || fail "priv: migrate-h4 status failed"
   kpriv migrate-h4 apply --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null || fail "priv: migrate-h4 apply failed"
   kpriv migrate-h4 rollback --by ben >/dev/null || fail "priv: migrate-h4 rollback failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
   echo "ok: fff-ops-priv migrate-h4 passes dry-run, status, apply --no-wait --by ben, and rollback --no-wait --by ben; refuses run-request and bad options"
 fi

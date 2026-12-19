@@ -165,7 +165,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   },
   // The project cells (w8913 S2c, deploy/vm/guest/fff-cell): list and status read; making, archiving and applying the hub's
   // requests are root's through the portal's request files or a person's; agent-units writes a cell's agents' units.
-  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port'] },
+  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port'] },
   help: { allowed: [''], changes: [] },
   units: { allowed: ['', '--check'], changes: [] },
   logs: { allowed: ['', 'N', 'migrate-h4 [N]'], changes: ['-f'] },
@@ -200,7 +200,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     allowed: ['dry-run', 'status', 'help'],
     changes: ['apply', 'rollback'],
     ops: ['apply', 'rollback'],
-    grant: 'apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
   },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },

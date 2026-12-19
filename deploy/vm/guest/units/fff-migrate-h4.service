@@ -4,7 +4,8 @@ Description=FF Factory H4 migration: back up, pause watchdog, stop portal, migra
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/fff/fff-migrate-h4 run-request
-TimeoutStartSec=30min
+# w9964: the full backup pass runs before the stop; a TERM at the limit runs the exit trap, which puts the hub back.
+TimeoutStartSec=3h
 # w9971: after a SIGKILL (the stop timeout's final kill, or the OOM killer) run-request's exit trap never runs; this starts
 # the portal again, or keeps it held when a split had begun (data/migrate-h4.mutating), and resumes the watchdog.
 ExecStopPost=-/usr/local/lib/fff/fff-migrate-h4 after-stop
