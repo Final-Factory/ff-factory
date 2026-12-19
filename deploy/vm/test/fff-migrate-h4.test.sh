@@ -403,3 +403,79 @@ run_h4 rollback --no-wait --by ben >/dev/null || fail "rollback request failed"
 out=$(run_h4 run-request) || fail "rollback failed: $out"
 portal_up "rollback"
 echo "ok: a failure in the split holds the portal, and a rollback brings it back"
+
+# 5. w9971: what the exit trap cannot cover. A reboot clears /run (the hold), and a SIGKILL skips the trap.
+mark=$h4root/data/migrate-h4.mutating
+# fff-portal.service's own ExecCondition, pointed at this test's folders.
+portal_condition() {
+  local cond
+  cond=$(sed -n 's/^ExecCondition=+//p' "$G/units/fff-portal.service" | sed -e "s#/srv/fff/data#$h4root/data#g" -e "s#/run/fff#$h4run#g")
+  [ -n "$cond" ] || fail "fff-portal.service has no root ExecCondition"
+  eval "$cond"
+}
+after_stop() { # SERVICE_RESULT EXIT_CODE EXIT_STATUS: what systemd hands fff-migrate-h4.service's ExecStopPost
+  SERVICE_RESULT=$1 EXIT_CODE=$2 EXIT_STATUS=$3 run_h4 after-stop
+}
+grep -qx 'ExecStopPost=-/usr/local/lib/fff/fff-migrate-h4 after-stop' "$G/units/fff-migrate-h4.service" ||
+  fail "fff-migrate-h4.service does not run after-stop when it stops"
+portal_up "before section 5"
+[ ! -e "$mark" ] || fail "a rollback left the mid-split marker"
+portal_condition || fail "the portal's ExecCondition refuses a portal with no hold and no marker"
+
+# 5a. kill -9 during the backup, before any data changed: the trap never runs, and after-stop brings everything back.
+rm -f "$tmp/backup-started" "$tmp/backup-release"
+request 7412 >/dev/null
+FFF_TEST_NOROOT=1 FFF_LIB=$h4lib FFF_CONF=$tmp/h4.conf FFF_VAULT_KEY=$tmp/vault.key \
+  FFF_CELLS_ETC=$h4etc FFF_RUN_DIR=$h4run FFF_SYSTEMCTL=$tmp/bin/fake-systemctl \
+  FFF_CURL=$tmp/bin/fake-curl FFF_OPS_SSH_WRAPPER=$tmp/bin/fake-ops-ssh-slow \
+  FFF_PATH_PREFIX=$tmp/bin FFF_H4_HEALTH_TIMEOUT_SEC=5 \
+  bash "$G/fff-migrate-h4" run-request >"$tmp/kill.out" 2>&1 &
+pid=$!
+for _ in $(seq 100); do [ ! -e "$tmp/backup-started" ] || break; sleep 0.1; done
+[ -e "$tmp/backup-started" ] || fail "the slow backup never started: $(cat "$tmp/kill.out")"
+kill -KILL "$pid"
+touch "$tmp/backup-release" # systemd's SIGKILL takes the whole control group; here the child ends by itself
+{ wait "$pid"; } 2>/dev/null && fail "run-request survived SIGKILL"
+[ ! -f "$tmp/h4/units/fff-portal.service" ] || fail "the portal was not stopped for the backup"
+[ -e "$h4run/watchdog.pause" ] || fail "SIGKILL ran the exit trap (the watchdog is resumed): the test proves nothing"
+[ "$(jq -r .state "$res")" = running ] || fail "SIGKILL left a result other than running: $(cat "$res")"
+[ ! -e "$mark" ] || fail "a kill before the split left the mid-split marker"
+: >"$tmp/sc.log"
+out=$(after_stop signal killed KILL) || fail "after-stop failed: $out"
+matches -Fx "start --no-block fff-portal.service" "$tmp/sc.log" || fail "after-stop did not start the portal without waiting: $(cat "$tmp/sc.log")"
+portal_up "SIGKILL before the split"
+failed_with "before its exit trap ran"
+jq -e '.action == "apply" and .by == "ben"' "$res" >/dev/null || fail "after-stop lost the request's action or by: $(cat "$res")"
+# Once the result is written (here, or by the trap), and after a success, after-stop does nothing.
+: >"$tmp/sc.log"
+after_stop signal killed KILL >/dev/null || fail "after-stop failed on a recorded failure"
+after_stop success exited 0 >/dev/null || fail "after-stop failed on a success"
+[ ! -s "$tmp/sc.log" ] || fail "after-stop acted on a run its trap had already recorded: $(cat "$tmp/sc.log")"
+echo "ok: a SIGKILL before the split: after-stop starts the portal, resumes the watchdog and records the failure"
+
+# 5b. The split fails, then the VM reboots (the nightly restart): the hold comes back from the marker on /srv.
+request 7412 >/dev/null
+if out=$(FAKE_SPLIT_FAIL=1 run_h4 run-request); then fail "expected a failed split to fail: $out"; fi
+[ -e "$h4run/portal.hold" ] || fail "the portal is not held after a failed split"
+[ -e "$mark" ] || fail "a failed split left no mid-split marker on /srv"
+jq -e '.action == "apply" and .by == "ben"' "$mark" >/dev/null || fail "the marker does not say what split: $(cat "$mark")"
+rm -f "$h4run/portal.hold" "$h4run/watchdog.pause" # the reboot: /run is empty
+if portal_condition; then fail "after a reboot the portal's ExecCondition lets it start on half-split data"; fi
+[ -e "$h4run/portal.hold" ] || fail "the portal's ExecCondition did not put the hold back after the reboot"
+run_h4 status | matches -F "portal HELD: a migration stopped mid-split" || fail "status does not say why the portal is held: $(run_h4 status)"
+echo "ok: a reboot after a failed split keeps the portal held (the ExecCondition restores the hold from the marker)"
+
+# 5c. A SIGKILL mid-split (the trap never ran, the result still says running): after-stop keeps the portal held.
+jq '.state = "running" | del(.error)' "$res" >"$tmp/res.json" && cp "$tmp/res.json" "$res"
+: >"$tmp/sc.log"
+out=$(after_stop timeout killed KILL) || fail "after-stop failed: $out"
+! matches -F "fff-portal.service" "$tmp/sc.log" || fail "after-stop started the portal on half-split data: $(cat "$tmp/sc.log")"
+[ -e "$h4run/portal.hold" ] || fail "after-stop dropped the hold mid-split"
+failed_with "the portal is HELD"
+# A rollback clears both, and the portal may start again, after a reboot too.
+run_h4 rollback --no-wait --by ben >/dev/null || fail "rollback request failed"
+out=$(run_h4 run-request) || fail "rollback failed: $out"
+portal_up "rollback after a reboot"
+[ ! -e "$mark" ] || fail "a rollback left the mid-split marker"
+portal_condition || fail "the portal's ExecCondition still refuses after a rollback"
+echo "ok: a SIGKILL mid-split keeps the portal held, and a rollback clears the hold and the marker"
