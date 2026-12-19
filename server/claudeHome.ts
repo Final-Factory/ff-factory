@@ -672,7 +672,14 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
       const realDir = realOf(dir);
       if (!realDir || isLink(to) || realOf(to) !== keyOf(path.join(realDir, 'plugins'))) return `plugins not seeded: ${to} is no longer a folder of its own (a link?); ${fill}`;
       // Seeded now: a backup that cannot be kept is a note, never a "not seeded" (review w7436 P3-1).
-      if (had) kept = [kept, safeKeep(old, path.join(parent, `${slot}.replaced`), labels)].filter(Boolean).join('; ');
+      if (had) {
+        const backup = path.join(parent, `${slot}.replaced`);
+        const keptNow = safeKeep(old, backup, labels);
+        // w9921: the ff-agents version the slot's running agents loaded goes back in beside the new one, taken from the
+        // backup only once it is kept (Medium on Windows, its links taken away), so no worker can swap a folder under it.
+        const carried = keptNow.startsWith('what stood at plugins moved to') ? carryLoadedPlugin(backup, to, realDir, read) : '';
+        kept = [kept, keptNow, carried].filter(Boolean).join('; ');
+      }
       finished = true;
       const notes = [resumed ? 'resumed the stage folder an ended try left' : '', settingsMoved, kept, labels ? `${labels.launches()} label processes` : ''].filter(Boolean);
       return `plugins seeded from ${medium}${notes.length ? ` (${notes.join('; ')})` : ''}`;
@@ -687,6 +694,41 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     }
   } catch (e) {
     return `plugins not seeded (${(e as Error).message}); ${fill}`;
+  }
+}
+
+/**
+ * w9921: an agent's FF_SKILLS (server/pluginPaths.ts) and the "Base directory for this skill" lines Claude Code gives it name
+ * the ff-agents version installed when it started, `<slot>/plugins/cache/final-factory-agents/ff-agents/<version>`. A seed
+ * swaps the whole plugins folder, so that folder went with it while the agent ran: on 2026-12-19 BEAST's slot2 and slot4
+ * and biscuit's slot1 agents found `$FF_SKILLS/...` gone (1.37.202) after 1.37.204 was published (w9878, w9876, w9873).
+ * The version the replaced folder's installed_plugins.json names for ff-agents, when the new folder lacks it, is renamed
+ * from the kept backup (`from`, `<slot>.replaced` in tools-medium: Medium on Windows with its links taken away, so no worker
+ * can swap a folder on its path) into the new one (`to`), so every agent started since the last seed keeps its scripts until
+ * the next seed; older ones stay in the backup. Its agents read it and cannot write it (Medium on Windows); nothing of it
+ * enters the build. Moved only when no folder on either path is a link (each real path is where its name says): a link is
+ * never followed, nothing is moved then. Never throws; answers what it did, for the log.
+ */
+function carryLoadedPlugin(from: string, to: string, realDir: string, read: (p: string) => string): string {
+  try {
+    const json = JSON.parse(read(path.join(from, 'installed_plugins.json'))) as { plugins?: Record<string, { scope?: string; version?: unknown }[]> };
+    const list = json.plugins?.['ff-agents@final-factory-agents'];
+    const entry = Array.isArray(list) ? (list.find((e) => e?.scope === 'user') ?? list[0]) : undefined;
+    const version = typeof entry?.version === 'string' ? entry.version : '';
+    if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(version) || version.includes('..')) return '';
+    const rel = path.join('cache', 'final-factory-agents', 'ff-agents');
+    const src = path.join(from, rel, version);
+    const dest = path.join(to, rel, version);
+    if (fs.existsSync(dest) || isLink(dest) || !fs.existsSync(path.join(to, rel))) return '';
+    const realFrom = realOf(from);
+    const steps = (base: string) => [base, ...rel.split(path.sep).map((_, i, a) => path.join(base, ...a.slice(0, i + 1)))];
+    const own = (base: string, real: string | undefined) => !!real && steps(base).every((p, i) => !isLink(p) && realOf(p) === keyOf(path.join(real, ...rel.split(path.sep).slice(0, i))));
+    if (!own(from, realFrom) || !own(to, keyOf(path.join(realDir, 'plugins')))) return `ff-agents ${version} not kept beside the new plugins: a folder on its path is a link`;
+    if (isLink(src) || !fs.existsSync(src) || realOf(src) !== keyOf(path.join(realFrom!, rel, version))) return '';
+    fs.renameSync(src, dest);
+    return `ff-agents ${version}, which its running agents loaded, kept beside the new plugins`;
+  } catch (e) {
+    return `ff-agents' loaded version not kept (${(e as Error).message})`;
   }
 }
 
