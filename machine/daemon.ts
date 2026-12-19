@@ -53,7 +53,7 @@ import { slotAnchor, slotDirsToMake, slotFenceLine, slotFenceMode, slotFenceSett
 import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
-import { playersRpcHandlers, processStartTimes } from './playersBroker.ts';
+import { playersBroker, processStartTimes } from './playersBroker.ts';
 import { bootAnchorFile, bootAnchorWarning, bootedAtMs, initBootAnchor } from './pids.ts';
 import { brokerLauncher } from './playersLaunch.ts';
 import { adoptSurvivors, longRunsRpcHandlers, longRunsSetting, type LongRunsDeps } from './longRuns.ts';
@@ -987,6 +987,8 @@ const HOST_SINCE_MS = 20_000;
 export const MCP_REFRESH_HUNG_MS = 60_000;
 /** w6695: how long an exiting daemon waits for agent host commands still being appended (w6703; BEAST measured 59 s appends). */
 const HOST_COMMANDS_EXIT_CAP_MS = 30_000;
+/** w9939: how often the players broker sweeps every slot's dead local leases. */
+const PLAYERS_LEASE_SWEEP_MS = 15 * 60_000;
 /** w5615: how often the clone keeper looks for a sandbox whose caches to make, merge back or refresh. */
 const SLOT_CACHES_EVERY_MS = 10 * 60_000;
 /** w8101: how long making the workers' `cache/uv` anew waits for a slot cache clone in progress (its copy times out at 30 minutes). */
@@ -6799,7 +6801,7 @@ export class Daemon {
     let fence: PlayerFence | undefined;
     const launcher = brokerLauncher({ root, playerFence: () => (fence ??= playerFenceFor()), lowNode: () => this.lowMakeAsync(process.execPath), sandboxAuditDir: (s) => this.lockEnvFor(s).FF_DETERMINISM_AUDIT_DIR });
     // w6274: each call is a daemon write (slot.json, leases, the copy), so the shared-lock watch counts it as the daemon's.
-    const handlers = playersRpcHandlers({
+    const broker = playersBroker({
       root,
       host: os.hostname().toLowerCase(),
       sandboxPath: (id) => this.pool.list().find((sb) => sb.id === id)?.path,
@@ -6816,8 +6818,18 @@ export class Daemon {
       ...(this.sharedLock === 'on' ? { stageDir: (sb: string) => slotCacheDir(root, sb), lockIn: (dst: string) => this.lockShared(dst) } : {}),
       log: (l) => log(l),
     });
+    // w9939: every slot's dead local leases are removed on a timer too, not only when a call reads that slot: a lease left
+    // by a player that never released it blocked lothdesktop/slot2-0's installs for days once Windows reused its pid.
+    const sweep = () =>
+      void this.sharedWrite(() => broker.sweepLeases(), [path.join(root, 'players')])
+        .then((n) => {
+          if (n) log(`players broker: the lease sweep removed ${n} dead lease${n === 1 ? '' : 's'} (w9939)`);
+        })
+        .catch((e) => log(`players broker: the lease sweep failed: ${(e as Error).message} (w9939)`));
+    this.timers.push(setTimeout(loopLabel('timer playersLeaseSweep.first', sweep), 60_000));
+    this.timers.push(setInterval(loopLabel('timer playersLeaseSweep', sweep), PLAYERS_LEASE_SWEEP_MS));
     return Object.fromEntries(
-      Object.entries(handlers).map(([k, h]): [string, RpcHandler] => [
+      Object.entries(broker.handlers).map(([k, h]): [string, RpcHandler] => [
         k,
         async (c, b) => {
           // w6727 self-healing: a Windows launch finds Steam not running and starts it first, bounded (machine/steamStart.ts).
