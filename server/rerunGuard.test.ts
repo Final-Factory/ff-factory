@@ -348,6 +348,34 @@ test('w6409: the rerun of that job passes at attempt 1 and is refused at attempt
   assert.match(second!, /Refused \(w3836\).*attempt 2/);
 });
 
+// w9942 (lothsahn): ffu run 50483266482's 'gate' (job 155769764119, ffu-beast-2, attempt 1, PR #2824), lines 537-736 of
+// `gh api repos/Final-Factory/ffu/actions/jobs/155769764119/logs` (2026-12-19): five rustc E0786 whose notes say the page
+// file refused to mmap an rlib (os error 1455), a knock-on E0463, and rust-lld's "LLVM ERROR: out of memory".
+const MMAP_LOG = text('rerun-page-file-mmap-job.txt');
+const GATE: RerunJob = { id: 155769764119, name: 'gate', conclusion: 'failure', run_attempt: 1, steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Run pr=', conclusion: 'failure' }] };
+
+test('w9942: rustc E0786 from a page-file mmap failure, its knock-on E0463 and a linker out of memory are a resource fault', async () => {
+  assert.equal((MMAP_LOG.match(/error\[E0786\]/g) ?? []).length, 5);
+  assert.match(MMAP_LOG, /error\[E0463\]: can't find crate/);
+  assert.match(resourceFault(MMAP_LOG)!, /LLVM ERROR: out of memory/);
+  // The linker's out of memory alone counts too.
+  assert.match(resourceFault('error: linking with `rust-lld.exe` failed: exit code: 0xc000001d\n  = note: LLVM ERROR: out of memory\n')!, /LLVM ERROR: out of memory/);
+  const cmd = 'gh run rerun 50483266482 --failed -R Final-Factory/ffu';
+  assert.equal(await checkFlakyRerun(cmd, { reader: reader([GATE], undefined, { [GATE.id]: MMAP_LOG }).r }), undefined);
+  const second = await checkFlakyRerun(cmd, { reader: reader([{ ...GATE, run_attempt: 2 }], undefined, { [GATE.id]: MMAP_LOG }).r });
+  assert.match(second!, /Refused \(w3836\).*attempt 2/);
+});
+
+test('w9942: any other rustc error beside the page-file E0786 keeps the rerun refused', async () => {
+  const e0308 = MMAP_LOG.replace(/^(.*?)error\[E0463\]/m, '$1error[E0308]: mismatched types\n$1  --> crates\\ffu-sim\\src\\lib.rs:3:5\n$1\n$1error[E0463]');
+  assert.match(e0308, /error\[E0308\]/);
+  assert.equal(resourceFault(e0308), undefined);
+  assert.ok(await checkFlakyRerun('gh run rerun 50483266482 --failed -R Final-Factory/ffu', { reader: reader([GATE], undefined, { [GATE.id]: e0308 }).r }));
+  // An E0786 without the page-file note, or an E0463 with no such E0786 before it, refuses.
+  assert.equal(resourceFault(MMAP_LOG.replace(/\(os error 1455\)/g, '').replace(/paging file is too small/g, 'bad file')), undefined);
+  assert.equal(resourceFault(`error[E0463]: can't find crate for \`x\`\n\n${MMAP_LOG}`), undefined);
+});
+
 // w7298: ffu PR #1650's run 47212471198 (head ef00d8eb2) was rerun after 47242988306 (head 7f8992d4f) had started on the same
 // branch; the rerun cancelled the newer run through ffu's `ci-<ref>` concurrency group.
 test('a rerun of a run superseded by a newer head commit is refused', async () => {
