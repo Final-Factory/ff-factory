@@ -249,7 +249,9 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   (a `start_agent` whose `model_reason` starts "small:"); and one **Dispatcher** list an owner sets. Kept in
   `AppSettings.modelLists` (`{ <user>: { chat, worker, small } }`) and `AppSettings.dispatcherModels`, each
   `{ primary: [...], fallback: [...] }` of `shared/modelPriority.ts` `MODEL_CATALOG` ids (Fable, Opus, Sonnet, and the
-  Gemini 4 models agy runs). No key is **Auto** (w9135): Chat is Primary Opus with Fallback Neon (Opus alone with config
+  Gemini models agy runs: the Gemini 4 family and, w9877, Gemini Helium `gemini-helium` / `gemini-helium-xhigh`, which
+  draws on the same shared Gemini quota as Neon, so one `agy usage` reading scores both, list order breaks their tie, and
+  the w9491 cap holds both). No key is **Auto** (w9135): Chat is Primary Opus with Fallback Neon (Opus alone with config
   `orchestrator.gemini: "off"`), Workers is Primary Neon and Opus (no Fallback), Small tasks is Primary Neon and Sonnet
   (no Fallback), and the dispatcher is unchanged (config `orchestrator.gemini` then `orchestrator.model`).
 - **The pick (`resolveModelTiers`, updated w9194).** Primary uses hybrid quota ranking (`rankQuotaCandidates`, lothsahn
@@ -318,7 +320,7 @@ should use Neon", and "The model setting should be per user, as it is today for 
   (`data/settings.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
   deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable
   `claude-fable-5-2`, Opus `claude-opus-5-5`, Sonnet `claude-sonnet-5-5`) and **Default Gemini model** (Auto, Neon
-  `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
+  `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`, Helium `gemini-helium`, Helium extra-high `gemini-helium-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
   `{ geminiModel: "neon" }` (`"auto"` or `null` clears it). Their orchestrator does it with `set_default_model` (`model`,
   `gemini_model`), only on their own words; an owner's may name another login with `person`. The server refuses, nothing
   written, an unknown login or a value not in the list, and logs each change (`default model (w8628): lothsahn's Claude

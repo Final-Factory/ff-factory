@@ -20,7 +20,7 @@ export const CLAUDE_MODEL_IDS: Readonly<Record<Exclude<ClaudeModelChoice, 'auto'
  * "gemini-4-neon", "gemini-4-neon-xhigh"). "auto" passes no --model: agy's own default, which is Neon (lothsahn: "For
  * Antigravity, Auto should use Neon"), so nothing changes for an account whose plan lacks it until someone picks.
  */
-export const GEMINI_MODEL_CHOICES = ['auto', 'neon', 'neon-xhigh'] as const;
+export const GEMINI_MODEL_CHOICES = ['auto', 'neon', 'neon-xhigh', 'helium', 'helium-xhigh'] as const;
 export type GeminiModelChoice = (typeof GEMINI_MODEL_CHOICES)[number];
 /** w8996: config orchestrator.gemini's model id ("neon" → gemini-4-neon), or undefined when coordinators run on Claude. */
 export function coordinatorGeminiModel(setting: string | null | undefined): string | undefined {
@@ -32,6 +32,8 @@ export function coordinatorGeminiModel(setting: string | null | undefined): stri
 export const GEMINI_MODEL_IDS: Readonly<Record<Exclude<GeminiModelChoice, 'auto'>, string>> = {
   neon: 'gemini-4-neon',
   'neon-xhigh': 'gemini-4-neon-xhigh',
+  helium: 'gemini-helium',
+  'helium-xhigh': 'gemini-helium-xhigh',
 };
 
 const keyOf = (prefs: Readonly<Record<string, string>> | undefined, person: string | undefined) =>

@@ -1,0 +1,1 @@
+- **Gemini Helium in the model lists (w9877):** `gemini-helium` and `gemini-helium-xhigh` (Google's model of 2026-12-18, half Neon's list price, same shared Gemini quota) can now go in any Chat, Workers, Small tasks or Dispatcher list, and `set_default_model` takes `helium` / `helium-xhigh`. Auto lists are unchanged (`shared/modelPriority.ts`, `server/modelPrefs.ts`).
