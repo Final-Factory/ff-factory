@@ -41,6 +41,7 @@ import type {
   WorkPriority,
   UserRole,
 } from '../../shared/types';
+import type { ForMe } from '../../shared/forMe';
 import type { TranscribeRequest, TranscribeResult, VoiceStatus } from '../../shared/voice';
 import type { SpendReportReply, SpendRequestReply, SpendSummaryReply } from '../../shared/spend';
 
@@ -419,6 +420,8 @@ export const api = {
   voiceInstall: () => request<VoiceStatus>('POST', hub('/api/voice/install')),
   /** `audio`: base64 of a 16 kHz mono 16-bit WAV. */
   voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', hub('/api/voice/transcribe'), { audio, ...opts }),
+  /** w9956: the portal's own entry of GET /api/for-me (at the hub, for its owners): its cards and lately answered prompts. */
+  forMePortal: (after: number) => request<ForMe>('GET', hub(`/api/for-me?ledger=portal&after=${after}`)),
   decideDelegation: (id: string, approve: boolean, note?: string) =>
     request<DelegationRequest>('POST', at(`/api/delegations/${enc(id)}/${approve ? 'approve' : 'reject'}`), { note }),
   /** "Start now" (w527): approves a pending one, and asks the dispatcher to start its ledger request ahead of the queue. */
