@@ -127,6 +127,7 @@ test('w9743: helperBaselineScript reads Defender unelevated and parseHelperBasel
 
   // w9852: the script drops Windows 11's unelevated "N/A: Must be an administrator ..." placeholder ...
   assert.ok(script.includes("-notmatch '^N/A'"), 'script filters the N/A placeholder');
+  assert.ok(helperBaselineScript(p, 'F:\\ffw\\tmp', 'F:\\ffw').includes("[System.IO.DriveInfo]'F:\\').DriveFormat"), 'root file system falls back to DriveInfo unelevated (w9852)');
   // ... and a helper still on the old script that prints it is read as hidden, not as a one-entry path list.
   const na = parseHelperBaseline([
     'sshd none',

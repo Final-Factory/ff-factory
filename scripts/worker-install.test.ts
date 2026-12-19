@@ -1259,6 +1259,14 @@ test('worker install: play-only stays on the record, so an update clones nothing
   assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').playOnly, undefined);
 });
 
+test('worker install: an update keeps the elevated Dev Drive Defender record (w9852)', () => {
+  const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 1, repoUrl: 'https://github.com/x/y.git' };
+  const rec = { letter: 'F', paths: ['F:\\ffw'], devDrive: true, trusted: true, performanceMode: true, excluded: true, defenderAvailable: true, checkedAt: '2026-12-18T22:57:00Z' };
+  const prev = { ...manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32'), devDriveDefender: rec };
+  assert.deepEqual(manifestFor(prev, o, 'beast', 'F:\\ffw', '2026-12-19T04:40:00Z', 'win32').devDriveDefender, rec, 'kept by an update');
+  assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').devDriveDefender, undefined);
+});
+
 test('worker install: a portal whose project is no Unity game installs with no Unity editor, and its updates keep that (w57)', () => {
   // Lens Scout's join codes give maxUnity 0; without --no-unity the preflight still asks for at least one editor.
   assert.match(preflightProblems(GOOD, { ...OPTS, maxUnity: 0 }).join('\n'), /--max-unity must be a whole number from 1 to 8 \(got 0\)/);

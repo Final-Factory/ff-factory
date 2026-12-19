@@ -94,8 +94,9 @@ export function helperBaselineScript(p: HelperPrograms, tmp: string, root?: stri
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
   const defender = `try { $mp = Get-MpPreference -ErrorAction Stop; if ($null -ne $mp.PSObject.Properties['PerformanceModeStatus']) { "defender-perf $($mp.PerformanceModeStatus)" }; $ep = @($mp.ExclusionPath | Where-Object { $_ -and $_ -notmatch '^N/A' }); if ($ep.Count) { "defender-excl $($ep -join ';')" } else { 'defender-excl hidden-or-none' } } catch { "defender-unread $($_.Exception.Message -replace '\\s+',' ')" }\n`;
   // w9801: the root volume's file system, so a root on its own ReFS drive (BEAST's F:\\ffw) is checked like a Dev Drive.
+  // w9852: .NET's DriveInfo as a fallback, which reads the file system without the storage CIM provider Get-Volume uses.
   const rootLetter = root ? /^([A-Za-z]):/.exec(root)?.[1] : undefined;
-  const rootFs = rootLetter ? `try { $v = Get-Volume -DriveLetter '${rootLetter}' -ErrorAction Stop; "rootfs $($v.FileSystem)" } catch { 'rootfs unread' }\n` : '';
+  const rootFs = rootLetter ? `try { $v = Get-Volume -DriveLetter '${rootLetter}' -ErrorAction Stop; "rootfs $($v.FileSystem)" } catch { try { "rootfs $(([System.IO.DriveInfo]'${rootLetter}:\\').DriveFormat)" } catch { 'rootfs unread' } }\n` : '';
   return sshd + defender + rootFs + firewallCheckScript([...p.slots, p.node, ...p.ffu, ...p.unity], tmp, [p.node, ...p.ffu], [...p.slots, ...p.unity], p.unity, true);
 }
 

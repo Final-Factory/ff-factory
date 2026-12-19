@@ -2435,6 +2435,9 @@ export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 
     // w7042: false rules this root out as a test install whatever daemon.json's leftovers says (isTestInstall).
     testInstall: !!o.noCleanup,
     ...(prev?.portalKeyPending ? { portalKeyPending: prev.portalKeyPending } : {}),
+    // w9852: the elevated Defender record (w9743) stays too. Without it an update dropped it, and the unelevated helper
+    // baseline (which cannot see ExclusionPath) then read lothdesktop "missing" and BEAST "ok (no Dev Drive)".
+    ...(prev?.devDriveDefender ? { devDriveDefender: prev.devDriveDefender } : {}),
   };
 }
 
