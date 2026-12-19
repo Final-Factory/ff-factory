@@ -200,7 +200,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     allowed: ['dry-run', 'status', 'help'],
     changes: ['apply', 'rollback'],
     ops: ['apply', 'rollback'],
-    grant: 'apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
   },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },

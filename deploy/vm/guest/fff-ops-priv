@@ -386,7 +386,20 @@ case "${1:-help}" in
               if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 dry-run: --agy-owner hub|final-factory"; fi
               h4_args+=(--agy-owner "$2"); shift 2
               ;;
-            *) refuse "migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory]" ;;
+            --backup-target)
+              [ $# -ge 2 ] && [[ $2 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || refuse "migrate-h4 dry-run: --backup-target TARGET (machine alias like biscuit or user@host)"
+              h4_args+=(--backup-target "$2"); shift 2
+              ;;
+            --backup-dir)
+              [ $# -ge 2 ] && [[ $2 =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] && [[ ! $2 =~ (^|/)\.\.(/|$) ]] && [[ $2 != */ ]] && [[ $2 != . ]] || refuse "migrate-h4 dry-run: --backup-dir DIR (relative path under target home, no '..')"
+              h4_args+=(--backup-dir "$2"); shift 2
+              ;;
+            --measure-minutes)
+              # w9964: times a full backup pass of the running hub (read-only, scratch removed) to estimate the downtime.
+              [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{1,2}$ ]] && [ "$2" -le 30 ] || refuse "migrate-h4 dry-run: --measure-minutes N (0-30)"
+              h4_args+=(--measure-minutes "$2"); shift 2
+              ;;
+            *) refuse "migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N]" ;;
           esac
         done
         exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
