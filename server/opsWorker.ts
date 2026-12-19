@@ -165,7 +165,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   },
   // The project cells (w8913 S2c, deploy/vm/guest/fff-cell): list and status read; making, archiving and applying the hub's
   // requests are root's through the portal's request files or a person's; agent-units writes a cell's agents' units.
-  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units'] },
+  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port'] },
   help: { allowed: [''], changes: [] },
   units: { allowed: ['', '--check'], changes: [] },
   logs: { allowed: ['', 'N', 'migrate-h4 [N]'], changes: ['-f'] },

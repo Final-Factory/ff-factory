@@ -19,6 +19,7 @@
 #                           that only its cellMode and publicUrl are set again.
 #   fff-cell archive ID     stop and disable its unit and its agents' socket, agents and views; its folder, accounts, key
 #                           and port stay.
+#   fff-cell check-port ID PORT   whether cell ID could have PORT, and why not; changes nothing.
 #   fff-cell list           one line per cell: id, port, state, unit, name.
 #   fff-cell status ID      the cell's record, unit, folder and health.
 #   fff-cell apply          every request the hub left in data/cell-requests (fff-cell-apply.path): each one acted on,
@@ -485,6 +486,20 @@ wait_health() {
   return 1
 }
 
+# check-port ID PORT: exit 0 when cell ID could have PORT, else why not and a free one. Changes nothing (w8946).
+cmd_check_port() {
+  local p n
+  [ $# -eq 2 ] || die "fff-cell check-port ID PORT"
+  p=$(id_problem "$1")
+  [ -z "$p" ] || die "$p"
+  p=$(port_problem "$1" "$2")
+  [ -n "$p" ] || return 0
+  for ((n = PORT_MIN; n <= PORT_MAX; n++)); do
+    [ -n "$(port_problem "$1" "$n")" ] || die "$p ($n is free)"
+  done
+  die "$p (none of $PORT_MIN-$PORT_MAX is free)"
+}
+
 cmd_create() {
   local id=${1:-} port="" name="" url="" mem="" copy_key=0 no_start=0 p changed="" out
   [ -n "$id" ] || die "fff-cell create ID --port N [--name NAME] [--public-url URL] [--memory-max SIZE] [--copy-vault-key] [--no-start]"
@@ -716,6 +731,7 @@ cmd_restart_running() {
 
 case "${1:-help}" in
   create) shift; cmd_create "$@" ;;
+  check-port) shift; cmd_check_port "$@" ;;
   archive) shift; cmd_archive "$@" ;;
   list) cmd_list ;;
   status) shift; cmd_status "$@" ;;
