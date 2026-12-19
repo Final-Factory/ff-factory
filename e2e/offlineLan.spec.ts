@@ -109,7 +109,35 @@ async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: s
   };
 }
 
-for (let rep = 0; rep < 40; rep++) test(`w9248: already-open tab and offline reload both show the connecting banner with a clickable new-tab LAN button #${rep}`, async ({ authed: page, browserName }) => {
+/** Each condition the offline shell needs, by name, so a failed wait says which one stuck (w9962). */
+async function shellState(page: Page) {
+  return page.evaluate(async () => {
+    const urls = localStorage.getItem('ffsb.portalUrls');
+    const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+    const keys = await (await caches.open('ffsb-shell-v1')).keys();
+    const paths = keys.map((k) => new URL(k.url).pathname);
+    return {
+      lanUrl: !!urls && urls.includes('192.168.51.10:18790'),
+      swActivated: reg?.active?.state === 'activated',
+      controlled: !!navigator.serviceWorker.controller,
+      html: paths.includes('/'),
+      asset: paths.some((p) => p.startsWith('/assets/')),
+      noApi: !paths.some((p) => p.startsWith('/api/')),
+    };
+  });
+}
+
+for (let rep = 0; rep < 60; rep++) test(`w9248: already-open tab and offline reload both show the connecting banner with a clickable new-tab LAN button #${rep}`, async ({ authed: page, browserName }) => {
+  // w9962: let the service worker finish activating, claim this page and warm the app-shell cache BEFORE any route is set
+  // and before the reload. A reload in the middle of activation is what made this flaky on Linux WebKit (CI run 50506618322,
+  // 3 of 40): either the worker had activated and claimed just before the reload, and the reloaded page (whose navigation
+  // Playwright WebKit's context.route takes before the worker sees it) was never controlled; or the reload landed during
+  // activation and the worker stayed "activating" for the whole wait, holding the fetches that store '/' in the cache.
+  await expect(async () => {
+    const { lanUrl: _, ...sw } = await shellState(page);
+    expect(sw).toEqual({ swActivated: true, controlled: true, html: true, asset: true, noApi: true });
+  }).toPass({ timeout: 15_000 });
+
   const net = await withPortalUrls(page, { publicUrl: PUBLIC_URL, lanUrl: LAN_URL });
   // Simulate the LAN host answering when the user clicks the LAN button.
   await page.context().route(`${LAN_URL}/**`, (route) =>
@@ -117,26 +145,13 @@ for (let rep = 0; rep < 40; rep++) test(`w9248: already-open tab and offline rel
   );
   await page.reload();
 
-  // Wait for the service worker to activate, control the page, and warm the static app-shell cache.
+  // The reloaded page stored the injected LAN URL, the shell cache still holds the HTML and assets and no API response, and
+  // (where the reload goes through the worker) the worker controls the page. In Playwright WebKit on Linux the route can take
+  // the reload's navigation before the worker sees it, leaving that page uncontrolled (it was in CI, macOS's was not); the
+  // WebKit leg does not use the worker after this point (the offline-reload step below runs on Chromium only).
   await expect(async () => {
-    const ready = await page.evaluate(async () => {
-      const urls = localStorage.getItem('ffsb.portalUrls');
-      const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-      const cache = await caches.open('ffsb-shell-v1');
-      const keys = await cache.keys();
-      return {
-        lanUrl: !!urls && urls.includes('192.168.51.10:18790'),
-        swActive: !!reg?.active,
-        controlled: !!navigator.serviceWorker.controller,
-        html: !!(await cache.match('/')),
-        asset: keys.some((k) => new URL(k.url).pathname.startsWith('/assets/')),
-        noApi: !keys.some((k) => new URL(k.url).pathname.startsWith('/api/')),
-        regState: reg?.active?.state ?? null, waiting: !!reg?.waiting, installing: !!reg?.installing, keys: keys.map((k) => new URL(k.url).pathname).join(' ').slice(0, 300),
-      };
-    });
-    console.log(`DIAG ${browserName} ${Date.now()} ${JSON.stringify(ready)}`);
-    const { regState: _r, waiting: _w, installing: _i, keys: _k, ...ready2 } = ready;
-    expect(ready2).toEqual({ lanUrl: true, swActive: true, controlled: true, html: true, asset: true, noApi: true });
+    const { controlled, ...rest } = await shellState(page);
+    expect({ ...rest, controlled: browserName === 'webkit' || controlled }).toEqual({ lanUrl: true, swActivated: true, controlled: true, html: true, asset: true, noApi: true });
   }).toPass({ timeout: 15_000 });
 
   // Flush the IndexedDB pageCache so reload renders the cached shell immediately.
