@@ -109,7 +109,7 @@ async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: s
   };
 }
 
-test('w9248: already-open tab and offline reload both show the connecting banner with a clickable new-tab LAN button', async ({ authed: page, browserName }) => {
+for (let rep = 0; rep < 40; rep++) test(`w9248: already-open tab and offline reload both show the connecting banner with a clickable new-tab LAN button #${rep}`, async ({ authed: page, browserName }) => {
   const net = await withPortalUrls(page, { publicUrl: PUBLIC_URL, lanUrl: LAN_URL });
   // Simulate the LAN host answering when the user clicks the LAN button.
   await page.context().route(`${LAN_URL}/**`, (route) =>
@@ -121,18 +121,22 @@ test('w9248: already-open tab and offline reload both show the connecting banner
   await expect(async () => {
     const ready = await page.evaluate(async () => {
       const urls = localStorage.getItem('ffsb.portalUrls');
-      if (!urls || !urls.includes('192.168.51.10:18790')) return false;
-      if (!('serviceWorker' in navigator) || !('caches' in window)) return false;
       const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-      if (!reg?.active || !navigator.serviceWorker.controller) return false;
       const cache = await caches.open('ffsb-shell-v1');
-      const hasHtml = !!(await cache.match('/'));
       const keys = await cache.keys();
-      const hasAsset = keys.some((k) => new URL(k.url).pathname.startsWith('/assets/'));
-      const hasApi = keys.some((k) => new URL(k.url).pathname.startsWith('/api/'));
-      return hasHtml && hasAsset && !hasApi;
+      return {
+        lanUrl: !!urls && urls.includes('192.168.51.10:18790'),
+        swActive: !!reg?.active,
+        controlled: !!navigator.serviceWorker.controller,
+        html: !!(await cache.match('/')),
+        asset: keys.some((k) => new URL(k.url).pathname.startsWith('/assets/')),
+        noApi: !keys.some((k) => new URL(k.url).pathname.startsWith('/api/')),
+        regState: reg?.active?.state ?? null, waiting: !!reg?.waiting, installing: !!reg?.installing, keys: keys.map((k) => new URL(k.url).pathname).join(' ').slice(0, 300),
+      };
     });
-    expect(ready).toBe(true);
+    console.log(`DIAG ${browserName} ${Date.now()} ${JSON.stringify(ready)}`);
+    const { regState: _r, waiting: _w, installing: _i, keys: _k, ...ready2 } = ready;
+    expect(ready2).toEqual({ lanUrl: true, swActive: true, controlled: true, html: true, asset: true, noApi: true });
   }).toPass({ timeout: 15_000 });
 
   // Flush the IndexedDB pageCache so reload renders the cached shell immediately.
