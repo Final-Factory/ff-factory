@@ -2408,13 +2408,20 @@ async function registerPortalSsh(o: InstallOptions) {
   else say(`The portal's ssh: registered as ${r.host} (host key pinned), but its ssh does not get in yet: ${r.detail}`);
 }
 
+/** The root.json keys manifestFor decides (sets, carries by its own rule, or drops); every other key is carried over (w9963). */
+const MANIFEST_OWNED = new Set(['installId', 'layout', 'machineId', 'portalUrl', 'platform', 'service', 'slots', 'repoUrl', 'firewallSuffix', 'instance', 'createdAt', 'updatedAt', 'outside', 'devDrive', 'playOnly', 'noUnity', 'testInstall', 'portalKeyPending', 'devDriveDefender']);
+
 /**
  * The root.json an install or update writes: what is new from the options, and what the root already had (its id, creation time,
  * the list of things outside it, its Dev Drive: w1038). Exported for tests.
  */
 export function manifestFor(prev: Manifest | undefined, o: Pick<InstallOptions, 'portalUrl' | 'service' | 'maxSandboxes' | 'repoUrl' | 'firewallSuffix' | 'playOnly' | 'noUnity' | 'instance' | 'noCleanup'>, machineId: string, root: string, now: string, platform: NodeJS.Platform = process.platform): Manifest {
   const drive = carryDevDrive(prev, root);
+  // w9963: every key this function does not decide is carried over as it was (the Defender record, w9743, and whatever a
+  // later step or a newer daemon writes), so an install or update never drops a record it does not know about.
+  const kept = Object.fromEntries(Object.entries(prev ?? {}).filter(([k]) => !MANIFEST_OWNED.has(k)));
   return {
+    ...kept,
     installId: prev?.installId ?? crypto.randomUUID(),
     layout: LAYOUT_VERSION,
     machineId,
