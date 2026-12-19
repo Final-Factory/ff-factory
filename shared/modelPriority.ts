@@ -37,7 +37,9 @@ export interface CatalogModel {
  * The models a list may hold. The Gemini ids are the ones the Gemini API lists for Google AI Ultra accounts (measured by
  * w8013 on 2026-12-03: models/gemini-4-argon, -carbon, -hydrogen, -neon) and agy takes as `--model` (agy 1.5.23,
  * https://antigravity.google/docs/models names "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 4 Argon",
- * and "gemini-4-neon-xhigh" for Neon's extra-high level).
+ * and "gemini-4-neon-xhigh" for Neon's extra-high level). w9877: Gemini Helium (released 2026-12-18) is "gemini-helium" in the
+ * Gemini API (https://aistudio.google.com/docs/models/gemini-helium) and "gemini-helium" / "gemini-helium-xhigh" as agy's
+ * `--model` (https://antigravity.google/docs/models); it draws on the same shared Gemini quota as Neon.
  */
 export const MODEL_CATALOG: readonly CatalogModel[] = [
   { id: 'fable', engine: 'claude', label: 'Fable 5.2', full: 'claude-fable-5-2' },
@@ -45,6 +47,8 @@ export const MODEL_CATALOG: readonly CatalogModel[] = [
   { id: 'sonnet', engine: 'claude', label: 'Sonnet 5.5', full: 'claude-sonnet-5-5' },
   { id: 'gemini-4-neon', engine: 'agy', label: 'Gemini 4 Neon', full: 'gemini-4-neon' },
   { id: 'gemini-4-neon-xhigh', engine: 'agy', label: 'Gemini 4 Neon, extra-high effort', full: 'gemini-4-neon-xhigh' },
+  { id: 'gemini-helium', engine: 'agy', label: 'Gemini Helium', full: 'gemini-helium' },
+  { id: 'gemini-helium-xhigh', engine: 'agy', label: 'Gemini Helium, extra-high effort', full: 'gemini-helium-xhigh' },
   { id: 'gemini-4-carbon', engine: 'agy', label: 'Gemini 4 Carbon', full: 'gemini-4-carbon' },
   { id: 'gemini-4-argon', engine: 'agy', label: 'Gemini 4 Argon', full: 'gemini-4-argon' },
   { id: 'gemini-4-hydrogen', engine: 'agy', label: 'Gemini 4 Hydrogen', full: 'gemini-4-hydrogen' },
@@ -395,7 +399,7 @@ export const tierModels = (t: ModelTiers | undefined): string[] => (t ? [...t.pr
 
 /** The legacy Claude choices (w8628 "Default model") and Gemini ones (agy's), as set_default_model and old clients send them. */
 export const LEGACY_CLAUDE = ['fable', 'opus', 'sonnet'] as const;
-export const LEGACY_GEMINI: Readonly<Record<string, string>> = { neon: 'gemini-4-neon', 'neon-xhigh': 'gemini-4-neon-xhigh' };
+export const LEGACY_GEMINI: Readonly<Record<string, string>> = { neon: 'gemini-4-neon', 'neon-xhigh': 'gemini-4-neon-xhigh', helium: 'gemini-helium', 'helium-xhigh': 'gemini-helium-xhigh' };
 
 /**
  * w9100's migration of the settings w8628 kept (AppSettings.model: one Claude model forced on a person's orchestrator and

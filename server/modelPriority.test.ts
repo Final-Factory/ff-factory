@@ -276,3 +276,23 @@ test("w9203: the score counts weekly room only up to the plan's cap (Gemini's 80
   // At or past the cap the room is 0, never negative.
   assert.equal(quotaScorePerDay({ weeklyPercent: 85, weeklyResetsAt: '2026-12-21T22:04:00Z', now, capPercent: 80 }), 0);
 });
+
+test('w9877: Gemini Helium is a list model on agy; it shares the Gemini quota with Neon, so list order breaks their tie and the cap holds both', () => {
+  assert.equal(modelListProblem({ primary: ['gemini-helium', 'sonnet'], fallback: ['gemini-4-neon', 'opus'] }), undefined);
+  assert.equal(modelListProblem(['gemini-helium-xhigh']), undefined);
+  assert.deepEqual(normalizeModelTiers({ primary: ['Gemini-Helium', 'sonnet'] }), { primary: ['gemini-helium', 'sonnet'], fallback: [] });
+  assert.equal(firstOfEngine({ primary: ['sonnet', 'gemini-helium'], fallback: [] }, 'agy'), 'gemini-helium');
+  assert.deepEqual(migrateModelSettings({ geminiModel: { ben: 'helium' } }), { ben: { worker: { primary: ['opus'], fallback: ['gemini-helium'] } } });
+
+  const now = Date.parse('2026-12-18T11:43:00Z');
+  const groups = (weekly: number) => [{ group: 'Gemini Models', weekly: { percent: weekly, resetsAt: '2026-12-21T22:04:00Z' }, fiveHour: { percent: 0, resetsAt: '2026-12-18T15:00:00Z' } }];
+  const sonnet = { resetsAt: '2026-12-20T11:00:00Z', score: quotaScorePerDay({ weeklyPercent: 62, weeklyResetsAt: '2026-12-20T11:00:00Z', now }), hasSessionLimit: false };
+  const list = { primary: ['gemini-helium', 'gemini-4-neon', 'sonnet'], fallback: ['opus'] };
+  const early = agyGeminiQuota(groups(20), now, undefined, 80);
+  const picked = resolveModelTiers(list, avail({ 'gemini-helium': early, 'gemini-4-neon': early, sonnet, opus: {} }), false, now);
+  assert.equal(picked.model, 'gemini-helium', 'one Gemini reading scores both, and Helium is listed first');
+  const held: ModelState = { out: 'Gemini held for its owner\'s own use until 2026-12-21 22:04 UTC' };
+  const capped = resolveModelTiers(list, avail({ 'gemini-helium': held, 'gemini-4-neon': held, sonnet, opus: {} }), false, now);
+  assert.equal(capped.model, 'sonnet', 'the cap holds Helium and Neon alike; the Claude primary takes the start');
+  assert.deepEqual(capped.skipped.map((s) => s.model), ['gemini-helium', 'gemini-4-neon']);
+});

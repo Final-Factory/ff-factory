@@ -10504,7 +10504,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             small_workers: MODEL_TIERS_ARG.describe('Their small-task Workers list.'),
             dispatcher: MODEL_TIERS_ARG.describe("The dispatcher's list, for everyone: an owner's orchestrator only."),
             model: z.string().optional().describe('Older form: "auto", "fable", "opus" or "sonnet", for all three of their lists.'),
-            gemini_model: z.string().optional().describe('Older form: "auto", "neon" or "neon-xhigh", their Workers fallback.'),
+            gemini_model: z.string().optional().describe('Older form: "auto", "neon", "neon-xhigh", "helium" or "helium-xhigh", their Workers fallback.'),
             words: OWN_WORDS,
             person: z.string().optional().describe("An owner's orchestrator only: another login whose lists to change. Default: your person."),
           },
