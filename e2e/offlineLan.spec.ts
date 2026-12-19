@@ -109,7 +109,35 @@ async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: s
   };
 }
 
+/** Each condition the offline shell needs, by name, so a failed wait says which one stuck (w9962). */
+async function shellState(page: Page) {
+  return page.evaluate(async () => {
+    const urls = localStorage.getItem('ffsb.portalUrls');
+    const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+    const keys = await (await caches.open('ffsb-shell-v1')).keys();
+    const paths = keys.map((k) => new URL(k.url).pathname);
+    return {
+      lanUrl: !!urls && urls.includes('192.168.51.10:18790'),
+      swActivated: reg?.active?.state === 'activated',
+      controlled: !!navigator.serviceWorker.controller,
+      html: paths.includes('/'),
+      asset: paths.some((p) => p.startsWith('/assets/')),
+      noApi: !paths.some((p) => p.startsWith('/api/')),
+    };
+  });
+}
+
 test('w9248: already-open tab and offline reload both show the connecting banner with a clickable new-tab LAN button', async ({ authed: page, browserName }) => {
+  // w9962: let the service worker finish activating, claim this page and warm the app-shell cache BEFORE any route is set
+  // and before the reload. A reload in the middle of activation is what made this flaky on Linux WebKit (CI run 50506618322,
+  // 3 of 40): either the worker had activated and claimed just before the reload, and the reloaded page (whose navigation
+  // Playwright WebKit's context.route takes before the worker sees it) was never controlled; or the reload landed during
+  // activation and the worker stayed "activating" for the whole wait, holding the fetches that store '/' in the cache.
+  await expect(async () => {
+    const { lanUrl: _, ...sw } = await shellState(page);
+    expect(sw).toEqual({ swActivated: true, controlled: true, html: true, asset: true, noApi: true });
+  }).toPass({ timeout: 15_000 });
+
   const net = await withPortalUrls(page, { publicUrl: PUBLIC_URL, lanUrl: LAN_URL });
   // Simulate the LAN host answering when the user clicks the LAN button.
   await page.context().route(`${LAN_URL}/**`, (route) =>
@@ -117,22 +145,13 @@ test('w9248: already-open tab and offline reload both show the connecting banner
   );
   await page.reload();
 
-  // Wait for the service worker to activate, control the page, and warm the static app-shell cache.
+  // The reloaded page stored the injected LAN URL, the shell cache still holds the HTML and assets and no API response, and
+  // (where the reload goes through the worker) the worker controls the page. In Playwright WebKit on Linux the route can take
+  // the reload's navigation before the worker sees it, leaving that page uncontrolled (it was in CI, macOS's was not); the
+  // WebKit leg does not use the worker after this point (the offline-reload step below runs on Chromium only).
   await expect(async () => {
-    const ready = await page.evaluate(async () => {
-      const urls = localStorage.getItem('ffsb.portalUrls');
-      if (!urls || !urls.includes('192.168.51.10:18790')) return false;
-      if (!('serviceWorker' in navigator) || !('caches' in window)) return false;
-      const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-      if (!reg?.active || !navigator.serviceWorker.controller) return false;
-      const cache = await caches.open('ffsb-shell-v1');
-      const hasHtml = !!(await cache.match('/'));
-      const keys = await cache.keys();
-      const hasAsset = keys.some((k) => new URL(k.url).pathname.startsWith('/assets/'));
-      const hasApi = keys.some((k) => new URL(k.url).pathname.startsWith('/api/'));
-      return hasHtml && hasAsset && !hasApi;
-    });
-    expect(ready).toBe(true);
+    const { controlled, ...rest } = await shellState(page);
+    expect({ ...rest, controlled: browserName === 'webkit' || controlled }).toEqual({ lanUrl: true, swActivated: true, controlled: true, html: true, asset: true, noApi: true });
   }).toPass({ timeout: 15_000 });
 
   // Flush the IndexedDB pageCache so reload renders the cached shell immediately.
