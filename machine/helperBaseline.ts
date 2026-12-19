@@ -92,7 +92,7 @@ export interface DevDriveDefenderRecord {
  */
 export function helperBaselineScript(p: HelperPrograms, tmp: string, root?: string): string {
   const sshd = `try { $s = Get-Service -Name sshd -ErrorAction Stop; "sshd $($s.Status)" } catch { 'sshd none' }\n`;
-  const defender = `try { $mp = Get-MpPreference -ErrorAction Stop; if ($null -ne $mp.PSObject.Properties['PerformanceModeStatus']) { "defender-perf $($mp.PerformanceModeStatus)" }; $ep = @($mp.ExclusionPath | Where-Object { $_ }); if ($ep.Count) { "defender-excl $($ep -join ';')" } else { 'defender-excl hidden-or-none' } } catch { "defender-unread $($_.Exception.Message -replace '\\s+',' ')" }\n`;
+  const defender = `try { $mp = Get-MpPreference -ErrorAction Stop; if ($null -ne $mp.PSObject.Properties['PerformanceModeStatus']) { "defender-perf $($mp.PerformanceModeStatus)" }; $ep = @($mp.ExclusionPath | Where-Object { $_ -and $_ -notmatch '^N/A' }); if ($ep.Count) { "defender-excl $($ep -join ';')" } else { 'defender-excl hidden-or-none' } } catch { "defender-unread $($_.Exception.Message -replace '\\s+',' ')" }\n`;
   // w9801: the root volume's file system, so a root on its own ReFS drive (BEAST's F:\\ffw) is checked like a Dev Drive.
   const rootLetter = root ? /^([A-Za-z]):/.exec(root)?.[1] : undefined;
   const rootFs = rootLetter ? `try { $v = Get-Volume -DriveLetter '${rootLetter}' -ErrorAction Stop; "rootfs $($v.FileSystem)" } catch { 'rootfs unread' }\n` : '';
@@ -141,7 +141,10 @@ export function parseHelperBaseline(out: string): HelperRead | undefined {
   const de = /^defender-excl (.+)$/m.exec(joined);
   const du = /^defender-unread (.+)$/m.exec(joined);
   const rf = /^rootfs (\S+)$/m.exec(joined);
-  const defenderExcl = de ? (de[1] === 'hidden-or-none' ? 'hidden-or-none' as const : de[1].split(';').map((x) => x.trim().replace(/\\+$/, '').toLowerCase()).filter(Boolean)) : undefined;
+  // w9852: unelevated, Windows 11 answers ExclusionPath with the one string "N/A: Must be an administrator to view
+  // exclusions"; any entry that is not a drive or UNC path means the list was hidden, never a real exclusion list.
+  const exclList = de && de[1] !== 'hidden-or-none' ? de[1].split(';').map((x) => x.trim().replace(/\\+$/, '').toLowerCase()).filter(Boolean) : [];
+  const defenderExcl = de ? (de[1] === 'hidden-or-none' || !exclList.length || exclList.some((x) => !/^([a-z]:|\\\\)/i.test(x)) ? 'hidden-or-none' as const : exclList) : undefined;
   const ok = lines.filter((l) => l.startsWith('ok ')).map((l) => l.slice(3));
   // Only a running service counts (w6913 review): the installer's own test is that an sshd answers (worker.ts sshdAnswers),
   // and a stopped one (OpenSSH Server installed and left Manual) gets no key, so judging it "missing" would ask every update.

@@ -124,6 +124,25 @@ test('w9743: helperBaselineScript reads Defender unelevated and parseHelperBasel
   ].join('\r\n'));
   assert.equal(hidden?.defenderPerf, 0);
   assert.equal(hidden?.defenderExcl, 'hidden-or-none');
+
+  // w9852: the script drops Windows 11's unelevated "N/A: Must be an administrator ..." placeholder ...
+  assert.ok(script.includes("-notmatch '^N/A'"), 'script filters the N/A placeholder');
+  // ... and a helper still on the old script that prints it is read as hidden, not as a one-entry path list.
+  const na = parseHelperBaseline([
+    'sshd none',
+    'defender-perf 1',
+    'defender-excl N/A: Must be an administrator to view exclusions',
+    'read apps=1 addrs=1 inbound=1',
+    'stale=0',
+  ].join('\r\n'));
+  assert.equal(na?.defenderExcl, 'hidden-or-none');
+  const unc = parseHelperBaseline(['sshd none', 'defender-excl \\\\host\\share;V:\\', 'read apps=1 addrs=1 inbound=1', 'stale=0'].join('\r\n'));
+  assert.deepEqual(unc?.defenderExcl, ['\\\\host\\share', 'v:']);
+  const okRec: DevDriveDefenderRecord = { letter: 'V', paths: ['V:\\', 'V:\\ffw'], devDrive: true, trusted: true, performanceMode: true, excluded: true, defenderAvailable: true, checkedAt: '2026-12-18T08:00:00Z' };
+  assert.equal(devDriveDefenderFlag('V', okRec, na), 'ok (excluded, performance mode on, trusted)');
+  // A real visible list without the recorded paths still reads missing.
+  const real = parseHelperBaseline(['sshd none', 'defender-perf 1', 'defender-excl D:\\other', 'read apps=1 addrs=1 inbound=1', 'stale=0'].join('\r\n'));
+  assert.equal(devDriveDefenderFlag('V', okRec, real), 'exclusion missing');
 });
 
 test('w9743: devDriveDefenderFlag, helperDrift, helperHealDecision, and devDriveDefenderLine', () => {
