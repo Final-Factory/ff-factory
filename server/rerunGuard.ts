@@ -102,7 +102,7 @@ const ROUTE =
   'lost communication with the server", or a step that ended with exit code 143 and "The runner has received a shutdown signal" ' +
   'and no failed test, or (with no step that failed) a step that never finished, a missing log (404), or its ' +
   'runner\'s machine disconnecting from the portal within a minute of the job\'s end; or, once (attempt 1), a step that failed because the runner ran out of memory, disk, ' +
-  'page file or commit quota (os error 1453, 1455, 112, 28, or Rust\'s "memory allocation of N bytes failed" abort, exit 0xC0000409, with any failed test inside the binary that aborted), or a process SIGKILLed ("Killed", exit code 137) while the ' +
+  'page file or commit quota (os error 1453, 1455, 112, 28, or Rust\'s "memory allocation of N bytes failed" abort, exit 0xC0000409, with any failed test inside the binary that aborted; a rustc E0786 whose own note says the page file refused its mmap, with an E0463 after it; a linker\'s "LLVM ERROR: out of memory"), or a process SIGKILLed ("Killed", exit code 137) while the ' +
   'job\'s runner-health step shows swap full or available memory under 5 % of RAM; or, once (attempt 1), a Unity editor that exited 198 with ' +
   '"No valid Unity Editor license found" and no test result.';
 const LOST = /self-hosted runner lost communication with the server/i;
@@ -122,13 +122,47 @@ const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
 /** w3836: the out-of-resource line of a job's log, when that and no real failure is why it failed. Exported for tests. */
 export function resourceFault(log: string): string | undefined {
   const lines = log.replace(ANSI, '').split(/\r?\n/);
-  if (lines.some((l) => RUSTC_ERROR.test(l))) return undefined;
+  if (!rustcErrorsAreMemory(lines)) return undefined;
   if (segments(lines).some((seg) => seg.some((l) => REAL_FAILURE.test(l)) && !seg.some((l) => ALLOC_FAULT.test(l)))) return undefined;
   return lines.find((l) => RESOURCE_FAULT.test(l))?.replace(/^\S+Z\s+/, '').trim().slice(0, 240);
 }
 
 /** w6409: a rustc error code refuses wherever it is; a failed test only outside a binary that itself ran out of memory. */
-const RUSTC_ERROR = /error\[E\d{4}\]/;
+const RUSTC_ERROR = /error\[E(\d{4})\]/;
+/**
+ * w9942: rustc could not map a dependency's metadata because the page file or commit quota ran out. ffu run 50483266482
+ * (PR #2824, ffu-beast-2, 2026-12-19): every rustc error was `error[E0786]: found invalid metadata files for crate ...`
+ * with the note "failed to mmap file '...rlib': The paging file is too small for this operation to complete. (os error
+ * 1455)", then a knock-on `error[E0463]: can't find crate`, and rust-lld's "LLVM ERROR: out of memory" (RESOURCE_FAULT).
+ */
+const MMAP_FAULT = /\(os error (?:1453|1455)\)|paging file is too small/i;
+const TIMESTAMP = /^\S+Z\s/;
+const STEP_RUN = /##\[group\]Run /;
+/**
+ * w9942: every rustc error in the log is out of memory: an E0786 whose own lines (up to the next blank line or the next
+ * error or warning) carry MMAP_FAULT, or an E0463 after such an E0786 in the same step (the same cargo run). Any other
+ * rustc error code, or an E0786 without the note, refuses as before.
+ */
+function rustcErrorsAreMemory(lines: string[]): boolean {
+  let memoryE0786 = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]!;
+    if (STEP_RUN.test(l)) memoryE0786 = false;
+    const code = RUSTC_ERROR.exec(l)?.[1];
+    if (code === undefined) continue;
+    if (code === '0463' && memoryE0786) continue;
+    if (code !== '0786') return false;
+    let mmap = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      const body = lines[j]!.replace(TIMESTAMP, '');
+      if (!body.trim() || /^(?:error|warning)\b/.test(body)) break;
+      if (MMAP_FAULT.test(body)) mmap = true;
+    }
+    if (!mmap) return false;
+    memoryE0786 = true;
+  }
+  return true;
+}
 /**
  * w6409: a test binary that ran out of commit memory: Rust's allocation abort ("memory allocation of N bytes failed", exit
  * 0xC0000409 = 3221226505 on Windows) or the page file refusing it (os error 1455). ffu run 46000116814 (PR #1251, BEAST,
