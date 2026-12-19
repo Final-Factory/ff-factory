@@ -26,6 +26,8 @@ export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'plat
   arch?: string;
   /** Tests: the digest to expect instead of the pinned one. */
   sha256?: string;
+  /** The first wait before a held rename is tried again, in ms (each later wait one more of it); tests pass 0. Default 1000. */
+  retryMs?: number;
 }
 
 /** What one of the two tools is on Windows. */
@@ -230,6 +232,27 @@ export function rmInside(base: string, target: string, opts: fs.RmOptions = { re
   fs.rmSync(target, opts);
 }
 
+/** The error codes Windows gives a rename of a folder while a file in it is held open (a scanner, an indexer, a program still running). */
+const HELD = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+/**
+ * fs.renameSync, tried again on a held folder (w9875): Windows refuses to rename a folder while any file under it is open
+ * without delete sharing, and a virus scanner opens a program just written or just run (the unpacked one ran `--version` a
+ * moment before) for a while. Six tries, waiting `retryMs`, then twice, three times it, and so on (15 s at the default); the
+ * last error is thrown. Any other error is thrown at once.
+ */
+export async function renameHeld(from: string, to: string, retryMs = 1000, tries = 6): Promise<void> {
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (i >= tries - 1 || !HELD.has((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await new Promise((res) => setTimeout(res, retryMs * (i + 1)));
+    }
+  }
+}
+
 /** A stage or a put-aside copy this old is a crashed run's (w7041 review N2, N3), never one in flight. */
 export const LEFTOVER_MS = 60 * 60_000;
 
@@ -393,16 +416,39 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     if (fs.existsSync(dir)) {
       old = path.join(tools, `${s.name}.old-${run}`);
       try {
-        fs.renameSync(dir, old);
+        await renameHeld(dir, old, d.retryMs);
       } catch (e) {
         d.say(`${s.label}: the ${s.name} at ${dir} is in use (${(e as NodeJS.ErrnoException).code}); it stays until the next rollout.`);
         fs.rmSync(stage, { recursive: true, force: true });
         return undefined;
       }
     }
-    fs.renameSync(unpacked, dir);
+    try {
+      await renameHeld(unpacked, dir, d.retryMs);
+    } catch (e) {
+      // w9875 (BEAST's gitleaks, LothDesktop's gh): the unpacked folder stayed held through every try, which refuses a rename
+      // of the folder but not a read of its files, so they are copied into place instead; the stamp below hashes the copy. A
+      // copy that fails leaves nothing half there: the catch below puts the old copy back.
+      const code = (e as NodeJS.ErrnoException).code ?? '';
+      if (!HELD.has(code)) throw e;
+      try {
+        fs.cpSync(unpacked, dir, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });
+      } catch (c) {
+        try {
+          rmInside(tools, dir);
+        } catch {
+          // left for the next run, which finds an unstamped copy and replaces it
+        }
+        throw new Error(`${(e as Error).message}; copying it into place instead failed too: ${(c as Error).message}`);
+      }
+      d.say(`${s.label}: ${unpacked} was still held (${code}) after every try to move it, so its files were copied to ${dir} instead.`);
+    }
     fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
-    fs.rmSync(stage, { recursive: true, force: true });
+    try {
+      fs.rmSync(stage, { recursive: true, force: true });
+    } catch {
+      // a stage still held stays for tidyLeftovers: the new copy is in place and stamped (w9875)
+    }
     // w8273: the new copy is in place and stamped. On Windows a program still running from the copy put aside (an agent's
     // agy.exe, measured on LothDesktop) lets its folder be renamed but not its file removed (EPERM), so a removal that fails
     // here is no failure of the install: the copy stays aside, and tidyLeftovers removes it on a later run once nothing holds it.

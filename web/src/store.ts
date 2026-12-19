@@ -85,6 +85,8 @@ export interface StoreState {
   answered: Record<string, AnsweredCard>;
   /** w6825: the Waiting on you list's open card (an OnYouItem key); null opens the first one not yet answered. */
   waitOpen: string | null;
+  /** w9956: how many times a card was asked for, so asking again for the open one still brings it into view and flashes it. */
+  waitOpenN: number;
 }
 
 export interface AnsweredCard {
@@ -139,6 +141,7 @@ let state: StoreState = {
   sessionLookups: {},
   answered: {},
   waitOpen: null,
+  waitOpenN: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -1241,7 +1244,7 @@ export function noteAnswered(cardId: string, question: string, text: string) {
 
 /** w6825: open this item's card in the Waiting on you list (null: the first one not answered). */
 export function openWait(key: string | null) {
-  set({ waitOpen: key });
+  set((s) => ({ waitOpen: key, waitOpenN: s.waitOpenN + 1 }));
 }
 
 /** Open the details of this sandbox or machine when its page shows (null: done). */

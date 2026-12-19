@@ -537,6 +537,14 @@ w1832), the daemon:
   ci-park hook" each time that changes during a turn. The CI-first priority code and the commit check's "CI jobs running"
   count only running jobs. Before w7719 a parked job counted as running: during w7664's turn on LothDesktop
   (t00001293, 2026-12-02 14:35:53-14:38:09Z) the daemon said "2 CI jobs running" while both jobs sat in their hook.
+  A CI job that starts inside a turn (one the hook let go, or a new one no hook parked) marks the ticket (w9960):
+  the daemon logs "bench runners: warn: <ticket>: a CI job started inside the turn" and appends a JSON line to
+  `<root>/daemon/bench.queue/<ticket>/ci-started` (`writeCiStarted`); the game repo's `bench_queue.py timed` prints
+  "bench queue: warn: <ticket>: a CI job started inside this turn at <time> ... count every number taken after <time>
+  disturbed" into its holder's output, so a timed leg drops those samples. A job running at the ticket's first look is
+  not marked (the grant waits it out). On biscuit on 2026-12-19 the hook's 45-minute bound, then counted from the job's
+  first park across w9902's back-to-back tickets, let a job go 10 minutes into t00000641 and 3 minutes into t00000647;
+  the game repo's hook now counts the bound per ticket and marks the ticket when it still lets a job go.
 - **pauses other agents' build tools (w7737)**: while a timed exclusive ticket is granted, `machine/benchQuiet.ts`
   pauses the cargo, cargo-nextest, rustc, clippy-driver, rustdoc, rustfmt, linker, build-script, `ffu*` and cargo test
   binary (`target/.../deps/<name>-<hash>`) processes another agent session started (FF_SESSION_ID set and not the

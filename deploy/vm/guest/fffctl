@@ -154,6 +154,7 @@ if [ "$(id -u)" -ne 0 ] && [ "${FFF_TEST_NOROOT:-}" != 1 ]; then exec sudo -- "$
 need_root
 load_conf
 HOLD=/run/fff/portal.hold
+H4_MARK=$DATA/migrate-h4.mutating # fff-migrate-h4 (w9971): a split began and did not finish; the portal stays held
 
 restart_request() {
   # $1 drain (auto|false), $2 minutes, $3 reason, $4 update (true|false)
@@ -283,7 +284,14 @@ cmd_watchdog() {
 cmd_status() {
   local cur prev h
   cur=$(readlink -e "$CURRENT" 2>/dev/null || echo none); prev=$(readlink -e "$PREVIOUS" 2>/dev/null || echo none)
-  echo "portal: $(systemctl is-active fff-portal.service) (pid $(main_pid))$([ -e "$HOLD" ] && echo ', HELD until reboot (fffctl start)')"
+  if [ -e "$H4_MARK" ]; then
+    h=", HELD: an H4 migration stopped mid-split, so the data may be half changed ($H4_MARK). Roll back (fffctl migrate-h4 rollback --by ben), or fffctl start once the data is known to be good"
+  elif [ -e "$HOLD" ]; then
+    h=', HELD until reboot (fffctl start)'
+  else
+    h=""
+  fi
+  echo "portal: $(systemctl is-active fff-portal.service) (pid $(main_pid))$h"
   h=$(health_json 2>/dev/null || echo 'no answer')
   echo "  /api/health: $h"
   echo "  release: $(basename "$cur") ($(release_sha "$cur" || true)); previous: $(basename "$prev")"
@@ -1357,7 +1365,7 @@ case "${1:-status}" in
   update) shift; cmd_update "$@" ;;
   rollback) cmd_rollback ;;
   prepare-shutdown) shift; cmd_prepare_shutdown "$@" ;;
-  start) rm -f "$HOLD"; systemctl start fff-portal.service; wait_healthy 180 && echo "portal up" ;;
+  start) rm -f "$H4_MARK" "$HOLD"; systemctl start fff-portal.service; wait_healthy 180 && echo "portal up" ;;
   tailscale-join) shift; cmd_tailscale_join "$@" ;;
   gh-login) shift; cmd_gh_login "$@" ;;
   base-clone) cmd_base_clone ;;

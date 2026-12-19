@@ -2645,6 +2645,16 @@ button.react-chip:hover {
   overflow-wrap: anywhere;
 }
 
+/* w9956: a notice's answer, or how it was answered, in the portal owners' All projects chat: under the notice's words
+   (its row's padding and 14px icon set them in). */
+.notice > .master-notice-act,
+.notice > .master-notice-done {
+  margin-left: calc(14px + var(--s-2));
+}
+.notice > .master-notice-act {
+  margin-bottom: var(--s-1);
+}
+
 /* A run of tool calls and thinking, folded into one line. */
 .activity {
   font-size: var(--fs-md);
@@ -10239,6 +10249,23 @@ a.wc-pr:hover {
   flex-wrap: wrap;
   gap: var(--s-2);
   margin: var(--s-1) 0 0 calc(24px + var(--s-2));
+}
+
+/* w9956: as tall as the Waiting on you panel's own buttons for the same prompt (a critic: two heights on one screen). */
+.master-notice-act .btn {
+  min-height: 34px;
+}
+
+/* w9956: on a touch screen a notice's buttons are finger-sized, as the Waiting page's own for the same prompt (a critic). */
+@media (pointer: coarse) {
+  .master-notice-act {
+    gap: var(--s-3);
+  }
+
+  .master-notice-act .btn {
+    min-height: 44px;
+    padding-inline: var(--s-4);
+  }
 }
 
 .master-notice-done {

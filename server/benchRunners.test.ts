@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { BenchRunners, holdsJob, RELEASE_LOOKS, runningJobs, STALE_JOB_MS, isOpsRunner, listenerLog, OPS_RUNNER_MARK, readListenerLog, runnerCensus, SETTLE_MS, staleHook, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
+import { BenchRunners, CI_STARTED_FILE, holdsJob, writeCiStarted, type CiStartedMark, RELEASE_LOOKS, runningJobs, STALE_JOB_MS, isOpsRunner, listenerLog, OPS_RUNNER_MARK, readListenerLog, runnerCensus, SETTLE_MS, staleHook, type BenchRunnersDeps, type RunnersState } from '../machine/benchRunners.ts';
 import type { Proc } from '../machine/unity.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -27,7 +27,7 @@ const NOW = Date.parse('2026-11-04T15:35:00Z');
 /** A listener that finished its last job long before the turn and has listened since. */
 const IDLE_LOG = '[2026-11-04 14:00:00Z INFO Terminal] WRITE LINE: 2026-11-04 14:00:00Z: Job check completed with result: Succeeded\n';
 
-function harness(o: { platform?: NodeJS.Platform; state?: RunnersState; opsRunner?: (root: string) => boolean; freshProcs?: () => Promise<Proc[]>; hook?: (root: string) => string | undefined; signalErr?: (pid: number, sig: string) => string | undefined } = {}) {
+function harness(o: { flag?: (ticket: string, mark: CiStartedMark) => string | void; platform?: NodeJS.Platform; state?: RunnersState; opsRunner?: (root: string) => boolean; freshProcs?: () => Promise<Proc[]>; hook?: (root: string) => string | undefined; signalErr?: (pid: number, sig: string) => string | undefined } = {}) {
   const s = {
     holder: undefined as { ticket: string; ownerPid?: number } | undefined,
     procs: [...LISTENERS, ...JOB, LEFTOVER, ...OTHER] as Proc[],
@@ -73,6 +73,7 @@ function harness(o: { platform?: NodeJS.Platform; state?: RunnersState; opsRunne
     opsRunner: o.opsRunner,
     freshProcs: o.freshProcs,
     hook: o.hook,
+    flag: o.flag,
   };
   return { s, r: new BenchRunners(d) };
 }
@@ -564,4 +565,64 @@ test('w7719: an exclusive grant leaves no runner job running: idle listeners pau
   s.procs = [...LISTENERS, ...JOB, ...OTHER];
   await r.tick();
   assert.ok(s.log.some((l) => l.includes('t00001293: CI jobs here: 1 running (ffu-runner worker 610), 0 parked')), s.log.join('\n'));
+});
+
+/**
+ * w9960: on biscuit on 2026-12-19 ffu-biscuit's job parked in its ci-park hook during w9902's tickets, then ran from
+ * 11:37:31Z inside t00000641 and from 14:23:35Z inside t00000647 (the hook's 45-minute bound, counted from its first park
+ * behind the tickets before, let it go). A job that starts inside a turn marks the ticket, once, so its timed holder can
+ * drop the samples taken since.
+ */
+test('w9960: a parked job let go mid-ticket, and a new job assigned mid-ticket, each mark the ticket once', async () => {
+  const marks: [string, CiStartedMark][] = [];
+  const { s, r } = harness({ flag: (t, m) => void marks.push([t, m]) });
+  s.procs = [...LISTENERS, ...PARKED, ...OTHER];
+  s.holder = { ticket: 't00000641' };
+  await r.tick();
+  assert.equal(marks.length, 0, 'a parked job runs nothing: no mark');
+  // the hook lets the same worker go mid-ticket: it runs its steps now
+  s.now += 10 * 60_000;
+  s.procs = [...LISTENERS, ...JOB, ...OTHER];
+  await r.tick();
+  assert.equal(marks.length, 1, JSON.stringify(marks));
+  assert.equal(marks[0][0], 't00000641');
+  assert.deepEqual({ ...marks[0][1], at: '' }, { at: '', runner: 'ffu-runner', pid: 610, parked: true });
+  assert.ok(s.log.some((l) => l.includes('warn: t00000641: a CI job started inside the turn (ffu-runner worker 610, parked by the ci-park hook until now)')), s.log.join('\n'));
+  await r.tick();
+  assert.equal(marks.length, 1, 'said once a job');
+  // a listener not paused (a busy one whose job ended) is assigned a new job mid-ticket: no hook parks it
+  s.procs = [...LISTENERS, ...JOB, { pid: 620, ppid: 501, cmd: `${H}/actions-runner/bin/Runner.Worker spawnclient 130 131` }, ...OTHER];
+  await r.tick();
+  assert.equal(marks.length, 2);
+  assert.deepEqual({ ...marks[1][1], at: '' }, { at: '', runner: 'actions-runner', pid: 620, parked: false });
+  // the next ticket starts afresh: a job already running at its grant is waited out by the grant, not marked
+  s.holder = { ticket: 't00000642' };
+  await r.tick();
+  assert.equal(marks.length, 2, 'jobs running at the grant are not marks');
+});
+
+test('w9960: a job running at the grant is not marked; one that starts after it is', async () => {
+  const marks: [string, CiStartedMark][] = [];
+  const { s, r } = harness({ flag: (t, m) => void marks.push([t, m]) });
+  s.procs = [...LISTENERS, ...JOB, ...OTHER];
+  s.holder = { ticket: 't00000647' };
+  await r.tick();
+  assert.equal(marks.length, 0);
+  s.procs = [...LISTENERS, { ...JOB[0], pid: 640 }, ...OTHER];
+  await r.tick();
+  assert.deepEqual(marks.map(([t, m]) => [t, m.pid, m.parked]), [['t00000647', 640, false]]);
+});
+
+test('w9960: writeCiStarted appends one JSON line in an existing ticket folder only', () => {
+  const root = tmpDir('w9960-');
+  const mark: CiStartedMark = { at: '2026-12-19T14:23:35.000Z', runner: 'ffu-biscuit', pid: 3652590, parked: true };
+  assert.match(String(writeCiStarted(root, 't00000647', mark)), /not a ticket folder|ENOENT/);
+  assert.equal(fs.existsSync(path.join(root, 'daemon', 'bench.queue', 't00000647')), false, 'a ticket let go is not made again');
+  assert.match(String(writeCiStarted(root, '../x', mark)), /not a ticket name/);
+  const dir = path.join(root, 'daemon', 'bench.queue', 't00000647');
+  fs.mkdirSync(dir, { recursive: true });
+  assert.equal(writeCiStarted(root, 't00000647', mark), undefined);
+  assert.equal(writeCiStarted(root, 't00000647', { ...mark, pid: 1 }), undefined);
+  const lines = fs.readFileSync(path.join(dir, CI_STARTED_FILE), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => l.pid), [3652590, 1]);
 });
