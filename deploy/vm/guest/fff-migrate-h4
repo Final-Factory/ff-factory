@@ -21,6 +21,11 @@
 #       Without --no-wait: requires both fff-portal.service and fff-cell@final-factory.service stopped. Archives
 #       final-factory cell, runs h4FinalFactoryCell.ts --join (or restores backup DIR), restores fff:fff ownership,
 #       verifies hub vault.
+#   fff-migrate-h4 after-stop
+#       fff-migrate-h4.service's ExecStopPost (w9971): when the service ended without success and its exit trap never
+#       recorded the failure (a SIGKILL: the stop timeout's final kill, or the OOM killer), does what the trap does:
+#       starts fff-portal.service (or keeps it held when data/migrate-h4.mutating exists), removes the watchdog pause and
+#       writes the failed result.
 #   fff-migrate-h4 run-request
 #       Run by fff-migrate-h4.service: pauses watchdog, stops portal, runs and verifies the off-VM backup (fff-backup
 #       when BACKUP_SSH_TARGET is set, or streamed tar.gz over fff-ops-ssh to --backup-target with sha256 check),
@@ -31,6 +36,8 @@
 # the portal. A request that fails, times out or is killed before the split starts the portal again and resumes the
 # watchdog. From the first change to live data until both sides are verified, /run/fff/portal.hold exists, so nothing
 # starts the portal on half-split data; a failure there leaves it held for a person (rollback, or fffctl start).
+# data/migrate-h4.mutating marks the same span on disk (w9971): /run is cleared by a reboot, so fff-portal.service's
+# ExecCondition puts the hold back from it at boot, and the service's ExecStopPost (after-stop) cleans up after a SIGKILL.
 set -o errexit -o nounset -o pipefail
 # shellcheck source=lib.sh
 . "${FFF_LIB:-/usr/local/lib/fff}/lib.sh"
@@ -42,6 +49,8 @@ FF_CELL_ROOT=$FFF_ROOT/projects/$FF_CELL_ID
 RUN_DIR=${FFF_RUN_DIR:-/run/fff}
 PAUSE_FILE=$RUN_DIR/watchdog.pause
 HOLD_FILE=$RUN_DIR/portal.hold
+MARK_NAME=migrate-h4.mutating # fff-portal.service's ExecCondition names it as /srv/fff/data/migrate-h4.mutating
+MARK_FILE=$DATA/$MARK_NAME
 REQ_FILE=$DATA/migrate-h4.request
 RES_FILE=$DATA/migrate-h4.result.json
 DRY_RUN_SCRATCH=""
@@ -78,15 +87,20 @@ fail_req() {
   die "$1"
 }
 
-# mutation_begin / mutation_end: live data is inconsistent between the two. The hold file is made first, so even a SIGKILL
-# in between leaves the portal held (fff-portal.service's ExecCondition, fff-health and fff-watchdog all honour it).
+# mutation_begin / mutation_end: live data is inconsistent between the two. The marker on /srv and the hold file are made
+# first, so even a SIGKILL in between leaves the portal held (fff-portal.service's ExecCondition, fff-health and
+# fff-watchdog all honour the hold), and a reboot too (the ExecCondition puts the hold back from the marker, w9971).
 mutation_begin() {
+  jq -n --arg action "$1" --arg by "${REQ_BY:-root}" --arg since "$(date -u +%FT%TZ)" \
+    '{action: $action, by: $by, since: $since}' | data_write "$MARK_NAME"
+  sync "$MARK_FILE" 2>/dev/null || sync
   install -d -m 0755 "$RUN_DIR"
   touch "$HOLD_FILE"
   MUTATING=1
 }
 mutation_end() {
   rm -f "$HOLD_FILE"
+  rm -f "$MARK_FILE"
   MUTATING=0
 }
 
@@ -334,6 +348,9 @@ cmd_status() {
   echo "service: $(unit_get fff-migrate-h4.service ActiveState) (result=$(unit_get fff-migrate-h4.service Result))"
   echo "portal: $(unit_get fff-portal.service ActiveState); cell@$FF_CELL_ID: $(unit_get "fff-cell@$FF_CELL_ID.service" ActiveState)"
   echo "watchdog paused: $([ -e "$PAUSE_FILE" ] && echo yes || echo no)"
+  if [ -e "$MARK_FILE" ]; then
+    echo "portal HELD: a migration stopped mid-split ($MARK_FILE: $(head -c 300 "$MARK_FILE" 2>/dev/null)); roll back (fffctl migrate-h4 rollback --by ben), or fffctl start once the data is known to be good"
+  fi
   if [ -f "$REQ_FILE" ] && [ ! -L "$REQ_FILE" ]; then
     echo "pending request: $(cat "$REQ_FILE")"
   else
@@ -397,7 +414,7 @@ cmd_apply() {
   fi
   "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$port" --name "Final Factory" --public-url "$public_url" --copy-vault-key --memory-max 1.5G --no-start ||
     fail_req "fff-cell create $FF_CELL_ID failed before any live data changed (see fffctl logs migrate-h4)"
-  mutation_begin
+  mutation_begin apply
   (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner")
   [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "fff-$FF_CELL_ID:fff-$FF_CELL_ID" "$FF_CELL_ROOT"
   [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data"
@@ -431,7 +448,7 @@ cmd_rollback() {
 
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before rollback"
   ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
-  mutation_begin
+  mutation_begin rollback
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"
   fi
@@ -481,6 +498,36 @@ on_request_exit() {
     log "run-request: watchdog resumed ($PAUSE_FILE removed)"
   fi
   [ "$rc" -eq 0 ] || write_result false failed "${REQ_ACTION:-unknown}" "$REQ_STARTED" "$REQ_BY" "$REQ_ERR"
+}
+
+# after-stop: fff-migrate-h4.service's ExecStopPost (w9971). systemd runs it however run-request ended, with
+# SERVICE_RESULT, EXIT_CODE and EXIT_STATUS set. A SIGKILL (the stop timeout's final kill, or the OOM killer) skips
+# on_request_exit, so its result still says "running": then this does the trap's work. Never blocks on the portal's start.
+cmd_after_stop() {
+  local result=${SERVICE_RESULT:-success} state action started by why
+  [ "$result" != success ] || return 0
+  if [ ! -f "$RES_FILE" ] || [ -L "$RES_FILE" ]; then return 0; fi
+  state=$(jq -r '.state // ""' "$RES_FILE" 2>/dev/null || true)
+  if [ "$state" != running ]; then
+    log "after-stop: fff-migrate-h4.service ended ($result); its exit trap recorded state=${state:-none}, nothing to do"
+    return 0
+  fi
+  action=$(jq -r '.action // "unknown"' "$RES_FILE")
+  started=$(jq -r '.startedAt // ""' "$RES_FILE")
+  by=$(jq -r '.by // "unknown"' "$RES_FILE")
+  BACKUP_JSON=$(jq -c '.backup // null' "$RES_FILE")
+  why="fff-migrate-h4.service ended ($result, ${EXIT_CODE:-?} ${EXIT_STATUS:-?}) before its exit trap ran (a SIGKILL: the stop timeout or the OOM killer)"
+  if [ -e "$MARK_FILE" ]; then
+    install -d -m 0755 "$RUN_DIR"
+    touch "$HOLD_FILE"
+    why="$why; live data may be half changed, so the portal is HELD: roll back (fffctl migrate-h4 rollback --by ben), or fffctl start once the data is known to be good"
+  else
+    log "after-stop: no split had started; starting fff-portal.service again"
+    sc start --no-block fff-portal.service || warn "could not start fff-portal.service; the watchdog tries next"
+  fi
+  rm -f "$PAUSE_FILE"
+  log "after-stop: watchdog resumed; $why"
+  write_result false failed "$action" "$started" "$by" "$why"
 }
 
 cmd_run_request() {
@@ -617,6 +664,7 @@ case "${1:-help}" in
   apply) shift; cmd_apply "$@" ;;
   rollback) shift; cmd_rollback "$@" ;;
   run-request) shift; cmd_run_request "$@" ;;
+  after-stop) shift; cmd_after_stop "$@" ;;
   -h | --help | help) usage ;;
   *) die "unknown command $1 (fff-migrate-h4 help)" ;;
 esac

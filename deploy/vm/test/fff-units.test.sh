@@ -247,6 +247,13 @@ grep -qF '"PORTAL_DIR=$FFF_ROOT" AGENT_UNIT=fff-agent AGENT_VIEWS=/run/fff-agent
 # shellcheck disable=SC2016 # a fixed string from install.sh, not expanded here
 grep -qF '"$(cat "$FFF_AGENT_SWITCH" 2>/dev/null)" = off' $G/install.sh || fail "install.sh starts fff-agent.socket even when fffctl agents switched it off"
 ok "the agents end with their portal (ExecStartPre and ExecStopPost, TimeoutStopSec=15), and fffctl agents' switch reaches the portal and install.sh"
+
+# ---------------------------------------------------------------- H4 migration: a reboot or a SIGKILL never frees a half-split portal (w9971)
+m=$out/fff-migrate-h4.service
+[ "$(value "$m" Service ExecStopPost)" = '-/usr/local/lib/fff/fff-migrate-h4 after-stop' ] || fail "fff-migrate-h4.service has no ExecStopPost=-/usr/local/lib/fff/fff-migrate-h4 after-stop: a SIGKILL would leave the portal stopped and the watchdog paused"
+grep -q '^ExecCondition=+.*test -e /srv/fff/data/migrate-h4.mutating.*touch /run/fff/portal.hold; exit 1' "$p" || fail "fff-portal.service's ExecCondition does not hold the portal (as root) while data/migrate-h4.mutating exists: a reboot mid-split would start it on half-split data"
+grep -q "^ExecCondition=.*! test -e /run/fff/portal.hold'$" "$p" || fail "fff-portal.service's ExecCondition no longer honours /run/fff/portal.hold"
+ok "fff-migrate-h4.service cleans up after a SIGKILL (ExecStopPost after-stop), and the portal stays held across a reboot mid-split"
 # ---------------------------------------------------------------- the project cells (w8913 S2c)
 # One portal per project, each its own account (fff-<id>), started by fff-cell create (systemctl enable --now
 # fff-cell@<id>), never by install.sh; the hub's requests reach root through a path unit. A cell gives up after five
