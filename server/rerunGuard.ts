@@ -202,13 +202,21 @@ export function oomKill(log: string): string | undefined {
  * that failed with exit 198 beside that line and no test result (the runner's summary or exit line, the results step's totals,
  * a failed test case) or real failure anywhere in the log is the runner host's, not the change's.
  */
+// eslint-disable-next-line no-control-regex
+const SCRIPT_ECHO = /^\x1b\[36;1m/;
 const UNITY_NO_LICENSE = /No valid Unity Editor license found/;
 const EXIT_198 = /##\[error\]Process completed with exit code 198\./;
 const UNITY_TEST_RESULT = /^\[MergeGateTestRunner\] (?:\w+: \d+ passed|exiting with)|^Total: \d+ \| Passed: \d+|^\s*FAIL: |result="Failed"/;
 
 /** w9894: the license line of a job whose editor exited 198 for want of a license before any test result. Exported for tests. */
 export function unityLicenseFault(log: string): string | undefined {
-  const lines = log.replace(ANSI, '').split(/\r?\n/).map((l) => l.replace(/^\S+Z /, ''));
+  // A step's own script is echoed into the log in cyan (ESC[36;1m), and FinalFactory's prints `result="Failed"` and
+  // "FAIL:" as code: those lines are the workflow, not its output (run 50454387840's attempt 1 was refused on them).
+  const lines = log
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\S+Z /, ''))
+    .filter((l) => !SCRIPT_ECHO.test(l))
+    .map((l) => l.replace(ANSI, ''));
   if (!lines.some((l) => EXIT_198.test(l))) return undefined;
   if (lines.some((l) => REAL_FAILURE.test(l) || UNITY_TEST_RESULT.test(l))) return undefined;
   return lines.find((l) => UNITY_NO_LICENSE.test(l))?.trim().slice(0, 240);
