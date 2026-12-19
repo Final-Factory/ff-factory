@@ -98,7 +98,12 @@ export interface PlayersBrokerDeps {
   playerCache?: string;
   /** Start the player, fenced, detached; answers its pid or why it was not started. */
   launch: (l: BrokerLaunch) => Promise<{ pid: number } | { refused: string }>;
-  alive?: (pid: number) => boolean;
+  /**
+   * Whether the local pid names a running process. "eperm" (w9939): the OS has it but would not let the daemon open it (a
+   * protected or another user's process; the daemon's own Low-integrity players never answer so), which counts only when its
+   * start time says it is the lease's holder.
+   */
+  alive?: (pid: number) => boolean | "eperm";
   /**
    * w6549: when each of these local pids' processes started (ms since 1970), for those the OS names; a pid left out is
    * one it would not say for. A lease whose pid now belongs to a process that started after the lease was written is a
@@ -123,14 +128,21 @@ const inside = (p: string, dir: string) => {
   const r = path.relative(dir, p);
   return r === "" || (!!r && !r.startsWith("..") && !path.isAbsolute(r));
 };
-const alive0 = (pid: number) => {
+const alive0 = (pid: number): boolean | "eperm" => {
   try {
     process.kill(pid, 0);
     return true;
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    return (e as NodeJS.ErrnoException).code === "EPERM" ? "eperm" : false;
   }
 };
+
+/**
+ * w9939: how old a local lease may be and still count when its pid's start time cannot be read (the start-time query left
+ * the pid out, or failed). A broker player ends long before this; lothdesktop/slot2-0 had a 5-day-old lease whose pid Windows
+ * had given a process WMI names no CreationDate for, and it refused every install.
+ */
+export const UNKNOWN_START_LEASE_MS = 24 * 3600_000;
 
 /** How far a process may seem to start after its lease was written and still be the lease's own (clocks round). */
 export const REUSE_SLACK_MS = 2000;
@@ -233,9 +245,20 @@ export const lightSlotRefusal = (sandbox: string, slot: string) =>
   `so player_slots.py would refuse it for a missing firewall rule. Run the player from a game sandbox ` +
   `(a request that needs a sandbox, not only an agent slot) (w6348)`;
 
-export function playersRpcHandlers(
-  d: PlayersBrokerDeps,
-): Record<string, (c: Caller, b: Record<string, unknown>) => unknown> {
+export type PlayersRpcHandler = (c: Caller, b: Record<string, unknown>) => unknown;
+
+export function playersRpcHandlers(d: PlayersBrokerDeps): Record<string, PlayersRpcHandler> {
+  return playersBroker(d).handlers;
+}
+
+/**
+ * The broker's RPC handlers, and its sweep of every slot's leases (w9939): sweepLeases reads each players/<slot>/leases
+ * the way a call does, so a dead local lease is removed even in a slot nobody calls about. Answers how many it removed.
+ */
+export function playersBroker(d: PlayersBrokerDeps): {
+  handlers: Record<string, PlayersRpcHandler>;
+  sweepLeases: () => Promise<number>;
+} {
   const now = () => (d.now ?? Date.now)();
   const alive = d.alive ?? alive0;
   const players = path.join(d.root, "players");
@@ -290,13 +313,19 @@ export function playersRpcHandlers(
     }
     if (make && !there(path.join(slot.dir, "leases"))) fs.mkdirSync(path.join(slot.dir, "leases"));
   };
-  /** Leases already logged as a reused pid's, so each is logged once (w6549). */
-  const reusedLogged = new Set<string>();
+  /** Dead leases the broker could not remove, logged once each (w9939). */
+  const unremovedLogged = new Set<string>();
   /** When the broker last logged a start-time query that failed (w7716): at most once every 10 minutes. */
   let queryFailLogged = -Infinity;
   /**
    * The slot's live leases (player_slots.py live_leases: a lease whose pid is gone is dead; w6549: so is one whose pid now
-   * names a process started after the lease was written). Reads only.
+   * names a process started after the lease was written).
+   *
+   * w9939: a dead local lease is removed here, so none is left to block the slot later (nothing else sweeps them: only the
+   * python launcher's clean end releases one, and lothdesktop/slot2-0 held 55 from four days). With the start-time lookup
+   * on, a local lease whose pid's start the OS will not name is dead too when its pid answered only EPERM, or when it is
+   * older than UNKNOWN_START_LEASE_MS: a reused pid of a protected process (no CreationDate in WMI) kept one alive for days.
+   * Another computer's lease is never judged or removed here.
    */
   const liveLeases = async (dir: string) => {
     const ld = path.join(dir, "leases");
@@ -313,7 +342,9 @@ export function playersRpcHandlers(
       host?: string;
     }[] = [];
     /** Per local lease: its holder's recorded start (pid_created, exact), or the latest moment it was written (after). */
-    const written = new Map<string, { at: number; exact: boolean }>();
+    const written = new Map<string, { at: number; exact: boolean; eperm: boolean }>();
+    /** Local leases found dead, with why: removed below. */
+    const dead: { file: string; why: string }[] = [];
     for (const n of names) {
       try {
         const f = path.join(ld, n);
@@ -326,56 +357,82 @@ export function playersRpcHandlers(
           pid_created?: number;
         };
         const local = !l.host || l.host === d.host;
-        if (Number.isInteger(l.pid) && (!local || alive(l.pid!))) {
-          // player_slots.py records its holder's start as pid_created (holder_alive compares it the same way). Otherwise
-          // the lease was written after its player started: the latest of its time, its held (player_slots.py takes the
-          // slot first and sets held when hold() records the player) and the file's own time, so a later write can never
-          // make a live player's lease look reused (w6561's review).
-          const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) && x > 0 ? x * 1000 : undefined);
-          const created = num(l.pid_created);
-          if (local)
-            written.set(
-              n,
-              created !== undefined
-                ? { at: created, exact: true }
-                : { at: Math.max(num(l.time) ?? 0, num(l.held) ?? 0, fs.statSync(f).mtimeMs), exact: false },
-            );
-          out.push({
-            file: n,
-            pid: l.pid!,
-            ...(l.session ? { session: l.session } : {}),
-            ...(l.host ? { host: l.host } : {}),
-          });
+        if (!Number.isInteger(l.pid)) continue;
+        const a = local ? alive(l.pid!) : true;
+        if (!a) {
+          dead.push({ file: n, why: `pid ${l.pid} is gone` });
+          continue;
         }
+        // player_slots.py records its holder's start as pid_created (holder_alive compares it the same way). Otherwise
+        // the lease was written after its player started: the latest of its time, its held (player_slots.py takes the
+        // slot first and sets held when hold() records the player) and the file's own time, so a later write can never
+        // make a live player's lease look reused (w6561's review).
+        const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) && x > 0 ? x * 1000 : undefined);
+        const created = num(l.pid_created);
+        if (local)
+          written.set(n, {
+            ...(created !== undefined
+              ? { at: created, exact: true }
+              : { at: Math.max(num(l.time) ?? 0, num(l.held) ?? 0, fs.statSync(f).mtimeMs), exact: false }),
+            eperm: a === "eperm",
+          });
+        out.push({
+          file: n,
+          pid: l.pid!,
+          ...(l.session ? { session: l.session } : {}),
+          ...(l.host ? { host: l.host } : {}),
+        });
       } catch {
         // half-written or gone
       }
     }
-    if (!d.startedAt || !written.size) return out;
-    let born: Map<number, number>;
-    try {
-      born = await d.startedAt(out.filter((l) => written.has(l.file)).map((l) => l.pid));
-    } catch (e) {
-      // w7716: a stalled WMI shows here, where a slow query matters, not in a unit test's time.
-      if (now() - queryFailLogged > 10 * 60_000) {
-        queryFailLogged = now();
-        d.log(`players broker: the start-time query failed, so every lease with a live pid counts (w6549, w7716): ${(e as Error).message}`);
+    let live = out;
+    if (d.startedAt && written.size) {
+      let born: Map<number, number> | undefined;
+      try {
+        born = await d.startedAt(out.filter((l) => written.has(l.file)).map((l) => l.pid));
+      } catch (e) {
+        // w7716: a stalled WMI shows here, where a slow query matters, not in a unit test's time.
+        if (now() - queryFailLogged > 10 * 60_000) {
+          queryFailLogged = now();
+          d.log(`players broker: the start-time query failed, so every lease with a live pid counts unless it is past the bounds (w6549, w7716, w9939): ${(e as Error).message}`);
+        }
       }
-      return out; // the OS would not say: every lease counts, as before w6549
+      live = out.filter((l) => {
+        const w = written.get(l.file);
+        if (w === undefined) return true;
+        const b = born?.get(l.pid);
+        if (b === undefined) {
+          // w9939: the start time cannot be read (left out, or the query failed): only EPERM, or a lease past the bound, is dead
+          const age = now() - w.at;
+          if (w.eperm)
+            dead.push({ file: l.file, why: `pid ${l.pid} answers only EPERM and its start time cannot be read${born ? "" : " (the query failed)"}` });
+          else if (age > UNKNOWN_START_LEASE_MS)
+            dead.push({ file: l.file, why: `pid ${l.pid}'s start time cannot be read${born ? "" : " (the query failed)"} and the lease is ${Math.round(age / 3600_000)} h old` });
+          else return true;
+          return false;
+        }
+        if (w.exact ? Math.abs(b - w.at) <= REUSE_SLACK_MS : b <= w.at + REUSE_SLACK_MS) return true;
+        dead.push({
+          file: l.file,
+          why: `pid ${l.pid} now names a process started ${new Date(b).toISOString()}, ${w.exact ? "not its holder's start" : "after the lease"} (${new Date(w.at).toISOString()}) (w6549)`,
+        });
+        return false;
+      });
     }
-    return out.filter((l) => {
-      const w = written.get(l.file);
-      const b = born.get(l.pid);
-      if (w === undefined || b === undefined) return true;
-      if (w.exact ? Math.abs(b - w.at) <= REUSE_SLACK_MS : b <= w.at + REUSE_SLACK_MS) return true;
-      if (!reusedLogged.has(path.join(dir, l.file))) {
-        reusedLogged.add(path.join(dir, l.file));
-        d.log(
-          `players broker: ${path.basename(dir)}'s lease ${l.file} is dead: pid ${l.pid} now names a process started ${new Date(b).toISOString()}, ${w.exact ? "not its holder's start" : "after the lease"} (${new Date(w.at).toISOString()}) (w6549)`,
-        );
+    for (const x of dead) {
+      const f = path.join(ld, x.file);
+      try {
+        fs.rmSync(f, { force: true });
+        d.log(`players broker: ${path.basename(dir)}'s lease ${x.file} is dead: ${x.why}; removed it (w9939)`);
+      } catch (e) {
+        if (!unremovedLogged.has(f)) {
+          unremovedLogged.add(f);
+          d.log(`players broker: ${path.basename(dir)}'s lease ${x.file} is dead (${x.why}) but could not be removed: ${(e as Error).message} (w9939)`);
+        }
       }
-      return false;
-    });
+    }
+    return live;
   };
   const ownTemp = (c: Caller) =>
     path.join(d.tempDir ?? path.join(d.root, "tmp"), `ffa-${c.session.replace(/[^\w-]/g, "").slice(0, 40)}`);
@@ -421,7 +478,7 @@ export function playersRpcHandlers(
     }
   };
 
-  return {
+  const handlers: Record<string, PlayersRpcHandler> = {
     "players/status": async (c) => {
       if (!okSandboxId(c.sandbox))
         throw refuse(403, "players: only a sandbox worker has player slots");
@@ -719,6 +776,39 @@ export function playersRpcHandlers(
       return { had: false };
     },
   };
+  const sweepLeases = async () => {
+    let removed = 0;
+    let slots: string[] = [];
+    if (!plainDirAt(players, d.root, "players")) return 0;
+    try {
+      slots = fs
+        .readdirSync(players, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && !e.isSymbolicLink())
+        .map((e) => e.name);
+    } catch {
+      return 0;
+    }
+    for (const s of slots) {
+      const ld = path.join(players, s, "leases");
+      if (!plainDirAt(ld, path.join(players, s), "leases")) continue;
+      const count = () => {
+        try {
+          return fs.readdirSync(ld).filter((n) => n.endsWith(".json")).length;
+        } catch {
+          return 0;
+        }
+      };
+      if (!count()) continue;
+      // in the broker's one queue, so an install or launch in that slot never reads it half-swept
+      removed += await serial(async () => {
+        const before = count();
+        await liveLeases(path.join(players, s));
+        return Math.max(0, before - count());
+      });
+    }
+    return removed;
+  };
+  return { handlers, sweepLeases };
 }
 
 /** The environment a broker-started player gets: no credential (editorEnv.ts's rule), the display, the sandbox's data root. */
