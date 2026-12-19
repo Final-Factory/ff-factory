@@ -32,6 +32,23 @@ async function withPortalUrls(page: Page, urls: { publicUrl?: string; lanUrl?: s
     return route.continue();
   });
 
+  if (isWebKit) {
+    // w9962: Playwright WebKit's context.route does not see the page's fetch() once a Service Worker controls the page, so an
+    // /api/state answer would reach the app without the injected URLs and store config without them (CI run 50510227140).
+    // Patch /api/state answers in the page itself, from the next load on.
+    await page.addInitScript((injected) => {
+      const orig = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const res = await orig(input, init);
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (!res.ok || new URL(raw, location.href).pathname !== '/api/state') return res;
+        const state = await res.clone().json();
+        state.config = { ...(state.config ?? {}), ...injected };
+        return new Response(JSON.stringify(state), { status: res.status, statusText: res.statusText, headers: res.headers });
+      };
+    }, urls);
+  }
+
   await page.routeWebSocket(/\/ws/, (ws) => {
     if (blocked) {
       ws.close({ code: 1001, reason: 'offline' });
