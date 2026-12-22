@@ -9487,6 +9487,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(ffuPlaced ? { ffuPlaced } : {}),
         // Its CPU use over the last minute (w2054): placement spills past it at placement.spillAtPercent.
         ...(this.machines.cpuOf(m.id) !== undefined ? { cpuPct: this.machines.cpuOf(m.id) } : {}),
+        // w10073: busy CI runners on this computer (Machine.ciRunners) count toward loadOf so local builds avoid CI-busy boxes.
+        ...(m.ciRunners?.runners.filter((r) => r.state === 'busy').length ? { ciBusy: m.ciRunners.runners.filter((r) => r.state === 'busy').length } : {}),
         ...(legsHere.length ? { legs: legsHere } : {}),
         // It takes no timed runs (w1861), or runs no game players, which a timed leg runs (w4621): timed work goes elsewhere.
         ...(timedPlacementRefusalOf(m) ? { noTimedRuns: timedPlacementRefusalOf(m) } : {}),

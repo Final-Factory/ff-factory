@@ -78,7 +78,7 @@ test('w416: BEAST full (the 05:22 numbers): busy, LothDesktop is next, and the c
   assert.equal(roomOf(BEAST), 0);
   const lines = capacityLines([BEAST, LOTH]);
   assert.match(lines[0], /^## Capacity/);
-  assert.equal(lines[1], '- beast: BUSY (RAM 86% used; no free sandbox (5 of 5 made, all in use)): load 83% (CPU unknown over the last minute; w2054); 7 live agents of 6 (5 mid-turn); 0 of 5 sandboxes free; RAM 86% used; editors 2 of 3; agent slot: free (5 of 6 mid-turn)');
+  assert.equal(lines[1], '- beast: BUSY (RAM 86% used; no free sandbox (5 of 5 made, all in use)): load 86% (CPU unknown over the last minute; w2054); 7 live agents of 6 (5 mid-turn); 0 of 5 sandboxes free; RAM 86% used; editors 2 of 3; agent slot: free (5 of 6 mid-turn)');
   assert.match(lines[2], /^- lothdesktop: ROOM \d+%: load 20% \(CPU unknown over the last minute; w2054\); 2 live agents of 5 \(1 mid-turn\); 2 of 5 sandboxes free \(2 more can be made\); RAM 47% used; editors 1 of 2; agent slot: free \(1 of 5 mid-turn\)$/);
   assert.equal(lines[3], 'Next new game-repo work: lothdesktop (the only one with room; beast is busy).');
   assert.match(placementHint('beast', [BEAST, LOTH]) ?? '', /^ Note: beast is busy \(RAM 86% used; no free sandbox .*\); the next new game-repo work goes to lothdesktop/);
@@ -262,17 +262,21 @@ test("w2054: load is the larger of CPU use and agents mid-turn over the cap; CPU
   assert.equal(loadText(at('m5', 3, 1, 40)), 'm5 40% (CPU 40%, 1 of 3 agents mid-turn)');
 });
 
-test('w2054 tier 1: the first preferred computer under 50% load, spilling past the busier ones before it', () => {
-  // Nobody loaded: the head of the list, as before.
+test('w2054 tier 1: least loaded preferred computer under 50% load (w10073), spilling past busier ones', () => {
+  // All equally calm: prefer order breaks ties (beast first). When beast has higher load, picks least loaded (m5 at 5%).
+  const even = [at('beast', 6, 0, 5), at('lothdesktop', 5, 0, 5), at('m5', 3, 0, 5), at('lothlaptop', 2, 0, 3)];
+  const a0 = pickComputer(even, undefined, SPILL_PREFS)!;
+  assert.equal(a0.pick.id, 'beast');
+  assert.match(a0.why, /^first with room in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\), under 50% load \(w2054\); loads: beast 5% /);
   const calm = [at('beast', 6, 1, 20), at('lothdesktop', 5, 0, 10), at('m5', 3, 0, 5), at('lothlaptop', 2, 0, 3)];
   const a = pickComputer(calm, undefined, SPILL_PREFS)!;
-  assert.equal(a.pick.id, 'beast');
-  assert.match(a.why, /^first with room in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\), under 50% load \(w2054\); loads: beast 20% /);
+  assert.equal(a.pick.id, 'm5', 'w10073: balances across preferred computers instead of piling onto beast');
+  assert.match(a.why, /^least loaded in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\), under 50% load \(w10073\); loads: /);
   // BEAST over 50% by CPU, LothDesktop at exactly 50% by agents (3 of 6: "at or over" is full): the m5, third in the list.
   const busy = [at('beast', 6, 1, 72), at('lothdesktop', 6, 3, 30), at('m5', 3, 1, 20), at('lothlaptop', 2, 0, 3)];
   const b = pickComputer(busy, undefined, SPILL_PREFS)!;
   assert.equal(b.pick.id, 'm5');
-  assert.match(b.why, /^spilled past beast, lothdesktop \(at 50% load or more\) to the first in placement\.prefer under 50% \(beast > lothdesktop > m5 > biscuit > m3\) \(w2054, placement\.spillAtPercent\); loads: beast 72% \(CPU 72%, 1 of 6 agents mid-turn\), lothdesktop 50% \(CPU 30%, 3 of 6 agents mid-turn\), m5 33% /);
+  assert.match(b.why, /^spilled past beast, lothdesktop \(at 50% load or more\) to the least loaded in placement\.prefer under 50% \(beast > lothdesktop > m5 > biscuit > m3\) \(w10073, placement\.spillAtPercent\); loads: beast 72% \(CPU 72%, 1 of 6 agents mid-turn\), lothdesktop 50% \(CPU 30%, 3 of 6 agents mid-turn\), m5 33% /);
   // A preferred computer without room is skipped as before, whatever its load: m5 at its cap, so tier 2.
   const noRoom = busy.map((c) => (c.id === 'm5' ? { ...c, midTurn: 3, live: 3 } : c));
   assert.equal(pickComputer(noRoom, undefined, SPILL_PREFS)!.pick.id, 'lothlaptop');
@@ -283,20 +287,20 @@ test('w2054 tier 2: every preferred computer at 50% or more: the overflow comput
   const p = pickComputer(cs, undefined, SPILL_PREFS)!;
   assert.equal(p.pick.id, 'lothlaptop');
   assert.match(p.why, /^every computer in placement\.prefer with room is at 50% load or more \(beast, lothdesktop, m5, biscuit, m3\), so the overflow under 50% \(w2054, placement\.spillAtPercent\): lothlaptop the only one under it; loads: /);
-  // An avoided overflow computer is never a spill target: with none other under 50%, tier 3.
-  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, avoid: { lothlaptop: 'test' } })!.pick.id, 'beast');
+  // An avoided overflow computer is never a spill target: with none other under 50%, tier 3 picks least loaded preferred (m3 50% < biscuit 55%).
+  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, avoid: { lothlaptop: 'test' } })!.pick.id, 'm3');
   // A held computer is never picked, whatever its load.
-  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, hold: { lothlaptop: 'lothsahn playing' } })!.pick.id, 'beast');
+  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, hold: { lothlaptop: 'lothsahn playing' } })!.pick.id, 'm3');
 });
 
-test("w2054 tier 3: everything at 50% or more: placement.prefer's order up to real capacity, then the overflow", () => {
+test('w2054 tier 3: everything at 50% or more: least loaded in placement.prefer up to real capacity (w10073), then the overflow', () => {
   const cs = [at('beast', 6, 3, 80), at('lothdesktop', 5, 3, 60), at('m5', 3, 2, 50), at('lothlaptop', 2, 1, 60)];
   const p = pickComputer(cs, undefined, SPILL_PREFS)!;
-  assert.equal(p.pick.id, 'beast');
-  assert.match(p.why, /^every computer with room is at 50% load or more, so placement\.prefer's order up to capacity \(w2054\): first with room in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\); loads: /);
-  // BEAST at its real cap (6 of 6 mid-turn): the next preferred one, not the overflow.
-  const full = cs.map((c) => (c.id === 'beast' ? { ...c, midTurn: 6, live: 6 } : c));
-  assert.equal(pickComputer(full, undefined, SPILL_PREFS)!.pick.id, 'lothdesktop');
+  assert.equal(p.pick.id, 'lothdesktop', 'lothdesktop 60% < m5 67% (2 of 3) < beast 80%');
+  assert.match(p.why, /^every computer with room is at 50% load or more, so least loaded in placement\.prefer up to capacity \(w10073\): least loaded in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\); loads: /);
+  // LothDesktop at its real cap (5 of 5 mid-turn): m5 (67%) before beast (80%), never overflow while preferred has room.
+  const full = cs.map((c) => (c.id === 'lothdesktop' ? { ...c, midTurn: 5, live: 5 } : c));
+  assert.equal(pickComputer(full, undefined, SPILL_PREFS)!.pick.id, 'm5');
   // Every preferred one at its cap: the overflow, as before.
   const allFull = cs.map((c) => (c.id === 'lothlaptop' ? c : { ...c, midTurn: c.maxAgents, live: c.maxAgents }));
   const o = pickComputer(allFull, undefined, SPILL_PREFS)!;
@@ -307,7 +311,7 @@ test("w2054 tier 3: everything at 50% or more: placement.prefer's order up to re
 test('w2054: placement.spillAtPercent moves the threshold; 100 turns the tiers off; bad values fall back to 50', () => {
   const cs = [at('beast', 6, 2, 60), at('lothdesktop', 5, 1, 20), at('lothlaptop', 2, 0, 5)];
   assert.equal(pickComputer(cs, undefined, SPILL_PREFS)!.pick.id, 'lothdesktop', 'default 50: BEAST at 60% spills');
-  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, spillAtPercent: 70 })!.pick.id, 'beast', '70: BEAST at 60% is under it');
+  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, spillAtPercent: 70 })!.pick.id, 'lothdesktop', '70: both under 70%, least loaded (lothdesktop 20% < beast 60%) wins');
   assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, spillAtPercent: 15 })!.pick.id, 'lothlaptop', '15: both preferred over it, the overflow at 5% is not');
   const off = pickComputer(cs, undefined, { ...SPILL_PREFS, spillAtPercent: 100 })!;
   assert.equal(off.pick.id, 'beast', '100: the strict order of before w2054');
