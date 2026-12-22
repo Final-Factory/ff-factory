@@ -521,6 +521,12 @@ export interface Config {
    */
   autoDeploy?: { enabled?: boolean; quietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
   /**
+   * Automatic `@anthropic-ai/claude-agent-sdk` updater (w10137, server/claudeSdkUpdater.ts): checks npm periodically
+   * (default every 6 hours), smoke-tests candidates in an isolated staging directory before touching `main`, skips
+   * known-bad versions, and files an update request when a newer version passes smoke. On unless `enabled` is false.
+   */
+  claudeSdkAutoUpdate?: { enabled?: boolean; checkHours?: number };
+  /**
    * Repos whose history is public, and the identity agents commit to them with. The guard refuses a push
    * to one of `repos` (default: this app's own origin) when a commit in it has an author or committer
    * email that is neither a GitHub noreply address nor `email`. Example:
@@ -595,6 +601,11 @@ export interface Config {
      * worker root machine (server/agentTools.ts, w1476). On unless this is false.
      */
     publishAgentToolsAfterDeploy?: boolean;
+    /**
+     * Canary machine updated and Claude smoke-checked first in every rollout (w10137, default `'lothdesktop'`). If the
+     * canary fails its update or smoke check, it is rolled back automatically and the rest of the rollout halts.
+     */
+    rolloutCanary?: string;
   };
   /**
    * Which vault token THIS host's agents run on, per role (docs/accounts.md): the orchestrators on their person's pool

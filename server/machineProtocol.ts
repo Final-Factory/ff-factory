@@ -86,6 +86,8 @@ export interface ProjectOccupancy {
  * `steam_start_result`, which an older portal never asks for.
  * Also (w7650, no bump): `runnerAdopt` in the hello and `ffu_runner_adopt`, sent only to a daemon that offered it,
  * answered by `ffu_runner_adopt_result`, which an older portal never asks for.
+ * Also (w10137, no bump): `claudeSmoke` in the hello and `claude_smoke`, sent only to a daemon that offered it,
+ * answered by `claude_smoke_result`, which an older portal never asks for and drops.
  */
 export const PROTOCOL_VERSION = 9;
 
@@ -423,6 +425,12 @@ export type ToDaemon =
    * daemon ignores it (the portal times out).
    */
   | { type: 'disk_usage_now'; id: string; refresh?: boolean }
+  /**
+   * w10137: run a minimal 1-turn Claude Code smoke session on this daemon's active `claude` binary (`server/claudeSmoke.ts`)
+   * to verify the CLI starts and reports its resolved model id; sent only to a daemon whose hello offered `claudeSmoke`,
+   * answered by `claude_smoke_result`.
+   */
+  | { type: 'claude_smoke'; id: string; model?: string; token?: string; timeoutMs?: number }
   /** w4922: the portal kept (ok) or refused for good a `test_history` file; either way the daemon deletes it. */
   | { type: 'test_history_ack'; sandbox: string; file: string; ok: boolean; error?: string }
   /**
@@ -607,6 +615,8 @@ export type FromDaemon =
       steamStart?: boolean;
       /** w7650: it adopts a registered ffu runner on a person's ask (ffu_runner_adopt); a Windows machine with a profile. */
       runnerAdopt?: boolean;
+      /** w10137: it runs a Claude Code smoke session on request (`claude_smoke`), answered by `claude_smoke_result`. An older portal ignores it. */
+      claudeSmoke?: boolean;
       /**
        * The live views it runs now (w1509): a portal that restarted takes them back, and one whose views are missing here
        * (this daemon restarted) starts them again. An older daemon sends none; an older portal ignores it.
@@ -748,6 +758,8 @@ export type FromDaemon =
   | { type: 'remove_gone_result'; id: string; ok: boolean; output: string; error?: string }
   /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */
   | { type: 'disk_usage_result'; id: string; ok: boolean; answer?: DiskUsageAnswerWire; error?: string }
+  /** w10137: the answer to a `claude_smoke` health check. An older portal drops it. */
+  | { type: 'claude_smoke_result'; id: string; ok: boolean; cliVersion?: string; sdkVersion?: string; modelId?: string; error?: string; durationMs?: number }
   /** A timed run's progress, its end (the table, the legs, the logs' size and hash) and the logs' attachment (w1946). */
   | TimedRunReport
   /** The answer to a `lab_fixture` (w3939): the fixtures it holds that match, or why not. An older portal drops it. */

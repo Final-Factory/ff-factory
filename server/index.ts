@@ -30,6 +30,8 @@ import { FfboxBugThreads } from './ffboxBugThreads.ts';
 import { setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { LedgerSweep, slugOf } from './ledgerSweep.ts';
 import { AutoDeploy, ghAutoDeploy, heldLine, sameCommit, type BatchPr } from './autoDeploy.ts';
+import { ClaudeSdkUpdater } from './claudeSdkUpdater.ts';
+import { vaultContext } from './vault.ts';
 import { DEPLOY_NOTICE_LIMITS, DeployNotice, prsInRelease } from './deployNotice.ts';
 import { run as runProc } from './proc.ts';
 import { CiRunnersGithub, READ_EVERY_MS as CI_RUNNERS_READ_EVERY_MS } from './ciRunners.ts';
@@ -5490,6 +5492,44 @@ const autoDeploy = new AutoDeploy({
   // w2140: a hold on failed CI reaches the requests blocked on a deploy, and the worker of the merge that broke it.
   held: (h) => void agents.orchestrators.deployHeld({ sha: h.sha, text: heldLine(h), prs: h.prs, repo: appSlug }),
 }).start();
+
+// w10137: automatic @anthropic-ai/claude-agent-sdk updater — periodically checks npm, runs an isolated staging smoke
+// session (CLI version + resolved model id) before touching main, skips known-bad versions, and files an update
+// request when a newer release passes smoke.
+const claudeSdkUpdater = new ClaudeSdkUpdater({
+  dataDir: cfg.dataDir,
+  enabled: () => cfg.claudeSdkAutoUpdate?.enabled !== false && systemdSupervised() && !isDryRun && !cfg.cellMode,
+  checkMs: () => Math.max(1, cfg.claudeSdkAutoUpdate?.checkHours ?? 6) * 3_600_000,
+  claudeToken: () => {
+    const ctx = vaultContext();
+    return ctx?.vault.forRun(
+      { role: 'standing', userId: identity.systemPayer().userId, machineId: 'portal' },
+      { claude: true, usageOf: ctx.usageOf, limits: ctx.limits, now: ctx.now },
+    ).env.CLAUDE_CODE_OAUTH_TOKEN;
+  },
+  fileUpdate: (info) => {
+    const owner = identity.systemPayer();
+    const { item } = agents.orchestrators.fileDelegation({
+      delegationId: `claude-sdk-${info.version}`,
+      agentId: 'claude-sdk-updater',
+      agentName: 'Claude SDK Auto-Updater',
+      title: `Auto-update @anthropic-ai/claude-agent-sdk to ${info.version}${info.cliVersion ? ` (CLI ${info.cliVersion})` : ''}`,
+      task: [
+        `Update \`@anthropic-ai/claude-agent-sdk\` in \`Final-Factory/ff-factory\` from \`${info.current}\` to \`${info.version}\`.`,
+        `Isolated staging smoke session passed: CLI \`${info.cliVersion ?? '?'}\`, resolved \`sonnet\` model \`${info.modelId ?? '?'}\`.`,
+        `Run \`npm install @anthropic-ai/claude-agent-sdk@${info.version}\`, verify \`npm run prepush\` and tests pass, open a PR in \`Final-Factory/ff-factory\`, and merge on green CI.`,
+        `AutoDeploy and MachineRollout will then roll it out with \`lothdesktop\` canary smoke verification and automatic rollback on failure.`,
+      ].join('\n'),
+      owner,
+      model: 'sonnet',
+    });
+    return item.id;
+  },
+  tell: (text) => {
+    if (store.orchestratorId) void sessions.send(store.orchestratorId, text, 'system');
+  },
+}).start();
+void claudeSdkUpdater;
 
 const plainStop = (reason: string): RestartRequest => ({ drain: false, drainMinutes: 0, reason, update: false, hold: false });
 process.on('SIGINT', () => stopServer(plainStop('interrupted (SIGINT)')));

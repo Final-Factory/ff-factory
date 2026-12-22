@@ -83,7 +83,7 @@ test('w1158: routine turns on the routine model, a person\'s on the own model, a
   const p = personal();
   // Quiet: a routine turn goes to Sonnet.
   assert.deepEqual(tm.pick(p, 'system', '[worker update] w1 …', true), { model: ROUTINE_MODEL_DEFAULT, kind: 'routine' });
-  assert.equal(ROUTINE_MODEL_DEFAULT, 'claude-sonnet-5-5', 'lothsahn: "use sonnet"');
+  assert.equal(ROUTINE_MODEL_DEFAULT, 'sonnet', 'lothsahn: "use sonnet" (w10137: alias, no hardcoded version id)');
   // A person writes: their model at once, joining a running turn too.
   assert.deepEqual(tm.pick(p, 'human', 'what is w1 doing?', false), { model: OPUS, kind: 'person' });
   // Within the window after it, routine turns stay on the own model (its cache holds the conversation).
@@ -177,7 +177,7 @@ test('w1158: a live coordinator session starts on the routine model for a routin
   await idle();
   sessions.send(id, '[worker update] w1: merged', 'system');
   await idle();
-  assert.deepEqual(calls, ['start claude-sonnet-5-5', 'set opus'], 'routine first, then the person; the routine turn right after stays on opus');
+  assert.deepEqual(calls, ['start sonnet', 'set opus'], 'routine first, then the person; the routine turn right after stays on opus');
   const lines = store.readTranscript(id, 50).filter((e) => e.kind === 'system').map((e) => e.text);
   assert.ok(lines.includes("Model: opus from this turn on (a person's own message; w1158)."), lines.join('\n'));
 });

@@ -876,7 +876,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'orchestrator.routineModel': {
       const m = String(value).trim();
-      if (!/^(off|opus|sonnet|haiku|claude-[a-z0-9.-]{3,40})$/.test(m)) throw new Error('orchestrator.routineModel is a model ("claude-sonnet-5-5", "sonnet") or "off" (every coordinator turn on orchestrator.model)');
+      if (!/^(off|opus|sonnet|haiku|claude-[a-z0-9.-]{3,40})$/.test(m)) throw new Error('orchestrator.routineModel is a model ("sonnet", "opus", "haiku") or "off" (every coordinator turn on orchestrator.model)');
       return m;
     }
     case 'orchestrator.gemini': {

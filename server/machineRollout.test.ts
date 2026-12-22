@@ -35,6 +35,8 @@ interface FakeMachine extends RolloutMachine {
   linkProblem?: string;
   /** w4674: its install joined with -NoSsh (server/machines.ts noSshProblem). */
   noSsh?: boolean;
+  /** w10137: post-update Claude smoke session result for this machine. */
+  smoke?: () => { ok: boolean; cliVersion?: string; modelId?: string; error?: string; skipped?: boolean; durationMs: number };
   linkRun?: (form: 'update' | 'tools', commit: string) => { report?: Partial<LinkUpdateReport>; throws?: string; notReached?: boolean; after?: { online: boolean; daemon?: string }; hang?: boolean };
 }
 
@@ -109,6 +111,14 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
     requesterOf: () => o.requester,
     timedRun: (id) => find(id).timed,
     diskRoom: (id) => find(id).disk,
+    ...(machines.some((m) => m.smoke)
+      ? {
+          smokeClaude: async (id) => {
+            const fn = find(id).smoke;
+            return fn ? fn() : { ok: true, skipped: true, durationMs: 0 };
+          },
+        }
+      : {}),
   };
   const make = () =>
     new MachineRollout({ host, dataDir: dir, enabled: () => o.enabled !== false, tools: () => o.tools !== false, now: () => clock, sleep: async (ms) => void (clock += ms), limits: { settleMs: 10_000, graceMs: 10 * 60_000, ...o.limits } });
@@ -1075,4 +1085,88 @@ test('w9562: an update refused for an in-flight job fails cleanly once inFlightW
   assert.equal(r.state.machines.beast.status, 'failed');
   assert.equal(r.state.machines.beast.inFlight, undefined);
   assert.match(r.state.machines.beast.note ?? '', /still running after waiting 20 min/);
+});
+
+test('w10137: canary (lothdesktop) updates and smoke-checks first, then remaining machines roll out', async () => {
+  const order: string[] = [];
+  const makeLink = (id: string) =>
+    mac(id, {
+      platform: id === 'm5' ? 'darwin' : 'win32',
+      root: id === 'm5' ? '/Users/Shared/ffw-m5' : `D:\\ffw-${id}`,
+      linkRun: (_form, commit) => {
+        order.push(`${id}:${commit.slice(0, 7)}`);
+        return { after: { online: true, daemon: commit.slice(0, 7) } };
+      },
+      smoke: () => ({ ok: true, cliVersion: '2.1.355', modelId: 'claude-sonnet-5-6', durationMs: 80 }),
+    });
+  // Intentionally pass lothdesktop last in the list to prove canary ordering puts it first.
+  const w = world([makeLink('beast'), makeLink('m5'), makeLink('lothdesktop')], { tools: false, requester: LOTH });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.deepEqual(order, [`lothdesktop:${NEW.slice(0, 7)}`, `beast:${NEW.slice(0, 7)}`, `m5:${NEW.slice(0, 7)}`]);
+  assert.equal(r.state.halted, undefined);
+  assert.equal(r.state.machines.lothdesktop.status, 'ok');
+  assert.equal(r.state.machines.lothdesktop.smoke?.cliVersion, '2.1.355');
+  assert.equal(r.state.machines.lothdesktop.smoke?.modelId, 'claude-sonnet-5-6');
+  assert.equal(w.told.length, 1);
+  assert.match(w.told[0]!.text, /Claude smoke: CLI 2\.1\.355 \(claude-sonnet-5-6\)/);
+});
+
+test('w10137: when canary (lothdesktop) fails Claude smoke check, it rolls back automatically and halts the rest of the fleet', async () => {
+  const linkOps: string[] = [];
+  const loth = mac('lothdesktop', {
+    platform: 'win32',
+    root: 'D:\\ffw',
+    linkRun: (_form, commit) => {
+      linkOps.push(`lothdesktop:${commit.slice(0, 7)}`);
+      return { after: { online: true, daemon: commit.slice(0, 7) } };
+    },
+    smoke: () => ({ ok: false, cliVersion: '2.1.999', error: 'broken CLI init', durationMs: 40 }),
+  });
+  const beast = mac('beast', {
+    platform: 'win32',
+    root: 'F:\\ffw',
+    linkRun: (_form, commit) => {
+      linkOps.push(`beast:${commit.slice(0, 7)}`);
+      return { after: { online: true, daemon: commit.slice(0, 7) } };
+    },
+    smoke: () => ({ ok: true, cliVersion: '2.1.999', modelId: 'claude-sonnet-5-6', durationMs: 40 }),
+  });
+  const w = world([beast, loth], { tools: false, requester: LOTH });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  // lothdesktop updated to NEW, failed smoke, automatically rolled back to OLD; beast was NEVER touched!
+  assert.deepEqual(linkOps, [`lothdesktop:${NEW.slice(0, 7)}`, `lothdesktop:${OLD.slice(0, 7)}`]);
+  assert.equal(r.state.machines.lothdesktop.status, 'failed');
+  assert.equal(r.state.machines.lothdesktop.rollback, 'ok');
+  assert.equal(r.state.machines.lothdesktop.after, OLD.slice(0, 7));
+  assert.match(r.state.machines.lothdesktop.note ?? '', /Claude smoke check failed.*rolled back/);
+  assert.ok(r.state.halted);
+  assert.equal(r.state.halted.by, 'lothdesktop');
+  assert.equal(r.state.machines.beast.status, 'skipped');
+  assert.match(r.state.machines.beast.note ?? '', /halted: canary lothdesktop failed/);
+});
+
+test('w10137: when a non-canary machine fails Claude smoke check, it rolls back automatically without reverting earlier healthy machines', async () => {
+  const loth = mac('lothdesktop', {
+    platform: 'win32',
+    root: 'D:\\ffw',
+    linkRun: (_form, commit) => ({ after: { online: true, daemon: commit.slice(0, 7) } }),
+    smoke: () => ({ ok: true, cliVersion: '2.1.355', modelId: 'claude-sonnet-5-6', durationMs: 40 }),
+  });
+  const m5 = mac('m5', {
+    linkRun: (_form, commit) => ({ after: { online: true, daemon: commit.slice(0, 7) } }),
+    smoke: () => ({ ok: false, error: 'macOS binary failed', durationMs: 30 }),
+  });
+  const w = world([loth, m5], { tools: false });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.lothdesktop.status, 'ok');
+  assert.equal(r.state.machines.m5.status, 'failed');
+  assert.equal(r.state.machines.m5.rollback, 'ok');
+  assert.equal(r.state.machines.m5.after, OLD.slice(0, 7));
+  assert.equal(r.state.halted, undefined);
 });
