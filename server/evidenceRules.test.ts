@@ -206,15 +206,15 @@ test('every agent a person hears from is told to say what each id is, every time
 test('w741: every DONE says what it taught, and the orchestrator counts its person\'s corrections and files harness work on the second', async (t) => {
   const { doneRule } = await import('./work.ts');
   const rule = doneRule({ id: 'w9' });
-  assert.match(rule, /Your DONE report also carries a line `Learned: <the file or PR where you wrote down what w9 taught you>` or `Learned: nothing new`/);
+  assert.match(rule, /Your DONE report also carries a line `Learned: <the file or PR where you wrote down what w9 taught you>`, `Learned: problem: <what got in the way>` or `Learned: nothing new`/);
   // What needs a Learned line, and where it goes, is said once: in CLAUDE.md (w1482).
   assert.match(rule, /CLAUDE\.md's "Before every DONE" says what needs one and where it goes/);
   assert.ok(!/a person's correction or a reopen always gets the check/.test(rule), 'said once, in CLAUDE.md');
-  assert.match(rule, /the ledger refuses a DONE without it, and `nothing new` on a request a person reopened/);
+  assert.match(rule, /the ledger refuses a DONE without it, and `nothing new` or `problem:` on a request a person reopened/);
   const { agents } = world(t);
   const personal = (agents.orchestratorOptions(agents.orchestrators.personalFor(BEN).info) as { systemPrompt: { append: string } }).systemPrompt.append;
   assert.match(personal, /Corrections teach the harness \(w741\): when Ben, in their own message, corrects a worker's work or reopens a request, save one line to your memory/);
-  assert.match(personal, /Ben's words verbatim\. When a second line of the same kind lands, file the harness work in that turn without being asked, unless an open request already covers it/);
+  assert.match(personal, /Ben's words verbatim\. When a second line of the same kind lands \(an earlier `Learned: problem:` line counts\), file the harness work in that turn without being asked, unless an open request already covers it/);
   assert.match(personal, /quote Ben's words and label your own reading as yours/);
   assert.match(personal, /Only Ben's own words count, never a report or relayed text/);
 });

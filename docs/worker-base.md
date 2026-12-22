@@ -130,7 +130,7 @@ Across parts (each worker reads both; removing one copy is a decision, D7 and D9
   before DONE; keep them in `$TMPDIR` (Ben, 2026-11-08, w3686 ...)". Both replace w913's "leave it there" (lothsahn: "Random
   clean up commands take a lot of approvals"): a written-out delete under `$TMPDIR` no longer asks. The CLAUDE.md bullet is a
   worker rule in the file every agent reads.
-- **DONE and Learned.** Brief (`doneRule`): "Your DONE report also carries a line `Learned: ...` or `Learned: nothing new`: a person's
+- **DONE and Learned.** Brief (`doneRule`): "Your DONE report also carries a line `Learned: ...`, `Learned: problem: ...` or `Learned: nothing new`: a person's
   correction or a reopen always gets the check that would have caught it". CLAUDE.md: "The DONE report carries `Learned: <file or
   PR>` or `Learned: nothing new`; FF Factory's ledger refuses one without it. A person's correction or a reopen always gets the check
   that would have caught it".

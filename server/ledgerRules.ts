@@ -731,7 +731,7 @@ export function doneProblem(w: Pick<WorkItem, 'title' | 'brief' | 'constraints' 
 
 /**
  * The `Learned:` line of a DONE report (w741), its text after the colon: the file or PR where the worker wrote down
- * what the request taught it, or "nothing new". A line of its own, markdown around it allowed, or (w4968) a sentence of
+ * what the request taught it, `problem: <what got in the way, where>` (w8978), or "nothing new". A line of its own, markdown around it allowed, or (w4968) a sentence of
  * its own inside a line, after a full stop or semicolon, with a capital L: cf9dfb2f's `DONE: w4964. … pre-1.0: no.
  * Learned: nothing new; …`.
  */
@@ -742,14 +742,15 @@ export function learnedIn(text: string): string | undefined {
 
 /**
  * Why a live DONE needs its `Learned:` line first (w741; Ben, 2026-10-09: "If you learn something after struggling or
- * figure out new ways to do things better, update the harness"): none at all, or "nothing new" on a request a person
+ * figure out new ways to do things better, update the harness"): none at all, or "nothing new" or "problem:" (w8978:
+ * a task may report what got in the way instead of a harness edit, lothsahn for Ben, 2026-12-22) on a request a person
  * reopened (a reopen is a correction: its DONE names the check that would have caught the miss, or why there is none).
  * Asked only of a DONE as it is said (doneMarkers), never of one stored before this rule, so those still close.
  */
 export function learnedProblem(w: Pick<WorkItem, 'reopenedAt'>, report: string): string | undefined {
   const learned = learnedIn(report);
-  if (!learned) return 'say what it taught you: add a line `Learned: <the file or PR where you wrote it down>` or `Learned: nothing new` (the ff-agents evidence-gate skill, lessons/lessons-belong-in-the-harness-repo.md)';
-  if (w.reopenedAt && /^[*_`"]*nothing new\b/i.test(learned)) return 'a person reopened it: the `Learned:` line names the check that would have caught the miss (a file or PR), or says `no check possible: <why>`';
+  if (!learned) return 'say what it taught you: add a line `Learned: <the file or PR where you wrote it down>`, `Learned: problem: <what got in the way, where>` or `Learned: nothing new` (the ff-agents evidence-gate skill, lessons/lessons-belong-in-the-harness-repo.md)';
+  if (w.reopenedAt && /^[*_`"]*(nothing new\b|problem:)/i.test(learned)) return 'a person reopened it: the `Learned:` line names the check that would have caught the miss (a file or PR), or says `no check possible: <why>`';
   return undefined;
 }
 

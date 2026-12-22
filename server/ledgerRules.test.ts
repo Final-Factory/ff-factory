@@ -267,6 +267,10 @@ test('w741: the Learned: line of a DONE report', async () => {
   assert.match(learnedProblem({ reopenedAt: '2026-10-08T23:20:00Z' }, 'Learned: Nothing new.')!, /a person reopened it/);
   assert.equal(learnedProblem({ reopenedAt: '2026-10-08T23:20:00Z' }, 'Learned: no check possible: the bug was in the Steam client'), undefined);
   assert.equal(learnedProblem({ reopenedAt: '2026-10-08T23:20:00Z' }, 'Learned: done.md item 2 (final-factory-agents #19)'), undefined);
+  // w8978 (lothsahn for Ben, 2026-12-22): a task may report the problem instead of adding a rule, except on a reopen.
+  assert.equal(learnedProblem({}, 'DONE: w1\nLearned: problem: the bench ticket queued 40 min behind a soak, bench_queue.py'), undefined);
+  assert.match(learnedProblem({}, 'DONE: w1')!, /`Learned: problem: <what got in the way, where>`/);
+  assert.match(learnedProblem({ reopenedAt: '2026-10-08T23:20:00Z' }, 'Learned: problem: the still was stale')!, /a person reopened it/);
 });
 
 test('w890: postDeployStep finds the check a worker puts after a deploy, and nothing in a report that only waits for the deploy', () => {
