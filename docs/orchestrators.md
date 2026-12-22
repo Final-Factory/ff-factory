@@ -593,8 +593,8 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   worker), and the asked owner's cards about it leave their tab; `question_for` moves the question between the owners
   (`handQuestion`: the new owner gets it as `[needs you]`, the old owner's cards close, and `questionFor` takes it off
   their Waiting tab); a priority changes it (the request stays on its people's pool, `runsFor` untouched; an answer
-  moves it, as a note in their turn does, while keeping the previous reachable GitHub token if the answering owner's
-  token cannot reach the request's repository: w9511, `docs/vault.md` section 10). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
+  moves it, as a note in their turn does, while keeping GitHub attribution — token, commits, PR opener and merger — on
+  the request's creator: w10192, `docs/vault.md` section 10). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
   request, in their own words: "…")`), and the request's people get `[from another owner] Lothsahn answered the question
   on it: <note>, on your w1 "…"` with those words. A non-owner's request, and a question that waits on a non-owner,
   stay theirs. Tests: `w3606:` in `server/orchestrators*.test.ts`.
@@ -3233,8 +3233,8 @@ what changed there and pushes it (`server/memoryGit.ts`, on every backup pass: a
   the app's checkout, and the app's repository never gets memory commits.
 - **No secrets.** The write guard already refuses them; a Markdown file that holds one anyway is left out of the commit
   and named in the log. Only `.md` files are committed.
-- **Whose commits.** The repository's own `user.name` and `user.email` when it has them, else the app's public identity
-  (`publicGitIdentity`), never this machine's global identity.
+- **Whose commits.** The repository's own `user.name` and `user.email` when it has them, else the neutral noreply
+  identity (`FF Factory <ff-factory@users.noreply.github.com>`, w10192), never a single person's or this machine's global identity.
 - It never pulls, merges or force-pushes. One machine owns a memory root; a push that is refused stays local and says so.
 
 To switch it on (the owner does this once; nothing in config changes):

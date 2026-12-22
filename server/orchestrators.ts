@@ -110,7 +110,7 @@ import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
 import { displayName } from '../shared/labels.ts';
 import { permissionAccess, permissionWhat, type PermissionAccess } from '../shared/permissionAccess.ts';
 import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
-import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, vaultContext, workRepoSlug } from './vault.ts';
+import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOwner.ts';
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
@@ -2691,14 +2691,31 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const wasGithub = githubPersonForWork(this.d.cfg, w) ?? w.requestedBy.userId;
     const repo = workRepoSlug(this.d.cfg, w);
     const canReach = vaultContext()?.githubCanReach;
-    // w9511: keep the existing GitHub token when the acting person's GitHub token cannot reach this request's repository
-    // (e.g. Ben answering an FFU request), while Claude/AI billing still switches to them (w1031, w3606).
-    const keepGithub = !!repo && !!canReach && !same(wasGithub, login.userId) && !canReach(login.userId, repo);
+    // w10192: for person-created requests, GitHub attribution (commits, PR opener, merger) follows the request creator
+    // even when another owner takes over Claude/AI billing (w1031, w3606) — unless the creator's token cannot reach the
+    // repo while the acting owner's can. For unattributed requests (intake/FFBox/nightly nobody asked for by name),
+    // w9511 applies: switch GitHub to the acting owner when reachable, else keep the previous reachable GitHub owner.
+    const personCreated = !unattributedKind(w);
+    const creator = w.requestedBy.userId;
+    let keepGithubAs: string | undefined;
+    let keepReason: 'requester' | 'repo' | undefined;
+    if (personCreated && !same(creator, login.userId)) {
+      const creatorLacksRepo = !!repo && !!canReach && !canReach(creator, repo) && canReach(login.userId, repo);
+      if (!creatorLacksRepo) {
+        keepGithubAs = creator;
+        keepReason = 'requester';
+      }
+    } else if (!personCreated && !!repo && !!canReach && !same(wasGithub, login.userId) && !canReach(login.userId, repo)) {
+      keepGithubAs = wasGithub;
+      keepReason = 'repo';
+    }
     const at = this.now().toISOString();
-    w.runsFor = { userId: login.userId, displayName: login.displayName, at, why: clip(why, 200), ...(keepGithub ? { githubUserId: wasGithub } : {}) };
+    w.runsFor = { userId: login.userId, displayName: login.displayName, at, why: clip(why, 200), ...(keepGithubAs ? { githubUserId: keepGithubAs } : {}) };
     if (same(was, login.userId)) return false;
-    const ghNote = keepGithub
-      ? `their Claude pool, keeping ${wasGithub}'s GitHub token because ${login.displayName}'s lacks ${repo}`
+    const ghNote = keepGithubAs
+      ? keepReason === 'requester'
+        ? `their Claude pool, keeping ${keepGithubAs}'s GitHub attribution (requester)`
+        : `their Claude pool, keeping ${keepGithubAs}'s GitHub token because ${login.displayName}'s lacks ${repo}`
       : 'their Claude pool and GitHub token';
     this.stamp(w, `now runs for ${login.displayName}: ${why} (was ${was}; ${ghNote}, from the next worker process start)`);
     return true;
@@ -2737,27 +2754,41 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    */
   sessionGithubPersonOf(sessionId: string): string | undefined {
     const { held, served } = this.inHand(sessionId);
-    return sessionGithubPerson(this.d.cfg, held, served, this.store.sessions.get(sessionId)?.ranFor);
+    const s = this.store.sessions.get(sessionId);
+    return sessionGithubPerson(this.d.cfg, held, served, s?.ranGithubFor ?? s?.ranFor);
   }
 
   /**
    * Why request `w` may not go into worker `sessionId`'s session (w1076, lothsahn: "Why was that running on Ben's account? I
    * messaged that on discord. It should have run on my account"): the worker has another person's open request in hand, so
-   * its process runs on that person's Claude pool, and every turn it spent on `w` would too. One session serves one person;
-   * `w` gets a new session instead (message_agent starts one in the same sandbox). Undefined when it may go there: a worker
-   * on nothing else, or only on requests of `w`'s own person (a live process on another person's account then restarts on
-   * theirs at its next turn, SessionManager.accountMove).
+   * its process runs on that person's Claude pool or GitHub identity (w10192), and every turn or commit it spent on `w`
+   * would too. One session serves one person; `w` gets a new session instead (message_agent starts one in the same sandbox).
+   * Undefined when it may go there: a worker on nothing else, or only on requests of `w`'s own person (a live process on
+   * another person's account then restarts on theirs at its next turn, SessionManager.accountMove).
    */
   accountClash(w: WorkItem, sessionId: string): string | undefined {
     const mine = personForWork(this.d.cfg, w);
-    const theirs = this.inHand(sessionId).held.filter((x) => x.id !== w.id && !isSamePerson(personForWork(this.d.cfg, x), mine));
-    if (!theirs.length) return undefined;
-    // Two people's requests in one session already (a take-over, or a join from before w1076): the one whose person the
-    // session runs for stays, the other is the one that moves (sessionPersonOf keeps the person it last ran for).
-    const runs = this.sessionPersonOf(sessionId) ?? personForWork(this.d.cfg, theirs[0]);
-    if (isSamePerson(runs, mine)) return undefined;
-    const whose = (x: WorkItem) => `${x.id} "${clip(x.title, 60)}" (${this.personName(personForWork(this.d.cfg, x))}'s)`;
-    return `${w.id} runs on ${this.personName(mine)}'s Claude tokens, and worker ${sessionId} is on ${theirs.map(whose).join(', ')}, so its process runs on ${this.personName(runs)}'s`;
+    const held = this.inHand(sessionId).held;
+    const theirs = held.filter((x) => x.id !== w.id && !isSamePerson(personForWork(this.d.cfg, x), mine));
+    if (theirs.length) {
+      // Two people's requests in one session already (a take-over, or a join from before w1076): the one whose person the
+      // session runs for stays, the other is the one that moves (sessionPersonOf keeps the person it last ran for).
+      const runs = this.sessionPersonOf(sessionId) ?? personForWork(this.d.cfg, theirs[0]);
+      if (!isSamePerson(runs, mine)) {
+        const whose = (x: WorkItem) => `${x.id} "${clip(x.title, 60)}" (${this.personName(personForWork(this.d.cfg, x))}'s)`;
+        return `${w.id} runs on ${this.personName(mine)}'s Claude tokens, and worker ${sessionId} is on ${theirs.map(whose).join(', ')}, so its process runs on ${this.personName(runs)}'s`;
+      }
+    }
+    // w10192: also keep separate GitHub attribution people in separate sessions (e.g. Ben's request taken over by Lothsahn
+    // for billing still commits/pushes as Ben, so it must not share a session with a request of Lothsahn's).
+    const ghOf = (x: WorkItem) => githubPersonForWork(this.d.cfg, x) ?? x.requestedBy.userId;
+    const myGh = ghOf(w);
+    const theirGh = held.filter((x) => x.id !== w.id && !isSamePerson(ghOf(x), myGh));
+    if (!theirGh.length) return undefined;
+    const runsGh = this.sessionGithubPersonOf(sessionId) ?? ghOf(theirGh[0]);
+    if (isSamePerson(runsGh, myGh)) return undefined;
+    const whoseGh = (x: WorkItem) => `${x.id} "${clip(x.title, 60)}" (${this.personName(ghOf(x))}'s GitHub)`;
+    return `${w.id} commits as ${this.personName(myGh)}, and worker ${sessionId} is on ${theirGh.map(whoseGh).join(', ')}, so its process runs as ${this.personName(runsGh)}`;
   }
 
   /**

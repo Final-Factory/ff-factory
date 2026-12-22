@@ -574,6 +574,8 @@ export interface MachineHooks {
   accountOf?: (sessionId: string) => string | undefined;
   /** Whose own Claude tokens that spec gives (w1076), absent for the machine's account: kept as SessionInfo.ranFor. */
   personOf?: (sessionId: string) => string | undefined;
+  /** Whose GitHub token and commit identity that spec gives (w10192): kept as SessionInfo.ranGithubFor. */
+  githubPersonOf?: (sessionId: string) => string | undefined;
   /**
    * w8703: the model a worker's NEW process starts on when it is not the one its record names (its person's default
    * model, Agents.modelPlan), with the words for the log; undefined: it starts on its own. Never asked for a live process.
@@ -2977,6 +2979,12 @@ export class MachineManager {
     if (ranFor !== s.info.ranFor) {
       if (ranFor) s.info.ranFor = ranFor;
       else delete s.info.ranFor;
+      this.touch(s);
+    }
+    const ranGithubFor = s.live ? s.info.ranGithubFor : this.hooks.githubPersonOf?.(s.info.id);
+    if (ranGithubFor !== s.info.ranGithubFor) {
+      if (ranGithubFor) s.info.ranGithubFor = ranGithubFor;
+      else delete s.info.ranGithubFor;
       this.touch(s);
     }
     // The FF Factory code a new process starts on (w1166): its daemon's commit. One that ran other code before hears so
