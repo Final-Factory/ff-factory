@@ -6590,13 +6590,73 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
+   * w10234: open requests and PR numbers that fix a failure on trunk in `repo`:
+   * - any open red-trunk request (master-batch, frantic red-main/red-master tracker, or active trunk-red hold's fixRequest)
+   * - AND every request or PR that such a red-trunk request waits on (e.g. w10141 waiting on w10227 / ffu#3050 and w10236 / ffu#3057),
+   *   transitively, whatever test a hold is about.
+   */
+  private openRedMainFixes(repo: string): { requestIds: Set<string>; prs: Set<number> } {
+    const r = repo.toLowerCase();
+    const requestIds = new Set<string>();
+    const prs = new Set<number>();
+    for (const n of this.pendingReverts?.(repo) ?? []) prs.add(n);
+    const activeRed = this.allCiHolds().filter(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r);
+    const activeFixReqs = new Set(activeRed.map(({ h }) => h.trunk?.fixRequest).filter((x): x is string => !!x));
+    for (const { h } of activeRed) if (h.trunk?.fixPr) prs.add(h.trunk.fixPr);
+    const repoMatches = (w: WorkItem) => {
+      if (w.repo) return w.repo.toLowerCase() === r;
+      // Without w.repo, check if its gates or PRs reference another repo exclusively; if any matches r or none set, allow.
+      const refs = [...gatesOf(w).map((g) => (g.ref ? repoOfRef(g.ref) : undefined)), ...(w.prs ?? []).map((p) => p.repo.toLowerCase())].filter((x): x is string => !!x);
+      return refs.length === 0 || refs.includes(r);
+    };
+    const isRedTrunkTracker = (w: WorkItem): boolean => {
+      if (workClosed(w) || !repoMatches(w)) return false;
+      if (activeFixReqs.has(w.id)) return true;
+      if (w.source?.kind === 'master-batch' && w.source.masterBatch?.kind !== 'hung' && w.source.masterBatch?.kind !== 'gate-miss') return true;
+      const title = (w.title ?? '').toLowerCase();
+      if (w.priority === 'frantic' && (title.includes(`[${FIX_MARK}]`) || /\b(red\s+(main|master)|main\s+red|master\s+red|broken\s+(main|master)|fix\s+(red\s+)?(main|master)|main\s+is\s+red|master\s+is\s+red|main\s+batch|master\s+batch)\b/i.test(title))) return true;
+      if ((w.keys ?? []).some((k) => k.startsWith('trunk-break:') || k.startsWith('master-batch:'))) return true;
+      return false;
+    };
+    const queue: WorkItem[] = [];
+    const seen = new Set<string>();
+    const addWork = (w: WorkItem) => {
+      if (seen.has(w.id)) return;
+      seen.add(w.id);
+      requestIds.add(w.id);
+      queue.push(w);
+    };
+    for (const w of this.store.work.values()) if (isRedTrunkTracker(w)) addWork(w);
+    // Walk up to 3 hops of `request` / `pr` / `ci` gates that a red-trunk request waits on.
+    for (let depth = 0; depth < 3 && queue.length; depth++) {
+      const batch = queue.splice(0, queue.length);
+      for (const w of batch) {
+        for (const p of w.prs ?? []) if (p.repo.toLowerCase() === r) prs.add(p.number);
+        for (const g of gatesOf(w)) {
+          if ((g.kind === 'ci' || g.kind === 'pr') && g.ref && repoOfRef(g.ref) === r) {
+            const n = numOfRef(g.ref);
+            if (n !== undefined) prs.add(n);
+          } else if (g.kind === 'request' && g.ref) {
+            const target = this.store.work.get(g.ref);
+            if (target && !workClosed(target)) addWork(target);
+          }
+        }
+      }
+    }
+    return { requestIds, prs };
+  }
+
+  /**
    * w10234: whether `w` (and optionally its PR `pr` / branch `headRef` in `repo`) is fixing a broken trunk (red main / master).
-   * Safe signals: automatic or manual revert branch (`revert-<n>-<head>`), pending BatchReverts PR, linked to an active
-   * trunk-red hold (`fixRequest` / `fixPr` / matching test or file in title), frantic master-batch fix, or frantic `[fixes-trunk]`.
+   * Safe signals: automatic or manual revert branch (`revert-<n>-<head>`), pending BatchReverts PR, open red-main request or
+   * any request/PR it waits on (e.g. w10141 -> w10227 / ffu#3050), linked to an active trunk-red hold, or frantic `[fixes-trunk]`.
    */
   isTrunkFixWork(w: WorkItem, repo: string, pr?: number, headRef?: string): boolean {
     if (isRevertBranch(headRef)) return true;
     if (pr !== undefined && (this.pendingReverts?.(repo) ?? []).includes(pr)) return true;
+    const { requestIds, prs } = this.openRedMainFixes(repo);
+    if (requestIds.has(w.id)) return true;
+    if (pr !== undefined && prs.has(pr)) return true;
     const r = repo.toLowerCase();
     const red = this.allCiHolds().find(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r)?.h;
     if (red?.trunk) {
@@ -6614,10 +6674,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return false;
   }
 
-  /** w10234: PR numbers linked to a trunk-red hold's fix request (so TrunkWatch lets them run and watches them merge). */
-  trunkFixPrs(h: CiHold): number[] {
-    const out: number[] = [];
-    if (h.trunk?.fixPr) out.push(h.trunk.fixPr);
+  /** w10234: PR numbers linked specifically to this hold's own fixRequest/fixPr (watched for merge to clear this hold). */
+  holdFixPrs(h: CiHold): number[] {
+    const out = new Set<number>();
+    if (h.trunk?.fixPr) out.add(h.trunk.fixPr);
     if (h.trunk?.fixRequest) {
       const w = this.store.work.get(h.trunk.fixRequest);
       if (w) {
@@ -6625,15 +6685,21 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         for (const g of gatesOf(w)) {
           if ((g.kind === 'ci' || g.kind === 'pr') && g.ref && repoOfRef(g.ref) === r) {
             const n = numOfRef(g.ref);
-            if (n !== undefined) out.push(n);
+            if (n !== undefined) out.add(n);
           }
         }
         for (const p of w.prs ?? []) {
-          if (p.repo.toLowerCase() === r) out.push(p.number);
+          if (p.repo.toLowerCase() === r) out.add(p.number);
         }
       }
     }
-    return [...new Set(out)];
+    return [...out];
+  }
+
+  /** w10234: PR numbers linked to a trunk-red hold's fix request OR any open red-main fix in `h.repo` (never cancelled/held). */
+  trunkFixPrs(h: CiHold): number[] {
+    const out = new Set<number>([...this.openRedMainFixes(h.repo).prs, ...this.holdFixPrs(h)]);
+    return [...out];
   }
 
   /**
@@ -6650,7 +6716,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const repoShort = c.repo.split('/')[1]?.toLowerCase() ?? c.repo.toLowerCase();
     const { shortName: needleTest, modName: needleMod } = testNameNeedles(brk.test);
     const needleFile = brk.file?.toLowerCase() ?? '';
-    const open = [...this.store.work.values()].filter((w) => !workClosed(w));
+    const open = [...this.store.work.values()].filter((w) => !workClosed(w) && (!w.repo || w.repo.toLowerCase() === c.repo.toLowerCase()));
     const existing = open.find((w) => {
       const hay = `${w.title}\n${w.brief}`.toLowerCase();
       if (!hay.includes(repoShort) && !hay.includes(c.repo.toLowerCase())) return false;
@@ -6777,13 +6843,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const now = this.now().toISOString();
     const held: string[] = [];
     const told: string[] = [];
+    const trunkFixPrSet = h.kind === 'trunk-red' ? new Set(this.trunkFixPrs(h)) : undefined;
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked' || !w.blocked) continue;
       // The request the hold serves runs its own CI (its PRs are the ones going first; a stand-in gate on them would park it).
       if (w.id === holderOf(h)) continue;
+      // w10234: a trunk-red hold never holds a request fixing a failure on trunk (or its PRs), whatever test the hold is about.
+      if (h.kind === 'trunk-red' && this.isTrunkFixWork(w, h.repo)) continue;
       // One kept by another hold (one still giving its waits back, or of another repo) is left to it: one record a request.
       if (w.ciHeld && w.ciHeld.hold !== h.id) continue;
       const gates = gatesOf(w);
+      if (h.kind === 'trunk-red' && gates.some((g) => g.kind === 'ci' && (isRevertBranch(g.mergeOnGreen?.headRef) || (g.ref && trunkFixPrSet?.has(numOfRef(g.ref) ?? -1))))) continue;
       // A worker's waits are set aside only when its whole wait is CI in the repo, every one caught (`only`): a stand-in beside
       // another gate of the same worker would keep that gate's clearing (a failure) from waking it. One that waits on more is
       // woken as ever, and told of the hold (heldNote); so is one whose CI already failed on another gate (failedBeside).

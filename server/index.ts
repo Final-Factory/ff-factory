@@ -43,7 +43,7 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
-import { TestHistory, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, type QueryArgs } from './testHistory.ts';
+import { TestHistory, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, recentTestPasses, type QueryArgs } from './testHistory.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
@@ -1590,6 +1590,8 @@ const githubStatus = new GithubStatus();
 // w9702: the CI priority queue (server/ciQueue.ts), read and acted on with the portal's token; ci_hold lists it.
 const ciQueue = new CiQueueWatch({ ledger: agents.orchestrators, gh: (repo) => ghRunner(undefined, `w9702 CI queue on ${repo}`) });
 agents.orchestrators.ciQueueListing = () => ciQueue.listing();
+// w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.
+if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
@@ -1598,6 +1600,8 @@ const blockerWatch = new BlockerWatch({
     ledger: agents.orchestrators,
     gh: (repo) => ghRunner(undefined, `w9701 trunk hold on ${repo}`),
     testFailures: (repo, since) => recentPrGateTestFailures(testHistory, repo, since),
+    testPasses: (repo, test, since) => recentTestPasses(testHistory, repo, test, since),
+    testBreakSince: store.settings.trunkTestWatchSince,
   }),
   // w9702: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.
   ciQueue,

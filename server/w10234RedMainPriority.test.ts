@@ -10,7 +10,7 @@ import { CiQueueWatch } from './ciQueueWatch.ts';
 import { detectTestBreak, isFix, isRevertBranch, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkWhy, type TestFailure } from './trunkHold.ts';
 import { TrunkWatch } from './trunkWatch.ts';
 import { REPO_CI } from './repoCi.ts';
-import { extractRepoFileFromFailure, recentPrGateTestFailures, TestHistory } from './testHistory.ts';
+import { extractRepoFileFromFailure, recentPrGateTestFailures, recentTestPasses, TestHistory } from './testHistory.ts';
 import { BlockerWatch } from './blockerWatch.ts';
 import { BatchReverts } from './batchRevert.ts';
 import { culpritDraft, noResultsDraft, unbisectedDraft, type BatchRun, type BatchVerdict } from './masterBatch.ts';
@@ -519,4 +519,308 @@ test('w10234 FF1 (2b & 3): red master batch with no culprit or conflicting rever
   assert.equal(filed.repo, ff1.repo);
   assert.equal(filed.needs, 'game');
   assert.ok(ops.some((m) => m.includes(`Filed frantic fix ${filed.id}`)));
+});
+
+test('w10234 replay 2026-12-22 21:28Z: zero false holds on pre-deploy, pre-fix, or already-passing tests (plus SQLite recentTestPasses)', async (t) => {
+  const testName = 'ffu-ui/no_battle_zones::no_player_facing_crate_names_or_reads_a_battle_zone';
+  const msg = '/opt/actions-runner/_work/ffu/ffu/crates/ffu-client/src/route.rs:624: .zones()';
+  const now = Date.parse('2026-12-22T21:28:31Z');
+  // Recorded 2026-12-22 failures (all created BEFORE ffu#3045 merged at 20:30:16Z, though finished up to 21:00:31Z).
+  const runCreated: Record<number, string> = {
+    51158207386: '2026-12-22T20:10:47Z', // #3043
+    51158686879: '2026-12-22T20:13:01Z', // #3032
+    51159827646: '2026-12-22T20:18:22Z', // #3054
+    51163734198: '2026-12-22T20:36:53Z', // #3051 (pass)
+    51163897937: '2026-12-22T20:37:41Z', // #3057 (pass)
+    51166604484: '2026-12-22T20:50:46Z', // #3050 (pass)
+  };
+
+  // Verify SQLite TestHistory.recentTestPasses returns the 3 passing PR gates after 20:30Z.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10234-replay-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const th = new TestHistory({ dataDir: dir });
+  t.after(() => th.close());
+  for (const [ciRun, pr, branch, sha, started, finished, outcome] of [
+    [51158207386, 3043, 'w10224-ship-park-queue-races', '5f918f9f', '2026-12-22T20:34:22Z', '2026-12-22T20:37:23Z', 'fail'],
+    [51159827646, 3054, 'w10210-broken-pipe', '638e3f19', '2026-12-22T20:44:11Z', '2026-12-22T20:49:06Z', 'fail'],
+    [51158686879, 3032, 'feat/w10174-community-credits-links', '0f7fb830', '2026-12-22T20:57:08Z', '2026-12-22T21:00:31Z', 'fail'],
+    [51163734198, 3051, 'w10211-guardian-beam-building', '7098f2b4', '2026-12-22T21:00:34Z', '2026-12-22T21:04:52Z', 'pass'],
+    [51163897937, 3057, 'w10236-ru-research-requires-overflow', '4b658a20', '2026-12-22T21:06:57Z', '2026-12-22T21:10:13Z', 'pass'],
+    [51166604484, 3050, 'fix/w10227-win-hot-reload', 'b62df58a', '2026-12-22T21:11:34Z', '2026-12-22T21:12:26Z', 'pass'],
+  ] as const) {
+    th.addRun(
+      { source: 'pr-gate', key: `gh:${ciRun}:a`, repo: ffu.repo, ciRun, pr, branch, sha, started, finished },
+      [{ name: testName, outcome, ms: 500, ...(outcome === 'fail' ? { message: msg } : {}) }],
+    );
+  }
+  const dbPasses = await recentTestPasses(th, ffu.repo, testName, '2026-12-22T19:28:00Z');
+  assert.equal(dbPasses.length, 3);
+
+  const mkGh = (includeFileCommit: boolean) => async (_cmd: string, args: string[]) => {
+    const joined = args.join(' ');
+    if (joined.includes('/actions/workflows/ci.yml/runs')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [] }), stderr: '' };
+    if (joined.includes('/actions/runs?status=')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [] }), stderr: '' };
+    const runMatch = /\/actions\/runs\/(\d+)/.exec(joined);
+    if (runMatch) return { code: 0, stdout: JSON.stringify({ created_at: runCreated[Number(runMatch[1])] }), stderr: '' };
+    if (joined.includes('/commits/main')) return { code: 0, stdout: JSON.stringify({ sha: 'c634b351cae4d17a5444f31e98cdbb123c9e67f5' }), stderr: '' };
+    if (joined.includes('/commits?')) {
+      return {
+        code: 0,
+        stdout: JSON.stringify(includeFileCommit ? { sha: 'c634b351cae4d17a5444f31e98cdbb123c9e67f5', date: '2026-12-22T20:30:16Z' } : null),
+        stderr: '',
+      };
+    }
+    return { code: 0, stdout: '{}', stderr: '' };
+  };
+
+  // Case (a): deploy floor (21:27:56Z) ignores all pre-deploy failures -> 0 false holds.
+  {
+    const { o: orch } = setup(t);
+    const watch = new TrunkWatch({
+      ledger: orch,
+      gh: () => mkGh(false) as any,
+      now: () => now,
+      repos: [ffu],
+      log: () => {},
+      testFailures: (repo, since) => recentPrGateTestFailures(th, repo, since),
+      testPasses: (repo, test, since) => recentTestPasses(th, repo, test, since),
+      testBreakSince: '2026-12-22T21:27:56Z',
+    });
+    await watch.look(ffu);
+    assert.equal(orch.allCiHolds().filter(({ h }) => !h.cleared).length, 0, 'deploy floor must prevent false hold');
+  }
+
+  // Case (b): even with deploy floor before the incident (19:00Z), latestFileCommit (20:30:16Z) drops all 3 pre-fix runs -> 0 false holds.
+  {
+    const { o: orch } = setup(t);
+    const watch = new TrunkWatch({
+      ledger: orch,
+      gh: () => mkGh(true) as any,
+      now: () => now,
+      repos: [ffu],
+      log: () => {},
+      testFailures: (repo, since) => recentPrGateTestFailures(th, repo, since),
+      testPasses: () => [],
+      testBreakSince: '2026-12-22T19:00:00Z',
+    });
+    await watch.look(ffu);
+    assert.equal(orch.allCiHolds().filter(({ h }) => !h.cleared).length, 0, 'pre-fix runs must be ignored once main changed the broken file');
+  }
+
+  // Case (c): even when no file commit is known, 3 passing PR gates after the newest failing run suppress the false hold -> 0 false holds.
+  {
+    const { o: orch } = setup(t);
+    const watch = new TrunkWatch({
+      ledger: orch,
+      gh: () => mkGh(false) as any,
+      now: () => now,
+      repos: [ffu],
+      log: () => {},
+      testFailures: (repo, since) => recentPrGateTestFailures(th, repo, since),
+      testPasses: (repo, test, since) => recentTestPasses(th, repo, test, since),
+      testBreakSince: '2026-12-22T19:00:00Z',
+    });
+    await watch.look(ffu);
+    assert.equal(orch.allCiHolds().filter(({ h }) => !h.cleared).length, 0, 'passing PR gates on main must suppress false hold');
+  }
+});
+
+test('w10234: open red-main tracker (w10141) exempts its waited-on fix requests & PRs (w10227/#3050, w10236/#3057) from cancel & hold on any test', async (t) => {
+  const { store, o: orch } = setup(t);
+  const now = Date.parse('2026-12-22T21:29:00Z');
+  const mkWork = (id: string, partial: Partial<WorkItem>): WorkItem => ({
+    id,
+    title: id,
+    brief: id,
+    priority: 'normal',
+    keys: [],
+    requestedBy: { userId: 'lothsahn', displayName: 'lothsahn' },
+    requesters: [{ userId: 'lothsahn', displayName: 'lothsahn' }],
+    humanAsked: false,
+    status: 'blocked',
+    createdAt: '2026-12-22T20:00:00Z',
+    updatedAt: '2026-12-22T21:00:00Z',
+    sessionIds: [],
+    overlaps: [],
+    asks: 0,
+    log: [],
+    ...partial,
+  });
+
+  // w10141 tracks red main and waits on w10227 (ffu#3050) and w10236 (ffu#3057).
+  const w10141 = mkWork('w10141', {
+    title: 'FFU red main: get batch green',
+    priority: 'frantic',
+    repo: ffu.repo,
+    blocked: { kind: 'request', ref: 'w10227', at: '2026-12-22T21:00:00Z', by: 'o1', what: 'fix 1' },
+    alsoBlocked: [{ kind: 'request', ref: 'w10236', at: '2026-12-22T21:00:00Z', by: 'o1', what: 'fix 2' }],
+  });
+  const w10227 = mkWork('w10227', {
+    title: 'fix Windows hot-reload test',
+    priority: 'frantic',
+    repo: ffu.repo,
+    blocked: { kind: 'ci', ref: 'Final-Factory/ffu#3050', head: 'a'.repeat(40), at: '2026-12-22T21:10:00Z', by: 's1', what: 'CI' },
+  });
+  const w10236 = mkWork('w10236', {
+    title: 'fix ru research requires overflow',
+    priority: 'frantic',
+    repo: ffu.repo,
+    blocked: { kind: 'ci', ref: 'Final-Factory/ffu#3057', head: 'b'.repeat(40), at: '2026-12-22T21:10:00Z', by: 's2', what: 'CI' },
+  });
+  const w10999 = mkWork('w10999', {
+    title: 'unrelated feature',
+    priority: 'normal',
+    repo: ffu.repo,
+    blocked: { kind: 'ci', ref: 'Final-Factory/ffu#3099', head: 'c'.repeat(40), at: '2026-12-22T21:10:00Z', by: 's3', what: 'CI' },
+  });
+  for (const w of [w10141, w10227, w10236, w10999]) store.putWork(w);
+
+  // Active hold is about a completely different test (no_battle_zones).
+  const hold: CiHold = {
+    id: 'ffu-trunk-9',
+    repo: ffu.repo,
+    prs: [],
+    by: 'FF Factory',
+    why: 'main has a broken test: no_battle_zones',
+    at: '2026-12-22T21:28:00Z',
+    kind: 'trunk-red',
+    trunk: {
+      kind: 'test',
+      test: 'ffu-ui/no_battle_zones::x',
+      key: 'test:ffu-ui/no_battle_zones::x',
+      file: 'crates/ffu-client/src/route.rs',
+      since: '2026-12-22T21:00:00Z',
+      latestFailAt: '2026-12-22T21:25:00Z',
+      error: 'fail',
+      bases: ['1111111111'],
+      runs: [1, 2, 3],
+      branches: ['b1', 'b2', 'b3'],
+      fixRequest: 'w10888',
+    },
+  };
+  orch.putRepoCiHold(hold);
+
+  assert.equal(orch.isTrunkFixWork(w10227, ffu.repo, 3050), true);
+  assert.equal(orch.isTrunkFixWork(w10236, ffu.repo, 3057), true);
+  assert.equal(orch.isTrunkFixWork(w10999, ffu.repo, 3099), false);
+  assert.ok(orch.trunkFixPrs(hold).includes(3050));
+  assert.ok(orch.trunkFixPrs(hold).includes(3057));
+  // holdFixPrs only includes w10888's PRs, NOT #3050/#3057 (merging #3050 fixes a different failure, not this hold's test).
+  assert.equal(orch.holdFixPrs(hold).includes(3050), false);
+
+  // applyCiHold must hold w10999 and NEVER hold w10227 or w10236.
+  const applied = orch.applyCiHold(hold);
+  assert.deepEqual(applied.held, ['w10999']);
+  assert.equal(store.work.get('w10227')?.ciHeld, undefined);
+  assert.equal(store.work.get('w10236')?.ciHeld, undefined);
+
+  // TrunkWatch.cancel must cancel #3099 and NEVER cancel #3050 or #3057.
+  const cancelled: number[] = [];
+  const gh = async (_cmd: string, args: string[]) => {
+    const joined = args.join(' ');
+    if (joined.includes('/actions/workflows/ci.yml/runs')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [] }), stderr: '' };
+    if (joined.includes('/actions/runs?status=')) {
+      const runs = [
+        { id: 801, path: '.github/workflows/ci.yml', event: 'pull_request', status: 'queued', head_branch: 'fix/w10227', head_sha: 'a'.repeat(40), created_at: '2026-12-22T21:20:00Z', pull_requests: [{ number: 3050 }] },
+        { id: 802, path: '.github/workflows/ci.yml', event: 'pull_request', status: 'queued', head_branch: 'w10236-fix', head_sha: 'b'.repeat(40), created_at: '2026-12-22T21:20:00Z', pull_requests: [{ number: 3057 }] },
+        { id: 803, path: '.github/workflows/ci.yml', event: 'pull_request', status: 'queued', head_branch: 'feat-other', head_sha: 'c'.repeat(40), created_at: '2026-12-22T21:20:00Z', pull_requests: [{ number: 3099 }] },
+      ];
+      return { code: 0, stdout: JSON.stringify({ workflow_runs: joined.includes('status=queued') ? runs : [] }), stderr: '' };
+    }
+    if (joined.includes('/cancel')) {
+      const m = /runs\/(\d+)\/cancel/.exec(joined);
+      if (m) cancelled.push(Number(m[1]));
+      return { code: 0, stdout: '{}', stderr: '' };
+    }
+    if (joined.includes('/commits/main')) return { code: 0, stdout: JSON.stringify({ sha: '1111111111' }), stderr: '' };
+    if (joined.includes('/commits?')) return { code: 0, stdout: 'null', stderr: '' };
+    if (joined.includes('pr view 3099')) return { code: 0, stdout: JSON.stringify({ files: [{ path: 'crates/ffu-sim/src/x.rs' }], labels: [], title: 'unrelated' }), stderr: '' };
+    return { code: 0, stdout: '{}', stderr: '' };
+  };
+  const watch = new TrunkWatch({ ledger: orch, gh: () => gh as any, now: () => now, repos: [ffu], log: () => {} });
+  await watch.look(ffu);
+  assert.deepEqual(cancelled, [803]);
+});
+
+test('w10234: active test-break hold clears when main passes the test or fix merged before the hold was set', async (t) => {
+  const testName = 'ffu-ui/no_battle_zones::no_player_facing_crate_names_or_reads_a_battle_zone';
+  const now = Date.parse('2026-12-22T21:30:00Z');
+
+  // (a) Fix merged at 20:30:16Z (BEFORE hold set at 21:28Z, AFTER failing runs at 20:18:22Z) -> clears via fileFixedOnTrunk.
+  {
+    const { o: orch } = setup(t);
+    orch.putRepoCiHold({
+      id: 'ffu-trunk-3',
+      repo: ffu.repo,
+      prs: [],
+      by: 'FF Factory',
+      why: 'main has a broken test',
+      at: '2026-12-22T21:28:31Z',
+      kind: 'trunk-red',
+      trunk: {
+        kind: 'test',
+        test: testName,
+        key: `test:${testName}`,
+        file: 'crates/ffu-client/src/route.rs',
+        since: '2026-12-22T20:10:47Z',
+        latestFailAt: '2026-12-22T20:18:22Z',
+        error: 'fail',
+        bases: [],
+        runs: [51158207386, 51158686879, 51159827646],
+        branches: ['b1', 'b2', 'b3'],
+      },
+    });
+    const gh = async (_cmd: string, args: string[]) => {
+      const joined = args.join(' ');
+      if (joined.includes('/actions/workflows/ci.yml/runs')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [] }), stderr: '' };
+      if (joined.includes('/commits/main')) return { code: 0, stdout: JSON.stringify({ sha: 'c634b351cae4d17a5444f31e98cdbb123c9e67f5' }), stderr: '' };
+      if (joined.includes('/commits?')) return { code: 0, stdout: JSON.stringify({ sha: 'c634b351cae4d17a5444f31e98cdbb123c9e67f5', date: '2026-12-22T20:30:16Z' }), stderr: '' };
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    const watch = new TrunkWatch({ ledger: orch, gh: () => gh as any, now: () => now, repos: [ffu], log: () => {} });
+    await watch.look(ffu);
+    assert.equal(orch.allCiHolds().filter(({ h }) => !h.cleared).length, 0);
+  }
+
+  // (b) Even with no file on the break, main's tip passing the test (master-batch run at tip) clears the hold immediately.
+  {
+    const { o: orch } = setup(t);
+    orch.putRepoCiHold({
+      id: 'ffu-trunk-4',
+      repo: ffu.repo,
+      prs: [],
+      by: 'FF Factory',
+      why: 'main has a broken test',
+      at: '2026-12-22T21:28:31Z',
+      kind: 'trunk-red',
+      trunk: {
+        kind: 'test',
+        test: testName,
+        key: `test:${testName}`,
+        file: '',
+        since: '2026-12-22T20:10:47Z',
+        latestFailAt: '2026-12-22T20:18:22Z',
+        error: 'fail',
+        bases: [],
+        runs: [51158207386, 51158686879, 51159827646],
+        branches: ['b1', 'b2', 'b3'],
+      },
+    });
+    const gh = async (_cmd: string, args: string[]) => {
+      const joined = args.join(' ');
+      if (joined.includes('/actions/workflows/ci.yml/runs')) return { code: 0, stdout: JSON.stringify({ workflow_runs: [] }), stderr: '' };
+      if (joined.includes('/commits/main')) return { code: 0, stdout: JSON.stringify({ sha: 'c634b351cae4d17a5444f31e98cdbb123c9e67f5' }), stderr: '' };
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    const watch = new TrunkWatch({
+      ledger: orch,
+      gh: () => gh as any,
+      now: () => now,
+      repos: [ffu],
+      log: () => {},
+      testPasses: () => [{ run: 99999, source: 'master-batch', branch: 'main', at: '2026-12-22T21:05:00Z', test: testName, head: 'c634b351cae4d17a5444f31e98cdbb123c9e67f5' }],
+    });
+    await watch.look(ffu);
+    assert.equal(orch.allCiHolds().filter(({ h }) => !h.cleared).length, 0);
+  }
 });

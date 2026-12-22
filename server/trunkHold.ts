@@ -37,6 +37,8 @@ export interface TestFailure {
   pr?: number;
   /** When the run finished (ISO). */
   at: string;
+  /** When the run started (ISO), if recorded. */
+  started?: string;
   /** Full test name, e.g. "ffu-ui/no_battle_zones::no_player_facing_crate_names_or_reads_a_battle_zone". */
   test: string;
   /** Optional repo-relative source file named in the failure message (forward slashes). */
@@ -46,6 +48,21 @@ export interface TestFailure {
   /** Trunk base sha if recorded. */
   base?: string;
   /** PR head sha if recorded. */
+  head?: string;
+}
+
+/** w10234: one passing test run (master-batch or pr-gate) from test_history. */
+export interface TestPass {
+  run: number;
+  source: 'pr-gate' | 'master-batch';
+  branch: string;
+  pr?: number;
+  /** When the run finished (ISO). */
+  at: string;
+  /** When the run started (ISO), if recorded. */
+  started?: string;
+  test: string;
+  base?: string;
   head?: string;
 }
 
@@ -168,12 +185,53 @@ export function detectTestBreak(fails: readonly TestFailure[], o: { since?: stri
     key: `test:${s[0].test}`,
     file,
     since: s[0].at,
+    latestFailAt: s[s.length - 1].at,
     error: clip(s[0].error || s[0].test, 300),
     bases: [...new Set(s.map((f) => f.base).filter((b): b is string => !!b))],
     runs: [...new Set(s.map((f) => f.run))],
     branches: [...new Set(s.map((f) => f.branch))],
     heads: [...new Set(s.map((f) => f.head).filter((h): h is string => !!h))],
   };
+}
+
+function sameSha(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x.length >= 7 && y.length >= 7 && (x.startsWith(y) || y.startsWith(x));
+}
+
+/**
+ * w10234: whether `passes` prove the test passes at the trunk's tip (after `afterMs`):
+ * - a trunk run (`master-batch` or `branch === trunk`) at `tip` or after `afterMs`, OR
+ * - at least 2 distinct unrelated PR branches passing in `pr-gate` runs created/started after `afterMs`
+ *   (requiring 2 distinct branches ensures a single unmerged fix PR passing on its own branch does not suppress a real hold).
+ */
+export function testPassesAtTrunk(
+  passes: readonly TestPass[],
+  o: { trunk: string; tip?: string; afterMs: number; runCreated?: ReadonlyMap<number, string> },
+): { source: string; run?: number; sha?: string; branches?: number } | undefined {
+  const passMs = (p: TestPass) => Date.parse(o.runCreated?.get(p.run) ?? p.started ?? p.at) || 0;
+  for (const p of passes) {
+    const isTrunk = p.source === 'master-batch' || p.branch === o.trunk;
+    if (!isTrunk) continue;
+    if ((o.tip && sameSha(p.head, o.tip)) || passMs(p) > o.afterMs) {
+      return { source: p.source, run: p.run, ...(p.head ? { sha: p.head } : {}) };
+    }
+  }
+  const prBranches = new Set<string>();
+  let newestRun: number | undefined;
+  for (const p of passes) {
+    if (p.source !== 'pr-gate' || !p.branch || p.branch === o.trunk) continue;
+    if (passMs(p) > o.afterMs) {
+      prBranches.add(p.branch);
+      if (newestRun === undefined) newestRun = p.run;
+    }
+  }
+  if (prBranches.size >= 2) {
+    return { source: 'pr-gate', ...(newestRun !== undefined ? { run: newestRun } : {}), branches: prBranches.size };
+  }
+  return undefined;
 }
 
 /** A failure on the hold's break read while it holds, added to its record (its head then never wakes a worker). */
@@ -217,6 +275,10 @@ export interface TrunkFacts {
   built?: Pick<ActionsRun, 'id' | 'created_at' | 'head_sha' | 'path'>;
   /** w10234: the fix PR for a trunk-red hold merged onto the trunk. */
   fixMerged?: { pr: number; sha?: string };
+  /** w10234: the broken test now passes at trunk's tip (trunk run or >= 2 newer PR gates). */
+  testPassedOnTrunk?: { source: string; run?: number; sha?: string; branches?: number };
+  /** w10234: trunk changed the broken file after the failing runs (even if merged before the hold was set). */
+  fileFixedOnTrunk?: { file: string; sha: string; date: string };
 }
 
 /** Why a trunk-red or mass-merge hold clears now, or undefined while it holds. (A 'prs' hold clears by ciHoldClears.) */
@@ -237,6 +299,13 @@ export function trunkHoldClears(h: CiHold, f: TrunkFacts, holderOpen = true): st
   if (h.kind !== 'trunk-red' || !h.trunk) return undefined;
   if (age >= TRUNK_HOLD_MAX_MS) return `it lapsed after ${Math.round(age / 3600_000)} h (FF Factory never holds a repo's PR checks longer on its own reading)`;
   if (f.fixMerged) return `the fix pull request #${f.fixMerged.pr} merged into ${c}${f.fixMerged.sha ? ` (${f.fixMerged.sha.slice(0, 10)})` : ''}`;
+  if (f.testPassedOnTrunk) {
+    const how = f.testPassedOnTrunk.branches
+      ? `${f.testPassedOnTrunk.branches} PR gates after the break`
+      : `${f.testPassedOnTrunk.source} run ${f.testPassedOnTrunk.run ?? '?'}${f.testPassedOnTrunk.sha ? ` at ${f.testPassedOnTrunk.sha.slice(0, 10)}` : ''}`;
+    return `${c} passes ${h.trunk.test ?? h.trunk.key} (${how})`;
+  }
+  if (f.fileFixedOnTrunk) return `${c} changed ${f.fileFixedOnTrunk.file} at ${f.fileFixedOnTrunk.sha.slice(0, 10)} (${f.fileFixedOnTrunk.date}) after the failing runs: the fix is already on ${c}`;
   if (h.trunk.file && f.changedSinceBase?.includes(h.trunk.file)) return `${c} changed ${h.trunk.file} since the break${f.tip ? ` (now at ${f.tip.slice(0, 10)})` : ''}: the fix is in, or a revert`;
   const since = Date.parse(h.at) || 0;
   const green = (f.trunkRuns ?? []).find((r) => (Date.parse(r.created_at ?? '') || 0) >= since && r.conclusion === 'success');
