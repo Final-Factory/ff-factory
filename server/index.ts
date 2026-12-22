@@ -47,6 +47,7 @@ import { TestHistory, FFU_REPO, repoNamed, localRunKey, localRunTags, parseLocal
 import { buildScoreboard, deriveMainBreaks } from './ciMetrics.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
+import { CiMetricsDailyJob } from './ciMetricsDaily.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
 import { moveOne, runPortalLedgerMigration } from './w8945PortalLedger.ts';
@@ -1792,6 +1793,8 @@ const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, l
 if (!projectFeatureSkips('CI test history')) testHistoryCi.start();
 const ciMetricsCollector = new CiMetricsCollector({ cfg, history: testHistory, store, identity, log: (line) => console.log(line) });
 if (!projectFeatureSkips('CI metrics collector')) ciMetricsCollector.start();
+const ciMetricsDaily = new CiMetricsDailyJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, spend, log: (line) => console.log(line) });
+if (!projectFeatureSkips('CI metrics daily check')) ciMetricsDaily.start();
 const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) });
 if (!projectFeatureSkips('gate tuning')) gateTuning.start();
 
@@ -4655,6 +4658,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   batchReverts.close();
   testHistoryCi.close();
   ciMetricsCollector.close();
+  ciMetricsDaily.close();
   gateTuning.close();
   agents.rollout.close();
   // w9264: close open page sockets with 1012 (Service Restart) so browsers reset backoff and reconnect fast after deploy.
