@@ -105,6 +105,14 @@ per rolling 24 hours; operators are not capped.
 
 ## Crash and desync intake
 
+Two games send reports to one receiver, and FFBox tells them apart from the upload's route, never from a report's text:
+Final Factory (FF1), whose client names no game, and Final Factory Universe (FFU), which sends `X-FF-Game: ffu`. One that
+names no known game, or contradicts itself, is kept apart and flagged as `unknown`. The rules, with the action for each game
+and kind, are in ffbox `docs/reports.md`; what FF Factory does with a report FFBox hands over (since w10217 the plan for
+every kind, switched on per game and kind by FFBox's `intake.ledger`) is
+[docs/intake.md, "Reports handed over by FFBox"](intake.md#reports-handed-over-by-ffbox). The automatic diagnosis below is
+for the kinds not handed over, and the fallback when FF Factory cannot take one.
+
 The game uploads a report only when the player opted in (game repo
 `Assets/Scripts/Diagnostics/FFIntakeClient.cs`). `ffintake` has no login, since a crashed game
 cannot sign in. It is built so a hostile upload is cheap to survive: size caps, per-sender and
@@ -160,7 +168,9 @@ queries do it (wire: [the contract](ffbox-connector-contract.md#read-only-querie
   `kind`, `version`, `platform`, `signature` (a piece of the coarse signature, `desync:0.50.0:belts+power` or
   `crash:0.50.0`, or of a diagnosis's crash signature) and `session` (a desync's session guid, group or correlation id).
   Each report comes with its id, kind, side, version, platform, size, SHA-256, pairing, signatures, the FFBox
-  conversation that diagnosed it, and the files inside the zip.
+  conversation that diagnosed it, what became of handing it to FF Factory, and the files inside the zip. `game` (`ff`, `ffu`
+  or `unknown`) picks one game here and in `show: "intake"` and `"signatures"`; without it both games are listed, each
+  under its name (w10217).
 - **Fetch one**: a worker's `fetch_ffbox_report {id, file?}` puts the zip and `<id>.manifest.json` (or the one file
   inside the zip it names) in its `Inbox/`, on this host or any machine. An orchestrator's `ffbox_activity`
   `show: "report"` with `report` (and `file`) stores them as attachments and answers their ids, to pass to a worker

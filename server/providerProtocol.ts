@@ -126,6 +126,8 @@ export const ProviderConversationSchema = z.object({
 export const ProviderIntakeSchema = z.object({
   reportId: z.string().regex(/^\d{8}T\d{6}Z-(crash|desync|hang)-[0-9a-f]{6,32}$/),
   kind: z.enum(['crash', 'desync', 'hang']),
+  /** Whose report it is, as ffintake decided it (w10217); absent (a connector from before it) is Final Factory. `unknown`: no game, or facts that contradict each other. */
+  game: z.enum(['ff', 'ffu', 'unknown']).optional().catch('unknown'),
   receivedAt: iso,
   gameVersion: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/),
   platform: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/),

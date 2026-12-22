@@ -332,7 +332,7 @@ test('ffbox_activity: one schema for every belt, with the live views, id and pag
     assert.ok(tool, `${role} has ffbox_activity`);
     const show = tool.schema.show as unknown as { unwrap: () => { options: string[] } };
     assert.deepEqual(show.unwrap().options, ['summary', 'conversations', 'intake', 'signatures', 'config', 'board_log', 'status', 'conversation', 'dev_requests', 'logs', 'run', 'reports', 'report', 'thread_files', 'thread_file', 'threads', 'history'], role);
-    assert.deepEqual(Object.keys(tool.schema).sort(), ['after', 'agent_class', 'before', 'chars', 'empty', 'file', 'full', 'grep', 'id', 'key', 'kind', 'limit', 'log', 'offset', 'platform', 'regex', 'report', 'run', 'session', 'sha256', 'show', 'signature', 'since', 'thread', 'turns', 'until', 'version'], role);
+    assert.deepEqual(Object.keys(tool.schema).sort(), ['after', 'agent_class', 'before', 'chars', 'empty', 'file', 'full', 'game', 'grep', 'id', 'key', 'kind', 'limit', 'log', 'offset', 'platform', 'regex', 'report', 'run', 'session', 'sha256', 'show', 'signature', 'since', 'thread', 'turns', 'until', 'version'], role);
     descriptions.add(tool.description);
   }
   assert.equal(descriptions.size, 1, 'the same description everywhere');

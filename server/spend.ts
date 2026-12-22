@@ -275,7 +275,7 @@ export function kindOfWork(w: Pick<WorkItem, 'title' | 'brief' | 'source' | 'del
   const s = w.source?.kind;
   if (s === 'release') return 'release';
   if (s === 'ffbox-branch') return 'review';
-  if (s === 'ffbox-diagnosis' || s === 'discord-bug') return 'bug fix';
+  if (s === 'ffbox-diagnosis' || s === 'ffbox-report' || s === 'discord-bug') return 'bug fix';
   if (s === 'nightly') return 'investigation';
   const title = w.title.toLowerCase();
   const text = `${title}\n${w.brief.slice(0, 400).toLowerCase()}`;

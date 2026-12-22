@@ -48,7 +48,8 @@ export function followed(id: string, work: ReadonlyMap<string, WorkItem>): WorkI
 
 /** Whether a finished request's fix (its commit, its PR) can still be learnt: an auto-close, a linked one, or a PR named. */
 export function fixLearnable(w: WorkItem): boolean {
-  if (w.status !== 'done') return false;
+  // An FFU report's fix is in Final-Factory/ffu: its commit and "#N" mean nothing in the game repo read here.
+  if (w.status !== 'done' || w.source?.game === 'ffu') return false;
   if (w.delivery?.fixCommit) return !w.delivery.fixPr || !w.delivery.releasedIn;
   return !!(w.delivery?.fixPr || w.autoClosed?.sha || w.autoClosed?.by || fixedByPr(w.outcome));
 }

@@ -4,9 +4,11 @@
 // server/intake.ts polls and wires, server/orchestrators.ts files.
 import { thresholdsOf } from './boardMatch.ts';
 import type { Config } from './config.ts';
+import { handoffRules } from './reportPolicy.ts';
 import { redactSecrets } from './secrets.ts';
 import { decisionOf } from '../shared/decision.ts';
 import { digestFromPlayer } from '../shared/intakeDigest.ts';
+import { GAME_NAMES } from '../shared/reportGames.ts';
 import type { ProviderConversation, WorkItem, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 
 const DAY = 24 * 3600_000;
@@ -58,6 +60,8 @@ export interface IntakeSettings {
     desync: { enabled: boolean; maxPerDay: number };
     /** FFBox crash and hang diagnoses and their PRs: approved at once under the crash-fix policy (CRASH_FIX_POLICY), at most maxPerDay a day. */
     crash: { enabled: boolean; maxPerDay: number };
+    /** Player reports FFBox hands over undiagnosed (w10217): approved at once, at most maxPerDay new requests a day for each game. */
+    reports: { enabled: boolean; maxPerDay: number };
   };
   release: { enabled: boolean; delayMinutes: number };
   nightly: { enabled: boolean; autoApprove: { enabled: boolean; maxPerDay: number }; dailyCap: number; flakyNights: number; batchOver: number; run: NightlyRunSettings; review: NightlyReviewSettings };
@@ -146,6 +150,7 @@ export function intakeSettings(cfg: Pick<Config, 'intake' | 'providers'>): Intak
       desync: { enabled: f.desync?.enabled !== false, maxPerDay: int(f.desync?.maxPerDay, 10, 0, 100) },
       // On unless switched off too: lothsahn's standing policy (w1827).
       crash: { enabled: f.crash?.enabled !== false, maxPerDay: int(f.crash?.maxPerDay, 10, 0, 100) },
+      reports: { enabled: f.reports?.enabled !== false, maxPerDay: int(f.reports?.maxPerDay, 10, 0, 100) },
     },
     release: { enabled: cfg.intake?.release?.enabled === true, delayMinutes: int(cfg.intake?.release?.delayMinutes, 60, 0, 24 * 60) },
     nightly: {
@@ -471,6 +476,7 @@ export function identityKeys(s: WorkSource): string[] {
   // An intake diagnosis is the work for its reports and their desync event (w361; w343: from the report, never its words).
   for (const r of s.reports ?? []) keys.push(`report:${r}`);
   if (s.desyncGroup) keys.push(`desync-group:${s.desyncGroup}`);
+  keys.push(...(s.joinKeys ?? []));
   if (s.release) keys.push(`release:${s.release.version}`);
   for (const sc of s.nightly?.scenarios ?? []) keys.push(`nightly:${sc.toLowerCase()}`);
   if (s.nightlyRun) keys.push(`nightly-run:${s.nightlyRun.date}`);
@@ -843,10 +849,11 @@ export const FACTORY_BRANCH_PREFIX = 'ffbox-f/';
  * diagnoses and requests FFBox filed. An FFBox branch under review (source.branch) is reviewed where FFBox pushed it
  * and integrated into master, so it names nothing new; nor does anything that did not come from FFBox.
  */
-export function usesFactoryBranch(s: Pick<WorkSource, 'kind' | 'branch'> | undefined): boolean {
+export function usesFactoryBranch(s: Pick<WorkSource, 'kind' | 'branch' | 'game'> | undefined): boolean {
   if (!s) return false;
   if (s.kind === 'ffbox-dev') return true;
-  return (s.kind === 'ffbox-diagnosis' || s.kind === 'ffbox-request') && !s.branch;
+  if (s.game === 'ffu') return false;
+  return (s.kind === 'ffbox-diagnosis' || s.kind === 'ffbox-report' || s.kind === 'ffbox-request') && !s.branch;
 }
 
 /** "ffbox-f/ui-fix" for a sandbox or topic named "UI fix". */
@@ -916,6 +923,23 @@ export function workerRules(w: Pick<WorkItem, 'id' | 'source' | 'brief' | 'triag
       branchRule(s, sandboxBranch),
       '',
       END_RULES,
+    ]
+      .filter((l) => l !== '')
+      .join('\n');
+  }
+  if (s.kind === 'ffbox-report') {
+    const { rules, end } = handoffRules(s.game ?? 'ff');
+    return [
+      head,
+      '',
+      `FFBox's receiver took this ${GAME_NAMES[s.game ?? 'ff']} report from a player's game and handed it over undiagnosed.${w.triage ? ` Triage: ${w.triage.reason}.` : ''} The request as filed:`,
+      w.brief,
+      '',
+      ...rules,
+      branchRule(s, sandboxBranch),
+      ...(end ? [] : ['', w.triage?.class === 'ffbox-desync' ? DESYNC_PR_POLICY : CRASH_FIX_POLICY]),
+      '',
+      ...(end ?? [END_RULES, w.triage?.class === 'ffbox-desync' ? DESYNC_END_RULE : CRASH_END_RULE]),
     ]
       .filter((l) => l !== '')
       .join('\n');
@@ -1075,7 +1099,7 @@ export function sourceTag(w: Pick<WorkItem, 'source' | 'approval' | 'triage' | '
   const s = w.source;
   if (!s) return '';
   const where =
-    s.kind === 'discord-bug' ? `Discord ${s.channel ?? 'bug report'}` : s.kind === 'discord-request' ? `Discord request from ${s.reporter ?? '?'}` : s.kind === 'release' ? 'release follow-up' : s.kind === 'nightly' ? `nightly e2e ${s.nightly?.date ?? ''}`.trim() : s.kind === 'nightly-run' ? `nightly run ${s.nightlyRun?.date ?? ''}`.trim() : s.kind === 'nightly-review' ? `nightly merge review ${s.nightlyReview?.date ?? ''}`.trim() : s.kind === 'master-batch' ? (s.masterBatch?.kind === 'gate-miss' ? 'merge-gate tuning' : 'master batch red') : s.kind === 'ffbox-dev' ? `FFBox dev request from ${s.reporter ?? '?'}` : s.kind === 'harness-route' ? 'route for workers (w5914)' : `FFBox ${s.kind === 'ffbox-diagnosis' ? 'diagnosis' : s.kind === 'ffbox-branch' ? 'branch' : 'request'}`;
+    s.kind === 'discord-bug' ? `Discord ${s.channel ?? 'bug report'}` : s.kind === 'discord-request' ? `Discord request from ${s.reporter ?? '?'}` : s.kind === 'release' ? 'release follow-up' : s.kind === 'nightly' ? `nightly e2e ${s.nightly?.date ?? ''}`.trim() : s.kind === 'nightly-run' ? `nightly run ${s.nightlyRun?.date ?? ''}`.trim() : s.kind === 'nightly-review' ? `nightly merge review ${s.nightlyReview?.date ?? ''}`.trim() : s.kind === 'master-batch' ? (s.masterBatch?.kind === 'gate-miss' ? 'merge-gate tuning' : 'master batch red') : s.kind === 'ffbox-dev' ? `FFBox dev request from ${s.reporter ?? '?'}` : s.kind === 'harness-route' ? 'route for workers (w5914)' : `FFBox ${s.kind === 'ffbox-report' ? `${GAME_NAMES[s.game ?? 'ff']} report` : s.kind === 'ffbox-diagnosis' ? 'diagnosis' : s.kind === 'ffbox-branch' ? 'branch' : 'request'}`;
   const triage = w.triage?.class === 'obvious-bug' ? ', obvious bug' : w.triage?.class === 'ffbox-desync' ? ', desync PR policy' : w.triage?.class === 'ffbox-crash' ? ', crash-fix policy' : w.triage?.class === 'regression' ? `, ${w.triage.reason.replace(/^nightly e2e: /, '')}` : '';
   const d = withDecision ? decisionOf(w) : undefined;
   const approval = d ? `, ${d.text}` : '';
