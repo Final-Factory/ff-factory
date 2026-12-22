@@ -1270,6 +1270,8 @@ export class Agents {
     // w4468: the play hold lifting frees that computer as surely as a stopped worker: w4460 and w4207 waited on no ping when
     // lothsahn's game on LothDesktop ended.
     machines.onPlayEnded = (id) => this.orchestrators.capacityMayHaveFreed(`a person's game on ${id} ended (its play hold lifted)`);
+    // w10073: when an ffu build slot frees on a previously full machine, wake queued FFU work immediately.
+    machines.onFfuSlotFreed = (id) => this.orchestrators.capacityMayHaveFreed(`${id} has a free ffu build slot`);
     // w2433: a worker its machine's going offline stopped mid-turn: its requests are Blocked on that machine.
     machines.workersCutOff = (id, sids, players) => this.orchestrators.workersCutOff(id, sids, players);
     // w2474: ...and one whose process ran on through the drop is not Blocked on it once its daemon says so.
@@ -9478,8 +9480,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(m.desktop ? { desktop: m.desktop } : {}),
         // The players its shared player cache holds (w4601): a pair leg goes where its commit's player already is.
         ...(st?.playerCache?.entries.length ? { playerCache: st.playerCache } : {}),
-        // w3396: a sandbox drive under 30 GB free takes no new FFU (cargo) worker.
-        ...(cargoShortOf(this.machines.diskRoom(m.id)?.freeBytes) ? { cargoShort: cargoShortOf(this.machines.diskRoom(m.id)?.freeBytes) } : {}),
+        // w3396/w10073: a sandbox drive under disk admission (max(30 GB, warnGB + 14 GB)) takes no new FFU (cargo) worker.
+        ...(() => { const dr = this.machines.diskRoom(m.id); const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB); return cs ? { cargoShort: cs } : {}; })(),
         // w7548: its ffu build slots, all held or one to take: FFU work goes where a worker need not wait 30 to 60 min for one.
         // The FFU workers placed there since its last slot report count against its slots to take (P2-2): a burst of FFU work
         // does not all go to the one computer with a free slot while the report (every 2 min) still shows it free.
@@ -13148,10 +13150,17 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     // w6311: a Linux reading is warn-only until LINUX_LOCK_ENFORCED; the portal log says what it would refuse.
     const wouldNot = pinOn && w && needsWindow(w, a.prompt) ? linuxLockWarn(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
     if (wouldNot) console.log(`${w!.id} on ${pinOn}: ${wouldNot}`);
-    // w3396: no new FFU (cargo) worker on a sandbox drive under 30 GB free; it stays Queued (unfitWhy says the same).
+    // w3396/w10073: no new FFU (cargo) worker on a sandbox drive under disk admission or with all ffu build slots held; it stays Queued.
     const cargoOn = role === 'dispatcher' && w && isCargoRepo(w.repo) && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
-    const cargoNo = cargoOn ? cargoShortOf(this.machines.diskRoom(cargoOn)?.freeBytes) : undefined;
+    const cargoDisk = cargoOn ? this.machines.diskRoom(cargoOn) : undefined;
+    const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB) : undefined;
     if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
+    if (cargoOn && !w!.pair) {
+      const ffuPlace = this.places().find((p) => placeId(p.id) === placeId(cargoOn));
+      if (ffuPlace?.ffuSlotsFull) {
+        throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${ffuPlace.ffuSlotsFull}. Leave it Queued: it starts once an ffu build slot frees (w10073).`);
+      }
+    }
     // w4553, w5197: an ffu row that would edit files other ffu work in flight edits starts all the same, told so.
     let ffuShared: FfuClash[] = [];
     if (role === 'dispatcher' && w && isCargoRepo(w.repo) && !a.disk_cleanup) {
@@ -13375,7 +13384,7 @@ ${w.repo ?? ''}
                 if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt)) continue;
                 if (this.awayProblem(id, fresh)) continue;
                 if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-                if (isCargoRepo(fresh.repo) && !fresh.diskCleanup && cargoShortOf(this.machines.diskRoom(id)?.freeBytes)) continue;
+                if (isCargoRepo(fresh.repo) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
                 if (this.reservedProblem(id, fresh)) continue;
                 if (this.timedPinProblem(id, timed)) continue;
                 if (pinRefusal(fresh.id, pin, id)) continue;

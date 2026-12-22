@@ -63,20 +63,20 @@ test('w7548: FFU work passes over lothdesktop, first in placement.prefer with ev
   assert.equal(pickComputer([LOTH, M5], undefined, forFfu(PREFS, false), 'agent')!.pick.id, 'lothdesktop');
 });
 
-test('w7548: soft: with no usable computer that has a slot to take, or nothing reported, FFU work is placed as before', () => {
+test('w7548/w10073: with no usable computer that has a slot to take, FFU work queues instead of starting on a full box; unknown stays eligible', () => {
   const m5Full = pc('m5', ALL_HELD, { platform: 'darwin', maxAgents: 4 });
-  assert.equal(pickComputer([LOTH, m5Full], undefined, forFfu(PREFS, true), 'agent')!.pick.id, 'lothdesktop', 'both full');
+  assert.equal(pickComputer([LOTH, m5Full], undefined, forFfu(PREFS, true), 'agent'), undefined, 'both full: queues (w10073)');
   const m5Unknown = pc('m5', undefined, { platform: 'darwin', maxAgents: 4 });
-  assert.equal(pickComputer([LOTH, m5Unknown], undefined, forFfu(PREFS, true), 'agent')!.pick.id, 'lothdesktop', 'm5 reports no slots: not known to have one');
+  assert.equal(pickComputer([LOTH, m5Unknown], undefined, forFfu(PREFS, true), 'agent')!.pick.id, 'm5', 'm5 reports no slots: unknown stays eligible while lothdesktop is full');
   const m5Busy = { ...M5, midTurn: 4, live: 4, agentSeats: 0 };
-  assert.equal(pickComputer([LOTH, m5Busy], undefined, forFfu(PREFS, true), 'agent')!.pick.id, 'lothdesktop', 'm5 has no room');
-  assert.equal(pickComputer([LOTH, M5], undefined, forFfu({ ...PREFS, hold: { m5: 'Ben testing' } }, true), 'agent')!.pick.id, 'lothdesktop', 'm5 is held');
-  assert.equal(pickComputer([LOTH, M5], undefined, forFfu({ ...PREFS, avoid: { m5: 'flaky' } }, true), 'agent')!.pick.id, 'lothdesktop', 'm5 is avoided');
+  assert.equal(pickComputer([LOTH, m5Busy], undefined, forFfu(PREFS, true), 'agent'), undefined, 'm5 has no room and lothdesktop is full: queues');
+  assert.equal(pickComputer([LOTH, M5], undefined, forFfu({ ...PREFS, hold: { m5: 'Ben testing' } }, true), 'agent'), undefined, 'm5 is held and lothdesktop is full: queues');
+  assert.equal(pickComputer([LOTH, M5], undefined, forFfu({ ...PREFS, avoid: { m5: 'flaky' } }, true), 'agent')!.pick.id, 'm5', 'm5 is avoided but has a free slot while lothdesktop is full');
   // A computer whose slots are unknown is not passed over: only one known full is.
   const loth = pc('lothdesktop', undefined);
   assert.equal(pickComputer([loth, M5], undefined, forFfu(PREFS, true), 'agent')!.pick.id, 'lothdesktop');
-  // Held computers stay held: a full lothdesktop held, m5 with a slot: m5 either way, and never a held one.
-  assert.equal(pickComputer([LOTH, m5Full], undefined, forFfu({ ...PREFS, hold: { lothdesktop: 'lothsahn playing' } }, true), 'agent')!.pick.id, 'm5');
+  // Held computers stay held: a full lothdesktop held, m5 full: queues, never picks a held or full box.
+  assert.equal(pickComputer([LOTH, m5Full], undefined, forFfu({ ...PREFS, hold: { lothdesktop: 'lothsahn playing' } }, true), 'agent'), undefined);
 });
 
 test('w7548: the start note and the Capacity block say where FFU work goes and why', () => {
@@ -120,7 +120,7 @@ test('w7548: a Queued FFU request has room only on m5 while lothdesktop is full,
   assert.deepEqual(f.ids, ['m5']);
   assert.match(f.unfit.find((u) => u.id === 'lothdesktop')!.why, /^lothdesktop: all 4 of its ffu build slots are held .*; m5 has room and an ffu slot to take$/);
   assert.deepEqual(roomForWork(r, { ...w, repo: 'Final-Factory/FinalFactory' }).ids.sort(), ['lothdesktop', 'm5']);
-  assert.deepEqual(roomForWork(roomNow([LOTH, pc('m5', ALL_HELD)]), w).ids.sort(), ['lothdesktop', 'm5'], 'both full: as before');
+  assert.deepEqual(roomForWork(roomNow([LOTH, pc('m5', ALL_HELD)]), w).ids, [], 'both full: queues (w10073)');
   assert.deepEqual(ffuSlotsPass({ repo: FFU }, ['lothdesktop', 'm3', 'm5'], { lothdesktop: fitOf(LOTH), m5: fitOf(M5) }).ids, ['m3', 'm5'], 'm3 reports nothing: kept');
 });
 
@@ -132,7 +132,9 @@ test('w7548: room shares give FFU work the room on m5 first, and lothdesktop onl
   const shares = roomShares([a, b], f)!;
   assert.deepEqual({ ...shares.get('w7541'), ffuPassed: undefined }, { gets: 'm5', ahead: [], ffuPassed: undefined }, 'not lothdesktop, though it has more room left');
   assert.deepEqual(shares.get('w7541')!.ffuPassed!.map((x) => x.id), ['lothdesktop']);
-  assert.deepEqual(shares.get('w7542'), { gets: 'lothdesktop', ahead: [] }, "m5's one place taken: lothdesktop, as before");
+  assert.equal(shares.get('w7542')!.gets, undefined, "m5's one place taken and lothdesktop full: w7542 waits queued (w10073)");
+  assert.deepEqual(shares.get('w7542')!.ahead, ['w7541']);
+  assert.deepEqual(shares.get('w7542')!.ffuPassed!.map((x) => x.id), ['lothdesktop']);
   // The Queued line (without counts): only m5's room makes it WRONG to wait; lothdesktop's is said as no room for it.
   const live = workLiveAll([a], { session: () => undefined, room: r.game, agentRoom: r.agent, roomFit: r.fit, now: Date.parse('2026-12-01T23:00:00.000Z') } as Omit<WorkLiveFacts, 'items'>).get('w7541')!;
   assert.deepEqual(live.roomOn, ['m5'], JSON.stringify(live));
@@ -168,14 +170,13 @@ test('w7548 P2-1: the second FFU request\'s Queued line names the computer its r
   const shares = roomShares([a, b], f)!;
   assert.equal(shares.get('w7541')!.gets, 'm5');
   assert.match(shares.get('w7541')!.ffuPassed![0]!.why, /^lothdesktop: all 4 of its ffu build slots are held/);
-  assert.deepEqual(shares.get('w7542'), { gets: 'lothdesktop', ahead: [] }, 'm5 is taken: nothing passed over for B');
+  assert.equal(shares.get('w7542')!.gets, undefined, 'm5 is taken and lothdesktop is full: B waits queued (w10073)');
+  assert.deepEqual(shares.get('w7542')!.ffuPassed!.map((x) => x.id), ['lothdesktop']);
   const live = workLiveAll([a, b], f);
   assert.deepEqual(live.get('w7541')!.roomOn, ['m5']);
   const lb = live.get('w7542')!;
-  assert.equal(lb.roomOn?.[0], 'lothdesktop', JSON.stringify(lb));
-  assert.match(lb.why, /^queued for capacity, but lothdesktop/);
-  // decide_work queue and the WRONG flag read roomForWork with the share: lothdesktop is room for B, as its share says.
-  assert.ok(roomForWork(r, b, undefined, shares.get('w7542')).ids.includes('lothdesktop'));
+  assert.equal(lb.roomOn, undefined, JSON.stringify(lb));
+  assert.deepEqual(roomForWork(r, b, undefined, shares.get('w7542')).ids, ['m5'], 'lothdesktop excluded by share ffuPassed; m5 still in static room');
   assert.deepEqual(roomForWork(r, a, undefined, shares.get('w7541')).ids, ['m5']);
   assert.deepEqual(roomForWork(r, b).ids, ['m5'], 'without a share (an older reader): the static pass, as before');
 });
@@ -192,12 +193,12 @@ test('w7548 P2-2: FFU workers placed since the last slot report use up its slots
   assert.equal(ffuSlotsFullOf(ONE_FREE, 1), undefined);
   assert.equal(ffuSlotFreeOf(ONE_FREE, 2), false);
   assert.match(ffuSlotsFullOf(ONE_FREE, 2)!, /^its 2 ffu build slots to take go to the 2 FFU workers placed there since its last slot report at 23:00 UTC/);
-  // A burst: m5 takes FFU work while its slots to take last, then lothdesktop by placement.prefer, as with both full.
+  // A burst: m5 takes FFU work while its slots to take last, then queues once both are full (w10073).
   const m5 = (placed: number) => pc('m5', undefined, { platform: 'darwin', maxAgents: 10, ...(ffuSlotsFullOf(ONE_FREE, placed) ? { ffuSlotsFull: ffuSlotsFullOf(ONE_FREE, placed) } : {}), ...(ffuSlotFreeOf(ONE_FREE, placed) ? { ffuSlotFree: true } : {}) });
-  const picks = [0, 1, 2, 3].map((placed) => pickComputer([LOTH, m5(placed)], undefined, forFfu(PREFS, true), 'agent')!.pick.id);
-  assert.deepEqual(picks, ['m5', 'm5', 'lothdesktop', 'lothdesktop']);
-  // And in the Queued room: m5 full after two, lothdesktop full: both fit again.
-  assert.deepEqual(roomForWork(roomNow([LOTH, m5(2)]), item('w7544', '2026-12-01T23:00:00.000Z')).ids.sort(), ['lothdesktop', 'm5']);
+  const picks = [0, 1, 2, 3].map((placed) => pickComputer([LOTH, m5(placed)], undefined, forFfu(PREFS, true), 'agent')?.pick.id);
+  assert.deepEqual(picks, ['m5', 'm5', undefined, undefined]);
+  // And in the Queued room: m5 full after two, lothdesktop full: neither fits, stays queued.
+  assert.deepEqual(roomForWork(roomNow([LOTH, m5(2)]), item('w7544', '2026-12-01T23:00:00.000Z')).ids, []);
 });
 
 // P3: pair runs were not left out everywhere: an FFU pair leg's resume or agent-cap move preferred a computer by its slots.

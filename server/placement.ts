@@ -828,17 +828,21 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     }
   }
   if (prefs.ffu) {
-    // w7548: FFU work passes over a computer whose ffu build slots are all held (its worker would wait 30 to 60 minutes for
-    // one) while a computer it may use has room and a slot to take; with none, it is placed as any other work. A hold, the
-    // avoid list and the gates below still apply to the computers left. Keep prefs.ffu set through the spill tiers below so
-    // ffuLoadOf spreads builds across free FFU slots (w10073).
-    const hold = holdOf(prefs);
-    const avoid = avoidOf(prefs);
-    const usable = (p: Computer) => hasRoomFor(p, kind) && !hold.has(p.id) && !avoid.has(p.id);
-    const full = places.filter((p) => p.ffuSlotsFull && usable(p));
-    if (full.length && places.some((p) => p.ffuSlotFree && usable(p))) {
-      const p = pickComputer(places.filter((x) => !x.ffuSlotsFull), last, prefs, kind, workflows, live);
-      if (p) return { pick: p.pick, why: `FFU work, and ${full.map((x) => `${x.id}: ${x.ffuSlotsFull}`).join('; ')}: passed over for a computer with an ffu slot to take; ${p.why}` };
+    // w7548/w10073: count free ffu build slots (and disk admission) as capacity before placing FFU work.
+    // A computer whose ffu build slots are all held or blocked on disk admission (ffuSlotsFull) is excluded
+    // so new FFU work queues instead of starting workers that idle waiting for a slot. Unknown (no report) stays.
+    const full = places.filter((p) => p.ffuSlotsFull);
+    if (full.length) {
+      const avail = places.filter((x) => !x.ffuSlotsFull);
+      const p = avail.length ? pickComputer(avail, last, prefs, kind, workflows, live) : undefined;
+      if (!p) return undefined;
+      const hold = holdOf(prefs);
+      const avoid = avoidOf(prefs);
+      const usableFull = full.filter((x) => hasRoomFor(x, kind) && !hold.has(x.id) && !avoid.has(x.id));
+      if (usableFull.length) {
+        return { pick: p.pick, why: `FFU work, and ${usableFull.map((x) => `${x.id}: ${x.ffuSlotsFull}`).join('; ')}: passed over for a computer with an ffu slot to take; ${p.why}` };
+      }
+      return p;
     }
   }
   const firstKind: FirstKind | undefined = live === true ? 'live' : live || undefined;
@@ -1082,7 +1086,7 @@ export function ffuLine(places: readonly Computer[], last?: string, prefs: Place
   const full = places.filter((p) => p.online && p.ffuSlotsFull);
   if (!full.length) return undefined;
   const p = pickComputer(places, last, forFfu(prefs, true), 'agent');
-  return `Next FFU work (w7548): ${p ? `${p.pick.id} (${p.why})` : 'no computer has room now'}. ${full.map((x) => `${x.id}: ${x.ffuSlotsFull}`).join('; ')}: FFU work goes to a computer with room and an ffu slot to take first, and there only when none has one.`;
+  return `Next FFU work (w7548): ${p ? `${p.pick.id} (${p.why})` : 'no computer has room now'}. ${full.map((x) => `${x.id}: ${x.ffuSlotsFull}`).join('; ')}: FFU work goes to a computer with room and an ffu slot to take, and queues when none has one.`;
 }
 
 /** The capacity block list_sandboxes and system_status start with: one line per computer, then where the next goes. */

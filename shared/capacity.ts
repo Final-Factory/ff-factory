@@ -453,10 +453,13 @@ export function isCargoRepo(repo: string | undefined): boolean {
   return n === 'final-factory/ffu' || n === 'ffu';
 }
 
-/** The cargoShort reason for a drive with `freeBytes` free (w3396), or undefined when it has room. */
-export function cargoShortOf(freeBytes: number | undefined): string | undefined {
-  if (freeBytes === undefined || freeBytes >= CARGO_MIN_FREE_GB * 1024 ** 3) return undefined;
-  return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${CARGO_MIN_FREE_GB} GB a new FFU (cargo) worker needs (w3396)`;
+/** The cargoShort reason for a drive with `freeBytes` free (w3396/w10073), or undefined when it has room. */
+export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): string | undefined {
+  if (freeBytes === undefined) return undefined;
+  // w10073: count FFU cold-build disk admission (warnGB + 14 GB cold build) so machines whose ffu-slot take would refuse on disk admission stay Queued.
+  const minGB = warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + 14) : CARGO_MIN_FREE_GB;
+  if (freeBytes >= minGB * 1024 ** 3) return undefined;
+  return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${minGB} GB a new FFU (cargo) worker needs (w3396)`;
 }
 
 /**
@@ -470,6 +473,8 @@ export function cargoShortOf(freeBytes: number | undefined): string | undefined 
  */
 export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0): string | undefined {
   if (!r) return undefined;
+  // w10073: if a live waiter is already blocked on w8726 disk admission, new FFU workers placed here would wait on disk too.
+  if (r.waiters?.some((w) => w.disk)) return `a worker there is already waiting on FFU disk admission (w8726), so a new FFU worker there would wait too (w10073)`;
   const take = ffuSlotsToTake(r);
   if (take > placed) return undefined;
   if (!take) return `all ${r.slots.length} of its ffu build slots are held (up to ${r.max}), so a new FFU worker there waits for one (w7548)`;
@@ -494,7 +499,7 @@ export function ffuPlacedSince(r: FfuSlotsReport | undefined, workers: readonly 
  * w7548: whether a computer's report shows an ffu build slot a new FFU worker can take now, or room to make one, that the
  * `placed` FFU workers started there since that report have not taken yet; false when unknown.
  */
-export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0): boolean => !!r && ffuSlotsToTake(r) > placed;
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0): boolean => !!r && !r.waiters?.some((w) => w.disk) && ffuSlotsToTake(r) > placed;
 
 /** w7581: a worker that has waited long for an ffu slot on `from`, and the computers that have one to take now (`to`). */
 export interface FfuMoveOffer {
@@ -539,9 +544,10 @@ export function ffuSlotsPass(w: Partial<Pick<WorkItem, 'repo'>>, ids: readonly s
   // flag and decide_work queue read that one, so they name the computer its share names.
   if (given) return { ids: ids.filter((id) => !given.some((g) => g.id === id)), passed: given.filter((g) => ids.includes(g.id)) };
   const full = ids.filter((id) => fit?.[id]?.ffuSlotsFull);
+  if (!full.length) return { ids: [...ids], passed: [] };
   const open = ids.filter((id) => fit?.[id]?.ffuSlotFree);
-  if (!full.length || !open.length) return { ids: [...ids], passed: [] };
-  return { ids: ids.filter((id) => !fit?.[id]?.ffuSlotsFull), passed: full.map((id) => ({ id, why: `${id}: ${fit![id]!.ffuSlotsFull}; ${open.join(', ')} ${open.length === 1 ? 'has' : 'have'} room and an ffu slot to take` })) };
+  const openNote = open.length ? `; ${open.join(', ')} ${open.length === 1 ? 'has' : 'have'} room and an ffu slot to take` : '';
+  return { ids: ids.filter((id) => !fit?.[id]?.ffuSlotsFull), passed: full.map((id) => ({ id, why: `${id}: ${fit![id]!.ffuSlotsFull}${openNote}` })) };
 }
 
 /**
