@@ -54,3 +54,8 @@ test('intake: one item per signature across builds; trusted with 2 senders or a 
 test('intake: no reports, no signatures', () => {
   assert.equal(groupIntake([]).signatures.length, 0);
 });
+
+test('intake groups: another game\'s report never shares an item with Final Factory\'s (w10217)', () => {
+  const e = { reportId: '20261003T120000Z-crash-00000000a1', kind: 'crash' as const, receivedAt: '2026-10-03T12:00:00Z', gameVersion: '0.1.0', platform: 'x', bytes: 1 };
+  assert.deepEqual([undefined, 'ff', 'ffu', 'unknown'].map((game) => signatureOf({ ...e, game } as Parameters<typeof signatureOf>[0])), ['crash:0.1.0', 'crash:0.1.0', 'FFU crash:0.1.0', 'unknown game crash:0.1.0']);
+});

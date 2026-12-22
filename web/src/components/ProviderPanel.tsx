@@ -8,6 +8,7 @@ import { api } from '../api';
 import { fmtCost, fmtRelative, navigate, providerGlance, useNow, type Glance } from '../util';
 import { Chip, Dot, Icon } from './ui';
 import { updaterHealth } from '../../../shared/updaterHealth';
+import { gameName } from '../../../shared/reportGames';
 import { FFBOX_LAN_LABEL, ffboxConversationHref } from '../../../shared/ffboxLinks';
 
 type Tab = 'conversations' | 'signatures' | 'intake';
@@ -380,7 +381,9 @@ function Intake({ list }: { list?: ProviderIntakeEvent[] }) {
             <span className="run-when mono" title={new Date(e.receivedAt).toLocaleString()}>
               {when(e.receivedAt)}
             </span>
-            <span className="small">{e.kind}</span>
+            <span className="small">
+              {gameName(e.game)} {e.kind}
+            </span>
             <span className="dim small mono">{e.desync?.group ? `group ${e.desync.group.slice(0, 8)}` : e.desync?.why ?? ''}</span>
           </div>
           <div className="pv-title mono">

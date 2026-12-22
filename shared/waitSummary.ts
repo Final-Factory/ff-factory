@@ -17,6 +17,7 @@ import { aboutProblem, content, plainWords } from './cardContext.ts';
 import { isVideoPath } from './imagePaths.ts';
 import { approveAction, approveQuestion, declineAction } from './intakeDigest.ts';
 import { legacySteps, plainQuestion } from './questionCard.ts';
+import { GAME_NAMES } from './reportGames.ts';
 import type { SessionInfo, WorkItem } from './types.ts';
 import type { WaitingAsk } from './waiting.ts';
 import type { WorkLive } from './workState.ts';
@@ -153,6 +154,8 @@ export function intakeWhat(w: Pick<WorkItem, 'title' | 'source'>): string | unde
       return `A fix FFBox wrote and pushed on a branch nobody has reviewed yet: ${quoted(w.title)}.`;
     case 'ffbox-diagnosis':
       return `FFBox's diagnosis of a player's report${on ? ` (${on})` : ''}${s.rootCause === 'found' ? ', root cause found' : s.rootCause === 'not_found' ? ', root cause not found' : ''}${s.branch ? ', with a fix branch nobody has reviewed yet' : ''}.`;
+    case 'ffbox-report':
+      return `${GAME_NAMES[s.game ?? 'ff']} players' report${on ? ` (${on})` : ''} FFBox handed over undiagnosed: ${quoted(w.title)}.`;
     case 'ffbox-request':
     case 'ffbox-dev':
       return `A request FFBox passed on${by}: ${quoted(w.title)}.`;

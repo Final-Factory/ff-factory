@@ -21,6 +21,7 @@ import type { Identity } from './identity.ts';
 import type { BoardAnswer, Orchestrators } from './orchestrators.ts';
 import { escalationBrief, escalationSource, escalationTitle, escalationTriage, type Escalation } from './escalationRules.ts';
 import { diagnosisBrief, diagnosisKeys, diagnosisMatch, diagnosisSource, diagnosisTitle, diagnosisTriage, fixCovers, type Diagnosis } from './diagnosisRules.ts';
+import { handoffBrief, handoffCapProblem, handoffConstraints, handoffFixCovers, handoffKeys, handoffMatch, handoffSource, handoffTitle, handoffTriage, type Handoff } from './reportRules.ts';
 
 /** What FFBox gets back for an escalation (docs/intake.md, "Escalations from Max"). */
 export type EscalationAnswer =
@@ -31,6 +32,10 @@ export type EscalationAnswer =
   | { status: 'skipped'; why: string }
   /** An intake diagnosis (w361) filed and waiting for a reviewer; `filed` then means it is approved. */
   | { status: 'held'; workId: string }
+  /** Handed-over reports (w10217) over their game's daily cap: nothing was filed, and FFBox offers them again later. */
+  | { status: 'capped'; why: string }
+  /** A planted test hand-off (w10217): what would have happened to a real one; nothing was filed or joined. */
+  | { status: 'test'; would: 'filed' | 'in_flight' | 'done' | 'skipped' | 'capped'; workId?: string; why: string }
   | { status: 'off' };
 import type { BoardCheckMessage, ProviderRequestMessage, ResultMessage, WorkReply } from './providerProtocol.ts';
 import { run } from './proc.ts';
@@ -814,6 +819,86 @@ export class IntakeManager {
     if (older.length) o.noteIntake(w.id, `Not the bug of ${older.join(', ')}: a different bug, or that fix regressed.`);
     this.linkMaybe(d.conversation, w.id);
     return w.approval?.state === 'pending' ? { status: 'held', workId: w.id } : { status: 'filed', workId: w.id, triage: w.triage?.class === 'obvious-bug' ? 'obvious-bug' : 'needs-human', approval: 'approved' };
+  }
+
+  /**
+   * Player reports FFBox hands over undiagnosed (lothsahn, 2026-12-22, w10217; POST /api/intake/ffbox with `source:
+   * "report"`, docs/intake.md "Reports handed over by FFBox"). One request per cause: a report whose id, desync event,
+   * play session or fault is on an open request of the same game joins it; one a merged fix covers is answered with that
+   * request; a cause that came back in a build that had the fix is filed again. Everything else is filed approved and
+   * urgent, never waiting for a person, up to the game's own daily cap: `capped` files nothing and is not remembered, so
+   * FFBox offers it again. A planted test (`test`) is answered with what would have happened and changes nothing.
+   */
+  onHandoff(h: Handoff): EscalationAnswer {
+    const s = this.settings.ffbox;
+    if (!s.enabled || !s.escalations || !s.reports.enabled) return { status: 'off' };
+    const seen = h.test ? undefined : this.data.escalations?.[h.ref];
+    if (seen) return seen.answer;
+    const { status, w, why, notes } = this.handoffPlan(h);
+    const title = handoffTitle(h);
+    const on = w ? { workId: w.id } : {};
+    if (h.test) {
+      this.record({ source: 'ffbox-report', action: 'skipped', title: `TEST ${title}`, ...on, why: `a planted test, nothing filed: ${why}`, url: h.link });
+      return { status: 'test', would: status, ...on, why };
+    }
+    if (status === 'capped' || status === 'skipped' || (status !== 'filed' && !w)) {
+      this.record({ source: 'ffbox-report', action: 'skipped', title, ...on, why, url: h.link });
+      return status === 'capped' ? { status, why } : this.remember(h.ref, { status: 'skipped', why });
+    }
+    if (w) {
+      this.d.orchestrators.attachDiagnosis(w.id, { keys: handoffKeys(h), source: handoffSource(h), line: `FFBox handed over ${h.report.reportIds.join(', ')} (${title}): ${why}` });
+      this.record({ source: 'ffbox-report', action: 'repeat', title, ...on, why, url: h.link });
+      return this.remember(h.ref, status === 'done' ? { status, workId: w.id, version: this.d.orchestrators.boardFacts(w).version ?? null } : { status: 'in_flight', workId: w.id });
+    }
+    const constraints = handoffConstraints(h);
+    const res = this.d.orchestrators.fileIntake({
+      title,
+      brief: [handoffBrief(h), ...notes].join('\n'),
+      source: handoffSource(h),
+      triage: handoffTriage(h),
+      requestedBy: this.d.identity.systemPayer(),
+      autoApprove: { enabled: true, maxPerDay: s.reports.maxPerDay },
+      approved: true,
+      uncapped: true,
+      kinds: ['ffbox-report'],
+      lookbackDays: this.settings.lookbackDays,
+      ...(constraints ? { constraints } : {}),
+    });
+    this.outcome('ffbox-report', title, h.link, res);
+    if (!res.item) return { status: 'skipped', why: res.skipped ?? 'not filed' };
+    return this.remember(h.ref, { status: 'filed', workId: res.item.id, triage: 'needs-human', approval: 'approved' });
+  }
+
+  /** What a hand-off comes to, read only: the request it belongs to, or that it is filed anew, with what the new brief says of earlier ones. */
+  private handoffPlan(h: Handoff): { status: 'filed' | 'in_flight' | 'done' | 'skipped' | 'capped'; w?: WorkItem; why: string; notes: string[] } {
+    const now = this.now();
+    const s = this.settings;
+    const work = this.d.store.work;
+    const hits = new Map<string, { w: WorkItem; why: string }>();
+    for (let w of work.values()) {
+      const why = handoffMatch(w, h);
+      if (!why) continue;
+      for (let n = 0; w.status === 'merged' && w.mergedInto && n < 10; n++) w = work.get(w.mergedInto) ?? w;
+      if (!hits.has(w.id) && (isOpen(w) || now - Date.parse(w.updatedAt) < s.lookbackDays * 86_400_000)) hits.set(w.id, { w, why });
+    }
+    const all = [...hits.values()];
+    const open = all.find((x) => isOpen(x.w));
+    if (open) return { status: 'in_flight', ...open, notes: [] };
+    const notes: string[] = [];
+    let unreleased: { w: WorkItem; why: string } | undefined;
+    for (const { w, why } of all) {
+      if (w.approval?.state === 'declined') return { status: 'skipped', w, why: `${why}; a person declined ${w.id}`, notes: [] };
+      const f = this.d.orchestrators.boardFacts(w);
+      const covers = f.mergedIn ? handoffFixCovers(h, { version: f.version, fixAt: w.delivery?.fixAt }) : undefined;
+      if (covers === 'covers') return { status: 'done', w, why: `${why}; ${w.id} fixed it${f.version ? ` in ${f.version}` : ''}, after this build`, notes: [] };
+      if (covers === 'unreleased') unreleased ??= { w, why: `${why}; its fix is merged, not released yet` };
+      else if (covers === 'older') notes.push(`- A REGRESSION, or another cause: ${w.id} fixed this (${why}), and the reporting build already had that fix (${f.version ?? w.delivery?.fixCommit}).`);
+      else notes.push(`- Seen before in ${w.id} (${why}), which closed ${covers === 'unknown' ? 'with a fix this build may or may not have' : `without a fix: ${cleanLine(w.outcome ?? 'no reason recorded', 200)}`}.`);
+    }
+    if (unreleased) return { status: 'in_flight', ...unreleased, notes: [] };
+    const cap = handoffCapProblem(work.values(), h.game, s.ffbox.reports.maxPerDay, now);
+    if (cap) return { status: 'capped', why: cap, notes: [] };
+    return { status: 'filed', why: all.length ? 'it came back after its request closed' : 'no request has it yet', notes: notes.slice(0, 5) };
   }
 
   private escalate(e: Escalation): EscalationAnswer {

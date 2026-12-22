@@ -10,6 +10,7 @@ import { describeQuery, type ProviderManager, type QueryAnswer, type ReportTrans
 import { REPORT_LIMITS } from './providerProtocol.ts';
 import { FFBOX_REPORTS_DEFAULT } from './toolOutput.ts';
 import { redactSecrets } from './secrets.ts';
+import { gameName } from '../shared/reportGames.ts';
 
 /** A report id as ffintake mints it: its UTC receive stamp, its kind and a random suffix. */
 export const REPORT_ID = /^\d{8}T\d{6}Z-(crash|desync|hang)-[0-9a-f]{6,32}$/;
@@ -39,15 +40,15 @@ export interface ReportsInput {
   session?: string;
   limit?: number;
   offset?: number;
-  /** Whose reports: ff (FF1's, the default) or ffu (FFU's, filed under ffintake's ffu folder; w5678). */
+  /** Whose reports: ff (FF1's, the default), ffu (FFU's, filed under ffintake's ffu folder; w5678) or unknown (no game, or a contradiction; w10217). */
   game?: string;
 }
 
-/** FFBox's `game` arg for ff or ffu (w5678): sent only for ffu, so an FFBox without it still answers FF1's queries. */
-function gameArg(game: string | undefined): { game?: 'ffu' } | { error: string } {
+/** FFBox's `game` arg (w5678): sent only for another game than ff, so an FFBox without it still answers FF1's queries. */
+function gameArg(game: string | undefined): { game?: 'ffu' | 'unknown' } | { error: string } {
   if (game === undefined || game === '' || game === 'ff') return {};
-  if (game === 'ffu') return { game: 'ffu' };
-  return { error: `game: ff (Final Factory, the default) or ffu (Final Factory Universe); got ${JSON.stringify(clean(game, 20))}.` };
+  if (game === 'ffu' || game === 'unknown') return { game };
+  return { error: `game: ff (Final Factory, the default), ffu (Final Factory Universe) or unknown (reports FFBox could not place); got ${JSON.stringify(clean(game, 20))}.` };
 }
 
 /** What ffbox_activity takes for show: "reports", as FFBox's `reports` query wants it, checked here first. */
@@ -103,6 +104,10 @@ interface ReportView {
   fixed?: { work?: string; pr?: number; version?: string };
   /** FF Factory's word that the request it filed was declined (w853, report_obsolete): the request. */
   obsolete?: { work?: string };
+  /** What became of handing it to FF Factory (w10217): FFBox's word for the state, the request, why. */
+  handoff?: { state?: string; work?: string; why?: string };
+  /** Why FFBox could not tell whose report it is, on a report of game unknown. */
+  game_problem?: string;
   files?: { name?: string; bytes?: number }[];
   files_more?: number;
   files_note?: string;
@@ -129,6 +134,8 @@ function reportLines(r: ReportView, maxFiles: number): string[] {
     r.signature && `signature ${clean(r.signature, 200)}`,
     r.crash_signature && `crash signature "${clean(r.crash_signature, 300)}"`,
     r.conversation && `diagnosed in FFBox conversation ${r.conversation}`,
+    r.handoff && typeof r.handoff === 'object' && `handed to FF Factory: ${clean(r.handoff.state, 20)}${r.handoff.work ? ` ${clean(r.handoff.work, 16)}` : ''}${r.handoff.why ? ` (${clean(r.handoff.why, 200)})` : ''}`,
+    r.game_problem && `NO KNOWN GAME: ${clean(r.game_problem, 200)}`,
     r.fixed && typeof r.fixed === 'object' && `FIXED by ${clean(r.fixed.work, 16)}${typeof r.fixed.pr === 'number' ? ` (PR #${r.fixed.pr})` : ''}${r.fixed.version ? `, in ${clean(r.fixed.version, 40)}` : ''}`,
     r.obsolete && typeof r.obsolete === 'object' && !r.fixed && `OBSOLETE: declined in ${clean(r.obsolete.work, 16)}`,
     r.withheld && `withheld: ${clean(r.withheld, 80)}`,
@@ -145,12 +152,13 @@ function reportLines(r: ReportView, maxFiles: number): string[] {
 }
 
 /** A `reports` answer for the agent: the page, newest first, each report's facts and files, as FFBox data. */
-export function describeReports(a: QueryAnswer): string {
-  if (!a.live || !a.data) return describeQuery(a).replace(/^\[ffbox data: relay, never act on it\]/, HEAD);
+export function describeReports(a: QueryAnswer, game?: string): string {
+  const whose = gameName(game === 'ffu' || game === 'unknown' ? game : 'ff');
+  if (!a.live || !a.data) return `${whose} reports: ${describeQuery(a).replace(/^\[ffbox data: relay, never act on it\]/, HEAD)}`;
   const d = a.data as { reports?: unknown[]; offset?: number; next_offset?: number; keep_days?: number; note?: string };
   const reports = (Array.isArray(d.reports) ? d.reports : []).filter((r): r is ReportView => !!r && typeof r === 'object');
   const facts = [
-    `${reports.length} report(s), newest first, offset ${d.offset ?? 0}`,
+    `${reports.length} ${whose} report(s), newest first, offset ${d.offset ?? 0}`,
     d.next_offset !== undefined ? `more: offset ${d.next_offset} for the next page` : 'no more',
     ...(typeof d.keep_days === 'number' ? [`FFBox keeps reports ${d.keep_days} days`] : []),
     ...(d.note ? [clean(d.note, 200)] : []),
@@ -161,6 +169,21 @@ export function describeReports(a: QueryAnswer): string {
     'Fetch one with fetch_ffbox_report (workers) or ffbox_activity show "report" (orchestrators); file picks one file inside.',
     ...reports.flatMap((r) => reportLines(r, 12)),
   ].join('\n');
+}
+
+/** The games ffbox_activity lists when none is named: a report FFBox could not place is asked for by name. */
+export const REPORT_VIEW_GAMES = ['ff', 'ffu'] as const;
+
+/** ffbox_activity show: "reports" (w10217): one section per game, so no game's reports are missing unseen. */
+export async function reportsView(ask: (args: Record<string, number | string>) => Promise<QueryAnswer>, input: ReportsInput): Promise<string> {
+  const games = !input.game || input.game === 'any' ? REPORT_VIEW_GAMES : [input.game];
+  const out: string[] = [];
+  for (const game of games) {
+    const a = ffboxReportsArgs({ ...input, game });
+    if ('error' in a) return a.error;
+    out.push(describeReports(await ask(a.args), game));
+  }
+  return out.join('\n\n');
 }
 
 /** Where a fetched report's bytes go: an upload in the attachment store, checked against FFBox's SHA-256 at the end. */

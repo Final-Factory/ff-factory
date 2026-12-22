@@ -1718,6 +1718,8 @@ export interface ProviderIntakeEvent {
   reportId: string;
   kind: 'crash' | 'desync' | 'hang';
   receivedAt: string;
+  /** Whose report it is (w10217); absent is Final Factory. */
+  game?: ReportGame | 'unknown';
   gameVersion: string;
   platform: string;
   bytes: number;
@@ -3746,16 +3748,20 @@ export interface WorkFfboxDev {
   outcome: 'filed' | 'covered' | 'fixed' | 'linked';
 }
 
+/** The game a player's report is from (w10217): Final Factory (`ff`) or Final Factory Universe (`ffu`). */
+export type ReportGame = 'ff' | 'ffu';
+
 /**
  * Where an intake request came from: a Discord #bug-reports thread, a trusted person's request to Max in #dev-chat,
- * an FFBox fix branch or diagnosis, a request FFBox filed, an operator's ffdev turn FFBox handed over (ffbox-dev,
+ * an FFBox fix branch or diagnosis, a player's report FFBox handed over undiagnosed (ffbox-report, w10217), a request
+ * FFBox filed, an operator's ffdev turn FFBox handed over (ffbox-dev,
  * docs/ffbox.md "Dev requests"), a release follow-up the server filed itself, a regression the nightly e2e lab found
  * (docs/intake.md, "Nightly e2e regressions"), or the night's run of that lab, which the portal's nightly schedule files
  * itself (nightly-run, w864; docs/intake.md, "The nightly run"), or a red master batch the game repo's CI found after
  * merges (master-batch, w1180; docs/intake.md, "Master batch reds").
  */
-export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route';
-export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route'];
+export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-report' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route';
+export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-report', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route'];
 
 /** w5914: one worker whose shell approval card waits on a route request (WorkItem.route). */
 export interface RouteWaiter {
@@ -3808,6 +3814,10 @@ export interface WorkSource {
   /** FFBox's intake diagnosis (w361): the player reports it is the work for (the lead first), and the desync event's group. */
   reports?: string[];
   desyncGroup?: string;
+  /** The game those reports are from (w10217); absent is Final Factory. */
+  game?: ReportGame;
+  /** Further keys that make another report of that game the same work: its play session, its fault (server/reportRules.ts). */
+  joinKeys?: string[];
   /** Whether FFBox's diagnosis found the root cause. */
   rootCause?: 'found' | 'not_found';
   /** The diagnosis's files, each with where to fetch it (fetch_ffbox_report, or FFBox's conversation). */

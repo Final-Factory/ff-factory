@@ -37,6 +37,7 @@ threads by default, and the ledger check both ways (provider protocol 2) is buil
 | an FFBox conversation that left an unreviewed `ffbox/*` branch (a fix, a diagnosis) | "Review and merge ffbox/…" | the system payer | needs a human (a person's own when an operator opened it); a desync diagnosis or its PR is approved at once under the [desync PR policy](#ffbox-desync-prs), a crash or hang diagnosis's under the [crash-fix policy](#ffbox-crash-and-hang-diagnoses) |
 | a `request` FFBox's connector files (review, escalation, an operator's dev work) | "FFBox …: <title>" | the operator, else the system payer | the same |
 | a finished FFBox diagnosis of a player's desync, crash or hang report (`POST /api/intake/ffbox`, `source: "intake"`) | "FFBox diagnosis (root cause …): <title>", or joined to the request it exactly matches | the system payer | the [desync PR policy](#ffbox-desync-prs) for a desync with a PR or a found cause, the [crash-fix policy](#ffbox-crash-and-hang-diagnoses) for every crash or hang, else the w299 triage ([below](#intake-diagnoses-from-ffbox)) |
+| players' crash, hang or desync reports FFBox hands over undiagnosed, Final Factory's (FF1) or Final Factory Universe's (FFU) (`source: "report"`) | "FF1 crash (<version>, <platform>): <where>", or joined to the request with the same cause | the system payer | approved at once, urgent ([below](#reports-handed-over-by-ffbox)) |
 | a release (a `bundleVersion` bump on the base branch) that carries landed fixes with threads | "Tell reporters their fixes are live in 0.50.0.X" | the system payer | follow-up |
 | the nightly e2e lab's report: a new regression, a scenario still failing, or one flaky `flakyNights` nights running | "Nightly e2e: <scenario> fails on master <sha>" | the system payer | regression |
 
@@ -586,6 +587,39 @@ format in docs/ffbox-connector-contract.md, "Intake diagnoses"). Filed by `Intak
   report's zip or one file in it; FFBox's conversation for the diagnosis summary) and the first 5,000 characters of the
   findings, fenced as untrusted (the whole text stays on FFBox's page). The files are stored on the request
   (`source.reportFiles`).
+
+## Reports handed over by FFBox
+
+w10217 (lothsahn, 2026-12-22): "The factory does a better job of diagnosing and fixing things so we should look to hand
+reports to the portal like we do with discord bugs". FFBox receives a player's crash, hang or desync report, tells the
+game, stores it, groups it, and posts it here **undiagnosed**; a worker here diagnoses and fixes it. Same endpoint and key
+as the diagnoses above, `source: "report"` (`server/reportRules.ts`; wire format in docs/ffbox-connector-contract.md,
+"Reports handed over"). Handled by `IntakeManager.onHandoff` while `intake.ffbox.enabled`, `escalations` and
+`reports.enabled` are on.
+
+| Report | What happens |
+|---|---|
+| FF1 crash, hang or desync, new cause | one request for `Final-Factory/FinalFactory`: fix `master`, port to `pre-1.0` when 0.50 is affected, check FFU |
+| FFU crash, hang or desync, new cause | one request for `Final-Factory/ffu`: fix `main`, on an agent slot and an ffu slot, check FF1 |
+| the cause is on an open request of that game | the report joins it (`in_flight`) |
+| a merged fix came after the reporting build | linked to that request (`done`); FF1 by the release that carries it (merged, not released: `in_flight`), FFU by the build's commit time |
+| the reporting build already had the fix | a new request that names the old one as a possible regression |
+| a person declined that cause | nothing (`skipped`) |
+| over the game's daily cap | nothing yet (`capped`); FFBox keeps it, lists it and offers it again |
+| a planted test (`test: true`) | nothing: the answer says what a real one would have come to |
+| no known game | never sent: FFBox keeps it apart and flags it; a body without `game` is refused |
+
+- **No person's approval.** Each one is filed approved and urgent. It does not go through `intake.ffbox.autoApprove`,
+  `dailyCap` or `workLimits.intake`, any of which could leave it waiting. A report that joins a request which was already
+  waiting for a reviewer waits with it.
+- **The same cause** is an exact key within one game, never a likeness: a report id, the desync event, the play session
+  (sent as a hash), or the same fault of the same kind (FFU: the game's own top frames; FF1: module and offset).
+- **Caps**: `intake.ffbox.reports.maxPerDay` (default 10) counts each game by itself, so one game's burst never uses up
+  the other's. A report that joins counts for nothing.
+- **What the worker is told** per game (what to read, which branches, the other game's check, how to end) is
+  `server/reportPolicy.ts`, the one place for it. An FF1 request also carries the desync or crash-fix policy above.
+- **When FF Factory cannot take one** (unreachable, `off`, refused), FFBox diagnoses it itself as before and files what
+  it found.
 
 ## Players' reports a request fixed (w502)
 
@@ -1140,7 +1174,7 @@ setting under the same guard as `intake.ffbox`, and it applies at once, with no 
     "perReporterPerDay": 2,
     "autoApprove": { "enabled": false, "maxPerDay": 3, "bugs": true, "requests": true }
   },
-  "ffbox": { "enabled": false, "branches": true, "diagnoses": true, "requests": true, "boardCheck": false, "match": { "high": 0.7, "medium": 0.45 }, "repo": "Final-Factory/FinalFactory", "dailyCap": 10, "autoApprove": { "enabled": false, "maxPerDay": 3 }, "desync": { "enabled": true, "maxPerDay": 10 }, "crash": { "enabled": true, "maxPerDay": 10 } },
+  "ffbox": { "enabled": false, "branches": true, "diagnoses": true, "reports": { "enabled": true, "maxPerDay": 10 }, "requests": true, "boardCheck": false, "match": { "high": 0.7, "medium": 0.45 }, "repo": "Final-Factory/FinalFactory", "dailyCap": 10, "autoApprove": { "enabled": false, "maxPerDay": 3 }, "desync": { "enabled": true, "maxPerDay": 10 }, "crash": { "enabled": true, "maxPerDay": 10 } },
   "release": { "enabled": false, "delayMinutes": 60 },
   "nightly": { "enabled": false, "autoApprove": { "enabled": false, "maxPerDay": 10 }, "dailyCap": 10, "flakyNights": 3, "batchOver": 4,
                "run": { "enabled": false, "time": "03:00", "tz": "America/New_York", "machine": "lothdesktop", "person": "lothsahn", "reportWithinHours": 5 } },

@@ -127,6 +127,12 @@ export interface IntakeConfig {
      * maxPerDay a day; past that it waits for a reviewer. Default on, 10 a day, inside dailyCap and workLimits.intake.
      */
     crash?: { enabled?: boolean; maxPerDay?: number };
+    /**
+     * Player reports FFBox hands over undiagnosed (lothsahn, 2026-12-22, w10217; docs/intake.md, "Reports handed over by
+     * FFBox"): every one is approved at once and urgent; a repeat joins its open request. At most maxPerDay new requests
+     * a day for each game on its own: FFBox keeps and lists what the cap holds back and offers it again. Default on, 10.
+     */
+    reports?: { enabled?: boolean; maxPerDay?: number };
   };
   /**
    * The bug threads' owners (w1783, docs/intake.md "Every bug thread has an owner"), on by default and read-only on Discord:

@@ -219,6 +219,7 @@ Never send the description, log lines, file names from inside the zip, or the se
 | `cursor` | as for conversations; the report id works, since ids sort by receive time |
 | `reportId` | `^\d{8}T\d{6}Z-(crash\|desync\|hang)-[0-9a-f]{6,32}$` |
 | `kind` | `crash`, `desync` or `hang` (a frozen game's watchdog report; handled like a crash, w1780) |
+| `game` | optional: `ff`, `ffu` or `unknown` (no game, or facts that contradict each other); absent is `ff` |
 | `receivedAt` | ISO 8601 with a zone |
 | `gameVersion`, `platform` | `^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`, as `ffintake` checked them |
 | `bytes` | the report's size |
@@ -659,6 +660,27 @@ present, the FFBox review item for that PR or branch (it attaches there rather t
 signature or version is at most a "maybe", noted on what it files; the findings' wording never counts. `done` means a
 fix released in a version newer than the report's `gameVersion`; merged but unreleased answers `in_flight`; a fix the
 forked game already had is not this bug, and a new request is filed.
+
+## Reports handed over (HTTP, w10217)
+
+Players' reports FFBox hands over undiagnosed, on the same endpoint, key and 32 KB cap. `source: "report"` selects this body
+(`server/reportRules.ts` `HandoffSchema`, strict). What becomes of each: docs/intake.md, "Reports handed over by FFBox".
+
+| field | required | rule |
+|---|---|---|
+| `v` | yes | `1` |
+| `source` | yes | `report` |
+| `ref` | yes | `report-<the lead report id>`, idempotent, except after `capped` and `test` |
+| `game` | yes | `ff` (Final Factory) or `ffu` (Final Factory Universe), as FFBox's receiver decided it. A report of no known game is never sent |
+| `test` | no | `true` for a planted report: matched and answered, nothing filed or joined |
+| `link` | no | `https://…` on FFBox's page (300) |
+| `report` | yes | strict: `kind` (`crash`, `hang`, `desync`), `lead` and `reportIds` (1-20 of that kind, the lead first), `count` (every report of this cause on FFBox), `gameVersion`, `platform` (`^[A-Za-z0-9._+-]{1,60}$`), `receivedAt` (ISO); optional `commit` (7-40 hex) and `commitAt`. A crash or hang may add `fault` (300, one line of code names); a desync `group`, `session` (12-64 hex, a **hash** of the session), `divergedSurfaces`, `heartbeat`, `role`, `paired` |
+
+Never in it: a player's words, the sender or its hash, a machine id, log lines.
+
+**The answer** is `200` with `filed` (`workId`, always approved), `in_flight` (`workId`), `done` (`workId`, `version` or
+null), `skipped` (`why`), `capped` (`why`: offer it again later), `test` (`would`: `filed`, `in_flight`, `done`, `skipped` or
+`capped`; `workId` when there is one; `why`) or `off`. On `off`, a 4xx, or no answer, FFBox diagnoses the report itself.
 
 ## Limits and close codes
 
