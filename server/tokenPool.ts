@@ -480,7 +480,9 @@ export function pickPool(tokens: readonly PoolToken[], o: { orchestrator: boolea
     if (reserved) return { token: reserved, how: 'in-reserve', views };
     // A token at its own weekly cap (w2785) is its person's: the orchestrator does not use it up.
     const capped = tokens.filter((t) => !views.get(t.id)!.capped && (['held', 'one-at-a-time', 'retired'].includes(state(t)) || (state(t) === 'reserved' && !free(t))));
-    const keptCapped = o.sticky ? capped.find((t) => t.id === o.sticky) : undefined;
+    // w10138: do not stick to a retired token when a non-retired over-cap token exists (matches orchestratorOut).
+    const nonRetired = capped.some((t) => state(t) !== 'retired');
+    const keptCapped = o.sticky ? capped.find((t) => t.id === o.sticky && (!nonRetired || state(t) !== 'retired')) : undefined;
     const use = keptCapped ?? [...capped].sort((a, b) => room(b) - room(a) || bySoonestReset(a, b))[0];
     if (use) return { token: use, how: 'over-cap', views };
   }

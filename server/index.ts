@@ -5112,6 +5112,10 @@ agents.tokenUnusable = (account) => {
       return `vault token ${t.entry.name} …${t.entry.last4} (${t.view.why})`;
     }
   }
+  // w10138: a vault token removed or disabled since this worker started is no longer usable; move off it before the next turn.
+  if (account.startsWith('token:') && !vault.list().some((e) => e.kind === 'claude' && !e.disabled && `token:${e.fingerprint}` === account)) {
+    return 'a vault token that was removed or disabled';
+  }
   return undefined;
 };
 // w1745: a token Claude refuses is out until that window's reset; its agents move to a token with room in their person's pool at

@@ -1041,7 +1041,7 @@ work is the risk; lothsahn decided each person's tokens serve only their own wor
   them, runs on that person's pool (section 4). w1078 finished it: the dispatcher is on a vault token too (pinned or the
   payer's pool), `claudeTokenFile` is gone and the portal deletes `/srv/fff/secrets/claude-oauth-token`.
 - The meters attribute a stopped vault session of an orchestrator by the token it ran on last (`Vault.lastPickOf`,
-  this portal run); a worker's stopped session by the current config rather than the token it ran on, as for every
+  persisted across portal restarts in `data/vault-picks.json`, w10138); a worker's stopped session by the current config rather than the token it ran on, as for every
   account (`sessionSource`); live sessions are exact.
 - A dedicated OS user for the portal's own agents would make the key boundary real rather than a seatbelt (section 5).
 - The seal authenticates a value with its entry's id and kind, not its grants: someone who can write `data/` (the
