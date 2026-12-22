@@ -3495,6 +3495,10 @@ export interface WorkBlocker {
     session: string;
     /** w5549: the pull request's head branch as GitHub said when it was armed (the worker's own, server/mergeOwner.ts); the merge checks it again. */
     headRef?: string;
+    /** w10234: pre-merge freshness rechecks already done for this gate (persisted across portal restarts). */
+    rechecks?: number;
+    /** w10234: this head is an in-flight pre-merge freshness recheck; the CI queue never cancels/re-queues it. */
+    recheck?: boolean;
   };
   /**
    * deploy (w2140): the portal's automatic deploy is held because CI failed on the head of its main, so this gate cannot
@@ -3613,19 +3617,27 @@ export interface CiQueueState {
   counts?: { deferred: number; admitted: number; merged: number; conflicts: number };
 }
 
-/** w9701: a trunk build break, as read from the gate's build step logs (server/trunkHold.ts). */
+/** w9701 / w10234: a trunk break (build error or broken test), as read from gate logs or test history (server/trunkHold.ts). */
 export interface TrunkBreak {
+  /** w10234: 'build' (default, compiler/clippy error) or 'test' (same test failing across unrelated PR gates). */
+  kind?: 'build' | 'test';
+  /** w10234: for kind === 'test', the failing test's full name. */
+  test?: string;
+  /** w10234: the frantic fix request id filed or raised for this break. */
+  fixRequest?: string;
+  /** w10234: the PR number fixing this break, once seen. */
+  fixPr?: number;
   /** When the first run seen failing on it was created: a PR run created before it may be on the trunk before the break, so it is not cancelled. */
   since?: string;
-  /** The first error, normalised: "<file>:<line>:<col> <message>". */
+  /** The first error, normalised: "<file>:<line>:<col> <message>" or "test:<testName>". */
   key: string;
-  /** The file it is in (forward slashes, repo-relative). */
+  /** The file it is in (forward slashes, repo-relative; may be empty for a test break whose log names no file). */
   file: string;
-  /** The error line itself, as the compiler printed it (clipped). */
+  /** The error line itself, as the compiler or test printed it (clipped). */
   error: string;
   /** The trunk commits the failing runs merged into (newest last). */
   bases: string[];
-  /** The runs and branches it was read from (the first two set the hold). */
+  /** The runs and branches it was read from (the first two/three set the hold). */
   runs: number[];
   branches: string[];
   /** The pull request heads whose gate failed on it: a CI wait on one of them is held, not woken (it failed on the trunk). */

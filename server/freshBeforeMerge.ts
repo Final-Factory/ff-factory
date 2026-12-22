@@ -29,9 +29,20 @@ const FULL_FILES = new Set([
 
 const FULL_PREFIXES = ['.cargo/', 'tools/ci-runners/', '.github/actions/'];
 
+/**
+ * w10234: plain data lists under tools/ci-runners/ that do not change workspace compilation or crate APIs.
+ * On 2026-12-22, PRs adding tests to test_suites.txt triggered "main moved in workspace/CI files" on 14 of 15
+ * pre-merge freshness rechecks across unrelated PRs (including restarting ffu#3045 twice).
+ */
+const NON_FULL_FILES = new Set([
+  'tools/ci-runners/test_suites.txt',
+  'tools/ci-runners/test_timeouts.txt',
+]);
+
 /** Whether `f` is a workspace-wide / CI-definition file that reaches every crate (mirrors ffu gate_select.py). */
 export function isFullFfuFile(f: string): boolean {
   const norm = f.replace(/\\/g, '/');
+  if (NON_FULL_FILES.has(norm)) return false;
   if (FULL_FILES.has(norm) || norm === 'build.rs' || norm.endsWith('/build.rs')) return true;
   return FULL_PREFIXES.some((p) => norm.startsWith(p));
 }
@@ -81,6 +92,30 @@ interface GhCommitLite {
 }
 
 /**
+ * w10234: walk the first-parent chain of `commits` (newest first, as returned by GitHub's `/commits?sha=trunk&since=...`)
+ * so a merged feature branch's older parent never pulls hours of unrelated trunk history into `changedFiles(base, tip)`.
+ */
+export function firstParentRange(commits: readonly GhCommitLite[]): { base?: string; tip?: string; count: number } {
+  const tip = commits[0]?.sha;
+  if (!tip) return { count: 0 };
+  const bySha = new Map<string, GhCommitLite>();
+  for (const c of commits) if (c.sha) bySha.set(c.sha, c);
+  let cur: GhCommitLite | undefined = commits[0];
+  let count = 0;
+  const seen = new Set<string>();
+  while (cur?.sha && !seen.has(cur.sha)) {
+    seen.add(cur.sha);
+    count++;
+    const p0 = cur.parents?.[0]?.sha;
+    if (!p0) return { tip, count };
+    const next = bySha.get(p0);
+    if (!next) return { base: p0, tip, count };
+    cur = next;
+  }
+  return { base: cur?.parents?.[0]?.sha, tip, count };
+}
+
+/**
  * Checks whether `pr` at `head` is stale against `c.trunk` in overlapping `src/` crates since its green gate run.
  * If stale, merges the trunk into the PR branch (`updateBranch`) and returns the new head so the caller can wait
  * for the fast incremental recheck instead of merging blindly. Fails open (`{ action: 'merge' }`) on API errors.
@@ -109,15 +144,14 @@ export async function checkPreMergeFreshness(
     const commits = JSON.parse(commitsRes.stdout) as GhCommitLite[];
     if (!commits.length) return { action: 'merge', why: `${c.trunk} has not moved since gate started` };
 
-    const tip = commits[0]?.sha;
-    const base = commits[commits.length - 1]?.parents?.[0]?.sha;
+    const { base, tip, count } = firstParentRange(commits);
     if (!tip || !base || tip === base) return { action: 'merge', why: `${c.trunk} base/tip unchanged` };
 
     // 3. Compare files changed on trunk vs files changed by this PR.
     const [mainFiles, facts] = await Promise.all([changedFiles(gh, c, base, tip), prFacts(gh, c, pr)]);
     const { overlap, crates, full } = hasCrateOverlap(facts.files, mainFiles);
     if (!overlap) {
-      return { action: 'merge', why: `${c.trunk} moved (${commits.length} commit(s)) only in unrelated crates` };
+      return { action: 'merge', why: `${c.trunk} moved (${count} commit(s)) only in unrelated crates` };
     }
 
     // 4. Stale in overlapping src/ crates: merge trunk into PR branch so CI runs the fast recheck.
@@ -144,7 +178,7 @@ export async function checkPreMergeFreshness(
       action: 'recheck',
       newHead: after.head,
       crates,
-      why: `${c.trunk} moved in ${full ? 'workspace/CI files' : crates.join(', ')} (${commits.length} commit(s) since ${green.created_at.slice(11, 16)}Z)`,
+      why: `${c.trunk} moved in ${full ? 'workspace/CI files' : crates.join(', ')} (${count} commit(s) since ${green.created_at.slice(11, 16)}Z)`,
     };
   } catch (e) {
     console.warn(`fresh before merge: ${c.repo}#${pr}: ${(e as Error).message} (fail open)`);

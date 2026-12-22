@@ -16,6 +16,10 @@ export interface CiQueueWait {
   head?: string;
   /** When the wait was set (ISO). */
   at: string;
+  /** w10234: fixes a broken trunk (red main): always goes first, bypasses throttle, never held back. */
+  trunkFix?: boolean;
+  /** w10234: in-flight pre-merge freshness recheck: never cancelled/re-queued by the queue. */
+  recheck?: boolean;
 }
 
 export interface CiQueueLedger {
@@ -26,7 +30,7 @@ export interface CiQueueLedger {
   getCiQueue(repo: string): CiQueueState | undefined;
   putCiQueue(repo: string, s: CiQueueState): void;
   /** The trunk was merged into a waited-on branch: its CI waits at `from` now wait on `to`. */
-  moveCiHead(ref: string, from: string, to: string): void;
+  moveCiHead(ref: string, from: string, to: string, opts?: { by?: 'ci-queue' | 'fresh-before-merge'; recheck?: boolean }): void;
   /** Merging the trunk in conflicted: wake the requests waiting on `ref` with `why`. */
   wakeCiWait(ref: string, why: string): string[];
 }
@@ -151,14 +155,37 @@ export class CiQueueWatch {
       const since = Math.min(Date.parse(w.at) || now, e ? Date.parse(e.since) || now : now);
       if (e && !e.conflict && w.head && (sameSha(w.head, e.head) || (e.from && sameSha(w.head, e.from)))) {
         const queued = gate.find((r) => r.status !== 'in_progress' && r.head_sha && sameSha(r.head_sha, e.head));
-        cands.push({ ref: w.ref, pr: w.pr, head: e.head, run: queued?.id ?? e.run, queued: !!queued, request: w.request, ...(w.priority ? { priority: w.priority } : {}), since, ...(e.admittedAt ? { admitted: true } : {}) });
+        cands.push({
+          ref: w.ref,
+          pr: w.pr,
+          head: e.head,
+          run: queued?.id ?? e.run,
+          queued: !!queued,
+          request: w.request,
+          ...(w.priority ? { priority: w.priority } : {}),
+          since,
+          ...(e.admittedAt ? { admitted: true } : {}),
+          ...(w.trunkFix ? { trunkFix: true } : {}),
+          ...(w.recheck ? { recheck: true } : {}),
+        });
         continue;
       }
       if (!w.head) continue;
       const q = gate.find((r) => r.status !== 'in_progress' && r.head_sha && sameSha(r.head_sha, w.head!));
       if (!q) continue;
       if (e?.conflict) s.entries = s.entries.filter((x) => x !== e);
-      cands.push({ ref: w.ref, pr: w.pr, head: w.head, run: q.id, queued: true, request: w.request, ...(w.priority ? { priority: w.priority } : {}), since });
+      cands.push({
+        ref: w.ref,
+        pr: w.pr,
+        head: w.head,
+        run: q.id,
+        queued: true,
+        request: w.request,
+        ...(w.priority ? { priority: w.priority } : {}),
+        since,
+        ...(w.trunkFix ? { trunkFix: true } : {}),
+        ...(w.recheck ? { recheck: true } : {}),
+      });
     }
     // Nothing to order (no wait's gate run queued, nothing held back or admitted): no runner or job reads, the look ends here.
     if (!cands.length && !s.entries.length) {

@@ -78,8 +78,8 @@ import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
-import { repoCi } from './repoCi.ts';
-import { MASS_MERGE_MAX_MS } from './trunkHold.ts';
+import { repoCi, type RepoCi } from './repoCi.ts';
+import { FIX_MARK, MASS_MERGE_MAX_MS } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
@@ -6541,10 +6541,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** w9702: the CI queue's listing for ci_hold (set by the portal once its queue watch exists). */
   ciQueueListing?: () => string;
 
-  /** w9702: the open CI waits on pull requests of `repo` the CI queue orders (Blocked requests' ci gates no hold set aside). */
-  ciQueueWaits(repo: string): { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string }[] {
+  /** w9702 / w10234: the open CI waits on pull requests of `repo` the CI queue orders (Blocked requests' ci gates no hold set aside). */
+  ciQueueWaits(repo: string): { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean }[] {
     const r = repo.toLowerCase();
-    const out: { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string }[] = [];
+    const out: { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean }[] = [];
     const seen = new Set<string>();
     const ws = [...this.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup').sort((a, b) => priorityIndex(b.priority) - priorityIndex(a.priority));
     for (const w of ws) {
@@ -6554,10 +6554,141 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const key = `${g.ref.toLowerCase()}@${(g.head ?? '').toLowerCase()}`;
         if (pr === undefined || seen.has(key)) continue;
         seen.add(key);
-        out.push({ request: w.id, ...(w.priority ? { priority: w.priority } : {}), ref: g.ref, pr, ...(g.head ? { head: g.head } : {}), at: g.at });
+        const trunkFix = this.isTrunkFixWork(w, repo, pr);
+        const recheck = !!g.mergeOnGreen?.recheck;
+        out.push({
+          request: w.id,
+          ...(w.priority ? { priority: w.priority } : {}),
+          ref: g.ref,
+          pr,
+          ...(g.head ? { head: g.head } : {}),
+          at: g.at,
+          ...(trunkFix ? { trunkFix: true } : {}),
+          ...(recheck ? { recheck: true } : {}),
+        });
       }
     }
     return out;
+  }
+
+  /**
+   * w10234: whether `w` (and optionally its PR `pr` in `repo`) is fixing a broken trunk (red main).
+   * Safe signals: linked to an active trunk-red hold (`fixRequest` / `fixPr` / matching test or file in title),
+   * or a frantic request explicitly marked `[fixes-trunk]`.
+   */
+  isTrunkFixWork(w: WorkItem, repo: string, pr?: number): boolean {
+    const r = repo.toLowerCase();
+    const red = this.allCiHolds().find(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r)?.h;
+    if (red?.trunk) {
+      if (red.trunk.fixRequest === w.id) return true;
+      if (pr !== undefined && red.trunk.fixPr === pr) return true;
+      const title = (w.title ?? '').toLowerCase();
+      if (red.trunk.test) {
+        const shortName = red.trunk.test.split('::').pop()?.toLowerCase() ?? '';
+        const modName = red.trunk.test.split('/').pop()?.split('::')[0]?.toLowerCase() ?? '';
+        if ((shortName.length >= 6 && title.includes(shortName)) || (modName.length >= 6 && title.includes(modName))) return true;
+      }
+      if (red.trunk.file && title.includes(red.trunk.file.toLowerCase())) return true;
+    }
+    if (w.priority === 'frantic' && (w.title ?? '').toLowerCase().includes(`[${FIX_MARK}]`)) return true;
+    return false;
+  }
+
+  /** w10234: PR numbers linked to a trunk-red hold's fix request (so TrunkWatch lets them run and watches them merge). */
+  trunkFixPrs(h: CiHold): number[] {
+    const out: number[] = [];
+    if (h.trunk?.fixPr) out.push(h.trunk.fixPr);
+    if (h.trunk?.fixRequest) {
+      const w = this.store.work.get(h.trunk.fixRequest);
+      if (w) {
+        const r = h.repo.toLowerCase();
+        for (const g of gatesOf(w)) {
+          if ((g.kind === 'ci' || g.kind === 'pr') && g.ref && repoOfRef(g.ref) === r) {
+            const n = numOfRef(g.ref);
+            if (n !== undefined) out.push(n);
+          }
+        }
+        for (const p of w.prs ?? []) {
+          if (p.repo.toLowerCase() === r) out.push(p.number);
+        }
+      }
+    }
+    return [...new Set(out)];
+  }
+
+  /**
+   * w10234: when a trunk-red hold is detected (build or broken test), find an existing open fix request and raise it to
+   * frantic, or file one frantic fix request immediately so a worker fixes trunk right away.
+   */
+  ensureTrunkFix(h: CiHold, c: RepoCi): { id: string; action: 'filed' | 'raised' | 'existing' } | undefined {
+    const brk = h.trunk;
+    if (!brk) return undefined;
+    if (brk.fixRequest) {
+      const cur = this.store.work.get(brk.fixRequest);
+      if (cur && !workClosed(cur)) return { id: cur.id, action: 'existing' };
+    }
+    const repoShort = c.repo.split('/')[1]?.toLowerCase() ?? c.repo.toLowerCase();
+    const needleTest = brk.test?.split('::').pop()?.toLowerCase() ?? '';
+    const needleMod = brk.test?.split('/').pop()?.split('::')[0]?.toLowerCase() ?? '';
+    const needleFile = brk.file?.toLowerCase() ?? '';
+    const open = [...this.store.work.values()].filter((w) => !workClosed(w));
+    const existing = open.find((w) => {
+      const hay = `${w.title}\n${w.brief}`.toLowerCase();
+      if (!hay.includes(repoShort) && !hay.includes(c.repo.toLowerCase())) return false;
+      if (needleTest.length >= 6 && hay.includes(needleTest)) return true;
+      if (needleMod.length >= 6 && hay.includes(needleMod) && hay.includes(c.trunk.toLowerCase())) return true;
+      if (needleFile && hay.includes(needleFile) && (hay.includes('build') || hay.includes(c.trunk.toLowerCase()) || hay.includes('broken'))) return true;
+      return false;
+    });
+    if (existing) {
+      if (existing.priority !== 'frantic') {
+        const old = existing.priority;
+        existing.priority = 'frantic';
+        this.stamp(existing, `raised to frantic from ${old} by FF Factory: ${h.id} (${clip(h.why, 160)})`);
+        this.store.putWork(existing);
+        return { id: existing.id, action: 'raised' };
+      }
+      return { id: existing.id, action: 'existing' };
+    }
+    const now = this.now();
+    const by = asRequester(this.d.identity.systemPayer());
+    const label = brk.kind === 'test' ? brk.test ?? brk.key : brk.file || brk.key;
+    const title = clip(`${c.repo.split('/')[1]} ${c.trunk}: fix broken ${brk.kind === 'test' ? `test ${label}` : `build in ${label}`} [${FIX_MARK}]`, 120);
+    const brief = [
+      `Repo ${c.repo}, ${c.trunk} (auto-filed by FF Factory for trunk-red hold ${h.id}).`,
+      '',
+      brk.kind === 'test'
+        ? `The test \`${brk.test}\` failed in ${brk.branches.length} unrelated PR gate runs (${brk.branches.slice(0, 6).join(', ')}). Other PR gates are held until this fix merges.`
+        : `The build failed in ${brk.branches.length} unrelated PR gate runs on \`${brk.key}\` (${brk.branches.slice(0, 6).join(', ')}). Other PR gates are held until this fix merges.`,
+      brk.error ? `\nError:\n${brk.error}` : '',
+      brk.file ? `\nFile mentioned: \`${brk.file}\`` : '',
+      `\nInclude \`[${FIX_MARK}]\` in the PR title (or the \`${FIX_MARK}\` label) so it bypasses the trunk hold and merges on its first green run without pre-merge freshness restarts.`,
+      `\nDone when: root cause on ${c.trunk} is fixed without weakening or skipping the test, CI is green, and the PR is merged.`,
+    ].filter(Boolean).join('\n');
+    const isFfu = c.repo.toLowerCase() === 'final-factory/ffu';
+    const w: WorkItem = {
+      id: `w${++this.store.workSeq}`,
+      title,
+      brief: clip(brief, 8000),
+      priority: 'frantic',
+      keys: [...new Set([`trunk-break:${h.id}`, ...(brk.test ? [`test:${brk.test}`] : []), ...(brk.file ? [`file:${brk.file}`] : [])])],
+      requestedBy: by,
+      requesters: [by],
+      humanAsked: false,
+      status: 'new',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      sessionIds: [],
+      overlaps: [],
+      asks: 0,
+      log: [],
+      approval: { state: 'approved', by: 'auto', at: now.toISOString() },
+      ...(isFfu ? { needsGameSandbox: false, headless: true } : {}),
+    };
+    this.stamp(w, `auto-filed frantic fix by FF Factory for trunk-red hold ${h.id}`);
+    this.store.putWork(w);
+    this.dispatchOrGather(w, 'work_request', by, `[trunk-red] Auto-filed frantic fix ${w.id} "${w.title}" for ${h.id} (${clip(h.why, 180)}). Start it immediately.`);
+    return { id: w.id, action: 'filed' };
   }
 
   /** w9702: whether a live CI hold of any kind holds `repo` (the CI queue then admits and holds back nothing). */
@@ -6573,9 +6704,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putSettings({ ciQueue: { ...this.store.settings.ciQueue, [repo.toLowerCase()]: q } });
   }
 
-  /** w9702: the CI queue merged the trunk into `ref`'s branch: its CI waits at `from` wait on `to` now. */
-  moveCiHead(ref: string, from: string, to: string): void {
+  /** w9702 / w10234: FF Factory merged the trunk into `ref`'s branch: its CI waits at `from` wait on `to` now. */
+  moveCiHead(ref: string, from: string, to: string, opts?: { by?: 'ci-queue' | 'fresh-before-merge'; recheck?: boolean }): void {
     const same = (a: string | undefined, b: string) => !!a && (a.toLowerCase().startsWith(b.toLowerCase()) || b.toLowerCase().startsWith(a.toLowerCase()));
+    const actor = opts?.by === 'fresh-before-merge' ? "FF Factory's pre-merge freshness check" : "FF Factory's CI queue";
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked') continue;
       let moved = false;
@@ -6585,11 +6717,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         // The merge on green the worker left (w2045) merges at `to` too: at its old head GitHub refused it with "Head branch
         // was modified" (ffu#2704, #2707, #2719, #2727, FinalFactory#4798, 18 Dec), and the worker was woken to merge it itself.
         // `to` is `from` plus GitHub's own merge of the trunk, the commit whose CI the gate waits on, so only green CI merges it.
-        if (g.mergeOnGreen && same(g.mergeOnGreen.head, from)) g.mergeOnGreen = { ...g.mergeOnGreen, head: to.toLowerCase() };
+        if (g.mergeOnGreen && same(g.mergeOnGreen.head, from)) {
+          g.mergeOnGreen = {
+            ...g.mergeOnGreen,
+            head: to.toLowerCase(),
+            ...(opts?.recheck ? { rechecks: (g.mergeOnGreen.rechecks ?? 0) + 1, recheck: true } : {}),
+          };
+        }
         moved = true;
       }
       if (!moved) continue;
-      this.stamp(w, `${ref}: FF Factory's CI queue merged the trunk into the branch; CI is now waited on at ${to.slice(0, 10)} (pull the branch before pushing again)`);
+      this.stamp(w, `${ref}: ${actor} merged the trunk into the branch; CI is now waited on at ${to.slice(0, 10)} (pull the branch before pushing again)`);
       this.store.putWork(w);
     }
   }
