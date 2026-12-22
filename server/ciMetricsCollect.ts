@@ -1,0 +1,620 @@
+// Automated CI run, job, step and PR collector (w10240): records every completed workflow run's jobs and steps
+// (queued, started, finished, runner, computer, result, reason, PR and request) for Final-Factory/ffu and
+// Final-Factory/FinalFactory into the existing test-history.db (tables ci_runs, ci_jobs, ci_steps, ci_prs).
+// Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
+// and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
+import type { Config } from './config.ts';
+import type { Identity } from './identity.ts';
+import type { RunOptions, RunResult } from './proc.ts';
+import type { Store } from './store.ts';
+import { dryRun } from './dryRun.ts';
+import { budgetOf, GH_LOW_REMAINING, ghGet } from './ghBudget.ts';
+import { ghRunner } from './githubTokens.ts';
+import { requestsForPr } from './masterBatch.ts';
+import { testHistorySettings } from './testHistoryCi.ts';
+import {
+  FFU_REPO,
+  type CiJobRecord,
+  type CiPrRecord,
+  type CiRunReason,
+  type CiRunRecord,
+  type CiStepCategory,
+  type CiStepRecord,
+  type TestHistory,
+} from './testHistory.ts';
+
+type Runner = (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>;
+
+const EVERY_MS = 5 * 60_000;
+const INITIAL_DELAY_MS = 45_000;
+const DAY_MS = 86_400_000;
+/** Max job-detail API calls per repo per 5-min tick: keeps REST usage well below GitHub's 5,000/hr limit. */
+const LIVE_JOBS_PER_LOOK = 25;
+const BACKFILL_JOBS_PER_LOOK = 20;
+const BACKFILL_MAX_DAYS = 90;
+const BACKFILL_DEFAULT_DAYS = 30;
+const PR_BACKFILL_PAGES_PER_LOOK = 2;
+const HARD_LOW_REMAINING = 150;
+
+// ---------------------------------------------------------------- pure classification & parsing
+
+const obj = (v: unknown): Record<string, unknown> | undefined => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined);
+const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+
+/** Seconds between two ISO timestamps, clamped >= 0, or null if either is missing/unparseable. */
+export function diffSec(a: string | null | undefined, b: string | null | undefined): number | null {
+  if (!a || !b) return null;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return null;
+  return Math.max(0, Math.round((tb - ta) / 1000));
+}
+
+/**
+ * Derive the physical computer name from a GitHub Actions runner name.
+ * Examples:
+ * - "ffghr-loth2400-ffu2-eecf989f" -> "loth2400"
+ * - "ffghr-loth2400-2-bd3a897a" -> "loth2400"
+ * - "ffu-biscuit" -> "biscuit"
+ * - "ffu-lothdesktop-2" -> "lothdesktop"
+ * - "ff-m3-1" -> "m3"
+ * - "GitHub Actions 14" / "Hosted Agent" -> "github-hosted"
+ */
+export function computerOfRunner(runner: string | null | undefined): string | null {
+  const r = runner?.trim();
+  if (!r) return null;
+  if (/^(?:github actions|hosted agent|azure pipelines)/i.test(r)) return 'github-hosted';
+  const ffbox = /^ffghr-([a-z0-9]+)-/i.exec(r);
+  if (ffbox) return ffbox[1]!.toLowerCase();
+  const named = /^(?:ffu|ff|unity|game|runner)-([a-z0-9]+?)(?:-\d+)?$/i.exec(r);
+  if (named) return named[1]!.toLowerCase();
+  const plain = /^([a-z0-9]+?)(?:-\d+)?$/i.exec(r);
+  if (plain) return plain[1]!.toLowerCase();
+  return r.toLowerCase().slice(0, 40);
+}
+
+/** Normalize a step name into a cross-repo category for cost and speed breakdowns. */
+export function stepCategoryOf(name: string): CiStepCategory {
+  const s = name.toLowerCase();
+  if (/inherited\.py|re-run at main/.test(s)) return 'inherited';
+  if (/crosscheck|renderer golden images|world-wide sim switch|fuzz\.sh/.test(s)) return 'test';
+  if (/^(?:complete job|complete runner|post run |post )/.test(s) || /keep target\/|runner health|rm -rf|clean ?up/.test(s)) return 'cleanup';
+  if (/upload-artifact|hand the test results|post test-results|dump unity editor log|print test result/.test(s)) return 'upload';
+  if (/actions\/cache|rust-cache|compile cache|cargo home|mark this change green|refresh the branch entry|offer the workspace to the host's cache/.test(s)) return 'cache';
+  if (/actions\/checkout|host mirrors|warm workspace|restore the workspace|wait for the host git mirror|materialize git lfs/.test(s)) return 'checkout';
+  if (/^(?:set up job|set up runner)/.test(s) || /toolchain|ffu-runner|empty test results|what the drive|fuzz\/cargo\.lock|sanitize branch|does this change|which ffbox|gate_select\.py|green_reuse\.py/.test(s)) return 'setup';
+  if (/test build|clippy|cargo build|cargo check|'s builds|builds without|\bcompile\b|\bbuild\b/.test(s) && !/run tests|fast suite/.test(s)) return 'compile';
+  if (/fast suite|activate unity and run tests|run_tests_parallel|cargo test|crosscompare|crosscheck|playmode|editmode|master batch|culprit|ui_drive|\btest\b|\btests\b/.test(s)) return 'test';
+  return 'other';
+}
+
+/** Extract green_reuse tree-diff key and cache hit status from ffu gate step names (zero log downloads). */
+export function extractGreenReuseInfo(steps: readonly { name: string }[]): { greenKey: string | null; cacheHit: 0 | 1 | null } {
+  let greenKey: string | null = null;
+  let cacheHit: 0 | 1 | null = null;
+  for (const s of steps) {
+    if (!s.name.includes('green_reuse.py')) continue;
+    const km = /--key\s+"?([0-9a-f]{12,64})"?/i.exec(s.name);
+    if (km) greenKey = km[1]!.toLowerCase();
+    const hm = /--hit\s+"?(true|false)"?/i.exec(s.name);
+    if (hm) cacheHit = hm[1]!.toLowerCase() === 'true' ? 1 : 0;
+  }
+  return { greenKey, cacheHit };
+}
+
+/** Extract a request id (wNNN) from PR body (`Request: wNNN` / `Part of: wNNN`) or branch name. */
+export function extractRequestFromText(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const tagged = /(?:^|\n)\s*(?:Request|Part of)\s*:\s*(w\d{3,6})\b/i.exec(text);
+  if (tagged) return tagged[1]!.toLowerCase();
+  const bare = /(?:^|[^a-z0-9])(w\d{3,6})(?:[^0-9]|$)/i.exec(text);
+  return bare ? bare[1]!.toLowerCase() : null;
+}
+
+/** Workflow file basename from GitHub's `path` (e.g. ".github/workflows/ci.yml" -> "ci.yml"). */
+export function workflowFileOf(workflowPath: string | null | undefined, fallbackName: string | null | undefined): string {
+  const p = workflowPath?.trim();
+  if (p) {
+    const slash = p.lastIndexOf('/');
+    return slash >= 0 ? p.slice(slash + 1) : p;
+  }
+  return fallbackName?.trim() || 'unknown';
+}
+
+export interface RawGhRun {
+  id: number;
+  runAttempt: number;
+  workflow: string;
+  name: string | null;
+  event: string;
+  branch: string | null;
+  sha: string | null;
+  pr: number | null;
+  status: string;
+  conclusion: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  updatedAt: string | null;
+  commitMessage: string | null;
+  url: string | null;
+}
+
+export interface RawGhStep {
+  number: number;
+  name: string;
+  conclusion: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface RawGhJob {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  runnerName: string | null;
+  createdAt: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  steps: RawGhStep[];
+}
+
+/** Classify why a CI run executed across both Final-Factory/ffu and Final-Factory/FinalFactory. */
+export function classifyRunReason(
+  run: Pick<RawGhRun, 'workflow' | 'event' | 'branch' | 'commitMessage'>,
+  jobs: readonly Pick<CiJobRecord, 'name' | 'conclusion' | 'cacheHit'>[],
+  hasPriorGreen: boolean,
+): CiRunReason {
+  const wf = run.workflow.toLowerCase();
+  const ev = run.event.toLowerCase();
+  const br = (run.branch ?? '').toLowerCase();
+  if (wf === 'culprit.yml' || (ev === 'workflow_run' && wf.includes('culprit'))) return 'culprit';
+  if (wf === 'master-batch.yml') return 'main-batch';
+  if (ev === 'push' && /^v\d/.test(br)) return 'release';
+  if (ev === 'push' && wf === 'main.yml' && (br === 'master' || br === 'pre-1.0')) return 'release';
+  if ((ev === 'push' || ev === 'workflow_dispatch') && (br === 'main' || br === 'master' || br === 'pre-1.0')) {
+    if (wf === 'ci.yml' || wf === 'mainhash.yml') return 'main-batch';
+  }
+  if (ev === 'schedule') return 'schedule';
+  if (ev === 'pull_request' || ev === 'pull_request_target') {
+    const greenHit = jobs.some((j) => j.cacheHit === 1);
+    const mergeMainMsg = !!run.commitMessage && /^merge (?:branch ['"]main['"]|remote-tracking branch ['"]origin\/main['"])/i.test(run.commitMessage);
+    if (greenHit || hasPriorGreen || (mergeMainMsg && wf === 'ci.yml')) return 'recheck';
+    return 'pr-gate';
+  }
+  return 'other';
+}
+
+/** Convert raw GitHub run + jobs into a normalized CiRunRecord ready for test-history.db. */
+export function buildCiRunRecord(
+  repo: string,
+  raw: RawGhRun,
+  rawJobs: readonly RawGhJob[],
+  opts: { pr: number | null; request: string | null; hasPriorGreen: boolean },
+): CiRunRecord {
+  let runGreenKey: string | null = null;
+  const jobs: CiJobRecord[] = rawJobs.map((j) => {
+    const steps: CiStepRecord[] = j.steps.map((s) => ({
+      stepNum: s.number,
+      name: s.name.slice(0, 300),
+      category: stepCategoryOf(s.name),
+      conclusion: s.conclusion,
+      startedAt: s.startedAt,
+      completedAt: s.completedAt,
+      runS: diffSec(s.startedAt, s.completedAt),
+    }));
+    const green = extractGreenReuseInfo(j.steps);
+    if (green.greenKey && !runGreenKey) runGreenKey = green.greenKey;
+    const ranOnRunner = !!j.runnerName && j.conclusion !== 'skipped';
+    return {
+      jobId: j.id,
+      name: j.name.slice(0, 200),
+      status: j.status,
+      conclusion: j.conclusion,
+      runner: j.runnerName,
+      computer: computerOfRunner(j.runnerName),
+      createdAt: j.createdAt,
+      startedAt: j.startedAt,
+      completedAt: j.completedAt,
+      queueS: ranOnRunner ? diffSec(j.createdAt, j.startedAt) : null,
+      runS: ranOnRunner ? diffSec(j.startedAt, j.completedAt) : 0,
+      cacheHit: green.cacheHit,
+      steps,
+    };
+  });
+
+  const startedJobs = jobs.filter((j) => j.runner && j.conclusion !== 'skipped' && j.queueS !== null);
+  const queueS = startedJobs.length
+    ? Math.min(...startedJobs.map((j) => j.queueS!))
+    : diffSec(raw.createdAt, raw.startedAt);
+  const completedTimes = jobs.map((j) => j.completedAt).filter((t): t is string => !!t).sort();
+  const completedAt = completedTimes.at(-1) ?? raw.updatedAt;
+  const startedTimes = jobs.map((j) => j.startedAt).filter((t): t is string => !!t).sort();
+  const startedAt = startedTimes[0] ?? raw.startedAt;
+  const runS = diffSec(startedAt, completedAt);
+  const runnerS = jobs.reduce((sum, j) => sum + (j.runS ?? 0), 0);
+  const reason = classifyRunReason(raw, jobs, opts.hasPriorGreen);
+
+  return {
+    repo,
+    runId: raw.id,
+    attempt: raw.runAttempt,
+    workflow: raw.workflow,
+    name: raw.name,
+    event: raw.event,
+    reason,
+    branch: raw.branch,
+    sha: raw.sha,
+    pr: opts.pr,
+    request: opts.request,
+    status: raw.status,
+    conclusion: raw.conclusion,
+    createdAt: raw.createdAt,
+    startedAt,
+    completedAt,
+    queueS,
+    runS,
+    runnerS,
+    greenKey: runGreenKey,
+    url: raw.url,
+    jobs,
+  };
+}
+
+// ---------------------------------------------------------------- GitHub REST adapter
+
+export interface CiMetricsGh {
+  /** Completed workflow runs for a repo, newest first; optional `created` filter (e.g. "2026-12-20"). */
+  runs(repo: string, opts: { page: number; created?: string }): Promise<RawGhRun[]>;
+  /** All jobs (and steps) for one run attempt. */
+  jobs(repo: string, runId: number, attempt: number): Promise<RawGhJob[]>;
+  /** Pull requests sorted by updated_at desc. */
+  prs(repo: string, page: number): Promise<CiPrRecord[]>;
+}
+
+const said = (r: RunResult) => (r.stderr || r.stdout || `exit ${r.code}`).trim().split('\n')[0]!.slice(0, 200);
+
+export function parseGhRuns(body: unknown): RawGhRun[] {
+  const j = obj(body);
+  const list = Array.isArray(j?.workflow_runs) ? j.workflow_runs : [];
+  const out: RawGhRun[] = [];
+  for (const item of list) {
+    const r = obj(item);
+    if (!r || typeof r.id !== 'number') continue;
+    const prs = Array.isArray(r.pull_requests) ? r.pull_requests.map(obj).map((p) => p?.number).filter((n): n is number => typeof n === 'number') : [];
+    const headCommit = obj(r.head_commit);
+    out.push({
+      id: r.id,
+      runAttempt: typeof r.run_attempt === 'number' && r.run_attempt > 0 ? r.run_attempt : 1,
+      workflow: workflowFileOf(str(r.path), str(r.name)),
+      name: str(r.name),
+      event: str(r.event) ?? 'unknown',
+      branch: str(r.head_branch),
+      sha: str(r.head_sha),
+      pr: prs[0] ?? null,
+      status: str(r.status) ?? 'unknown',
+      conclusion: str(r.conclusion),
+      createdAt: str(r.created_at) ?? new Date().toISOString(),
+      startedAt: str(r.run_started_at),
+      updatedAt: str(r.updated_at),
+      commitMessage: str(headCommit?.message)?.slice(0, 200) ?? null,
+      url: str(r.html_url),
+    });
+  }
+  return out;
+}
+
+export function parseGhJobs(body: unknown): RawGhJob[] {
+  const j = obj(body);
+  const list = Array.isArray(j?.jobs) ? j.jobs : [];
+  const out: RawGhJob[] = [];
+  for (const item of list) {
+    const job = obj(item);
+    if (!job || typeof job.id !== 'number') continue;
+    const rawSteps = Array.isArray(job.steps) ? job.steps : [];
+    const steps: RawGhStep[] = [];
+    for (const sItem of rawSteps) {
+      const s = obj(sItem);
+      if (!s || typeof s.number !== 'number' || typeof s.name !== 'string') continue;
+      steps.push({
+        number: s.number,
+        name: s.name,
+        conclusion: str(s.conclusion),
+        startedAt: str(s.started_at),
+        completedAt: str(s.completed_at),
+      });
+    }
+    out.push({
+      id: job.id,
+      name: str(job.name) ?? `job-${job.id}`,
+      status: str(job.status) ?? 'unknown',
+      conclusion: str(job.conclusion),
+      runnerName: str(job.runner_name),
+      createdAt: str(job.created_at),
+      startedAt: str(job.started_at),
+      completedAt: str(job.completed_at),
+      steps,
+    });
+  }
+  return out;
+}
+
+export function parseGhPrs(repo: string, body: unknown): CiPrRecord[] {
+  const list = Array.isArray(body) ? body : [];
+  const out: CiPrRecord[] = [];
+  for (const item of list) {
+    const p = obj(item);
+    if (!p || typeof p.number !== 'number') continue;
+    const head = obj(p.head);
+    const base = obj(p.base);
+    const user = obj(p.user);
+    const mergedAt = str(p.merged_at);
+    const branch = str(head?.ref);
+    const title = str(p.title)?.slice(0, 200) ?? null;
+    const bodyText = typeof p.body === 'string' ? p.body : '';
+    const request = extractRequestFromText(bodyText) ?? extractRequestFromText(branch) ?? extractRequestFromText(title);
+    out.push({
+      repo,
+      pr: p.number,
+      title,
+      branch,
+      base: str(base?.ref),
+      headSha: str(head?.sha),
+      mergeSha: str(p.merge_commit_sha),
+      request,
+      author: str(user?.login),
+      state: mergedAt ? 'merged' : (str(p.state) ?? 'open'),
+      createdAt: str(p.created_at) ?? new Date().toISOString(),
+      mergedAt,
+      closedAt: str(p.closed_at),
+      updatedAt: str(p.updated_at) ?? str(p.created_at) ?? new Date().toISOString(),
+    });
+  }
+  return out;
+}
+
+export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => string | undefined): CiMetricsGh {
+  const get = async (what: string, p: string, timeoutMs = 30_000): Promise<unknown> => {
+    const opts: RunOptions = { timeoutMs, env: { ...process.env, GH_PROMPT_DISABLED: '1' } };
+    const r = await ghGet(runnerFor(what), p, opts, who?.());
+    if (r.code !== 0) throw new Error(`gh api ${p}: ${said(r)}`);
+    return JSON.parse(r.stdout) as unknown;
+  };
+  return {
+    runs: async (repo, { page, created }) => {
+      const q = `repos/${repo}/actions/runs?status=completed&per_page=100&page=${page}${created ? `&created=${encodeURIComponent(created)}` : ''}`;
+      return parseGhRuns(await get(`CI runs of ${repo}`, q));
+    },
+    jobs: async (repo, runId, attempt) => {
+      const all: RawGhJob[] = [];
+      for (let page = 1; page <= 5; page++) {
+        const q = `repos/${repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`;
+        const got = parseGhJobs(await get(`CI jobs of ${repo} run ${runId}`, q));
+        all.push(...got);
+        if (got.length < 100) break;
+      }
+      return all;
+    },
+    prs: async (repo, page) => {
+      const q = `repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`;
+      return parseGhPrs(repo, await get(`PRs of ${repo}`, q));
+    },
+  };
+}
+
+// ---------------------------------------------------------------- the collector
+
+export interface CiMetricsCollectorDeps {
+  cfg: Pick<Config, 'dataDir' | 'testHistory'>;
+  history: TestHistory;
+  store?: Pick<Store, 'work'>;
+  identity?: Pick<Identity, 'systemPayer'>;
+  gh?: CiMetricsGh;
+  now?: () => number;
+  log?: (line: string) => void;
+  /** Override backfill depth in days (default: max(testHistory.backfillDays, 30), capped at 90). */
+  backfillDays?: number;
+}
+
+function dayMinus(isoDay: string, days: number): string {
+  const t = Date.parse(`${isoDay}T00:00:00Z`);
+  return new Date(t - days * DAY_MS).toISOString().slice(0, 10);
+}
+
+export class CiMetricsCollector {
+  private timer?: NodeJS.Timeout;
+  private startTimer?: NodeJS.Timeout;
+  private busy = false;
+  private lastError = '';
+  private readonly d: CiMetricsCollectorDeps;
+  private readonly gh: CiMetricsGh;
+
+  constructor(d: CiMetricsCollectorDeps) {
+    this.d = d;
+    this.gh =
+      d.gh ??
+      ghCiMetrics(
+        (what) => ghRunner(d.identity?.systemPayer().userId, what) as Runner,
+        () => d.identity?.systemPayer().userId,
+      );
+  }
+
+  start() {
+    if (dryRun()) return this;
+    this.timer = setInterval(() => void this.look(), EVERY_MS);
+    this.timer.unref?.();
+    this.startTimer = setTimeout(() => void this.look(), INITIAL_DELAY_MS);
+    this.startTimer.unref?.();
+    return this;
+  }
+
+  close() {
+    if (this.timer) clearInterval(this.timer);
+    if (this.startTimer) clearTimeout(this.startTimer);
+  }
+
+  /** One collection pass: recent PRs, live completed runs, and bounded day-sliced backfill per repo. */
+  async look(): Promise<{ runs: number; jobs: number; steps: number; prs: number } | undefined> {
+    const s = testHistorySettings(this.d.cfg);
+    if (!s.enabled || this.busy) return undefined;
+    this.busy = true;
+    const now = (this.d.now ?? Date.now)();
+    const totals = { runs: 0, jobs: 0, steps: 0, prs: 0 };
+    try {
+      const who = this.d.identity?.systemPayer().userId;
+      const b = budgetOf(who, now);
+      if (b && b.remaining < HARD_LOW_REMAINING) {
+        this.d.log?.(`ci metrics: skipped look (GitHub REST remaining ${b.remaining} < ${HARD_LOW_REMAINING})`);
+        return totals;
+      }
+      const allowBackfill = !b || b.remaining >= GH_LOW_REMAINING;
+      const backfillDays = Math.min(BACKFILL_MAX_DAYS, Math.max(1, this.d.backfillDays ?? Math.max(s.backfillDays, BACKFILL_DEFAULT_DAYS)));
+      // Final-Factory/ffu first, then Final-Factory/FinalFactory with the same code.
+      const repos = [...new Set([...(s.ffuRepo ? [s.ffuRepo] : []), s.repo].filter(Boolean))];
+      for (const repo of repos) {
+        const r = await this.collectRepo(repo, now, backfillDays, allowBackfill);
+        totals.runs += r.runs;
+        totals.jobs += r.jobs;
+        totals.steps += r.steps;
+        totals.prs += r.prs;
+      }
+      if (totals.runs || totals.prs) {
+        this.d.log?.(`ci metrics: recorded ${totals.runs} runs (${totals.jobs} jobs, ${totals.steps} steps), ${totals.prs} PRs`);
+      }
+      this.lastError = '';
+      return totals;
+    } catch (e) {
+      const msg = (e as Error).message;
+      if (msg !== this.lastError) this.d.log?.(`ci metrics: read failed: ${msg}`);
+      this.lastError = msg;
+      return totals;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async collectRepo(
+    repo: string,
+    now: number,
+    backfillDays: number,
+    allowBackfill: boolean,
+  ): Promise<{ runs: number; jobs: number; steps: number; prs: number }> {
+    const h = this.d.history;
+    let prsRecorded = 0;
+    const cutoffIso = new Date(now - backfillDays * DAY_MS).toISOString();
+
+    // 1. Live PR sync (page 1, ETag-cached) + incremental PR backfill
+    const livePrs = await this.gh.prs(repo, 1);
+    const enrichedLivePrs = this.enrichPrRequests(repo, livePrs);
+    if (enrichedLivePrs.length) prsRecorded += await h.addCiPrsApart(enrichedLivePrs);
+
+    if (allowBackfill && !h.meta(`ci_metrics_pr_backfill_done:${repo}`)) {
+      let prPage = Number(h.meta(`ci_metrics_pr_backfill_page:${repo}`) ?? '2') || 2;
+      for (let i = 0; i < PR_BACKFILL_PAGES_PER_LOOK; i++) {
+        const pagePrs = await this.gh.prs(repo, prPage);
+        if (!pagePrs.length) {
+          await h.idle();
+          h.setMeta(`ci_metrics_pr_backfill_done:${repo}`, new Date(now).toISOString());
+          break;
+        }
+        prsRecorded += await h.addCiPrsApart(this.enrichPrRequests(repo, pagePrs));
+        const oldest = pagePrs.at(-1)!.updatedAt;
+        prPage++;
+        await h.idle();
+        if (oldest < cutoffIso || pagePrs.length < 100) {
+          h.setMeta(`ci_metrics_pr_backfill_done:${repo}`, new Date(now).toISOString());
+          break;
+        }
+        h.setMeta(`ci_metrics_pr_backfill_page:${repo}`, String(prPage));
+      }
+    }
+
+    // 2. Live completed runs (page 1, ETag-cached)
+    const pending: RawGhRun[] = [];
+    const liveRuns = await this.gh.runs(repo, { page: 1 });
+    for (const r of liveRuns) {
+      if (r.status !== 'completed') continue;
+      if (h.hasCiRun(repo, r.id, r.runAttempt)) continue;
+      pending.push(r);
+      if (pending.length >= LIVE_JOBS_PER_LOOK) break;
+    }
+
+    // 3. Day-sliced backfill (avoids GitHub's 1,000-result pagination cap on actions/runs)
+    let backfillBudget = allowBackfill ? BACKFILL_JOBS_PER_LOOK : 0;
+    if (backfillBudget > 0 && !h.meta(`ci_metrics_backfill_done:${repo}`)) {
+      const today = new Date(now).toISOString().slice(0, 10);
+      const minDay = dayMinus(today, backfillDays);
+      let day = h.meta(`ci_metrics_backfill_day:${repo}`) ?? today;
+      let emptyStreak = Number(h.meta(`ci_metrics_backfill_empty:${repo}`) ?? '0') || 0;
+      let daysChecked = 0;
+
+      while (backfillBudget > 0 && day >= minDay && daysChecked < 3) {
+        daysChecked++;
+        let dayComplete = true;
+        let sawAny = false;
+        for (let page = 1; page <= 10; page++) {
+          const list = await this.gh.runs(repo, { page, created: day });
+          if (!list.length) break;
+          sawAny = true;
+          for (const r of list) {
+            if (r.status !== 'completed') continue;
+            if (h.hasCiRun(repo, r.id, r.runAttempt)) continue;
+            if (pending.some((p) => p.id === r.id && p.runAttempt === r.runAttempt)) continue;
+            if (backfillBudget <= 0) {
+              dayComplete = false;
+              break;
+            }
+            pending.push(r);
+            backfillBudget--;
+          }
+          if (!dayComplete || list.length < 100) break;
+        }
+        if (!dayComplete) break;
+        emptyStreak = sawAny ? 0 : emptyStreak + 1;
+        day = dayMinus(day, 1);
+        await h.idle();
+        h.setMeta(`ci_metrics_backfill_day:${repo}`, day);
+        h.setMeta(`ci_metrics_backfill_empty:${repo}`, String(emptyStreak));
+        if (day < minDay || emptyStreak >= 3) {
+          h.setMeta(`ci_metrics_backfill_done:${repo}`, new Date(now).toISOString());
+          break;
+        }
+      }
+    }
+
+    // 4. Fetch jobs/steps for pending runs (oldest first so green_key recheck detection sees prior green runs first)
+    pending.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const built: CiRunRecord[] = [];
+    const seenGreen = new Set<string>();
+    for (const raw of pending) {
+      const rawJobs = await this.gh.jobs(repo, raw.id, raw.runAttempt);
+      const matched = raw.pr ? undefined : h.findCiPr(repo, raw.sha, raw.branch);
+      const pr = raw.pr ?? matched?.pr ?? null;
+      const storeReqs = pr && this.d.store ? requestsForPr(this.d.store.work.values(), repo, pr) : [];
+      const request = storeReqs[0]?.id ?? matched?.request ?? extractRequestFromText(raw.branch);
+      const greenKey = rawJobs.map((j) => extractGreenReuseInfo(j.steps).greenKey).find((k): k is string => !!k) ?? null;
+      const priorKey = pr && greenKey ? `${pr}:${greenKey}` : null;
+      const hasPriorGreen =
+        !!(priorKey && seenGreen.has(priorKey)) ||
+        !!(pr && greenKey && h.hasPriorGreenKey(repo, pr, greenKey, raw.createdAt));
+      const rec = buildCiRunRecord(repo, raw, rawJobs, { pr, request, hasPriorGreen });
+      built.push(rec);
+      if (priorKey && rec.conclusion === 'success') seenGreen.add(priorKey);
+    }
+
+    if (!built.length) return { runs: 0, jobs: 0, steps: 0, prs: prsRecorded };
+    const written = await h.addCiRunsApart(built);
+    return { ...written, prs: prsRecorded };
+  }
+
+  private enrichPrRequests(repo: string, prs: readonly CiPrRecord[]): CiPrRecord[] {
+    if (!this.d.store) return [...prs];
+    return prs.map((p) => {
+      if (p.request) return p;
+      const reqs = requestsForPr(this.d.store!.work.values(), repo, p.pr);
+      return reqs.length ? { ...p, request: reqs[0]!.id } : p;
+    });
+  }
+}
+
+export { FFU_REPO };

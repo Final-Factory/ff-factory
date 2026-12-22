@@ -45,6 +45,7 @@ import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
 import { TestHistory, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, recentTestPasses, type QueryArgs } from './testHistory.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
+import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
 import { moveOne, runPortalLedgerMigration } from './w8945PortalLedger.ts';
@@ -1788,6 +1789,8 @@ const ffuPostMerge = new FfuPostMergeWatch({
 if (!projectFeatureSkips('ffu post-merge watch')) ffuPostMerge.start();
 const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) });
 if (!projectFeatureSkips('CI test history')) testHistoryCi.start();
+const ciMetricsCollector = new CiMetricsCollector({ cfg, history: testHistory, store, identity, log: (line) => console.log(line) });
+if (!projectFeatureSkips('CI metrics collector')) ciMetricsCollector.start();
 const gateTuning = new GateTuningJob({ cfg, history: testHistory, store, identity, orchestrators: agents.orchestrators, log: (line) => console.log(line) });
 if (!projectFeatureSkips('gate tuning')) gateTuning.start();
 
@@ -4611,6 +4614,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   ffuPostMerge.close();
   batchReverts.close();
   testHistoryCi.close();
+  ciMetricsCollector.close();
   gateTuning.close();
   agents.rollout.close();
   // w9264: close open page sockets with 1012 (Service Restart) so browsers reset backoff and reconnect fast after deploy.
