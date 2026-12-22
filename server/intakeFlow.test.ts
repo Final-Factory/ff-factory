@@ -1071,7 +1071,7 @@ test('intake diagnoses: the FFBox daily cap and the intake cap skip, with why', 
 
 type Pushed = [string, BoardAnswer];
 /** The intake's injectable deps, for the board pushes, the PR look-up and the merged PRs. */
-const depsOf = (intake: IntakeManager) => (intake as unknown as { d: { pushBoard?: (ref: string, a: BoardAnswer) => boolean; prInfo?: (n: number) => Promise<unknown>; mergedPrs?: () => Promise<unknown> } }).d;
+const depsOf = (intake: IntakeManager) => (intake as unknown as { d: { pushBoard?: (ref: string, a: BoardAnswer) => boolean; prInfo?: (n: number, repo?: string) => Promise<unknown>; mergedPrs?: (repo?: string) => Promise<unknown>; git?: (args: string[]) => Promise<{ code: number; stdout: string }> } }).d;
 const pushTo = (intake: IntakeManager, into: Pushed[]) => {
   depsOf(intake).pushBoard = (ref, a) => {
     into.push([ref, a]);
@@ -2243,4 +2243,85 @@ test('handed-over reports: each game has its own daily cap; what it holds back i
   cfg.intake!.ffbox!.reports!.maxPerDay = 3;
   assert.equal(status(3, 'ffu'), 'filed');
   assert.equal(work().length, 5);
+});
+
+test('w10228: FFU report fixed by FIX-LANDED learns PR from Final-Factory/ffu, sends report_fixed, and skips FF1 release check', async (t) => {
+  const ffuSha = 'aabbccddeeff0011223344556677889900aabbcc';
+  const reposQueried: (string | undefined)[] = [];
+  const pushed: ReportPush[] = [];
+  let gitCalled = false;
+  const { intake, work, store } = setup(t, REPORTS_ON);
+  const deps = depsOf(intake);
+  deps.mergedPrs = async (repo) => {
+    reposQueried.push(repo);
+    if (repo === 'Final-Factory/ffu') return [{ sha: ffuSha, at: '2026-12-20T05:00:00Z', number: 120, head: 'fix/ffu-crash', text: 'Fix FFU crash' }];
+    return [{ sha: '1111111111111111111111111111111111111111', at: '2026-12-20T05:00:00Z', number: 120, head: 'fix/ff1-other', text: 'FF1 unrelated' }];
+  };
+  deps.git = async () => {
+    gitCalled = true;
+    return { code: 0, stdout: '' };
+  };
+  reportPushesTo(intake, pushed);
+  const h = hand(1, 'ffu', 'crash', { fault: 'ffu_sim::belts::crash' });
+  const id = idOf(intake.onHandoff(h));
+  const w = work().find((x) => x.id === id)!;
+  Object.assign(w, { status: 'done', outcome: 'FIX-LANDED aabbccddeeff', delivery: { fixCommit: 'aabbccddeeff', fixAt: '2026-12-20T05:00:00Z' } });
+  store.putWork(w);
+
+  assert.deepEqual(await intake.resolveFixes(), [id]);
+  assert.deepEqual(reposQueried, ['Final-Factory/ffu'], 'only Final-Factory/ffu is queried, never FF1');
+  assert.equal(gitCalled, false, 'FFU never touches the FF1 game repo for release bumps');
+  const updated = work().find((x) => x.id === id)!;
+  assert.equal(updated.delivery?.fixPr, 120);
+  assert.equal(updated.delivery?.fixBranch, 'fix/ffu-crash');
+  assert.equal(updated.delivery?.releasedIn, undefined);
+
+  assert.equal(intake.pushReportFixes(), 1);
+  assert.deepEqual(pushed, [
+    { reportId: h.report.lead, workId: id, pr: 120, version: 'merged in ffu main at aabbccddeeff', mergedIn: 'main@aabbccddeeff' },
+  ]);
+});
+
+test('w10228: FFU report closed "already fixed by PR #N" learns commit/time from Final-Factory/ffu, links older builds, and never looks up FF1 PR #N', async (t) => {
+  const ffuSha = 'fedcba9876543210fedcba9876543210fedcba98';
+  const ff1Sha = '0000000000000000000000000000000000000042';
+  const prLookups: { n: number; repo: string | undefined }[] = [];
+  const pushed: ReportPush[] = [];
+  const { intake, work, store } = setup(t, REPORTS_ON);
+  const deps = depsOf(intake);
+  deps.prInfo = async (n, repo) => {
+    prLookups.push({ n, repo });
+    if (repo === 'Final-Factory/ffu' && n === 42) return { sha: ffuSha, at: '2026-12-20T04:00:00Z', number: 42, head: 'fix/ffu-42', text: 'FFU PR 42' };
+    if (!repo && n === 42) return { sha: ff1Sha, at: '2026-12-01T00:00:00Z', number: 42, head: 'fix/ff1-42', text: 'FF1 PR 42' };
+    return undefined;
+  };
+  reportPushesTo(intake, pushed);
+  const fault = 'ffu_sim::already::fixed';
+  const h1 = hand(1, 'ffu', 'crash', { fault, commitAt: '2026-12-19T00:00:00Z' });
+  const id = idOf(intake.onHandoff(h1));
+  const w = work().find((x) => x.id === id)!;
+  Object.assign(w, { status: 'done', outcome: 'RESOLVED: already fixed by PR #42' });
+  store.putWork(w);
+
+  assert.deepEqual(await intake.resolveFixes(), [id]);
+  assert.deepEqual(prLookups, [{ n: 42, repo: 'Final-Factory/ffu' }], 'PR #42 is looked up only in Final-Factory/ffu, never FF1');
+  const updated = work().find((x) => x.id === id)!;
+  assert.equal(updated.delivery?.fixCommit, ffuSha, 'uses FFU commit, never FF1 PR #42 commit');
+  assert.equal(updated.delivery?.fixPr, 42);
+  assert.equal(updated.delivery?.fixAt, '2026-12-20T04:00:00Z');
+
+  assert.equal(intake.pushReportFixes(), 1);
+  assert.deepEqual(pushed, [
+    { reportId: h1.report.lead, workId: id, pr: 42, version: 'merged in ffu main at fedcba987654', mergedIn: `main@${ffuSha}` },
+  ]);
+
+  // A subsequent report from an older build (before PR #42's merge time) is linked as done instead of re-filed.
+  const older = intake.onHandoff(hand(2, 'ffu', 'crash', { fault, commitAt: '2026-12-19T12:00:00Z' }));
+  assert.deepEqual(older, { status: 'done', workId: id, version: null });
+  assert.equal(work().length, 1);
+
+  // A report from a newer build (after PR #42's merge time) is filed as a regression.
+  const newer = intake.onHandoff(hand(3, 'ffu', 'crash', { fault, commitAt: '2026-12-21T00:00:00Z' }));
+  assert.equal(newer.status, 'filed');
+  assert.equal(work().length, 2);
 });

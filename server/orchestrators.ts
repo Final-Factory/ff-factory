@@ -10785,9 +10785,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     if (w.status !== 'done') return {};
     const d = w.delivery;
+    const mergedTarget = w.source?.game === 'ffu' ? 'main' : target;
     return {
       version: d?.releasedIn ?? null,
-      mergedIn: d?.fixCommit ? `${target}@${d.fixCommit}` : null,
+      mergedIn: d?.fixCommit ? `${mergedTarget}@${d.fixCommit}` : null,
       ...(branch ? { branch } : {}),
     };
   }
