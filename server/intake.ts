@@ -21,7 +21,7 @@ import type { Identity } from './identity.ts';
 import type { BoardAnswer, Orchestrators } from './orchestrators.ts';
 import { escalationBrief, escalationSource, escalationTitle, escalationTriage, type Escalation } from './escalationRules.ts';
 import { diagnosisBrief, diagnosisKeys, diagnosisMatch, diagnosisSource, diagnosisTitle, diagnosisTriage, fixCovers, type Diagnosis } from './diagnosisRules.ts';
-import { handoffBrief, handoffCapProblem, handoffConstraints, handoffFixCovers, handoffKeys, handoffMatch, handoffSource, handoffTitle, handoffTriage, type Handoff } from './reportRules.ts';
+import { GAME_REPOS, handoffBrief, handoffCapProblem, handoffConstraints, handoffFixCovers, handoffKeys, handoffMatch, handoffSource, handoffTitle, handoffTriage, type Handoff } from './reportRules.ts';
 
 /** What FFBox gets back for an escalation (docs/intake.md, "Escalations from Max"). */
 export type EscalationAnswer =
@@ -152,11 +152,11 @@ export interface IntakeDeps {
   /** Whether a board answer may say `maybe` (else it says clear). server/index.ts: always, FFBox runs ffbox master. */
   takesMaybe?: () => boolean;
   /** The newest merged PRs of the repo (gh); the default asks gh. Undefined when it could not say: git alone is then used. */
-  mergedPrs?: () => Promise<MergeRecord[] | undefined>;
+  mergedPrs?: (repo?: string) => Promise<MergeRecord[] | undefined>;
   /** git in the base clone; the default runs it there. */
   git?: (args: string[]) => Promise<{ code: number; stdout: string }>;
   /** One pull request of the repo, if it merged (gh pr view); the default asks gh. */
-  prInfo?: (n: number) => Promise<MergeRecord | undefined>;
+  prInfo?: (n: number, repo?: string) => Promise<MergeRecord | undefined>;
   /** Tell FFBox a player's report is fixed (server/providers.ts pushReportFixed); false when it could not go. */
   pushReportFixed?: (fix: ReportFix) => boolean;
   /**
@@ -1097,9 +1097,16 @@ export class IntakeManager {
     this.resolving = true;
     const changed: string[] = [];
     try {
-      let records: MergeRecord[] | undefined;
+      const recordsByRepo = new Map<string, MergeRecord[]>();
+      const getRecords = async (repo?: string) => {
+        const key = repo ?? '';
+        if (!recordsByRepo.has(key)) recordsByRepo.set(key, (await this.mergedPrs(repo).catch(() => undefined)) ?? []);
+        return recordsByRepo.get(key)!;
+      };
       let bumps: { sha: string; at: number }[] | undefined;
       for (const w of targets.values()) {
+        const isFfu = w.source?.game === 'ffu';
+        const repo = isFfu ? GAME_REPOS.ffu.repo : undefined;
         const d = { ...w.delivery };
         const said: string[] = [];
         if (!d.fixCommit) {
@@ -1107,36 +1114,45 @@ export class IntakeManager {
           const named = fixedByPr(w.outcome);
           if (linked?.delivery?.fixCommit) {
             const l = linked.delivery;
-            Object.assign(d, { fixCommit: l.fixCommit }, l.fixPr ? { fixPr: l.fixPr } : {}, l.fixBranch ? { fixBranch: l.fixBranch } : {}, l.releasedIn ? { releasedIn: l.releasedIn, releasedAt: l.releasedAt } : {});
+            Object.assign(
+              d,
+              { fixCommit: l.fixCommit },
+              l.fixAt ? { fixAt: l.fixAt } : {},
+              l.fixPr ? { fixPr: l.fixPr } : {},
+              l.fixBranch ? { fixBranch: l.fixBranch } : {},
+              !isFfu && l.releasedIn ? { releasedIn: l.releasedIn, releasedAt: l.releasedAt } : {},
+            );
             said.push(`its fix is ${linked.id}'s (${l.fixCommit!.slice(0, 12)})`);
           } else if (w.autoClosed?.sha) {
-            Object.assign(d, { fixCommit: w.autoClosed.sha }, w.autoClosed.pr ? { fixPr: w.autoClosed.pr } : {});
+            Object.assign(d, { fixCommit: w.autoClosed.sha }, w.autoClosed.pr ? { fixPr: w.autoClosed.pr } : {}, !d.fixAt && w.autoClosed.at ? { fixAt: w.autoClosed.at } : {});
             said.push(`its fix is the merge it was closed by (${w.autoClosed.sha.slice(0, 12)})`);
           } else if (named || d.fixPr) {
             // "Already fixed by #N" (w480), or a PR a confirmed link named (w502): its merge commit is the fix.
+            // For FFU (w10228), always query Final-Factory/ffu, never the FF1 game repo.
             const n = named ?? d.fixPr!;
-            const pr = await this.prInfo(n).catch(() => undefined);
+            const pr = await this.prInfo(n, repo).catch(() => undefined);
             if (pr?.sha) {
-              Object.assign(d, { fixCommit: pr.sha, fixPr: n }, pr.head ? { fixBranch: pr.head } : {});
+              Object.assign(d, { fixCommit: pr.sha, fixPr: n }, pr.head ? { fixBranch: pr.head } : {}, !d.fixAt && pr.at ? { fixAt: pr.at } : {});
               said.push(`${named ? 'already fixed by' : 'fixed by'} PR #${n} (${pr.sha.slice(0, 12)})`);
             }
           }
         }
-        if (d.fixCommit && !d.fixPr) {
-          records ??= (await this.mergedPrs().catch(() => undefined)) ?? [];
+        if (d.fixCommit && (!d.fixPr || (isFfu && !d.fixAt))) {
+          const records = await getRecords(repo);
           // A FIX-LANDED commit may be abbreviated ("ede697a08").
           const fix = d.fixCommit.toLowerCase();
           const r = records.find((x) => x.number && x.sha && (x.sha.startsWith(fix) || fix.startsWith(x.sha)));
           if (r) {
-            Object.assign(d, { fixPr: r.number }, r.head ? { fixBranch: r.head } : {});
-            said.push(`merged as PR #${r.number}`);
+            Object.assign(d, !d.fixPr ? { fixPr: r.number } : {}, !d.fixBranch && r.head ? { fixBranch: r.head } : {}, !d.fixAt && r.at ? { fixAt: r.at } : {});
+            if (!w.delivery?.fixPr && d.fixPr) said.push(`merged as PR #${r.number}`);
           }
         }
-        if (d.fixPr && !d.fixBranch) {
-          const pr = await this.prInfo(d.fixPr).catch(() => undefined);
-          if (pr?.head) d.fixBranch = pr.head;
+        if (d.fixPr && (!d.fixBranch || (isFfu && !d.fixAt))) {
+          const pr = await this.prInfo(d.fixPr, repo).catch(() => undefined);
+          if (pr?.head && !d.fixBranch) d.fixBranch = pr.head;
+          if (pr?.at && !d.fixAt) d.fixAt = pr.at;
         }
-        if (d.fixCommit && !d.releasedIn) {
+        if (!isFfu && d.fixCommit && !d.releasedIn) {
           bumps ??= await this.releaseBumps().catch(() => []);
           const rel = await this.releaseOf(d.fixCommit, bumps, s.release.delayMinutes * 60_000);
           if (rel) {
@@ -1862,7 +1878,7 @@ export class IntakeManager {
     const s = this.settings;
     if (!s.release.enabled || this.checking) return;
     const now = this.now();
-    const waiting = [...this.d.store.work.values()].filter((w) => w.delivery?.fixCommit && !w.delivery.releasedIn && now - Date.parse(w.updatedAt) < RELEASE_LOOKBACK_MS);
+    const waiting = [...this.d.store.work.values()].filter((w) => w.source?.game !== 'ffu' && w.delivery?.fixCommit && !w.delivery.releasedIn && now - Date.parse(w.updatedAt) < RELEASE_LOOKBACK_MS);
     this.checking = true;
     try {
       const base = this.d.cfg.defaultBase;
@@ -1914,10 +1930,10 @@ export class IntakeManager {
     return /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(origin)?.[1];
   }
 
-  /** Pull request `n` of the game repo if it merged: its merge commit and head branch (gh pr view). */
-  private async prInfo(n: number): Promise<MergeRecord | undefined> {
-    if (this.d.prInfo) return this.d.prInfo(n);
-    const slug = await this.originSlug();
+  /** Pull request `n` of the game repo (or `repo`, e.g. Final-Factory/ffu) if it merged: its merge commit and head branch (gh pr view). */
+  private async prInfo(n: number, repo?: string): Promise<MergeRecord | undefined> {
+    if (this.d.prInfo) return this.d.prInfo(n, repo);
+    const slug = repo ?? (await this.originSlug());
     if (!slug) return undefined;
     const r = await ghRunner(undefined, 'intake')('gh', ['pr', 'view', String(n), '-R', slug, '--json', 'number,title,body,headRefName,state,mergedAt,mergeCommit'], { timeoutMs: 30_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
     if (r.code !== 0) return undefined;
@@ -1930,15 +1946,15 @@ export class IntakeManager {
     }
   }
 
-  private async mergedPrs(): Promise<MergeRecord[] | undefined> {
-    if (this.d.mergedPrs) return this.d.mergedPrs();
-    const slug = await this.originSlug();
+  private async mergedPrs(repo?: string): Promise<MergeRecord[] | undefined> {
+    if (this.d.mergedPrs) return this.d.mergedPrs(repo);
+    const slug = repo ?? (await this.originSlug());
     if (!slug) return undefined;
     const r = await ghRunner(undefined, 'intake')('gh', ['pr', 'list', '-R', slug, '--state', 'merged', '--limit', String(MERGED_PRS), '--json', 'number,title,body,headRefName,baseRefName,mergedAt,mergeCommit'], { timeoutMs: 30_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
     if (r.code !== 0) return undefined;
     try {
       const prs = JSON.parse(r.stdout) as { number: number; title: string; body?: string; headRefName: string; baseRefName: string; mergedAt?: string; mergeCommit?: { oid?: string } }[];
-      const bases = this.mergeTargets().map((t) => t.slice(t.indexOf('/') + 1));
+      const bases = repo === GAME_REPOS.ffu.repo ? [GAME_REPOS.ffu.base] : this.mergeTargets().map((t) => t.slice(t.indexOf('/') + 1));
       return prs.filter((p) => bases.includes(p.baseRefName) && p.mergedAt).map((p) => ({ sha: p.mergeCommit?.oid ?? '', at: p.mergedAt!, number: p.number, head: p.headRefName, text: `${p.title}\n${p.body ?? ''}` }));
     } catch {
       return undefined;

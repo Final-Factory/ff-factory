@@ -538,9 +538,11 @@ FF Factory → connector, only when the hello's `accepts` lists `report_fixed`:
 
 A player's crash, desync or hang report a finished ledger request claims (its `report:<id>` key: its subjects, a report its
 title names, an intake diagnosis that joined it, or a `Report: <id>` line in its merged PR), sent once the fix is merged
-and a release carries it. `reportId` is the report id (`^\d{8}T\d{6}Z-(crash|desync|hang)-[0-9a-f]{6,32}$`), `workId` the
-request, `pr` the PR that merged the fix (a whole number, when known), `version` the first release carrying it,
-`mergedIn` `<target>@<sha>`. Sent again on every link (once per link for the same facts), with no receipt: FFBox
+and a release carries it (for FF1) or as soon as the fix merges in `Final-Factory/ffu` `main` (for FFU, w10228). `reportId`
+is the report id (`^\d{8}T\d{6}Z-(crash|desync|hang)-[0-9a-f]{6,32}$`), `workId` the request, `pr` the PR that merged the
+fix (a whole number, when known), `version` the first FF1 release carrying it (`^[A-Za-z0-9._+-]{1,40}$`) or
+`merged in ffu main at <commit>` (`<commit>` 7–40 lowercase hex chars) for FFU whose versions do not order builds,
+`mergedIn` `<target>@<sha>` (`main@<sha>` for FFU). Sent again on every link (once per link for the same facts), with no receipt: FFBox
 applies it idempotently. FFBox writes it to `<status-dir>/dev/reports-fixed/<report id>.json`; ffwatch records it
 (table `report_fix`), sets the verdict of the report's diagnosis conversations (`intake:<id>`) to `FIXED` and shows
 `fixed {work, pr, version}` in the `reports` query. It posts NOTHING, on Discord or anywhere (an intake conversation has

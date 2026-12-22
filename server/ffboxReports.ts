@@ -136,7 +136,7 @@ function reportLines(r: ReportView, maxFiles: number): string[] {
     r.conversation && `diagnosed in FFBox conversation ${r.conversation}`,
     r.handoff && typeof r.handoff === 'object' && `handed to FF Factory: ${clean(r.handoff.state, 20)}${r.handoff.work ? ` ${clean(r.handoff.work, 16)}` : ''}${r.handoff.why ? ` (${clean(r.handoff.why, 200)})` : ''}`,
     r.game_problem && `NO KNOWN GAME: ${clean(r.game_problem, 200)}`,
-    r.fixed && typeof r.fixed === 'object' && `FIXED by ${clean(r.fixed.work, 16)}${typeof r.fixed.pr === 'number' ? ` (PR #${r.fixed.pr})` : ''}${r.fixed.version ? `, in ${clean(r.fixed.version, 40)}` : ''}`,
+    r.fixed && typeof r.fixed === 'object' && `FIXED by ${clean(r.fixed.work, 16)}${typeof r.fixed.pr === 'number' ? ` (PR #${r.fixed.pr})` : ''}${r.fixed.version ? `, in ${clean(r.fixed.version, 80)}` : ''}`,
     r.obsolete && typeof r.obsolete === 'object' && !r.fixed && `OBSOLETE: declined in ${clean(r.obsolete.work, 16)}`,
     r.withheld && `withheld: ${clean(r.withheld, 80)}`,
   ].filter(Boolean);
