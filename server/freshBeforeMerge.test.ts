@@ -116,6 +116,29 @@ test('w10154: checkPreMergeFreshness merges when trunk has not moved, rechecks o
     head,
   );
   assert.equal(r4.action, 'conflict');
+
+  // 5. Async 202 update-branch: prHead returns old head twice before advancing -> polls and returns recheck.
+  let headReads = 0;
+  let sleeps = 0;
+  const asyncGh: Runner = async (cmd, args) => {
+    const joined = args.join(' ');
+    if (joined.includes('/pulls/2970') && !joined.includes('/update-branch')) {
+      headReads++;
+      return { code: 0, stdout: JSON.stringify({ head: headReads < 3 ? head : newHead, state: 'open' }), stderr: '' };
+    }
+    return makeGh({
+      commits: [{ sha: 'bbbb', parents: [{ sha: 'aaaa' }] }],
+      mainFiles: ['crates/ffu-ui/src/tooltip.rs'],
+      prFiles: ['crates/ffu-ui/src/tooltip.rs'],
+    })(cmd, args);
+  };
+  const r5 = await checkPreMergeFreshness(asyncGh, c, 2970, head, async () => {
+    sleeps++;
+  });
+  assert.equal(r5.action, 'recheck');
+  assert.equal(headReads, 3);
+  assert.equal(sleeps, 2);
+  if (r5.action === 'recheck') assert.equal(r5.newHead, newHead);
 });
 
 test('w10154: BlockerWatch defers stale merge-on-green PR via moveCiHead and caps automatic rechecks', async (t) => {
