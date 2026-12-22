@@ -289,7 +289,9 @@ export class BlockerWatch {
           const at = l.at ?? reportAt(s);
           const key = `${s.id}@${at}`;
           // w2457: a report from before its last gate went names a wait that is over (the deploy that woke it, the request it named).
-          if (w.waitRecorded === key || !at || now - at > REPORTED_WAIT_MS || (w.gateEndedAt && at <= w.gateEndedAt)) continue;
+          // w10144: handed-up follow-ups can sit waiting to be filed for days or weeks (w6806 waited 12 days for w9587), so
+          // REPORTED_WAIT_MS does not expire a wait on a handed-up follow-up.
+          if (w.waitRecorded === key || !at || (!handUp && now - at > REPORTED_WAIT_MS) || (w.gateEndedAt && at <= w.gateEndedAt)) continue;
           if (sibling) {
             if (record(w.id, s.id, { worker: sibling, line: l.line, at, key })) {
               out.push([w.id, `recorded: the wait on worker ${sibling} its worker ${s.id}'s report names (w2476)`]);
@@ -327,6 +329,30 @@ export class BlockerWatch {
           if (portal && record(w.id, s.id, { deploy: 'portal', line: l.line, at, key })) {
             out.push([w.id, `recorded: the wait on a portal deploy its worker ${s.id}'s report names (w2457)`]);
             break;
+          }
+        }
+        // w10144: if no live worker session remains on `w`, still pick up a handed-up follow-up wait from its log/outcome
+        // so a pre-existing stuck request whose session is gone is gated or handed back to the dispatcher.
+        if (!newest && !gatesOf(w).length && w.handedUp?.worker && !w.done?.[w.handedUp.worker] && !w.movedOff?.[w.handedUp.worker]) {
+          const sid = w.handedUp.worker;
+          const l = lastOpenLine(w, { id: sid, lastResult: undefined }, now);
+          const line = l?.line ?? (w.outcome ? stillOpenIn(w.outcome).get(w.id) : undefined);
+          if (line && !personWaitOn(line, team)) {
+            const lookup = (id: string) => this.d.store.work.get(id.toLowerCase());
+            const named = requestWaitOf(line, w.id);
+            const handUp = !named ? (handUpWaitRef(w, line, lookup) ?? handUpClosedRef(w, line, lookup)) : undefined;
+            const at = l?.at ?? (Date.parse(w.handedUp.at) || now);
+            const key = `${sid}@${at}`;
+            if (handUp && w.waitRecorded !== key && (!w.gateEndedAt || at > w.gateEndedAt)) {
+              const closed = followMerged(handUp, lookup);
+              if (closed && ['done', 'rejected', 'cancelled'].includes(closed.status)) {
+                if (resume?.(w.id, sid, { ref: handUp, handedUp: true, line, key })) {
+                  out.push([w.id, `resumed: its worker ${sid}'s report waits on ${closed.id}, closed already (w10144)`]);
+                }
+              } else if (record(w.id, sid, { ref: handUp, onReport: false, line, at, key })) {
+                out.push([w.id, `recorded: the wait on ${handUp} its worker ${sid}'s report names (w10144)`]);
+              }
+            }
           }
         }
       } catch (e) {
