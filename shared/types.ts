@@ -259,6 +259,11 @@ export interface SessionInfo {
    */
   ranFor?: string;
   /**
+   * The person whose GitHub token and commit identity its current process was started on (w10192); absent before w10192.
+   * A live process whose requests now name another GitHub person restarts at its next turn boundary (accountMove).
+   */
+  ranGithubFor?: string;
+  /**
    * The FF Factory commit of the daemon that started its current process (w1166), as the machine's hello gave it. An agent
    * host keeps the code it started with (its guard, its system prompt) across daemon updates: on 2026-10-12 workers
    * started before ba015be opened game PRs into the retired develop for an hour after it rolled out. A worker whose

@@ -17,6 +17,7 @@ export const PAGE_OMITTED_SESSION_FIELDS = [
   'sdkSessionId',
   'ranAs',
   'ranFor',
+  'ranGithubFor',
   'ranOn',
   'sdkCostUsd',
   'agySdkCostUsd',

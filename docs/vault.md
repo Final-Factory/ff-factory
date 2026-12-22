@@ -1093,16 +1093,18 @@ now" (was ben; …)"), shown on its row in the dashboard and in `list_work`, and
 (w1076, below). `SessionInfo.ranAs` keeps the account each process started on, so `spend_report` attributes every turn to the
 account it ran on (`docs/spend.md`).
 
-**GitHub token stays reachable on take-over (w9511).** Before switching a request's GitHub token on take-over,
-`Orchestrators.takeOver` checks whether the acting person's usable vault GitHub token can reach the request's repository
-(`GithubTokens.canReachRepo` against the probed repository access in `server/githubTokens.ts`, and `workRepoSlug` in
-`server/vault.ts`). If their token lacks that repository (probed `not-selected` or `denied`, or they have no usable vault
-GitHub token while others do — e.g. Ben answering a question on an FFU request when his token cannot see
-`Final-Factory/ffu`), `WorkItem.runsFor` still moves Claude/AI billing to the acting person per w1031/w3606, but records
-the previous reachable GitHub owner in `runsFor.githubUserId`. `githubPersonForWork` and `sessionGithubPerson`
-(`server/vault.ts`) pass that owner as `githubOwner` to `Vault.forRun`, `githubTokenFor` and portal `ghRunner` calls
-(and also fall back to the request's base person if a probe discovers the gap after take-over). On repositories the acting
-person's token can reach, both Claude and GitHub tokens switch as before.
+**GitHub attribution follows the request creator on take-over (w9511, w10192).** On a person-created request
+(`!unattributedKind(w)`), answering a question, adding a note, bumping, or reopening as another owner still moves
+Claude/AI billing (`WorkItem.runsFor.userId`) to the acting owner per w1031/w3606, but **GitHub attribution** (the
+GitHub token for PR opening/merging and the worker's git commit identity) stays with the request's creator
+(`w.requestedBy.userId`, recorded in `runsFor.githubUserId`) — unless `GithubTokens.canReachRepo` reports the
+creator's token cannot reach the request's repository while the acting owner's can. On unattributed requests (intake,
+FFBox, or nightly work nobody asked for by name), the w9511 rule applies: taking over switches GitHub attribution to the
+acting owner if their token can reach the repository, otherwise keeps the previous reachable GitHub owner.
+`githubPersonForWork` and `sessionGithubPerson` (`server/vault.ts`) pass that owner as `githubOwner` to `Vault.forRun`,
+`githubTokenFor`, portal `ghRunner` calls (including `merge_on_green`), and worker commit identity resolution.
+`Orchestrators.accountClash` also keeps separate GitHub attribution people in separate sessions so one session never
+commits or pushes for two different people.
 
 **One person's tokens per turn (w1076).** lothsahn: "Why was that running on Ben's account? I messaged that on discord. It
 should have run on my account" (his w1072 was sent into Ben's worker a33e1437 and ran on Ben's pool until Ben's session limit).
@@ -1615,9 +1617,16 @@ measured from `gh repo list Final-Factory` and the repositories named in this re
 
 ### 13.4 Attribution: what changes when a person's token pushes
 
-- **Commit authorship does not change** *(sourced: git)*: the author and committer of a commit come from git's
-  `user.name`/`user.email` (an agent's: the public identity in every clone, w3093); the token only authenticates the
-  push.
+- **Commit authorship follows the request's GitHub person (w10192):** each worker process receives `user.name` and
+  `user.email` via `GIT_CONFIG_*` (`gitIdentityEnv`, w3093) and `workerIsolation` (`GIT_CONFIG_GLOBAL`) set to the
+  GitHub noreply identity fetched from `GET /user` on that person's own usable vault GitHub token:
+  `<login> <<id>+<login>@users.noreply.github.com>` (login only — never a real name or private email address).
+  Using git config rather than `GIT_AUTHOR_*` preserves original authors during `git rebase` and `git cherry-pick`.
+  If a person has no known GitHub identity (no owned token or not yet probed), FF Factory falls back to the neutral
+  noreply identity `FF Factory <ff-factory@users.noreply.github.com>` (`NEUTRAL_GIT_IDENTITY`) and logs it rather than
+  silently crediting another person; once probed, an idle worker restarts at its next turn boundary onto the real
+  identity. Automatic / no-single-person commits (orchestrator memory backups, standing agents, save/rescue commits)
+  likewise use neutral `users.noreply.github.com` identities.
 - **PRs and comments do:** a PR a worker opens, a comment, a review or a merge is by the token's account. Today all of it is
   m3's or BEAST's login (measured on m3: `bryding`, for lothsahn's requests too); after the switch lothsahn's requests show
   as Lothsahn (GitHub id 10092359), Ben's as Ben.

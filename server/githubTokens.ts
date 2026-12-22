@@ -18,6 +18,7 @@ import type { GithubApps } from './githubApps.ts';
 import { noteGhCall } from './ghBudget.ts';
 import { throttledRun } from './ghThrottleHub.ts';
 import { fingerprintOf } from './vault.ts';
+import { noreplyIdentity } from './publicGit.ts';
 
 /** The machine id machines.githubFromVault uses for the portal's own GitHub reads. */
 export const PORTAL_MACHINE = 'portal';
@@ -197,6 +198,27 @@ export class GithubTokens {
     return r.access.metadata !== 'not-selected' && r.access.metadata !== 'denied';
   }
 
+  /**
+   * The GitHub noreply commit identity for `person` (w10192), taken from `GET /user` (`login` and `userId`) on `person`'s
+   * own usable vault GitHub token. Never uses another person's token or a shared token, and never guesses an email;
+   * returns undefined when `person` has no usable owned token or its probe has not yet read `login` and `userId`.
+   */
+  identityFor(person: string | undefined): { name: string; email: string } | undefined {
+    if (!person) return undefined;
+    const v = this.o.vault();
+    if (!v) return undefined;
+    const p = person.toLowerCase();
+    const entries = v
+      .list()
+      .filter((e) => e.kind === 'github' && !e.disabled && e.owner?.toLowerCase() === p && this.usable(e.fingerprint))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      const h = this.health.get(e.fingerprint);
+      if (h?.login && typeof h.userId === 'number') return noreplyIdentity(h.login, h.userId);
+    }
+    return undefined;
+  }
+
   /** A token was used for `what` (handed to a worker, a portal read). */
   noteUse(e: Pick<VaultEntryMeta, 'fingerprint' | 'name' | 'owner' | 'last4'>, what: string) {
     this.of(e).lastUse = { at: this.at(), what };
@@ -369,11 +391,8 @@ export class GithubTokens {
     if (this.probing) return;
     this.probing = true;
     try {
-      for (const { entry, token } of this.o.vault()?.githubTokens() ?? []) {
-        const h = this.of(entry);
-        if (!this.due(h, force)) continue;
-        await this.probe(entry, token);
-      }
+      const due = (this.o.vault()?.githubTokens() ?? []).filter(({ entry }) => this.due(this.of(entry), force));
+      await Promise.all(due.map(({ entry, token }) => this.probe(entry, token)));
       if (this.o.probePortalLogin !== false) {
         const h = this.of(PORTAL_LOGIN);
         h.portal = true;

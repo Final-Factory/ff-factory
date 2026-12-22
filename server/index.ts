@@ -8,7 +8,7 @@ import path from 'node:path';
 import { gitExecFileSync } from './safeGit.ts';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, publicIdentityOf, retiredKeysLine, ROOT } from './config.ts';
+import { HOST_ROLES, PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
@@ -114,6 +114,7 @@ import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, mod
 import { TrunkWatch } from './trunkWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
+import { NEUTRAL_GIT_IDENTITY } from './publicGit.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
 import { startThrottleLog } from './ghThrottleHub.ts';
@@ -327,9 +328,8 @@ let lastMemoryGit = '';
 const versionMemoryNow = () => {
   // A dry run pushes nothing: the memory's remote is the real portal's.
   if (isDryRun) return;
-  const pub = publicIdentityOf(cfg);
-  const identity = pub.name && pub.email ? { name: pub.name, email: pub.email } : { name: 'FF Factory', email: 'ff-factory@users.noreply.github.com' };
-  void versionMemory(memoryRoot, { identity })
+  // w10192: orchestrator memory backups belong to no single person; use the neutral noreply identity rather than a person's.
+  void versionMemory(memoryRoot, { identity: { ...NEUTRAL_GIT_IDENTITY } })
     .then((r) => {
       const line = describeMemoryGit(r);
       // A push that keeps failing says so once, not every ten minutes.
@@ -4695,6 +4695,7 @@ setVaultContext({
   dispatcherOn: () => dispatcherAccount(),
   githubUsable: github.usable,
   githubCanReach: (person, repo) => github.canReachRepo(person, repo),
+  githubIdentity: (person) => github.identityFor(person),
   onGithubUse: (e, what) => github.noteUse(e, what),
   onGithubMissing: (person, machineId, what) => {
     const key = `${person ?? '-'}@${machineId}@${new Date().toISOString().slice(0, 10)}`;

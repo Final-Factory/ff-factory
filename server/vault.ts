@@ -262,10 +262,13 @@ const basePersonForWork = (cfg: UnattributedCfg, w: Pick<WorkItem, 'source' | 'd
 };
 
 /**
- * Whose GitHub token a worker or portal gh call for `w` gets (w9511): `runsFor.githubUserId` when a take-over kept the
- * previous reachable GitHub token because the new person's lacked the request's repo, else `tokenPersonForWork` — unless
- * `canReach` now reports `runsFor.userId` cannot reach `w`'s repo and the request's base person can, in which case the
- * base person's GitHub token is used.
+ * Whose GitHub token and commit identity a worker or portal gh call for `w` gets (w9511, w10192):
+ * - Person-created requests (`!unattributedKind(w)`): GitHub attribution stays with the request creator (`w.requestedBy.userId`)
+ *   even when another owner answers or takes over Claude/AI billing (`runsFor`, w3606), unless `canReach` reports the creator's
+ *   token cannot reach `w`'s repo and `runsFor.userId`'s can.
+ * - Unattributed requests (intake/FFBox/nightly nobody asked for by name): `runsFor.githubUserId` when a take-over kept the
+ *   previous reachable GitHub token because the acting person's lacked `w`'s repo, else `tokenPersonForWork` — unless
+ *   `canReach` reports `runsFor.userId` cannot reach `w`'s repo and the request's base person can.
  */
 export function githubPersonForWork(
   cfg: UnattributedCfg & { repo?: { url?: string } },
@@ -274,6 +277,14 @@ export function githubPersonForWork(
 ): string | undefined {
   if (!w) return undefined;
   if (w.runsFor?.githubUserId) return w.runsFor.githubUserId;
+  if (w.runsFor && !unattributedKind(w)) {
+    const creator = w.requestedBy.userId;
+    if (!isSamePerson(creator, w.runsFor.userId)) {
+      const repo = workRepoSlug(cfg, w);
+      if (repo && canReach && !canReach(creator, repo) && canReach(w.runsFor.userId, repo)) return w.runsFor.userId;
+      return creator;
+    }
+  }
   const person = tokenPersonForWork(cfg, w);
   if (!w.runsFor || !canReach) return person;
   const repo = workRepoSlug(cfg, w);
@@ -1482,6 +1493,8 @@ export interface VaultContext {
   githubUsable?: (fingerprint: string) => boolean;
   /** Whether `person`'s usable vault GitHub token can reach `repo` ("owner/name", w9511). */
   githubCanReach?: (person: string, repo: string) => boolean;
+  /** `person`'s GitHub noreply commit identity (`{ name: login, email: "<id>+<login>@users.noreply.github.com" }`, w10192). */
+  githubIdentity?: (person: string | undefined) => { name: string; email: string } | undefined;
   /** A GitHub entry was given to a run: its last use on the vault page. */
   onGithubUse?: (entry: VaultEntryMeta, what: string) => void;
   /**

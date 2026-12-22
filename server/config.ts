@@ -1635,9 +1635,10 @@ export function publicIdentityOf(cfg: Pick<Config, 'publicGitIdentity'>): { repo
 }
 
 /** One brief line on committing to public repos ("" when there is none to name). */
-export function publicIdentityLine(cfg: Pick<Config, 'publicGitIdentity'>): string {
+export function publicIdentityLine(cfg: Pick<Config, 'publicGitIdentity'>, identity?: { name: string; email: string }): string {
   const pub = publicIdentityOf(cfg);
   if (!pub.repos.length) return '';
-  const who = pub.name && pub.email ? `\`${pub.name} <${pub.email}>\`` : 'your GitHub noreply address (\`<id>+<login>@users.noreply.github.com\`)';
+  const id = identity?.name && identity.email ? identity : pub.name && pub.email ? { name: pub.name, email: pub.email } : undefined;
+  const who = id ? `\`${id.name} <${id.email}>\`` : 'your GitHub noreply address (`<id>+<login>@users.noreply.github.com`)';
   return `Commits you push to ${pub.repos.map((r) => `\`${r}\``).join(', ')}, or to any other public GitHub repo, are public: commit there as ${who} (your git already commits as it in every clone, fresh clones in your temp folder included). The harness refuses pushes to public repos whose commits carry any other email.\n`;
 }
