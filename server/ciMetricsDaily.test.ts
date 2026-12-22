@@ -81,8 +81,8 @@ test('evaluateDailyFindings fires on real break-rate, cause-cost, waste, and spe
     },
     cost: {
       ...snap().cost,
-      totalRunnerHours: 90,
-      runnerHoursPerMergedPr: 1.8,
+      totalRunnerHours: 110,
+      runnerHoursPerMergedPr: 2.2,
       waste: { totalRunnerHours: 18.0, cancelled: 3.0, repeats: 2.0, brokenMainFails: 1.0, flakyReruns: 0, redMain: 12.0 },
     },
     speed: { ...snap().speed, openedToMergedMin: { p50: 42.0, p90: 120.0, mean: 55.0 } },

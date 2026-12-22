@@ -72,7 +72,7 @@ export const DAILY_THRESHOLDS: DailyThresholds = {
   mergeP50Factor: 1.5,
   mergeP50FloorMin: 35.0,
   runnerHPerPrFactor: 1.5,
-  runnerHPerPrFloor: 1.5,
+  runnerHPerPrFloor: 2.0,
 };
 
 export interface DailyFinding {
