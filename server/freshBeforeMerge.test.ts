@@ -1,0 +1,189 @@
+// w10154: tests of pre-merge freshness check (server/freshBeforeMerge.ts) and its BlockerWatch wiring.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { checkPreMergeFreshness, ffuSrcCratesOf, hasCrateOverlap, isFullFfuFile, MAX_FRESH_RECHECKS } from './freshBeforeMerge.ts';
+import { repoCi } from './repoCi.ts';
+import { BlockerWatch } from './blockerWatch.ts';
+import { setup, mergeOnGreenArm, putRequests } from './orchestratorsTestKit.ts';
+import type { Runner } from './githubTokens.ts';
+
+test('w10154: ffuSrcCratesOf and hasCrateOverlap detect overlapping src/ crates and FULL files', () => {
+  assert.equal(isFullFfuFile('Cargo.lock'), true);
+  assert.equal(isFullFfuFile('.github/workflows/ci.yml'), true);
+  assert.equal(isFullFfuFile('crates/ffu-ui/build.rs'), true);
+  assert.equal(isFullFfuFile('crates/ffu-ui/src/tooltip.rs'), false);
+
+  // Sim crates collapse into one ffu-sim group (w8800).
+  assert.deepEqual([...ffuSrcCratesOf(['crates/ffu-sim-content/src/lib.rs', 'crates/ffu-ui/tests/it/foo.rs'])], ['ffu-sim']);
+
+  // Real 2026-12-22 clash #2953 (#hud.rs) vs #2943 (frame_loop.rs): both touch ffu-client/src/.
+  const c1 = hasCrateOverlap(['crates/ffu-client/src/hud.rs', 'crates/ffu-ui/src/hud.rs'], ['crates/ffu-client/src/frame_loop.rs']);
+  assert.equal(c1.overlap, true);
+  assert.deepEqual(c1.crates, ['ffu-client']);
+
+  // Unrelated crates on main -> no overlap.
+  const c2 = hasCrateOverlap(['crates/ffu-ui/src/hud.rs'], ['crates/ffu-audio/src/lib.rs', 'docs/plan.md']);
+  assert.equal(c2.overlap, false);
+
+  // Tests-only change on main in same crate -> no overlap.
+  const c3 = hasCrateOverlap(['crates/ffu-ui/src/hud.rs'], ['crates/ffu-ui/tests/it/gate.rs']);
+  assert.equal(c3.overlap, false);
+
+  // FULL file on main -> overlap.
+  const c4 = hasCrateOverlap(['crates/ffu-ui/src/hud.rs'], ['Cargo.lock']);
+  assert.equal(c4.overlap, true);
+  assert.equal(c4.full, true);
+});
+
+test('w10154: checkPreMergeFreshness merges when trunk has not moved, rechecks on overlap, and reports conflict', async () => {
+  const c = repoCi('Final-Factory/ffu')!;
+  assert.equal(c.freshBeforeMerge, true);
+  assert.equal(repoCi('Final-Factory/FinalFactory')?.freshBeforeMerge, undefined);
+
+  const head = '1111111111111111111111111111111111111111';
+  const newHead = '2222222222222222222222222222222222222222';
+
+  const makeGh = (o: { commits: unknown[]; mainFiles?: string[]; prFiles?: string[]; updateCode?: number; updateErr?: string }): Runner => {
+    return async (_cmd, args) => {
+      const joined = args.join(' ');
+      if (joined.includes('/actions/workflows/ci.yml/runs')) {
+        return { code: 0, stdout: JSON.stringify({ workflow_runs: [{ id: 1, head_sha: head, created_at: '2026-12-22T12:33:18Z', conclusion: 'success' }] }), stderr: '' };
+      }
+      if (joined.includes('/commits?sha=main')) {
+        return { code: 0, stdout: JSON.stringify(o.commits), stderr: '' };
+      }
+      if (joined.includes('/compare/')) {
+        return { code: 0, stdout: JSON.stringify({ files: (o.mainFiles ?? []).map((filename) => ({ filename })) }), stderr: '' };
+      }
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return { code: 0, stdout: JSON.stringify({ files: (o.prFiles ?? []).map((path) => ({ path })), labels: [], title: 'pr', headRefOid: head }), stderr: '' };
+      }
+      if (joined.includes('/update-branch')) {
+        return { code: o.updateCode ?? 0, stdout: '', stderr: o.updateErr ?? '' };
+      }
+      if (joined.includes('/pulls/2970')) {
+        return { code: 0, stdout: JSON.stringify({ head: newHead, state: 'open' }), stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: `unexpected: ${joined}` };
+    };
+  };
+
+  // 1. Trunk did not move -> merge immediately.
+  const r1 = await checkPreMergeFreshness(makeGh({ commits: [] }), c, 2970, head);
+  assert.equal(r1.action, 'merge');
+
+  // 2. Trunk moved in unrelated crate -> merge immediately.
+  const r2 = await checkPreMergeFreshness(
+    makeGh({
+      commits: [{ sha: 'bbbb', parents: [{ sha: 'aaaa' }] }],
+      mainFiles: ['crates/ffu-audio/src/lib.rs'],
+      prFiles: ['crates/ffu-ui/src/tooltip.rs'],
+    }),
+    c,
+    2970,
+    head,
+  );
+  assert.equal(r2.action, 'merge');
+
+  // 3. Trunk moved in overlapping src/ crate -> update-branch & recheck.
+  const r3 = await checkPreMergeFreshness(
+    makeGh({
+      commits: [{ sha: 'bbbb', parents: [{ sha: 'aaaa' }] }],
+      mainFiles: ['crates/ffu-ui/src/tooltip.rs'],
+      prFiles: ['crates/ffu-ui/src/tooltip.rs'],
+    }),
+    c,
+    2970,
+    head,
+  );
+  assert.equal(r3.action, 'recheck');
+  if (r3.action === 'recheck') {
+    assert.equal(r3.newHead, newHead);
+    assert.deepEqual(r3.crates, ['ffu-ui']);
+  }
+
+  // 4. update-branch conflicts -> report conflict.
+  const r4 = await checkPreMergeFreshness(
+    makeGh({
+      commits: [{ sha: 'bbbb', parents: [{ sha: 'aaaa' }] }],
+      mainFiles: ['crates/ffu-ui/src/tooltip.rs'],
+      prFiles: ['crates/ffu-ui/src/tooltip.rs'],
+      updateCode: 1,
+      updateErr: 'gh: merge conflict between base and head (HTTP 422)',
+    }),
+    c,
+    2970,
+    head,
+  );
+  assert.equal(r4.action, 'conflict');
+});
+
+test('w10154: BlockerWatch defers stale merge-on-green PR via moveCiHead and caps automatic rechecks', async (t) => {
+  const { store, o } = setup(t);
+  mergeOnGreenArm(o, () => true);
+  const ref = 'Final-Factory/ffu#2970';
+  const h1 = '1111111111111111111111111111111111111111';
+  const h2 = '2222222222222222222222222222222222222222';
+  const h3 = '3333333333333333333333333333333333333333';
+  let clock = Date.parse('2026-12-22T12:00:00Z');
+  const nowIso = new Date(clock).toISOString();
+  putRequests(store, [{
+    id: 'w9001',
+    title: 'ffu pr',
+    status: 'blocked',
+    blocked: {
+      kind: 'ci',
+      ref,
+      head: h1,
+      what: 'CI',
+      by: 's1',
+      at: nowIso,
+      mergeOnGreen: { head: h1, headRef: 'w10088', session: 's1', report: 'DONE: w9001\nLearned: nothing new' },
+    },
+  }]);
+  const w = store.work.get('w9001')!;
+
+  const merges: string[] = [];
+  let checks = 0;
+  let currentHead = h1;
+  const watch = new BlockerWatch({
+    store,
+    orchestrators: o,
+    now: () => clock,
+    prHealth: async () => ({ state: 'open', head: currentHead, headRef: 'w10088', headRepo: 'Final-Factory/ffu' }),
+    ci: async (_r, _p, head) => ({ done: true, green: true, head, text: 'all green' }),
+    merge: async (_r, head) => {
+      merges.push(head);
+    },
+    freshCheck: async () => {
+      checks++;
+      if (checks === 1) {
+        currentHead = h2;
+        return { action: 'recheck', newHead: h2, crates: ['ffu-ui'], why: 'main moved in ffu-ui' };
+      }
+      if (checks === 2) {
+        currentHead = h3;
+        return { action: 'recheck', newHead: h3, crates: ['ffu-ui'], why: 'main moved in ffu-ui again' };
+      }
+      return { action: 'recheck', newHead: '4444444444444444444444444444444444444444', crates: ['ffu-ui'], why: 'would livelock' };
+    },
+  });
+
+  // Tick 1: stale -> deferred, head moved h1 -> h2, not merged.
+  await watch.tick();
+  assert.equal(merges.length, 0);
+  assert.equal(store.work.get(w.id)!.blocked!.head, h2);
+  assert.equal(store.work.get(w.id)!.blocked!.mergeOnGreen!.head, h2);
+
+  // Tick 2: still stale -> deferred 2nd time, head moved h2 -> h3, not merged.
+  clock += 3 * 60_000;
+  await watch.tick();
+  assert.equal(merges.length, 0);
+  assert.equal(store.work.get(w.id)!.blocked!.head, h3);
+
+  // Tick 3: MAX_FRESH_RECHECKS (2) reached -> merges at h3 without livelocking.
+  clock += 3 * 60_000;
+  await watch.tick();
+  assert.equal(checks, MAX_FRESH_RECHECKS);
+  assert.deepEqual(merges, [h3]);
+});

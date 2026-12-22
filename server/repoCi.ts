@@ -47,6 +47,11 @@ export interface RepoCi {
    * runner with all of them can take one); `jobs`: the jobs a gate run queues on them (FF1's PR run queues several).
    */
   queue: { mode: 'on' | 'dry' | 'off'; labels: string[]; jobs: number };
+  /**
+   * w10154: before merge-on-green merges a PR, check whether the trunk moved in overlapping src/ crates since the PR's
+   * green gate run started; if so, update the branch and wait for the fast incremental recheck instead of merging stale.
+   */
+  freshBeforeMerge?: boolean;
 }
 
 export const REPO_CI: readonly RepoCi[] = [
@@ -67,6 +72,7 @@ export const REPO_CI: readonly RepoCi[] = [
     trunkBuild: { workflow: 'ci.yml', job: /^check \(/, step: /cargo test .*--no-run/ },
     // The gate job runs on `runs-on: ffu`: any runner labelled ffu, Linux or Windows (ci.yml's gate).
     queue: { mode: 'on', labels: ['ffu'], jobs: 1 },
+    freshBeforeMerge: true,
   },
   {
     repo: 'Final-Factory/FinalFactory',
